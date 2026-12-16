@@ -26,6 +26,32 @@ import syntax.user_grammar.ir.{
 
 local I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;
 
+local I64_MIN_MAG = 0x8000_0000_0000_0000;
+
+local ASCII_ZERO = 48;
+
+local ASCII_UPPER_B = 66;
+
+local ASCII_LOWER_B = 98;
+
+local ASCII_UPPER_O = 79;
+
+local ASCII_LOWER_O = 111;
+
+local ASCII_UPPER_X = 88;
+
+local ASCII_LOWER_X = 120;
+
+local ASCII_UNDERSCORE = 95;
+
+local RADIX_BIN = 2;
+
+local RADIX_OCT = 8;
+
+local RADIX_DEC = 10;
+
+local RADIX_HEX = 16;
+
 /// Mutable state of the iterative grammar specification parser.
 ///
 /// Mirrors `SpecParser` in `parse_spec.rs`.
@@ -240,8 +266,9 @@ sp_parse_signed_int(p: SpecParser) -> (SpecParser, int) | GrammarParseError {
     (pn, _) = sp_bump(p);
     (pn, true)
   } else { (p, false) };
+  max_mag = if neg then I64_MIN_MAG else I64_MAX;
   match sp_expect_kind(p1, #intLit, "integer literal") {
-    (p2, tok) -> match parse_i64_lexeme(p2.source_bytes, tok.span.start.raw, tok.span.end.raw) {
+    (p2, tok) -> match parse_i64_lexeme(p2.source_bytes, tok.span.start.raw, tok.span.end.raw, max_mag) {
       #none -> #invalidFacet(
         GrammarParseInvalidFacet(
           facet: "int",
@@ -255,24 +282,27 @@ sp_parse_signed_int(p: SpecParser) -> (SpecParser, int) | GrammarParseError {
   }
 }
 
-/// Parses a non-negative integer lexeme with optional `_` separators and `0x`/`0b` prefix.
+/// Parses a non-negative integer lexeme with optional `_` separators and `0x`/`0o`/`0b` prefix.
 ///
 /// ## Params
 /// - [bs]: Source bytes.
 /// - [start]: Start byte offset.
 /// - [end]: Exclusive end byte offset.
+/// - [max_mag]: Maximum permitted magnitude (`I64_MAX` or `I64_MIN_MAG`).
 ///
 /// ## Returns
-/// Parsed value in `0..=I64_MAX`, or `#none` on overflow or invalid digits.
-local parse_i64_lexeme(bs: Bytes, start: int, end: int) -> int | #none {
+/// Parsed magnitude in `0..=max_mag`, or `#none` on overflow or invalid digits.
+local parse_i64_lexeme(bs: Bytes, start: int, end: int, max_mag: int) -> int | #none {
   b0 = bs[start] else #outOfBounds -> 0;
   b1 = bs[start + 1] else #outOfBounds -> 0;
-  (radix, p0) = if start + 2 <= end && b0 == 48 && (b1 == 120 || b1 == 88) { (16, start + 2) } else if start
-    + 2
-    <= end
-    && b0 == 48
-    && (b1 == 98 || b1 == 66) { (2, start + 2) } else { (10, start) };
-  i64_max = I64_MAX;
+  has_pref = start + 2 <= end && b0 == ASCII_ZERO;
+  (radix, p0) = if has_pref && (b1 == ASCII_LOWER_X || b1 == ASCII_UPPER_X) {
+    (RADIX_HEX, start + 2)
+  } else if has_pref && (b1 == ASCII_LOWER_O || b1 == ASCII_UPPER_O) {
+    (RADIX_OCT, start + 2)
+  } else if has_pref && (b1 == ASCII_LOWER_B || b1 == ASCII_UPPER_B) { (RADIX_BIN, start + 2) } else {
+    (RADIX_DEC, start)
+  };
   r = loop {
     initial i = p0;
     initial .acc = 0;
@@ -280,13 +310,13 @@ local parse_i64_lexeme(bs: Bytes, start: int, end: int) -> int | #none {
     initial .ok = true;
     while ok && i < end;
     b = bs[i] else #outOfBounds -> 0;
-    if b != 95 {
+    if b != ASCII_UNDERSCORE {
       d = hex_digit_val(b);
       if d < 0 || d >= radix {
         ok' = false;
       } else {
         nxt = acc * radix + d;
-        if nxt > i64_max {
+        if nxt > max_mag {
           ok' = false;
         } else {
           acc' = nxt;

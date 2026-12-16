@@ -28,6 +28,8 @@ import syntax.user_grammar.ir.{
 
 local U64_MAX = 0xFFFF_FFFF_FFFF_FFFF;
 
+local BITS_PER_BYTE = 8;
+
 /// Collected facet flags for one binary item.
 ///
 /// Mirrors `ItemFacetFlags`.
@@ -244,13 +246,29 @@ validate_binary_leaf(spec: UserGrammarSpec, rname: Utf8String, id: GExprId, flag
             ),
           ),
         ),
-        bits -> if bits > 8 && !flags.has_endian {
-          #err(#missingEndianness(VerifyErrMissingEndian(rule: rname, scalar: scalar_type_as_str(sc))))
-        } else if bits < 8 && !flags.has_bitorder {
-          #err(#missingBitOrder(VerifyErrMissingBitOrder(rule: rname, bits:)))
-        } else {
-          needs_align = bits > 8 || bits == 8 && !flags.has_bitorder;
-          #ok((needs_align, bits))
+        bits -> {
+          width_err = match scalar_type_binary_bit_width(sc) {
+            #none -> #none,
+            native_bits -> {
+              is_float = match sc { #f32 -> true, #f64 -> true, _ -> false };
+              if is_float && bits != native_bits {
+                "floating-point binary scalar `with bits(n)` must match its native bit width"
+              } else if bits > native_bits {
+                "`with bits(n)` exceeds the scalar type's native bit width"
+              } else { #none }
+            },
+          };
+          match width_err {
+            #none -> if bits > BITS_PER_BYTE && !flags.has_endian {
+              #err(#missingEndianness(VerifyErrMissingEndian(rule: rname, scalar: scalar_type_as_str(sc))))
+            } else if bits mod BITS_PER_BYTE != 0 && !flags.has_bitorder {
+              #err(#missingBitOrder(VerifyErrMissingBitOrder(rule: rname, bits:)))
+            } else {
+              needs_align = bits >= BITS_PER_BYTE && !flags.has_bitorder;
+              #ok((needs_align, bits))
+            },
+            reason -> #err(#invalidFacet(VerifyErrInvalidFacet(rule: rname, reason:))),
+          }
         },
       }
     },

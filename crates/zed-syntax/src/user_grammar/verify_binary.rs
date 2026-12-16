@@ -10,7 +10,7 @@ use zed_intern::SymId;
 use super::error::GrammarVerifyError;
 use super::ir::{
     GExpr, GExprId, GrammarFacet, GrammarMode, RelationalConstraint, RepeatKind, RuleKind,
-    UserGrammarSpec,
+    ScalarType, UserGrammarSpec,
 };
 use super::verify::RuleIndex;
 pub(super) use super::verify_binary_width::check_invertibility;
@@ -293,6 +293,20 @@ fn validate_binary_leaf(
                     reason: "binary `int` scalar requires explicit `with bits(n)`",
                 });
             };
+            if let Some(native_bits) = sc.binary_bit_width() {
+                if matches!(sc, ScalarType::F32 | ScalarType::F64) && bits != native_bits {
+                    return Err(GrammarVerifyError::InvalidFacet {
+                        rule: rname.to_owned(),
+                        reason: "floating-point binary scalar `with bits(n)` must match its native bit width",
+                    });
+                }
+                if bits > native_bits {
+                    return Err(GrammarVerifyError::InvalidFacet {
+                        rule: rname.to_owned(),
+                        reason: "`with bits(n)` exceeds the scalar type's native bit width",
+                    });
+                }
+            }
             if bits > 8 && !flags.has_endian {
                 return Err(GrammarVerifyError::MissingEndianness {
                     rule: rname.to_owned(),

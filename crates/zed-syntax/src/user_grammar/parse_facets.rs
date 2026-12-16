@@ -111,12 +111,16 @@ impl SpecParser<'_> {
             }
             "tagged" => self.parse_tagged_args(span.start.0)?,
             "at" => {
+                const MAX_AT_BYTE_OFFSET: u64 = (i64::MAX as u64) / 8;
                 let n = self.parse_signed_int()?;
-                let off = u64::try_from(n).map_err(|_| GrammarParseError::InvalidFacet {
-                    facet: fname.clone(),
-                    offset: span.start.0,
-                    reason: "`at` offset must be non-negative",
-                })?;
+                let off = u64::try_from(n)
+                    .ok()
+                    .filter(|&o| o <= MAX_AT_BYTE_OFFSET)
+                    .ok_or_else(|| GrammarParseError::InvalidFacet {
+                        facet: fname.clone(),
+                        offset: span.start.0,
+                        reason: "`at` offset must be non-negative and within bit-offset range",
+                    })?;
                 GrammarFacet::At(off)
             }
             "terminated" => {
@@ -215,21 +219,36 @@ impl SpecParser<'_> {
             .strip_prefix("0x")
             .or_else(|| clean.strip_prefix("0X"))
         {
-            i64::from_str_radix(hex, 16)
+            u64::from_str_radix(hex, 16)
+        } else if let Some(oct) = clean
+            .strip_prefix("0o")
+            .or_else(|| clean.strip_prefix("0O"))
+        {
+            u64::from_str_radix(oct, 8)
         } else if let Some(bin) = clean
             .strip_prefix("0b")
             .or_else(|| clean.strip_prefix("0B"))
         {
-            i64::from_str_radix(bin, 2)
+            u64::from_str_radix(bin, 2)
         } else {
-            clean.parse::<i64>()
+            clean.parse::<u64>()
         };
-        let val = parsed.map_err(|_| GrammarParseError::InvalidFacet {
+        let overflow_err = || GrammarParseError::InvalidFacet {
             facet: "int".to_owned(),
             offset: tok.span.start.0,
             reason: "integer literal overflows i64",
-        })?;
-        Ok(if neg { val.wrapping_neg() } else { val })
+        };
+        let mag = parsed.map_err(|_| overflow_err())?;
+        const I64_MIN_MAG: u64 = (i64::MAX as u64) + 1;
+        let max_mag = if neg { I64_MIN_MAG } else { i64::MAX as u64 };
+        if mag > max_mag {
+            return Err(overflow_err());
+        }
+        Ok(if neg {
+            mag.wrapping_neg() as i64
+        } else {
+            mag as i64
+        })
     }
 
     pub(super) fn expr_contains_binary_marker(&self, root: GExprId) -> bool {

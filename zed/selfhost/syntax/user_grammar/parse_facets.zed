@@ -44,6 +44,8 @@ import syntax.user_grammar.parse_cursor.{
   sp_unexpected,
 };
 
+local MAX_AT_BYTE_OFFSET = 0x0FFF_FFFF_FFFF_FFFF;
+
 /// Parses an atomic grammar primary (string literal, `bytes(...)`, char class, scalar, or rule ref).
 ///
 /// Mirrors `SpecParser::parse_atomic_primary`.
@@ -225,9 +227,13 @@ local sp_parse_facet_body(p: SpecParser, fname: Utf8String, offset: int) -> (Spe
   },
   "tagged" -> sp_parse_tagged_args(p, offset),
   "at" -> match sp_parse_signed_int(p) {
-    (p1, n) -> if n >= 0 { (p1, #at(n)) } else {
+    (p1, n) -> if n >= 0 && n <= MAX_AT_BYTE_OFFSET { (p1, #at(n)) } else {
       #invalidFacet(
-        GrammarParseInvalidFacet(facet: fname, offset:, reason: "`at` offset must be non-negative"),
+        GrammarParseInvalidFacet(
+          facet: fname,
+          offset:,
+          reason: "`at` offset must be non-negative and within bit-offset range",
+        ),
       )
     },
     e -> e,
