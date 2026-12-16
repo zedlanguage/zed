@@ -292,7 +292,7 @@ const SELFHOST_CRATE_PROBES: &[(&str, &str)] = &[
     ),
     (
         "selfhost_resolve",
-        "import resolve.cycles_sort.{CycleEdge, sort_cycle_edges};\nimport resolve.model.{UnitId};\nimport span.types.{span_synthetic};\nmain() -> int { sp = span_synthetic(); s = sort_cycle_edges([CycleEdge(dst: UnitId(raw: 2), span: sp), CycleEdge(dst: UnitId(raw: 0), span: sp), CycleEdge(dst: UnitId(raw: 1), span: sp)], [\"a\", \"b\", \"c\"]); (s[0] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw * 100 + (s[2] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw }\n",
+        "import resolve.cycles_sort.{CycleEdge, sort_cycle_edges};\nimport resolve.model.{UnitId};\nimport span.types.{span_synthetic};\nmain() -> int { sp = span_synthetic(); s = sort_cycle_edges([CycleEdge(dst: UnitId(raw: 2), span: sp), CycleEdge(dst: UnitId(raw: 0), span: sp), CycleEdge(dst: UnitId(raw: 1), span: sp)], [[\"a\"], [\"b\"], [\"c\"]]); (s[0] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw * 100 + (s[2] else #outOfBounds -> CycleEdge(dst: UnitId(raw: 9), span: sp)).dst.raw }\n",
     ),
 ];
 
