@@ -315,6 +315,7 @@ rs_register_local(
   st2 = st1 with {
     locals = st1.locals.push(loc),
     local_by_def = st1.local_by_def.set(def_id.raw, idx),
+    local_by_rhs = st1.local_by_rhs.set(rhs_eid, idx),
     forced_stamp = st1.forced_stamp.push(0),
     visit_stamp = st1.visit_stamp.push(0),
   };

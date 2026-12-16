@@ -175,6 +175,8 @@ local tc_find_anchor(buf: [int], anc: [int], bkt: [int], s: int, e: int) -> int 
   }
 }
 
+local tc_set_i(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> [];
+
 local tc_rehash_anchors(buf: [int], anc: [int], new_cap: int) -> ([int], [int]) {
   cnt = anc.len() div ANC_STRIDE;
   lp = loop i {
@@ -186,8 +188,8 @@ local tc_rehash_anchors(buf: [int], anc: [int], new_cap: int) -> ([int], [int]) 
     l = tc_get(na, base + 1, 0);
     slot = bitAnd(tc_hash_slice(buf, o, o + l), new_cap - 1);
     head = tc_get(bkt, slot, -1);
-    bkt' = bkt.set(slot, i) else #outOfBounds -> bkt;
-    na' = na.set(base + 2, head) else #outOfBounds -> na;
+    bkt' = tc_set_i(bkt, slot, i);
+    na' = tc_set_i(na, base + 2, head);
   };
   (lp.na, lp.bkt)
 }
@@ -209,7 +211,7 @@ local tc_strip_hash_comment(buf: [int], s: int, e: int) -> int = loop {
   p' = if is_c { p } else if sq_pair { p + 2 } else { p + 1 };
 }.p;
 
-local tc_pop_i(xs: [int]) -> [int] = match xs.pop() { #empty -> xs, pair -> pair[0] };
+local tc_pop_i(xs: [int]) -> [int] = match xs.pop() { #empty -> [], pair -> pair[0] };
 
 local tc_cap_add(a: int, b: int, lim: int) -> int = if a + b > lim then lim else a + b;
 
@@ -314,17 +316,18 @@ local tc_pop_closed(anc: [int], act: [int], ind: int, is_dash: bool, pop_all: bo
       pw = tc_get(s, base + ACT_PEND, 0);
       ab = id * ANC_STRIDE;
       a1 = if id >= 0 && ab + ANC_OPEN < a.len() && pw > 0 {
-        a.set(ab + ANC_WEIGHT, tc_cap_add(tc_get(a, ab + ANC_WEIGHT, 1), pw, max_nodes + 1))
-          else #outOfBounds -> a
+        nw = tc_cap_add(tc_get(a, ab + ANC_WEIGHT, 1), pw, max_nodes + 1);
+        tc_set_i(a, ab + ANC_WEIGHT, nw)
       } else { a };
       oc = tc_get(a1, ab + ANC_OPEN, 0) - 1;
       a' = if id >= 0 && ab + ANC_OPEN < a1.len() {
-        a1.set(ab + ANC_OPEN, if oc > 0 then oc else 0) else #outOfBounds -> a1
+        tc_set_i(a1, ab + ANC_OPEN, if oc > 0 then oc else 0)
       } else { a1 };
       s1 = tc_pop_i(tc_pop_i(tc_pop_i(tc_pop_i(s))));
       s' = if s1.len() >= ACT_STRIDE && pw > 0 {
         pi = s1.len() - 1;
-        s1.set(pi, tc_cap_add(tc_get(s1, pi, 0), pw, max_nodes + 1)) else #outOfBounds -> s1
+        np = tc_cap_add(tc_get(s1, pi, 0), pw, max_nodes + 1);
+        tc_set_i(s1, pi, np)
       } else { s1 };
     };
     (lp.a, lp.s)
@@ -356,7 +359,8 @@ local tc_commit_anchor(
 ) -> ([int], [int], [int]) {
   act1 = if p_act.len() >= ACT_STRIDE {
     pi = p_act.len() - 1;
-    p_act.set(pi, tc_cap_add(tc_get(p_act, pi, 0), sc.lw, max_nodes + 1)) else #outOfBounds -> p_act
+    np = tc_cap_add(tc_get(p_act, pi, 0), sc.lw, max_nodes + 1);
+    tc_set_i(p_act, pi, np)
   } else { p_act };
   has_def = sc.def_s >= 0 && sc.def_e > sc.def_s;
   if !has_def { (p_anc, bkt, act1) } else {
@@ -365,14 +369,17 @@ local tc_commit_anchor(
     new_id = if existing >= 0 then existing else p_anc.len() div ANC_STRIDE;
     upd = if existing >= 0 {
       ab = existing * ANC_STRIDE;
-      a1 = p_anc.set(ab + ANC_WEIGHT, cap_lw) else #outOfBounds -> p_anc;
-      a2 = a1.set(ab + ANC_OPEN, tc_get(a1, ab + ANC_OPEN, 0) + 1) else #outOfBounds -> a1;
+      a1 = tc_set_i(p_anc, ab + ANC_WEIGHT, cap_lw);
+      oc = tc_get(a1, ab + ANC_OPEN, 0) + 1;
+      a2 = tc_set_i(a1, ab + ANC_OPEN, oc);
       (a2, bkt)
     } else {
-      slot = bitAnd(tc_hash_slice(buf, sc.def_s, sc.def_e), bkt.len() - 1);
-      a1 = p_anc.push(sc.def_s).push(sc.def_e - sc.def_s).push(tc_get(bkt, slot, -1)).push(cap_lw).push(1);
-      if (new_id + 1) * 2 >= bkt.len() { tc_rehash_anchors(buf, a1, bkt.len() * 2) } else {
-        (a1, bkt.set(slot, new_id) else #outOfBounds -> bkt)
+      bcap = bkt.len();
+      slot = bitAnd(tc_hash_slice(buf, sc.def_s, sc.def_e), bcap - 1);
+      head = tc_get(bkt, slot, -1);
+      a1 = p_anc.push(sc.def_s).push(sc.def_e - sc.def_s).push(head).push(cap_lw).push(1);
+      if (new_id + 1) * 2 > bcap { tc_rehash_anchors(buf, a1, bcap * 2) } else {
+        (a1, tc_set_i(bkt, slot, new_id))
       }
     };
     act2 = act1.push(new_id).push(ind).push(if is_dash then 0 else 1).push(0);

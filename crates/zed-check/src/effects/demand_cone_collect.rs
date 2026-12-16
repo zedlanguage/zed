@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_span::Span;
@@ -13,7 +13,8 @@ use zed_syntax::ast::{Annot, AstArena, BindTarget, Decl, DeclId, Expr, ExprId, S
 use super::EffectTable;
 use super::demand_cone::{DStep, RegionChecker};
 use super::demand_cone_state::{
-    ChainState, ExprCone, FinishBindStep, FinishPushStep, ParHit, extract_after_local_targets,
+    ChainState, ExprCone, FinishBindStep, FinishPushStep, ParHit, RegionState,
+    extract_after_local_targets,
 };
 use super::direct::is_primed_loop_push;
 use super::par_bool_diag::EffectSiteKind;
@@ -27,7 +28,7 @@ pub(super) fn collect_direct_local_deps(
     resolved: &ResolvedUnit,
     interner: &Interner,
     effects: &EffectTable,
-    local_by_def: &FastHashMap<DefId, u32>,
+    state: &RegionState,
     rhs_eid: ExprId,
     out: &mut Vec<u32>,
 ) {
@@ -38,6 +39,14 @@ pub(super) fn collect_direct_local_deps(
         if effects.is_branch_dead(eid) {
             continue;
         }
+        if eid != rhs_eid
+            && let Some(&lidx) = state.local_by_rhs.get(&eid)
+        {
+            if seen.insert(lidx) {
+                out.push(lidx);
+            }
+            continue;
+        }
         let Some(expr) = ast.expr(eid) else {
             continue;
         };
@@ -46,7 +55,7 @@ pub(super) fn collect_direct_local_deps(
         }
         if let Expr::Name(_) = expr
             && let Some(Resolution::Single(def_id)) = resolved.expr_resolution(eid)
-            && let Some(&lidx) = local_by_def.get(def_id)
+            && let Some(&lidx) = state.local_by_def.get(def_id)
         {
             if seen.insert(lidx) {
                 out.push(lidx);
@@ -59,7 +68,7 @@ pub(super) fn collect_direct_local_deps(
         } = expr
         {
             let mut at = Vec::new();
-            extract_after_local_targets(resolved, interner, annots, local_by_def, &mut at);
+            extract_after_local_targets(resolved, interner, annots, &state.local_by_def, &mut at);
             for lidx in at {
                 if seen.insert(lidx) {
                     out.push(lidx);
@@ -390,7 +399,7 @@ impl RegionChecker<'_> {
             self.resolved,
             self.interner,
             &self.env.effects,
-            &self.state.local_by_def,
+            &self.state,
             rhs_eid,
             &mut deps,
         );

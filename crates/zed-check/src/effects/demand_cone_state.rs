@@ -137,6 +137,7 @@ pub(super) struct RegionState {
     chain_parent_site: Vec<Option<SiteId>>,
     pub(super) locals: Vec<LocalBindSummary>,
     pub(super) local_by_def: FastHashMap<DefId, u32>,
+    pub(super) local_by_rhs: FastHashMap<ExprId, u32>,
     pub(super) dk_hits: Vec<DistinctKeyHit>,
     pub(super) forced_stamp: Vec<u32>,
     pub(super) visit_stamp: Vec<u32>,
@@ -332,6 +333,7 @@ impl RegionState {
             deps,
         });
         self.local_by_def.insert(def_id, idx);
+        self.local_by_rhs.insert(rhs_eid, idx);
         self.forced_stamp.push(0);
         self.visit_stamp.push(0);
         idx

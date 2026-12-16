@@ -7,6 +7,8 @@ import check.effects.dead_types.{dead_is_branch_dead};
 
 import check.effects.demand_cone_state.{extract_after_local_targets};
 
+import check.effects.demand_cone_types.{RegionState};
+
 import check.effects.types.{EffectTable};
 
 import check.effects.walk.{push_non_block_children, push_stmt_body_exprs};
@@ -62,7 +64,7 @@ push_live_children_with_via(expr: Expr, via_local: int | #none, stack: [(ExprId,
 /// - [resolved]: Unit `ResolvedView`.
 /// - [interner]: Shared `StringInterner`.
 /// - [effects]: Unit `EffectTable`.
-/// - [local_by_def]: Active `DefId.raw -> local_idx` map.
+/// - [state]: Active `RegionState` holding `local_by_def` and `local_by_rhs`.
 /// - [rhs_eid]: Binding RHS expression.
 /// - [seed]: Initial local indices (e.g. declaration `@after` targets).
 ///
@@ -73,7 +75,7 @@ collect_direct_local_deps(
   resolved: ResolvedView,
   interner: StringInterner,
   effects: EffectTable,
-  local_by_def: Map(int, int),
+  state: RegionState,
   rhs_eid: ExprId,
   seed: [int],
 ) -> [int] {
@@ -89,8 +91,14 @@ collect_direct_local_deps(
     initial seen = init_seen;
     while stack.len > 0;
     (srest, eid) = stack.pop() else #empty -> (ee, 0);
+    memo_hit: int | #notFound = if eid != rhs_eid { state.local_by_rhs.get(eid) } else { #notFound };
     if dead_is_branch_dead(effects.dead_branches, eid) {
       stack' = srest;
+    } else if memo_hit is int {
+      stack' = srest;
+      (seen', out') = if !seen.contains(memo_hit) { (seen.insert(memo_hit), out.push(memo_hit)) } else {
+        (seen, out)
+      };
     } else {
       match arena_expr(ast, eid) {
         #none -> {
@@ -102,7 +110,7 @@ collect_direct_local_deps(
         #name(_) -> {
           stack' = srest;
           (seen', out') = match rv_expr_resolution(resolved, eid) {
-            #resSingle(def_id) -> match local_by_def.get(def_id.raw) {
+            #resSingle(def_id) -> match state.local_by_def.get(def_id.raw) {
               #notFound -> (seen, out),
               lidx -> if !seen.contains(lidx) { (seen.insert(lidx), out.push(lidx)) } else { (seen, out) },
             },
@@ -110,7 +118,7 @@ collect_direct_local_deps(
           };
         },
         #annotated(an) -> {
-          at = extract_after_local_targets(resolved, interner, an.annots, local_by_def);
+          at = extract_after_local_targets(resolved, interner, an.annots, state.local_by_def);
           sub = loop j {
             initial .oo = out;
             initial .ss = seen;

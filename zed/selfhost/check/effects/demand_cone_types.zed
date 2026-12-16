@@ -255,6 +255,7 @@ struct LocalBindSummary { name: SymId, rhs_eid: ExprId, rhs_span: Span, cone: Ex
 /// - [chain_parent_site]: Optional parent `SiteId` from which each chain forked.
 /// - [locals]: Registered [LocalBindSummary] records.
 /// - [local_by_def]: Map `DefId.raw -> local_idx`.
+/// - [local_by_rhs]: Map `ExprId -> local_idx` for O(1) inner-binding dep memoization.
 /// - [dk_hits]: Flat arena of [DistinctKeyHit] records.
 /// - [forced_stamp]: Stamp array marking `@after`-forced locals.
 /// - [visit_stamp]: Stamp array preventing duplicate DFS visits.
@@ -265,6 +266,7 @@ struct RegionState {
   chain_parent_site: [SiteId | #none],
   locals: [LocalBindSummary],
   local_by_def: Map(int, int),
+  local_by_rhs: Map(int, int),
   dk_hits: [DistinctKeyHit],
   forced_stamp: [int],
   visit_stamp: [int],
@@ -281,6 +283,7 @@ region_state_new() -> RegionState = RegionState(
   chain_parent_site: [],
   locals: [],
   local_by_def: Map(),
+  local_by_rhs: Map(),
   dk_hits: [],
   forced_stamp: [],
   visit_stamp: [],

@@ -293,7 +293,7 @@ rc_finish_bind_stmt(rc: RegionChecker, data: FinishBindStep, vals: [ExprCone]) -
       rc.resolved,
       rc.interner,
       rc.effects,
-      rc.state.local_by_def,
+      rc.state,
       data.rhs_eid,
       data.after_targets,
     );
