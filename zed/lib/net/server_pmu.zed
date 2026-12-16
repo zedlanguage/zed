@@ -1,0 +1,185 @@
+//! Live hardware-PMU `1x -> 8x` scaling benchmark and fail-closed negative-control harness for the pure-Zed
+//! sharded web server engine (`zed/lib/net/server_pmu.zed`, granted `port(Pmu)`).
+
+import net.http_types.{http_str_bytes};
+
+import net.router.{Router, router_add};
+
+import net.server.{server_accept, server_close, server_drain_write, server_feed_bytes, server_new};
+
+import net.server_conn.{ServerConfig, server_config_default};
+
+import net.server_shard.{ServerShard, WebServer};
+
+/// Scaling verdict for a `1x -> 8x` hardware-PMU measurement.
+type PmuVerdict = #passPreferred
+  | #passHardCap
+  | #zeroWork
+  | #workLimitExceeded
+  | #bytesLimitExceeded
+  | #sublinearLimitExceeded;
+
+/// Named PMU benchmark constants grouped in a total atom-keyed map.
+PMU_K = {
+  #zero -> 0,
+  #one -> 1,
+  #two -> 2,
+  #four -> 4,
+  #nSmall -> 16,
+  #nLarge -> 128,
+  #quadSmall -> 32,
+  #quadLarge -> 256,
+  #prefNum -> 90,
+  #hardNum -> 105,
+  #o1Num -> 15,
+  #den -> 10,
+  #drainAll -> 4096,
+  #t0 -> 1000,
+  #handlerId -> 11,
+  #errNoPmu -> -1,
+  #errRegress -> -2,
+  #errNegCtrl -> -3,
+  #passCode -> 4,
+};
+
+/// Evaluates linear `1x -> 8x` `(work, bytes)` ratios using exact integer cross-multiplication.
+///
+/// ## Params
+/// - [ws]: Retired instructions at `1x`.
+/// - [wl]: Retired instructions at `8x`.
+/// - [bs]: Heap bytes allocated at `1x`.
+/// - [bl]: Heap bytes allocated at `8x`.
+///
+/// ## Returns
+/// `#passPreferred` (`<= 9.0x`), `#passHardCap` (`< 10.5x`), or a failing [PmuVerdict].
+pmu_eval_linear(ws: int, wl: int, bs: int, bl: int) -> PmuVerdict = if ws <= PMU_K[#zero]
+  || wl <= PMU_K[#zero] { #zeroWork } else if bs <= PMU_K[#zero] && bl > PMU_K[#zero]
+  || bs > PMU_K[#zero] && bl * PMU_K[#den] >= bs * PMU_K[#hardNum] { #bytesLimitExceeded } else if wl
+  * PMU_K[#den]
+  >= ws * PMU_K[#hardNum] { #workLimitExceeded } else if wl * PMU_K[#den] <= ws * PMU_K[#prefNum]
+  && (bs <= PMU_K[#zero] || bl * PMU_K[#den] <= bs * PMU_K[#prefNum]) { #passPreferred } else {
+  #passHardCap
+};
+
+/// Evaluates an `O(1)` invariant (`<= 1.5x` ceiling) from [small] to [large].
+///
+/// ## Params
+/// - [small]: Metric value at `1x`.
+/// - [large]: Metric value at `8x`.
+///
+/// ## Returns
+/// `#passPreferred` when `large <= 1.5 * small`, else `#sublinearLimitExceeded`.
+pmu_eval_o1(small: int, large: int) -> PmuVerdict = if small <= PMU_K[#zero] {
+  if large == PMU_K[#zero] then #passPreferred else #sublinearLimitExceeded
+} else if large * PMU_K[#den] <= small * PMU_K[#o1Num] { #passPreferred } else { #sublinearLimitExceeded };
+
+/// Clamped non-negative byte delta `after - before`.
+local byte_diff(before: int, after: int) -> int {
+  d = after - before;
+  if d < PMU_K[#zero] then PMU_K[#zero] else d
+}
+
+/// Runs [n] sharded connections (accept -> 2-request HTTP/1.1 pipeline -> drain -> close) on [srv0].
+local run_sharded_conns(srv0: WebServer, req_wire: [int], n: int) -> WebServer = loop i {
+  initial .s = srv0;
+  while i < n;
+  cid = i + PMU_K[#one];
+  a = server_accept(s, cid, PMU_K[#t0]);
+  f = server_feed_bytes(a.server, cid, req_wire, PMU_K[#t0]);
+  d = server_drain_write(f.server, cid, PMU_K[#drainAll]);
+  cl = server_close(d.server, cid);
+  s' = cl.server;
+}.s;
+
+/// Runs [n] sequential accept/request/drain/close cycles on a single shard to prove `O(1)` slot reuse.
+local run_steady_reuse(srv0: WebServer, req_wire: [int], n: int) -> WebServer = loop i {
+  initial .s = srv0;
+  while i < n;
+  cid = i * PMU_K[#four];
+  a = server_accept(s, cid, PMU_K[#t0]);
+  f = server_feed_bytes(a.server, cid, req_wire, PMU_K[#t0]);
+  d = server_drain_write(f.server, cid, PMU_K[#drainAll]);
+  cl = server_close(d.server, cid);
+  s' = cl.server;
+}.s;
+
+/// Deliberately superlinear `O(n^2)` workload used as a live fail-closed PMU negative control.
+local quad_neg_control(n: int) -> int = loop i {
+  initial .acc = PMU_K[#zero];
+  while i < n;
+  inner = loop j {
+    initial .sub = PMU_K[#zero];
+    while j < n;
+    sub' = sub + (i + j) mod PMU_K[#handlerId];
+  }.sub;
+  acc' = acc + inner;
+}.acc;
+
+/// Verifies every fail-closed verdict branch can fire on boundary inputs.
+local check_verdict_boundaries() -> bool = pmu_eval_linear(
+  PMU_K[#zero],
+  PMU_K[#nSmall],
+  PMU_K[#zero],
+  PMU_K[#zero],
+)
+  == #zeroWork
+  && pmu_eval_linear(PMU_K[#den], PMU_K[#hardNum], PMU_K[#den], PMU_K[#prefNum]) == #workLimitExceeded
+  && pmu_eval_linear(PMU_K[#den], PMU_K[#prefNum], PMU_K[#den], PMU_K[#hardNum]) == #bytesLimitExceeded
+  && pmu_eval_o1(PMU_K[#den], PMU_K[#nSmall]) == #sublinearLimitExceeded
+  && pmu_eval_o1(PMU_K[#one], PMU_K[#one]) == #passPreferred;
+
+/// Live `port(Pmu)` harness: pre-builds server/wire outside measured windows, measures `1x -> 8x` sharded
+/// throughput + steady-state `O(1)` slot reuse + live `O(n^2)` negative control.
+main() -> int {
+  cfg_sh = server_config_default() with { shard_count = PMU_K[#four] };
+  cfg_1 = server_config_default() with { shard_count = PMU_K[#one] };
+  rt = router_add(Router(), 0, "/hello", PMU_K[#handlerId]);
+  srv_sh = server_new(cfg_sh, rt, []);
+  srv_1 = server_new(cfg_1, rt, []);
+  req_wire = http_str_bytes("GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n");
+  h = pmu_open() else #pmuUnavailable -> PMU_K[#errNoPmu];
+  if h < PMU_K[#zero] { PMU_K[#errNoPmu] } else {
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b0 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    s_sh1 = run_sharded_conns(srv_sh, req_wire, PMU_K[#nSmall]);
+    b1 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    w_sh1 = pmu_stop_read(h) else #pmuUnavailable -> PMU_K[#zero], #pmuMultiplexed -> PMU_K[#zero];
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b2 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    s_sh8 = run_sharded_conns(srv_sh, req_wire, PMU_K[#nLarge]);
+    b3 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    w_sh8 = pmu_stop_read(h) else #pmuUnavailable -> PMU_K[#zero], #pmuMultiplexed -> PMU_K[#zero];
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b4 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    s_r1 = run_steady_reuse(srv_1, req_wire, PMU_K[#nSmall]);
+    b5 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    w_r1 = pmu_stop_read(h) else #pmuUnavailable -> PMU_K[#zero], #pmuMultiplexed -> PMU_K[#zero];
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    b6 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    s_r8 = run_steady_reuse(srv_1, req_wire, PMU_K[#nLarge]);
+    b7 = heap_alloc_bytes() else #pmuUnavailable -> PMU_K[#zero];
+    w_r8 = pmu_stop_read(h) else #pmuUnavailable -> PMU_K[#zero], #pmuMultiplexed -> PMU_K[#zero];
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    q1 = quad_neg_control(PMU_K[#quadSmall]);
+    w_q1 = pmu_stop_read(h) else #pmuUnavailable -> PMU_K[#zero], #pmuMultiplexed -> PMU_K[#zero];
+    _ = pmu_start(h) else #pmuUnavailable -> ();
+    q8 = quad_neg_control(PMU_K[#quadLarge]);
+    w_q8 = pmu_stop_read(h) else #pmuUnavailable -> PMU_K[#zero], #pmuMultiplexed -> PMU_K[#zero];
+    _ = pmu_close(h) else #pmuUnavailable -> ();
+    v_sh = pmu_eval_linear(w_sh1, w_sh8, byte_diff(b0, b1), byte_diff(b2, b3));
+    v_re = pmu_eval_linear(w_r1, w_r8, byte_diff(b4, b5), byte_diff(b6, b7));
+    sh1_slots = (s_r1.shards[PMU_K[#zero]] else #outOfBounds -> ServerShard()).conns.len;
+    sh8_slots = (s_r8.shards[PMU_K[#zero]] else #outOfBounds -> ServerShard()).conns.len;
+    v_slot = pmu_eval_o1(sh1_slots, sh8_slots);
+    v_neg = pmu_eval_linear(w_q1, w_q8, PMU_K[#zero], PMU_K[#zero]);
+    pos_ok = v_sh == #passPreferred
+      && v_re == #passPreferred
+      && v_slot == #passPreferred
+      && s_sh1.total_reqs_served == PMU_K[#nSmall] * PMU_K[#two]
+      && s_sh8.total_reqs_served == PMU_K[#nLarge] * PMU_K[#two]
+      && s_r8.total_open_conns == PMU_K[#zero]
+      && s_r8.total_buffered_bytes == PMU_K[#zero];
+    neg_ok = v_neg == #workLimitExceeded && q8 > q1 && check_verdict_boundaries();
+    if !neg_ok { PMU_K[#errNegCtrl] } else if !pos_ok { PMU_K[#errRegress] } else { PMU_K[#passCode] }
+  }
+}

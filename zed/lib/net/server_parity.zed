@@ -1,0 +1,88 @@
+//! Standalone `< 1 MB` stripped-AOT 4-way differential parity harness for the pure-Zed web server engine
+//! exercising HTTP/1.1 pipelining, `#keyed(conn_id)` sharding, two-tier hysteresis backpressure, and confined
+//! static/ETag/gzip dispatch (`zed/lib/net/server_parity.zed`, `PortCaps = []`).
+
+import net.http1.{http1_parse_pipeline, http1_serialize_response};
+
+import net.http_types.{HttpRequestView, http_append_bytes, http_str_bytes};
+
+import net.router.{Router, StaticEntry, router_add, static_etag};
+
+import net.server_conn.{
+  HTTP_CODE,
+  conn_buffered_bytes,
+  conn_dispatch_http1_req,
+  conn_error_wire,
+  conn_eval_backpressure,
+  conn_http_limits,
+  conn_new,
+  conn_reset_buf,
+  server_config_default,
+  server_shard_for_conn,
+};
+
+/// Named parity harness constants grouped in a total atom-keyed map.
+PAR_K = {
+  #zero -> 0,
+  #one -> 1,
+  #two -> 2,
+  #three -> 3,
+  #four -> 4,
+  #seven -> 7,
+  #handler -> 11,
+  #lowWater -> 40,
+  #highWater -> 120,
+  #maxConn -> 512,
+  #midBuf -> 80,
+  #t0 -> 1000,
+};
+
+/// Exercises sharding, pipelined HTTP/1.1 dispatch, hysteresis backpressure, and static ETag/gzip, returning
+/// `5` when every invariant holds across `--interp`, `--opt off`, `--opt release`, and AOT ELF.
+main() -> int {
+  cfg = server_config_default() with {
+    shard_count = PAR_K[#four],
+    low_water = PAR_K[#lowWater],
+    high_water = PAR_K[#highWater],
+    max_conn_bytes = PAR_K[#maxConn],
+  };
+  rt = router_add(Router(), 0, "/hello", PAR_K[#handler]);
+  body = http_str_bytes("zed server parity static payload repeated repeated repeated repeated!");
+  files = [
+    StaticEntry(
+      path: http_str_bytes("/app.txt"),
+      content_type: http_str_bytes("text/plain"),
+      body:,
+      etag: static_etag(body),
+    ),
+  ];
+  sid = server_shard_for_conn(PAR_K[#seven], cfg.shard_count);
+  c0 = conn_new(PAR_K[#seven], sid, PAR_K[#t0]);
+  pipe = http_append_bytes(
+    http_str_bytes("GET /hello HTTP/1.1\r\nHost: x\r\n\r\n"),
+    http_str_bytes("GET /static/app.txt HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n"),
+  );
+  reqs: [HttpRequestView] = http1_parse_pipeline(pipe, conn_http_limits(cfg))
+    else #badRequest -> [], #payloadTooLarge -> [], #headersTooLarge -> [], #incomplete -> [];
+  wire = loop i {
+    initial .out: [int] = [];
+    while i < reqs.len;
+    r = reqs[i] else #outOfBounds -> HttpRequestView();
+    resp = conn_dispatch_http1_req(pipe, r, rt, files, cfg, true);
+    ser = http1_serialize_response(resp, false) else #badRequest -> [];
+    out' = http_append_bytes(out, ser);
+  }.out;
+  c1 = c0 with { write_buf = wire };
+  bp_hi = conn_eval_backpressure(c1.bp, conn_buffered_bytes(c1), cfg);
+  bp_mid = conn_eval_backpressure(bp_hi, PAR_K[#midBuf], cfg);
+  c2 = c1 with { write_buf = conn_reset_buf(c1.write_buf) };
+  bp_lo = conn_eval_backpressure(bp_mid, conn_buffered_bytes(c2), cfg);
+  bp_over = conn_eval_backpressure(bp_lo, PAR_K[#t0], cfg);
+  err_413 = conn_error_wire(HTTP_CODE[#payloadTooLarge], false);
+  ok1 = if sid == PAR_K[#three] then PAR_K[#one] else PAR_K[#zero];
+  ok2 = if reqs.len == PAR_K[#two] && wire.len >= PAR_K[#highWater] then PAR_K[#one] else PAR_K[#zero];
+  ok3 = if bp_hi == #paused && bp_mid == #paused then PAR_K[#one] else PAR_K[#zero];
+  ok4 = if bp_lo == #flowing && bp_over == #overLimit then PAR_K[#one] else PAR_K[#zero];
+  ok5 = if err_413.len > PAR_K[#zero] then PAR_K[#one] else PAR_K[#zero];
+  ok1 + ok2 + ok3 + ok4 + ok5
+}

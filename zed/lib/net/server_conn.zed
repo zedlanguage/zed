@@ -1,0 +1,407 @@
+//! Connection lifecycle state machine, two-tier hysteresis backpressure, and HTTP/1.1 router/static/upload
+//! dispatch helpers for the pure-Zed live web server engine (`zed/lib/net/server_conn.zed`, `PortCaps = []`).
+
+import net.http1.{http1_find_header, http1_request_body, http1_serialize_response};
+
+import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart, http1_stream_upload_stats};
+
+import net.http2.{H2Conn, h2_conn_new};
+
+import net.http_types.{
+  ByteSpan,
+  HttpHeader,
+  HttpLimits,
+  HttpRequestView,
+  HttpResponse,
+  http_append_str,
+  http_append_uint,
+  http_bytes_starts_with,
+  http_str_bytes,
+};
+
+import net.router.{Router, StaticEntry, http_compress_response, router_match, router_method_id, static_serve};
+
+import net.websocket.{WsDelivery, WsRoom};
+
+/// Default server configuration constants grouped in a total atom-keyed constant map.
+SRV_CFG = {
+  #shards -> 4,
+  #highWater -> 16384,
+  #lowWater -> 4096,
+  #maxConnBytes -> 65536,
+  #maxGlobalBytes -> 1048576,
+  #maxOpenConns -> 1024,
+  #maxReqLine -> 8192,
+  #maxHeaders -> 64,
+  #maxHeaderBytes -> 16384,
+  #maxBodyBytes -> 262144,
+  #maxPipeline -> 16,
+  #maxKeepAlive -> 100,
+  #maxUploadParts -> 16,
+  #headerTimeoutMs -> 5000,
+  #idleTimeoutMs -> 30000,
+  #maxGrpcMsg -> 65536,
+  #maxWsPayload -> 65536,
+};
+
+/// Standard HTTP status codes used by the server engine.
+HTTP_CODE = {
+  #ok -> 200,
+  #badRequest -> 400,
+  #forbidden -> 403,
+  #notFound -> 404,
+  #methodNotAllowed -> 405,
+  #requestTimeout -> 408,
+  #payloadTooLarge -> 413,
+  #headersTooLarge -> 431,
+  #serviceUnavailable -> 503,
+};
+
+/// Protocol wire and handler-id constants shared across server modules.
+WIRE_K = {
+  #h2PrefaceLen -> 24,
+  #wsOpText -> 1,
+  #wsOpBinary -> 2,
+  #wsOpClose -> 8,
+  #wsOpPing -> 9,
+  #wsOpPong -> 10,
+  #wsCloseNormal -> 1000,
+  #negOne -> -1,
+  #zero -> 0,
+  #one -> 1,
+  #staticPrefixLen -> 8,
+  #uploadHandlerId -> 9001,
+  #echoHandlerId -> 9002,
+};
+
+/// Connection lifecycle state machine for a single sharded socket.
+type ConnState = #accepting | #reading | #writing | #keepAlive | #upgradedWs | #draining | #closed;
+
+/// Active wire protocol negotiated for a connection.
+type ProtoMode = #unknown | #http1 | #http2 | #websocket;
+
+/// Two-tier hysteresis backpressure state (`#flowing` <-> `#paused` -> `#overLimit`).
+type BackpressureState = #flowing | #paused | #overLimit;
+
+/// Fail-closed server status atoms returned from reactor steps.
+type ServerStatus = #ok | #paused | #rejected408 | #rejected413 | #rejected431 | #rejected503 | #closed;
+
+/// Deterministic mock-transport reactor event targeting `#keyed(conn_id)`.
+type ShardEvent = #onAccept(int)
+  | #onReadable(int, [int])
+  | #onWritable(int, int)
+  | #onTick(int)
+  | #onClose(int);
+
+/// Server-wide resource, sharding, backpressure, and DoS hardening configuration.
+///
+/// ## Fields
+/// - [shard_count]: Number of per-core shards (`>= 1`).
+/// - [high_water]: Per-connection buffered byte threshold that triggers `#paused`.
+/// - [low_water]: Per-connection buffered byte threshold that resumes `#flowing`.
+/// - [max_conn_bytes]: Hard per-connection buffer cap (fail-closed `#413`).
+/// - [max_global_bytes]: Hard global buffer cap across all shards (fail-closed `#503`).
+/// - [max_open_conns]: Maximum simultaneous open connections (fail-closed `#503`).
+/// - [max_header_bytes]: Maximum HTTP/1.1 header section size (fail-closed `#431`).
+/// - [max_body_bytes]: Maximum HTTP request body size (fail-closed `#413`).
+/// - [max_pipeline_depth]: Maximum pipelined HTTP/1.1 requests per read burst.
+/// - [max_keepalive_reqs]: Maximum requests served on a single keep-alive connection.
+/// - [max_upload_parts]: Maximum multipart/form-data parts per upload request.
+/// - [header_timeout_ms]: Slowloris timeout before complete headers arrive (fail-closed `#408`).
+/// - [idle_timeout_ms]: Idle keep-alive timeout before closing the connection.
+/// - [enable_compression]: Enables streaming gzip/deflate negotiation via `Accept-Encoding`.
+struct ServerConfig {
+  shard_count: int = SRV_CFG[#shards],
+  high_water: int = SRV_CFG[#highWater],
+  low_water: int = SRV_CFG[#lowWater],
+  max_conn_bytes: int = SRV_CFG[#maxConnBytes],
+  max_global_bytes: int = SRV_CFG[#maxGlobalBytes],
+  max_open_conns: int = SRV_CFG[#maxOpenConns],
+  max_header_bytes: int = SRV_CFG[#maxHeaderBytes],
+  max_body_bytes: int = SRV_CFG[#maxBodyBytes],
+  max_pipeline_depth: int = SRV_CFG[#maxPipeline],
+  max_keepalive_reqs: int = SRV_CFG[#maxKeepAlive],
+  max_upload_parts: int = SRV_CFG[#maxUploadParts],
+  header_timeout_ms: int = SRV_CFG[#headerTimeoutMs],
+  idle_timeout_ms: int = SRV_CFG[#idleTimeoutMs],
+  enable_compression: bool = true,
+}
+
+/// Per-connection state stored inside a shard's `#keyed(conn_id)` table.
+///
+/// ## Fields
+/// - [conn_id]: Unique connection identifier.
+/// - [shard_id]: Owning shard index (`conn_id mod shard_count`).
+/// - [state]: Current lifecycle state.
+/// - [proto]: Negotiated protocol mode.
+/// - [bp]: Current two-tier backpressure state.
+/// - [read_buf]: Inbound unread octet buffer.
+/// - [write_buf]: Outbound pending wire octet buffer.
+/// - [write_off]: Consumed cursor offset into [write_buf] for `O(1)` draining.
+/// - [reqs_served]: Number of completed requests on this connection.
+/// - [created_ms]: Monotonic timestamp when the connection was accepted.
+/// - [last_active_ms]: Monotonic timestamp of the most recent I/O activity.
+/// - [headers_done]: Whether initial request headers completed (used for slowloris detection).
+/// - [h2]: Stateful HTTP/2 connection context (active when `proto == #http2`).
+struct ServerConn {
+  conn_id: int = WIRE_K[#zero],
+  shard_id: int = WIRE_K[#zero],
+  state: ConnState = #accepting,
+  proto: ProtoMode = #unknown,
+  bp: BackpressureState = #flowing,
+  read_buf: [int] = [],
+  write_buf: [int] = [],
+  write_off: int = WIRE_K[#zero],
+  reqs_served: int = WIRE_K[#zero],
+  created_ms: int = WIRE_K[#zero],
+  last_active_ms: int = WIRE_K[#zero],
+  headers_done: bool = false,
+  h2: H2Conn = H2Conn(),
+}
+
+/// Result of processing one inbound wire burst on a single connection.
+///
+/// ## Fields
+/// - [conn]: Updated connection state.
+/// - [ws_room]: Updated WebSocket room state.
+/// - [out_wire]: Wire bytes produced during this step (also buffered on [conn]).
+/// - [ws_deliveries]: Broadcast deliveries emitted by WebSocket room fan-out.
+/// - [reqs_delta]: Number of requests completed in this step.
+/// - [status]: Fail-closed status outcome.
+struct ConnDispatchOut {
+  conn: ServerConn = ServerConn(),
+  ws_room: WsRoom = WsRoom(),
+  out_wire: [int] = [],
+  ws_deliveries: [WsDelivery] = [],
+  reqs_delta: int = WIRE_K[#zero],
+  status: ServerStatus = #ok,
+}
+
+/// Returns the default hardened [ServerConfig].
+///
+/// ## Returns
+/// Default server configuration with two-tier hysteresis and DoS caps.
+server_config_default() -> ServerConfig = ServerConfig();
+
+/// Maps [conn_id] deterministically onto a shard in `0..<shard_count` (`#keyed(conn_id)`).
+///
+/// ## Params
+/// - [conn_id]: Connection identifier.
+/// - [shard_count]: Positive shard count.
+///
+/// ## Returns
+/// Shard index in `0..<max(1, shard_count)`.
+server_shard_for_conn(conn_id: int, shard_count: int) -> int {
+  n = if shard_count <= WIRE_K[#zero] then WIRE_K[#one] else shard_count;
+  raw = conn_id mod n else #divByZero -> WIRE_K[#zero];
+  if raw < WIRE_K[#zero] then raw + n else raw
+}
+
+/// Allocates a fresh [ServerConn] in `#accepting` state at [now_ms].
+///
+/// ## Params
+/// - [conn_id]: Unique connection identifier.
+/// - [shard_id]: Assigned shard index.
+/// - [now_ms]: Monotonic accept timestamp in milliseconds.
+///
+/// ## Returns
+/// Initialized connection with empty buffers and default HTTP/2 context.
+conn_new(conn_id: int, shard_id: int, now_ms: int) -> ServerConn = ServerConn(
+  conn_id:,
+  shard_id:,
+  state: #accepting,
+  proto: #unknown,
+  bp: #flowing,
+  created_ms: now_ms,
+  last_active_ms: now_ms,
+  h2: h2_conn_new(),
+);
+
+/// Computes total pending read and unread-write bytes buffered on [c].
+///
+/// ## Params
+/// - [c]: Connection to inspect.
+///
+/// ## Returns
+/// Non-negative buffered byte count.
+conn_buffered_bytes(c: ServerConn) -> int {
+  rem_w = c.write_buf.len - c.write_off;
+  w = if rem_w < WIRE_K[#zero] then WIRE_K[#zero] else rem_w;
+  c.read_buf.len + w
+}
+
+/// Evaluates two-tier hysteresis backpressure from [prev] and [buffered] against [cfg].
+///
+/// ## Params
+/// - [prev]: Previous backpressure state.
+/// - [buffered]: Current buffered bytes.
+/// - [cfg]: Server configuration containing `low_water`, `high_water`, and `max_conn_bytes`.
+///
+/// ## Returns
+/// Updated [BackpressureState] preserving hysteresis between `low_water` and `high_water`.
+conn_eval_backpressure(
+  prev: BackpressureState,
+  buffered: int,
+  cfg: ServerConfig,
+) -> BackpressureState = if buffered > cfg.max_conn_bytes { #overLimit } else if buffered >= cfg.high_water {
+  #paused
+} else if prev == #paused && buffered > cfg.low_water { #paused } else { #flowing };
+
+/// Reuses [buf] in place when empty or returns an empty buffer for Perceus `rc == 1` recycling.
+///
+/// ## Params
+/// - [buf]: Consumed octet buffer.
+///
+/// ## Returns
+/// Empty octet buffer ready for the next read or write cycle.
+conn_reset_buf(buf: [int]) -> [int] = if buf.len == WIRE_K[#zero] then buf else [];
+
+/// Builds a fail-closed HTTP/1.1 error response wire frame for [status_code].
+///
+/// ## Params
+/// - [status_code]: HTTP status code (`400`, `403`, `404`, `405`, `408`, `413`, `431`, `503`).
+/// - [keep_alive]: Whether to advertise `Connection: keep-alive` or `close`.
+///
+/// ## Returns
+/// Serialized HTTP/1.1 wire bytes.
+conn_error_wire(status_code: int, keep_alive: bool) -> [int] {
+  resp = HttpResponse(
+    status: status_code,
+    keep_alive:,
+    headers: [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain"))],
+    body: http_append_uint(http_str_bytes("error "), status_code),
+  );
+  http1_serialize_response(resp, false) else #badRequest -> []
+}
+
+/// Converts [cfg] into [HttpLimits] for the HTTP/1.1 parser.
+///
+/// ## Params
+/// - [cfg]: Server configuration.
+///
+/// ## Returns
+/// Bound-checked [HttpLimits].
+conn_http_limits(cfg: ServerConfig) -> HttpLimits = HttpLimits(
+  max_req_line: SRV_CFG[#maxReqLine],
+  max_headers: SRV_CFG[#maxHeaders],
+  max_header_bytes: cfg.max_header_bytes,
+  max_body_bytes: cfg.max_body_bytes,
+  max_pipeline: cfg.max_pipeline_depth,
+);
+
+/// Extracts a request header slice as an owned octet vector (empty if absent).
+local req_header_bytes(
+  raw: [int],
+  req: HttpRequestView,
+  name_lower: Utf8String,
+) -> [int] = match http1_find_header(raw, req, name_lower) {
+  #notFound -> [],
+  sp -> for i in WIRE_K[#zero]..<sp.len { raw[sp.off + i] else #outOfBounds -> WIRE_K[#zero] },
+};
+
+/// Dispatches a static file request under `/static/<rel>` with strong ETag / 304 support.
+local handle_static_path(
+  raw: [int],
+  req: HttpRequestView,
+  path: [int],
+  files: [StaticEntry],
+  keep_alive: bool,
+) -> HttpResponse {
+  rel = for i in WIRE_K[#staticPrefixLen]..<path.len { path[i] else #outOfBounds -> WIRE_K[#zero] };
+  inm = req_header_bytes(raw, req, "if-none-match");
+  match static_serve(files, rel, inm) {
+    #forbidden -> HttpResponse(status: HTTP_CODE[#forbidden], keep_alive:),
+    #notFound -> HttpResponse(status: HTTP_CODE[#notFound], keep_alive:),
+    resp -> resp with { keep_alive = keep_alive },
+  }
+}
+
+/// Handles a multipart upload request, enforcing [cfg.max_body_bytes] and [cfg.max_upload_parts].
+local handle_upload_req(
+  raw: [int],
+  req: HttpRequestView,
+  cfg: ServerConfig,
+  keep_alive: bool,
+) -> HttpResponse {
+  body = http1_request_body(raw, req);
+  if body.len > cfg.max_body_bytes {
+    HttpResponse(status: HTTP_CODE[#payloadTooLarge], keep_alive: false)
+  } else {
+    ct = http1_find_header(raw, req, "content-type") else #notFound -> ByteSpan();
+    match http1_extract_boundary(raw, ct) {
+      #badRequest -> HttpResponse(status: HTTP_CODE[#badRequest], keep_alive:),
+      bnd -> match http1_parse_multipart(body, bnd, cfg.max_upload_parts) {
+        #badRequest -> HttpResponse(status: HTTP_CODE[#badRequest], keep_alive:),
+        #payloadTooLarge -> HttpResponse(status: HTTP_CODE[#payloadTooLarge], keep_alive: false),
+        parts -> {
+          st = http1_stream_upload_stats(body, parts);
+          out = http_append_uint(
+            http_append_str(http_append_uint(http_str_bytes("parts="), st.part_count), ",bytes="),
+            st.total_bytes,
+          );
+          HttpResponse(
+            status: HTTP_CODE[#ok],
+            keep_alive:,
+            headers: [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain"))],
+            body: out,
+          )
+        },
+      },
+    }
+  }
+}
+
+/// Routes and builds an [HttpResponse] for one parsed HTTP/1.1 request, applying compression if enabled.
+///
+/// ## Params
+/// - [raw]: Inbound wire buffer containing [req].
+/// - [req]: Parsed request view.
+/// - [router]: Radix route table.
+/// - [files]: Confined static file table.
+/// - [cfg]: Active server configuration.
+/// - [keep_alive]: Effective keep-alive flag after connection limits.
+///
+/// ## Returns
+/// Structured [HttpResponse] ready for serialization.
+conn_dispatch_http1_req(
+  raw: [int],
+  req: HttpRequestView,
+  router: Router,
+  files: [StaticEntry],
+  cfg: ServerConfig,
+  keep_alive: bool,
+) -> HttpResponse {
+  path = for i in WIRE_K[#zero]..<req.path.len { raw[req.path.off + i] else #outOfBounds -> WIRE_K[#zero] };
+  base = if http_bytes_starts_with(path, "/static/", false) {
+    handle_static_path(raw, req, path, files, keep_alive)
+  } else {
+    mid = router_method_id(raw, req.method);
+    if mid is int[0..=7] {
+      match router_match(router, mid, path) {
+        #notFound -> HttpResponse(status: HTTP_CODE[#notFound], keep_alive:),
+        #methodNotAllowed -> HttpResponse(status: HTTP_CODE[#methodNotAllowed], keep_alive:),
+        rm -> if rm.handler_id == WIRE_K[#uploadHandlerId] {
+          handle_upload_req(raw, req, cfg, keep_alive)
+        } else if rm.handler_id == WIRE_K[#echoHandlerId] {
+          HttpResponse(
+            status: HTTP_CODE[#ok],
+            keep_alive:,
+            headers: [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain"))],
+            body: http1_request_body(raw, req),
+          )
+        } else {
+          HttpResponse(
+            status: HTTP_CODE[#ok],
+            keep_alive:,
+            headers: [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain"))],
+            body: http_append_uint(http_str_bytes("handler="), rm.handler_id),
+          )
+        },
+      }
+    } else { HttpResponse(status: HTTP_CODE[#methodNotAllowed], keep_alive:) }
+  };
+  if cfg.enable_compression && base.status == HTTP_CODE[#ok] && base.body.len > WIRE_K[#zero] {
+    ae = req_header_bytes(raw, req, "accept-encoding");
+    if ae.len > WIRE_K[#zero] then http_compress_response(base, ae) else base
+  } else { base }
+}

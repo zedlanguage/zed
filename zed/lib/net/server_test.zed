@@ -1,0 +1,348 @@
+//! End-to-end tests and 4-way parity entrypoint for the pure-Zed sharded live web server engine
+//! (`zed/lib/net/server_test.zed`, `PortCaps = []`).
+
+import net.grpc.{grpc_encode_frame};
+
+import net.hpack.{hpack_context_new, hpack_encode};
+
+import net.http2.{H2_DATA, H2_FLAG_END_HEADERS, H2_FLAG_END_STREAM, H2_HEADERS, H2Frame, h2_encode_frame};
+
+import net.http3.{h3_encode_message_quic, qpack_table_new};
+
+import net.http_types.{HttpHeader, http_append_bytes, http_str_bytes};
+
+import net.router.{Router, StaticEntry, router_add, static_etag};
+
+import net.server.{
+  server_accept,
+  server_close,
+  server_drain_write,
+  server_feed_bytes,
+  server_get_conn,
+  server_handle_h3_datagram,
+  server_new,
+  server_run_reactor,
+  server_tick,
+};
+
+import net.server_shard.{ServerShard};
+
+import net.server_conn.{ServerConfig, WIRE_K, server_config_default, server_shard_for_conn};
+
+import net.websocket.{ws_encode_frame};
+
+/// Named test constants grouped in a total atom-keyed map.
+TST = {
+  #zero -> 0,
+  #one -> 1,
+  #two -> 2,
+  #three -> 3,
+  #four -> 4,
+  #seven -> 7,
+  #eight -> 8,
+  #ten -> 10,
+  #h11 -> 11,
+  #h12 -> 12,
+  #h13 -> 13,
+  #h20 -> 20,
+  #h42 -> 42,
+  #h100 -> 100,
+  #lowWater -> 40,
+  #highWater -> 120,
+  #maxConn -> 320,
+  #maxGlobal -> 400,
+  #maxHdr -> 96,
+  #maxBody -> 128,
+  #hdrTimeout -> 500,
+  #idleTimeout -> 2000,
+  #maxFrame -> 16384,
+  #maxGrpc -> 65536,
+  #drainStep -> 60,
+  #drainAll -> 4096,
+  #t0 -> 1000,
+  #t1 -> 1200,
+  #t2 -> 1600,
+  #t3 -> 4000,
+  #wsMask1 -> 55,
+  #wsMask2 -> 102,
+  #wsMask3 -> 153,
+  #wsMask4 -> 204,
+};
+
+/// Returns `true` iff [hay] contains the ASCII substring [needle].
+local bytes_has(hay: [int], needle: Utf8String) -> bool {
+  nb = http_str_bytes(needle);
+  if nb.len == TST[#zero] { true } else if hay.len < nb.len { false } else {
+    loop i {
+      initial .hit = false;
+      while i <= hay.len - nb.len && !hit;
+      ok = loop j {
+        initial .eq = true;
+        while j < nb.len && eq;
+        eq' = (hay[i + j] else #outOfBounds -> WIRE_K[#negOne])
+          == (nb[j] else #outOfBounds -> WIRE_K[#negOne]);
+      }.eq;
+      hit' = ok;
+    }.hit
+  }
+}
+
+/// Builds a test router with `/hello`, `/users/:id`, `/upload`, and `/echo` routes.
+local make_test_router() -> Router {
+  r0 = Router();
+  r1 = router_add(r0, 0, "/hello", TST[#h11]);
+  r2 = router_add(r1, 0, "/users/:id", TST[#h12]);
+  r3 = router_add(r2, 1, "/upload", WIRE_K[#uploadHandlerId]);
+  router_add(r3, 1, "/echo", WIRE_K[#echoHandlerId])
+}
+
+/// Builds a confined static file table with a compressible `app.txt` entry.
+local make_test_files() -> [StaticEntry] {
+  body = http_str_bytes(
+    "zed server static payload repeated repeated repeated repeated repeated repeated repeated repeated!",
+  );
+  [
+    StaticEntry(
+      path: http_str_bytes("/app.txt"),
+      content_type: http_str_bytes("text/plain"),
+      body:,
+      etag: static_etag(body),
+    ),
+  ]
+}
+
+/// Verifies deterministic `#keyed(conn_id)` sharding, HTTP/1.1 pipelining, keep-alive cap, and slot reuse.
+test_sharding_pipeline_and_keepalive_cap() -> bool {
+  cfg = server_config_default() with { shard_count = TST[#four], max_keepalive_reqs = TST[#two] };
+  srv0 = server_new(cfg, make_test_router(), make_test_files());
+  sh_ok = server_shard_for_conn(TST[#seven], TST[#four]) == TST[#three]
+    && server_shard_for_conn(TST[#eight], TST[#four]) == TST[#zero];
+  a1 = server_accept(srv0, TST[#seven], TST[#t0]);
+  pipe = http_str_bytes("GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /users/9 HTTP/1.1\r\nHost: x\r\n\r\n");
+  f1 = server_feed_bytes(a1.server, TST[#seven], pipe, TST[#t1]);
+  has_both = bytes_has(f1.out_wire, "handler=11") && bytes_has(f1.out_wire, "handler=12");
+  draining_ok = match server_get_conn(f1.server, TST[#seven]) {
+    #notFound -> false,
+    c -> c.state == #draining && c.reqs_served == TST[#two],
+  };
+  d1 = server_drain_write(f1.server, TST[#seven], TST[#drainAll]);
+  closed_ok = d1.status == #closed && d1.server.total_open_conns == TST[#zero];
+  a2 = server_accept(d1.server, TST[#h11], TST[#t2]);
+  sh3 = a2.server.shards[TST[#three]] else #outOfBounds -> ServerShard();
+  slot_reused = sh3.conns.len == TST[#one] && a2.server.total_open_conns == TST[#one];
+  sh_ok && has_both && draining_ok && closed_ok && slot_reused
+}
+
+/// Verifies two-tier hysteresis backpressure (`#flowing -> #paused -> #paused -> #flowing`) and
+/// `#413`/`#503`.
+test_hysteresis_backpressure_and_caps() -> bool {
+  cfg = server_config_default() with {
+    shard_count = TST[#two],
+    low_water = TST[#lowWater],
+    high_water = TST[#highWater],
+    max_conn_bytes = TST[#maxConn],
+    max_global_bytes = TST[#maxGlobal],
+    max_open_conns = TST[#two],
+  };
+  srv0 = server_new(cfg, make_test_router(), make_test_files());
+  a1 = server_accept(srv0, TST[#one], TST[#t0]);
+  a2 = server_accept(a1.server, TST[#two], TST[#t0]);
+  a3 = server_accept(a2.server, TST[#three], TST[#t0]);
+  cap_503 = a3.status == #rejected503 && bytes_has(a3.out_wire, "503");
+  req = http_str_bytes("GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\n\r\n");
+  f1 = server_feed_bytes(a3.server, TST[#one], req, TST[#t1]);
+  entered_pause = f1.status == #paused;
+  f_blocked = server_feed_bytes(f1.server, TST[#one], req, TST[#t1]);
+  stays_paused_on_feed = f_blocked.status == #paused;
+  d_part = server_drain_write(f_blocked.server, TST[#one], TST[#drainStep]);
+  hysteresis_hold = d_part.status == #paused;
+  d_rest = server_drain_write(d_part.server, TST[#one], TST[#drainAll]);
+  resumed_flow = d_rest.status == #ok;
+  big_chunk = for i in TST[#zero]..<TST[#maxGlobal] { TST[#h42] };
+  f_413 = server_feed_bytes(d_rest.server, TST[#two], big_chunk, TST[#t1]);
+  over_413_or_503 = f_413.status == #rejected413 || f_413.status == #rejected503;
+  cap_503 && entered_pause && stays_paused_on_feed && hysteresis_hold && resumed_flow && over_413_or_503
+}
+
+/// Verifies slowloris header-timeout (`#408`), idle keep-alive eviction, and `#431` header-size DoS
+/// rejection.
+test_slowloris_idle_and_header_dos() -> bool {
+  cfg = server_config_default() with {
+    shard_count = TST[#two],
+    max_header_bytes = TST[#maxHdr],
+    header_timeout_ms = TST[#hdrTimeout],
+    idle_timeout_ms = TST[#idleTimeout],
+  };
+  srv0 = server_new(cfg, make_test_router(), make_test_files());
+  ev = [
+    #onAccept(TST[#one]),
+    #onReadable(TST[#one], http_str_bytes("GET /hello HTTP/1.1\r\nHost: slow")),
+    #onAccept(TST[#two]),
+    #onReadable(TST[#two], http_str_bytes("GET /hello HTTP/1.1\r\nHost: ok\r\n\r\n")),
+    #onWritable(TST[#two], TST[#drainAll]),
+    #onTick(TST[#t2]),
+  ];
+  r1 = server_run_reactor(srv0 with { now_ms = TST[#t0] }, ev);
+  slow_408 = r1.status == #rejected408
+    && bytes_has(r1.out_wire, "408")
+    && r1.evicted_ids.len == TST[#one]
+    && r1.server.total_open_conns == TST[#one];
+  r2 = server_tick(r1.server, TST[#t3]);
+  idle_evicted = r2.evicted_ids.len == TST[#one] && r2.server.total_open_conns == TST[#zero];
+  a3 = server_accept(r2.server, TST[#three], TST[#t3]);
+  huge_hdr = http_append_bytes(
+    http_str_bytes("GET /hello HTTP/1.1\r\nX-A: 1234567890123456789012345678901234567890"),
+    http_str_bytes("1234567890123456789012345678901234567890\r\nX-B: 12345678901234567890\r\n\r\n"),
+  );
+  f_431 = server_feed_bytes(a3.server, TST[#three], huge_hdr, TST[#t3]);
+  hdr_431 = f_431.status == #rejected431 && bytes_has(f_431.out_wire, "431");
+  slow_408 && idle_evicted && hdr_431
+}
+
+/// Verifies confined static serving (`403` traversal, `200` + `ETag` + `gzip`, `304 Not Modified`) and
+/// multipart upload.
+test_static_compression_and_multipart() -> bool {
+  files = make_test_files();
+  srv0 = server_new(server_config_default(), make_test_router(), files);
+  a1 = server_accept(srv0, TST[#one], TST[#t0]);
+  trav = http_str_bytes("GET /static/../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n");
+  f_trav = server_feed_bytes(a1.server, TST[#one], trav, TST[#t1]);
+  d_trav = server_drain_write(f_trav.server, TST[#one], TST[#drainAll]);
+  forb_403 = bytes_has(f_trav.out_wire, "403");
+  gz_req = http_str_bytes("GET /static/app.txt HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n");
+  f_gz = server_feed_bytes(d_trav.server, TST[#one], gz_req, TST[#t1]);
+  d_gz = server_drain_write(f_gz.server, TST[#one], TST[#drainAll]);
+  gz_ok = bytes_has(f_gz.out_wire, "200") && bytes_has(f_gz.out_wire, "content-encoding: gzip");
+  etag = (files[TST[#zero]] else #outOfBounds -> StaticEntry()).etag;
+  inm_req = http_append_bytes(
+    http_append_bytes(http_str_bytes("GET /static/app.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: "), etag),
+    http_str_bytes("\r\n\r\n"),
+  );
+  f_304 = server_feed_bytes(d_gz.server, TST[#one], inm_req, TST[#t1]);
+  d_304 = server_drain_write(f_304.server, TST[#one], TST[#drainAll]);
+  not_mod = bytes_has(f_304.out_wire, "304");
+  mp_body = http_append_bytes(
+    http_str_bytes("--B1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n"),
+    http_str_bytes("--B1\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nok\r\n--B1--\r\n"),
+  );
+  mp_req = http_append_bytes(
+    http_append_bytes(
+      http_str_bytes("POST /upload HTTP/1.1\r\nHost: x\r\n"),
+      http_str_bytes("Content-Type: multipart/form-data; boundary=B1\r\nContent-Length: 116\r\n\r\n"),
+    ),
+    mp_body,
+  );
+  f_mp = server_feed_bytes(d_304.server, TST[#one], mp_req, TST[#t1]);
+  mp_ok = bytes_has(f_mp.out_wire, "parts=2,bytes=4");
+  forb_403 && gz_ok && not_mod && mp_ok
+}
+
+/// Verifies RFC 6455 WebSocket upgrade handover, ping/pong, room broadcast fan-out, and close.
+test_websocket_upgrade_and_room_broadcast() -> bool {
+  cfg = server_config_default() with { shard_count = TST[#one] };
+  srv0 = server_new(cfg, make_test_router(), []);
+  a1 = server_accept(srv0, TST[#one], TST[#t0]);
+  a2 = server_accept(a1.server, TST[#two], TST[#t0]);
+  upg = http_append_bytes(
+    http_str_bytes("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"),
+    http_str_bytes("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"),
+  );
+  u1 = server_feed_bytes(a2.server, TST[#one], upg, TST[#t1]);
+  u2 = server_feed_bytes(u1.server, TST[#two], upg, TST[#t1]);
+  d1 = server_drain_write(u2.server, TST[#one], TST[#drainAll]);
+  d2 = server_drain_write(d1.server, TST[#two], TST[#drainAll]);
+  upg_ok = bytes_has(u1.out_wire, "101") && bytes_has(u2.out_wire, "101");
+  mask = [TST[#wsMask1], TST[#wsMask2], TST[#wsMask3], TST[#wsMask4]];
+  txt = ws_encode_frame(true, WIRE_K[#wsOpText], true, mask, http_str_bytes("hi"))
+    else #wsProtocolError -> [];
+  b1 = server_feed_bytes(d2.server, TST[#one], txt, TST[#t1]);
+  bcast_ok = b1.ws_deliveries.len == TST[#one];
+  dr2 = server_drain_write(b1.server, TST[#two], TST[#drainAll]);
+  peer_got = dr2.out_wire.len > TST[#zero];
+  ping = ws_encode_frame(true, WIRE_K[#wsOpPing], true, mask, http_str_bytes("p"))
+    else #wsProtocolError -> [];
+  p1 = server_feed_bytes(dr2.server, TST[#one], ping, TST[#t1]);
+  cls = ws_encode_frame(true, WIRE_K[#wsOpClose], true, mask, []) else #wsProtocolError -> [];
+  c1 = server_feed_bytes(p1.server, TST[#one], cls, TST[#t1]);
+  upg_ok && bcast_ok && peer_got && p1.out_wire.len > TST[#zero] && c1.status == #closed
+}
+
+/// Verifies HTTP/2 preface detection, multiplexed stream routing, gRPC dispatch, and HTTP/3 datagram routing.
+test_http2_grpc_and_http3_dispatch() -> bool {
+  srv0 = server_new(server_config_default(), make_test_router(), make_test_files());
+  a1 = server_accept(srv0, TST[#one], TST[#t0]);
+  hctx = hpack_context_new(TST[#maxFrame]);
+  h1 = hpack_encode(
+    hctx,
+    [
+      HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("GET")),
+      HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/hello")),
+    ],
+    false,
+  );
+  f_h1 = h2_encode_frame(
+    H2Frame(
+      frame_type: H2_HEADERS,
+      flags: H2_FLAG_END_HEADERS + H2_FLAG_END_STREAM,
+      stream_id: TST[#one],
+      payload: h1.wire,
+    ),
+    TST[#maxFrame],
+  )
+    else #h2FrameSizeError -> [], #h2ProtocolError -> [];
+  h2 = hpack_encode(
+    h1.ctx,
+    [
+      HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("POST")),
+      HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/echo.Echo/Say")),
+      HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("application/grpc")),
+    ],
+    false,
+  );
+  f_h2 = h2_encode_frame(
+    H2Frame(frame_type: H2_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: TST[#three], payload: h2.wire),
+    TST[#maxFrame],
+  )
+    else #h2FrameSizeError -> [], #h2ProtocolError -> [];
+  gf = grpc_encode_frame(false, http_str_bytes("ping"), TST[#maxGrpc]) else #grpcResourceExhausted -> [];
+  f_d2 = h2_encode_frame(
+    H2Frame(frame_type: H2_DATA, flags: H2_FLAG_END_STREAM, stream_id: TST[#three], payload: gf),
+    TST[#maxFrame],
+  )
+    else #h2FrameSizeError -> [], #h2ProtocolError -> [];
+  preface = http_str_bytes("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+  wire = http_append_bytes(http_append_bytes(http_append_bytes(preface, f_h1), f_h2), f_d2);
+  r_h2 = server_feed_bytes(a1.server, TST[#one], wire, TST[#t1]);
+  h2_ok = r_h2.status == #ok && r_h2.server.total_reqs_served == TST[#two] && r_h2.out_wire.len > TST[#zero];
+  dcid = [TST[#one], TST[#two], TST[#three], TST[#four]];
+  q0 = qpack_table_new(TST[#zero]);
+  h3_req = h3_encode_message_quic(
+    dcid,
+    TST[#one],
+    TST[#zero],
+    q0,
+    [
+      HttpHeader(name: http_str_bytes(":method"), value: http_str_bytes("GET")),
+      HttpHeader(name: http_str_bytes(":path"), value: http_str_bytes("/hello")),
+    ],
+    [],
+    false,
+  )
+    else #quicProtocolError -> [], #h3FrameError -> [];
+  r_h3 = server_handle_h3_datagram(r_h2.server, TST[#zero], h3_req, dcid, TST[#two]);
+  h3_ok = r_h3.status == #ok && r_h3.out_wire.len > TST[#zero];
+  c_end = server_close(r_h3.server, TST[#one]);
+  h2_ok && h3_ok && c_end.server.total_open_conns == TST[#zero]
+}
+
+/// Deterministic runnable entrypoint for 4-way differential parity (`--interp` == `--opt off` ==
+/// `--opt release` == AOT ELF).
+main() -> int {
+  ok1 = if test_sharding_pipeline_and_keepalive_cap() then TST[#one] else TST[#zero];
+  ok2 = if test_hysteresis_backpressure_and_caps() then TST[#one] else TST[#zero];
+  ok3 = if test_slowloris_idle_and_header_dos() then TST[#one] else TST[#zero];
+  ok4 = if test_static_compression_and_multipart() then TST[#one] else TST[#zero];
+  ok5 = if test_websocket_upgrade_and_room_broadcast() then TST[#one] else TST[#zero];
+  ok6 = if test_http2_grpc_and_http3_dispatch() then TST[#one] else TST[#zero];
+  ok1 + ok2 + ok3 + ok4 + ok5 + ok6
+}

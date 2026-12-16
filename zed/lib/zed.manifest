@@ -1,3 +1,4 @@
 version = "0.1.0";
 compiler = "0.1.0";
 cprefix = "tls";
+grants = "net.server_pmu: pmu;";

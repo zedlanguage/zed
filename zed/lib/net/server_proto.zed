@@ -1,0 +1,463 @@
+//! HTTP/1.1 pipelining, HTTP/2 (multiplexed streams + gRPC), RFC 6455 WebSocket, and HTTP/3 (QUIC + QPACK)
+//! protocol dispatchers for the pure-Zed live web server engine (`zed/lib/net/server_proto.zed`,
+//! `PortCaps = []`).
+
+import net.grpc.{grpc_handle_h2_call};
+
+import net.http1.{http1_find_header, http1_parse_pipeline, http1_serialize_response};
+
+import net.http2.{
+  H2Conn,
+  H2Frame,
+  H2Stream,
+  h2_conn_step,
+  h2_decode_frame,
+  h2_encode_frame,
+  h2_encode_response,
+  h2_has_preface,
+};
+
+import net.http3.{QpackTable, h3_decode_message_quic, h3_encode_message_quic};
+
+import net.http_types.{
+  ByteSpan,
+  HttpHeader,
+  HttpRequestView,
+  HttpResponse,
+  http_append_bytes,
+  http_append_uint,
+  http_bytes_eq_str,
+  http_bytes_starts_with,
+  http_span_eq_str,
+  http_str_bytes,
+};
+
+import net.router.{Router, StaticEntry, http_compress_response, router_match, static_serve};
+
+import net.server_conn.{
+  ConnDispatchOut,
+  ConnState,
+  HTTP_CODE,
+  SRV_CFG,
+  ServerConfig,
+  ServerConn,
+  WIRE_K,
+  conn_dispatch_http1_req,
+  conn_error_wire,
+  conn_http_limits,
+};
+
+import net.websocket.{
+  WsDelivery,
+  WsRoom,
+  ws_decode_frame,
+  ws_encode_frame,
+  ws_handshake_response,
+  ws_make_close_frame,
+  ws_room_broadcast,
+  ws_room_join,
+  ws_room_leave,
+};
+
+/// Result of dispatching one HTTP/3 QUIC datagram through the unified router.
+///
+/// ## Fields
+/// - [qpack]: Updated QPACK dynamic table.
+/// - [out_wire]: Encoded HTTP/3 QUIC response packet bytes.
+/// - [status]: HTTP response status code (or `400` on malformed datagram).
+struct H3DispatchOut { qpack: QpackTable = QpackTable(), out_wire: [int] = [], status: int = HTTP_CODE[#ok] }
+
+/// Returns `true` iff [req] is an RFC 6455 WebSocket upgrade request.
+local is_ws_upgrade_req(raw: [int], req: HttpRequestView) -> bool {
+  upg = http1_find_header(raw, req, "upgrade") else #notFound -> ByteSpan();
+  upg.len > WIRE_K[#zero] && http_span_eq_str(raw, upg, "websocket", true)
+}
+
+/// Processes a pipelined HTTP/1.1 read buffer on [c], handling WebSocket upgrades and keep-alive caps.
+///
+/// ## Params
+/// - [c]: Active connection with inbound bytes in `c.read_buf`.
+/// - [ws_room]: Shard WebSocket room for upgrade handover.
+/// - [router]: Radix route table.
+/// - [files]: Confined static file table.
+/// - [cfg]: Server configuration.
+///
+/// ## Returns
+/// [ConnDispatchOut] containing updated connection, outbound wire bytes, and status.
+conn_step_http1(
+  c: ServerConn,
+  ws_room: WsRoom,
+  router: Router,
+  files: [StaticEntry],
+  cfg: ServerConfig,
+) -> ConnDispatchOut = match http1_parse_pipeline(c.read_buf, conn_http_limits(cfg)) {
+  #incomplete -> ConnDispatchOut(conn: c with { state = #reading }, ws_room:, status: #ok),
+  #headersTooLarge -> {
+    wire = conn_error_wire(HTTP_CODE[#headersTooLarge], false);
+    nc = c with { state = #closed, read_buf = [], write_buf = http_append_bytes(c.write_buf, wire) };
+    ConnDispatchOut(conn: nc, ws_room:, out_wire: wire, status: #rejected431)
+  },
+  #payloadTooLarge -> {
+    wire = conn_error_wire(HTTP_CODE[#payloadTooLarge], false);
+    nc = c with { state = #closed, read_buf = [], write_buf = http_append_bytes(c.write_buf, wire) };
+    ConnDispatchOut(conn: nc, ws_room:, out_wire: wire, status: #rejected413)
+  },
+  #badRequest -> {
+    wire = conn_error_wire(HTTP_CODE[#badRequest], false);
+    nc = c with { state = #closed, read_buf = [], write_buf = http_append_bytes(c.write_buf, wire) };
+    ConnDispatchOut(conn: nc, ws_room:, out_wire: wire, status: #closed)
+  },
+  reqs -> step_http1_reqs(c, ws_room, reqs, router, files, cfg),
+};
+
+/// Dispatches parsed HTTP/1.1 [reqs], upgrading to WebSocket or serializing pipelined responses.
+local step_http1_reqs(
+  c: ServerConn,
+  ws_room: WsRoom,
+  reqs: [HttpRequestView],
+  router: Router,
+  files: [StaticEntry],
+  cfg: ServerConfig,
+) -> ConnDispatchOut {
+  first = reqs[WIRE_K[#zero]] else #outOfBounds -> HttpRequestView();
+  if reqs.len == WIRE_K[#one] && is_ws_upgrade_req(c.read_buf, first) {
+    match ws_handshake_response(c.read_buf, first) {
+      #badRequest -> {
+        wire = conn_error_wire(HTTP_CODE[#badRequest], false);
+        nc = c with { state = #closed, read_buf = [], write_buf = http_append_bytes(c.write_buf, wire) };
+        ConnDispatchOut(conn: nc, ws_room:, out_wire: wire, status: #closed)
+      },
+      hs -> {
+        nroom = ws_room_join(ws_room, c.conn_id);
+        nc = c with {
+          state = #upgradedWs,
+          proto = #websocket,
+          headers_done = true,
+          read_buf = [],
+          write_buf = http_append_bytes(c.write_buf, hs),
+          reqs_served = c.reqs_served + WIRE_K[#one],
+        };
+        ConnDispatchOut(conn: nc, ws_room: nroom, out_wire: hs, reqs_delta: WIRE_K[#one], status: #ok)
+      },
+    }
+  } else {
+    st = loop i {
+      initial .out: [int] = [];
+      initial .served = WIRE_K[#zero];
+      initial .ka = true;
+      while i < reqs.len && ka;
+      r = reqs[i] else #outOfBounds -> HttpRequestView();
+      allow_ka = r.keep_alive && c.reqs_served + served + WIRE_K[#one] < cfg.max_keepalive_reqs;
+      resp = conn_dispatch_http1_req(c.read_buf, r, router, files, cfg, allow_ka);
+      ser = http1_serialize_response(resp, false) else #badRequest -> [];
+      out' = http_append_bytes(out, ser);
+      served' = served + WIRE_K[#one];
+      ka' = resp.keep_alive;
+    };
+    next_state: ConnState = if st.ka then #writing else #draining;
+    nc = c with {
+      state = next_state,
+      proto = #http1,
+      headers_done = true,
+      read_buf = [],
+      write_buf = http_append_bytes(c.write_buf, st.out),
+      reqs_served = c.reqs_served + st.served,
+    };
+    ConnDispatchOut(conn: nc, ws_room:, out_wire: st.out, reqs_delta: st.served, status: #ok)
+  }
+}
+
+/// Checks whether [headers] advertise a gRPC call (`content-type: application/grpc*`).
+local is_grpc_headers(headers: [HttpHeader]) -> bool = loop i {
+  initial .hit = false;
+  while i < headers.len && !hit;
+  h = headers[i] else #outOfBounds -> HttpHeader();
+  hit' = http_bytes_eq_str(h.name, "content-type", true)
+    && http_bytes_starts_with(h.value, "application/grpc", true);
+}.hit;
+
+/// Finds a header value in an HTTP/2 or HTTP/3 [headers] list by lowercase name.
+local hdr_find(headers: [HttpHeader], name_lower: Utf8String) -> [int] = loop i {
+  initial .val: [int] = [];
+  initial .found = false;
+  while i < headers.len && !found;
+  h = headers[i] else #outOfBounds -> HttpHeader();
+  if http_bytes_eq_str(h.name, name_lower, true) {
+    val' = h.value;
+    found' = true;
+  } else {
+    found' = false;
+  }
+}.val;
+
+/// Routes a header-list request (HTTP/2 or HTTP/3) through static files, radix router, and compression.
+local route_header_req(
+  headers: [HttpHeader],
+  router: Router,
+  files: [StaticEntry],
+  cfg: ServerConfig,
+  prefix: Utf8String,
+) -> HttpResponse {
+  path = hdr_find(headers, ":path");
+  base = if http_bytes_starts_with(path, "/static/", false) {
+    rel = for i in WIRE_K[#staticPrefixLen]..<path.len { path[i] else #outOfBounds -> WIRE_K[#zero] };
+    inm = hdr_find(headers, "if-none-match");
+    match static_serve(files, rel, inm) {
+      #forbidden -> HttpResponse(status: HTTP_CODE[#forbidden]),
+      #notFound -> HttpResponse(status: HTTP_CODE[#notFound]),
+      r -> r,
+    }
+  } else {
+    match router_match(router, WIRE_K[#zero], path) {
+      #notFound -> HttpResponse(status: HTTP_CODE[#notFound]),
+      #methodNotAllowed -> HttpResponse(status: HTTP_CODE[#methodNotAllowed]),
+      rm -> HttpResponse(
+        status: HTTP_CODE[#ok],
+        headers: [HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain"))],
+        body: http_append_uint(http_str_bytes(prefix), rm.handler_id),
+      ),
+    }
+  };
+  if cfg.enable_compression && base.status == HTTP_CODE[#ok] && base.body.len > WIRE_K[#zero] {
+    ae = hdr_find(headers, "accept-encoding");
+    if ae.len > WIRE_K[#zero] then http_compress_response(base, ae) else base
+  } else { base }
+}
+
+/// Dispatches one completed HTTP/2 stream (gRPC or routed HTTP/2 response).
+local dispatch_h2_stream(h2: H2Conn, sid: int, router: Router, files: [StaticEntry], cfg: ServerConfig) -> (
+  H2Conn,
+  [int],
+) {
+  sidx = h2.stream_idx[sid] else #notFound -> WIRE_K[#negOne];
+  st = if sidx >= WIRE_K[#zero] { h2.streams[sidx] else #outOfBounds -> H2Stream() } else { H2Stream() };
+  if is_grpc_headers(st.headers) {
+    res = grpc_handle_h2_call(h2, sid, st.headers, st.body, SRV_CFG[#maxGrpcMsg]);
+    (res.conn, res.wire)
+  } else {
+    resp = route_header_req(st.headers, router, files, cfg, "h2-handler=");
+    enc = h2_encode_response(h2, sid, resp.status, resp.headers, resp.body, []);
+    (enc.conn, enc.wire)
+  }
+}
+
+/// Encodes all control reply frames produced by `h2_conn_step` onto [out].
+local h2_append_replies(out: [int], replies: [H2Frame], max_frame_size: int) -> [int] = loop j {
+  initial .w = out;
+  while j < replies.len;
+  rf = replies[j] else #outOfBounds -> H2Frame();
+  enc_f = match h2_encode_frame(rf, max_frame_size) {
+    #h2FrameSizeError -> [],
+    #h2ProtocolError -> [],
+    bs -> bs,
+  };
+  w' = http_append_bytes(w, enc_f);
+}.w;
+
+/// Returns trailing unread bytes from [buf] starting at [pos].
+local tail_bytes(buf: [int], pos: int) -> [int] = if pos < buf.len {
+  for i in pos..<buf.len { buf[i] else #outOfBounds -> WIRE_K[#zero] }
+} else { [] };
+
+/// Processes HTTP/2 preface and multiplexed binary frames on [c].
+///
+/// ## Params
+/// - [c]: Active connection with inbound HTTP/2 wire bytes in `c.read_buf`.
+/// - [ws_room]: Shard WebSocket room (passed through unchanged).
+/// - [router]: Radix route table.
+/// - [files]: Confined static file table.
+/// - [cfg]: Server configuration.
+///
+/// ## Returns
+/// [ConnDispatchOut] containing updated HTTP/2 state and serialized response frames.
+conn_step_http2(
+  c: ServerConn,
+  ws_room: WsRoom,
+  router: Router,
+  files: [StaticEntry],
+  cfg: ServerConfig,
+) -> ConnDispatchOut {
+  start_off = if !c.headers_done && h2_has_preface(c.read_buf, WIRE_K[#zero]) { WIRE_K[#h2PrefaceLen] } else {
+    WIRE_K[#zero]
+  };
+  lp = loop {
+    initial .pos = start_off;
+    initial .h2 = c.h2;
+    initial .out: [int] = [];
+    initial .reqs = WIRE_K[#zero];
+    initial .failed = false;
+    initial .done = false;
+    while !done && !failed && pos < c.read_buf.len;
+    match h2_decode_frame(c.read_buf, pos, h2.max_frame_size) {
+      #incomplete -> {
+        done' = true;
+      },
+      #h2FrameSizeError -> {
+        failed' = true;
+      },
+      #h2ProtocolError -> {
+        failed' = true;
+      },
+      dec -> match h2_conn_step(h2, dec.frame) {
+        #h2ProtocolError -> {
+          failed' = true;
+        },
+        #h2FlowControlError -> {
+          failed' = true;
+        },
+        #h2StreamClosed -> {
+          failed' = true;
+        },
+        #h2CompressionError -> {
+          failed' = true;
+        },
+        step -> {
+          rep_wire = h2_append_replies(out, step.replies, step.conn.max_frame_size);
+          if step.ready_stream_id > WIRE_K[#zero] {
+            (nh2, sw) = dispatch_h2_stream(step.conn, step.ready_stream_id, router, files, cfg);
+            h2' = nh2;
+            out' = http_append_bytes(rep_wire, sw);
+            reqs' = reqs + WIRE_K[#one];
+            pos' = dec.next_off;
+          } else {
+            h2' = step.conn;
+            out' = rep_wire;
+            pos' = dec.next_off;
+          }
+        },
+      },
+    }
+  };
+  next_state: ConnState = if lp.failed { #closed } else if lp.out.len > WIRE_K[#zero] { #writing } else {
+    #reading
+  };
+  nc = c with {
+    state = next_state,
+    proto = #http2,
+    headers_done = true,
+    h2 = lp.h2,
+    read_buf = tail_bytes(c.read_buf, lp.pos),
+    write_buf = http_append_bytes(c.write_buf, lp.out),
+    reqs_served = c.reqs_served + lp.reqs,
+  };
+  ConnDispatchOut(
+    conn: nc,
+    ws_room:,
+    out_wire: lp.out,
+    reqs_delta: lp.reqs,
+    status: if lp.failed then #closed else #ok,
+  )
+}
+
+/// Processes RFC 6455 WebSocket frames on an upgraded connection [c], supporting ping/pong, close, and
+/// broadcast.
+///
+/// ## Params
+/// - [c]: Upgraded WebSocket connection with inbound bytes in `c.read_buf`.
+/// - [ws_room]: Shard WebSocket room for fan-out broadcast.
+///
+/// ## Returns
+/// [ConnDispatchOut] with updated connection, room, control replies, and fan-out deliveries.
+conn_step_ws(c: ServerConn, ws_room: WsRoom) -> ConnDispatchOut {
+  lp = loop {
+    initial .pos = WIRE_K[#zero];
+    initial .room = ws_room;
+    initial .out: [int] = [];
+    initial .delivs: [WsDelivery] = [];
+    initial .closed = false;
+    initial .done = false;
+    while !done && !closed && pos < c.read_buf.len;
+    match ws_decode_frame(c.read_buf, pos, true, SRV_CFG[#maxWsPayload]) {
+      #incomplete -> {
+        done' = true;
+      },
+      #wsProtocolError -> {
+        closed' = true;
+      },
+      #payloadTooLarge -> {
+        closed' = true;
+      },
+      dec -> {
+        op = dec.frame.opcode;
+        if op == WIRE_K[#wsOpPing] {
+          pong = ws_encode_frame(true, WIRE_K[#wsOpPong], false, [], dec.frame.payload)
+            else #wsProtocolError -> [];
+          out' = http_append_bytes(out, pong);
+          pos' = dec.next_off;
+        } else if op == WIRE_K[#wsOpClose] {
+          cf = ws_make_close_frame(WIRE_K[#wsCloseNormal], []);
+          out' = http_append_bytes(out, cf);
+          room' = ws_room_leave(room, c.conn_id);
+          closed' = true;
+          pos' = dec.next_off;
+        } else if op == WIRE_K[#wsOpText] || op == WIRE_K[#wsOpBinary] {
+          bcast = ws_room_broadcast(room, c.conn_id, op, dec.frame.payload, false);
+          room' = bcast.room;
+          delivs' = loop j {
+            initial .ds = delivs;
+            while j < bcast.deliveries.len;
+            ds' = ds.push(bcast.deliveries[j] else #outOfBounds -> WsDelivery());
+          }.ds;
+          pos' = dec.next_off;
+        } else {
+          pos' = dec.next_off;
+        }
+      },
+    }
+  };
+  rem = if lp.pos < c.read_buf.len && !lp.closed {
+    for i in lp.pos..<c.read_buf.len { c.read_buf[i] else #outOfBounds -> WIRE_K[#zero] }
+  } else { [] };
+  nc = c with {
+    state = if lp.closed then #closed else #upgradedWs,
+    read_buf = rem,
+    write_buf = http_append_bytes(c.write_buf, lp.out),
+  };
+  ConnDispatchOut(
+    conn: nc,
+    ws_room: lp.room,
+    out_wire: lp.out,
+    ws_deliveries: lp.delivs,
+    status: if lp.closed then #closed else #ok,
+  )
+}
+
+/// Decodes and dispatches one HTTP/3 QPACK+QUIC datagram [packet_wire] through the server router.
+///
+/// ## Params
+/// - [qpack]: Active QPACK table.
+/// - [packet_wire]: Inbound QUIC short-header packet carrying HTTP/3 frames.
+/// - [dcid]: Destination connection ID bytes for the reply packet.
+/// - [pkt_num]: Outbound QUIC packet number.
+/// - [router]: Radix route table.
+/// - [files]: Confined static file table.
+/// - [cfg]: Server configuration.
+///
+/// ## Returns
+/// [H3DispatchOut] with updated QPACK table, reply wire bytes, and HTTP status.
+conn_step_http3(
+  qpack: QpackTable,
+  packet_wire: [int],
+  dcid: [int],
+  pkt_num: int,
+  router: Router,
+  files: [StaticEntry],
+  cfg: ServerConfig,
+) -> H3DispatchOut = match h3_decode_message_quic(qpack, packet_wire, dcid.len) {
+  #incomplete -> H3DispatchOut(qpack:, status: HTTP_CODE[#badRequest]),
+  #quicProtocolError -> H3DispatchOut(qpack:, status: HTTP_CODE[#badRequest]),
+  #h3FrameError -> H3DispatchOut(qpack:, status: HTTP_CODE[#badRequest]),
+  #qpackError -> H3DispatchOut(qpack:, status: HTTP_CODE[#badRequest]),
+  msg -> {
+    resp = route_header_req(msg.headers, router, files, cfg, "h3-handler=");
+    hdrs = [
+      HttpHeader(name: http_str_bytes(":status"), value: http_append_uint([], resp.status)),
+      HttpHeader(name: http_str_bytes("content-type"), value: http_str_bytes("text/plain")),
+    ];
+    match h3_encode_message_quic(dcid, pkt_num, msg.stream_id, qpack, hdrs, resp.body, false) {
+      #quicProtocolError -> H3DispatchOut(qpack:, status: HTTP_CODE[#badRequest]),
+      #h3FrameError -> H3DispatchOut(qpack:, status: HTTP_CODE[#badRequest]),
+      wire -> H3DispatchOut(qpack:, out_wire: wire, status: resp.status),
+    }
+  },
+};

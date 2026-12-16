@@ -1,0 +1,280 @@
+//! Per-core shard state (`ServerShard`), top-level `WebServer` container, and shard commit/timeout helpers
+//! for the pure-Zed live web server engine (`zed/lib/net/server_shard.zed`, `PortCaps = []`).
+
+import net.http3.{QpackTable};
+
+import net.http_types.{http_append_bytes};
+
+import net.router.{Router, StaticEntry};
+
+import net.server_conn.{
+  ConnDispatchOut,
+  HTTP_CODE,
+  ServerConfig,
+  ServerConn,
+  ServerStatus,
+  WIRE_K,
+  conn_buffered_bytes,
+  conn_error_wire,
+  conn_eval_backpressure,
+};
+
+import net.websocket.{WsDelivery, WsRoom, ws_room_leave};
+
+/// Per-core server shard owning a `#keyed(conn_id)` connection table, WebSocket room, and QPACK state.
+///
+/// ## Fields
+/// - [shard_id]: Zero-based shard index.
+/// - [conns]: Contiguous slot storage for connections assigned to this shard.
+/// - [conn_idx]: `#keyed(conn_id)` index mapping `conn_id -> slot` in [conns].
+/// - [free_slots]: Recycled slot indices from closed connections for `O(1)` reuse.
+/// - [buffered_bytes]: Total pending read and unread-write bytes across this shard.
+/// - [open_conns]: Number of currently open connections on this shard.
+/// - [reqs_served]: Total completed requests served by this shard.
+/// - [ws_room]: Shard-local WebSocket broadcast room.
+/// - [qpack]: Shard-local HTTP/3 QPACK dynamic table.
+struct ServerShard {
+  shard_id: int = WIRE_K[#zero],
+  conns: [ServerConn] = [],
+  conn_idx: Map(int, int) = Map(),
+  free_slots: [int] = [],
+  buffered_bytes: int = WIRE_K[#zero],
+  open_conns: int = WIRE_K[#zero],
+  reqs_served: int = WIRE_K[#zero],
+  ws_room: WsRoom = WsRoom(),
+  qpack: QpackTable = QpackTable(),
+}
+
+/// Sharded pure-Zed web server state combining HTTP/1.1, HTTP/2, HTTP/3, WebSocket, and gRPC.
+///
+/// ## Fields
+/// - [cfg]: Hardened resource, sharding, and hysteresis backpressure configuration.
+/// - [router]: Shared radix HTTP router.
+/// - [static_files]: Path-confined static asset table.
+/// - [shards]: Per-core shards indexed by `0..<cfg.shard_count`.
+/// - [total_open_conns]: Active open connections across all shards.
+/// - [total_buffered_bytes]: Total buffered octets across all shards.
+/// - [total_reqs_served]: Cumulative completed requests across all shards.
+/// - [total_evicted]: Cumulative connections evicted by slowloris or idle timeouts.
+/// - [now_ms]: Latest monotonic server clock timestamp in milliseconds.
+struct WebServer {
+  cfg: ServerConfig = ServerConfig(),
+  router: Router = Router(),
+  static_files: [StaticEntry] = [],
+  shards: [ServerShard] = [],
+  total_open_conns: int = WIRE_K[#zero],
+  total_buffered_bytes: int = WIRE_K[#zero],
+  total_reqs_served: int = WIRE_K[#zero],
+  total_evicted: int = WIRE_K[#zero],
+  now_ms: int = WIRE_K[#zero],
+}
+
+/// Output of one deterministic server operation or reactor batch.
+///
+/// ## Fields
+/// - [server]: Updated [WebServer] state.
+/// - [out_wire]: Wire bytes produced or drained during this step.
+/// - [ws_deliveries]: WebSocket room fan-out deliveries emitted during this step.
+/// - [status]: Fail-closed [ServerStatus] for the step.
+/// - [evicted_ids]: Connection IDs closed or evicted during a timeout tick.
+struct ServerStepOut {
+  server: WebServer = WebServer(),
+  out_wire: [int] = [],
+  ws_deliveries: [WsDelivery] = [],
+  status: ServerStatus = #ok,
+  evicted_ids: [int] = [],
+}
+
+/// Result of running a timeout eviction sweep on a single [ServerShard].
+///
+/// ## Fields
+/// - [shard]: Updated shard with expired connections closed.
+/// - [evicted]: Evicted connection IDs appended to the caller's list.
+/// - [wire]: Any `408 Request Timeout` wire frames appended.
+/// - [freed_bytes]: Buffered bytes released on this shard.
+/// - [slowloris_hit]: Whether any slowloris header-timeout eviction occurred.
+struct ShardTickOut {
+  shard: ServerShard = ServerShard(),
+  evicted: [int] = [],
+  wire: [int] = [],
+  freed_bytes: int = WIRE_K[#zero],
+  slowloris_hit: bool = false,
+}
+
+/// Replaces shard [sid] in [shards] in place (`O(1)` when `rc == 1`).
+///
+/// ## Params
+/// - [shards]: Shard vector.
+/// - [sid]: Target shard index.
+/// - [sh]: Replacement shard state.
+///
+/// ## Returns
+/// Updated shard vector.
+shard_put(shards: [ServerShard], sid: int, sh: ServerShard) -> [ServerShard] = shards.set(sid, sh)
+  else #outOfBounds -> shards;
+
+/// Updates slot [slot] inside [conns] in place (`O(1)` when `rc == 1`).
+///
+/// ## Params
+/// - [conns]: Connection slot vector.
+/// - [slot]: Slot index.
+/// - [c]: Replacement connection state.
+///
+/// ## Returns
+/// Updated connection slot vector.
+shard_put_conn(conns: [ServerConn], slot: int, c: ServerConn) -> [ServerConn] = conns.set(slot, c)
+  else #outOfBounds -> conns;
+
+/// Applies WebSocket room fan-out [delivs] onto target connections inside [sh].
+local apply_ws_deliveries(sh: ServerShard, delivs: [WsDelivery]) -> (ServerShard, int) {
+  lp = loop i {
+    initial .conns = sh.conns;
+    initial .delta = WIRE_K[#zero];
+    while i < delivs.len;
+    d = delivs[i] else #outOfBounds -> WsDelivery();
+    slot = sh.conn_idx[d.client_id] else #notFound -> WIRE_K[#negOne];
+    if slot >= WIRE_K[#zero] && slot < conns.len {
+      tc = conns[slot] else #outOfBounds -> ServerConn();
+      if tc.state != #closed {
+        ntc = tc with { write_buf = http_append_bytes(tc.write_buf, d.frame) };
+        conns' = shard_put_conn(conns, slot, ntc);
+        delta' = delta + d.frame.len;
+      }
+    }
+  };
+  (sh with { conns = lp.conns, buffered_bytes = sh.buffered_bytes + lp.delta }, lp.delta)
+}
+
+/// Commits a dispatched connection result [out] back into shard [sid] and updates hysteresis state.
+///
+/// ## Params
+/// - [srv]: Server state before dispatch.
+/// - [sid]: Owning shard index.
+/// - [sh]: Shard state before dispatch.
+/// - [slot]: Connection slot index within [sh].
+/// - [old_buf]: Buffered byte count on the connection prior to dispatch.
+/// - [out]: Protocol dispatch output.
+/// - [now_ms]: Current monotonic timestamp in milliseconds.
+///
+/// ## Returns
+/// Updated [ServerStepOut] with hysteresis backpressure and global accounting applied.
+shard_commit_dispatch(
+  srv: WebServer,
+  sid: int,
+  sh: ServerShard,
+  slot: int,
+  old_buf: int,
+  out: ConnDispatchOut,
+  now_ms: int,
+) -> ServerStepOut {
+  new_buf = conn_buffered_bytes(out.conn);
+  nbp = conn_eval_backpressure(out.conn.bp, new_buf, srv.cfg);
+  over_conn = nbp == #overLimit;
+  closed_now = out.conn.state == #closed || over_conn;
+  fc = if over_conn {
+    out.conn with {
+      state = #closed,
+      bp = #overLimit,
+      read_buf = [],
+      write_buf = conn_error_wire(HTTP_CODE[#payloadTooLarge], false),
+      write_off = WIRE_K[#zero],
+      last_active_ms = now_ms,
+    }
+  } else { out.conn with { bp = nbp, last_active_ms = now_ms } };
+  final_buf = conn_buffered_bytes(fc);
+  buf_delta = final_buf - old_buf;
+  open_delta = if closed_now then WIRE_K[#negOne] else WIRE_K[#zero];
+  nfree = if closed_now then sh.free_slots.push(slot) else sh.free_slots;
+  nroom = if closed_now then ws_room_leave(out.ws_room, fc.conn_id) else out.ws_room;
+  sh1 = sh with {
+    conns = shard_put_conn(sh.conns, slot, fc),
+    free_slots = nfree,
+    buffered_bytes = sh.buffered_bytes + buf_delta,
+    open_conns = sh.open_conns + open_delta,
+    reqs_served = sh.reqs_served + out.reqs_delta,
+    ws_room = nroom,
+  };
+  (sh2, ws_delta) = if out.ws_deliveries.len > WIRE_K[#zero] {
+    apply_ws_deliveries(sh1, out.ws_deliveries)
+  } else { (sh1, WIRE_K[#zero]) };
+  st: ServerStatus = if over_conn { #rejected413 } else if out.status != #ok { out.status } else if nbp
+    == #paused { #paused } else { #ok };
+  nsrv = srv with {
+    shards = shard_put(srv.shards, sid, sh2),
+    total_open_conns = srv.total_open_conns + open_delta,
+    total_buffered_bytes = srv.total_buffered_bytes + buf_delta + ws_delta,
+    total_reqs_served = srv.total_reqs_served + out.reqs_delta,
+    now_ms = now_ms,
+  };
+  ServerStepOut(
+    server: nsrv,
+    out_wire: if over_conn then fc.write_buf else out.out_wire,
+    ws_deliveries: out.ws_deliveries,
+    status: st,
+  )
+}
+
+/// Evicts slowloris header timeouts (`408`) and idle keep-alive connections on a single shard [sh].
+///
+/// ## Params
+/// - [sh]: Shard to scan.
+/// - [cfg]: Server timeout configuration.
+/// - [now_ms]: Monotonic timestamp in milliseconds.
+/// - [evicted_in]: Accumulated evicted IDs so far.
+/// - [wire_in]: Accumulated timeout wire bytes so far.
+/// - [slowloris_in]: Whether a prior shard observed a slowloris eviction.
+///
+/// ## Returns
+/// [ShardTickOut] containing updated shard and eviction totals.
+shard_tick_one(
+  sh: ServerShard,
+  cfg: ServerConfig,
+  now_ms: int,
+  evicted_in: [int],
+  wire_in: [int],
+  slowloris_in: bool,
+) -> ShardTickOut {
+  sl = loop i {
+    initial .conns = sh.conns;
+    initial .free = sh.free_slots;
+    initial .room = sh.ws_room;
+    initial .ev = evicted_in;
+    initial .w = wire_in;
+    initial .fb = WIRE_K[#zero];
+    initial .cnt = WIRE_K[#zero];
+    initial .sl_hit = slowloris_in;
+    while i < conns.len;
+    c = conns[i] else #outOfBounds -> ServerConn();
+    is_slow = c.state != #closed && !c.headers_done && now_ms - c.created_ms >= cfg.header_timeout_ms;
+    is_idle = c.state != #closed
+      && c.headers_done
+      && (c.state == #keepAlive || c.state == #reading)
+      && now_ms - c.last_active_ms >= cfg.idle_timeout_ms;
+    if is_slow || is_idle {
+      ob = conn_buffered_bytes(c);
+      fc = c with {
+        state = #closed,
+        bp = #flowing,
+        read_buf = [],
+        write_buf = [],
+        write_off = WIRE_K[#zero],
+      };
+      conns' = shard_put_conn(conns, i, fc);
+      free' = free.push(i);
+      room' = ws_room_leave(room, c.conn_id);
+      ev' = ev.push(c.conn_id);
+      w' = if is_slow then http_append_bytes(w, conn_error_wire(HTTP_CODE[#requestTimeout], false)) else w;
+      fb' = fb + ob;
+      cnt' = cnt + WIRE_K[#one];
+      sl_hit' = sl_hit || is_slow;
+    }
+  };
+  nsh = sh with {
+    conns = sl.conns,
+    free_slots = sl.free,
+    buffered_bytes = sh.buffered_bytes - sl.fb,
+    open_conns = sh.open_conns - sl.cnt,
+    ws_room = sl.room,
+  };
+  ShardTickOut(shard: nsh, evicted: sl.ev, wire: sl.w, freed_bytes: sl.fb, slowloris_hit: sl.sl_hit)
+}
