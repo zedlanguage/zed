@@ -40,6 +40,8 @@ impl MixEngine<'_> {
         let can_unroll = self.config.enable_theta_unroll
             && !self.budget.limit_hit
             && !self.is_node_security_isolated(nid, old_carried)
+            && !self.seeds.cryptosafe_funcs.contains(&rw.func_id)
+            && !self.src.cryptosafe_funcs.contains(&rw.func_id)
             && self.bta.node_bta(nid).is_some_and(|nb| nb.is_pure)
             && old_carried.iter().any(|&v| self.get_const(v).is_some())
             && self.src.regions.get(body).is_some_and(|r| {

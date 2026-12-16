@@ -155,7 +155,8 @@ local try_eval_non_kernel_scalar_prim(op: PrimOp, args: [ConstVal], remaining_me
         while i < args.len && !hit;
         hit' = match args[i] else #outOfBounds -> #unit { #f32(_) -> true, _ -> hit };
       }.hit;
-      if has_f32 { eval_f32_prim(op, args, remaining_mem) } else {
+      is_atom_pred = match op { #isAnyAtom -> true, #atomIs(_) -> true, _ -> false };
+      if has_f32 && !is_atom_pred { eval_f32_prim(op, args, remaining_mem) } else {
         match op {
           #xor -> if args.len == 2 {
             match (args[0] else #outOfBounds -> #unit, args[1] else #outOfBounds -> #unit) {
