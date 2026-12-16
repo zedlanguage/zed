@@ -33,7 +33,7 @@ import num.float.{canon_f64_get};
 
 import num.float32.{canon_f32_to_f64};
 
-import num.rat.{rat_one, rat_sub};
+import num.rat.{rat_is_zero, rat_one, rat_sub};
 
 import span.types.{Span};
 
@@ -234,3 +234,34 @@ dec_const_exponent(cval: ConstVal, carrier: ScalarCarrier) -> OptDecExp = match 
   #rat(r) -> if carrier == #rat then #some((#rat(rat_sub(r, rat_one())), #rat)) else #none,
   _ -> #none,
 };
+
+/// Returns `true` when [cval] is an exact zero constant matching [carrier].
+is_zero_const_exponent(cval: ConstVal, carrier: ScalarCarrier) -> bool = match cval {
+  #f64(f) -> carrier == #f64 && canon_f64_get(f) == 0.0,
+  #f32(f) -> carrier == #f32 && canon_f32_to_f64(f) == 0.0,
+  #rat(r) -> carrier == #rat && rat_is_zero(r),
+  _ -> false,
+};
+
+/// Emits derivative for `Pow(a, 0.0)` without evaluating `a^(-1)`.
+emit_pow_zero_const(
+  st: JvpState,
+  jvp_rid: int,
+  carrier: ScalarCarrier,
+  ta: TangentVal,
+  ta_ty: ZirType,
+  py: int,
+  span: Span,
+) -> DualOut {
+  base_ty = scalar_carrier_to_zir_type(carrier);
+  if can_elide_zero(st, carrier) {
+    DualOut(st: jvp_inc_zero_elided(st), primal: py, tan: #zero, tan_ty: base_ty)
+  } else {
+    z_em = jb_emit_const_ty(st.builder, jvp_rid, scalar_carrier_zero_const(carrier), base_ty, span);
+    mat = materialize_tangent(z_em[0], jvp_rid, ta, ta_ty, span);
+    nd = jvp_config_not_diff_atom(st.config);
+    dy_ty = join_scalar_tangent_ty(carrier, #some(ta_ty), #none, nd);
+    d_em = jb_emit_prim_ty(mat[0], jvp_rid, #mul, [z_em[1], mat[1]], dy_ty, span);
+    DualOut(st: st with { builder = d_em[0] }, primal: py, tan: #val(d_em[1]), tan_ty: dy_ty)
+  }
+}

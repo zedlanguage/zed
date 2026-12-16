@@ -143,6 +143,15 @@ local check_pure_node(m: ZirModule, st: FoldState, nid: NodeId, stk: [RegionId])
         }.s;
         (true, s2)
       },
+      #parBool(_, _, brs) -> {
+        bs: [int] = match zir_region_pool_slice(m, brs) { #none -> [], #some(xs) -> xs };
+        s2 = loop j {
+          initial .s = stk;
+          while j < bs.len;
+          s' = s.push(bs[j] else #outOfBounds -> -1);
+        }.s;
+        (true, s2)
+      },
       #elseHandle(body, arms, def_arm) -> {
         as_: [ElseArm] = match zir_else_arms(m, arms) { #none -> [], #some(xs) -> xs };
         s1 = loop j {

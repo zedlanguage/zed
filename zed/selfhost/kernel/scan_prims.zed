@@ -242,18 +242,23 @@ step_scan_linear(
   acc: OptVal,
   out: [ValId],
   elem: ValId,
+  has_next: bool,
   step_fn: ValId,
   cfg: ScanCfg,
   atoms: BuiltinAtoms,
   step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
 ) -> LinScanStep = if cfg.exclusive {
-  if !acc.valid { #err(#typeMismatch(#prefixScan)) } else {
+  if !cfg.allow_atom_acc && val_is_atom(va, elem) { #early(va, elem) } else if !acc.valid {
+    #err(#typeMismatch(#prefixScan))
+  } else {
     out1 = out.push(acc.val);
-    match apply_scan_step(va, cfg, step_fn, acc.val, elem, atoms, step_cb) {
-      #err(e) -> #err(e),
-      #ok(va1, nxt) -> if !cfg.allow_atom_acc && val_is_atom(va1, nxt) { #early(va1, nxt) } else {
-        #cont(va1, opt_val_some(nxt), out1)
-      },
+    if !has_next { #cont(va, acc, out1) } else {
+      match apply_scan_step(va, cfg, step_fn, acc.val, elem, atoms, step_cb) {
+        #err(e) -> #err(e),
+        #ok(va1, nxt) -> if !cfg.allow_atom_acc && val_is_atom(va1, nxt) { #early(va1, nxt) } else {
+          #cont(va1, opt_val_some(nxt), out1)
+        },
+      }
     }
   }
 } else if !acc.valid {
@@ -289,7 +294,7 @@ eval_scan_linear(
     initial .err_v: KernelError = #outOfFuel;
     while i < elems.len && stop_kind == 0;
     elem = elems[i] else #outOfBounds -> ValId(raw: 0);
-    match step_scan_linear(va, acc, out, elem, step_fn, cfg, atoms, step_cb) {
+    match step_scan_linear(va, acc, out, elem, i + 1 < elems.len, step_fn, cfg, atoms, step_cb) {
       #cont(va1, a1, o1) -> {
         va' = va1;
         acc' = a1;

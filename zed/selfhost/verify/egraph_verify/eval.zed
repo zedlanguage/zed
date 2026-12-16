@@ -418,7 +418,7 @@ verify_ac_canonicalize_step(
             #ok(dl) -> if same_multiset(sl, dl) { #ok } else if either_flt {
               #err(#egFloatTaintViolation(StepPairErr(step: step_idx, lhs:, rhs:)))
             } else if ac_identity_reduction_ok(ctx.terms, ctx.ta, ctx.flags, ac.op, sl, dl)
-              || ac_idempotent_reduction_ok(ctx.flags, ac.op, sl, dl) { #ok } else {
+              || ac_idempotent_reduction_ok(ctx.ta, ctx.flags, ac.op, sl, dl) { #ok } else {
               #err(#egInvalidAcCanonicalize(StepPairErr(step: step_idx, lhs:, rhs:)))
             },
           },

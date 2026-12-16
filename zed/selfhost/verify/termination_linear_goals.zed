@@ -189,45 +189,49 @@ local is_tautological_copy_of(premise: LinearIneq, goal: LinearIneq) -> bool {
 ///
 /// ## Returns
 /// `#ok` or `#err(#vacuousLinearPremise)`.
-local check_sole_cited_copy(witness: LinearObligationWitness, expected_goal: LinearIneq) -> TermUnitRes {
-  // Scan all steps tracking whether exactly one distinct premise index is cited.
+local is_const_tautology(ineq: LinearIneq) -> bool = ineq.terms.len == 0 && ineq.bound >= 0;
+
+/// Checks whether [witness]'s Farkas proof cites only copies of [expected_goal] and constant tautologies.
+local check_cited_vacuous(
+  witness: LinearObligationWitness,
+  expected_goal: LinearIneq,
+  reject_sole_cited_copy: bool,
+) -> TermUnitRes {
   st = loop i {
-    initial .distinct = 0;
-    initial .sole_id = -1;
-    while i < witness.cert.steps.len && distinct < 2;
+    initial .first_id = -1;
+    initial .multi = false;
+    initial .has_copy = false;
+    initial .all_vac = true;
+    while i < witness.cert.steps.len && all_vac;
     def_step: FarkasStep = #negatedGoal;
     step: FarkasStep = witness.cert.steps[i] else #outOfBounds -> def_step;
     prem_id = match step { #premise(id) -> id, #negatedGoal -> -1, #combine(_) -> -1 };
     if prem_id >= 0 {
-      if distinct == 0 {
-        distinct' = 1;
-        sole_id' = prem_id;
-      } else if distinct == 1 && prem_id != sole_id {
-        distinct' = 2;
+      if first_id < 0 {
+        first_id' = prem_id;
+      } else if prem_id != first_id {
+        multi' = true;
+      };
+      if prem_id >= witness.problem.premises.len {
+        all_vac' = false;
+      } else {
+        p = witness.problem.premises[prem_id] else #outOfBounds -> linear_ineq_default();
+        if is_tautological_copy_of(p, expected_goal) {
+          has_copy' = true;
+        } else if !is_const_tautology(p) {
+          all_vac' = false;
+        };
       };
     };
   };
-  if st.distinct == 1 && st.sole_id >= 0 && st.sole_id < witness.problem.premises.len {
-    p = witness.problem.premises[st.sole_id] else #outOfBounds -> linear_ineq_default();
-    if is_tautological_copy_of(p, expected_goal) {
-      #err(#vacuousLinearPremise("floor witness derives the goal solely from itself"))
-    } else { #ok }
+  if st.first_id >= 0 && st.has_copy && st.all_vac && (reject_sole_cited_copy || st.multi) {
+    #err(#vacuousLinearPremise("linear witness derives the goal solely from itself and trivial tautologies"))
   } else { #ok }
 }
 
 /// Enforces non-vacuous premises on [witness] against [expected_goal].
 ///
-/// Rejects unsatisfiable goals, empty premise lists, unsatisfiable premises, single-premise tautologies, and
-/// (when [reject_sole_cited_copy] is `true`) proofs citing only a tautological copy of the goal. Mirrors
-/// `crates/zed-verify/src/termination_linear.rs::check_non_vacuous_premises`.
-///
-/// ## Params
-/// - [witness]: linear obligation witness.
-/// - [expected_goal]: required target inequality.
-/// - [reject_sole_cited_copy]: `true` for floor obligations, `false` for step obligations.
-///
-/// ## Returns
-/// `#ok` or `#err(#vacuousLinearPremise)`.
+/// Mirrors `crates/zed-verify/src/termination_linear.rs::check_non_vacuous_premises`.
 local check_non_vacuous_premises(
   witness: LinearObligationWitness,
   expected_goal: LinearIneq,
@@ -238,23 +242,25 @@ local check_non_vacuous_premises(
   } else if witness.problem.premises.len == 0 {
     #err(#vacuousLinearPremise("linear witness supplies no premises"))
   } else {
-    // Reject any unsatisfiable constant premise `0 <= b` with `b < 0`.
-    has_contra = loop i {
-      initial .bad = false;
-      while i < witness.problem.premises.len && !bad;
+    scan = loop i {
+      initial .has_contra = false;
+      initial .all_vac = true;
+      initial .any_copy = false;
+      while i < witness.problem.premises.len && !has_contra;
       p = witness.problem.premises[i] else #outOfBounds -> linear_ineq_default();
       if linear_ineq_is_contradiction(p) {
-        bad' = true;
+        has_contra' = true;
+      } else if is_tautological_copy_of(p, expected_goal) {
+        any_copy' = true;
+      } else if !is_const_tautology(p) {
+        all_vac' = false;
       };
-    }.bad;
-    if has_contra {
+    };
+    if scan.has_contra {
       #err(#vacuousLinearPremise("linear witness contains an unsatisfiable constant premise"))
-    } else if witness.problem.premises.len == 1 {
-      p0 = witness.problem.premises[0] else #outOfBounds -> linear_ineq_default();
-      if is_tautological_copy_of(p0, expected_goal) {
-        #err(#vacuousLinearPremise("linear witness assumes the goal itself as its sole premise"))
-      } else if reject_sole_cited_copy { check_sole_cited_copy(witness, expected_goal) } else { #ok }
-    } else if reject_sole_cited_copy { check_sole_cited_copy(witness, expected_goal) } else { #ok }
+    } else if scan.all_vac && scan.any_copy {
+      #err(#vacuousLinearPremise("linear witness assumes only the goal itself and trivial tautologies"))
+    } else { check_cited_vacuous(witness, expected_goal, reject_sole_cited_copy) }
   }
 }
 

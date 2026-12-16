@@ -753,7 +753,10 @@ fn reals_zero_elision_rat_kinks_math_wrappers_and_malformed_refusals() -> Res {
     r_odd.set_region_results(ro_b, &[ro_v])?;
     assert!(matches!(
         vjp_function(&r_odd.finish(), ro_f, &VjpConfig::strict_ieee(nd)),
-        Err(VjpError::MalformedOperand { .. })
+        Err(
+            VjpError::InvalidZir(zed_zir::ZirError::ArityMismatch { .. })
+                | VjpError::MalformedOperand { .. }
+        )
     ));
 
     let mut r_nk = ModuleBuilder::new();

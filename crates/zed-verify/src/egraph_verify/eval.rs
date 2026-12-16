@@ -118,7 +118,7 @@ pub(crate) fn verify_ac_canonicalize_step(
         });
     }
     if ac_identity_reduction_ok(ctx, op, &src_leaves, &dst_leaves)
-        || ac_idempotent_reduction_ok(ctx.flags, op, &src_leaves, &dst_leaves)
+        || ac_idempotent_reduction_ok(ctx, op, &src_leaves, &dst_leaves)
     {
         return Ok(());
     }
@@ -472,26 +472,29 @@ fn is_ac_identity_term(terms: &[CertNode], op: CertAcOp, tid: CertTermId) -> boo
 }
 
 fn ac_idempotent_reduction_ok(
-    flags: CertLawFlags,
+    ctx: StepVerifyCtx<'_>,
     op: CertAcOp,
     src_leaves: &[CertTermId],
     dst_leaves: &[CertTermId],
 ) -> bool {
     let ok_op = match op {
-        CertAcOp::And | CertAcOp::Or | CertAcOp::BitAnd | CertAcOp::BitOr => {
-            flags.contains_bits(CertLawFlags::EXACT_BOOLEAN_BITWISE_BIT)
-        }
+        CertAcOp::And | CertAcOp::Or | CertAcOp::BitAnd | CertAcOp::BitOr => ctx
+            .flags
+            .contains_bits(CertLawFlags::EXACT_BOOLEAN_BITWISE_BIT),
         CertAcOp::Min | CertAcOp::Max | CertAcOp::SetUnion | CertAcOp::SetInter => true,
         CertAcOp::Add | CertAcOp::Mul | CertAcOp::BitXor => false,
     };
     if !ok_op || dst_leaves.len() >= src_leaves.len() {
         return false;
     }
-    let mut s_set = src_leaves.to_vec();
+    let (mut s_set, mut d_set) = (src_leaves.to_vec(), dst_leaves.to_vec());
     s_set.sort_unstable();
-    s_set.dedup();
-    let mut d_set = dst_leaves.to_vec();
     d_set.sort_unstable();
+    let keep = |t: &&CertTermId| ctx.ta.has_wipe[t.0 as usize];
+    if !s_set.iter().filter(keep).eq(d_set.iter().filter(keep)) {
+        return false;
+    }
+    s_set.dedup();
     d_set.dedup();
     s_set == d_set
 }

@@ -904,7 +904,10 @@ fn zero_tangent_aggregates_record_edges_kink_propagation_and_rooted_ctrl() -> Te
     mb_rk.set_entry(frk);
     assert!(matches!(
         jvp_module(&mb_rk.finish(), &JvpConfig::strict_ieee(nd)),
-        Err(JvpError::MalformedOperand { .. })
+        Err(
+            JvpError::InvalidZir(zed_zir::ZirError::ArityMismatch { .. })
+                | JvpError::MalformedOperand { .. }
+        )
     ));
 
     let mut mb_ro = ModuleBuilder::new();
@@ -926,7 +929,10 @@ fn zero_tangent_aggregates_record_edges_kink_propagation_and_rooted_ctrl() -> Te
     mb_ro.set_entry(fro);
     assert!(matches!(
         jvp_module(&mb_ro.finish(), &JvpConfig::strict_ieee(nd)),
-        Err(JvpError::MalformedOperand { .. })
+        Err(
+            JvpError::InvalidZir(zed_zir::ZirError::ArityMismatch { .. })
+                | JvpError::MalformedOperand { .. }
+        )
     ));
     Ok(())
 }

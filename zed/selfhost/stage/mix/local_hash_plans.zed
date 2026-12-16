@@ -1,0 +1,59 @@
+//! Plan-metadata hashing helpers for `stage.mix.local_hash`.
+//!
+//! Mirrors: crates/zed-stage/src/mix/local_hash.rs (`ParForkPlan` and `DagSchedulePlan` hashing).
+
+import hash.hasher.{FramedHasher};
+
+import zir.ir.{ZirModule, zir_par_fork_plan_for};
+
+import zir.ir_ids.{NodeId};
+
+/// Hashes optional `ParForkPlan` metadata attached to [nid] into [h1].
+hash_par_fork_plan_meta(
+  h1: FramedHasher,
+  m: ZirModule,
+  nid: NodeId,
+) -> FramedHasher = match zir_par_fork_plan_for(m, nid) {
+  #none -> h1,
+  #some(p) -> {
+    has_g = match p.guard { #none -> false, #some(_) -> true };
+    hp = h1.write_bool(p.cryptosafe).write_u8(p.spec_mem_headroom_pct).write_bool(has_g);
+    loop i {
+      initial .hx = hp.write_u64(p.branch_quanta.len);
+      while i < p.branch_quanta.len;
+      hx' = match p.branch_quanta[i] {
+        #outOfBounds -> hx,
+        q -> hx
+          .write_u32(q.work_lb_us)
+          .write_u32(q.work_ub_us)
+          .write_u32(q.depth_ub_us)
+          .write_u64(q.alloc_bytes_ub)
+          .write_bool(q.super_constant),
+      };
+    }.hx
+  },
+};
+
+/// Hashes optional `DagSchedulePlan` edges and output sources at [si] into [h1].
+hash_dag_schedule_plan_meta(
+  h1: FramedHasher,
+  m: ZirModule,
+  si: int,
+) -> FramedHasher = match m.dag_schedules[si] {
+  #outOfBounds -> h1,
+  plan -> {
+    he = loop i {
+      initial .hx = h1.write_u64(plan.edges.len);
+      while i < plan.edges.len;
+      hx' = match plan.edges[i] { #outOfBounds -> hx, e -> hx.write_u32(e.from_chunk).write_u32(e.to_chunk) };
+    }.hx;
+    loop i {
+      initial .hx = he.write_u64(plan.output_sources.len);
+      while i < plan.output_sources.len;
+      hx' = match plan.output_sources[i] {
+        #outOfBounds -> hx,
+        s -> hx.write_u32(s.chunk_idx).write_u32(s.result_idx),
+      };
+    }.hx
+  },
+};

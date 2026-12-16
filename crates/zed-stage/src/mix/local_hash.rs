@@ -227,6 +227,14 @@ fn hash_par_fork_node(
     if let Some(plan) = module.par_fork_plan_for(nid) {
         h.write_bool(plan.cryptosafe);
         h.write_u8(plan.spec_mem_headroom_pct);
+        h.write_bool(plan.guard.is_some());
+        h.write_u64(plan.branch_quanta.len() as u64);
+        for q in &plan.branch_quanta {
+            h.write_u64((u64::from(q.work_lb_us) << 32) | u64::from(q.work_ub_us));
+            h.write_u32(q.depth_ub_us);
+            h.write_u64(q.alloc_bytes_ub);
+            h.write_bool(q.super_constant);
+        }
     }
     push_rev_regions(h, module.par_fork_branches(branches).unwrap_or(&[]), rstack);
 }
@@ -240,7 +248,16 @@ fn hash_dag_schedule_node(
     let (fork_mode, chunks, schedule_idx) = meta;
     h.write_tag(13);
     h.write_tag(fork_mode as u8);
-    h.write_u32(schedule_idx);
+    if let Some(plan) = module.dag_schedules.get(schedule_idx as usize) {
+        h.write_u64(plan.edges.len() as u64);
+        for e in &plan.edges {
+            h.write_u64((u64::from(e.from_chunk) << 32) | u64::from(e.to_chunk));
+        }
+        h.write_u64(plan.output_sources.len() as u64);
+        for &(c, r) in &plan.output_sources {
+            h.write_u64((u64::from(c) << 32) | u64::from(r));
+        }
+    }
     push_rev_regions(h, module.dag_schedule_chunks(chunks).unwrap_or(&[]), rstack);
 }
 

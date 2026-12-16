@@ -278,7 +278,7 @@ local check_return(rid: RegionId, reg: Region, nid: NodeId, inputs: [ValueId], o
 local check_prim_arity(rid: RegionId, nid: NodeId, op: PrimOp, inputs: [ValueId], outputs: [ValueId]) -> #ok
   | #err(ZirError) {
   arity = prim_op_arity(op);
-  is_map_make = match op { #mapMake -> true, _ -> false };
+  is_map_make = match op { #mapMake -> true, #recordMake -> true, _ -> false };
   is_reindex = match op { #reindex -> true, _ -> false };
   if !prim_arity_matches(arity, inputs.len) {
     #err(arity_err(rid, nid, prim_arity_expected_count(arity), inputs.len))

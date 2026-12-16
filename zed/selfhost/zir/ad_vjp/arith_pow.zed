@@ -36,7 +36,7 @@ import num.float.{canon_f64_get};
 
 import num.float32.{canon_f32_to_f64};
 
-import num.rat.{rat_one, rat_sub};
+import num.rat.{rat_is_zero, rat_one, rat_sub};
 
 import span.types.{Span};
 
@@ -166,24 +166,28 @@ local emit_pow_base_coef(
   span: Span,
 ) -> (VjpState, int) {
   base_ty = scalar_carrier_to_zir_type(carrier);
-  dec_opt = match lookup_const_val(st.src, orig_b) {
-    #some(cval) -> dec_const_exp(cval, carrier),
-    #none -> #none,
-  };
-  match dec_opt {
-    #some(pair) -> {
-      em1 = vb_emit_const_ty(st.builder, rev_rid, pair[0], pair[1], span);
-      ap = vb_emit_prim_ty(em1.b, rev_rid, #pow, [pa, em1.val], base_ty, span);
-      mul = vb_emit_prim_ty(ap.b, rev_rid, #mul, [pb, ap.val], base_ty, span);
-      (st with { builder = mul.b }, mul.val)
-    },
-    #none -> {
-      one = vb_emit_const_ty(st.builder, rev_rid, scalar_carrier_one_const(carrier), base_ty, span);
-      bm1 = vb_emit_prim_ty(one.b, rev_rid, #sub, [pb, one.val], base_ty, span);
-      ap = vb_emit_prim_ty(bm1.b, rev_rid, #pow, [pa, bm1.val], base_ty, span);
-      mul = vb_emit_prim_ty(ap.b, rev_rid, #mul, [pb, ap.val], base_ty, span);
-      (st with { builder = mul.b }, mul.val)
-    },
+  cv_opt = lookup_const_val(st.src, orig_b);
+  is_z = match cv_opt { #some(cval) -> is_zero_const_exp(cval, carrier), #none -> false };
+  if is_z {
+    z = vb_emit_const_ty(st.builder, rev_rid, scalar_carrier_zero_const(carrier), base_ty, span);
+    (st with { builder = z.b }, z.val)
+  } else {
+    dec_opt = match cv_opt { #some(cval) -> dec_const_exp(cval, carrier), #none -> #none };
+    match dec_opt {
+      #some(pair) -> {
+        em1 = vb_emit_const_ty(st.builder, rev_rid, pair[0], pair[1], span);
+        ap = vb_emit_prim_ty(em1.b, rev_rid, #pow, [pa, em1.val], base_ty, span);
+        mul = vb_emit_prim_ty(ap.b, rev_rid, #mul, [pb, ap.val], base_ty, span);
+        (st with { builder = mul.b }, mul.val)
+      },
+      #none -> {
+        one = vb_emit_const_ty(st.builder, rev_rid, scalar_carrier_one_const(carrier), base_ty, span);
+        bm1 = vb_emit_prim_ty(one.b, rev_rid, #sub, [pb, one.val], base_ty, span);
+        ap = vb_emit_prim_ty(bm1.b, rev_rid, #pow, [pa, bm1.val], base_ty, span);
+        mul = vb_emit_prim_ty(ap.b, rev_rid, #mul, [pb, ap.val], base_ty, span);
+        (st with { builder = mul.b }, mul.val)
+      },
+    }
   }
 }
 
@@ -324,6 +328,14 @@ local dec_const_exp(cval: ConstVal, carrier: ScalarCarrier) -> OptDecConst = mat
   #f32(f) -> if carrier == #f32 { #some((#f32(canon_f32_from_val(canon_f32_to_f64(f) - 1.0)), #f32)) } else {
     #none
   },
-  #rat(r) -> #some((#rat(rat_sub(r, rat_one())), #rat)),
+  #rat(r) -> if carrier == #rat then #some((#rat(rat_sub(r, rat_one())), #rat)) else #none,
   _ -> #none,
+};
+
+/// Returns `true` when [cval] is an exact zero constant matching [carrier].
+local is_zero_const_exp(cval: ConstVal, carrier: ScalarCarrier) -> bool = match cval {
+  #f64(f) -> carrier == #f64 && canon_f64_get(f) == 0.0,
+  #f32(f) -> carrier == #f32 && canon_f32_to_f64(f) == 0.0,
+  #rat(r) -> carrier == #rat && rat_is_zero(r),
+  _ -> false,
 };

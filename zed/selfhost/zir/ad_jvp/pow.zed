@@ -13,7 +13,14 @@ import zir.ad_jvp.jvp_emit.{jb_emit_const_ty, jb_emit_prim_ty, jb_expect_1, jb_e
 
 import zir.ad_jvp.jvp_emit_ctrl.{jb_emit_apply};
 
-import zir.ad_jvp.pow_const.{OptDecExp, dec_const_exponent, emit_pow_const_int, emit_pow_const_scalar};
+import zir.ad_jvp.pow_const.{
+  OptDecExp,
+  dec_const_exponent,
+  emit_pow_const_int,
+  emit_pow_const_scalar,
+  emit_pow_zero_const,
+  is_zero_const_exponent,
+};
 
 import zir.ad_jvp.shared.{
   ScalarCarrier,
@@ -170,12 +177,15 @@ local emit_pow_after_const(
   if is_dyn_int {
     #err(#unsupportedPrimOp(UnsupportedPrimOpErr(node: orig_nid, op: #pow)))
   } else if tangent_val_is_zero(tb) || tangent_val_is_unit(tb) {
-    dec_opt: OptDecExp = match opt_cv { #some(cv) -> dec_const_exponent(cv, carrier), #none -> #none };
-    match dec_opt {
-      #some(pair) -> #ok(
-        emit_pow_const_scalar(st, jvp_rid, carrier, pa, pb, ta, ta_ty, py, pair[0], pair[1], span),
-      ),
-      #none -> emit_pow_general(st, jvp_rid, orig_nid, carrier, pa, ta, ta_ty, pb, tb, tb_ty, py, span),
+    is_zero_exp = match opt_cv { #some(cv) -> is_zero_const_exponent(cv, carrier), #none -> false };
+    if is_zero_exp { #ok(emit_pow_zero_const(st, jvp_rid, carrier, ta, ta_ty, py, span)) } else {
+      dec_opt: OptDecExp = match opt_cv { #some(cv) -> dec_const_exponent(cv, carrier), #none -> #none };
+      match dec_opt {
+        #some(pair) -> #ok(
+          emit_pow_const_scalar(st, jvp_rid, carrier, pa, pb, ta, ta_ty, py, pair[0], pair[1], span),
+        ),
+        #none -> emit_pow_general(st, jvp_rid, orig_nid, carrier, pa, ta, ta_ty, pb, tb, tb_ty, py, span),
+      }
     }
   } else { emit_pow_general(st, jvp_rid, orig_nid, carrier, pa, ta, ta_ty, pb, tb, tb_ty, py, span) }
 }

@@ -863,7 +863,10 @@ fn malformed_record_make_and_zero_checkpoint_budget_errors() -> TestRes {
     mb.set_entry(f);
     assert!(matches!(
         vjp_module(&mb.finish(), &VjpConfig::strict_ieee(nd)),
-        Err(VjpError::MalformedOperand { .. })
+        Err(
+            VjpError::InvalidZir(zed_zir::ZirError::ArityMismatch { .. })
+                | VjpError::MalformedOperand { .. }
+        )
     ));
 
     // Non-atom RecordMake key rejected.
