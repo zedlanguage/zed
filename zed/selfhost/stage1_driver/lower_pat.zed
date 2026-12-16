@@ -11,6 +11,8 @@ import intern.interner.{interner_resolve_or_empty};
 
 import ir.{IR_ADD, IR_CMP, IR_DIV, IR_MOD, IR_MUL, IR_SELECT, IR_SUB, TY_I64};
 
+import lower_bigint.{IR_INT_CHECKED};
+
 import syntax.ast.{arena_pat};
 
 import syntax.ast.expr_ops.{MatchArm};
@@ -40,25 +42,25 @@ import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
 
 /// Emits exact Euclidean integer division `a div b` (`a.div_euclid(b)`) matching host `zedc` bit-for-bit.
 emit_euc_div(b: IrBuilder, va: int, vb: int) -> (IrBuilder, int) {
-  (b1, q) = irb_emit(b, IR_DIV, TY_I64, va, vb, 0, 0, 0);
-  (b2, qb) = irb_emit(b1, IR_MUL, TY_I64, q, vb, 0, 0, 0);
-  (b3, r) = irb_emit(b2, IR_SUB, TY_I64, va, qb, 0, 0, 0);
+  (b1, q) = irb_emit(b, IR_DIV, TY_I64, va, vb, 0, IR_INT_CHECKED, 0);
+  (b2, qb) = irb_emit(b1, IR_MUL, TY_I64, q, vb, 0, IR_INT_CHECKED, 0);
+  (b3, r) = irb_emit(b2, IR_SUB, TY_I64, va, qb, 0, IR_INT_CHECKED, 0);
   (b4, z) = irb_const_i64(b3, 0);
-  (b5, r_neg) = irb_emit(b4, IR_CMP, TY_I64, r, z, CC_L, 0, 0);
-  (b6, b_pos) = irb_emit(b5, IR_CMP, TY_I64, vb, z, CC_G, 0, 0);
+  (b5, r_neg) = irb_emit(b4, IR_CMP, TY_I64, r, z, CC_L, IR_INT_CHECKED, 0);
+  (b6, b_pos) = irb_emit(b5, IR_CMP, TY_I64, vb, z, CC_G, IR_INT_CHECKED, 0);
   (b7, m1) = irb_const_i64(b6, -1);
   (b8, p1) = irb_const_i64(b7, 1);
   (b9, adj) = irb_emit(b8, IR_SELECT, TY_I64, b_pos, m1, p1, 0, 0);
-  (b10, q_adj) = irb_emit(b9, IR_ADD, TY_I64, q, adj, 0, 0, 0);
+  (b10, q_adj) = irb_emit(b9, IR_ADD, TY_I64, q, adj, 0, IR_INT_CHECKED, 0);
   irb_emit(b10, IR_SELECT, TY_I64, r_neg, q_adj, q, 0, 0)
 }
 
 /// Emits exact Euclidean non-negative modulus `a mod b` (`a.rem_positive(b)`) matching host `zedc`.
 emit_euc_mod(b: IrBuilder, va: int, vb: int) -> (IrBuilder, int) {
-  (b1, r) = irb_emit(b, IR_MOD, TY_I64, va, vb, 0, 0, 0);
+  (b1, r) = irb_emit(b, IR_MOD, TY_I64, va, vb, 0, IR_INT_CHECKED, 0);
   (b2, z) = irb_const_i64(b1, 0);
-  (b3, r_neg) = irb_emit(b2, IR_CMP, TY_I64, r, z, CC_L, 0, 0);
-  (b4, rb) = irb_emit(b3, IR_ADD, TY_I64, r, vb, 0, 0, 0);
+  (b3, r_neg) = irb_emit(b2, IR_CMP, TY_I64, r, z, CC_L, IR_INT_CHECKED, 0);
+  (b4, rb) = irb_emit(b3, IR_ADD, TY_I64, r, vb, 0, IR_INT_CHECKED, 0);
   irb_emit(b4, IR_SELECT, TY_I64, r_neg, rb, r, 0, 0)
 }
 

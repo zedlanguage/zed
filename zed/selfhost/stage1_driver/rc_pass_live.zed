@@ -20,13 +20,14 @@ import ir.{
   IR_TAIL_CALL_INDIRECT,
   IR_ADD,
   IR_CMP,
+  IR_NEG,
 };
 
 import stage1_driver.ir_build.{IrBuilder};
 
 import stage1_driver.lower_frames.{ExtPool};
 
-import stage1_driver.rc_meta.{RC_NONE, rt_call_rc_sig};
+import stage1_driver.rc_meta.{RC_INT, RC_NONE, rt_call_rc_sig};
 
 import stage1_driver.rc_pass.{RcAnalysis};
 
@@ -39,23 +40,28 @@ inst_rc_operands(b: IrBuilder, an: RcAnalysis, fn_cnt: int, exts: ExtPool, i: in
   if op == IR_STORE_I64 {
     base = gi(b.a0, i, -1);
     val = gi(b.a1, i, -1);
-    ow = if val >= 0 && gi(an.vrc, val, 0) != RC_NONE then [val] else [];
-    br = if base >= 0 && gi(an.vrc, base, 0) != RC_NONE then [base] else [];
+    vk = if val >= 0 then gi(an.vrc, val, 0) else 0;
+    ow = if vk != RC_NONE && vk != RC_INT then [val] else [];
+    br0: [int] = if base >= 0 && gi(an.vrc, base, 0) != RC_NONE then [base] else [];
+    br = if vk == RC_INT then br0.push(val) else br0;
     (ow, br)
   } else if op == IR_CALL || op == IR_CALL_WORD {
     sym = gi(b.a0, i, -1);
     cs = gi(b.a1, i, 0);
     cl = gi(b.a2, i, 0);
-    own_m = if sym >= 0 && sym < fn_cnt { -1 } else if sym >= fn_cnt {
-      rt_call_rc_sig(exts.names[sym - fn_cnt] else #outOfBounds -> "").owned_mask
-    } else { 0 };
+    cnm = if sym >= fn_cnt then (exts.names[sym - fn_cnt] else #outOfBounds -> "") else "";
+    own_m = if sym >= 0 && sym < fn_cnt { -1 } else if sym >= fn_cnt { rt_call_rc_sig(cnm).owned_mask } else {
+      0
+    };
     st = loop k {
       initial .ow: [int] = [];
       initial .br: [int] = [];
       while k < cl;
       u = gi(b.call_args, cs + k, -1);
-      if u >= 0 && gi(an.vrc, u, 0) != RC_NONE {
-        is_own = own_m < 0 || bitAnd(shr(own_m, k), 1) != 0;
+      uk = if u >= 0 then gi(an.vrc, u, 0) else 0;
+      if uk != RC_NONE {
+        int_own = uk != RC_INT || sym < fn_cnt || cnm == "s1_int_return_main";
+        is_own = int_own && (own_m < 0 || bitAnd(shr(own_m, k), 1) != 0);
         if is_own {
           ow' = ow.push(u);
         } else {
@@ -87,7 +93,7 @@ inst_rc_operands(b: IrBuilder, an: RcAnalysis, fn_cnt: int, exts: ExtPool, i: in
     ([], b2)
   } else if op >= IR_ADD && op <= IR_CMP {
     x = gi(b.a0, i, -1);
-    y = gi(b.a1, i, -1);
+    y = if op == IR_NEG then -1 else gi(b.a1, i, -1);
     b1: [int] = if x >= 0 && gi(an.vrc, x, 0) != RC_NONE then [x] else [];
     b2 = if y >= 0 && gi(an.vrc, y, 0) != RC_NONE then b1.push(y) else b1;
     ([], b2)
@@ -149,7 +155,7 @@ compute_block_live_after(b: IrBuilder, an: RcAnalysis, blk: int) -> [Set(int)] {
         }.s
       } else if op >= IR_ADD && op <= IR_CMP {
         u0 = gi(b.a0, idx, -1);
-        u1 = gi(b.a1, idx, -1);
+        u1 = if op == IR_NEG then -1 else gi(b.a1, idx, -1);
         ca = if u0 >= 0 && gi(an.vrc, u0, 0) != RC_NONE then c1.insert(u0) else c1;
         if u1 >= 0 && gi(an.vrc, u1, 0) != RC_NONE then ca.insert(u1) else ca
       } else { c1 };

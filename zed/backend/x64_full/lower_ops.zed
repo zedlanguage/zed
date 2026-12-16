@@ -107,10 +107,12 @@ import ir.{
   IR_SUB,
   IR_TZCNT,
   IR_XOR,
+  IrFunc,
   RegAllocPlan,
+  TY_F64,
 };
 
-import par_copy.{emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
+import par_copy.{emit_par_copy, vreg_loc_id, emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
 
 /// Emits signed `idiv` trap guard (`r10 == 0` -> `eax=101; ud2`, `i64::MIN / -1` -> `eax=102; ud2`).
 local emit_div_guard(buf: [int]) -> [int] {
@@ -350,4 +352,63 @@ emit_epilogue_teardown(
     b' = emit1(b1, mk_inst(OP_POP_R, reg, 0, 0, 0, 0, 0, 0));
   }.b;
   emit1(b_pop, mk_inst(OP_POP_R, REG_RBP, 0, 0, 0, 0, 0, 0))
+}
+
+/// Patches all recorded intra-function `rel32` branch fixups in Pass 2 (`O(fixups)`).
+///
+/// ## Params
+/// - [code]: Emitted x86-64 machine-code buffer from Pass 1.
+/// - [blk_offs]: Byte offset of each basic block in [code].
+/// - [fix_offs]: Byte offsets of `rel32` branch displacements to patch.
+/// - [fix_blks]: Target basic-block indices corresponding to [fix_offs].
+///
+/// ## Returns
+/// Patched machine-code buffer, or `#invalidIr` if any fixup is out of bounds or overflows `i32`.
+patch_branch_fixups(code: [int], blk_offs: [int], fix_offs: [int], fix_blks: [int]) -> [int] | #invalidIr {
+  res = loop k {
+    initial .b = code;
+    initial .ok = true;
+    while k < fix_offs.len && ok;
+    poff = gi(fix_offs, k, -1);
+    tgt = gi(fix_blks, k, -1);
+    toff = gi(blk_offs, tgt, -1);
+    rel = toff - (poff + IMM32_BYTES);
+    if poff < 0 || poff + IMM32_BYTES > b.len || toff < 0 || !fits_i32(rel) {
+      ok' = false;
+    } else {
+      b' = patch_i32(b, poff, rel);
+    };
+  };
+  if res.ok then res.b else #invalidIr
+}
+
+/// Emits parallel block-parameter phi moves for `IR_JMP` slice `[ps .. ps + pl)`.
+///
+/// ## Params
+/// - [buf]: Current machine-code buffer.
+/// - [fn]: Validated `IrFunc` providing `phi_dsts`, `phi_srcs`, and `types`.
+/// - [ra]: Register allocation plan.
+/// - [ps]: Starting index in `fn.phi_dsts` / `fn.phi_srcs`.
+/// - [pl]: Number of phi assignments along the edge.
+///
+/// ## Returns
+/// Updated machine-code buffer with GPR and XMM parallel-copy moves appended.
+emit_phi_edge(buf: [int], fn: IrFunc, ra: RegAllocPlan, ps: int, pl: int) -> [int] {
+  split = loop k {
+    initial .gd: [int] = [];
+    initial .gs: [int] = [];
+    initial .xd: [int] = [];
+    initial .xs: [int] = [];
+    while k < pl;
+    dv = gi(fn.phi_dsts, ps + k, 0);
+    sv = gi(fn.phi_srcs, ps + k, 0);
+    if gi(fn.types, dv, 0) == TY_F64 {
+      xd' = xd.push(vreg_loc_id(ra, dv));
+      xs' = xs.push(vreg_loc_id(ra, sv));
+    } else {
+      gd' = gd.push(vreg_loc_id(ra, dv));
+      gs' = gs.push(vreg_loc_id(ra, sv));
+    };
+  };
+  emit_par_copy(emit_par_copy(buf, ra, split.gd, split.gs, false), ra, split.xd, split.xs, true)
 }

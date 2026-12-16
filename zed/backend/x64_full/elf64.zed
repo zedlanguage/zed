@@ -29,6 +29,8 @@ import elf64_consts.{
 
 import lower.{RELOC_ABS64, RELOC_PC32, RELOC_PLT32, RELOC_SYM_FMA_F64, RELOC_SYM_RODATA, UnitImage};
 
+import lower_bigint.{RELOC_SYM_BI_MIN, reloc_helper_sym_name};
+
 import x64_enc_consts.{BYTE_MASK, IMM32_BYTES, IMM64_BYTES, U32_RADIX, X64_OPC_NOP};
 
 // --- 1. String Table & Patchable `UnitImage` Helpers ---
@@ -296,10 +298,12 @@ local validate_elf_input(inp: Elf64Input) -> bool {
       while i < rc_cnt && ok;
       ro = gi(inp.reloc_offs, i, -1);
       rk = gi(inp.reloc_kinds, i, -1);
-      rs = gi(inp.reloc_syms, i, -3);
+      rs = gi(inp.reloc_syms, i, RELOC_SYM_BI_MIN - 1);
       w = if rk == RELOC_ABS64 then IMM64_BYTES else if rk == RELOC_PC32
         || rk == RELOC_PLT32 then IMM32_BYTES else 0;
-      sym_ok = rs == RELOC_SYM_RODATA || rs == RELOC_SYM_FMA_F64 || rs >= 0 && rs < tot_g;
+      sym_ok = rs == RELOC_SYM_RODATA
+        || rs <= RELOC_SYM_FMA_F64 && rs >= RELOC_SYM_BI_MIN
+        || rs >= 0 && rs < tot_g;
       if w == 0 || ro < 0 || ro + w > inp.code.len || !sym_ok {
         ok' = false;
       };
@@ -359,26 +363,46 @@ local emit_rela_and_syms(
   }.out
 }
 
-/// Rewrites `RELOC_SYM_FMA_F64` relocations in [inp] to an explicit `"zed_rt_fma_f64"` external symbol.
-local materialize_fma_helper_sym(inp: Elf64Input) -> Elf64Input {
-  needs_fma = loop i {
+/// Finds index of [name] in [exts], or `-1` if absent.
+local find_ext_sym(exts: [Utf8String], name: Utf8String) -> int = loop i {
+  initial .found = -1;
+  while i < exts.len && found < 0;
+  if (exts[i] else #outOfBounds -> "") == name {
+    found' = i;
+  };
+}.found;
+
+/// Rewrites one negative sentinel relocation ID [sid] in [inp] to an explicit external symbol [name].
+local materialize_one_helper(inp: Elf64Input, sid: int, name: Utf8String) -> Elf64Input {
+  needs = loop i {
     initial .hit = false;
     while i < inp.reloc_syms.len && !hit;
-    if gi(inp.reloc_syms, i, 0) == RELOC_SYM_FMA_F64 {
+    if gi(inp.reloc_syms, i, 0) == sid {
       hit' = true;
     };
   }.hit;
-  if !needs_fma { inp } else {
-    fma_sym = inp.fn_offs.len + inp.ext_names.len;
+  if !needs { inp } else {
+    ex = find_ext_sym(inp.ext_names, name);
+    exts = if ex >= 0 then inp.ext_names else inp.ext_names.push(name);
+    sym_idx = inp.fn_offs.len + (if ex >= 0 then ex else inp.ext_names.len);
     rs2 = loop i {
       initial .out: [int] = [];
       while i < inp.reloc_syms.len;
       rs = gi(inp.reloc_syms, i, 0);
-      out' = out.push(if rs == RELOC_SYM_FMA_F64 then fma_sym else rs);
+      out' = out.push(if rs == sid then sym_idx else rs);
     }.out;
-    inp with { ext_names = inp.ext_names.push("zed_rt_fma_f64"), reloc_syms = rs2 }
+    inp with { ext_names = exts, reloc_syms = rs2 }
   }
 }
+
+/// Rewrites negative sentinel relocations (`-2..=RELOC_SYM_BI_MIN`) to explicit external symbols.
+local materialize_helper_syms(inp: Elf64Input) -> Elf64Input = loop k {
+  initial .cur = inp;
+  while RELOC_SYM_FMA_F64 - k >= RELOC_SYM_BI_MIN;
+  sid = RELOC_SYM_FMA_F64 - k;
+  nm = if sid == RELOC_SYM_FMA_F64 then "zed_rt_fma_f64" else reloc_helper_sym_name(sid);
+  cur' = materialize_one_helper(cur, sid, nm);
+}.cur;
 
 /// Emits a complete linkable relocatable ELF64 `.o` (`EM_X86_64 = 62`) object file.
 ///
@@ -389,7 +413,7 @@ local materialize_fma_helper_sym(inp: Elf64Input) -> Elf64Input {
 /// Complete ELF64 `.o` byte vector, or `#elfError` fail-closed on malformed inputs.
 elf64_emit_object(inp_raw: Elf64Input) -> [int] | #elfError {
   if !validate_elf_input(inp_raw) { #elfError } else {
-    inp = materialize_fma_helper_sym(inp_raw);
+    inp = materialize_helper_syms(inp_raw);
     shstr, sh_noffs = strtab_add_all(
       [0],
       [".text", ".rodata", ".rela.text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"],

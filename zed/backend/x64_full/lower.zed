@@ -16,7 +16,7 @@ import x64_abi_consts.{
 
 import x64_enc_consts.{IMM32_BYTES, IMM64_BYTES};
 
-import bytes_util.{append_ints, fill_ints, fits_i32, gi, patch_i32, si};
+import bytes_util.{append_ints, fill_ints, fits_i32, gi, si};
 
 import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
 
@@ -90,7 +90,17 @@ import ir.{
   ra_sysv_gpr_arg,
 };
 
-import lower_ops.{emit_const_f64, emit_const_gpr, emit_epilogue_teardown, lower_f64_op, lower_int_op};
+import lower_bigint.{BiEmitOut, IR_INT_CHECKED, is_checked_int_op, lower_checked_int_op};
+
+import lower_ops.{
+  emit_const_f64,
+  emit_const_gpr,
+  emit_epilogue_teardown,
+  lower_f64_op,
+  lower_int_op,
+  emit_phi_edge,
+  patch_branch_fixups,
+};
 
 import par_copy.{emit1, emit_par_copy, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm, vreg_loc_id};
 
@@ -257,27 +267,6 @@ local marshal_call_args(
   emit_par_copy(b_gpr, ra, res.xd, res.xs, true)
 }
 
-/// Emits parallel block-parameter phi moves for `IR_JMP` slice `[ps .. ps + pl)`.
-local emit_phi_edge(buf: [int], fn: IrFunc, ra: RegAllocPlan, ps: int, pl: int) -> [int] {
-  split = loop k {
-    initial .gd: [int] = [];
-    initial .gs: [int] = [];
-    initial .xd: [int] = [];
-    initial .xs: [int] = [];
-    while k < pl;
-    dv = gi(fn.phi_dsts, ps + k, 0);
-    sv = gi(fn.phi_srcs, ps + k, 0);
-    if gi(fn.types, dv, 0) == TY_F64 {
-      xd' = xd.push(vreg_loc_id(ra, dv));
-      xs' = xs.push(vreg_loc_id(ra, sv));
-    } else {
-      gd' = gd.push(vreg_loc_id(ra, dv));
-      gs' = gs.push(vreg_loc_id(ra, sv));
-    };
-  };
-  emit_par_copy(emit_par_copy(buf, ra, split.gd, split.gs, false), ra, split.xd, split.xs, true)
-}
-
 // --- 3. Memory, `.rodata`, Call, Wipe, & Terminator Lowering ---
 
 /// Lowers memory, `.rodata`, symbol-address, call, word-hi, and wipe non-terminator instructions.
@@ -400,11 +389,31 @@ local lower_one_inst(
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);
     u2 = gi(fn.a2, i, 0);
-    nb = match try_lower_x64_superopt([], fn, ra, ana, i, op, u0, u1, u2) {
-      #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
-      opt_buf -> append_ints(buf, opt_buf),
-    };
-    (nb, st)
+    if !fn.cryptosafe && gi(fn.imm, i, 0) == IR_INT_CHECKED && is_checked_int_op(op) {
+      o0 = BiEmitOut(
+        buf:,
+        rel_offs: st.rel_offs,
+        rel_kinds: st.rel_kinds,
+        rel_syms: st.rel_syms,
+        rel_adds: st.rel_adds,
+      );
+      o1 = lower_checked_int_op(o0, ra, i, op, u0, u1, u2);
+      (
+        o1.buf,
+        st with {
+          rel_offs = o1.rel_offs,
+          rel_kinds = o1.rel_kinds,
+          rel_syms = o1.rel_syms,
+          rel_adds = o1.rel_adds,
+        },
+      )
+    } else {
+      nb = match try_lower_x64_superopt([], fn, ra, ana, i, op, u0, u1, u2) {
+        #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
+        opt_buf -> append_ints(buf, opt_buf),
+      };
+      (nb, st)
+    }
   } else if op == IR_FMA && !isa_has_features(fn.host_features, bitOr(FEAT_AVX, FEAT_FMA)) {
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);
@@ -427,26 +436,6 @@ local lower_one_inst(
   } else if op >= IR_JMP { lower_term_op(buf, st, fn, ra, i, cur_blk) } else {
     lower_mem_call_op(buf, st, fn, ra, i)
   }
-}
-
-/// Patches all recorded intra-function `rel32` branch fixups in Pass 2 (`O(fixups)`).
-local patch_branch_fixups(code: [int], blk_offs: [int], fix_offs: [int], fix_blks: [int]) -> [int]
-  | #invalidIr {
-  res = loop k {
-    initial .b = code;
-    initial .ok = true;
-    while k < fix_offs.len && ok;
-    poff = gi(fix_offs, k, -1);
-    tgt = gi(fix_blks, k, -1);
-    toff = gi(blk_offs, tgt, -1);
-    rel = toff - (poff + IMM32_BYTES);
-    if poff < 0 || poff + IMM32_BYTES > b.len || toff < 0 || !fits_i32(rel) {
-      ok' = false;
-    } else {
-      b' = patch_i32(b, poff, rel);
-    };
-  };
-  if res.ok then res.b else #invalidIr
 }
 
 /// Lowers a validated `IrFunc` and its precomputed `RegAllocPlan` into a Patchable [UnitImage] in 2 passes.

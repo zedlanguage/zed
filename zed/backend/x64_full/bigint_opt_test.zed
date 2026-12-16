@@ -1,0 +1,238 @@
+//! Unit and regression tests for `x64_full` checked arbitrary-precision integer overflow lowering (`BUG-3`
+//! `i64::MIN div (-1)` promotion and `BUG-4` checked `+`/`-`/`*`/`neg`/`div`/`mod`/`cmp` with zero-overhead
+//! unchecked and `@cryptosafe` fast paths) (`PortCaps = []`).
+
+import bytes_util.{gi};
+
+import elf64.{Elf64Input, elf64_emit_object};
+
+import inst.{CC_L};
+
+import ir.{IR_ADD, IR_CMP, IR_DIV, IR_MOD, IR_MUL, IR_NEG, IR_PARAM, IR_RET, IR_SUB, IrFunc, TY_I64};
+
+import isa_tiers.{TIER_BASELINE_MASK};
+
+import liveness.{compute_liveness};
+
+import lower.{RELOC_PC32, RELOC_PLT32};
+
+import lower_bigint.{
+  IR_INT_CHECKED,
+  RELOC_SYM_BI_ACTIVE,
+  RELOC_SYM_BI_ADD,
+  RELOC_SYM_BI_CMP,
+  RELOC_SYM_BI_DIV,
+  RELOC_SYM_BI_MIN,
+  RELOC_SYM_BI_MOD,
+  RELOC_SYM_BI_MUL,
+  RELOC_SYM_BI_NEG,
+  RELOC_SYM_BI_SUB,
+};
+
+import pipeline.{compile_and_verify_fn};
+
+import x64_abi_consts.{RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS};
+
+/// Builds a 2-arg `i64` binary op function with [op], [imm_flag], and [cryptosafe].
+local mk_bin_fn(op: int, imm_flag: int, cryptosafe: bool) -> IrFunc = IrFunc(
+  cryptosafe:,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [4],
+  ops: [IR_PARAM, IR_PARAM, op, IR_RET],
+  types: [TY_I64, TY_I64, TY_I64, TY_I64],
+  a0: [0, 0, 0, 2],
+  a1: [0, 0, 1, 0],
+  a2: [0, 0, 0, 0],
+  imm: [0, 1, imm_flag, 0],
+  secret: [0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Builds a 1-arg `i64` unary `IR_NEG` function with [imm_flag] and [cryptosafe].
+local mk_neg_fn(imm_flag: int, cryptosafe: bool) -> IrFunc = IrFunc(
+  cryptosafe:,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [3],
+  ops: [IR_PARAM, IR_NEG, IR_RET],
+  types: [TY_I64, TY_I64, TY_I64],
+  a0: [0, 0, 1],
+  a1: [0, 0, 0],
+  a2: [0, 0, 0],
+  imm: [0, imm_flag, 0],
+  secret: [0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Builds a 2-arg `IR_CMP` (`CMP_LT`) function with [imm_flag].
+local mk_cmp_fn(imm_flag: int) -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [4],
+  ops: [IR_PARAM, IR_PARAM, IR_CMP, IR_RET],
+  types: [TY_I64, TY_I64, TY_I64, TY_I64],
+  a0: [0, 0, 0, 2],
+  a1: [0, 0, 1, 0],
+  a2: [0, 0, CC_L, 0],
+  imm: [0, 1, imm_flag, 0],
+  secret: [0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Returns `true` iff [arr] contains [target].
+local arr_has(arr: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < arr.len && !found;
+  if gi(arr, i, 0) == target {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff ASCII byte slice [needle] occurs inside [haystack].
+local bytes_has(haystack: [int], needle: Utf8String) -> bool {
+  nb = needle.bytes();
+  n = nb.len;
+  if n == 0 || haystack.len < n { false } else {
+    loop i {
+      initial .found = false;
+      while i <= haystack.len - n && !found;
+      hit = loop j {
+        initial .eq = true;
+        while j < n && eq;
+        if gi(haystack, i + j, -2) != nb[j] {
+          eq' = false;
+        };
+      }.eq;
+      if hit {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Compiles [irf], verifies MOp/decode/ISA/CT invariants, checks expected BigInt relocs, and checks ELF64
+/// materialization of [sym_name] and `g_s1_bigint_active`.
+local check_checked_op(
+  irf: IrFunc,
+  expect_sym: int,
+  sym_name: Utf8String,
+) -> bool = match compile_and_verify_fn(irf, RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS, 0, 0) {
+  #invalidIr -> false,
+  #cryptoViolation -> false,
+  #decodeError -> false,
+  #isaViolation -> false,
+  #meetsViolation -> false,
+  #ctViolation -> false,
+  cu -> {
+    u = cu.unit;
+    has_active = arr_has(u.reloc_syms, RELOC_SYM_BI_ACTIVE) && arr_has(u.reloc_kinds, RELOC_PC32);
+    has_slow = arr_has(u.reloc_syms, expect_sym) && arr_has(u.reloc_kinds, RELOC_PLT32);
+    elf_ok = match elf64_emit_object(
+      Elf64Input(
+        code: u.code,
+        rodata: [],
+        fn_offs: [0],
+        fn_lens: [u.code.len],
+        fn_names: ["bi_fn"],
+        ext_names: [sym_name],
+        ro_sym_names: [],
+        ro_sym_offs: [],
+        ro_sym_lens: [],
+        reloc_offs: u.reloc_offs,
+        reloc_kinds: u.reloc_kinds,
+        reloc_syms: u.reloc_syms,
+        reloc_addends: u.reloc_addends,
+      ),
+    ) {
+      #elfError -> false,
+      elf -> elf.len > 64 && bytes_has(elf, "g_s1_bigint_active") && bytes_has(elf, sym_name),
+    };
+    has_active && has_slow && elf_ok
+  },
+};
+
+/// Verifies every checked `IR_INT_CHECKED` op lowers cleanly, passes MOp verification, and materializes
+/// ELF64.
+test_checked_int_ops_verify_and_elf() -> bool {
+  ok_add = check_checked_op(mk_bin_fn(IR_ADD, IR_INT_CHECKED, false), RELOC_SYM_BI_ADD, "s1_int_add_slow");
+  ok_sub = check_checked_op(mk_bin_fn(IR_SUB, IR_INT_CHECKED, false), RELOC_SYM_BI_SUB, "s1_int_sub_slow");
+  ok_mul = check_checked_op(mk_bin_fn(IR_MUL, IR_INT_CHECKED, false), RELOC_SYM_BI_MUL, "s1_int_mul_slow");
+  ok_neg = check_checked_op(mk_neg_fn(IR_INT_CHECKED, false), RELOC_SYM_BI_NEG, "s1_int_neg_slow");
+  ok_div = check_checked_op(mk_bin_fn(IR_DIV, IR_INT_CHECKED, false), RELOC_SYM_BI_DIV, "s1_int_div_slow");
+  ok_mod = check_checked_op(mk_bin_fn(IR_MOD, IR_INT_CHECKED, false), RELOC_SYM_BI_MOD, "s1_int_mod_slow");
+  ok_cmp = check_checked_op(mk_cmp_fn(IR_INT_CHECKED), RELOC_SYM_BI_CMP, "s1_int_cmp_slow");
+  ok_add && ok_sub && ok_mul && ok_neg && ok_div && ok_mod && ok_cmp
+}
+
+/// Verifies unchecked (`imm == 0`) ops and `@cryptosafe` functions emit ZERO BigInt relocations.
+test_unchecked_and_cryptosafe_zero_overhead() -> bool {
+  ir_fast = mk_bin_fn(IR_ADD, 0, false);
+  ir_ct = mk_bin_fn(IR_ADD, IR_INT_CHECKED, true);
+  fast_ok = match compile_and_verify_fn(ir_fast, RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS, 0, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cu -> cu.unit.reloc_offs.len == 0 && cu.report.inst_count > 0,
+  };
+  ct_ok = match compile_and_verify_fn(ir_ct, RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS, 0, 0) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    cu -> cu.unit.reloc_offs.len == 0 && cu.report.inst_count > 0,
+  };
+  fast_ok && ct_ok
+}
+
+/// Builds a 3-param function where param 2 is live across the first `IR_ADD` with [imm_flag].
+local mk_live_across_fn(imm_flag: int) -> IrFunc = IrFunc(
+  cryptosafe: false,
+  host_features: TIER_BASELINE_MASK,
+  num_blocks: 1,
+  block_start: [0],
+  block_len: [6],
+  ops: [IR_PARAM, IR_PARAM, IR_PARAM, IR_ADD, IR_ADD, IR_RET],
+  types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+  a0: [0, 0, 0, 0, 3, 4],
+  a1: [0, 0, 0, 1, 2, 0],
+  a2: [0, 0, 0, 0, 0, 0],
+  imm: [0, 1, 2, imm_flag, 0, 0],
+  secret: [0, 0, 0, 0, 0, 0],
+  call_args: [],
+  phi_dsts: [],
+  phi_srcs: [],
+);
+
+/// Verifies liveness marks checked ops as call-crossing barriers while leaving unchecked ops call-free.
+test_checked_liveness_call_barrier() -> bool {
+  vblk = [0, 0, 0, 0, 0, 0];
+  lv_chk = compute_liveness(mk_live_across_fn(IR_INT_CHECKED), vblk);
+  lv_raw = compute_liveness(mk_live_across_fn(0), vblk);
+  gi(lv_chk.crosses_call, 2, 0) == 1
+    && gi(lv_raw.crosses_call, 2, 0) == 0
+    && RELOC_SYM_BI_MIN == RELOC_SYM_BI_CMP
+}
+
+/// Runs all `bigint_opt_test` checks and returns `0` on full pass.
+main() -> int {
+  ok1 = test_checked_int_ops_verify_and_elf();
+  ok2 = test_unchecked_and_cryptosafe_zero_overhead();
+  ok3 = test_checked_liveness_call_barrier();
+  if ok1 && ok2 && ok3 { 0 } else { 1 }
+}

@@ -16,6 +16,8 @@ import ir_validate.{ir_validate};
 
 import lower.{RELOC_SYM_RODATA, UnitImage};
 
+import lower_bigint.{RELOC_SYM_BI_MIN};
+
 import pipeline.{compile_and_verify_fn};
 
 import stage1_driver.classify.{bench_o1_classify_probe};
@@ -262,7 +264,7 @@ local validate_composed_relocs(comp: ComposedText, total_global_syms: int) -> bo
   while i < comp.reloc_offs.len && ok;
   roff = gi(comp.reloc_offs, i, -1);
   rsym = gi(comp.reloc_syms, i, -2);
-  sym_ok = rsym == RELOC_SYM_RODATA || rsym >= 0 && rsym < total_global_syms;
+  sym_ok = rsym >= RELOC_SYM_BI_MIN && rsym <= RELOC_SYM_RODATA || rsym >= 0 && rsym < total_global_syms;
   if roff < 0 || roff + RELOC_SLOT_BYTES > comp.code.len || !sym_ok {
     ok' = false;
   };

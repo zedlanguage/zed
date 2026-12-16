@@ -20,7 +20,8 @@ typedef struct S1Word { int64_t tag; int64_t val; } S1Word;
 /* --- 1. Exact Deterministic Perceus Reference Counting (Zero GC) --- */
 #define S1_RC_IMMORTAL    UINT64_MAX
 
-#define S1_KIND_STR       0u  /* Atomic UTF-8 / Bytes / raw buffer: 0 RC children */
+#define S1_KIND_STR       0u  /* Atomic UTF-8 / Bytes / BigInt (aux=1): 0 RC children */
+#define S1_AUX_BIGINT     1u  /* S1_KIND_STR aux tag for Perceus-RC arbitrary-precision int */
 #define S1_KIND_ARR       1u  /* S1Arr header; aux bit 0 = elem_rc */
 #define S1_KIND_ARR_LEAF  2u  /* S1ArrNode leaf (slots[0..used]); aux bit 0 = elem_rc */
 #define S1_KIND_ARR_INNER 3u  /* S1ArrNode inner (8 child S1ArrNode* slots); aux bit 0 = elem_rc */
@@ -68,9 +69,43 @@ static inline int s1_tag_in_list(int64_t tag, uint64_t list_ptr) {
 }
 
 static int64_t g_s1_live_objects = 0;
+int64_t g_s1_bigint_active = 0;
 static void **g_drop_stk = NULL;
 static size_t g_drop_stk_cap = 0u;
 static int g_atexit_reg = 0;
+
+typedef struct S1BigInt {
+    int32_t sign;
+    uint32_t slot;
+    uint32_t len;
+    uint32_t limbs[];
+} S1BigInt;
+
+#define S1_BI_TAG_MASK 0xFFFFFFFFFF000000ULL
+#define S1_BI_TAG_VAL  0x5A45444249000000ULL
+#define S1_BI_SLOT_MAX 0x00FFFFFFu
+
+static S1BigInt **g_bi_slots = NULL;
+static size_t g_bi_slots_cap = 0u;
+static uint32_t g_bi_next_slot = 1u;
+static uint32_t *g_bi_free = NULL;
+static size_t g_bi_free_len = 0u;
+static size_t g_bi_free_cap = 0u;
+
+static void s1_bi_unregister(S1BigInt *bi) {
+    uint32_t sl = bi->slot;
+    if (sl != 0u && (size_t)sl < g_bi_slots_cap && g_bi_slots[sl] == bi) {
+        g_bi_slots[sl] = NULL;
+        g_s1_bigint_active -= 1;
+        if (g_bi_free_len == g_bi_free_cap) {
+            size_t ncap = g_bi_free_cap == 0u ? 16u : g_bi_free_cap * 2u;
+            uint32_t *nf = (uint32_t *)realloc(g_bi_free, ncap * sizeof(uint32_t));
+            if (nf != NULL) { g_bi_free = nf; g_bi_free_cap = ncap; }
+        }
+        if (g_bi_free_len < g_bi_free_cap) g_bi_free[g_bi_free_len++] = sl;
+    }
+    bi->slot = 0u;
+}
 
 /* Forward declarations of container payload types needed by iterative drop. */
 typedef struct S1Str { int64_t len; uint8_t bytes[]; } S1Str;
@@ -94,6 +129,13 @@ static void s1_rc_atexit(void) {
     free(g_drop_stk);
     g_drop_stk = NULL;
     g_drop_stk_cap = 0u;
+    free(g_bi_slots);
+    g_bi_slots = NULL;
+    g_bi_slots_cap = 0u;
+    free(g_bi_free);
+    g_bi_free = NULL;
+    g_bi_free_len = 0u;
+    g_bi_free_cap = 0u;
     const char *v = getenv("ZED_S1_VERIFY_LIVE_ZERO");
     if (v != NULL && v[0] == '1' && g_s1_live_objects != 0) {
         fprintf(stderr, "zed-s1-rc: leak detected: g_s1_live_objects=%lld\n", (long long)g_s1_live_objects);
@@ -173,7 +215,7 @@ static void s1_rc_drop_slow(void *root_p) {
         uint32_t kind = s1_hdr_kind(h);
         uint32_t aux = s1_hdr_aux(h);
         if (kind == S1_KIND_STR) {
-            /* 0 children */
+            if (aux == S1_AUX_BIGINT) s1_bi_unregister((S1BigInt *)p);
         } else if (kind == S1_KIND_ARR) {
             const S1Arr *a = (const S1Arr *)p;
             if (a->len <= 2) {
@@ -1623,15 +1665,379 @@ int64_t s1_stdin_lines(void) {
     return acc;
 }
 
+/* --- 6b. Exact Arbitrary-Precision Perceus-RC BigInt (Zero GC) --- */
+static inline S1BigInt *s1_bi_lookup(int64_t v) {
+    if (g_s1_bigint_active == 0) return NULL;
+    uint64_t u = (uint64_t)v;
+    if ((u & S1_BI_TAG_MASK) != S1_BI_TAG_VAL) return NULL;
+    uint32_t sl = (uint32_t)(u & S1_BI_SLOT_MAX);
+    if (sl == 0u || (size_t)sl >= g_bi_slots_cap) return NULL;
+    return g_bi_slots[sl];
+}
+
+void s1_int_dup(int64_t v) {
+    if (g_s1_bigint_active == 0) return;
+    S1BigInt *bi = s1_bi_lookup(v);
+    if (bi != NULL) s1_rc_dup((int64_t)(uintptr_t)bi);
+}
+
+void s1_int_drop(int64_t v) {
+    if (g_s1_bigint_active == 0) return;
+    S1BigInt *bi = s1_bi_lookup(v);
+    if (bi != NULL) s1_rc_drop((int64_t)(uintptr_t)bi);
+}
+
+static int64_t s1_bi_from_mag(int32_t sign, const uint32_t *limbs, uint32_t len) {
+    while (len > 0u && limbs[len - 1u] == 0u) len -= 1u;
+    if (len == 0u) return 0;
+    if (len <= 2u) {
+        uint64_t mag = (uint64_t)limbs[0] | (len == 2u ? ((uint64_t)limbs[1] << 32) : 0ULL);
+        if (sign > 0 && mag <= (uint64_t)INT64_MAX) return (int64_t)mag;
+        if (sign < 0 && mag <= ((uint64_t)INT64_MAX + 1ULL)) return (int64_t)(0ULL - mag);
+    }
+    uint32_t sl = 0u;
+    if (g_bi_free_len > 0u) {
+        sl = g_bi_free[--g_bi_free_len];
+    } else {
+        if (g_bi_next_slot > S1_BI_SLOT_MAX) abort();
+        sl = g_bi_next_slot++;
+    }
+    if ((size_t)sl >= g_bi_slots_cap) {
+        size_t ncap = g_bi_slots_cap == 0u ? 32u : g_bi_slots_cap * 2u;
+        while (ncap <= (size_t)sl) ncap *= 2u;
+        S1BigInt **ns = (S1BigInt **)realloc(g_bi_slots, ncap * sizeof(S1BigInt *));
+        if (ns == NULL) abort();
+        memset(ns + g_bi_slots_cap, 0, (ncap - g_bi_slots_cap) * sizeof(S1BigInt *));
+        g_bi_slots = ns;
+        g_bi_slots_cap = ncap;
+    }
+    S1BigInt *bi = (S1BigInt *)s1_rc_alloc_raw(
+        sizeof(S1BigInt) + (size_t)len * sizeof(uint32_t),
+        s1_meta_pack(S1_KIND_STR, S1_AUX_BIGINT, 0u)
+    );
+    bi->sign = sign;
+    bi->slot = sl;
+    bi->len = len;
+    memcpy(bi->limbs, limbs, (size_t)len * sizeof(uint32_t));
+    g_bi_slots[sl] = bi;
+    g_s1_bigint_active += 1;
+    return (int64_t)(S1_BI_TAG_VAL | (uint64_t)sl);
+}
+
+typedef struct S1BiView {
+    int32_t sign;
+    uint32_t len;
+    const uint32_t *limbs;
+    uint32_t tmp[2];
+} S1BiView;
+
+static void s1_bi_view(int64_t v, S1BiView *out) {
+    S1BigInt *bi = s1_bi_lookup(v);
+    if (bi != NULL) {
+        out->sign = bi->sign;
+        out->len = bi->len;
+        out->limbs = bi->limbs;
+        return;
+    }
+    if (v == 0) {
+        out->sign = 0;
+        out->len = 0u;
+        out->limbs = out->tmp;
+        return;
+    }
+    uint64_t mag = v < 0 ? (0ULL - (uint64_t)v) : (uint64_t)v;
+    out->sign = v < 0 ? -1 : 1;
+    out->tmp[0] = (uint32_t)(mag & 0xFFFFFFFFULL);
+    out->tmp[1] = (uint32_t)(mag >> 32);
+    out->len = out->tmp[1] != 0u ? 2u : 1u;
+    out->limbs = out->tmp;
+}
+
+static int s1_bi_ucmp(const uint32_t *a, uint32_t alen, const uint32_t *b, uint32_t blen) {
+    while (alen > 0u && a[alen - 1u] == 0u) alen -= 1u;
+    while (blen > 0u && b[blen - 1u] == 0u) blen -= 1u;
+    if (alen != blen) return alen < blen ? -1 : 1;
+    for (uint32_t i = alen; i > 0u; --i) {
+        uint32_t av = a[i - 1u], bv = b[i - 1u];
+        if (av != bv) return av < bv ? -1 : 1;
+    }
+    return 0;
+}
+
+static uint32_t s1_bi_uadd(const uint32_t *a, uint32_t alen, const uint32_t *b, uint32_t blen, uint32_t *out) {
+    uint32_t n = alen > blen ? alen : blen;
+    uint64_t carry = 0ULL;
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint64_t sum = carry + (i < alen ? (uint64_t)a[i] : 0ULL) + (i < blen ? (uint64_t)b[i] : 0ULL);
+        out[i] = (uint32_t)(sum & 0xFFFFFFFFULL);
+        carry = sum >> 32;
+    }
+    if (carry != 0ULL) out[n++] = (uint32_t)carry;
+    return n;
+}
+
+static uint32_t s1_bi_usub(const uint32_t *a, uint32_t alen, const uint32_t *b, uint32_t blen, uint32_t *out) {
+    uint64_t borrow = 0ULL;
+    for (uint32_t i = 0u; i < alen; ++i) {
+        uint64_t av = (uint64_t)a[i];
+        uint64_t bv = (i < blen ? (uint64_t)b[i] : 0ULL) + borrow;
+        if (av >= bv) {
+            out[i] = (uint32_t)(av - bv);
+            borrow = 0ULL;
+        } else {
+            out[i] = (uint32_t)(((1ULL << 32) + av) - bv);
+            borrow = 1ULL;
+        }
+    }
+    uint32_t n = alen;
+    while (n > 0u && out[n - 1u] == 0u) n -= 1u;
+    return n;
+}
+
+static int64_t s1_bi_add_views(const S1BiView *a, const S1BiView *b, int32_t b_sign_mul) {
+    int32_t sa = a->sign;
+    int32_t sb = b->sign * b_sign_mul;
+    if (sa == 0) return s1_bi_from_mag(sb, b->limbs, b->len);
+    if (sb == 0) return s1_bi_from_mag(sa, a->limbs, a->len);
+    uint32_t cap = (a->len > b->len ? a->len : b->len) + 1u;
+    uint32_t stk[16];
+    uint32_t *buf = cap <= 16u ? stk : (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+    if (buf == NULL) abort();
+    int64_t res;
+    if (sa == sb) {
+        uint32_t n = s1_bi_uadd(a->limbs, a->len, b->limbs, b->len, buf);
+        res = s1_bi_from_mag(sa, buf, n);
+    } else {
+        int c = s1_bi_ucmp(a->limbs, a->len, b->limbs, b->len);
+        if (c == 0) {
+            res = 0;
+        } else if (c > 0) {
+            uint32_t n = s1_bi_usub(a->limbs, a->len, b->limbs, b->len, buf);
+            res = s1_bi_from_mag(sa, buf, n);
+        } else {
+            uint32_t n = s1_bi_usub(b->limbs, b->len, a->limbs, a->len, buf);
+            res = s1_bi_from_mag(sb, buf, n);
+        }
+    }
+    if (buf != stk) free(buf);
+    return res;
+}
+
+int64_t s1_int_add_slow(int64_t a, int64_t b) {
+    S1BiView va, vb;
+    s1_bi_view(a, &va);
+    s1_bi_view(b, &vb);
+    return s1_bi_add_views(&va, &vb, 1);
+}
+
+int64_t s1_int_sub_slow(int64_t a, int64_t b) {
+    S1BiView va, vb;
+    s1_bi_view(a, &va);
+    s1_bi_view(b, &vb);
+    return s1_bi_add_views(&va, &vb, -1);
+}
+
+int64_t s1_int_neg_slow(int64_t a) {
+    S1BiView va;
+    s1_bi_view(a, &va);
+    if (va.sign == 0) return 0;
+    return s1_bi_from_mag(-va.sign, va.limbs, va.len);
+}
+
+int64_t s1_int_mul_slow(int64_t a, int64_t b) {
+    S1BiView va, vb;
+    s1_bi_view(a, &va);
+    s1_bi_view(b, &vb);
+    if (va.sign == 0 || vb.sign == 0) return 0;
+    uint32_t cap = va.len + vb.len;
+    uint32_t stk[32];
+    uint32_t *buf = cap <= 32u ? stk : (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+    if (buf == NULL) abort();
+    memset(buf, 0, (size_t)cap * sizeof(uint32_t));
+    for (uint32_t i = 0u; i < va.len; ++i) {
+        uint64_t carry = 0ULL;
+        uint64_t ai = (uint64_t)va.limbs[i];
+        for (uint32_t j = 0u; j < vb.len; ++j) {
+            uint64_t cur = (uint64_t)buf[i + j] + ai * (uint64_t)vb.limbs[j] + carry;
+            buf[i + j] = (uint32_t)(cur & 0xFFFFFFFFULL);
+            carry = cur >> 32;
+        }
+        buf[i + vb.len] = (uint32_t)carry;
+    }
+    int64_t res = s1_bi_from_mag(va.sign * vb.sign, buf, cap);
+    if (buf != stk) free(buf);
+    return res;
+}
+
+static void s1_bi_udivmod(
+    const uint32_t *u, uint32_t m,
+    const uint32_t *v, uint32_t n,
+    uint32_t *q, uint32_t *qlen_out,
+    uint32_t *r, uint32_t *rlen_out
+) {
+    if (n == 1u) {
+        uint64_t rem = 0ULL;
+        uint64_t d = (uint64_t)v[0];
+        for (uint32_t i = m; i > 0u; --i) {
+            uint64_t cur = (rem << 32) | (uint64_t)u[i - 1u];
+            q[i - 1u] = (uint32_t)(cur / d);
+            rem = cur % d;
+        }
+        uint32_t ql = m;
+        while (ql > 0u && q[ql - 1u] == 0u) ql -= 1u;
+        *qlen_out = ql;
+        if (rem != 0ULL) { r[0] = (uint32_t)rem; *rlen_out = 1u; } else { *rlen_out = 0u; }
+        return;
+    }
+    memset(q, 0, (size_t)m * sizeof(uint32_t));
+    uint32_t rl = 0u;
+    uint32_t top = u[m - 1u];
+    uint32_t top_bits = 0u;
+    while (top != 0u) { top >>= 1u; top_bits += 1u; }
+    uint32_t total_bits = (m - 1u) * 32u + top_bits;
+    for (uint32_t bit = total_bits; bit > 0u; --bit) {
+        uint32_t bi = bit - 1u;
+        uint32_t carry = (u[bi >> 5] >> (bi & 31u)) & 1u;
+        for (uint32_t j = 0u; j < rl; ++j) {
+            uint32_t next_c = r[j] >> 31u;
+            r[j] = (r[j] << 1u) | carry;
+            carry = next_c;
+        }
+        if (carry != 0u) r[rl++] = carry;
+        if (rl >= n && s1_bi_ucmp(r, rl, v, n) >= 0) {
+            rl = s1_bi_usub(r, rl, v, n, r);
+            q[bi >> 5] |= (1u << (bi & 31u));
+        }
+    }
+    uint32_t ql = m;
+    while (ql > 0u && q[ql - 1u] == 0u) ql -= 1u;
+    *qlen_out = ql;
+    *rlen_out = rl;
+}
+
+static int64_t s1_bi_divmod_slow(int64_t a, int64_t b, int want_rem) {
+    S1BiView va, vb;
+    s1_bi_view(a, &va);
+    s1_bi_view(b, &vb);
+    if (vb.sign == 0) __builtin_trap();
+    if (va.sign == 0) return 0;
+    int c = s1_bi_ucmp(va.limbs, va.len, vb.limbs, vb.len);
+    if (c < 0) return want_rem ? s1_bi_from_mag(va.sign, va.limbs, va.len) : 0;
+    uint32_t qcap = va.len;
+    uint32_t rcap = vb.len + 2u;
+    uint32_t qstk[16], rstk[16];
+    uint32_t *q = qcap <= 16u ? qstk : (uint32_t *)malloc((size_t)qcap * sizeof(uint32_t));
+    uint32_t *r = rcap <= 16u ? rstk : (uint32_t *)malloc((size_t)rcap * sizeof(uint32_t));
+    if (q == NULL || r == NULL) abort();
+    uint32_t ql = 0u, rl = 0u;
+    s1_bi_udivmod(va.limbs, va.len, vb.limbs, vb.len, q, &ql, r, &rl);
+    int64_t res = want_rem
+        ? s1_bi_from_mag(va.sign, r, rl)
+        : s1_bi_from_mag(va.sign * vb.sign, q, ql);
+    if (q != qstk) free(q);
+    if (r != rstk) free(r);
+    return res;
+}
+
+int64_t s1_int_div_slow(int64_t a, int64_t b) { return s1_bi_divmod_slow(a, b, 0); }
+int64_t s1_int_mod_slow(int64_t a, int64_t b) { return s1_bi_divmod_slow(a, b, 1); }
+
+int64_t s1_int_cmp_slow(int64_t a, int64_t b, int64_t cc) {
+    S1BiView va, vb;
+    s1_bi_view(a, &va);
+    s1_bi_view(b, &vb);
+    int cmp;
+    if (va.sign != vb.sign) {
+        cmp = va.sign < vb.sign ? -1 : 1;
+    } else if (va.sign == 0) {
+        cmp = 0;
+    } else {
+        int uc = s1_bi_ucmp(va.limbs, va.len, vb.limbs, vb.len);
+        cmp = va.sign > 0 ? uc : -uc;
+    }
+    switch (cc) {
+        case 4:  return cmp == 0 ? 1 : 0; /* CC_E  */
+        case 5:  return cmp != 0 ? 1 : 0; /* CC_NE */
+        case 12: return cmp < 0  ? 1 : 0; /* CC_L  */
+        case 13: return cmp >= 0 ? 1 : 0; /* CC_GE */
+        case 14: return cmp <= 0 ? 1 : 0; /* CC_LE */
+        case 15: return cmp > 0  ? 1 : 0; /* CC_G  */
+        default: return 0;
+    }
+}
+
+static S1Str *s1_bi_to_s1str(const S1BigInt *bi) {
+    uint32_t len = bi->len;
+    uint32_t *tmp = (uint32_t *)malloc((size_t)len * sizeof(uint32_t));
+    if (tmp == NULL) abort();
+    memcpy(tmp, bi->limbs, (size_t)len * sizeof(uint32_t));
+    size_t gcap = (size_t)len * 2u + 2u;
+    uint32_t *groups = (uint32_t *)malloc(gcap * sizeof(uint32_t));
+    if (groups == NULL) abort();
+    size_t glen = 0u;
+    while (len > 0u) {
+        uint64_t rem = 0ULL;
+        for (uint32_t i = len; i > 0u; --i) {
+            uint64_t cur = (rem << 32) | (uint64_t)tmp[i - 1u];
+            tmp[i - 1u] = (uint32_t)(cur / 1000000000ULL);
+            rem = cur % 1000000000ULL;
+        }
+        while (len > 0u && tmp[len - 1u] == 0u) len -= 1u;
+        groups[glen++] = (uint32_t)rem;
+    }
+    free(tmp);
+    char head[16];
+    int hlen = snprintf(head, sizeof(head), "%s%u", bi->sign < 0 ? "-" : "", glen > 0u ? groups[glen - 1u] : 0u);
+    size_t total = (size_t)hlen + (glen > 1u ? (glen - 1u) * 9u : 0u);
+    S1Str *out = s1_str_alloc((int64_t)total);
+    memcpy(out->bytes, head, (size_t)hlen);
+    size_t pos = (size_t)hlen;
+    for (size_t i = glen > 1u ? glen - 1u : 0u; i > 0u; --i) {
+        char chunk[16];
+        snprintf(chunk, sizeof(chunk), "%09u", groups[i - 1u]);
+        memcpy(out->bytes + pos, chunk, 9u);
+        pos += 9u;
+    }
+    free(groups);
+    return out;
+}
+
+int64_t s1_int_return_main(int64_t v) {
+    S1BigInt *bi = s1_bi_lookup(v);
+    if (bi == NULL) return v;
+    S1Str *s = s1_bi_to_s1str(bi);
+    if (s->len > 0) {
+        size_t nw = fwrite(s->bytes, 1u, (size_t)s->len, stdout);
+        (void)nw;
+    }
+    fputc('\n', stdout);
+    fflush(stdout);
+    s1_rc_drop((int64_t)(uintptr_t)s);
+    s1_rc_drop((int64_t)(uintptr_t)bi);
+    exit(0);
+}
+
 int64_t s1_int_pow(int64_t base, int64_t exp) {
     if (exp < 0) return 0;
-    uint64_t r = 1, b = (uint64_t)base, e = (uint64_t)exp;
-    while (e > 0) {
-        if (e & 1u) r *= b;
-        b *= b;
+    int64_t r = 1;
+    int64_t b = base;
+    s1_int_dup(b);
+    uint64_t e = (uint64_t)exp;
+    while (e > 0u) {
+        if (e & 1u) {
+            int64_t nr = s1_int_mul_slow(r, b);
+            s1_int_drop(r);
+            r = nr;
+        }
         e >>= 1u;
+        if (e > 0u) {
+            int64_t nb = s1_int_mul_slow(b, b);
+            s1_int_drop(b);
+            b = nb;
+        }
     }
-    return (int64_t)r;
+    s1_int_drop(b);
+    return r;
 }
 
 int64_t s1_arr_contains(int64_t arr_ptr, int64_t val, int64_t is_str) {

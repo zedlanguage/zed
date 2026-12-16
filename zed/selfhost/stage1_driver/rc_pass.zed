@@ -6,6 +6,8 @@
 
 import bytes_util.{gi, si};
 
+import lower_bigint.{IR_INT_CHECKED, is_checked_int_op};
+
 import ir.{
   IR_BLOCK_PARAM,
   IR_BR_IF,
@@ -24,6 +26,7 @@ import ir.{
   IR_WORD_HI,
   IR_ADD,
   IR_CMP,
+  IR_NEG,
 };
 
 import stage1_driver.ir_build.{IrBuilder};
@@ -33,6 +36,7 @@ import stage1_driver.ir_build_ext.{irb_flush_rc_tables};
 import stage1_driver.lower_frames.{ExtPool};
 
 import stage1_driver.rc_meta.{
+  RC_INT,
   RC_NONE,
   RC_PTR,
   RC_TAG_IN,
@@ -45,7 +49,7 @@ import stage1_driver.rc_meta.{
 
 import stage1_driver.rodata.{RodataPool, rodata_intern_u64s};
 
-import stage1_driver.s1_types.{s1_type_is_tagged};
+import stage1_driver.s1_types.{s1_expand_alias, s1_type_is_tagged};
 
 import stage1_driver.types.{ModuleEnv, empty_fn_sig};
 
@@ -110,17 +114,25 @@ local infer_op_rc(b: IrBuilder, mod_env: ModuleEnv, exts: ExtPool, rd: RodataPoo
       op = gi(b.ops, v, 0);
       if op == IR_RODATA_ADDR && !is_rc_patch_vreg(b, v) {
         vrc' = si(vrc, v, RC_PTR);
+      } else if gi(b.imm, v, 0) == IR_INT_CHECKED && is_checked_int_op(op) && op != IR_CMP {
+        vrc' = si(vrc, v, RC_INT);
       } else if op == IR_CALL {
         sym = gi(b.a0, v, -1);
         if sym >= 0 && sym < fn_cnt {
           sig = mod_env.fns[sym] else #outOfBounds -> empty_fn_sig();
           if !s1_type_is_tagged(sig.ret_type) && s1_type_word_is_rc(mod_env, sig.ret_type) {
             vrc' = si(vrc, v, RC_PTR);
+          } else if !s1_type_is_tagged(sig.ret_type)
+            && match s1_expand_alias(mod_env.aliases, sig.ret_type) { #int -> true, _ -> false } {
+            vrc' = si(vrc, v, RC_INT);
           };
         } else if sym >= fn_cnt {
           nm = exts.names[sym - fn_cnt] else #outOfBounds -> "";
-          if rt_call_rc_sig(nm).ret_mode == 1 {
+          rm = rt_call_rc_sig(nm).ret_mode;
+          if rm == 1 {
             vrc' = si(vrc, v, RC_PTR);
+          } else if rm == 4 {
+            vrc' = si(vrc, v, RC_INT);
           };
         };
       } else if op == IR_WORD_HI {
@@ -273,7 +285,7 @@ local scan_inst_rc_uses(b: IrBuilder, vrc: [int], i: int, uses: Set(int), defs: 
     }.u
   } else if op >= IR_ADD && op <= IR_CMP {
     u1 = add_rc_use(uses, defs, vrc, gi(b.a0, i, -1));
-    add_rc_use(u1, defs, vrc, gi(b.a1, i, -1))
+    if op == IR_NEG then u1 else add_rc_use(u1, defs, vrc, gi(b.a1, i, -1))
   } else { uses }
 }
 

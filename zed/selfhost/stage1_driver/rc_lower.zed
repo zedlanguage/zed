@@ -15,6 +15,7 @@ import stage1_driver.ir_build.{
   irb_block_param,
   irb_const_i64,
   irb_emit,
+  irb_emit_ret_checked,
   irb_emit_br_placeholder,
   irb_emit_jmp_placeholder,
   irb_load_i64,
@@ -27,10 +28,11 @@ import stage1_driver.ir_build.{
 
 import stage1_driver.ir_build_ext.{irb_emit_rc_table_addr, irb_mark_rc, irb_mark_rc_tagged};
 
-import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
+import stage1_driver.lower_frames.{LowerRo, Emit, LowerVal, ext_pool_intern};
 
 import stage1_driver.rc_meta.{
   RC_NONE,
+  RC_INT,
   RC_PTR,
   RC_TAG_IN,
   RC_TAG_NOTIN,
@@ -45,9 +47,9 @@ import stage1_driver.rc_meta.{
   WORD_BYTES,
 };
 
-import stage1_driver.s1_types.{S1Type, s1_union_merge};
+import stage1_driver.s1_types.{s1_expand_alias, S1Type, s1_union_merge};
 
-import stage1_driver.types.{ModuleEnv};
+import stage1_driver.types.{CompileErr, err_check, empty_fn_sig, ModuleEnv, err_lower};
 
 /// Local helper emitting a 1-word runtime C call returning `TY_I64`.
 local rc_rt_call(fn_cnt: int, em: Emit, cname: Utf8String, args: [int]) -> (Emit, int) {
@@ -187,7 +189,10 @@ emit_load_tagged_pair(mod_env: ModuleEnv, b: IrBuilder, ptr: int, ty: S1Type) ->
 emit_mark_word_ty(mod_env: ModuleEnv, b: IrBuilder, v: int, ty: S1Type) -> IrBuilder = if s1_type_word_is_rc(
   mod_env,
   ty,
-) then irb_mark_rc(b, v, RC_PTR) else b;
+) then irb_mark_rc(b, v, RC_PTR) else if match s1_expand_alias(mod_env.aliases, ty) {
+  #int -> true,
+  _ -> false,
+} then irb_mark_rc(b, v, RC_INT) else b;
 
 /// Marks the payload vreg [pv] of an unboxed `#tagged(tv, pv, ty)` with its exact [TaggedRcInfo].
 ///
@@ -257,3 +262,99 @@ unwrap_tagged_container_hit(
   );
   (Emit(b: b13, exts: em.exts), #tagged(p_tv, p_pv, uty))
 }
+
+/// Emits a runtime call to external C symbol [name] with [args].
+local emit_rt_call(fn_cnt: int, em: Emit, name: Utf8String, args: [int]) -> (Emit, int) {
+  (ex2, sym) = ext_pool_intern(em.exts, fn_cnt, name);
+  (b1, cs, cl) = irb_push_call_args(em.b, args);
+  (b2, out) = irb_emit(b1, IR_CALL, TY_I64, sym, cs, cl, 0, 0);
+  (Emit(b: b2, exts: ex2), out)
+}
+
+/// Wraps scalar `#int` return vreg [rv] of zero-arity `main()` in `s1_int_return_main` so BigInt results
+/// print exact decimal digits and drop cleanly before process exit.
+///
+/// ## Params
+/// - [ro]: Active read-only lowering context.
+/// - [em]: Active emission context.
+/// - [rv]: Scalar return vreg.
+///
+/// ## Returns
+/// `(updated_emit, wrapped_ret_vreg)`.
+emit_scalar_ret_em(ro: LowerRo, em: Emit, rv: int) -> Emit {
+  csig = ro.mod_env.fns[ro.cur_fn_idx] else #outOfBounds -> empty_fn_sig();
+  is_int_main = !ro.is_cryptosafe
+    && csig.name == "main"
+    && csig.arity == 0
+    && match ro.ret_type { #int -> true, _ -> false };
+  (em1, r_out) = if is_int_main then emit_rt_call(ro.mod_env.fns.len, em, "s1_int_return_main", [rv]) else (
+    em,
+    rv,
+  );
+  Emit(b: irb_emit_ret_checked(em1.b, r_out, ro.wipe_vregs), exts: em1.exts)
+}
+
+/// Emits runtime equality (`s1_str_eq` or `s1_arr_eq`) and optional negation for `!=`.
+///
+/// ## Params
+/// - [fn_cnt]: Total user function count.
+/// - [em]: Active emission context.
+/// - [cname]: Runtime equality helper symbol (`"s1_str_eq"` or `"s1_arr_eq"`).
+/// - [vl]: Left operand vreg.
+/// - [vr]: Right operand vreg.
+/// - [is_ne]: `true` to invert equality result for `!=`.
+///
+/// ## Returns
+/// `(updated_emit, bool_result_vreg)`.
+emit_rt_eq_em(fn_cnt: int, em: Emit, cname: Utf8String, vl: int, vr: int, is_ne: bool) -> (Emit, int) {
+  (em1, eq_v) = emit_rt_call(fn_cnt, em, cname, [vl, vr]);
+  if is_ne {
+    (b1, z) = irb_const_i64(em1.b, 0);
+    (b2, ne_v) = irb_emit(b1, IR_CMP, TY_I64, eq_v, z, CC_E, 0, 0);
+    (Emit(b: b2, exts: em1.exts), ne_v)
+  } else { (em1, eq_v) }
+}
+
+/// Emits UTF-8/byte equality (`==`/`!=`) or lexicographic ordering (`<`/`<=`/`>`/`>=`) over [Emit].
+///
+/// ## Params
+/// - [fn_cnt]: Total user function count.
+/// - [em]: Active emission context.
+/// - [lhs_lv]: Left string/bytes [LowerVal].
+/// - [rv]: Right string/bytes [LowerVal].
+/// - [is_eq]: `true` for `==`/`!=`, `false` for ordering.
+/// - [is_ne]: `true` for `!=`.
+/// - [cc]: x86-64 condition code for ordering comparisons.
+///
+/// ## Returns
+/// `(updated_emit, bool_result_vreg)` or [CompileErr].
+emit_rt_str_cmp_em(
+  fn_cnt: int,
+  em: Emit,
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+  is_eq: bool,
+  is_ne: bool,
+  cc: int,
+) -> (Emit, int) | CompileErr = match lhs_lv {
+  #val(vl, _) -> match rv {
+    #val(vr, _) -> if is_eq { emit_rt_eq_em(fn_cnt, em, "s1_str_eq", vl, vr, is_ne) } else {
+      (em1, cv) = emit_rt_call(fn_cnt, em, "s1_str_cmp", [vl, vr]);
+      (b1, z) = irb_const_i64(em1.b, 0);
+      (b2, out) = irb_emit(b1, IR_CMP, TY_I64, cv, z, cc, 0, 0);
+      (Emit(b: b2, exts: em1.exts), out)
+    },
+    _ -> err_check("type mismatch in string comparison"),
+  },
+  _ -> err_check("type mismatch in string comparison"),
+};
+
+/// Lowers a `bool == bool` / `bool != bool` comparison with condition code [cc].
+emit_bool_eq_em(b0: IrBuilder, lhs_lv: LowerVal, rv: LowerVal, cc: int) -> (IrBuilder, int)
+  | CompileErr = match lhs_lv {
+  #val(vl, _) -> match rv {
+    #val(vr, _) -> irb_emit(b0, IR_CMP, TY_I64, vl, vr, cc, 0, 0),
+    _ -> err_lower("expected scalar bool for bool eq rhs"),
+  },
+  _ -> err_lower("expected scalar bool for bool eq lhs"),
+};

@@ -15,6 +15,9 @@ RC_NONE = 0;
 /// Single 64-bit RC pointer word (`0` = NULL is a safe no-op; `.rodata` strings are immortal).
 RC_PTR = 1;
 
+/// Arbitrary-precision `int` word (raw `i64` or Perceus-RC `S1BigInt` handle; `s1_int_dup`/`s1_int_drop`).
+RC_INT = 2;
+
 /// Tagged `(tag, pay)` payload is RC iff `tag == 0` (`S1_PAIR_TAG_ZERO`).
 RC_TAG_ZERO = 4;
 
@@ -77,6 +80,9 @@ local RT_RET_TAG_ZERO = 2;
 
 /// Runtime return RC mode: polymorphic element type.
 local RT_RET_POLY = 3;
+
+/// Runtime return RC mode: owned `RC_INT` (`i64` or `S1BigInt` handle) in `rax`.
+local RT_RET_INT = 4;
 
 /// Owned-argument bitmask: consumes argument 0.
 local OWN_ARG0 = 1;
@@ -395,7 +401,7 @@ rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
     || nm == "s1_arr_pop_checked" { RT_RET_TAG_ZERO } else if nm == "s1_arr_get_unchecked"
     || nm == "s1_arr_get_checked"
     || nm == "s1_map_get"
-    || nm == "s1_arr_foldl" { RT_RET_POLY } else { RT_RET_SCALAR };
+    || nm == "s1_arr_foldl" { RT_RET_POLY } else if nm == "s1_int_pow" { RT_RET_INT } else { RT_RET_SCALAR };
   own_m = if nm == "s1_arr_push_rc"
     || nm == "zed_s1_arr_push"
     || nm == "s1_box_pair"
@@ -404,7 +410,8 @@ rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
     || nm == "s1_arr_set_checked_rc" { OWN_ARG0_2 } else if nm == "s1_arr_pop_checked"
     || nm == "s1_map_remove"
     || nm == "s1_arr_from_words_rc"
-    || nm == "s1_arr_from_words" { OWN_ARG0 } else if nm == "s1_map_set_rc" || nm == "s1_map_set" {
+    || nm == "s1_arr_from_words"
+    || nm == "s1_int_return_main" { OWN_ARG0 } else if nm == "s1_map_set_rc" || nm == "s1_map_set" {
     OWN_ARG0_1_2
   } else if nm == "s1_box_set" { OWN_ARG0_3 } else if nm == "s1_arr_foldl"
     || nm == "s1_arr_scan_rc"

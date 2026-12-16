@@ -46,6 +46,7 @@ import stage1_driver.ir_build.{
 import stage1_driver.lower_frames.{ExtPool, ext_pool_intern};
 
 import stage1_driver.rc_meta.{
+  RC_INT,
   RC_NONE,
   RC_PTR,
   RC_TAG_EQ,
@@ -83,8 +84,10 @@ local emit_rc_op(fn_cnt: int, st: RcEmitSt, an: RcAnalysis, u: int, is_dup: bool
   k = gi(an.vrc, u, 0);
   if k == RC_NONE { st } else {
     nu = gi(st.vmap, u, -1);
-    if nu < 0 { st } else if k == RC_PTR {
-      cname = if is_dup then "s1_rc_dup" else "s1_rc_drop";
+    if nu < 0 { st } else if k == RC_PTR || k == RC_INT {
+      cname = if k == RC_PTR { if is_dup then "s1_rc_dup" else "s1_rc_drop" } else if is_dup {
+        "s1_int_dup"
+      } else { "s1_int_drop" };
       (ex2, sym) = ext_pool_intern(st.exts, fn_cnt, cname);
       (b1, cs, cl) = irb_push_call_args(st.nb, [nu]);
       (b2, _) = irb_emit(b1, IR_CALL, TY_I64, sym, cs, cl, 0, 0);

@@ -5,7 +5,9 @@
 
 import inst.{CC_E, CC_NE};
 
-import ir.{IR_AND, IR_CMP, IR_FADD, IR_FCMP, IR_FDIV, IR_FMUL, IR_FSUB, IR_NEG, IR_OR, TY_F64, TY_I64};
+import ir.{IR_AND, IR_CMP, IR_FADD, IR_FDIV, IR_FMUL, IR_FSUB, IR_NEG, IR_OR, TY_F64, TY_I64, IR_FCMP};
+
+import lower_bigint.{IR_INT_CHECKED};
 
 import syntax.ast.expr_ops.{BinOp, UnaryOp};
 
@@ -32,11 +34,16 @@ import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine}
 
 import stage1_driver.lower_pat.{emit_euc_div, emit_euc_mod};
 
+import stage1_driver.rc_lower.{emit_bool_eq_em, emit_rt_eq_em, emit_rt_str_cmp_em};
+
 import stage1_driver.lower_surface.{step_bin_in, step_bin_pow, step_tagged_eq};
 
 import stage1_driver.lower_surface_ext.{step_bin_reduce};
 
 import stage1_driver.lower_util.{
+  SAFE_NEG_MIN,
+  const_fits_safe_i30,
+  is_composite_eq_val,
   bin_op_to_arith_ir,
   bin_op_to_cmp_cc,
   expect_bool_vreg,
@@ -183,14 +190,21 @@ local step_bin_arith(
           (b1, out) = emit_euc_mod(m.st.b, vl, vr);
           m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #int)) }
         } else {
-          (b1, out) = irb_emit(m.st.b, ar, TY_I64, vl, vr, 0, 0, 0);
-          c2 = if m.st.consts.contains(vl) && rhs_is_c {
-            cl = m.st.consts.get(vl) else #notFound -> 0;
+          cl = m.st.consts.get(vl) else #notFound -> 0;
+          safe_c = m.st.consts.contains(vl)
+            && rhs_is_c
+            && const_fits_safe_i30(cl)
+            && const_fits_safe_i30(c_rhs);
+          chk = if ro.is_cryptosafe || safe_c then 0 else IR_INT_CHECKED;
+          (b1, out) = irb_emit(m.st.b, ar, TY_I64, vl, vr, 0, chk, 0);
+          c2 = if safe_c {
             fv = match op { #add -> cl + c_rhs, #sub -> cl - c_rhs, #mul -> cl * c_rhs, _ -> 0 };
             m.st.consts.set(out, fv)
           } else { m.st.consts };
-          rty = if match lower_val_type(lhs_lv) { #any -> true, _ -> false }
-            && match lower_val_type(rv) { #any -> true, _ -> false } then #any else #int;
+          rty = if match (lower_val_type(lhs_lv), lower_val_type(rv)) {
+            (#any, #any) -> true,
+            _ -> false,
+          } then #any else #int;
           m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, rty)) }
         }
       },
@@ -208,45 +222,9 @@ local emit_rt_eq_cmp(
   vr: int,
   is_ne: bool,
 ) -> Machine {
-  (em1, eq_v) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), cname, [vl, vr]);
-  if is_ne {
-    (b1, z) = irb_const_i64(em1.b, 0);
-    (b2, ne_v) = irb_emit(b1, IR_CMP, TY_I64, eq_v, z, CC_E, 0, 0);
-    m with { st = m.st with { b = b2, exts = em1.exts }, vals = vs.push(#val(ne_v, #bool)) }
-  } else { m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(eq_v, #bool)) } }
+  (em1, out) = emit_rt_eq_em(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), cname, vl, vr, is_ne);
+  m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(#val(out, #bool)) }
 }
-
-/// Emits UTF-8/byte equality (`==`/`!=`) or lexicographic ordering (`<`/`<=`/`>`/`>=`).
-local emit_rt_str_cmp(
-  ro: LowerRo,
-  m: Machine,
-  vs: [LowerVal],
-  lhs_lv: LowerVal,
-  rv: LowerVal,
-  is_eq: bool,
-  is_ne: bool,
-  cc: int,
-) -> Machine | CompileErr = match lhs_lv {
-  #val(vl, _) -> match rv {
-    #val(vr, _) -> if is_eq { emit_rt_eq_cmp(ro, m, vs, "s1_str_eq", vl, vr, is_ne) } else {
-      (em1, cv) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_str_cmp", [vl, vr]);
-      (b1, z) = irb_const_i64(em1.b, 0);
-      (b2, out) = irb_emit(b1, IR_CMP, TY_I64, cv, z, cc, 0, 0);
-      m with { st = m.st with { b = b2, exts = em1.exts }, vals = vs.push(#val(out, #bool)) }
-    },
-    _ -> err_check("type mismatch in string comparison"),
-  },
-  _ -> err_check("type mismatch in string comparison"),
-};
-
-/// Returns `true` when [lv] is a composite aggregate, boxed tuple/struct, map, or set value.
-local is_composite_eq_val(lv: LowerVal) -> bool = match lv {
-  #agg(_) -> true,
-  #boxed(_, _) -> true,
-  #val(_, #map(_, _)) -> true,
-  #val(_, #set(_)) -> true,
-  _ -> false,
-};
 
 /// Completes equality/inequality for arrays, tagged unions, and composite boxed/map/set values.
 local step_eq_non_scalar(
@@ -306,6 +284,29 @@ local step_eq_non_scalar(
   }
 };
 
+/// Completes `f64` comparison between [lhs_lv] and [rv] with condition code [cc].
+local step_f64_cmp(
+  ro: LowerRo,
+  m: Machine,
+  vs: [LowerVal],
+  cc: int,
+  lhs_lv: LowerVal,
+  rv: LowerVal,
+) -> Machine | CompileErr {
+  em0 = Emit(b: m.st.b, exts: m.st.exts);
+  fn_cnt = ro.mod_env.fns.len;
+  match coerce_f64_vreg(fn_cnt, em0, lhs_lv, "f64 comparison lhs") {
+    #err(e) -> #err(e),
+    (em1, vl) -> match coerce_f64_vreg(fn_cnt, em1, rv, "f64 comparison rhs") {
+      #err(e) -> #err(e),
+      (em2, vr) -> {
+        (b1, out) = irb_emit(em2.b, IR_FCMP, TY_I64, vl, vr, cc, 0, 0);
+        m with { st = m.st with { b = b1, exts = em2.exts }, vals = vs.push(#val(out, #bool)) }
+      },
+    },
+  }
+}
+
 /// Completes binary comparison `#binOp` (`==`, `!=`, `<`, `<=`, `>`, `>=`) with strict type checking.
 local step_bin_cmp(
   ro: LowerRo,
@@ -320,25 +321,27 @@ local step_bin_cmp(
   is_ne = match op { #ne -> true, _ -> false };
   lt = lower_val_type(lhs_lv);
   rt = lower_val_type(rv);
-  is_f64 = match lt { #f64 -> true, _ -> false } || match rt { #f64 -> true, _ -> false };
+  is_f64 = match (lt, rt) { (#f64, _) -> true, (_, #f64) -> true, _ -> false };
   is_str = match lt { #str -> true, #bytes -> true, _ -> false }
     || match rt { #str -> true, #bytes -> true, _ -> false };
-  is_arr = match lhs_lv { #arr(_, _, _) -> true, _ -> false }
-    || match rv { #arr(_, _, _) -> true, _ -> false };
-  if is_f64 {
-    em0 = Emit(b: m.st.b, exts: m.st.exts);
-    fn_cnt = ro.mod_env.fns.len;
-    match coerce_f64_vreg(fn_cnt, em0, lhs_lv, "f64 comparison lhs") {
+  is_arr = match (lhs_lv, rv) { (#arr(_, _, _), _) -> true, (_, #arr(_, _, _)) -> true, _ -> false };
+  if is_f64 { step_f64_cmp(ro, m, vs, cc, lhs_lv, rv) } else if is_str {
+    match emit_rt_str_cmp_em(
+      ro.mod_env.fns.len,
+      Emit(b: m.st.b, exts: m.st.exts),
+      lhs_lv,
+      rv,
+      is_eq,
+      is_ne,
+      cc,
+    ) {
       #err(e) -> #err(e),
-      (em1, vl) -> match coerce_f64_vreg(fn_cnt, em1, rv, "f64 comparison rhs") {
-        #err(e) -> #err(e),
-        (em2, vr) -> {
-          (b1, out) = irb_emit(em2.b, IR_FCMP, TY_I64, vl, vr, cc, 0, 0);
-          m with { st = m.st with { b = b1, exts = em2.exts }, vals = vs.push(#val(out, #bool)) }
-        },
+      (em1, out) -> m with {
+        st = m.st with { b = em1.b, exts = em1.exts },
+        vals = vs.push(#val(out, #bool)),
       },
     }
-  } else if is_str { emit_rt_str_cmp(ro, m, vs, lhs_lv, rv, is_eq, is_ne, cc) } else if is_eq
+  } else if is_eq
     && (match lhs_lv { #tagged(_, _, _) -> true, _ -> false }
       || match rv { #tagged(_, _, _) -> true, _ -> false }) {
     step_tagged_eq(ro, m, vs, lhs_lv, rv, is_ne)
@@ -352,15 +355,9 @@ local step_bin_cmp(
     (b1, out) = irb_const_i64(m.st.b, if is_ne then 0 else 1);
     m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
   } else if is_eq && s1_is_bool_compat(lt) && s1_is_bool_compat(rt) && !s1_is_int_compat(lt) {
-    match expect_bool_vreg(lhs_lv, "bool eq lhs") {
+    match emit_bool_eq_em(m.st.b, lhs_lv, rv, cc) {
       #err(e) -> #err(e),
-      vl -> match expect_bool_vreg(rv, "bool eq rhs") {
-        #err(e) -> #err(e),
-        vr -> {
-          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, vl, vr, cc, 0, 0);
-          m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
-        },
-      },
+      (b1, out) -> m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) },
     }
   } else {
     match expect_int_vreg(lhs_lv, "comparison lhs") {
@@ -368,7 +365,9 @@ local step_bin_cmp(
       vl -> match expect_int_vreg(rv, "comparison rhs") {
         #err(e) -> #err(e),
         vr -> {
-          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, vl, vr, cc, 0, 0);
+          chk = if ro.is_cryptosafe
+            || m.st.consts.contains(vl) && m.st.consts.contains(vr) then 0 else IR_INT_CHECKED;
+          (b1, out) = irb_emit(m.st.b, IR_CMP, TY_I64, vl, vr, cc, chk, 0);
           m with { st = m.st with { b = b1 }, vals = vs.push(#val(out, #bool)) }
         },
       },
@@ -393,11 +392,11 @@ local step_unary_op(ro: LowerRo, m: Machine, op: UnaryOp) -> Machine | CompileEr
       match expect_int_vreg(lv, "unary `-`") {
         #err(e) -> #err(e),
         v -> {
-          (b1, out) = irb_emit(m.st.b, IR_NEG, TY_I64, v, 0, 0, 0, 0);
-          c2 = if m.st.consts.contains(v) then m.st.consts.set(
-            out,
-            0 - (m.st.consts.get(v) else #notFound -> 0),
-          ) else m.st.consts;
+          cv = m.st.consts.get(v) else #notFound -> 0;
+          safe_c = m.st.consts.contains(v) && cv >= SAFE_NEG_MIN;
+          chk = if ro.is_cryptosafe || safe_c then 0 else IR_INT_CHECKED;
+          (b1, out) = irb_emit(m.st.b, IR_NEG, TY_I64, v, 0, 0, chk, 0);
+          c2 = if safe_c then m.st.consts.set(out, 0 - cv) else m.st.consts;
           m with { st = m.st with { b = b1, consts = c2 }, vals = vs.push(#val(out, #int)) }
         },
       }

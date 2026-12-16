@@ -1,0 +1,270 @@
+//! Checked arbitrary-precision `int` lowering with unboxed `i64` fast paths and cold `BigInt` slow paths for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Emits zero-overhead hardware `add`/`sub`/`imul`/`neg`/`idiv`/`cmp` on the
+//! fast path and branches to a cold slow-path call only on `OF=1`, `i64::MIN / -1`, or when
+//! `g_s1_bigint_active != 0`. `liveness.zed` marks `IR_INT_CHECKED` ops as potential calls so no caller-saved
+//! GPR or XMM is live across the slow path, preserving strict `x64_full` fixed-frame MOp invariants.
+
+import x64_abi_consts.{RELOC_PC32_ADDEND, TRAP_DIV_ZERO};
+
+import x64_enc_consts.{I64_MAX, IMM32_BYTES};
+
+import bytes_util.{gi, patch_i32};
+
+import inst.{
+  CC_E,
+  CC_NE,
+  CC_O,
+  OP_ADD_RR,
+  OP_CALL_REL32,
+  OP_CMP_RI,
+  OP_CMP_RR,
+  OP_CQO,
+  OP_IDIV_R,
+  OP_IMUL_RR,
+  OP_JCC_REL32,
+  OP_JMP_REL32,
+  OP_LEA_RIP,
+  OP_LOAD_MEM,
+  OP_MOVABS,
+  OP_MOVZX_R64_R8,
+  OP_MOV_EAX_IMM32,
+  OP_MOV_RI32,
+  OP_MOV_RR,
+  OP_NEG_R,
+  OP_SETCC,
+  OP_SUB_RR,
+  OP_TEST_RR,
+  OP_UD2,
+  REG_R10,
+  REG_R11,
+  REG_RAX,
+  REG_RDI,
+  REG_RDX,
+  REG_RSI,
+  inst_mem,
+  inst_ri,
+  inst_rr,
+  inst_zero,
+  mk_inst,
+};
+
+import ir.{IR_ADD, IR_CMP, IR_DIV, IR_MOD, IR_MUL, IR_NEG, IR_SUB, RegAllocPlan};
+
+import par_copy.{emit1, load_gpr, store_gpr};
+
+/// `IrFunc.imm[i]` flag requesting checked arbitrary-precision `int` lowering (`1`).
+IR_INT_CHECKED = 1;
+
+/// ELF64 `R_X86_64_PC32` relocation kind (`2`).
+local BI_RELOC_PC32 = 2;
+
+/// ELF64 `R_X86_64_PLT32` relocation kind (`4`).
+local BI_RELOC_PLT32 = 4;
+
+/// Sentinel relocation symbol targeting `g_s1_bigint_active` (`-3`).
+RELOC_SYM_BI_ACTIVE = -3;
+
+/// Sentinel relocation symbol targeting `s1_int_add_slow` (`-4`).
+RELOC_SYM_BI_ADD = -4;
+
+/// Sentinel relocation symbol targeting `s1_int_sub_slow` (`-5`).
+RELOC_SYM_BI_SUB = -5;
+
+/// Sentinel relocation symbol targeting `s1_int_mul_slow` (`-6`).
+RELOC_SYM_BI_MUL = -6;
+
+/// Sentinel relocation symbol targeting `s1_int_neg_slow` (`-7`).
+RELOC_SYM_BI_NEG = -7;
+
+/// Sentinel relocation symbol targeting `s1_int_div_slow` (`-8`).
+RELOC_SYM_BI_DIV = -8;
+
+/// Sentinel relocation symbol targeting `s1_int_mod_slow` (`-9`).
+RELOC_SYM_BI_MOD = -9;
+
+/// Sentinel relocation symbol targeting `s1_int_cmp_slow` (`-10`).
+RELOC_SYM_BI_CMP = -10;
+
+/// Smallest (most negative) valid BigInt helper sentinel symbol ID (`-10`).
+RELOC_SYM_BI_MIN = -10;
+
+/// Packed buffer and relocation output returned by checked-int lowering helpers.
+struct BiEmitOut { buf: [int], rel_offs: [int], rel_kinds: [int], rel_syms: [int], rel_adds: [int] }
+
+/// Returns `true` iff [op] supports `IR_INT_CHECKED` overflow/BigInt lowering.
+///
+/// ## Params
+/// - [op]: Low-ZIR opcode tag.
+///
+/// ## Returns
+/// `true` iff [op] is `IR_ADD`, `IR_SUB`, `IR_MUL`, `IR_DIV`, `IR_MOD`, `IR_NEG`, or `IR_CMP`.
+is_checked_int_op(op: int) -> bool = op == IR_ADD
+  || op == IR_SUB
+  || op == IR_MUL
+  || op == IR_DIV
+  || op == IR_MOD
+  || op == IR_NEG
+  || op == IR_CMP;
+
+/// Returns the external C symbol name for a negative sentinel relocation ID (`-3..=-10`), or `""`.
+///
+/// ## Params
+/// - [sym]: Negative relocation sentinel ID.
+///
+/// ## Returns
+/// External C symbol name, or `""` if [sym] is not a known helper sentinel.
+reloc_helper_sym_name(sym: int) -> Utf8String = if sym == RELOC_SYM_BI_ACTIVE {
+  "g_s1_bigint_active"
+} else if sym == RELOC_SYM_BI_ADD { "s1_int_add_slow" } else if sym == RELOC_SYM_BI_SUB {
+  "s1_int_sub_slow"
+} else if sym == RELOC_SYM_BI_MUL { "s1_int_mul_slow" } else if sym == RELOC_SYM_BI_NEG {
+  "s1_int_neg_slow"
+} else if sym == RELOC_SYM_BI_DIV { "s1_int_div_slow" } else if sym == RELOC_SYM_BI_MOD {
+  "s1_int_mod_slow"
+} else if sym == RELOC_SYM_BI_CMP { "s1_int_cmp_slow" } else { "" };
+
+/// Appends one relocation record onto [o].
+local push_rel(o: BiEmitOut, off: int, kind: int, sym: int, addend: int) -> BiEmitOut = o with {
+  rel_offs = o.rel_offs.push(off),
+  rel_kinds = o.rel_kinds.push(kind),
+  rel_syms = o.rel_syms.push(sym),
+  rel_adds = o.rel_adds.push(addend),
+};
+
+/// Emits `lea r11, [rip + g_s1_bigint_active]; mov r11, [r11]; test r11, r11; jne rel32`.
+local emit_check_bi_active(o: BiEmitOut) -> (BiEmitOut, int) {
+  b1 = emit1(o.buf, inst_mem(OP_LEA_RIP, REG_R11, 0, 0));
+  o1 = push_rel(
+    o with { buf = b1 },
+    b1.len - IMM32_BYTES,
+    BI_RELOC_PC32,
+    RELOC_SYM_BI_ACTIVE,
+    RELOC_PC32_ADDEND,
+  );
+  b2 = emit1(o1.buf, inst_mem(OP_LOAD_MEM, REG_R11, REG_R11, 0));
+  b3 = emit1(b2, inst_rr(OP_TEST_RR, REG_R11, REG_R11));
+  b4 = emit1(b3, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
+  (o1 with { buf = b4 }, b4.len - IMM32_BYTES)
+}
+
+/// Emits cold call to a 1-, 2-, or 3-argument `s1_int_*_slow` C helper.
+local emit_slow_call(
+  o: BiEmitOut,
+  ra: RegAllocPlan,
+  u0: int,
+  u1: int,
+  arity: int,
+  cc_imm: int,
+  sym: int,
+) -> BiEmitOut {
+  b0 = load_gpr(o.buf, ra, u0, REG_R10);
+  b1 = if arity >= 2 then load_gpr(b0, ra, u1, REG_R11) else b0;
+  b2 = emit1(b1, inst_rr(OP_MOV_RR, REG_RDI, REG_R10));
+  b3 = if arity >= 2 then emit1(b2, inst_rr(OP_MOV_RR, REG_RSI, REG_R11)) else b2;
+  b4 = if arity >= 3 then emit1(b3, inst_ri(OP_MOV_RI32, REG_RDX, cc_imm)) else b3;
+  b5 = emit1(b4, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
+  push_rel(o with { buf = b5 }, b5.len - IMM32_BYTES, BI_RELOC_PLT32, sym, RELOC_PC32_ADDEND)
+}
+
+/// Lowers checked `IR_ADD`, `IR_SUB`, `IR_MUL`, or `IR_NEG` with inline `jo` + `g_s1_bigint_active` fast
+/// path.
+local lower_checked_alu(o: BiEmitOut, ra: RegAllocPlan, i: int, op: int, u0: int, u1: int) -> BiEmitOut {
+  is_neg = op == IR_NEG;
+  b0 = load_gpr(o.buf, ra, u0, REG_RAX);
+  b1 = if is_neg then b0 else load_gpr(b0, ra, u1, REG_R10);
+  b2 = if is_neg { emit1(b1, mk_inst(OP_NEG_R, REG_RAX, 0, 0, 0, 0, 0, 0)) } else {
+    mop = if op == IR_ADD then OP_ADD_RR else if op == IR_SUB then OP_SUB_RR else OP_IMUL_RR;
+    emit1(b1, inst_rr(mop, REG_RAX, REG_R10))
+  };
+  b3 = emit1(b2, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_O, 0, 0));
+  j_ovf = b3.len - IMM32_BYTES;
+  (o1, j_bi) = emit_check_bi_active(o with { buf = b3 });
+  b4 = emit1(o1.buf, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
+  j_done = b4.len - IMM32_BYTES;
+  slow_pos = b4.len;
+  b5 = patch_i32(
+    patch_i32(b4, j_ovf, slow_pos - (j_ovf + IMM32_BYTES)),
+    j_bi,
+    slow_pos - (j_bi + IMM32_BYTES),
+  );
+  sym = if is_neg then RELOC_SYM_BI_NEG else if op == IR_ADD then RELOC_SYM_BI_ADD else if op
+    == IR_SUB then RELOC_SYM_BI_SUB else RELOC_SYM_BI_MUL;
+  o2 = emit_slow_call(o1 with { buf = b5 }, ra, u0, u1, if is_neg then 1 else 2, 0, sym);
+  b6 = patch_i32(o2.buf, j_done, o2.buf.len - (j_done + IMM32_BYTES));
+  o2 with { buf = store_gpr(b6, ra, i, REG_RAX) }
+}
+
+/// Lowers checked `IR_DIV` / `IR_MOD` promoting `i64::MIN / -1` and BigInt operands via slow path (BUG-3).
+local lower_checked_div_mod(o: BiEmitOut, ra: RegAllocPlan, i: int, op: int, u0: int, u1: int) -> BiEmitOut {
+  (o1, j_bi) = emit_check_bi_active(o);
+  b0 = load_gpr(load_gpr(o1.buf, ra, u0, REG_RAX), ra, u1, REG_R10);
+  b1 = emit1(
+    emit1(b0, inst_rr(OP_TEST_RR, REG_R10, REG_R10)),
+    mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0),
+  );
+  j_nz = b1.len - IMM32_BYTES;
+  b2 = emit1(emit1(b1, inst_ri(OP_MOV_EAX_IMM32, 0, TRAP_DIV_ZERO)), inst_zero(OP_UD2));
+  b3 = patch_i32(b2, j_nz, b2.len - (j_nz + IMM32_BYTES));
+  b4 = emit1(emit1(b3, inst_ri(OP_CMP_RI, REG_R10, -1)), mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
+  j_not_m1 = b4.len - IMM32_BYTES;
+  b5 = emit1(emit1(b4, inst_ri(OP_MOVABS, REG_R11, -I64_MAX - 1)), inst_rr(OP_CMP_RR, REG_RAX, REG_R11));
+  b6 = emit1(b5, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
+  j_min_m1 = b6.len - IMM32_BYTES;
+  b7 = patch_i32(b6, j_not_m1, b6.len - (j_not_m1 + IMM32_BYTES));
+  b8 = emit1(emit1(b7, inst_zero(OP_CQO)), mk_inst(OP_IDIV_R, 0, REG_R10, 0, 0, 0, 0, 0));
+  b9 = if op == IR_MOD then emit1(b8, inst_rr(OP_MOV_RR, REG_RAX, REG_RDX)) else b8;
+  b10 = emit1(b9, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
+  j_done = b10.len - IMM32_BYTES;
+  slow_pos = b10.len;
+  b11 = patch_i32(
+    patch_i32(b10, j_bi, slow_pos - (j_bi + IMM32_BYTES)),
+    j_min_m1,
+    slow_pos - (j_min_m1 + IMM32_BYTES),
+  );
+  sym = if op == IR_DIV then RELOC_SYM_BI_DIV else RELOC_SYM_BI_MOD;
+  o2 = emit_slow_call(o1 with { buf = b11 }, ra, u0, u1, 2, 0, sym);
+  b12 = patch_i32(o2.buf, j_done, o2.buf.len - (j_done + IMM32_BYTES));
+  o2 with { buf = store_gpr(b12, ra, i, REG_RAX) }
+}
+
+/// Lowers checked `IR_CMP` with inline `i64` fast path and `s1_int_cmp_slow` BigInt slow path.
+local lower_checked_cmp(o: BiEmitOut, ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> BiEmitOut {
+  (o1, j_bi) = emit_check_bi_active(o);
+  b0 = load_gpr(load_gpr(o1.buf, ra, u0, REG_R10), ra, u1, REG_R11);
+  b1 = emit1(emit1(b0, inst_rr(OP_CMP_RR, REG_R10, REG_R11)), mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, cc, 0, 0));
+  b2 = emit1(
+    emit1(b1, inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RAX)),
+    mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0),
+  );
+  j_done = b2.len - IMM32_BYTES;
+  b3 = patch_i32(b2, j_bi, b2.len - (j_bi + IMM32_BYTES));
+  o2 = emit_slow_call(o1 with { buf = b3 }, ra, u0, u1, 3, cc, RELOC_SYM_BI_CMP);
+  b4 = patch_i32(o2.buf, j_done, o2.buf.len - (j_done + IMM32_BYTES));
+  o2 with { buf = store_gpr(b4, ra, i, REG_RAX) }
+}
+
+/// Lowers one `IR_INT_CHECKED` integer instruction into x86-64 bytes plus helper relocations.
+///
+/// ## Params
+/// - [o]: Current code buffer and relocation arrays.
+/// - [ra]: Register allocation plan.
+/// - [i]: Destination vreg index.
+/// - [op]: Checked Low-ZIR opcode (`IR_ADD`, `IR_SUB`, `IR_MUL`, `IR_DIV`, `IR_MOD`, `IR_NEG`, `IR_CMP`).
+/// - [u0]: First source vreg.
+/// - [u1]: Second source vreg.
+/// - [u2]: Condition code for `IR_CMP`.
+///
+/// ## Returns
+/// Updated [BiEmitOut].
+lower_checked_int_op(
+  o: BiEmitOut,
+  ra: RegAllocPlan,
+  i: int,
+  op: int,
+  u0: int,
+  u1: int,
+  u2: int,
+) -> BiEmitOut = if op == IR_DIV || op == IR_MOD { lower_checked_div_mod(o, ra, i, op, u0, u1) } else if op
+  == IR_CMP { lower_checked_cmp(o, ra, i, u0, u1, u2) } else { lower_checked_alu(o, ra, i, op, u0, u1) };

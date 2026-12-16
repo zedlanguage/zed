@@ -48,6 +48,8 @@ import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal};
 
 import stage1_driver.lower_rt.{try_lower_builtin_call, try_lower_builtin_method};
 
+import stage1_driver.rc_lower.{emit_scalar_ret_em};
+
 import stage1_driver.lower_rt_str.{is_const_str_idx_total};
 
 import stage1_driver.overload.{resolve_fn_overload};
@@ -171,7 +173,7 @@ emit_fn_return_em(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
         #tagged(_, pv, _) -> Emit(b: irb_emit_ret_checked(em.b, pv, ro.wipe_vregs), exts: em.exts),
         _ -> match expect_scalar_vreg(val, "function return") {
           #err(e) -> #err(e),
-          rv -> Emit(b: irb_emit_ret_checked(em.b, rv, ro.wipe_vregs), exts: em.exts),
+          rv -> emit_scalar_ret_em(ro, em, rv),
         },
       },
     }
