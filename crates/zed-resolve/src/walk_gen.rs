@@ -426,6 +426,9 @@ impl WalkCtx<'_> {
                     id: pat_id,
                     allow_or_rebind: false,
                 });
+                if let Some(default) = p.default {
+                    work.push(Work::Expr(default));
+                }
                 if let Some(ty) = p.ty {
                     work.push(Work::Type(ty));
                 }

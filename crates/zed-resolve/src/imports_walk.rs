@@ -393,14 +393,14 @@ pub(crate) fn build_workspace_topo_graph(
         for cap in info.required_capabilities.iter() {
             topo.require_capability(tid, cap);
         }
-        let mut seen_spans = zed_hash::FastHashSet::default();
+        let mut seen_imports = zed_hash::FastHashSet::default();
         for spec in &info.imports {
-            seen_spans.insert(spec.span);
+            seen_imports.insert((spec.span, spec.path.clone()));
             topo.add_import(tid, spec.clone());
         }
         if let Some(&inp) = input_map.get(uid) {
             for spec in extract_all_imports_from_ast(inp.arena, inp.top_decls) {
-                if seen_spans.insert(spec.span) {
+                if seen_imports.insert((spec.span, spec.path.clone())) {
                     topo.add_import(tid, spec);
                 }
             }

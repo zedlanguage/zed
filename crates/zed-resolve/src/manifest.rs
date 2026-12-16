@@ -144,7 +144,9 @@ impl GrantEntry {
     /// Returns `true` when this grant applies to `unit_path` (exact match or package prefix).
     #[must_use]
     pub fn matches_unit(&self, unit_path: &[String]) -> bool {
-        self.target.len() <= unit_path.len() && unit_path[..self.target.len()] == self.target[..]
+        !self.target.is_empty()
+            && self.target.len() <= unit_path.len()
+            && unit_path[..self.target.len()] == self.target[..]
     }
 }
 
