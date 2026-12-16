@@ -87,7 +87,7 @@ grpc_decode_frame(buf: [int], off: int, max_msg_bytes: int) -> GrpcFrameOut
       + bitAnd(buf[off + 4] else #outOfBounds -> 0, 255);
     if flag != 0 && flag != 1 { #grpcInternal } else if mlen > max_msg_bytes {
       #grpcResourceExhausted
-    } else if off + 5 + mlen > buf.len { #incomplete } else {
+    } else if mlen > buf.len - off - 5 { #incomplete } else {
       GrpcFrameOut(
         msg: GrpcMessage(compressed: flag == 1, payload: buf.slice(off + 5, off + 5 + mlen)),
         next_off: off + 5 + mlen,

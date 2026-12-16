@@ -3,6 +3,19 @@
 //! `vfs/slice.zed`, & `vfs/tar_view.zed`). Matches `crates/zed-rt/src/vfs/{container,zip_parse,zip_view}.rs`
 //! with ZIP64, Stored zero-copy, DEFLATE inflation + CRC-32, and strict path/budget checks.
 
+/// Auto-total map of PKZIP signature, ZIP64 sentinel, EOCD scan, and encryption flag constants.
+local VF_ZIP = {
+  #lfh -> 0x04034B50,
+  #cd -> 0x02014B50,
+  #eocd -> 0x06054B50,
+  #z64loc -> 0x07064B50,
+  #z64eocd -> 0x06064B50,
+  #u32max -> 0xFFFFFFFF,
+  #u16max -> 0xFFFF,
+  #eocdScan -> 65557,
+  #encMask -> 65,
+};
+
 local vf_get(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
   v[i] else #outOfBounds -> fb
 };
@@ -46,9 +59,9 @@ local vf_u64_safe(s: VfsSlice, rel: int) -> (bool, int) {
 local vf_zip_z64_extra(s: VfsSlice, ex_s: int, ex_e: int, u0: int, c0: int, o0: int) -> (int, int, int, int) {
   lp = loop {
     initial .p = ex_s;
-    initial .nu = u0 == 4294967295;
-    initial .nc = c0 == 4294967295;
-    initial .no = o0 == 4294967295;
+    initial .nu = u0 == VF_ZIP[#u32max];
+    initial .nc = c0 == VF_ZIP[#u32max];
+    initial .no = o0 == VF_ZIP[#u32max];
     initial .u = u0;
     initial .c = c0;
     initial .o = o0;
@@ -91,25 +104,25 @@ local vf_zip_locate_eocd(s: VfsSlice) -> (int, int, int, int, int) = if s.len < 
   (vfs_err_truncated(), 0, 0, 0, 0)
 } else {
   // Scan back <= 64 KiB + 22B for EOCD (`0x06054B50`) and optional ZIP64 locator (`0x07064B50`).
-  min_s = if s.len > 65557 { s.len - 65557 } else { 0 };
+  min_s = if s.len > VF_ZIP[#eocdScan] { s.len - VF_ZIP[#eocdScan] } else { 0 };
   eocd = loop {
     initial p = s.len - 22;
     initial .found = -1;
     while p >= min_s && found < 0;
-    found' = if vf_u32(s, p) == 101010256 && p + 22 + vf_u16(s, p + 20) == s.len { p } else { -1 };
+    found' = if vf_u32(s, p) == VF_ZIP[#eocd] && p + 22 + vf_u16(s, p + 20) == s.len { p } else { -1 };
     p' = p - 1;
   }.found;
   if eocd < 0 { (vfs_err_corrupt(), 0, 0, 0, 0) } else {
     ce0 = vf_u16(s, eocd + 10);
     cs0 = vf_u32(s, eocd + 12);
     co0 = vf_u32(s, eocd + 16);
-    if eocd >= 20 && vf_u32(s, eocd - 20) == 117853008 {
+    if eocd >= 20 && vf_u32(s, eocd - 20) == VF_ZIP[#z64loc] {
       zoff = vf_u64_safe(s, eocd - 12);
       if !zoff[0]
         || zoff[1] < 0
         || zoff[1] > s.len
         || 56 > s.len - zoff[1]
-        || vf_u32(s, zoff[1]) != 101075792 { (vfs_err_corrupt(), eocd, 0, 0, 0) } else {
+        || vf_u32(s, zoff[1]) != VF_ZIP[#z64eocd] { (vfs_err_corrupt(), eocd, 0, 0, 0) } else {
         e64 = vf_u64_safe(s, zoff[1] + 32);
         s64 = vf_u64_safe(s, zoff[1] + 40);
         o64 = vf_u64_safe(s, zoff[1] + 48);
@@ -117,7 +130,7 @@ local vf_zip_locate_eocd(s: VfsSlice) -> (int, int, int, int, int) = if s.len < 
           (0, eocd, e64[1], s64[1], o64[1])
         }
       }
-    } else if ce0 == 65535 || cs0 == 4294967295 || co0 == 4294967295 {
+    } else if ce0 == VF_ZIP[#u16max] || cs0 == VF_ZIP[#u32max] || co0 == VF_ZIP[#u32max] {
       (vfs_err_corrupt(), eocd, 0, 0, 0)
     } else { (0, eocd, ce0, cs0, co0) }
   }
@@ -155,15 +168,21 @@ local vf_zip_open_match(
   z64: (int, int, int, int),
   max_out: int,
   max_ratio: int,
-) -> (int, VfsSlice) = if is_dir { (vfs_err_not_a_file(), s) } else if bitAnd(gp_cd, 65) != 0 {
+) -> (int, VfsSlice) = if is_dir { (vfs_err_not_a_file(), s) } else if bitAnd(gp_cd, VF_ZIP[#encMask]) != 0 {
   (vfs_err_encrypted(), s)
 } else if meth is not int[0, 8] { (vfs_err_unsupported(), s) } else {
   loff = z64[3];
   uncomp_sz = z64[1];
   comp_sz = z64[2];
-  if loff < 0 || loff > s.len || 30 > s.len - loff || vf_u32(s, loff) != 67324752 {
-    (vfs_err_corrupt(), s)
-  } else if bitAnd(vf_u16(s, loff + 6), 65) != 0 { (vfs_err_encrypted(), s) } else {
+  if loff < 0
+    || loff > s.len
+    || 30 > s.len - loff
+    || vf_u32(s, loff) != VF_ZIP[#lfh]
+    || vf_u16(s, loff + 8) != meth { (vfs_err_corrupt(), s) } else if bitAnd(
+    vf_u16(s, loff + 6),
+    VF_ZIP[#encMask],
+  )
+    != 0 { (vfs_err_encrypted(), s) } else {
     hdr_ex = 30 + vf_u16(s, loff + 26) + vf_u16(s, loff + 28);
     if hdr_ex > s.len - loff || comp_sz < 0 || comp_sz > s.len - (loff + hdr_ex) {
       (vfs_err_corrupt(), s)
@@ -199,7 +218,7 @@ local vf_zip_scan_cd(
     initial .m_z64 = (0, 0, 0, 0);
     initial .err = 0;
     while pos < cd_end && err == 0 && parsed <= expected;
-    if pos + 46 > cd_end || vf_u32(s, pos) != 33639248 {
+    if pos + 46 > cd_end || vf_u32(s, pos) != VF_ZIP[#cd] {
       pos' = cd_end;
       err' = vfs_err_corrupt();
     } else {

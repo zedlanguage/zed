@@ -1,7 +1,7 @@
 //! Deep pre-`v0.0.1` regression tests for confirmed `zed/lib/net/` bug fixes
 //! (`zed/lib/net_deep_audit_test.zed`, `PortCaps = []`).
 
-import net.grpc.{grpc_validate_headers};
+import net.grpc.{grpc_decode_frame, grpc_validate_headers};
 
 import net.http1.{http1_parse_request};
 
@@ -17,7 +17,7 @@ import net.http_types.{
 
 import net.router.{RouteParam, Router, router_add, router_match};
 
-import net.websocket.{ws_handshake_response};
+import net.websocket.{ws_decode_frame, ws_handshake_response};
 
 /// Builds a minimal gRPC HTTP/2 request header list with the given `content-type`.
 local mk_grpc_headers(ct: Utf8String) -> [HttpHeader] = [
@@ -142,8 +142,20 @@ test_router_match_backtracks_static_to_param_and_wildcard() -> bool {
   m_static && m_param && m_wild && m_405
 }
 
+/// Verifies overflow-safe subtraction bounds in WebSocket 64-bit and gRPC 32-bit frame decoders.
+test_ws_and_grpc_overflow_safe_bounds() -> bool {
+  // 64-bit WebSocket frame with plen = 0x7FFF_FFFF_FFFF_FFFA (would wrap data_off + plen if unchecked).
+  ws_huge = [0x82, 0x7F, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFA];
+  ws_ok = match ws_decode_frame(ws_huge, 0, false, 0x7FFF_FFFF_FFFF_FFFF) { #incomplete -> true, _ -> false };
+  // gRPC 5-byte header advertising 0x7FFF_FFFF bytes on a 5-byte buffer must return #incomplete.
+  grpc_huge = [0, 0x7F, 0xFF, 0xFF, 0xFF];
+  grpc_ok = match grpc_decode_frame(grpc_huge, 0, 0x7FFF_FFFF) { #incomplete -> true, _ -> false };
+  ws_ok && grpc_ok
+}
+
 /// Runs all `net` deep audit regression checks and returns `0` on full pass.
 main() -> int = if test_http_span_eq_case_insensitive_uppercase()
   && test_ws_handshake_strict_connection_and_key()
   && test_grpc_validate_headers_content_type_boundary()
-  && test_router_match_backtracks_static_to_param_and_wildcard() then 0 else 1;
+  && test_router_match_backtracks_static_to_param_and_wildcard()
+  && test_ws_and_grpc_overflow_safe_bounds() then 0 else 1;

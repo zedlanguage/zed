@@ -61,6 +61,10 @@ struct ArcZipZ64 { err: int, uncomp: int, comp: int, local_off: int }
 /// Data record for the ZIP archive carrying arc zip cd step (`err`, `meta`, `next_pos`, `v`).
 struct ArcZipCdStep { err: int, meta: ArcZipMeta, next_pos: int }
 
+local ZP_S = { #lfh -> 0x04034B50, #cd -> 0x02014B50, #eocd -> 0x06054B50, #z64l -> 0x07064B50 };
+
+local ZP_C = { #z64e -> 0x06064B50, #u32 -> 0xFFFFFFFF, #u16 -> 0xFFFF, #scan -> 65557, #enc -> 65 };
+
 local zp_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
 local zp_slice(v: Vec(int), s: int, e: int) -> Vec(int) = loop i {
@@ -172,18 +176,22 @@ local zp_normalize_path(raw: Vec(int)) -> (int, Vec(int)) {
 
 // --- 1. EOCD, ZIP64 Extra, Central Directory & Local File Header Parsing ---
 
-local zp_bad_eocd(err: int, pos: int) -> ArcZipEocd {
-  ArcZipEocd(err:, pos:, cd_entries: 0, cd_size: 0, cd_off: 0)
-}
+local zp_bad_eocd(err: int, pos: int) -> ArcZipEocd = ArcZipEocd(
+  err:,
+  pos:,
+  cd_entries: 0,
+  cd_size: 0,
+  cd_off: 0,
+);
 
 local zp_locate_eocd(data: Vec(int)) -> ArcZipEocd = if data.len < 22 {
   zp_bad_eocd(arc_zip_err_truncated(), 0)
 } else {
-  min_s = if data.len > 65557 then data.len - 65557 else 0;
+  min_s = if data.len > ZP_C[#scan] then data.len - ZP_C[#scan] else 0;
   find = loop {
     initial p, .found = (data.len - 22, -1);
     while p >= min_s && found < 0;
-    hit = zp_u32(data, p) == 101010256 && p + 22 + zp_u16(data, p + 20) == data.len;
+    hit = zp_u32(data, p) == ZP_S[#eocd] && p + 22 + zp_u16(data, p + 20) == data.len;
     found' = if hit then p else -1;
     p' = p - 1;
   }.found;
@@ -191,13 +199,13 @@ local zp_locate_eocd(data: Vec(int)) -> ArcZipEocd = if data.len < 22 {
     ce0 = zp_u16(data, find + 10);
     cs0 = zp_u32(data, find + 12);
     co0 = zp_u32(data, find + 16);
-    if find >= 20 && zp_u32(data, find - 20) == 117853008 {
+    if find >= 20 && zp_u32(data, find - 20) == ZP_S[#z64l] {
       zoff = zp_u64_safe(data, find - 12);
       if !zoff[0]
         || zoff[1] < 0
         || zoff[1] > data.len
         || 56 > data.len - zoff[1]
-        || zp_u32(data, zoff[1]) != 101075792 { zp_bad_eocd(arc_zip_err_corrupt(), find) } else {
+        || zp_u32(data, zoff[1]) != ZP_C[#z64e] { zp_bad_eocd(arc_zip_err_corrupt(), find) } else {
         e64 = zp_u64_safe(data, zoff[1] + 32);
         s64 = zp_u64_safe(data, zoff[1] + 40);
         o64 = zp_u64_safe(data, zoff[1] + 48);
@@ -205,7 +213,7 @@ local zp_locate_eocd(data: Vec(int)) -> ArcZipEocd = if data.len < 22 {
           ArcZipEocd(err: 0, pos: find, cd_entries: e64[1], cd_size: s64[1], cd_off: o64[1])
         }
       }
-    } else if ce0 == 65535 || cs0 == 4294967295 || co0 == 4294967295 {
+    } else if ce0 == ZP_C[#u16] || cs0 == ZP_C[#u32] || co0 == ZP_C[#u32] {
       zp_bad_eocd(arc_zip_err_corrupt(), find)
     } else { ArcZipEocd(err: 0, pos: find, cd_entries: ce0, cd_size: cs0, cd_off: co0) }
   }
@@ -213,7 +221,7 @@ local zp_locate_eocd(data: Vec(int)) -> ArcZipEocd = if data.len < 22 {
 
 local zp_apply_z64_extra(data: Vec(int), ex_s: int, ex_e: int, u0: int, c0: int, o0: int) -> ArcZipZ64 {
   lp = loop {
-    initial .p, .nu, .nc, .no = (ex_s, u0 == 4294967295, c0 == 4294967295, o0 == 4294967295);
+    initial .p, .nu, .nc, .no = (ex_s, u0 == ZP_C[#u32], c0 == ZP_C[#u32], o0 == ZP_C[#u32]);
     initial .u, .c, .o, .done, .err = (u0, c0, o0, false, 0);
     while p + 4 <= ex_e && !done && err == 0;
     tag = zp_u16(data, p);
@@ -246,18 +254,26 @@ local zp_apply_z64_extra(data: Vec(int), ex_s: int, ex_e: int, u0: int, c0: int,
   ArcZipZ64(err: ferr, uncomp: lp.u, comp: lp.c, local_off: lp.o)
 }
 
-local zp_empty_meta() -> ArcZipMeta {
-  ArcZipMeta(path: [], kind: 0, method: 0, crc32: 0, data_start: 0, comp_size: 0, uncomp_size: 0)
-}
+local zp_empty_meta() -> ArcZipMeta = ArcZipMeta(
+  path: [],
+  kind: 0,
+  method: 0,
+  crc32: 0,
+  data_start: 0,
+  comp_size: 0,
+  uncomp_size: 0,
+);
 
-local zp_bad_cd(err: int, next_pos: int) -> ArcZipCdStep {
-  ArcZipCdStep(err:, meta: zp_empty_meta(), next_pos:)
-}
+local zp_bad_cd(err: int, next_pos: int) -> ArcZipCdStep = ArcZipCdStep(
+  err:,
+  meta: zp_empty_meta(),
+  next_pos:,
+);
 
 local zp_parse_cd_and_lfh(data: Vec(int), pos: int, cd_end: int) -> ArcZipCdStep = if pos + 46 > cd_end
-  || zp_u32(data, pos) != 33639248 { zp_bad_cd(arc_zip_err_corrupt(), cd_end) } else if bitAnd(
+  || zp_u32(data, pos) != ZP_S[#cd] { zp_bad_cd(arc_zip_err_corrupt(), cd_end) } else if bitAnd(
   zp_u16(data, pos + 8),
-  65,
+  ZP_C[#enc],
 )
   != 0 { zp_bad_cd(arc_zip_err_encrypted(), cd_end) } else {
   method = zp_u16(data, pos + 10);
@@ -283,9 +299,15 @@ local zp_parse_cd_and_lfh(data: Vec(int), pos: int, cd_end: int) -> ArcZipCdStep
       ArcZipCdStep(err: 0, meta: m, next_pos: nxt)
     } else {
       loff = z64.local_off;
-      if loff < 0 || loff > data.len || 30 > data.len - loff || zp_u32(data, loff) != 67324752 {
-        zp_bad_cd(arc_zip_err_corrupt(), nxt)
-      } else if bitAnd(zp_u16(data, loff + 6), 65) != 0 { zp_bad_cd(arc_zip_err_encrypted(), nxt) } else {
+      if loff < 0
+        || loff > data.len
+        || 30 > data.len - loff
+        || zp_u32(data, loff) != ZP_S[#lfh]
+        || zp_u16(data, loff + 8) != method { zp_bad_cd(arc_zip_err_corrupt(), nxt) } else if bitAnd(
+        zp_u16(data, loff + 6),
+        ZP_C[#enc],
+      )
+        != 0 { zp_bad_cd(arc_zip_err_encrypted(), nxt) } else {
         hx = 30 + zp_u16(data, loff + 26) + zp_u16(data, loff + 28);
         if hx > data.len - loff || z64.comp < 0 || z64.comp > data.len - (loff + hx) {
           zp_bad_cd(arc_zip_err_truncated(), nxt)
@@ -351,8 +373,7 @@ arc_zip_decode_stored(data: Vec(int), max_out: int, max_entries: int, max_ratio:
   if p.err != 0 { ArcZipRes(err: p.err, entries: empty) } else {
     lp = loop i {
       while i < p.entries.len;
-      initial .out = empty;
-      initial .err = 0;
+      initial .out, .err = (empty, 0);
       if err == 0 {
         m = p.entries[i] else #outOfBounds -> zp_empty_meta();
         if m.kind == 1 {
@@ -377,34 +398,31 @@ arc_zip_decode_stored(data: Vec(int), max_out: int, max_entries: int, max_ratio:
 
 local zp_write_lfh(
   out: Vec(int),
-  wname: Vec(int),
+  wn: Vec(int),
   meth: int,
   crc: int,
   clen: int,
   rlen: int,
   body: Vec(int),
 ) -> Vec(int) {
-  o1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(out, 67324752), 20), 2048), meth);
+  o1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(out, ZP_S[#lfh]), 20), 2048), meth);
   o2 = zp_push_u16(
-    zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(o1, 0), crc), clen), rlen), wname.len),
+    zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(o1, 0), crc), clen), rlen), wn.len),
     0,
   );
-  zp_append(zp_append(o2, wname), body)
+  zp_append(zp_append(o2, wn), body)
 }
 
-local zp_write_cd(cd: Vec(int), wname: Vec(int), meth: int, crc: int, clen: int, rlen: int, loff: int) -> Vec(
+local zp_write_cd(cd: Vec(int), wn: Vec(int), meth: int, crc: int, clen: int, rlen: int, loff: int) -> Vec(
   int,
 ) {
-  c1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(cd, 33639248), 20), 20), 2048), meth);
-  c2 = zp_push_u16(
-    zp_push_u16(
-      zp_push_u16(zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(c1, 0), crc), clen), rlen), wname.len),
-      0,
-    ),
-    0,
+  c1 = zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(cd, ZP_S[#cd]), 20), 20), 2048), meth);
+  c2 = zp_push_u32(zp_push_u32(zp_push_u32(zp_push_u32(c1, 0), crc), clen), rlen);
+  c3 = zp_push_u32(
+    zp_push_u32(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u16(c2, wn.len), 0), 0), 0), 0), 0),
+    loff,
   );
-  c3 = zp_push_u32(zp_push_u32(zp_push_u16(zp_push_u16(c2, 0), 0), 0), loff);
-  zp_append(c3, wname)
+  zp_append(c3, wn)
 }
 
 /// Executes `encode with payloads` on [paths] in the ZIP archive codec.
@@ -417,12 +435,10 @@ arc_zip_encode_with_payloads(
   payloads: Vec(Vec(int)),
 ) -> (int, Vec(int)) {
   empty: Vec(int) = [];
-  if paths.len > 65535 { (arc_zip_err_corrupt(), empty) } else {
+  if paths.len > ZP_C[#u16] { (arc_zip_err_corrupt(), empty) } else {
     lp = loop i {
       while i < paths.len;
-      initial .out = empty;
-      initial .cd = empty;
-      initial .err = 0;
+      initial .out, .cd, .err = (empty, empty, 0);
       if err == 0 {
         rp = paths[i] else #outOfBounds -> empty;
         k = zp_get(kinds, i, 0);
@@ -431,7 +447,7 @@ arc_zip_encode_with_payloads(
           err' = np[0];
         } else {
           wname = if k == 1 { np[1].push(47) } else { np[1] };
-          if wname.len > 65535 {
+          if wname.len > ZP_C[#u16] {
             err' = arc_zip_err_corrupt();
           } else {
             pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
@@ -448,21 +464,9 @@ arc_zip_encode_with_payloads(
     if lp.err != 0 { (lp.err, empty) } else {
       cd_off = lp.out.len;
       cd_sz = lp.cd.len;
-      o1 = zp_append(lp.out, lp.cd);
-      o2 = zp_push_u16(
-        zp_push_u32(
-          zp_push_u32(
-            zp_push_u16(
-              zp_push_u16(zp_push_u16(zp_push_u16(zp_push_u32(o1, 101010256), 0), 0), paths.len),
-              paths.len,
-            ),
-            cd_sz,
-          ),
-          cd_off,
-        ),
-        0,
-      );
-      (0, o2)
+      o1 = zp_push_u16(zp_push_u16(zp_push_u32(zp_append(lp.out, lp.cd), ZP_S[#eocd]), 0), 0);
+      o2 = zp_push_u32(zp_push_u32(zp_push_u16(zp_push_u16(o1, paths.len), paths.len), cd_sz), cd_off);
+      (0, zp_push_u16(o2, 0))
     }
   }
 }
@@ -472,9 +476,7 @@ arc_zip_encode_stored(paths: Vec(Vec(int)), kinds: Vec(int), payloads: Vec(Vec(i
   empty: Vec(int) = [];
   meta = loop i {
     while i < paths.len;
-    initial .ms = empty;
-    initial .rls = empty;
-    initial .crcs = empty;
+    initial .ms, .rls, .crcs = (empty, empty, empty);
     k = zp_get(kinds, i, 0);
     pl = if k == 0 { payloads[i] else #outOfBounds -> empty } else { empty };
     ms' = ms.push(0);
@@ -490,5 +492,9 @@ arc_zip_self_check() -> int {
   d = [122, 105, 112, 33];
   enc = arc_zip_encode_stored([p], [0], [d]);
   dec = arc_zip_decode_stored(enc[1], 65536, 16, 100);
-  if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 { 42 } else { 0 }
+  smug = enc[1].set(8, 8) else #outOfBounds -> [];
+  dec_smug = arc_zip_parse_entries(smug, 65536, 16, 100);
+  if enc[0] == 0 && dec.err == 0 && dec.entries.len == 1 && dec_smug.err == arc_zip_err_corrupt() {
+    42
+  } else { 0 }
 }

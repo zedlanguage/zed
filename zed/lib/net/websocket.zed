@@ -382,7 +382,7 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
       } else if plen > max_payload { #payloadTooLarge } else {
         m_len = if masked then 4 else 0;
         data_off = p_off + m_len;
-        if data_off + plen > buf.len { #incomplete } else if masked {
+        if data_off > buf.len || plen > buf.len - data_off { #incomplete } else if masked {
           mk = buf.slice(p_off, p_off + 4);
           mk0 = bitAnd(mk[0] else #outOfBounds -> 0, WS_BYTE_MASK);
           mk1 = bitAnd(mk[1] else #outOfBounds -> 0, WS_BYTE_MASK);
