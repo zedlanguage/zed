@@ -1,8 +1,13 @@
 //! Core configuration, telemetry, errors, budget meter, and iterative work-stack state types for direct
 //! memoized partial evaluation (`zed/selfhost/stage/mix/types.zed`).
 //!
-//! Mirrors: crates/zed-stage/src/mix.rs, crates/zed-stage/src/mix/engine.rs, crates/zed-stage/src/mix/env.rs
-//! (core data structures split acyclically for `mix/*` submodules).
+//! Core data structures split acyclically for `mix/*` submodules.
+//!
+//! Mirrors: crates/zed-stage/src/mix.rs
+//!
+//! Mirrors: crates/zed-stage/src/mix/engine.rs
+//!
+//! Mirrors: crates/zed-stage/src/mix/env.rs
 
 import hash.digest.{Digest};
 

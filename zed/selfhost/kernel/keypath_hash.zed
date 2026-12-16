@@ -12,6 +12,8 @@ import hash.hasher.{Hasher, hasher_new};
 
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 
+import kernel.error as kerr;
+
 import kernel.error.{KernelError, OptInterner, opt_interner_some};
 
 import kernel.value_ord.{value_has_lazy};
@@ -47,21 +49,21 @@ limbs_to_le_u8(limbs: [int]) -> [int] {
       d = limbs[i] else #outOfBounds -> 0;
       sh = if bits >= 0 then bits else 0;
       a1 = bitOr(acc, shl(d, sh));
-      b1 = bits + 30;
+      b1 = bits + kerr.KH_LIMB_BITS;
       em = loop {
         initial .a = a1;
         initial .b = b1;
         initial .o = out;
-        while b >= 8;
-        o' = o.push(bitAnd(a, 0xFF));
-        a' = shr(a, 8);
-        b' = b - 8;
+        while b >= kerr.KH_BITS_PER_BYTE;
+        o' = o.push(bitAnd(a, kerr.KH_BYTE_MASK));
+        a' = shr(a, kerr.KH_BITS_PER_BYTE);
+        b' = b - kerr.KH_BITS_PER_BYTE;
       };
       acc' = em.a;
       bits' = em.b;
       out' = em.o;
     };
-    raw = if st.bits > 0 && st.acc > 0 then st.out.push(bitAnd(st.acc, 0xFF)) else st.out;
+    raw = if st.bits > 0 && st.acc > 0 then st.out.push(bitAnd(st.acc, kerr.KH_BYTE_MASK)) else st.out;
     end = loop {
       initial .k = raw.len;
       while k > 1 && (raw[k - 1] else #outOfBounds -> 0) == 0;
@@ -75,26 +77,26 @@ limbs_to_le_u8(limbs: [int]) -> [int] {
 int_to_signed_bytes_le(value: Int) -> [int] = match value.repr {
   #small(small) -> if small == 0 { [0] } else {
     buf = loop i {
-      initial cur = bitAnd(small, 0xFFFF_FFFF_FFFF_FFFF);
+      initial cur = bitAnd(small, kerr.KH_U64_MASK);
       initial .out: [int] = [];
-      while i < 8;
-      out' = out.push(bitAnd(cur, 0xFF));
-      cur' = shr(cur, 8);
+      while i < kerr.KH_I64_BYTES;
+      out' = out.push(bitAnd(cur, kerr.KH_BYTE_MASK));
+      cur' = shr(cur, kerr.KH_BITS_PER_BYTE);
     }.out;
     keep = if small > 0 {
       loop {
-        initial .len = 8;
+        initial .len = kerr.KH_I64_BYTES;
         while len > 1
           && (buf[len - 1] else #outOfBounds -> 0) == 0
-          && bitAnd(buf[len - 2] else #outOfBounds -> 0, 0x80) == 0;
+          && bitAnd(buf[len - 2] else #outOfBounds -> 0, kerr.KH_SIGN_BIT) == 0;
         len' = len - 1;
       }.len
     } else {
       loop {
-        initial .len = 8;
+        initial .len = kerr.KH_I64_BYTES;
         while len > 1
-          && (buf[len - 1] else #outOfBounds -> 0) == 0xFF
-          && bitAnd(buf[len - 2] else #outOfBounds -> 0, 0x80) != 0;
+          && (buf[len - 1] else #outOfBounds -> 0) == kerr.KH_BYTE_MASK
+          && bitAnd(buf[len - 2] else #outOfBounds -> 0, kerr.KH_SIGN_BIT) != 0;
         len' = len - 1;
       }.len
     };
@@ -103,7 +105,7 @@ int_to_signed_bytes_le(value: Int) -> [int] = match value.repr {
   #big(neg, limbs) -> if !neg {
     mag = limbs_to_le_u8(limbs);
     top = mag[mag.len - 1] else #outOfBounds -> 0;
-    if bitAnd(top, 0x80) != 0 then mag.push(0) else mag
+    if bitAnd(top, kerr.KH_SIGN_BIT) != 0 then mag.push(0) else mag
   } else {
     // Two's complement of `-m` is `!(m - 1)` in minimal little-endian bytes.
     m_minus_1 = limbs_sub(limbs, [1]);
@@ -112,10 +114,10 @@ int_to_signed_bytes_le(value: Int) -> [int] = match value.repr {
       initial .out: [int] = [];
       while i < mag.len;
       b = mag[i] else #outOfBounds -> 0;
-      out' = out.push(bitXor(b, 0xFF));
+      out' = out.push(bitXor(b, kerr.KH_BYTE_MASK));
     }.out;
-    top = inv[inv.len - 1] else #outOfBounds -> 0xFF;
-    if bitAnd(top, 0x80) == 0 then inv.push(0xFF) else inv
+    top = inv[inv.len - 1] else #outOfBounds -> kerr.KH_BYTE_MASK;
+    if bitAnd(top, kerr.KH_SIGN_BIT) == 0 then inv.push(kerr.KH_BYTE_MASK) else inv
   },
 };
 
@@ -472,15 +474,7 @@ value_digest_iter(va: ValArena, root: ValId, interner: OptInterner) -> Digest {
 /// - [#err]: Carries [KernelError] (`#unboundedFamily`).
 type DigestRes = #ok(digest: Digest) | #err(err: KernelError);
 
-/// Computes the canonical BLAKE3 digest of [root], rejecting any [#lazy] handle (`try_value_digest`).
-///
-/// ## Params
-/// - [va]: Owning [ValArena].
-/// - [root]: Target [ValId].
-/// - [interner]: Optional [OptInterner] for symbol spellings.
-///
-/// ## Returns
-/// [DigestRes] carrying the digest or [#err] on lazy handles.
+/// Computes the canonical BLAKE3 digest of [root] in [va] using [interner], rejecting [#lazy] handles.
 try_value_digest(va: ValArena, root: ValId, interner: OptInterner) -> DigestRes = if value_has_lazy(
   va,
   root,

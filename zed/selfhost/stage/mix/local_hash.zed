@@ -477,7 +477,7 @@ project_spec_params(src: ZirModule, old_params: [ValueId], args: [SpecArg]) -> P
     initial .sbinds: [(ValueId, ConstVal)] = [];
     while idx < old_params.len;
     pvid = old_params[idx] else #outOfBounds -> -1;
-    arg: SpecArg = if idx < args.len then (args[idx] else #outOfBounds -> #dynamicArg) else #dynamicArg;
+    arg: SpecArg = args[idx] else #outOfBounds -> #dynamicArg;
     match arg {
       #constArg(c) -> {
         remap' = remap.push(-1);

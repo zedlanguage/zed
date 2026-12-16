@@ -1,8 +1,13 @@
 //! Pure-Zed differential and integration probes for core staging modules (`ast_walk`, `purity`, `dag`,
 //! `dag_scc`, `dag_build`, `dag_build_if`, `interval_set_pe`, `interval_set_pe_rewrite`, `tree_shake`).
 //!
-//! Mirrors: crates/zed-stage/src/dag.rs, crates/zed-stage/src/tree_shake.rs,
-//! crates/zed-stage/src/interval_set_pe.rs (test probe exercising Part-1 core graph, purity, and compaction).
+//! Test probe exercising Part-1 core graph, purity, and compaction.
+//!
+//! Mirrors: crates/zed-stage/src/dag.rs
+//!
+//! Mirrors: crates/zed-stage/src/tree_shake.rs
+//!
+//! Mirrors: crates/zed-stage/src/interval_set_pe.rs
 
 import intern.interner.{interner_intern, interner_new};
 

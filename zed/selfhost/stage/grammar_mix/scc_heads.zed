@@ -75,7 +75,7 @@ local scc_heap_sift_down(h0: [SccHeapEntry], start: int, n: int) -> [SccHeapEntr
     } else {
       r = l + 1;
       lv = h[l] else #outOfBounds -> def_e;
-      rv = if r < n then (h[r] else #outOfBounds -> def_e) else lv;
+      rv = if r < n { h[r] else #outOfBounds -> def_e } else { lv };
       big = if r < n && heap_entry_gt(rv, lv) then r else l;
       bv = h[big] else #outOfBounds -> def_e;
       cv = h[idx] else #outOfBounds -> def_e;

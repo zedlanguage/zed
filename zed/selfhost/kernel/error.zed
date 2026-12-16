@@ -274,3 +274,57 @@ opt_val_none() -> OptVal = OptVal(valid: false, val: ValId(raw: 0));
 /// ## Returns
 /// [OptVal] result.
 opt_val_some(val: ValId) -> OptVal = OptVal(valid: true, val:);
+
+/// Low-byte mask (`0xFF`) for canonical integer byte framing.
+KH_BYTE_MASK = 0xFF;
+
+/// Sign-bit mask (`0x80`) for two's-complement byte framing.
+KH_SIGN_BIT = 0x80;
+
+/// Number of bits per byte (`8`).
+KH_BITS_PER_BYTE = 8;
+
+/// Number of value bits per canonical `BigInt` limb (`30`).
+KH_LIMB_BITS = 30;
+
+/// Unsigned 64-bit bitmask (`0xFFFF_FFFF_FFFF_FFFF`).
+KH_U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Number of bytes in a 64-bit signed integer (`8`).
+KH_I64_BYTES = 8;
+
+/// Bitmask for the 2-bit scan direction field.
+SCAN_DIR_MASK = 3;
+
+/// Bit shift for the scan strategy field.
+SCAN_STRAT_SHIFT = 2;
+
+/// Bitmask for the 2-bit scan strategy field.
+SCAN_STRAT_MASK = 3;
+
+/// Bit shift for the 5-bit scan fast-operator field.
+SCAN_FAST_OP_SHIFT = 5;
+
+/// Bitmask for the 5-bit scan fast-operator field.
+SCAN_FAST_OP_MASK = 0x1F;
+
+/// Loop stop tag: running.
+LOOP_STOP_NONE = 0;
+
+/// Loop stop tag: early failure atom.
+LOOP_STOP_EARLY = 1;
+
+/// Loop stop tag: kernel error.
+LOOP_STOP_ERR = 2;
+
+/// Range-summary carrier kind: integer.
+DIFF_CARRIER_INT = 1;
+
+/// Range-summary carrier kind: `f64`.
+DIFF_CARRIER_F64 = 2;
+
+/// Range-summary carrier kind: rational.
+DIFF_CARRIER_RAT = 3;
+
+/// Range-summary carrier kind: unsupported non-numeric carrier.
+DIFF_CARRIER_OTHER = 99;

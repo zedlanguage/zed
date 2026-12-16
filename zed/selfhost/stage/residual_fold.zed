@@ -29,9 +29,12 @@ import stage.residual_fold_eval.{
   residual_budget_tick,
 };
 
+/// Canonical `Domain::Value` hash tag for residual call memoization keys.
+local TAG_CALL_MEMO_KEY = 0x46;
+
 /// Computes canonical `Domain::Value` (`tag = 0x46`) call memoization key for `(fid, args)`.
 local call_memo_key(fid: FuncId, args: [ConstVal], interner: StringInterner) -> Utf8String {
-  h0 = hasher_new(#value).write_tag(0x46).write_u32(fid).write_u64(args.len);
+  h0 = hasher_new(#value).write_tag(TAG_CALL_MEMO_KEY).write_u32(fid).write_u64(args.len);
   hf = loop i {
     initial .h = h0;
     while i < args.len;

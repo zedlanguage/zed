@@ -62,6 +62,18 @@ import num.int.{int_from_zed};
 
 import num.int.convert.{int_to_i64};
 
+/// `par_bool` step tag: continue scanning operands.
+local PAR_BOOL_CONT = 0;
+
+/// `par_bool` step tag: short-circuit on absorbing boolean.
+local PAR_BOOL_ABSORB = 1;
+
+/// `par_bool` step tag: short-circuit on failure atom.
+local PAR_BOOL_ATOM = 2;
+
+/// `par_bool` step tag: non-boolean operand error.
+local PAR_BOOL_ERR = 3;
+
 /// Result of parsing a non-negative integer sequence index (`parse_seq_index`).
 ///
 /// ## Variants
@@ -148,19 +160,21 @@ apply_par_bool_frame(
     step = match val_get(s.store.vals, val) {
       #bool(b) -> {
         acc1 = match op { #and -> acc0 && b, #or -> acc0 || b };
-        if !full_scan && b == absorbing { (1, acc1, atom0, val) } else { (0, acc1, atom0, val) }
+        if !full_scan && b == absorbing { (PAR_BOOL_ABSORB, acc1, atom0, val) } else {
+          (PAR_BOOL_CONT, acc1, atom0, val)
+        }
       },
-      #atom(_, _) -> if !full_scan { (2, acc0, atom0, val) } else {
+      #atom(_, _) -> if !full_scan { (PAR_BOOL_ATOM, acc0, atom0, val) } else {
         a1 = if atom0.valid then atom0 else opt_val_some(val);
-        (0, acc0, a1, val)
+        (PAR_BOOL_CONT, acc0, a1, val)
       },
-      _ -> (3, acc0, atom0, val),
+      _ -> (PAR_BOOL_ERR, acc0, atom0, val),
     };
     (kind, acc_bool, first_atom, short_v) = step;
-    if kind == 3 { #err(#invalidCondition("par_bool")) } else if kind == 1 {
+    if kind == PAR_BOOL_ERR { #err(#invalidCondition("par_bool")) } else if kind == PAR_BOOL_ABSORB {
       (s1, bv) = session_alloc_val(s, #bool(absorbing));
       #ok(s1, #next(#apply(bv)), frames)
-    } else if kind == 2 { #ok(s, #next(#apply(short_v)), frames) } else {
+    } else if kind == PAR_BOOL_ATOM { #ok(s, #next(#apply(short_v)), frames) } else {
       match term_get(s.arena, tid) {
         #parBool(_, _, operands) -> if next_idx < operands.len {
           nxt = operands[next_idx] else #outOfBounds -> TermId(raw: 0);

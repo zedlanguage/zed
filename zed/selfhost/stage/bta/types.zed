@@ -1,8 +1,13 @@
 //! Core data structures, lattice operations, seeds, errors, and lookup helpers for multi-stage RVSDG
 //! binding-time analysis (`zed/selfhost/stage/bta/types.zed`).
 //!
-//! Mirrors: crates/zed-stage/src/bta.rs, crates/zed-stage/src/bta/shape.rs, crates/zed-stage/src/bta/trick.rs
-//! (core BTA carrier types split acyclically for `bta/*` submodules).
+//! Core BTA carrier types split acyclically for `bta/*` submodules.
+//!
+//! Mirrors: crates/zed-stage/src/bta.rs
+//!
+//! Mirrors: crates/zed-stage/src/bta/shape.rs
+//!
+//! Mirrors: crates/zed-stage/src/bta/trick.rs
 
 import hash.digest.{Digest};
 

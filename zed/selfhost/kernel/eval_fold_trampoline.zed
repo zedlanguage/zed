@@ -34,6 +34,18 @@ import kernel.value_types.{FamilyId, ValId, val_f64, val_get};
 
 import num.float.{F64_SIGN_MASK, canon_f64_from_bits, canon_f64_get};
 
+/// Tree-fold loop status: running.
+local FOLD_TREE_RUNNING = 0;
+
+/// Tree-fold loop status: invoke push-pair step.
+local FOLD_TREE_PUSH = 1;
+
+/// Tree-fold loop status: invoke finish-pair step.
+local FOLD_TREE_FINISH = 2;
+
+/// Tree-fold loop status: completed.
+local FOLD_TREE_DONE = 3;
+
 /// Records fold provenance when active and returns `#next(#apply(result))` (`finish_fold_immediate`).
 ///
 /// ## Params
@@ -268,16 +280,16 @@ local step_fold_tree(
           initial .pos = pos0;
           initial .cur = cur_in;
           initial h = h0;
-          initial .done_kind = 0;
+          initial .done_kind = FOLD_TREE_RUNNING;
           initial .left_v = ValId(raw: 0);
           initial .next_h = 0;
-          while done_kind == 0;
+          while done_kind == FOLD_TREE_RUNNING;
           if bs.len > 0 && (bs[bs.len - 1] else #outOfBounds -> d_blk).height == h {
             (bs1, top) = bs.pop() else #empty -> (empty_b, d_blk);
             bs' = bs1;
             left_v' = top.val;
             next_h' = h + 1;
-            done_kind' = 1;
+            done_kind' = FOLD_TREE_PUSH;
           } else if pos < values.len {
             bs' = bs.push(FoldTreeBlock(height: h, val: cur));
             cur' = values[pos] else #outOfBounds -> ValId(raw: 0);
@@ -287,15 +299,15 @@ local step_fold_tree(
             (bs1, top) = bs.pop() else #empty -> (empty_b, d_blk);
             bs' = bs1;
             left_v' = top.val;
-            done_kind' = 2;
+            done_kind' = FOLD_TREE_FINISH;
           } else {
-            done_kind' = 3;
+            done_kind' = FOLD_TREE_DONE;
           };
         };
-        if lp.done_kind == 1 {
+        if lp.done_kind == FOLD_TREE_PUSH {
           st1 = st with { mode = #tree(lp.bs, values, lp.pos, #push(lp.next_h)) };
           invoke_fold_pair(s, st.func, lp.left_v, lp.cur, frames.push(#foldFlat(st1)))
-        } else if lp.done_kind == 2 {
+        } else if lp.done_kind == FOLD_TREE_FINISH {
           st1 = st with { mode = #tree(lp.bs, values, lp.pos, #finish(0)) };
           invoke_fold_pair(s, st.func, lp.left_v, lp.cur, frames.push(#foldFlat(st1)))
         } else { finish_fold_immediate(s, st.fold_tid, st.fid, st.folded_keys, lp.cur, frames) }

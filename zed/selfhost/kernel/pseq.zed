@@ -483,7 +483,8 @@ pseq_to_vec(arena: PSeqArena, root: int) -> [int] {
           out' = loop j {
             initial .a = out;
             while j < xs.len;
-            a' = a.set(pos + j, xs[j] else #outOfBounds -> 0) else #outOfBounds -> empty_i;
+            v = xs[j] else #outOfBounds -> 0;
+            a' = a.set(pos + j, v) else #outOfBounds -> empty_i;
           }.a;
           top' = top - 1;
           pos' = pos + xs.len;

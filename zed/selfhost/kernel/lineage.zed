@@ -447,7 +447,9 @@ lineage_downstream_of_addr(lm: LineageMap, va: ValArena, source: FactAddr) -> [F
     raw = loop i {
       initial .out: [FactAddr] = [];
       while i < ks.len;
-      out' = out.push(sub.get(ks[i] else #outOfBounds -> "") else #notFound -> da);
+      k = ks[i] else #outOfBounds -> "";
+      v = sub.get(k) else #notFound -> da;
+      out' = out.push(v);
     }.out;
     sort_fact_addrs(va, raw, source.static_node_addr)
   }
@@ -465,7 +467,9 @@ lineage_downstream_addrs_of(lm: LineageMap, va: ValArena, source: KeyPath) -> [F
     raw = loop i {
       initial .out: [FactAddr] = [];
       while i < ks.len;
-      out' = out.push(sub.get(ks[i] else #outOfBounds -> "") else #notFound -> da);
+      k = ks[i] else #outOfBounds -> "";
+      v = sub.get(k) else #notFound -> da;
+      out' = out.push(v);
     }.out;
     sort_fact_addrs(va, raw, dz)
   }

@@ -1,8 +1,13 @@
 //! Pure-Zed differential and integration probes for binding-time analysis (`bta`, `bta.types`, `bta.reach`,
 //! `bta.trick`, `bta.digest`, `bta.shape`, `bta.staged`, `bta.subterm`).
 //!
-//! Mirrors: crates/zed-stage/src/bta.rs, crates/zed-stage/src/bta/subterm.rs,
-//! crates/zed-stage/src/bta/staged.rs (test probe exercising all BTA modules).
+//! Test probe exercising all BTA modules.
+//!
+//! Mirrors: crates/zed-stage/src/bta.rs
+//!
+//! Mirrors: crates/zed-stage/src/bta/subterm.rs
+//!
+//! Mirrors: crates/zed-stage/src/bta/staged.rs
 
 import hash.digest.{digest_zero};
 

@@ -454,7 +454,9 @@ kp_trie_to_entries(va: ValArena, trie: KpTrie) -> (ValArena, [FamilyEntry]) {
           cids = loop i {
             initial .cs: [int] = [];
             while i < ks.len;
-            cs' = cs.push(nd.children.get(ks[i] else #outOfBounds -> "") else #notFound -> 0);
+            k = ks[i] else #outOfBounds -> "";
+            cid = nd.children.get(k) else #notFound -> 0;
+            cs' = cs.push(cid);
           }.cs;
           work' = loop i {
             initial .w = rest.push(#finish(nid, cids));

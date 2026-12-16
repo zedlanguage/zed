@@ -29,6 +29,8 @@ import stage.p2_core.limits.{StageError};
 
 import stage.residual_topo.{ModuleTopoDeps, module_topo_deps_build, push_child_regions};
 
+import stage.spec_dedup as sd;
+
 import stage.spec_dedup.{CanonicalSpecHash, compute_canonical_spec_hash, hash_canonical_facts};
 
 import stage.spec_dedup.fold.{CandidateOutput};
@@ -256,7 +258,7 @@ local hash_member_canonical_facts(
   scc_ranks: [int],
   canon_hashes: [CanonicalSpecHash],
 ) -> Digest {
-  h0 = hasher_new(#zir).write_tag(0x75).write_digest(local_f);
+  h0 = hasher_new(#zir).write_tag(sd.TAG_SCC_MEMBER).write_digest(local_f);
   h1 = match group_digest {
     #none -> h0.write_option(false, hh -> hh),
     gd -> h0.write_option(true, hh -> hh.write_digest(gd)),
@@ -270,11 +272,11 @@ local hash_member_canonical_facts(
     initial .h = h3;
     while i < edges.len;
     ci = get_int(edges, i, -1);
-    h' = if ci == ui { h.write_tag(0x76) } else if get_int(scc_stamp, ci, -1) == cur_stamp {
-      h.write_tag(0x77).write_u32(get_int(scc_ranks, ci, 0))
+    h' = if ci == ui { h.write_tag(sd.TAG_SCC_SELF) } else if get_int(scc_stamp, ci, -1) == cur_stamp {
+      h.write_tag(sd.TAG_SCC_INTERNAL).write_u32(get_int(scc_ranks, ci, 0))
     } else {
       ch = canon_hashes[ci] else #outOfBounds -> CanonicalSpecHash(digest: digest_zero());
-      h.write_tag(0x78).write_digest(ch.digest)
+      h.write_tag(sd.TAG_SCC_EXTERNAL).write_digest(ch.digest)
     };
   }.h;
   hf.finish
@@ -282,7 +284,7 @@ local hash_member_canonical_facts(
 
 /// Hashes sorted SCC member signatures into `TAG_SCC_GROUP` (`0x74`).
 local hash_scc_group(ranked: [RankedMember]) -> Digest {
-  h0 = hasher_new(#zir).write_tag(0x74).write_u64(ranked.len);
+  h0 = hasher_new(#zir).write_tag(sd.TAG_SCC_GROUP).write_u64(ranked.len);
   hf = loop i {
     initial .h = h0;
     while i < ranked.len;

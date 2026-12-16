@@ -205,6 +205,12 @@ is_left_identity_law(tlaw: TheoryLaw, identity: SymId) -> bool = match tlaw.full
   _ -> false,
 };
 
+/// Algebraic law-kind tag for associativity laws.
+local LAW_KIND_ASSOC = 1;
+
+/// Algebraic law-kind tag for commutativity laws.
+local LAW_KIND_COMM = 2;
+
 /// Finds the first `LawId` in [wth] matching algebraic predicate [want_tag].
 local find_law_by_kind(wth: WiredExpandedTheory, lmap: Map(int, LawId), want_tag: int, op_raw: int) -> LawId
   | #none {
@@ -216,11 +222,11 @@ local find_law_by_kind(wth: WiredExpandedTheory, lmap: Map(int, LawId), want_tag
       tlaw -> {
         matches_k = match wth.law_kinds.get(tlaw.name.raw) {
           #notFound -> false,
-          #associative(s) -> want_tag == 1 && s.raw == op_raw,
-          #commutative(s) -> want_tag == 2 && s.raw == op_raw,
+          #associative(s) -> want_tag == LAW_KIND_ASSOC && s.raw == op_raw,
+          #commutative(s) -> want_tag == LAW_KIND_COMM && s.raw == op_raw,
           _ -> false,
         };
-        if matches_k then (lmap.get(tlaw.name.raw) else #notFound -> #none) else #none
+        if matches_k { lmap.get(tlaw.name.raw) else #notFound -> #none } else { #none }
       },
     };
   }.hit
@@ -299,7 +305,7 @@ build_normalizer_kind(
                 #none -> find_op_by_arity(wth.ops, 0),
                 nm -> match interner_get(interner, nm) { #none -> find_op_by_arity(wth.ops, 0), s -> s },
               };
-              match find_law_by_kind(wth, lmap, 1, op_sym.raw) {
+              match find_law_by_kind(wth, lmap, LAW_KIND_ASSOC, op_sym.raw) {
                 #none -> #err("monoid `@decides` strategy requires an associativity law"),
                 assoc_law -> {
                   (left_id_law, right_id_law) = find_identity_laws(wth, lmap, op_sym, id_opt);
@@ -317,7 +323,7 @@ build_normalizer_kind(
                       ),
                     )
                   } else {
-                    match find_law_by_kind(wth, lmap, 2, op_sym.raw) {
+                    match find_law_by_kind(wth, lmap, LAW_KIND_COMM, op_sym.raw) {
                       #none -> #err("commutative monoid `@decides` strategy requires a commutativity law"),
                       comm_law -> #ok(
                         #commMonoidSort(

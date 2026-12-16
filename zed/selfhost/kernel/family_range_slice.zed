@@ -30,6 +30,15 @@ import num.int.{Int, int_add, int_cmp, int_from_zed, int_one, int_sub};
 
 import num.int.ops.{int_div_floor_nonzero};
 
+/// Range-slice binary-search stop tag: running.
+local SLICE_STOP_NONE = 0;
+
+/// Range-slice binary-search stop tag: early failure atom.
+local SLICE_STOP_EARLY = 1;
+
+/// Range-slice binary-search stop tag: kernel break/error.
+local SLICE_STOP_BRK = 2;
+
 /// Monomorphic optional [IntRange].
 ///
 /// ## Fields
@@ -189,10 +198,10 @@ local bsearch_range_part(
     initial .cur_s = s;
     initial .lo = start;
     initial hi = end_excl;
-    initial .stop = 0;
+    initial .stop = SLICE_STOP_NONE;
     initial .early_out: EvalOutcome = #value(ValId(raw: 0));
     initial .brk_v: EvalBreak = #err(#outOfFuel);
-    while ord_is_lt(int_cmp(lo, hi)) && stop == 0;
+    while ord_is_lt(int_cmp(lo, hi)) && stop == SLICE_STOP_NONE;
     half = int_div_floor_nonzero(int_sub(hi, lo), two);
     mid = int_add(lo, half);
     (s1, elem) = session_alloc_val(cur_s, #int(mid));
@@ -207,19 +216,19 @@ local bsearch_range_part(
       },
       #early(s2, out) -> {
         cur_s' = s2;
-        stop' = 1;
+        stop' = SLICE_STOP_EARLY;
         early_out' = out;
       },
       #brk(s2, b) -> {
         cur_s' = s2;
-        stop' = 2;
+        stop' = SLICE_STOP_BRK;
         brk_v' = b;
       },
     };
   };
-  if st.stop == 2 { #brk(st.cur_s, st.brk_v) } else if st.stop == 1 { #early(st.cur_s, st.early_out) } else {
-    #pos(st.cur_s, st.lo)
-  }
+  if st.stop == SLICE_STOP_BRK { #brk(st.cur_s, st.brk_v) } else if st.stop == SLICE_STOP_EARLY {
+    #early(st.cur_s, st.early_out)
+  } else { #pos(st.cur_s, st.lo) }
 }
 
 /// Evaluates `SeqSliceByKey` over a finite [IntRange] in `O(log n)` (`slice_range_by_key`).

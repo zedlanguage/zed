@@ -223,7 +223,7 @@ wire_theta(
     breg = m.regions[body] else #outOfBounds -> def_reg;
     sub = rmeta_region_summary(rmeta, body);
     has_cont = breg.results.len > 0;
-    cv = if has_cont then (breg.results[0] else #outOfBounds -> -1) else -1;
+    cv = if has_cont { breg.results[0] else #outOfBounds -> -1 } else { -1 };
     eff = value_bta_join(sub.effects, value_bta_dynamic());
     res = loop i {
       initial .st = st0;

@@ -77,7 +77,7 @@ extract_staged_bta_seeds(unit: StagedBtaUnit, interner: StringInterner) -> BtaSe
           s1 = s with { func_defs = s.func_defs.set(fid, DefId(raw: def_raw)) };
           body_rid = if fid < m.funcs.len then (m.funcs[fid] else #outOfBounds -> def_f).body else -1;
           has_reg = body_rid >= 0 && body_rid < m.regions.len;
-          reg = if has_reg then (m.regions[body_rid] else #outOfBounds -> def_reg) else def_reg;
+          reg = if has_reg { m.regions[body_rid] else #outOfBounds -> def_reg } else { def_reg };
           (s2, base_mask) = match unit.def_facts.get(def_raw) {
             #notFound -> (s1, spec_mask_from_indices(reg.params.len, [])),
             df -> {

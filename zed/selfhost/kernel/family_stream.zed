@@ -26,6 +26,18 @@ import kernel.value_ord.{canonical_sorted_entries, map_has_symbol_key};
 
 import kernel.value_types.{FamilyEntry, FamilyId, ValArena};
 
+/// Cursor-open loop mode: running.
+local CURSOR_MODE_RUNNING = 0;
+
+/// Cursor-open loop mode: empty cursor.
+local CURSOR_MODE_EMPTY = 1;
+
+/// Cursor-open loop mode: leaf reached.
+local CURSOR_MODE_LEAF = 2;
+
+/// Cursor-open loop mode: break/error.
+local CURSOR_MODE_BRK = 3;
+
 /// One deferred wrapper layer recorded while walking to a leaf cursor source.
 ///
 /// ## Variants
@@ -284,9 +296,9 @@ local step_open_cursor_loop(st: OpenCursorLoopSt, h: EvalHooks) -> OpenCursorLoo
   st.wraps,
 ) {
   #cont(nxt, wa) -> st with { cur = nxt, wraps = wa },
-  #empty(s1) -> st with { s = s1, mode = 1 },
-  #leaf(s1, nd, wa) -> st with { s = s1, wraps = wa, mode = 2, leaf = nd },
-  #brk(s1, b) -> st with { s = s1, mode = 3, brk_v = b },
+  #empty(s1) -> st with { s = s1, mode = CURSOR_MODE_EMPTY },
+  #leaf(s1, nd, wa) -> st with { s = s1, wraps = wa, mode = CURSOR_MODE_LEAF, leaf = nd },
+  #brk(s1, b) -> st with { s = s1, mode = CURSOR_MODE_BRK, brk_v = b },
 };
 
 /// Opens a demand-driven flat-arena [StreamCursor] over [fid_in] (`open_cursor`).
@@ -304,14 +316,14 @@ open_cursor(s: EvalSession, h: EvalHooks, fid_in: FamilyId) -> EvalBreakCursorRe
       s:,
       cur: fid_in,
       wraps: [],
-      mode: 0,
+      mode: CURSOR_MODE_RUNNING,
       leaf: #ownedMap([], 0),
       brk_v: #err(#outOfFuel),
     );
-    while cur.mode == 0;
+    while cur.mode == CURSOR_MODE_RUNNING;
     cur' = step_open_cursor_loop(cur, h);
   }.cur;
-  if st.mode == 3 { #brk(st.s, st.brk_v) } else if st.mode == 1 { #ok(st.s, stream_cursor_empty()) } else {
-    #ok(st.s, assemble_cursor_arena(st.leaf, st.wraps))
-  }
+  if st.mode == CURSOR_MODE_BRK { #brk(st.s, st.brk_v) } else if st.mode == CURSOR_MODE_EMPTY {
+    #ok(st.s, stream_cursor_empty())
+  } else { #ok(st.s, assemble_cursor_arena(st.leaf, st.wraps)) }
 }

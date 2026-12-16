@@ -12,7 +12,7 @@ import kernel.interval_set.{kernel_intervals_contains};
 
 import kernel.pmap.{pmap_to_entries};
 
-import kernel.type_test_dag.{has_magic_prefix, int_set_ivs_valid, is_acyclic_dag, record_field_syms_unique};
+import kernel.type_test_dag as ttd;
 
 import kernel.value_ord_traits.{val_eq};
 
@@ -41,7 +41,7 @@ kernel_type_test_magic() -> [int] = [90, 69, 68, 84, 89, 1, 0, 0];
 ///
 /// ## Returns
 /// `bool` result.
-has_type_test_magic(raw: [int]) -> bool = has_magic_prefix(raw, kernel_type_test_magic());
+has_type_test_magic(raw: [int]) -> bool = ttd.has_magic_prefix(raw, kernel_type_test_magic());
 
 /// Decoded field entry `(sym_raw, pred_node)` of a `Record` type-test node.
 ///
@@ -92,45 +92,8 @@ type KTypeNode = #carrier(code: int)
 /// - [nodes]: Array of [KTypeNode] field.
 struct KTypeSpec { negated: bool, root: int, nodes: [KTypeNode] }
 
-/// Reads one unsigned byte at `b[c]`, returning `(val, c + 1)` or [#none].
-local read_u8(b: [int], c: int) -> (int, int) | #none = if c < 0 || c >= b.len { #none } else {
-  (bitAnd(b[c] else #outOfBounds -> 0, 0xFF), c + 1)
-};
-
-/// Reads one little-endian unsigned 32-bit integer at `b[c..c+4]`.
-local read_u32(b: [int], c: int) -> (int, int) | #none = if c < 0 || c + 4 > b.len { #none } else {
-  b0 = bitAnd(b[c] else #outOfBounds -> 0, 0xFF);
-  b1 = bitAnd(b[c + 1] else #outOfBounds -> 0, 0xFF);
-  b2 = bitAnd(b[c + 2] else #outOfBounds -> 0, 0xFF);
-  b3 = bitAnd(b[c + 3] else #outOfBounds -> 0, 0xFF);
-  (bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))), c + 4)
-};
-
-/// Reads one little-endian unsigned 64-bit integer at `b[c..c+8]`.
-local read_u64(b: [int], c: int) -> (int, int) | #none = if c < 0 || c + 8 > b.len { #none } else {
-  v = loop i {
-    initial .acc = 0;
-    while i < 8;
-    byte = bitAnd(b[c + i] else #outOfBounds -> 0, 0xFF);
-    acc' = bitOr(acc, shl(byte, i * 8));
-  }.acc;
-  (v, c + 8)
-};
-
-/// Reads one little-endian signed 64-bit integer at `b[c..c+8]`.
-local read_i64(b: [int], c: int) -> (int, int) | #none = match read_u64(b, c) {
-  #none -> #none,
-  (u, nc) -> (if u >= shl(1, 63) then u - shl(1, 64) else u, nc),
-};
-
-/// Reads a validated node index `< count`.
-local read_idx(b: [int], c: int, count: int) -> (int, int) | #none = match read_u32(b, c) {
-  #none -> #none,
-  (idx, nc) -> if idx >= 0 && idx < count then (idx, nc) else #none,
-};
-
 /// Reads a length-prefixed list of node indices `< count`.
-local read_idx_list(b: [int], c: int, count: int) -> ([int], int) | #none = match read_u32(b, c) {
+local read_idx_list(b: [int], c: int, count: int) -> ([int], int) | #none = match ttd.read_u32(b, c) {
   #none -> #none,
   (len, c1) -> if b.len - c1 < len * 4 { #none } else {
     st = loop i {
@@ -138,7 +101,7 @@ local read_idx_list(b: [int], c: int, count: int) -> ([int], int) | #none = matc
       initial .out: [int] = [];
       initial .ok = true;
       while ok && i < len;
-      match read_idx(b, cur, count) {
+      match ttd.read_idx(b, cur, count) {
         #none -> {
           ok' = false;
         },
@@ -153,7 +116,7 @@ local read_idx_list(b: [int], c: int, count: int) -> ([int], int) | #none = matc
 };
 
 /// Decodes a `KTypeNode::IntSet` payload (tag `4`).
-local decode_int_set(b: [int], c: int) -> (KTypeNode, int) | #none = match read_u32(b, c) {
+local decode_int_set(b: [int], c: int) -> (KTypeNode, int) | #none = match ttd.read_u32(b, c) {
   #none -> #none,
   (len, c1) -> if b.len - c1 < len * 16 { #none } else {
     st = loop i {
@@ -161,11 +124,11 @@ local decode_int_set(b: [int], c: int) -> (KTypeNode, int) | #none = match read_
       initial .ivs: [ClosedI64] = [];
       initial .ok = true;
       while ok && i < len;
-      match read_i64(b, cur) {
+      match ttd.read_i64(b, cur) {
         #none -> {
           ok' = false;
         },
-        (lo, c2) -> match read_i64(b, c2) {
+        (lo, c2) -> match ttd.read_i64(b, c2) {
           #none -> {
             ok' = false;
           },
@@ -178,14 +141,14 @@ local decode_int_set(b: [int], c: int) -> (KTypeNode, int) | #none = match read_
         },
       };
     };
-    if st.ok && int_set_ivs_valid(st.ivs) then (#intSet(ivs: st.ivs), st.cur) else #none
+    if st.ok && ttd.int_set_ivs_valid(st.ivs) then (#intSet(ivs: st.ivs), st.cur) else #none
   },
 };
 
 /// Decodes a `KTypeNode::Record` payload (tag `10`).
-local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match read_u8(b, c) {
+local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match ttd.read_u8(b, c) {
   #none -> #none,
-  (open_b, c1) -> match read_u32(b, c1) {
+  (open_b, c1) -> match ttd.read_u32(b, c1) {
     #none -> #none,
     (len, c2) -> if b.len - c2 < len * 8 { #none } else {
       st = loop i {
@@ -193,11 +156,11 @@ local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = 
         initial .fs: [KRecordField] = [];
         initial .ok = true;
         while ok && i < len;
-        match read_u32(b, cur) {
+        match ttd.read_u32(b, cur) {
           #none -> {
             ok' = false;
           },
-          (k, c3) -> match read_idx(b, c3, count) {
+          (k, c3) -> match ttd.read_idx(b, c3, count) {
             #none -> {
               ok' = false;
             },
@@ -209,7 +172,7 @@ local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = 
         };
       };
       if st.ok
-        && record_field_syms_unique(
+        && ttd.record_field_syms_unique(
           loop j {
             initial .ss: [int] = [];
             while j < st.fs.len;
@@ -221,43 +184,52 @@ local decode_record(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = 
 };
 
 /// Decodes tags `0..=5` (scalar/numeric nodes) of a `ZEDTY` binary descriptor.
-local decode_node_scalar(tag: int, b: [int], c1: int) -> (KTypeNode, int) | #none = if tag == 0 {
-  match read_u8(b, c1) { #none -> #none, (code, c2) -> (#carrier(code:), c2) }
-} else if tag == 1 {
-  match read_u8(b, c1) { #none -> #none, (v, c2) -> (#boolLit(expected: v != 0), c2) }
-} else if tag == 2 {
-  match read_u8(b, c1) {
+local decode_node_scalar(tag: int, b: [int], c1: int) -> (KTypeNode, int) | #none = if tag
+  == ttd.TT_TAG_CARRIER {
+  match ttd.read_u8(b, c1) { #none -> #none, (code, c2) -> (#carrier(code:), c2) }
+} else if tag == ttd.TT_TAG_BOOL_LIT {
+  match ttd.read_u8(b, c1) { #none -> #none, (v, c2) -> (#boolLit(expected: v != 0), c2) }
+} else if tag == ttd.TT_TAG_INT_BOUND {
+  match ttd.read_u8(b, c1) {
     #none -> #none,
-    (f, c2) -> match read_i64(b, c2) {
+    (f, c2) -> match ttd.read_i64(b, c2) {
       #none -> #none,
-      (lo, c3) -> match read_i64(b, c3) {
+      (lo, c3) -> match ttd.read_i64(b, c3) {
         #none -> #none,
-        (hi, c4) -> (#intBound(has_lo: bitAnd(f, 1) != 0, lo:, has_hi: bitAnd(f, 2) != 0, hi:), c4),
+        (hi, c4) -> (
+          #intBound(
+            has_lo: bitAnd(f, ttd.TT_FLAG_LO_OR_NEG) != 0,
+            lo:,
+            has_hi: bitAnd(f, ttd.TT_FLAG_HI) != 0,
+            hi:,
+          ),
+          c4,
+        ),
       },
     },
   }
-} else if tag == 3 {
-  match read_i64(b, c1) {
+} else if tag == ttd.TT_TAG_INT_MOD {
+  match ttd.read_i64(b, c1) {
     #none -> #none,
-    (modulus, c2) -> match read_i64(b, c2) {
+    (modulus, c2) -> match ttd.read_i64(b, c2) {
       #none -> #none,
       (rem, c3) -> if modulus > 0 && rem >= 0 && rem < modulus then (#intMod(modulus:, rem:), c3) else #none,
     },
   }
-} else if tag == 4 { decode_int_set(b, c1) } else {
-  match read_u8(b, c1) {
+} else if tag == ttd.TT_TAG_INT_SET { decode_int_set(b, c1) } else {
+  match ttd.read_u8(b, c1) {
     #none -> #none,
-    (f, c2) -> match read_u64(b, c2) {
+    (f, c2) -> match ttd.read_u64(b, c2) {
       #none -> #none,
-      (lo_bits, c3) -> match read_u64(b, c3) {
+      (lo_bits, c3) -> match ttd.read_u64(b, c3) {
         #none -> #none,
         (hi_bits, c4) -> (
           #floatBound(
-            has_lo: bitAnd(f, 1) != 0,
+            has_lo: bitAnd(f, ttd.TT_FLAG_LO_OR_NEG) != 0,
             lo_bits:,
-            has_hi: bitAnd(f, 2) != 0,
+            has_hi: bitAnd(f, ttd.TT_FLAG_HI) != 0,
             hi_bits:,
-            may_nan: bitAnd(f, 4) != 0,
+            may_nan: bitAnd(f, ttd.TT_FLAG_MAY_NAN) != 0,
           ),
           c4,
         ),
@@ -267,30 +239,31 @@ local decode_node_scalar(tag: int, b: [int], c1: int) -> (KTypeNode, int) | #non
 };
 
 /// Decodes one [KTypeNode] from `b[c..]` (`type_test_dec.rs::decode_node`).
-local decode_node(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match read_u8(b, c) {
+local decode_node(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = match ttd.read_u8(b, c) {
   #none -> #none,
-  (tag, c1) -> if tag <= 5 { decode_node_scalar(tag, b, c1) } else if tag == 6 {
-    match read_u32(b, c1) { #none -> #none, (s, c2) -> (#atomTag(sym_raw: s), c2) }
-  } else if tag == 7 {
-    match read_u32(b, c1) { #none -> #none, (s, c2) -> (#atomBare(sym_raw: s), c2) }
-  } else if tag == 8 {
-    match read_u32(b, c1) {
+  (tag, c1) -> if tag <= ttd.TT_TAG_MAX_SCALAR { decode_node_scalar(tag, b, c1) } else if tag
+    == ttd.TT_TAG_ATOM_TAG {
+    match ttd.read_u32(b, c1) { #none -> #none, (s, c2) -> (#atomTag(sym_raw: s), c2) }
+  } else if tag == ttd.TT_TAG_ATOM_BARE {
+    match ttd.read_u32(b, c1) { #none -> #none, (s, c2) -> (#atomBare(sym_raw: s), c2) }
+  } else if tag == ttd.TT_TAG_ATOM_PAYLOAD {
+    match ttd.read_u32(b, c1) {
       #none -> #none,
-      (tag_s, c2) -> match read_idx(b, c2, count) {
+      (tag_s, c2) -> match ttd.read_idx(b, c2, count) {
         #none -> #none,
         (p, c3) -> (#atomPayload(tag: tag_s, payload: p), c3),
       },
     }
-  } else if tag == 9 {
+  } else if tag == ttd.TT_TAG_TUPLE {
     match read_idx_list(b, c1, count) { #none -> #none, (xs, c2) -> (#tuple(elem_nodes: xs), c2) }
-  } else if tag == 10 { decode_record(b, c1, count) } else if tag == 11 {
-    match read_idx(b, c1, count) { #none -> #none, (e, c2) -> (#array(elem_node: e), c2) }
-  } else if tag == 12 {
+  } else if tag == ttd.TT_TAG_RECORD { decode_record(b, c1, count) } else if tag == ttd.TT_TAG_ARRAY {
+    match ttd.read_idx(b, c1, count) { #none -> #none, (e, c2) -> (#array(elem_node: e), c2) }
+  } else if tag == ttd.TT_TAG_UNION {
     match read_idx_list(b, c1, count) { #none -> #none, (xs, c2) -> (#union(items: xs), c2) }
-  } else if tag == 13 {
+  } else if tag == ttd.TT_TAG_INTER {
     match read_idx_list(b, c1, count) { #none -> #none, (xs, c2) -> (#inter(items: xs), c2) }
-  } else if tag == 14 {
-    match read_idx(b, c1, count) { #none -> #none, (inner, c2) -> (#not(inner:), c2) }
+  } else if tag == ttd.TT_TAG_NOT {
+    match ttd.read_idx(b, c1, count) { #none -> #none, (inner, c2) -> (#not(inner:), c2) }
   } else { #none },
 };
 
@@ -301,17 +274,16 @@ local decode_node(b: [int], c: int, count: int) -> (KTypeNode, int) | #none = ma
 ///
 /// ## Returns
 /// [KTypeSpec], or [#none] when absent.
-decode_type_spec(bytes: [int]) -> KTypeSpec | #none = if bytes.len < 17 || !has_type_test_magic(bytes) {
-  #none
-} else {
-  negated = bitAnd(bytes[8] else #outOfBounds -> 0, 1) != 0;
-  match read_u32(bytes, 9) {
+decode_type_spec(bytes: [int]) -> KTypeSpec | #none = if bytes.len < ttd.TT_HDR_LEN
+  || !has_type_test_magic(bytes) { #none } else {
+  negated = bitAnd(bytes[ttd.TT_HDR_FLAGS_OFF] else #outOfBounds -> 0, ttd.TT_FLAG_LO_OR_NEG) != 0;
+  match ttd.read_u32(bytes, ttd.TT_HDR_ROOT_OFF) {
     #none -> #none,
-    (root, _) -> match read_u32(bytes, 13) {
+    (root, _) -> match ttd.read_u32(bytes, ttd.TT_HDR_COUNT_OFF) {
       #none -> #none,
       (count, _) -> if count == 0 || root >= count { #none } else {
         st = loop i {
-          initial .cur = 17;
+          initial .cur = ttd.TT_HDR_LEN;
           initial .nodes: [KTypeNode] = [];
           initial .ok = true;
           while ok && i < count;
@@ -325,7 +297,7 @@ decode_type_spec(bytes: [int]) -> KTypeSpec | #none = if bytes.len < 17 || !has_
             },
           };
         };
-        if st.ok && st.cur == bytes.len && is_acyclic_dag(type_nodes_adj(st.nodes), root) {
+        if st.ok && st.cur == bytes.len && ttd.is_acyclic_dag(type_nodes_adj(st.nodes), root) {
           KTypeSpec(negated:, root:, nodes: st.nodes)
         } else { #none }
       },
@@ -394,19 +366,18 @@ local is_set_like_value(store: CollStore, families: FamilyArena, val: ValId) -> 
 /// Tests whether [val] matches carrier code `0..=16` (`type_test_dec.rs::matches_carrier`).
 matches_carrier(store: CollStore, families: FamilyArena, code: int, val: ValId) -> bool {
   v = val_get(store.vals, val);
-  if code == 0 { match v { #unit -> true, _ -> false } } else if code == 1 {
-    match v { #bool(_) -> true, _ -> false }
-  } else if code == 2 { match v { #int(_) -> true, _ -> false } } else if code == 3 {
-    match v { #rat(_) -> true, _ -> false }
-  } else if code == 4 { match v { #f64(_) -> true, _ -> false } } else if code == 5 {
+  if code == ttd.TT_CARRIER_UNIT { match v { #unit -> true, _ -> false } } else if code
+    == ttd.TT_CARRIER_BOOL { match v { #bool(_) -> true, _ -> false } } else if code == ttd.TT_CARRIER_INT {
+    match v { #int(_) -> true, _ -> false }
+  } else if code == ttd.TT_CARRIER_RAT { match v { #rat(_) -> true, _ -> false } } else if code
+    == ttd.TT_CARRIER_F64 { match v { #f64(_) -> true, _ -> false } } else if code == ttd.TT_CARRIER_STR {
     match v { #str(_) -> true, _ -> false }
-  } else if code == 6 {
+  } else if code == ttd.TT_CARRIER_BYTES {
     match v { #bytes(_) -> true, #lazy(fid) -> coll_store_pbytes_root(store, fid).valid, _ -> false }
-  } else if code == 7 {
+  } else if code == ttd.TT_CARRIER_ARRAY {
     match v { #lazy(fid) -> coll_store_pvec_root(store, fid).valid, _ -> false }
-  } else if code == 8 { is_set_like_value(store, families, val) } else if code == 9 {
-    is_map_like_value(store, families, val)
-  } else if code == 10 {
+  } else if code == ttd.TT_CARRIER_SET { is_set_like_value(store, families, val) } else if code
+    == ttd.TT_CARRIER_MAP { is_map_like_value(store, families, val) } else if code == ttd.TT_CARRIER_RANGE {
     match v {
       #range(_) -> true,
       #lazy(fid) -> {
@@ -415,11 +386,12 @@ matches_carrier(store: CollStore, families: FamilyArena, code: int, val: ValId) 
       },
       _ -> false,
     }
-  } else if code == 11 { match v { #intervalSet(_) -> true, _ -> false } } else if code == 12 {
-    match v { #record(_) -> true, _ -> false }
-  } else if code == 13 { match v { #tuple(_) -> true, _ -> false } } else if code == 14 {
-    match v { #closure(_) -> true, _ -> false }
-  } else if code == 15 { match v { #atom(_, _) -> true, _ -> false } } else { code == 16 }
+  } else if code == ttd.TT_CARRIER_INTERVAL_SET {
+    match v { #intervalSet(_) -> true, _ -> false }
+  } else if code == ttd.TT_CARRIER_RECORD { match v { #record(_) -> true, _ -> false } } else if code
+    == ttd.TT_CARRIER_TUPLE { match v { #tuple(_) -> true, _ -> false } } else if code
+    == ttd.TT_CARRIER_CLOSURE { match v { #closure(_) -> true, _ -> false } } else if code
+    == ttd.TT_CARRIER_ATOM { match v { #atom(_, _) -> true, _ -> false } } else { code == ttd.TT_CARRIER_ANY }
 }
 
 /// Tests whether [val] is an [#int] within optional `[lo, hi]` bounds (`matches_int_bound`).

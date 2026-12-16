@@ -71,7 +71,10 @@ runtime_declarations(ast: AstArena, top_decls: [DeclId], interner: StringInterne
 local declared_func(resolved: StageResolvedView, receiver: ExprId) -> DefId | #none {
   match resolved.expr_defs.get(receiver) {
     #notFound -> #none,
-    d -> if resolved.def_is_func.get(d.raw) else #notFound -> false then d else #none,
+    d -> {
+      is_fn = resolved.def_is_func.get(d.raw) else #notFound -> false;
+      if is_fn then d else #none
+    },
   }
 }
 

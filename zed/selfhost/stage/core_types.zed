@@ -1,9 +1,16 @@
 //! Core staging bounds, binding-time enum, specialization argument/mask/key types, canonical spec handles,
 //! residual ZIR carrier, and RC verification helper shared across Part-1 staging modules.
 //!
-//! Mirrors: crates/zed-stage/src/bta.rs, crates/zed-stage/src/memo.rs, crates/zed-stage/src/mix.rs,
-//! crates/zed-stage/src/tree_shake.rs (shared `StageLimits`, `BindingTime`, `StageError`, `SpecArg`,
-//! `SpecMask`, `SpecKey`, `CanonicalSpecId`, `CanonicalSpecHash`, `StageTag`, and `ResidualZir` carriers).
+//! Shared `StageLimits`, `BindingTime`, `StageError`, `SpecArg`, `SpecMask`, `SpecKey`, `CanonicalSpecId`,
+//! `CanonicalSpecHash`, `StageTag`, and `ResidualZir` carriers.
+//!
+//! Mirrors: crates/zed-stage/src/bta.rs
+//!
+//! Mirrors: crates/zed-stage/src/memo.rs
+//!
+//! Mirrors: crates/zed-stage/src/mix.rs
+//!
+//! Mirrors: crates/zed-stage/src/tree_shake.rs
 
 import hash.digest.{Digest, digest_cmp, digest_eq, digest_zero};
 

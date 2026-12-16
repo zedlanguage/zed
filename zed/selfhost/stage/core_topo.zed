@@ -2,8 +2,13 @@
 //! dead-branch pruning helpers shared across BTA, `mix`, `rt_compile`, and DCE
 //! (`zed/selfhost/stage/core_topo.zed`).
 //!
-//! Mirrors: crates/zed-stage/src/mix/env.rs, crates/zed-stage/src/bta/reach.rs,
-//! crates/zed-stage/src/mix/structured.rs (iterative `O(V + E)` region topology and dead-branch pruning).
+//! Iterative `O(V + E)` region topology and dead-branch pruning.
+//!
+//! Mirrors: crates/zed-stage/src/mix/env.rs
+//!
+//! Mirrors: crates/zed-stage/src/bta/reach.rs
+//!
+//! Mirrors: crates/zed-stage/src/mix/structured.rs
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_with_capacity};
 

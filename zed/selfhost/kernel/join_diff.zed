@@ -138,8 +138,8 @@ merge_diff_entries(
     initial j = 0;
     initial .out: [FamilyEntry] = [];
     while i < left.len || j < right.len;
-    el = if i < left.len then (left[i] else #outOfBounds -> df) else df;
-    er = if j < right.len then (right[j] else #outOfBounds -> df) else df;
+    el = left[i] else #outOfBounds -> df;
+    er = right[j] else #outOfBounds -> df;
     ord: Ord = if i < left.len && j < right.len {
       cmp_keys_opt(cur_s.vals, el.key, er.key, interner)
     } else if i < left.len { #lt } else { #gt };

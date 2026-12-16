@@ -1,8 +1,11 @@
 //! Core types, budget accounting, cache, and stateful fail-closed `ZirEmitter` for staged user-grammar
 //! specialization (`zed/selfhost/stage/grammar_mix/types.zed`).
 //!
-//! Mirrors: crates/zed-stage/src/grammar_mix.rs, crates/zed-stage/src/grammar_mix/lower_emit.rs (shared types
-//! and `ZirEmitter` builder wrapper split acyclically for `grammar_mix/*`).
+//! Shared types and `ZirEmitter` builder wrapper split acyclically for `grammar_mix/*`.
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix.rs
+//!
+//! Mirrors: crates/zed-stage/src/grammar_mix/lower_emit.rs
 
 import hash.digest.{Digest};
 

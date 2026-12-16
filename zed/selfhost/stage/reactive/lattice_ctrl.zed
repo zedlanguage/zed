@@ -157,7 +157,7 @@ local propagate_theta(
     def_reg: Region = Region(kind: #thetaBody, params: [], nodes: [], results: []);
     breg = m.regions[body] else #outOfBounds -> def_reg;
     has_p = breg.results.len > 0;
-    pv0 = if has_p then (breg.results[0] else #outOfBounds -> -1) else -1;
+    pv0 = if has_p { breg.results[0] else #outOfBounds -> -1 } else { -1 };
     pred_s: ChangeStratum = if has_p then get_stratum(vals.strata, pv0) else #staticStratum;
     pred_sec = has_p && get_bool_or(vals.secret, pv0, false) || node_sec;
     pred_unt = has_p && get_bool_or(vals.untrusted, pv0, false) || node_unt;
@@ -220,7 +220,7 @@ local propagate_gamma(
   wl: RegionWorklist,
 ) -> (ValueState, RegionWorklist, [ValueId]) {
   has_s = ins.len > 0;
-  sv0 = if has_s then (ins[0] else #outOfBounds -> -1) else -1;
+  sv0 = if has_s { ins[0] else #outOfBounds -> -1 } else { -1 };
   sel_s = stratum_join(if has_s then get_stratum(vals.strata, sv0) else #staticStratum, ctrl_s);
   sel_sec = has_s && get_bool_or(vals.secret, sv0, false) || node_sec;
   sel_unt = has_s && get_bool_or(vals.untrusted, sv0, false) || node_unt;

@@ -97,7 +97,7 @@ compute_bta_summary_digest(
     while fid < m.funcs.len;
     f = m.funcs[fid] else #outOfBounds -> def_f;
     def_fs = func_bta_summary_default();
-    fsum = if fid < funcs.len then (funcs[fid] else #outOfBounds -> def_fs) else def_fs;
+    fsum = funcs[fid] else #outOfBounds -> def_fs;
     def_opt: DefId | #none = match func_defs.get(fid) { #notFound -> #none, d -> d };
     bound' = match def_opt { #none -> bound, d -> bound.insert(d.raw) };
     fd = hash_function_bta(
@@ -171,7 +171,7 @@ local hash_function_bta(
         initial .h = fh.write_tag(BTA_DIGEST_TAG[#region]).write_u64(reg.params.len);
         while i < reg.params.len;
         pv = reg.params[i] else #outOfBounds -> -1;
-        vb = if pv >= 0 && pv < values.len then (values[pv] else #outOfBounds -> def_vb) else def_vb;
+        vb = if pv >= 0 { values[pv] else #outOfBounds -> def_vb } else { def_vb };
         h' = hash_value_bta(h, vb);
       }.h;
       n_step = loop i {
@@ -179,14 +179,14 @@ local hash_function_bta(
         initial .stk = rest;
         while i < reg.nodes.len;
         nid = reg.nodes[i] else #outOfBounds -> -1;
-        nb = if nid >= 0 && nid < nodes.len then (nodes[nid] else #outOfBounds -> def_nb) else def_nb;
+        nb = if nid >= 0 { nodes[nid] else #outOfBounds -> def_nb } else { def_nb };
         h_n = hash_node_bta(h, nb).write_bool(get_bool_or(is_guard, nid, false));
         outs: [int] = match zir_node_outputs(m, nid) { #none -> [], #some(xs) -> xs };
         h' = loop j {
           initial .ho = h_n.write_u64(outs.len);
           while j < outs.len;
           ov = outs[j] else #outOfBounds -> -1;
-          vb = if ov >= 0 && ov < values.len then (values[ov] else #outOfBounds -> def_vb) else def_vb;
+          vb = if ov >= 0 { values[ov] else #outOfBounds -> def_vb } else { def_vb };
           ho' = hash_value_bta(ho, vb);
         }.ho;
         if nid >= 0 && nid < m.nodes.len {
@@ -203,7 +203,7 @@ local hash_function_bta(
         initial .h = n_step.h.write_u64(reg.results.len);
         while i < reg.results.len;
         rv = reg.results[i] else #outOfBounds -> -1;
-        vb = if rv >= 0 && rv < values.len then (values[rv] else #outOfBounds -> def_vb) else def_vb;
+        vb = if rv >= 0 { values[rv] else #outOfBounds -> def_vb } else { def_vb };
         h' = hash_value_bta(h, vb);
       }.h;
       rstack' = n_step.stk;

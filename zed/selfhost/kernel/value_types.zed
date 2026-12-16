@@ -4,7 +4,9 @@
 //! Mirrors the core data definitions of `crates/zed-kernel/src/{value,term,port_policy}.rs` so all downstream
 //! kernel modules form a strictly acyclic import DAG without recursive value boxing.
 //!
-//! Mirrors: crates/zed-kernel/src/value.rs, crates/zed-kernel/src/term.rs
+//! Mirrors: crates/zed-kernel/src/value.rs
+//!
+//! Mirrors: crates/zed-kernel/src/term.rs
 
 import intern.interner.{SymId};
 

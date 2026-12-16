@@ -118,6 +118,9 @@ collect_transitive_refs(
   }.out
 }
 
+/// Canonical `Domain::Value` hash tag for callee environment digests.
+local TAG_CALLEE_ENV_DIGEST = 0x45;
+
 /// Computes the canonical `Domain::Value` (`tag = 0x45`) callee environment digest across all transitive
 /// value and pure-callee dependencies of [callee].
 ///
@@ -131,7 +134,7 @@ compute_callee_env_digest(
   callee: DefId,
 ) -> Digest {
   all_refs = collect_transitive_refs(ast, resolved, active_pure_fns, [callee]);
-  h0 = hasher_new(#value).write_tag(0x45);
+  h0 = hasher_new(#value).write_tag(TAG_CALLEE_ENV_DIGEST);
   hf = loop i {
     initial .h = h0;
     while i < all_refs.len;

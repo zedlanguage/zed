@@ -1,8 +1,11 @@
 //! Pure-Zed differential and integration probes for unified reactivity staging (`reactive`, `reactive.*`, and
 //! `reactive.tests_effects`).
 //!
-//! Mirrors: crates/zed-stage/src/reactive.rs, crates/zed-stage/src/reactive/planner.rs (test probe reaching
-//! 100% of `reactive/*` modules).
+//! Test probe reaching 100% of `reactive/*` modules.
+//!
+//! Mirrors: crates/zed-stage/src/reactive.rs
+//!
+//! Mirrors: crates/zed-stage/src/reactive/planner.rs
 
 import intern.interner.{interner_new};
 

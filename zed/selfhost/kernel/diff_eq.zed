@@ -19,7 +19,19 @@ import kernel.coll_store.{
   materialize_seq_to_family,
 };
 
-import kernel.error.{KernelError, OptInterner, OptVal, ValRes};
+import kernel.error.{
+  DIFF_CARRIER_F64,
+  DIFF_CARRIER_INT,
+  DIFF_CARRIER_OTHER,
+  DIFF_CARRIER_RAT,
+  KernelError,
+  LOOP_STOP_EARLY,
+  LOOP_STOP_ERR,
+  LOOP_STOP_NONE,
+  OptInterner,
+  OptVal,
+  ValRes,
+};
 
 import kernel.pmap.{pmap_to_entries};
 
@@ -299,17 +311,22 @@ empty_range_summary_identity(va: ValArena, elems: [ValId], carrier_hint: int, pr
     while i < elems.len && kind < 0;
     v = elems[i] else #outOfBounds -> ValId(raw: 0);
     if !val_is_atom(va, v) {
-      kind' = match val_get(va, v) { #int(_) -> 1, #f64(_) -> 2, #rat(_) -> 3, _ -> 99 };
+      kind' = match val_get(va, v) {
+        #int(_) -> DIFF_CARRIER_INT,
+        #f64(_) -> DIFF_CARRIER_F64,
+        #rat(_) -> DIFF_CARRIER_RAT,
+        _ -> DIFF_CARRIER_OTHER,
+      };
     };
   }.kind;
   eff = if found >= 0 then found else carrier_hint;
-  if eff == 0 || eff == 1 {
+  if eff == 0 || eff == DIFF_CARRIER_INT {
     (va1, v) = val_int(va, int_zero());
     #ok(va1, v)
-  } else if eff == 2 {
+  } else if eff == DIFF_CARRIER_F64 {
     (va1, v) = val_f64(va, canon_f64_from_bits(F64_SIGN_MASK));
     #ok(va1, v)
-  } else if eff == 3 {
+  } else if eff == DIFF_CARRIER_RAT {
     (va1, v) = val_rat(va, rat_zero());
     #ok(va1, v)
   } else { #err(#typeMismatch(prim)) }
@@ -353,20 +370,20 @@ bsearch_part_with(
     initial .cur_s = store;
     initial .lo = 0;
     initial .hi = n;
-    initial .stop_kind = 0;
+    initial .stop_kind = LOOP_STOP_NONE;
     initial .early_v = ValId(raw: 0);
     initial .err_v: KernelError = #outOfFuel;
-    while lo < hi && stop_kind == 0;
+    while lo < hi && stop_kind == LOOP_STOP_NONE;
     mid = lo + (hi - lo) div 2;
     match eval_key_at(cur_s, mid) {
       #err(e) -> {
-        stop_kind' = 2;
+        stop_kind' = LOOP_STOP_ERR;
         err_v' = e;
       },
       #ok(s1, k) -> {
         cur_s' = s1;
         if val_is_atom(s1.vals, k) {
-          stop_kind' = 1;
+          stop_kind' = LOOP_STOP_EARLY;
           early_v' = k;
         } else if pred_left(s1.vals, k) {
           lo' = mid + 1;
@@ -376,9 +393,9 @@ bsearch_part_with(
       },
     };
   };
-  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 { #early(st.cur_s, st.early_v) } else {
-    #pos(st.cur_s, st.lo)
-  }
+  if st.stop_kind == LOOP_STOP_ERR { #err(st.err_v) } else if st.stop_kind == LOOP_STOP_EARLY {
+    #early(st.cur_s, st.early_v)
+  } else { #pos(st.cur_s, st.lo) }
 }
 
 /// Binary-searches sorted sequence `0..<n` for [bounds] using [eval_key_at] (`bsearch_seq_bounds`).
@@ -440,20 +457,20 @@ slice_scan_entries_with(
     initial .cur_s = store;
     initial .out_map: [FamilyEntry] = [];
     initial .out_vec: [ValId] = [];
-    initial .stop_kind = 0;
+    initial .stop_kind = LOOP_STOP_NONE;
     initial .early_v = ValId(raw: 0);
     initial .err_v: KernelError = #outOfFuel;
-    while i < entries.len && stop_kind == 0;
+    while i < entries.len && stop_kind == LOOP_STOP_NONE;
     e = entries[i] else #outOfBounds -> df;
     match eval_key_kv(cur_s, e.key, e.val) {
       #err(err) -> {
-        stop_kind' = 2;
+        stop_kind' = LOOP_STOP_ERR;
         err_v' = err;
       },
       #ok(s1, key) -> {
         cur_s' = s1;
         if val_is_atom(s1.vals, key) {
-          stop_kind' = 1;
+          stop_kind' = LOOP_STOP_EARLY;
           early_v' = key;
         } else if key_in_bounds(s1.vals, key, bounds, interner) {
           if preserve_map {
@@ -465,20 +482,11 @@ slice_scan_entries_with(
       },
     };
   };
-  if st.stop_kind == 2 { #err(st.err_v) } else if st.stop_kind == 1 {
+  if st.stop_kind == LOOP_STOP_ERR { #err(st.err_v) } else if st.stop_kind == LOOP_STOP_EARLY {
     #ok(st.cur_s, st.early_v)
   } else if preserve_map {
     (va1, fv) = val_family_new(st.cur_s.vals, st.out_map);
-    #ok(
-      CollStore(
-        vals: va1,
-        pmaps: st.cur_s.pmaps,
-        pvecs: st.cur_s.pvecs,
-        pbytes: st.cur_s.pbytes,
-        handles: st.cur_s.handles,
-      ),
-      fv,
-    )
+    #ok(st.cur_s with { vals = va1 }, fv)
   } else {
     (s2, lv) = store_pvec_vals(st.cur_s, st.out_vec);
     #ok(s2, lv)

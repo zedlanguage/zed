@@ -193,7 +193,7 @@ eval_bytes_get(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes 
           byte_res: int | #oob | #bad = match val_get(va, bs) {
             #bytes(raw) -> match int_to_i64(i) {
               #none -> #oob,
-              p -> if p >= 0 && p < raw.len then (raw[p] else #outOfBounds -> 0) else #oob,
+              p -> if p >= 0 && p < raw.len { raw[p] else #outOfBounds -> 0 } else { #oob },
             },
             #lazy(fid) -> {
               r = coll_store_pbytes_root(store, fid);

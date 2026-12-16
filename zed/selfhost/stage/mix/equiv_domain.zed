@@ -405,8 +405,8 @@ first_diverging_val(b: [ConstVal], a: [ConstVal]) -> (ConstVal, ConstVal) {
     initial .bv: ConstVal = #unit;
     initial .av: ConstVal = #unit;
     while i < n && !found;
-    x = if i < b.len then (b[i] else #outOfBounds -> #unit) else #unit;
-    y = if i < a.len then (a[i] else #outOfBounds -> #unit) else #unit;
+    x = b[i] else #outOfBounds -> #unit;
+    y = a[i] else #outOfBounds -> #unit;
     if !const_val_eq(x, y) {
       found' = true;
       bv' = x;

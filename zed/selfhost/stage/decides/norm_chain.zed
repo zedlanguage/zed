@@ -54,10 +54,7 @@ local node_at_right_spine(root: ProofExpr, depth: int) -> ProofExpr {
   loop _i {
     initial .cur = root;
     while _i < depth;
-    cur' = match cur {
-      #call(c) -> if c.args.len >= 2 then (c.args[1] else #outOfBounds -> cur) else cur,
-      _ -> cur,
-    };
+    cur' = match cur { #call(c) -> c.args[1] else #outOfBounds -> cur, _ -> cur };
   }.cur
 }
 

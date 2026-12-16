@@ -94,8 +94,8 @@ int_bit_binop_big(a: Int, b: Int, op: int) -> Int {
   out = loop i {
     initial .ls: [int] = [];
     while i < n;
-    la = if i < ta.limbs.len then (ta.limbs[i] else #outOfBounds -> ea) else ea;
-    lb = if i < tb.limbs.len then (tb.limbs[i] else #outOfBounds -> eb) else eb;
+    la = ta.limbs[i] else #outOfBounds -> ea;
+    lb = tb.limbs[i] else #outOfBounds -> eb;
     r = if op == 0 then bitAnd(la, lb) else if op == 1 then bitOr(la, lb) else bitXor(la, lb);
     ls' = ls.push(r);
   }.ls;

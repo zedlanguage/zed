@@ -97,7 +97,7 @@ min_heap_pop_item(heap: [HeapItem]) -> ([HeapItem], HeapItem | #none) {
         } else {
           right = left + 1;
           lv = h[left] else #outOfBounds -> def_h;
-          rv = if right < n then (h[right] else #outOfBounds -> def_h) else lv;
+          rv = if right < n { h[right] else #outOfBounds -> def_h } else { lv };
           small = if right < n && heap_item_lt(rv, lv) then right else left;
           sv = h[small] else #outOfBounds -> def_h;
           cv = h[idx] else #outOfBounds -> def_h;

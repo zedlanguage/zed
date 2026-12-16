@@ -1,8 +1,13 @@
 //! Pure-Zed differential and integration probes for runtime `compile` Futamura projections (`rt_compile`,
 //! `rt_compile.*`).
 //!
-//! Mirrors: crates/zed-stage/src/rt_compile.rs, crates/zed-stage/src/rt_compile/project.rs,
-//! crates/zed-stage/src/rt_compile/futamura.rs (test probe reaching 100% of `rt_compile/*` modules).
+//! Test probe reaching 100% of `rt_compile/*` modules.
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile.rs
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile/project.rs
+//!
+//! Mirrors: crates/zed-stage/src/rt_compile/futamura.rs
 
 import intern.interner.{interner_new};
 

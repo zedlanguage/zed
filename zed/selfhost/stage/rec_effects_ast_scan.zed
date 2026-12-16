@@ -86,7 +86,10 @@ count_pat_locals(ast: AstArena, root: PatId) -> int {
           stk' = push_pat_ids(rest, lp.items);
         },
         #or(alts) -> {
-          stk' = if alts.len > 0 then rest.push(alts[0] else #outOfBounds -> -1) else rest;
+          stk' = if alts.len > 0 {
+            a0 = alts[0] else #outOfBounds -> -1;
+            rest.push(a0)
+          } else { rest };
         },
         #is(ip) -> {
           has_b = match ip.binder { #none -> false, _ -> true };

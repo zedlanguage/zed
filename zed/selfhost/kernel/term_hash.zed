@@ -20,6 +20,12 @@ import kernel.term_hash_nodes.{CLOSED_BIND_POS, TermHashRes, TermWork, enter_ter
 
 import kernel.value_types.{TermId, ValArena};
 
+/// Canonical BLAKE3 domain tag for hashed term roots.
+local TERM_HASH_TAG_ROOT = 0xA4;
+
+/// Canonical BLAKE3 domain tag for hashed term nodes.
+local TERM_HASH_TAG_NODE = 0xA5;
+
 /// Derives an alpha-invariant, arena-layout-independent static node digest for [tid] anchored beneath
 /// [root_addr] using numeric `SymId` framing (`term_hash.rs::term_node_digest`).
 ///
@@ -37,6 +43,24 @@ term_node_digest(
   tid: TermId,
   root_addr: Digest,
 ) -> Digest = term_node_digest_with_interner(va, ta, tid, root_addr, opt_interner_none());
+
+/// Pops up to `n` binder symbols from the active binder stack.
+///
+/// ## Params
+/// - [binders]: active `[SymId]` binder stack.
+/// - [n]: number of binders to pop.
+///
+/// ## Returns
+/// Updated `[SymId]` stack.
+pop_term_binders(binders: [SymId], n: int) -> [SymId] {
+  empty_s: [SymId] = [];
+  loop k {
+    initial .bs = binders;
+    while k < n && bs.len > 0;
+    (b1, _) = bs.pop() else #empty -> (empty_s, SymId(raw: 0));
+    bs' = b1;
+  }.bs
+}
 
 /// Derives an alpha-invariant, arena-layout-independent static node digest for [tid] anchored beneath
 /// [root_addr], optionally resolving free variables and atoms via [interner].
@@ -75,13 +99,7 @@ term_node_digest_with_interner(
         work' = rest;
       },
       #popBinds(n) -> {
-        empty_s: [SymId] = [];
-        binders' = loop k {
-          initial .bs = binders;
-          while k < n && bs.len > 0;
-          (b1, _) = bs.pop() else #empty -> (empty_s, SymId(raw: 0));
-          bs' = b1;
-        }.bs;
+        binders' = pop_term_binders(binders, n);
         work' = rest;
       },
       #enter(cur) -> if cur.raw in closed_cache {
@@ -105,7 +123,10 @@ term_node_digest_with_interner(
           rev' = rev.push(cr);
         };
         fin = loop i {
-          initial .h = hasher_new(#value).write_tag(0xA5).write_digest(header).write_u64(child_count);
+          initial .h = hasher_new(#value)
+            .write_tag(TERM_HASH_TAG_NODE)
+            .write_digest(header)
+            .write_u64(child_count);
           initial .min_pos = CLOSED_BIND_POS;
           while i < popped.rev.len;
           cr = popped.rev[popped.rev.len - 1 - i] else #outOfBounds -> d_res;
@@ -129,5 +150,5 @@ term_node_digest_with_interner(
   body_digest = if st.results.len > 0 {
     (st.results[st.results.len - 1] else #outOfBounds -> d_res).digest
   } else { dz };
-  hasher_new(#value).write_tag(0xA4).write_digest(root_addr).write_digest(body_digest).finish
+  hasher_new(#value).write_tag(TERM_HASH_TAG_ROOT).write_digest(root_addr).write_digest(body_digest).finish
 }

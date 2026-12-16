@@ -32,6 +32,21 @@ local tag_local_facts() -> int = 0x71;
 /// Tag byte for `compute_canonical_spec_hash` (`0x72`).
 local tag_canon_spec() -> int = 0x72;
 
+/// Canonical `Domain::Zir` tag for SCC group hashes.
+TAG_SCC_GROUP = 0x74;
+
+/// Canonical `Domain::Zir` tag for SCC member hashes.
+TAG_SCC_MEMBER = 0x75;
+
+/// Canonical `Domain::Zir` tag for self-recursive SCC call edges.
+TAG_SCC_SELF = 0x76;
+
+/// Canonical `Domain::Zir` tag for intra-SCC call edges.
+TAG_SCC_INTERNAL = 0x77;
+
+/// Canonical `Domain::Zir` tag for external call edges.
+TAG_SCC_EXTERNAL = 0x78;
+
 /// Post-deduplication canonical specialization handle (`design/05-02 §2.10(4)`).
 ///
 /// ## Variants

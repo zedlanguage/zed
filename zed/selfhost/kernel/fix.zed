@@ -176,7 +176,9 @@ local gray_cycle_keys(s: EvalSession, gray: Map(Utf8String, ValId), cur: ValId) 
   raw = loop i {
     initial .out: [ValId] = [];
     while i < ks.len;
-    out' = out.push(g1.get(ks[i] else #outOfBounds -> "") else #notFound -> ValId(raw: 0));
+    k = ks[i] else #outOfBounds -> "";
+    v = g1.get(k) else #notFound -> ValId(raw: 0);
+    out' = out.push(v);
   }.out;
   session_sort_keys(s, raw)
 }

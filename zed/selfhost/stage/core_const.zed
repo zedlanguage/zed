@@ -1,9 +1,13 @@
 //! Canonical constant hashing, deterministic byte-footprint accounting, and singleton `EdgeFact` construction
 //! shared across BTA, memoization, `mix`, `interval_set_pe`, and `rt_compile`.
 //!
-//! Mirrors: crates/zed-stage/src/bta/trick.rs, crates/zed-stage/src/memo.rs,
-//! crates/zed-stage/src/interval_set_pe.rs (canonical `hash_const_val`, `const_val_mem_bytes`, and
-//! `const_to_edge_fact` matching Rust byte-for-byte).
+//! Canonical `hash_const_val`, `const_val_mem_bytes`, and `const_to_edge_fact` matching Rust byte-for-byte.
+//!
+//! Mirrors: crates/zed-stage/src/bta/trick.rs
+//!
+//! Mirrors: crates/zed-stage/src/memo.rs
+//!
+//! Mirrors: crates/zed-stage/src/interval_set_pe.rs
 
 import ds.id.{reverse_ints};
 

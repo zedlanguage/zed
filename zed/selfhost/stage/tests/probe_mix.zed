@@ -2,8 +2,13 @@
 //! `mix.*` including DCE, kernel folding, metered ZIR eval, equivalence verification, and structural AST
 //! rewrites).
 //!
-//! Mirrors: crates/zed-stage/src/mix.rs, crates/zed-stage/src/memo.rs, crates/zed-stage/src/mix/equiv.rs
-//! (test probe reaching 100% of `memo` and `mix/*` modules).
+//! Test probe reaching 100% of `memo` and `mix/*` modules.
+//!
+//! Mirrors: crates/zed-stage/src/mix.rs
+//!
+//! Mirrors: crates/zed-stage/src/memo.rs
+//!
+//! Mirrors: crates/zed-stage/src/mix/equiv.rs
 
 import hash.digest.{digest_zero};
 

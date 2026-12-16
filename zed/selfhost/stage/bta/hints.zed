@@ -188,7 +188,7 @@ derive_node_bta(
       while i < ins.len;
       iv = ins[i] else #outOfBounds -> -1;
       def_v = value_bta_static();
-      vb = if iv >= 0 && iv < values.len then (values[iv] else #outOfBounds -> def_v) else def_v;
+      vb = if iv >= 0 { values[iv] else #outOfBounds -> def_v } else { def_v };
       a' = value_bta_join(a, vb);
     }.a;
     acc2 = loop i {
@@ -196,7 +196,7 @@ derive_node_bta(
       while i < outs.len;
       ov = outs[i] else #outOfBounds -> -1;
       def_v2 = value_bta_static();
-      vb = if ov >= 0 && ov < values.len then (values[ov] else #outOfBounds -> def_v2) else def_v2;
+      vb = if ov >= 0 { values[ov] else #outOfBounds -> def_v2 } else { def_v2 };
       a' = value_bta_join(a, vb);
     }.a;
     is_pure = node_is_pure(m, rmeta, nd.kind, ins, closure_sums, funcs, seeds);

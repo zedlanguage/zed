@@ -144,7 +144,7 @@ decides_registry_new() -> DecidesRegistry = DecidesRegistry(procs: [], by_name: 
 
 /// Looks up a registered normalizer by [DecidesId] in `O(1)` time.
 decides_registry_get(reg: DecidesRegistry, id: DecidesId) -> RegisteredDecides | #none {
-  if id.raw >= 0 && id.raw < reg.procs.len then (reg.procs[id.raw] else #outOfBounds -> #none) else #none
+  if id.raw >= 0 && id.raw < reg.procs.len { reg.procs[id.raw] else #outOfBounds -> #none } else { #none }
 }
 
 /// Looks up a registered normalizer by name symbol in `O(1)` time.

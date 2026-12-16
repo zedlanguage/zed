@@ -199,7 +199,7 @@ kernel_intervals_union(a: [ClosedI64], b: [ClosedI64]) -> [ClosedI64] {
     take_a = if i >= a.len { false } else if j >= b.len { true } else {
       (a[i] else #outOfBounds -> d).lo <= (b[j] else #outOfBounds -> d).lo
     };
-    nxt = if take_a then (a[i] else #outOfBounds -> d) else (b[j] else #outOfBounds -> d);
+    nxt = if take_a { a[i] else #outOfBounds -> d } else { b[j] else #outOfBounds -> d };
     if take_a {
       i' = i + 1;
     } else {

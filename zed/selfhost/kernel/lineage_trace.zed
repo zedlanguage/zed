@@ -256,7 +256,9 @@ lineage_failures_by_addr(lm: LineageMap, va: ValArena) -> [FailureAddrRec] {
   raw = loop i {
     initial .out: [FailureAddrRec] = [];
     while i < ks.len;
-    out' = out.push(lm.failures.get(ks[i] else #outOfBounds -> "") else #notFound -> dr);
+    k = ks[i] else #outOfBounds -> "";
+    v = lm.failures.get(k) else #notFound -> dr;
+    out' = out.push(v);
   }.out;
   sort_failure_addr_recs(va, raw, dz)
 }
