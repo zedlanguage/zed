@@ -360,7 +360,10 @@ fn collect_md_targets(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String>
     entries.sort();
     for entry in entries {
         let name = entry.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if matches!(name, ".git" | "build" | "target" | "node_modules" | ".zed-cache") {
+        if matches!(
+            name,
+            ".git" | "build" | "target" | "node_modules" | ".zed-cache"
+        ) {
             continue;
         }
         collect_md_targets(&entry, out)?;

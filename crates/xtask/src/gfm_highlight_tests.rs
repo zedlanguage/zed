@@ -43,7 +43,10 @@ fn handles_unterminated_literals_and_block_comments_safely() {
     assert_eq!(highlight_zed_gfm_inner("\"unclosed"), "\"unclosed");
     assert_eq!(highlight_zed_gfm_inner("\"\"\"unclosed"), "\"\"\"unclosed");
     let blk = format_zed_gfm_block("pub x: f64 = 1.0;\n");
-    assert_eq!(blk, "<pre><code><b>pub</b> x: <b>f64</b> = 1.0;</code></pre>\n");
+    assert_eq!(
+        blk,
+        "<pre><code><b>pub</b> x: <b>f64</b> = 1.0;</code></pre>\n"
+    );
 }
 
 #[test]
@@ -95,7 +98,11 @@ fn run_highlight_gfm_writes_checks_and_skips_prompt_and_skill_files() {
     std::fs::create_dir_all(tmp.join("build")).unwrap();
 
     std::fs::write(tmp.join("README.md"), "```zed\nmain() -> int = 1;\n```\n").unwrap();
-    std::fs::write(tmp.join("docs/guide.md"), "```zed\nif true { 1 } else { 0 }\n```\n").unwrap();
+    std::fs::write(
+        tmp.join("docs/guide.md"),
+        "```zed\nif true { 1 } else { 0 }\n```\n",
+    )
+    .unwrap();
     std::fs::write(
         tmp.join("design/ZED_AUTHORING_PROMPT.md"),
         "```zed\nmain() = 1;\n```\n",
@@ -136,7 +143,8 @@ fn run_highlight_gfm_writes_checks_and_skips_prompt_and_skill_files() {
     // Check mode passes cleanly after conversion, and explicit target path works.
     let ok = run_highlight_gfm(&tmp, &[], true).unwrap();
     assert_eq!(ok.files_changed, 0);
-    let explicit = run_highlight_gfm(&tmp, &[std::path::PathBuf::from("docs/guide.md")], true).unwrap();
+    let explicit =
+        run_highlight_gfm(&tmp, &[std::path::PathBuf::from("docs/guide.md")], true).unwrap();
     assert_eq!(explicit.files_scanned, 1);
 
     let _ = std::fs::remove_dir_all(&tmp);
