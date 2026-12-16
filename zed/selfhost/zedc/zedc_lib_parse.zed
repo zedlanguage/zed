@@ -24,10 +24,13 @@ import zedc.zedc_lib_parse_tools.{cli_need_val, parse_tooling_subcommand};
 
 import zedc.zedc_lib_types.{Cli, Command, FmtCliArgs, PinCliArgs, ReplayCliArgs, lookup_subcommand_kind};
 
+/// ASCII hyphen/dash (`'-'`).
+local ASCII_DASH = 45;
+
 /// Returns `true` iff [tok] looks like a CLI flag (`len >= 2` and starts with `'-'`).
 local is_flag_tok(tok: Utf8String) -> bool = if tok.byte_len < 2 then false else (tok.byte_at(0)
   else #outOfBounds -> 0)
-  == 45;
+  == ASCII_DASH;
 
 /// Applies a boolean flag to [ta], returning `#some(updated)` or `#none` if unrecognized.
 local apply_test_bool_flag(ta: TestArgs, tok: Utf8String) -> TestArgs | #none = match tok {
@@ -151,7 +154,7 @@ expand_cli_eq_args(argv: [Utf8String]) -> [Utf8String] = loop i {
   } else {
     b0 = tok.byte_at(0) else #outOfBounds -> 0;
     b1 = tok.byte_at(1) else #outOfBounds -> 0;
-    eq = if b0 == 45 && b1 == 45 then str_find_from(tok, "=", 3) else -1;
+    eq = if b0 == ASCII_DASH && b1 == ASCII_DASH then str_find_from(tok, "=", 3) else -1;
     if eq >= 3 {
       out' = out.push(str_slice_bytes_safe(tok, 0, eq)).push(str_slice_bytes_safe(tok, eq + 1, tok.byte_len));
     } else {

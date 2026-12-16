@@ -85,20 +85,30 @@ mcp_patch_session_with_root(root: Utf8String) -> McpPatchSession = McpPatchSessi
   workspace_root: root,
 );
 
-/// Lexically normalizes `/` segments of [raw], rejecting `..` escapes above root.
+/// ASCII forward slash (`'/'`).
+local ASCII_SLASH = 47;
+
+/// ASCII backslash (`'\'`).
+local ASCII_BACKSLASH = 92;
+
+/// Lexically normalizes `/` and `\` segments of [raw], rejecting NUL bytes and `..` escapes above root.
 local normalize_virtual_path(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
   if raw.byte_len == 0 { #err("MCP target path must not be empty") } else {
     bs = raw.bytes();
     n = bs.len;
-    is_abs = (bs[0] else #outOfBounds -> 0) == 47;
+    b0 = bs[0] else #outOfBounds -> 0;
+    is_abs = b0 == ASCII_SLASH || b0 == ASCII_BACKSLASH;
     st = loop {
       initial pos = 0;
       initial .seg_start = 0;
       initial .segs: [Utf8String] = [];
       initial .escaped = false;
-      while pos <= n && !escaped;
-      is_sep = pos == n || (bs[pos] else #outOfBounds -> 0) == 47;
-      if is_sep {
+      initial .has_nul = false;
+      while pos <= n && !escaped && !has_nul;
+      cur = if pos < n then (bs[pos] else #outOfBounds -> 0) else ASCII_SLASH;
+      if pos < n && cur == 0 {
+        has_nul' = true;
+      } else if pos == n || cur == ASCII_SLASH || cur == ASCII_BACKSLASH {
         seg = if pos > seg_start then bytes_text(bs, seg_start, pos) else "";
         if seg == ".." {
           if segs.len == 0 {
@@ -113,7 +123,9 @@ local normalize_virtual_path(raw: Utf8String) -> #ok(Utf8String) | #err(Utf8Stri
       };
       pos' = pos + 1;
     };
-    if st.escaped { #err("MCP path `" ++ raw ++ "` escapes workspace root") } else {
+    if st.has_nul { #err("MCP target path contains NUL byte") } else if st.escaped {
+      #err("MCP path `" ++ raw ++ "` escapes workspace root")
+    } else {
       joined = str_join(st.segs, "/");
       #ok(if is_abs then "/" ++ joined else joined)
     }
@@ -135,9 +147,8 @@ confine_mcp_virtual_path(root: Utf8String | #none, raw_path: Utf8String) -> #ok(
     r -> match normalize_virtual_path(r) {
       #err(e) -> #err(e),
       #ok(nr) -> if nr.byte_len == 0 { #err("MCP `--root` must not be empty") } else {
-        comb = if str_starts_with(raw_path, "/") { raw_path } else if nr == "/" { "/" ++ raw_path } else {
-          nr ++ "/" ++ raw_path
-        };
+        comb = if str_starts_with(raw_path, "/") || str_starts_with(raw_path, "\\") { raw_path } else if nr
+          == "/" { "/" ++ raw_path } else { nr ++ "/" ++ raw_path };
         match normalize_virtual_path(comb) {
           #err(_) -> #err("MCP path `" ++ raw_path ++ "` escapes workspace root `" ++ r ++ "`"),
           #ok(nt) -> {

@@ -113,54 +113,50 @@ type WatchProbeStatus = #watchOk(Utf8String, Utf8String)
 /// - [status]: Probe [WatchProbeStatus].
 struct WatchProbeEntry { line: int, expr: Utf8String, cache_hit: bool, status: WatchProbeStatus }
 
-/// Auto-total map of LSP semantic token legend indices (`3..=9`).
-local SEM_TOK = { #param -> 3, #var -> 4, #num -> 5, #str -> 6, #op -> 7, #atom -> 8, #annot -> 9 };
-
-/// Auto-total map of UTF-8 lead-byte boundaries and ASCII line feed for UTF-16 column accounting.
-local UTF8_BND = { #lf -> 10, #ascii -> 128, #lead -> 192, #fourByte -> 240 };
+/// LSP semantic token legend index for `parameter`.
+local SEM_TOK_PARAM = 3;
 
 /// Classifies one `TokenKind` into its LSP semantic token type index (`0..=9`), or `-1` when omitted.
-local classify_tok_type(
-  kind: TokenKind,
-  it: StringInterner,
-  def_kinds: Map(Utf8String, int),
-) -> int = match kind {
-  #kw(_) -> 0,
-  #ident(sym) -> def_kinds.get(interner_resolve_or_empty(it, sym)) else #notFound -> SEM_TOK[#var],
-  #intLit -> SEM_TOK[#num],
-  #ratLit -> SEM_TOK[#num],
-  #floatLit -> SEM_TOK[#num],
-  #stringLit -> SEM_TOK[#str],
-  #atom(_) -> SEM_TOK[#atom],
-  #wildAtom -> SEM_TOK[#atom],
-  #annot(_) -> SEM_TOK[#annot],
-  #plus -> SEM_TOK[#op],
-  #plusPlus -> SEM_TOK[#op],
-  #minus -> SEM_TOK[#op],
-  #star -> SEM_TOK[#op],
-  #starDot -> SEM_TOK[#op],
-  #slash -> SEM_TOK[#op],
-  #caret -> SEM_TOK[#op],
-  #eq -> SEM_TOK[#op],
-  #eqEq -> SEM_TOK[#op],
-  #notEq -> SEM_TOK[#op],
-  #lt -> SEM_TOK[#op],
-  #le -> SEM_TOK[#op],
-  #gt -> SEM_TOK[#op],
-  #ge -> SEM_TOK[#op],
-  #amp -> SEM_TOK[#op],
-  #ampAmp -> SEM_TOK[#op],
-  #ampAmpAmp -> SEM_TOK[#op],
-  #pipe -> SEM_TOK[#op],
-  #pipePipe -> SEM_TOK[#op],
-  #pipePipePipe -> SEM_TOK[#op],
-  #bang -> SEM_TOK[#op],
-  #leftArrow -> SEM_TOK[#op],
-  #arrow -> SEM_TOK[#op],
-  #partialArrow -> SEM_TOK[#op],
-  #infix(_) -> SEM_TOK[#op],
-  _ -> -1,
-};
+local classify_tok_type(kind: TokenKind, it: StringInterner, def_kinds: Map(Utf8String, int)) -> int {
+  (SEM_TOK_VAR, SEM_TOK_NUM, SEM_TOK_STR, SEM_TOK_OP, SEM_TOK_ATOM, SEM_TOK_ANNOT) = (4, 5, 6, 7, 8, 9);
+  match kind {
+    #kw(_) -> 0,
+    #ident(sym) -> def_kinds.get(interner_resolve_or_empty(it, sym)) else #notFound -> SEM_TOK_VAR,
+    #intLit -> SEM_TOK_NUM,
+    #ratLit -> SEM_TOK_NUM,
+    #floatLit -> SEM_TOK_NUM,
+    #stringLit -> SEM_TOK_STR,
+    #atom(_) -> SEM_TOK_ATOM,
+    #wildAtom -> SEM_TOK_ATOM,
+    #annot(_) -> SEM_TOK_ANNOT,
+    #plus -> SEM_TOK_OP,
+    #plusPlus -> SEM_TOK_OP,
+    #minus -> SEM_TOK_OP,
+    #star -> SEM_TOK_OP,
+    #starDot -> SEM_TOK_OP,
+    #slash -> SEM_TOK_OP,
+    #caret -> SEM_TOK_OP,
+    #eq -> SEM_TOK_OP,
+    #eqEq -> SEM_TOK_OP,
+    #notEq -> SEM_TOK_OP,
+    #lt -> SEM_TOK_OP,
+    #le -> SEM_TOK_OP,
+    #gt -> SEM_TOK_OP,
+    #ge -> SEM_TOK_OP,
+    #amp -> SEM_TOK_OP,
+    #ampAmp -> SEM_TOK_OP,
+    #ampAmpAmp -> SEM_TOK_OP,
+    #pipe -> SEM_TOK_OP,
+    #pipePipe -> SEM_TOK_OP,
+    #pipePipePipe -> SEM_TOK_OP,
+    #bang -> SEM_TOK_OP,
+    #leftArrow -> SEM_TOK_OP,
+    #arrow -> SEM_TOK_OP,
+    #partialArrow -> SEM_TOK_OP,
+    #infix(_) -> SEM_TOK_OP,
+    _ -> -1,
+  }
+}
 
 /// Collects a symbol-name to semantic-token-type map (`1=fn`, `2=type/struct`, `3=param`) from [src].
 local collect_decl_token_kinds(src: Utf8String, mode: SyntaxMode) -> Map(Utf8String, int) {
@@ -178,7 +174,7 @@ local collect_decl_token_kinds(src: Utf8String, mode: SyntaxMode) -> Map(Utf8Str
           while p < f.params.len;
           acc' = match f.params[p] {
             #outOfBounds -> acc,
-            pr -> acc.set(interner_resolve_or_empty(it, pr.name), SEM_TOK[#param]),
+            pr -> acc.set(interner_resolve_or_empty(it, pr.name), SEM_TOK_PARAM),
           };
         }.acc
       },
@@ -191,29 +187,31 @@ local collect_decl_token_kinds(src: Utf8String, mode: SyntaxMode) -> Map(Utf8Str
 }
 
 /// Counts LSP UTF-16 code units in UTF-8 byte slice `[start, end)` of [bs].
-local lsp_count_utf16_units(bs: Bytes, start: int, end: int) -> int = if start < 0
-  || end <= start
-  || end > bs.len { 0 } else {
-  loop {
-    initial i = start;
-    initial .cnt = 0;
-    while i < end;
-    b = bs[i] else #outOfBounds -> 0;
-    if b >= UTF8_BND[#fourByte] {
-      cnt' = cnt + 2;
-    } else if b < UTF8_BND[#ascii] || b >= UTF8_BND[#lead] {
-      cnt' = cnt + 1;
-    };
-    i' = i + 1;
-  }.cnt
-};
+local lsp_count_utf16_units(bs: Bytes, start: int, end: int) -> int {
+  (UTF8_ASCII_LIMIT, UTF8_LEAD_MIN, UTF8_FOUR_BYTE_MIN) = (128, 192, 240);
+  if start < 0 || end <= start || end > bs.len { 0 } else {
+    loop {
+      initial i = start;
+      initial .cnt = 0;
+      while i < end;
+      b = bs[i] else #outOfBounds -> 0;
+      if b >= UTF8_FOUR_BYTE_MIN {
+        cnt' = cnt + 2;
+      } else if b < UTF8_ASCII_LIMIT || b >= UTF8_LEAD_MIN {
+        cnt' = cnt + 1;
+      };
+      i' = i + 1;
+    }.cnt
+  }
+}
 
 /// Computes 0-based LSP UTF-16 column for UTF-8 byte offset [byte_off] in [bs].
 local lsp_utf16_col_before(bs: Bytes, byte_off: int) -> int {
+  UTF8_LF = 10;
   clamped = if byte_off < 0 { 0 } else if byte_off > bs.len { bs.len } else { byte_off };
   line_start = loop {
     initial .p = clamped;
-    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != UTF8_BND[#lf];
+    while p > 0 && (bs[p - 1] else #outOfBounds -> 0) != UTF8_LF;
     p' = p - 1;
   }.p;
   lsp_count_utf16_units(bs, line_start, clamped)

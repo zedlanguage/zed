@@ -306,6 +306,14 @@ c_arena_get(arena: CTypeArena, tid: int) -> CTypeNode | #none = arena.types[tid]
 /// ## Returns
 /// Valid C identifier prefix (prefixed with `"zed_"` when empty or starting with a digit).
 sanitize_c_prefix(file: Utf8String) -> Utf8String {
+  ASCII_0 = 48;
+  ASCII_9 = 57;
+  ASCII_UPPER_A = 65;
+  ASCII_UPPER_Z = 90;
+  ASCII_CASE_DELTA = 32;
+  ASCII_UNDERSCORE = 95;
+  ASCII_LOWER_A = 97;
+  ASCII_LOWER_Z = 122;
   stem = path_stem(file);
   raw = if stem == "" then "zed" else stem;
   bs = raw.bytes();
@@ -313,15 +321,17 @@ sanitize_c_prefix(file: Utf8String) -> Utf8String {
     initial .acc: [Utf8String] = [];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
-    ch = if b >= 65 && b <= 90 { from_codepoint(b + 32) } else if b >= 97 && b <= 122
-      || b >= 48 && b <= 57
-      || b == 95 { from_codepoint(b) } else { "_" };
+    ch = if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z { from_codepoint(b + ASCII_CASE_DELTA) } else if b
+      >= ASCII_LOWER_A
+      && b <= ASCII_LOWER_Z
+      || b >= ASCII_0 && b <= ASCII_9
+      || b == ASCII_UNDERSCORE { from_codepoint(b) } else { "_" };
     acc' = acc.push(ch);
   }.acc;
   out = join_balanced(parts);
   if out.byte_len == 0 { "zed_" } else {
     b0 = out.byte_at(0) else #outOfBounds -> 0;
-    if b0 >= 48 && b0 <= 57 then "zed_" ++ out else out
+    if b0 >= ASCII_0 && b0 <= ASCII_9 then "zed_" ++ out else out
   }
 }
 
@@ -356,7 +366,7 @@ c_type_spelling(arena: CTypeArena, tid: int) -> Utf8String {
     initial cur = tid;
     initial .is_const_ptr = false;
     initial .ptrs = 0;
-    initial .arr_suffix = "";
+    initial .arr_parts: [Utf8String] = [];
     initial .base = "int64_t";
     initial done = false;
     initial steps = 0;
@@ -376,7 +386,7 @@ c_type_spelling(arena: CTypeArena, tid: int) -> Utf8String {
       },
       #cArray(el, len) -> {
         cur' = el;
-        arr_suffix' = arr_suffix ++ "[" ++ diag_int_dec(len) ++ "]";
+        arr_parts' = arr_parts.push("[" ++ diag_int_dec(len) ++ "]");
       },
       #cOpaque(name) -> {
         base' = "struct " ++ name;
@@ -395,7 +405,7 @@ c_type_spelling(arena: CTypeArena, tid: int) -> Utf8String {
     acc' = acc.push("*");
   }.acc;
   prefix = if st.is_const_ptr && st.ptrs > 0 then "const " else "";
-  prefix ++ st.base ++ join_balanced(stars) ++ st.arr_suffix
+  prefix ++ st.base ++ join_balanced(stars) ++ join_balanced(st.arr_parts)
 }
 
 /// Emits deterministic ABI dump JSON metadata (`zedc abi dump --json`) for [spec].

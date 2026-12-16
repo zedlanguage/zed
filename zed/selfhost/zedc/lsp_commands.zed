@@ -9,6 +9,8 @@ import syntax.ast.dot_assign.{SyntaxMode};
 
 import syntax.format.canon.{format_source_canonical_with_mode};
 
+import syntax.format.text_util.{join_balanced};
+
 import zedc.commands.{zedc_version};
 
 import zedc.core.json_writer.{
@@ -24,6 +26,8 @@ import zedc.core.json_writer.{
 };
 
 import zedc.core.text.{str_replace_range};
+
+import zedc.lsp_diagnostics.{write_diagnostic_capability};
 
 import zedc.lsp_json.{full_doc_end_position, lsp_pos_to_byte_offset, read_lsp_frame_at, write_lsp_frame_str};
 
@@ -273,8 +277,10 @@ local handle_notification(
 /// Builds the LSP `initialize` capability response payload matching Rust `LspServer` bit-for-bit.
 local build_initialize_response(srv: LspServer, id: RpcId) -> Utf8String {
   w0 = jw_begin_field_obj(jw_begin_field_obj(begin_rpc_response(id), "result"), "capabilities");
-  w1 = write_semantic_capabilities(
-    jw_field_bool(jw_field_int(w0, "textDocumentSync", 1), "documentFormattingProvider", true),
+  w1 = write_diagnostic_capability(
+    write_semantic_capabilities(
+      jw_field_bool(jw_field_int(w0, "textDocumentSync", 1), "documentFormattingProvider", true),
+    ),
   );
   w2 = jw_field_str(jw_begin_field_obj(w1, "documentOnTypeFormattingProvider"), "firstTriggerCharacter", " ");
   w3 = jw_begin_field_arr(w2, "moreTriggerCharacter");
@@ -456,7 +462,7 @@ lsp_serve_transcript_with_live_patch(
   st = loop {
     initial .srv = init_srv;
     initial .off = 0;
-    initial .out = "";
+    initial .frames: [Utf8String] = [];
     initial .clean = true;
     initial .done = false;
     while !done;
@@ -465,7 +471,7 @@ lsp_serve_transcript_with_live_patch(
         done' = true;
       },
       #err(msg) -> {
-        out' = out ++ write_lsp_frame_str(json_rpc_error(#rpcNull, RPC_ERR_PARSE, msg));
+        frames' = frames.push(write_lsp_frame_str(json_rpc_error(#rpcNull, RPC_ERR_PARSE, msg)));
         clean' = false;
         done' = true;
       },
@@ -474,7 +480,7 @@ lsp_serve_transcript_with_live_patch(
         (srv2, opt_resp) = lsp_handle_message(srv, body);
         srv' = srv2;
         off' = next_off;
-        out' = match opt_resp { #none -> out, r -> out ++ write_lsp_frame_str(r) };
+        frames' = match opt_resp { #none -> frames, r -> frames.push(write_lsp_frame_str(r)) };
         if srv2.exited {
           clean' = srv2.shutdown_requested;
           done' = true;
@@ -484,7 +490,7 @@ lsp_serve_transcript_with_live_patch(
       },
     };
   };
-  (st.out, st.clean)
+  (join_balanced(st.frames), st.clean)
 }
 
 /// Processes a framed LSP stdio transcript purely with `enable_live_patch: false` (mirrors `serve_lsp_io`).

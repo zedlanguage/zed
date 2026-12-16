@@ -76,3 +76,38 @@ emit_python_sizeof_assert(cls_name: Utf8String, size: int) -> Utf8String = "asse
   ++ ", \"ABI size drift on "
   ++ cls_name
   ++ "\"";
+
+/// Returns `true` iff [name] is a valid non-empty ASCII C11 identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+///
+/// ## Params
+/// - [name]: Candidate C11 identifier.
+///
+/// ## Returns
+/// `true` when [name] is safe to emit verbatim in C11/C++11 headers.
+is_valid_c11_ident(name: Utf8String) -> bool {
+  ASCII_0 = 48;
+  ASCII_9 = 57;
+  ASCII_UPPER_A = 65;
+  ASCII_UPPER_Z = 90;
+  ASCII_UNDERSCORE = 95;
+  ASCII_LOWER_A = 97;
+  ASCII_LOWER_Z = 122;
+  n = name.byte_len;
+  if n == 0 { false } else {
+    b0 = name.byte_at(0) else #outOfBounds -> 0;
+    first_ok = b0 >= ASCII_UPPER_A && b0 <= ASCII_UPPER_Z
+      || b0 >= ASCII_LOWER_A && b0 <= ASCII_LOWER_Z
+      || b0 == ASCII_UNDERSCORE;
+    if !first_ok { false } else {
+      loop i {
+        initial .ok = true;
+        while i < n && ok;
+        b = name.byte_at(i) else #outOfBounds -> 0;
+        ok' = b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
+          || b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
+          || b >= ASCII_0 && b <= ASCII_9
+          || b == ASCII_UNDERSCORE;
+      }.ok
+    }
+  }
+}

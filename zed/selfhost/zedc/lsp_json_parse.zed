@@ -6,25 +6,53 @@ import syntax.lexer.scanner.{bytes_text};
 
 import zedc.lsp_json_lex.{JsonArena, JsonDoc, JsonNode, parse_json_number, parse_json_string, skip_json_ws};
 
-/// Auto-total map of RFC-8259 structural delimiter and keyword lead bytes.
-local JTOK = {
-  #quote -> 34,
-  #comma -> 44,
-  #minus -> 45,
-  #zero -> 48,
-  #nine -> 57,
-  #colon -> 58,
-  #lbrack -> 91,
-  #rbrack -> 93,
-  #f -> 102,
-  #n -> 110,
-  #t -> 116,
-  #lbrace -> 123,
-  #rbrace -> 125,
-  #lenTrue -> 4,
-  #lenFalse -> 5,
-  #lenNull -> 4,
-};
+/// RFC-8259 structural delimiter and keyword lead bytes (unboxed scalars for zero-alloc hot loops).
+local JTOK_QUOTE = 34;
+
+/// ASCII comma (`,`).
+local JTOK_COMMA = 44;
+
+/// ASCII minus (`-`).
+local JTOK_MINUS = 45;
+
+/// ASCII digit `'0'`.
+local JTOK_ZERO = 48;
+
+/// ASCII digit `'9'`.
+local JTOK_NINE = 57;
+
+/// ASCII colon (`:`).
+local JTOK_COLON = 58;
+
+/// ASCII left bracket (`[`).
+local JTOK_LBRACK = 91;
+
+/// ASCII right bracket (`]`).
+local JTOK_RBRACK = 93;
+
+/// ASCII lowercase `'f'`.
+local JTOK_F = 102;
+
+/// ASCII lowercase `'n'`.
+local JTOK_N = 110;
+
+/// ASCII lowercase `'t'`.
+local JTOK_T = 116;
+
+/// ASCII left brace (`{`).
+local JTOK_LBRACE = 123;
+
+/// ASCII right brace (`}`).
+local JTOK_RBRACE = 125;
+
+/// Byte length of `"true"`.
+local JTOK_LEN_TRUE = 4;
+
+/// Byte length of `"false"`.
+local JTOK_LEN_FALSE = 5;
+
+/// Byte length of `"null"`.
+local JTOK_LEN_NULL = 4;
 
 /// Open container frame pushed onto the iterative JSON parser stack. Maximum allowed JSON container nesting
 /// depth.
@@ -41,7 +69,7 @@ local parse_obj_key(bs: Bytes, pos: int) -> #ok((Utf8String, int)) | #err(Utf8St
     #ok(kp) -> {
       (key, p1) = kp;
       p2 = skip_json_ws(bs, p1);
-      if p2 < bs.len && (bs[p2] else #outOfBounds -> 0) == JTOK[#colon] { #ok((key, p2 + 1)) } else {
+      if p2 < bs.len && (bs[p2] else #outOfBounds -> 0) == JTOK_COLON { #ok((key, p2 + 1)) } else {
         #err("expected ':' after object key")
       }
     },
@@ -82,11 +110,11 @@ local unwind_json_frames(
         match frame {
           #fArr(items) -> {
             items1 = items.push(val);
-            if b == JTOK[#comma] {
+            if b == JTOK_COMMA {
               pos' = p + 1;
               stack' = rest.push(#fArr(items1));
               stop' = true;
-            } else if b == JTOK[#rbrack] {
+            } else if b == JTOK_RBRACK {
               nid = nodes.len;
               nodes' = nodes.push(#jArr(items1));
               pos' = p + 1;
@@ -99,7 +127,7 @@ local unwind_json_frames(
           },
           #fObj(tbl, key) -> {
             tbl1 = tbl.set(key, val);
-            if b == JTOK[#comma] {
+            if b == JTOK_COMMA {
               match parse_obj_key(bs, p + 1) {
                 #err(e) -> {
                   err' = e;
@@ -112,7 +140,7 @@ local unwind_json_frames(
                   stop' = true;
                 },
               };
-            } else if b == JTOK[#rbrace] {
+            } else if b == JTOK_RBRACE {
               nid = nodes.len;
               nodes' = nodes.push(#jObj(tbl1));
               pos' = p + 1;
@@ -133,7 +161,7 @@ local unwind_json_frames(
 /// Parses a single scalar JSON token at [p].
 local parse_json_scalar(bs: Bytes, p: int) -> #ok((JsonNode, int)) | #err(Utf8String) {
   b = bs[p] else #outOfBounds -> -1;
-  if b == JTOK[#quote] {
+  if b == JTOK_QUOTE {
     match parse_json_string(bs, p) {
       #err(e) -> #err(e),
       #ok(sp) -> {
@@ -141,17 +169,17 @@ local parse_json_scalar(bs: Bytes, p: int) -> #ok((JsonNode, int)) | #err(Utf8St
         #ok((#jStr(s), p2))
       },
     }
-  } else if b == JTOK[#t] {
-    if match_json_kw(bs, p, "true") then #ok((#jBool(true), p + JTOK[#lenTrue])) else #err(
+  } else if b == JTOK_T {
+    if match_json_kw(bs, p, "true") then #ok((#jBool(true), p + JTOK_LEN_TRUE)) else #err(
       "unexpected keyword",
     )
-  } else if b == JTOK[#f] {
-    if match_json_kw(bs, p, "false") then #ok((#jBool(false), p + JTOK[#lenFalse])) else #err(
+  } else if b == JTOK_F {
+    if match_json_kw(bs, p, "false") then #ok((#jBool(false), p + JTOK_LEN_FALSE)) else #err(
       "unexpected keyword",
     )
-  } else if b == JTOK[#n] {
-    if match_json_kw(bs, p, "null") then #ok((#jNull, p + JTOK[#lenNull])) else #err("unexpected keyword")
-  } else if b == JTOK[#minus] || b >= JTOK[#zero] && b <= JTOK[#nine] {
+  } else if b == JTOK_N {
+    if match_json_kw(bs, p, "null") then #ok((#jNull, p + JTOK_LEN_NULL)) else #err("unexpected keyword")
+  } else if b == JTOK_MINUS || b >= JTOK_ZERO && b <= JTOK_NINE {
     match parse_json_number(bs, p) {
       #err(e) -> #err(e),
       #ok(np) -> {
@@ -169,9 +197,9 @@ local parse_json_step(bs: Bytes, p: int, nodes: [JsonNode], stack: [ParseFrame])
   | #err(Utf8String) {
   n = bs.len;
   b = bs[p] else #outOfBounds -> -1;
-  if b == JTOK[#lbrace] {
+  if b == JTOK_LBRACE {
     p1 = skip_json_ws(bs, p + 1);
-    if p1 < n && (bs[p1] else #outOfBounds -> 0) == JTOK[#rbrace] {
+    if p1 < n && (bs[p1] else #outOfBounds -> 0) == JTOK_RBRACE {
       unwind_json_frames(bs, p1 + 1, nodes.push(#jObj(Map())), stack, nodes.len)
     } else if stack.len >= MAX_JSON_DEPTH { #err("json nesting depth exceeded") } else {
       match parse_obj_key(bs, p1) {
@@ -182,9 +210,9 @@ local parse_json_step(bs: Bytes, p: int, nodes: [JsonNode], stack: [ParseFrame])
         },
       }
     }
-  } else if b == JTOK[#lbrack] {
+  } else if b == JTOK_LBRACK {
     p1 = skip_json_ws(bs, p + 1);
-    if p1 < n && (bs[p1] else #outOfBounds -> 0) == JTOK[#rbrack] {
+    if p1 < n && (bs[p1] else #outOfBounds -> 0) == JTOK_RBRACK {
       unwind_json_frames(bs, p1 + 1, nodes.push(#jArr([])), stack, nodes.len)
     } else if stack.len >= MAX_JSON_DEPTH { #err("json nesting depth exceeded") } else {
       #ok((p1, nodes, stack.push(#fArr([])), #none))

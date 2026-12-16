@@ -26,18 +26,32 @@ local BYTE_MASK = 0xFF;
 /// FNV-1a 64-bit prime multiplier (`0x0000_0100_0000_01B3`).
 local FNV1A_PRIME = 0x0000_0100_0000_01B3;
 
-/// Auto-total map of `ZEDRLOG` event wire tags and SplitMix64 shift/frame constants.
-local RLOG_TAG = {
-  #clockNow -> 3,
-  #stdoutWrite -> 4,
-  #stderrWrite -> 5,
-  #fileWrite -> 6,
-  #waveBoundary -> 11,
-  #smShift1 -> 30,
-  #smShift2 -> 27,
-  #smShift3 -> 31,
-  #v3MinBytes -> 25,
-};
+/// `ZEDRLOG` wire tag for `clock_now` events (unboxed scalar for hot loops).
+local RLOG_TAG_CLOCK_NOW = 3;
+
+/// `ZEDRLOG` wire tag for `stdout_write` events.
+local RLOG_TAG_STDOUT_WRITE = 4;
+
+/// `ZEDRLOG` wire tag for `stderr_write` events.
+local RLOG_TAG_STDERR_WRITE = 5;
+
+/// `ZEDRLOG` wire tag for `file_write` events.
+local RLOG_TAG_FILE_WRITE = 6;
+
+/// `ZEDRLOG` wire tag for `wave_boundary` events.
+local RLOG_TAG_WAVE_BOUNDARY = 11;
+
+/// First SplitMix64 shift amount.
+local RLOG_SM_SHIFT1 = 30;
+
+/// Second SplitMix64 shift amount.
+local RLOG_SM_SHIFT2 = 27;
+
+/// Third SplitMix64 shift amount.
+local RLOG_SM_SHIFT3 = 31;
+
+/// Minimum byte length of a `ZEDRLOG3` frame.
+local RLOG_V3_MIN_BYTES = 25;
 
 /// Returns the 64-bit unsigned bitmask (`2^64 - 1`, exceeds `i64::MAX`).
 local u64_mask() -> int = 0xFFFF_FFFF_FFFF_FFFF;
@@ -330,12 +344,12 @@ local encode_replay_event(dst: [int], ev: ReplayEvent) -> [int] = match ev {
     d1 = push_len_str(dst.push(2), path);
     match content { #none -> d1.push(0), bs -> push_len_bytes(d1.push(1), bs) }
   },
-  #evClockNow(wall_ns, mono_ns) -> push_u64_le(push_u64_le(dst.push(RLOG_TAG[#clockNow]), wall_ns), mono_ns),
-  #evStdoutWrite(bs) -> push_len_bytes(dst.push(RLOG_TAG[#stdoutWrite]), bs),
-  #evStderrWrite(bs) -> push_len_bytes(dst.push(RLOG_TAG[#stderrWrite]), bs),
-  #evFileWrite(path, bs) -> push_len_bytes(push_len_str(dst.push(RLOG_TAG[#fileWrite]), path), bs),
+  #evClockNow(wall_ns, mono_ns) -> push_u64_le(push_u64_le(dst.push(RLOG_TAG_CLOCK_NOW), wall_ns), mono_ns),
+  #evStdoutWrite(bs) -> push_len_bytes(dst.push(RLOG_TAG_STDOUT_WRITE), bs),
+  #evStderrWrite(bs) -> push_len_bytes(dst.push(RLOG_TAG_STDERR_WRITE), bs),
+  #evFileWrite(path, bs) -> push_len_bytes(push_len_str(dst.push(RLOG_TAG_FILE_WRITE), path), bs),
   #evWaveBoundary(stamp, digest) -> {
-    d1 = push_u64_le(dst.push(RLOG_TAG[#waveBoundary]), stamp.wave_epoch);
+    d1 = push_u64_le(dst.push(RLOG_TAG_WAVE_BOUNDARY), stamp.wave_epoch);
     push_u64_le(push_u64_le(d1, stamp.arrival_seq), digest)
   },
 };
@@ -355,9 +369,9 @@ zedrlog3_checksum(bytes: [int]) -> int {
     b = bitAnd(bytes[i] else #outOfBounds -> 0, BYTE_MASK);
     h' = bitAnd(bitXor(h, b) * FNV1A_PRIME, mask);
   }.h;
-  h1 = bitAnd(bitXor(h0, shr(h0, RLOG_TAG[#smShift1])) * splitmix_mul1(), mask);
-  h2 = bitAnd(bitXor(h1, shr(h1, RLOG_TAG[#smShift2])) * splitmix_mul2(), mask);
-  bitAnd(bitXor(h2, shr(h2, RLOG_TAG[#smShift3])), mask)
+  h1 = bitAnd(bitXor(h0, shr(h0, RLOG_SM_SHIFT1)) * splitmix_mul1(), mask);
+  h2 = bitAnd(bitXor(h1, shr(h1, RLOG_SM_SHIFT2)) * splitmix_mul2(), mask);
+  bitAnd(bitXor(h2, shr(h2, RLOG_SM_SHIFT3)), mask)
 }
 
 /// Returns `true` iff [log] contains any V3 wave-boundary event requiring `ZEDRLOG3` framing.
@@ -416,7 +430,7 @@ encode_replay_log(log: ReplayLog) -> [int] = if replay_log_requires_v3(log) { en
 /// ## Returns
 /// `true` iff header matches `ZEDRLOG3` and the checksum matches bit-for-bit.
 verify_v3_frame(raw: [int]) -> bool {
-  if raw.len < RLOG_TAG[#v3MinBytes] { false } else {
+  if raw.len < RLOG_V3_MIN_BYTES { false } else {
     magic = zedrlog3_magic();
     hdr_ok = loop i {
       initial .ok = true;

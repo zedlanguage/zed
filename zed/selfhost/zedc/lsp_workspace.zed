@@ -5,6 +5,10 @@
 //!
 //! Mirrors: crates/zedc/src/lsp_framing.rs
 
+import syntax.format.text_util.{join_balanced};
+
+import syntax.lexer.scanner.{bytes_text};
+
 import zedc.core.text.{path_parent, str_slice_bytes_safe, text_starts_with};
 
 import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_get};
@@ -69,6 +73,9 @@ local ASCII_DOT = 46;
 /// ASCII slash (`'/'`).
 local ASCII_SLASH = 47;
 
+/// ASCII backslash (`'\\'`).
+local ASCII_BACKSLASH = 92;
+
 /// ASCII digit `'0'`.
 local ASCII_0 = 48;
 
@@ -116,13 +123,13 @@ local is_mod_ident_byte(b: int) -> bool = b >= ASCII_0 && b <= ASCII_9
   || b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
   || b == ASCII_UNDERSCORE;
 
-/// Decodes `%XX` percent-encoded sequences in a `file://` URI path component.
+/// Decodes `%XX` percent-encoded sequences in a `file://` URI path component in `O(n)` time.
 local percent_decode(input: Utf8String) -> Utf8String {
   bs = input.bytes();
   n = bs.len;
   st = loop {
     initial .i = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     is_pct = b == ASCII_PCT && i + 2 < n;
@@ -132,13 +139,11 @@ local percent_decode(input: Utf8String) -> Utf8String {
     decoded_byte = hi * HEX_RADIX + lo;
     piece = if valid && decoded_byte >= 0 && decoded_byte < ASCII_LIMIT {
       from_codepoint(decoded_byte)
-    } else if valid { str_slice_bytes_safe(input, i, i + PCT_SEQ_LEN) } else {
-      str_slice_bytes_safe(input, i, i + 1)
-    };
-    out' = out ++ piece;
+    } else if valid { bytes_text(bs, i, i + PCT_SEQ_LEN) } else { bytes_text(bs, i, i + 1) };
+    parts' = parts.push(piece);
     i' = if valid then i + PCT_SEQ_LEN else i + 1;
   };
-  st.out
+  join_balanced(st.parts)
 }
 
 /// Converts a `file://` URI into a local filesystem path string, or `#none`.
@@ -163,31 +168,28 @@ file_uri_to_path(uri: Utf8String) -> Utf8String | #none = if !text_starts_with(u
   if raw.byte_len == 0 || has_nul then #none else percent_decode(raw)
 };
 
-/// Converts a local filesystem path string into a canonical `file://` URI string.
+/// Converts a local filesystem path string into a canonical `file://` URI string in `O(n)` time.
 path_to_file_uri(path: Utf8String) -> Utf8String {
   bs = path.bytes();
   n = bs.len;
   st = loop i {
-    initial .out = "file://";
+    initial .parts: [Utf8String] = ["file://"];
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
     piece = if b == ASCII_PCT { "%25" } else if b == ASCII_SPACE { "%20" } else if b == ASCII_HASH {
       "%23"
-    } else { str_slice_bytes_safe(path, i, i + 1) };
-    out' = out ++ piece;
+    } else { bytes_text(bs, i, i + 1) };
+    parts' = parts.push(piece);
   };
-  st.out
+  join_balanced(st.parts)
 }
 
-/// Appends [candidate] to [items] if not already present.
-local push_unique_str(items: [Utf8String], candidate: Utf8String) -> [Utf8String] {
-  exists = loop i {
-    initial .found = false;
-    while i < items.len && !found;
-    found' = (items[i] else #outOfBounds -> "") == candidate;
-  }.found;
-  if exists then items else items.push(candidate)
-}
+/// Builds a `Set` containing all strings in [items] for `O(1)` amortized membership tests.
+local str_list_to_set(items: [Utf8String]) -> Set(Utf8String) = loop i {
+  initial .s: Set(Utf8String) = Set();
+  while i < items.len;
+  s' = s.insert(items[i] else #outOfBounds -> "");
+}.s;
 
 /// Extracts deduplicated workspace root directories from LSP `initialize` `params`.
 extract_workspace_roots(doc: JsonDoc, params_id: int | #none) -> [Utf8String] = match params_id {
@@ -207,13 +209,17 @@ extract_workspace_roots(doc: JsonDoc, params_id: int | #none) -> [Utf8String] = 
         #none -> r0,
         folders -> loop i {
           initial .acc = r0;
+          initial .seen = str_list_to_set(r0);
           while i < folders.len;
           fnode = folders[i] else #outOfBounds -> -1;
-          acc' = match json_get(doc, fnode, "uri") {
-            #none -> acc,
+          (acc', seen') = match json_get(doc, fnode, "uri") {
+            #none -> (acc, seen),
             u -> match json_as_str(doc, u) {
-              #none -> acc,
-              uri -> match file_uri_to_path(uri) { #none -> acc, p -> push_unique_str(acc, p) },
+              #none -> (acc, seen),
+              uri -> match file_uri_to_path(uri) {
+                #none -> (acc, seen),
+                p -> if seen.contains(p) then (acc, seen) else (acc.push(p), seen.insert(p)),
+              },
             },
           };
         }.acc,
@@ -239,12 +245,15 @@ should_skip_workspace_dir(name: Utf8String) -> bool = text_starts_with(name, "."
   || name == "tests"
   || name == "corpus";
 
-/// Merges newly discovered [new_roots] into [existing] without duplicates.
+/// Merges newly discovered [new_roots] into [existing] without duplicates in `O(n)` time.
 merge_workspace_roots(existing: [Utf8String], new_roots: [Utf8String]) -> [Utf8String] = loop i {
   initial .acc = existing;
+  initial .seen = str_list_to_set(existing);
   while i < new_roots.len;
   r = new_roots[i] else #outOfBounds -> "";
-  acc' = if r.byte_len > 0 then push_unique_str(acc, r) else acc;
+  (acc', seen') = if r.byte_len > 0 && !seen.contains(r) { (acc.push(r), seen.insert(r)) } else {
+    (acc, seen)
+  };
 }.acc;
 
 /// Parses a single line [line] for a leading `import <seg0>.<seg1>...` module path, returning the
@@ -271,20 +280,20 @@ local parse_import_line(line: Utf8String) -> Utf8String {
     }.j;
     scan = loop {
       initial .k = ws_end;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       initial .prev_dot = false;
       initial .bad = false;
       while k < rn && !bad;
       b = rbs[k] else #outOfBounds -> 0;
       if is_mod_ident_byte(b) {
-        out' = out ++ str_slice_bytes_safe(rest, k, k + 1);
+        parts' = parts.push(bytes_text(rbs, k, k + 1));
         prev_dot' = false;
         k' = k + 1;
       } else if b == ASCII_DOT {
         if prev_dot {
           bad' = true;
         } else {
-          out' = out ++ "/";
+          parts' = parts.push("/");
           prev_dot' = true;
           k' = k + 1;
         };
@@ -292,9 +301,10 @@ local parse_import_line(line: Utf8String) -> Utf8String {
         k' = rn;
       };
     };
-    if scan.bad || scan.out.byte_len == 0 { "" } else if scan.prev_dot {
-      str_slice_bytes_safe(scan.out, 0, scan.out.byte_len - 1)
-    } else { scan.out }
+    joined = join_balanced(scan.parts);
+    if scan.bad || joined.byte_len == 0 { "" } else if scan.prev_dot {
+      str_slice_bytes_safe(joined, 0, joined.byte_len - 1)
+    } else { joined }
   }
 }
 
@@ -308,14 +318,17 @@ extract_import_module_paths(source: Utf8String) -> [Utf8String] {
   st = loop {
     initial .i = 0;
     initial .out = empty_mods;
+    initial .seen: Set(Utf8String) = Set();
     while i < n;
     eol = loop {
       initial .j = i;
       while j < n && (bs[j] else #outOfBounds -> 0) != ASCII_LF && (bs[j] else #outOfBounds -> 0) != ASCII_CR;
       j' = j + 1;
     }.j;
-    mod_rel = parse_import_line(str_slice_bytes_safe(source, i, eol));
-    out' = if mod_rel.byte_len > 0 then push_unique_str(out, mod_rel) else out;
+    mod_rel = parse_import_line(bytes_text(bs, i, eol));
+    (out', seen') = if mod_rel.byte_len > 0 && !seen.contains(mod_rel) {
+      (out.push(mod_rel), seen.insert(mod_rel))
+    } else { (out, seen) };
     i' = eol + 1;
   };
   st.out
@@ -336,27 +349,56 @@ local has_skipped_rel_dir(rel: Utf8String) -> bool {
         while j < n && (bs[j] else #outOfBounds -> 0) != ASCII_SLASH;
         j' = j + 1;
       }.j;
-      seg = str_slice_bytes_safe(dir_part, i, nxt);
+      seg = bytes_text(bs, i, nxt);
       hit' = seg.byte_len > 0 && should_skip_workspace_dir(seg);
       i' = nxt + 1;
     }.hit
   }
 }
 
+/// Returns `true` when [p] contains NUL bytes, backslashes, or a `..` traversal component.
+local has_unsafe_path_segment(p: Utf8String) -> bool {
+  bs = p.bytes();
+  n = bs.len;
+  loop {
+    initial pos = 0;
+    initial seg_start = 0;
+    initial .bad = false;
+    while pos <= n && !bad;
+    b = if pos < n then (bs[pos] else #outOfBounds -> 0) else ASCII_SLASH;
+    if pos < n && (b == 0 || b == ASCII_BACKSLASH) {
+      bad' = true;
+    } else if pos == n || b == ASCII_SLASH {
+      seg = if pos > seg_start then bytes_text(bs, seg_start, pos) else "";
+      if seg == ".." {
+        bad' = true;
+      };
+      seg_start' = pos + 1;
+    };
+    pos' = pos + 1;
+  }.bad
+}
+
 /// Returns `true` iff canonicalized [canon_path] resides inside at least one directory in [allowed_roots]
-/// without traversing any skipped directory component.
+/// without traversing any skipped directory component or `..` escape segment.
 ///
 /// Mirrors `lsp_workspace::is_path_within_allowed_roots` containment logic.
-is_path_within_allowed_roots(canon_path: Utf8String, allowed_roots: [Utf8String]) -> bool = loop i {
-  initial .ok = false;
-  while i < allowed_roots.len && !ok;
-  root = allowed_roots[i] else #outOfBounds -> "";
-  prefix = if root.byte_len == 0 { "" } else if text_starts_with(canon_path, root ++ "/") {
-    root ++ "/"
-  } else { "" };
-  ok' = prefix.byte_len > 0
-    && !has_skipped_rel_dir(str_slice_bytes_safe(canon_path, prefix.byte_len, canon_path.byte_len));
-}.ok;
+is_path_within_allowed_roots(
+  canon_path: Utf8String,
+  allowed_roots: [Utf8String],
+) -> bool = if has_unsafe_path_segment(canon_path) { false } else {
+  loop i {
+    initial .ok = false;
+    while i < allowed_roots.len && !ok;
+    root = allowed_roots[i] else #outOfBounds -> "";
+    cand = if root.byte_len == 0 { "" } else if root == "/" { "/" } else if (root.byte_at(root.byte_len - 1)
+      else #outOfBounds -> 0)
+      == ASCII_SLASH { root } else { root ++ "/" };
+    prefix = if cand.byte_len > 0 && text_starts_with(canon_path, cand) then cand else "";
+    ok' = prefix.byte_len > 0
+      && !has_skipped_rel_dir(str_slice_bytes_safe(canon_path, prefix.byte_len, canon_path.byte_len));
+  }.ok
+};
 
 /// Flushes edited dirty document buffers into [session] and refreshes [req_uri]'s overlay when any sibling
 /// buffer changed.

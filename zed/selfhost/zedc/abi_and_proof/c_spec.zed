@@ -23,6 +23,8 @@ import syntax.format.text_util.{str_starts_with};
 
 import syntax.parser.{parse_module_with_mode};
 
+import zedc.abi_and_proof.bindings.{is_valid_c11_ident};
+
 import zedc.abi_and_proof.c_export.{
   AbiStandard,
   CAbiTarget,
@@ -168,15 +170,6 @@ local is_arena_heap_return(ast: AstArena, tid: TypeId, it: StringInterner) -> bo
   }
 }
 
-/// Returns `true` iff string [needle] already appears in [xs].
-local str_in_list(xs: [Utf8String], needle: Utf8String) -> bool {
-  loop i {
-    initial .found = false;
-    while i < xs.len && !found;
-    found' = (xs[i] else #outOfBounds -> "") == needle;
-  }.found
-}
-
 /// Lowers the return type of an exported function, handling `arena: true` failure-atom unions.
 local lower_export_return(
   ctx: LowerSpecCtx,
@@ -198,11 +191,12 @@ local lower_export_return(
     st = loop {
       initial stk: [TypeId] = [ret_tid];
       initial .atoms: [Utf8String] = [];
+      initial .seen_atoms: Set(Utf8String) = Set();
       initial .payloads: [TypeId] = [];
       while stk.len > 0;
       empty_stk: [TypeId] = [];
-      (stk', atoms', payloads') = match stk.pop() {
-        #empty -> (empty_stk, atoms, payloads),
+      (stk', atoms', seen_atoms', payloads') = match stk.pop() {
+        #empty -> (empty_stk, atoms, seen_atoms, payloads),
         (rest, tid) -> match arena_ty(ast, tid) {
           #or(arms) -> {
             pushed = loop {
@@ -212,14 +206,16 @@ local lower_export_return(
               s' = s.push(arms[j] else #outOfBounds -> -1);
               j' = j - 1;
             }.s;
-            (pushed, atoms, payloads)
+            (pushed, atoms, seen_atoms, payloads)
           },
           #atom(sym) -> {
             aname = interner_resolve_or_empty(it, sym);
-            next_atoms = if str_in_list(atoms, aname) then atoms else atoms.push(aname);
-            (rest, next_atoms, payloads)
+            (next_atoms, next_seen) = if seen_atoms.contains(aname) { (atoms, seen_atoms) } else {
+              (atoms.push(aname), seen_atoms.insert(aname))
+            };
+            (rest, next_atoms, next_seen, payloads)
           },
-          _ -> (rest, atoms, payloads.push(tid)),
+          _ -> (rest, atoms, seen_atoms, payloads.push(tid)),
         },
       };
     };
@@ -314,43 +310,47 @@ local build_exported_fn_spec_checked(
             cn -> cn,
           },
         };
-        match lower_export_params(ctx_in, ast, fd.params, it, fname, is_arena) {
-          #err(e) -> #err(e),
-          #ok(pp) -> {
-            (c2, c_params) = pp;
-            match fd.ret_ty {
-              #none -> match export_annot {
-                #none -> {
-                  (a1, vt) = c_arena_prim(c2.arena, #cVoid);
-                  sp = ExportFnSpec(
-                    c_symbol:,
-                    zed_name: fname,
-                    params: c_params,
-                    ret_c_ty: vt,
-                    ret_mode: #directValue,
-                    failure_atoms: [],
-                  );
-                  #ok((c2 with { arena = a1 }, sp))
+        if !is_valid_c11_ident(c_symbol) {
+          #err("invalid C11 export symbol `" ++ c_symbol ++ "` on function `" ++ fname ++ "`")
+        } else {
+          match lower_export_params(ctx_in, ast, fd.params, it, fname, is_arena) {
+            #err(e) -> #err(e),
+            #ok(pp) -> {
+              (c2, c_params) = pp;
+              match fd.ret_ty {
+                #none -> match export_annot {
+                  #none -> {
+                    (a1, vt) = c_arena_prim(c2.arena, #cVoid);
+                    sp = ExportFnSpec(
+                      c_symbol:,
+                      zed_name: fname,
+                      params: c_params,
+                      ret_c_ty: vt,
+                      ret_mode: #directValue,
+                      failure_atoms: [],
+                    );
+                    #ok((c2 with { arena = a1 }, sp))
+                  },
+                  _ -> #err("`@export(\"c\")` function `" ++ fname ++ "` requires an explicit return type"),
                 },
-                _ -> #err("`@export(\"c\")` function `" ++ fname ++ "` requires an explicit return type"),
-              },
-              rt -> match lower_export_return(c2, ast, rt, it, is_arena, fname) {
-                #err(e) -> #err(e),
-                #ok(quad) -> {
-                  (c3, ret_c_ty, ret_mode, failure_atoms) = quad;
-                  sp = ExportFnSpec(
-                    c_symbol:,
-                    zed_name: fname,
-                    params: c_params,
-                    ret_c_ty:,
-                    ret_mode:,
-                    failure_atoms:,
-                  );
-                  #ok((c3, sp))
+                rt -> match lower_export_return(c2, ast, rt, it, is_arena, fname) {
+                  #err(e) -> #err(e),
+                  #ok(quad) -> {
+                    (c3, ret_c_ty, ret_mode, failure_atoms) = quad;
+                    sp = ExportFnSpec(
+                      c_symbol:,
+                      zed_name: fname,
+                      params: c_params,
+                      ret_c_ty:,
+                      ret_mode:,
+                      failure_atoms:,
+                    );
+                    #ok((c3, sp))
+                  },
                 },
-              },
-            }
-          },
+              }
+            },
+          }
         }
       }
     },

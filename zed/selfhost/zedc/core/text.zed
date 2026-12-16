@@ -149,6 +149,7 @@ str_replace_range(s: Utf8String, start: int, end: int, replacement: Utf8String) 
 /// ## Returns
 /// CRLF-delimited string.
 str_lf_to_crlf(s: Utf8String) -> Utf8String {
+  ASCII_LF = 10;
   bs = s.bytes();
   n = bs.len;
   st = loop {
@@ -157,7 +158,7 @@ str_lf_to_crlf(s: Utf8String) -> Utf8String {
     initial .parts: [Utf8String] = [];
     while pos < n;
     b = bs[pos] else #outOfBounds -> 0;
-    if b == 10 {
+    if b == ASCII_LF {
       p1 = if pos > run_start then parts.push(bytes_text(bs, run_start, pos)) else parts;
       parts' = p1.push("\r\n");
       run_start' = pos + 1;
@@ -176,6 +177,7 @@ str_lf_to_crlf(s: Utf8String) -> Utf8String {
 /// ## Returns
 /// Array of lines (empty array for `""`).
 str_split_lines(s: Utf8String) -> [Utf8String] {
+  (ASCII_LF, ASCII_CR) = (10, 13);
   bs = s.bytes();
   n = bs.len;
   if n == 0 { [] } else {
@@ -185,15 +187,16 @@ str_split_lines(s: Utf8String) -> [Utf8String] {
       initial .out: [Utf8String] = [];
       while pos < n;
       b = bs[pos] else #outOfBounds -> 0;
-      if b == 10 {
-        line_end = if pos > line_start && (bs[pos - 1] else #outOfBounds -> 0) == 13 then pos - 1 else pos;
+      if b == ASCII_LF {
+        line_end = if pos > line_start && (bs[pos - 1] else #outOfBounds -> 0) == ASCII_CR then pos
+          - 1 else pos;
         out' = out.push(bytes_text(bs, line_start, line_end));
         line_start' = pos + 1;
       };
       pos' = pos + 1;
     };
     if st.line_start < n {
-      end_i = if (bs[n - 1] else #outOfBounds -> 0) == 13 then n - 1 else n;
+      end_i = if (bs[n - 1] else #outOfBounds -> 0) == ASCII_CR then n - 1 else n;
       st.out.push(bytes_text(bs, st.line_start, end_i))
     } else { st.out }
   }
@@ -207,6 +210,8 @@ str_split_lines(s: Utf8String) -> [Utf8String] {
 /// ## Returns
 /// ASCII-lowercased string.
 str_to_ascii_lower(s: Utf8String) -> Utf8String {
+  (ASCII_UPPER_A, ASCII_UPPER_Z, ASCII_CASE_DELTA) = (65, 90, 32);
+  (UTF8_ASCII_LIMIT, UTF8_CONT_MASK, UTF8_CONT_TAG) = (128, 192, 128);
   bs = s.bytes();
   n = bs.len;
   parts = loop {
@@ -214,16 +219,16 @@ str_to_ascii_lower(s: Utf8String) -> Utf8String {
     initial .acc: [Utf8String] = [];
     while pos < n;
     b = bs[pos] else #outOfBounds -> 0;
-    if b >= 65 && b <= 90 {
-      acc' = acc.push(from_codepoint(b + 32));
+    if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z {
+      acc' = acc.push(from_codepoint(b + ASCII_CASE_DELTA));
       pos' = pos + 1;
-    } else if b < 128 {
+    } else if b < UTF8_ASCII_LIMIT {
       acc' = acc.push(from_codepoint(b));
       pos' = pos + 1;
     } else {
       end = loop {
         initial .p = pos + 1;
-        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, 192) == 128;
+        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, UTF8_CONT_MASK) == UTF8_CONT_TAG;
         p' = p + 1;
       }.p;
       acc' = acc.push(bytes_text(bs, pos, end));
@@ -251,10 +256,12 @@ eq_ascii_ci(a: Utf8String, b: Utf8String) -> bool = str_to_ascii_lower(a) == str
 /// ## Returns
 /// String without trailing CR/LF characters.
 str_trim_end_crlf(s: Utf8String) -> Utf8String {
+  (ASCII_LF, ASCII_CR) = (10, 13);
   bs = s.bytes();
   end = loop {
     initial .e = bs.len;
-    while e > 0 && ((bs[e - 1] else #outOfBounds -> 0) == 10 || (bs[e - 1] else #outOfBounds -> 0) == 13);
+    while e > 0
+      && ((bs[e - 1] else #outOfBounds -> 0) == ASCII_LF || (bs[e - 1] else #outOfBounds -> 0) == ASCII_CR);
     e' = e - 1;
   }.e;
   if end == bs.len then s else bytes_text(bs, 0, end)
@@ -268,10 +275,11 @@ str_trim_end_crlf(s: Utf8String) -> Utf8String {
 /// ## Returns
 /// String without trailing semicolons.
 str_trim_end_semi(s: Utf8String) -> Utf8String {
+  ASCII_SEMI = 59;
   bs = s.bytes();
   end = loop {
     initial .e = bs.len;
-    while e > 0 && (bs[e - 1] else #outOfBounds -> 0) == 59;
+    while e > 0 && (bs[e - 1] else #outOfBounds -> 0) == ASCII_SEMI;
     e' = e - 1;
   }.e;
   if end == bs.len then s else bytes_text(bs, 0, end)
@@ -285,6 +293,7 @@ str_trim_end_semi(s: Utf8String) -> Utf8String {
 /// ## Returns
 /// Parsed non-negative integer, or `#none`.
 parse_uint_dec(s: Utf8String) -> int | #none {
+  (ASCII_0, ASCII_9, DEC_RADIX) = (48, 57, 10);
   bs = s.bytes();
   n = bs.len;
   if n == 0 { #none } else {
@@ -293,8 +302,8 @@ parse_uint_dec(s: Utf8String) -> int | #none {
       initial .ok = true;
       while i < n && ok;
       b = bs[i] else #outOfBounds -> 0;
-      if b >= 48 && b <= 57 {
-        acc' = acc * 10 + (b - 48);
+      if b >= ASCII_0 && b <= ASCII_9 {
+        acc' = acc * DEC_RADIX + (b - ASCII_0);
       } else {
         ok' = false;
       };
@@ -326,13 +335,14 @@ parse_int_dec(s: Utf8String) -> int | #none {
 /// ## Returns
 /// Parent directory string, or `""`.
 path_parent(path: Utf8String) -> Utf8String {
+  (ASCII_SLASH, ASCII_BACKSLASH) = (47, 92);
   bs = path.bytes();
   last = loop {
     initial .i = bs.len - 1;
     initial .found = -1;
     while i >= 0 && found < 0;
     b = bs[i] else #outOfBounds -> 0;
-    if b == 47 || b == 92 {
+    if b == ASCII_SLASH || b == ASCII_BACKSLASH {
       found' = i;
     } else {
       i' = i - 1;
@@ -349,13 +359,14 @@ path_parent(path: Utf8String) -> Utf8String {
 /// ## Returns
 /// Base file name string.
 path_file_name(path: Utf8String) -> Utf8String {
+  (ASCII_SLASH, ASCII_BACKSLASH) = (47, 92);
   bs = path.bytes();
   last = loop {
     initial .i = bs.len - 1;
     initial .found = -1;
     while i >= 0 && found < 0;
     b = bs[i] else #outOfBounds -> 0;
-    if b == 47 || b == 92 {
+    if b == ASCII_SLASH || b == ASCII_BACKSLASH {
       found' = i;
     } else {
       i' = i - 1;
@@ -372,13 +383,14 @@ path_file_name(path: Utf8String) -> Utf8String {
 /// ## Returns
 /// File stem, or `""` when empty.
 path_stem(path: Utf8String) -> Utf8String {
+  ASCII_DOT = 46;
   fname = path_file_name(path);
   bs = fname.bytes();
   dot = loop {
     initial .i = bs.len - 1;
     initial .found = -1;
     while i > 0 && found < 0;
-    if (bs[i] else #outOfBounds -> 0) == 46 {
+    if (bs[i] else #outOfBounds -> 0) == ASCII_DOT {
       found' = i;
     } else {
       i' = i - 1;
@@ -408,11 +420,12 @@ path_join(dir: Utf8String, child: Utf8String) -> Utf8String {
 /// ## Returns
 /// Two-decimal-place percentage text (`"100.00"` when `total <= 0`).
 format_percent_2dp(taken: int, total: int) -> Utf8String {
+  (PCT_SCALE_2DP, PCT_WHOLE_DIV, DEC_RADIX) = (10000, 100, 10);
   if total <= 0 { "100.00" } else {
-    scaled = (taken * 10000 + total div 2) div total;
-    whole = scaled div 100;
-    frac = scaled mod 100;
-    frac_str = if frac < 10 then "0" ++ diag_int_dec(frac) else diag_int_dec(frac);
+    scaled = (taken * PCT_SCALE_2DP + total div 2) div total;
+    whole = scaled div PCT_WHOLE_DIV;
+    frac = scaled mod PCT_WHOLE_DIV;
+    frac_str = if frac < DEC_RADIX then "0" ++ diag_int_dec(frac) else diag_int_dec(frac);
     diag_int_dec(whole) ++ "." ++ frac_str
   }
 }
