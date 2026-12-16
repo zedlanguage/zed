@@ -6,6 +6,7 @@
 - **[3. Partial Evaluation](Partial-Evaluation)**
 - **[4. Motivations & Design Philosophy](Motivations-and-Design-Philosophy-Behind-Zed)**
 - **[5. Bootstrapping (`v0.0.1`)](Bootstrapping)**
+- **[6. Fuzzing & Concolic Testing](Fuzzing-and-Concolic-Testing)**
 
 ---
 
