@@ -152,8 +152,8 @@ lz_validate_ir(
       initial .has_ret = 0;
       initial after_term = 0;
       initial pending = 0;
-      initial taint: Vec(int) = [];
-      initial wiped: Vec(int) = [];
+      // Packed secret state per SSA value: `0` public, `1` secret unwiped, `2` secret wiped.
+      initial sec_st: Vec(int) = [];
       op = lz_get(ops, i, -1);
       u0 = lz_get(a0, i, -1);
       u1 = lz_get(a1, i, -1);
@@ -164,13 +164,13 @@ lz_validate_ir(
       u0_in = u0 >= 0 && u0 < i;
       u1_in = u1 >= 0 && u1 < i;
       u2_in = u2 >= 0 && u2 < i;
-      u0_t = if need_u0 && u0_in then lz_get(taint, u0, 0) else 0;
-      u1_t = if need_u1 && u1_in then lz_get(taint, u1, 0) else 0;
-      u2_t = if op == 7 && u2_in then lz_get(taint, u2, 0) else 0;
+      u0_st = if u0_in then lz_get(sec_st, u0, 0) else 0;
+      u0_t = if need_u0 && u0_st != 0 then 1 else 0;
+      u1_t = if need_u1 && u1_in && lz_get(sec_st, u1, 0) != 0 then 1 else 0;
+      u2_t = if op == 7 && u2_in && lz_get(sec_st, u2, 0) != 0 then 1 else 0;
       any_sec = sec != 0 || u0_t != 0 || u1_t != 0 || u2_t != 0;
       eff_sec = if op == 8 then 0 else if any_sec then 1 else 0;
-      tw = if u0_in then lz_get(taint, u0, 0) else 0;
-      u0_unwiped = u0_in && tw != 0 && lz_get(wiped, u0, 0) == 0;
+      u0_unwiped = u0_st == 1;
       wipe_new = op == 8 && u0_unwiped;
       // Exclude the returned value from pre-`Ret` wipe accounting so callers receive it.
       ret_excl = if op == 10 && u0_unwiped then 1 else 0;
@@ -180,7 +180,7 @@ lz_validate_ir(
       bad_call = op == 9 && u2 < 0;
       bad_crypto_div = cryptosafe && op == 5;
       bad_crypto_call = cryptosafe && op == 9 && u0_t != 0;
-      bad_dummy_wipe = cryptosafe && op == 8 && tw == 0;
+      bad_dummy_wipe = cryptosafe && op == 8 && u0_st == 0;
       bad_unwiped = cryptosafe && op == 10 && pending - ret_excl != 0;
       bad_u0 = need_u0 && (!u0_in || !lz_op_produces_val(lz_get(ops, u0, 10)));
       bad_u1 = need_u1 && (!u1_in || !lz_op_produces_val(lz_get(ops, u1, 10)));
@@ -204,8 +204,7 @@ lz_validate_ir(
       pending' = pending
         + (if eff_sec != 0 && lz_op_produces_val(op) then 1 else 0)
         - (if wipe_new then 1 else 0);
-      taint' = taint.push(eff_sec);
-      wiped' = (if wipe_new then lz_set(wiped, u0, 1) else wiped).push(0);
+      sec_st' = (if wipe_new then lz_set(sec_st, u0, 2) else sec_st).push(eff_sec);
     };
     if chk.ok == 0 || chk.has_ret == 0 then -1 else 0
   }

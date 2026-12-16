@@ -78,30 +78,46 @@ fn read_stripped(rel: &str) -> Result<String, Box<dyn Error>> {
         .join("\n"))
 }
 
-fn invoke_linear_positive(
+struct FreshLinearFixture {
+    ctx: RtContext,
+    arg: OwnedWord,
+}
+
+impl FreshLinearFixture {
+    fn new(n: usize) -> Self {
+        Self {
+            ctx: RtContext::new(DEFAULT_STACK_LIMIT),
+            arg: OwnedWord::int(n as i64),
+        }
+    }
+}
+
+// Returns `(val, fx)` so `RtContext::drop` executes OUTSIDE the `check_scaling_fresh` PMU window
+// and each sample starts with a cold `FlatSlab` (no cross-sample small-cap pooling distortion).
+fn invoke_linear_positive_fresh(
     jit: &JitModule,
     sym: SymId,
-    ctx: &mut RtContext,
-    arg: &OwnedWord,
-) -> u64 {
-    let refs = [arg];
-    let res = jit.call_by_name_owned(sym, ctx, &refs);
+    mut fx: FreshLinearFixture,
+) -> (u64, FreshLinearFixture) {
+    let refs = [&fx.arg];
+    let res = jit.call_by_name_owned(sym, &mut fx.ctx, &refs);
     assert!(res.is_ok(), "JIT linear bench call failed");
-    if let Ok(out) = res {
+    let out_val = if let Ok(out) = res {
         let val = out
-            .as_ref(&ctx.heap)
+            .as_ref(&fx.ctx.heap)
             .ok()
             .and_then(|w| w.as_word().as_int())
             .unwrap_or(-1);
         assert!(val > 0, "scaling driver returned non-positive result {val}");
-        let rel = ctx.heap.release(out);
+        let rel = fx.ctx.heap.release(out);
         assert!(rel.is_ok(), "heap release failed");
-        let live = ctx.heap.live_objects();
+        let live = fx.ctx.heap.live_objects();
         assert_eq!(live, 0, "heap leak during linear PMU scaling");
         black_box((val as u64) ^ live)
     } else {
         u64::MAX
-    }
+    };
+    (out_val, fx)
 }
 
 fn manifest_slot(key: i64, mask: i64) -> usize {
@@ -340,16 +356,15 @@ main() -> int = sp_bench_oracle_and_release(8);
 
     let verify_jit = CompiledUnitJit::compile_src("r9_sp_verify_scaling.zed", &verify_src)?;
     let oracle_jit = CompiledUnitJit::compile_src("r9_sp_oracle_rel_scaling.zed", &oracle_rel_src)?;
-    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
 
     // 1. Self-hosted TraceOrderCert + Tarjan SCC + RC conservation + @cryptosafe replay (`MustAllocate`).
     let sym_verify = verify_jit.sym("sp_bench_trace_and_checker")?;
-    let rep_verify = check_scaling(
+    let rep_verify = check_scaling_fresh(
         "r9_sp_trace_order_rc_cryptosafe_128_to_1024",
         128,
         3,
-        |n| OwnedWord::int(n as i64),
-        |arg| invoke_linear_positive(&verify_jit.jit, sym_verify, &mut ctx, arg),
+        FreshLinearFixture::new,
+        |fx| invoke_linear_positive_fresh(&verify_jit.jit, sym_verify, fx),
     )?;
     rep_verify.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
     assert_report(
@@ -361,12 +376,12 @@ main() -> int = sp_bench_oracle_and_release(8);
 
     // 2. Differential oracle trace comparison & release manifest BLAKE3-256 verification (`MustAllocate`).
     let sym_oracle = oracle_jit.sym("sp_bench_oracle_and_release")?;
-    let rep_oracle = check_scaling(
+    let rep_oracle = check_scaling_fresh(
         "r9_sp_oracle_trace_and_release_pkg_64_to_512",
         64,
         3,
-        |n| OwnedWord::int(n as i64),
-        |arg| invoke_linear_positive(&oracle_jit.jit, sym_oracle, &mut ctx, arg),
+        FreshLinearFixture::new,
+        |fx| invoke_linear_positive_fresh(&oracle_jit.jit, sym_oracle, fx),
     )?;
     rep_oracle.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
     assert_report(
@@ -427,6 +442,5 @@ main() -> int = sp_bench_oracle_and_release(8);
         ),
         "UnexpectedAllocation negative control did not fire"
     );
-    assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }

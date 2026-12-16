@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, PREFERRED_RATIO, ScalingReport,
-    WorkExpectation, black_box, check_scaling,
+    WorkExpectation, black_box, check_scaling, check_scaling_fresh,
 };
 use zed_codegen::{JitConfig, JitModule, OptLevel};
 use zed_driver::{CompileConfig, DiagFormat, SyntaxMode, compile_source_with_mode};
@@ -75,20 +75,6 @@ fn assert_linear(rep: &ScalingReport, bytes_exp: BytesExpectation) -> TestRes {
 }
 
 const A21_SCALING_DRIVER: &str = r#"
-mk_val_vec(n: int, col: int) -> Vec(int) {
-    init_v = if col == 0 || col == 4 then 1 else 0;
-    lp = loop i {
-        while i < n;
-        initial .out: Vec(int) = [init_v];
-        prev = if i == 0 then 0 else 2 * i - 1;
-        out' = if col == 0 { out.push(2).push(8) }
-            else if col == 1 { out.push(prev).push(prev) }
-            else if col == 4 { out.push(1).push(0) }
-            else { out.push(0).push(0) };
-    }.out;
-    if col == 0 then lp.push(10) else if col == 1 then lp.push(2 * n - 1) else lp.push(0)
-}
-
 mk_spill_vec(n: int, col: int) -> Vec(int) =
     loop i {
         while i < n;
@@ -118,7 +104,6 @@ main() -> int = 0;
 "#;
 
 struct BenchSyms {
-    mk_val: zed_intern::SymId,
     mk_spill: zed_intern::SymId,
     val: zed_intern::SymId,
     x64: zed_intern::SymId,
@@ -172,7 +157,6 @@ fn compile_scaling_jit() -> Result<(JitModule, BenchSyms), Box<dyn Error>> {
         },
     )?;
     let syms = BenchSyms {
-        mk_val: unit.interner.get("mk_val_vec").ok_or("sym")?,
         mk_spill: unit.interner.get("mk_spill_vec").ok_or("sym")?,
         val: unit.interner.get("run_crypto_validate").ok_or("sym")?,
         x64: unit.interner.get("run_x64_forced_spill").ok_or("sym")?,
@@ -180,6 +164,45 @@ fn compile_scaling_jit() -> Result<(JitModule, BenchSyms), Box<dyn Error>> {
         o1: unit.interner.get("bench_lz_o1_valid").ok_or("sym")?,
     };
     Ok((jit, syms))
+}
+
+fn make_val_ir_fixture_cold(n: usize) -> OwnedIrFixture {
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let len = 2 * n + 2;
+    let mut cols: [Vec<OwnedWord>; 5] = std::array::from_fn(|_| Vec::with_capacity(len));
+    for (c, col) in cols.iter_mut().enumerate() {
+        col.push(OwnedWord::int(if c == 0 || c == 4 { 1 } else { 0 }));
+        for i in 0..n {
+            let prev = if i == 0 { 0 } else { (2 * i - 1) as i64 };
+            let (v0, v1) = match c {
+                0 => (2, 8),
+                1 => (prev, prev),
+                4 => (1, 0),
+                _ => (0, 0),
+            };
+            col.push(OwnedWord::int(v0));
+            col.push(OwnedWord::int(v1));
+        }
+        let last = match c {
+            0 => 10,
+            1 => (2 * n - 1) as i64,
+            _ => 0,
+        };
+        col.push(OwnedWord::int(last));
+    }
+    let mut vecs: [Option<OwnedWord>; 5] = [None, None, None, None, None];
+    for (slot, col) in vecs.iter_mut().zip(&cols) {
+        let refs: Vec<&OwnedWord> = col.iter().collect();
+        *slot = ctx.heap.alloc_pvec_owned(&refs).ok();
+        assert!(slot.is_some(), "cold val fixture alloc_pvec_owned failed");
+    }
+    let live_baseline = ctx.heap.live_objects();
+    assert!(live_baseline > 0, "cold val fixture init failed");
+    OwnedIrFixture {
+        ctx,
+        vecs,
+        live_baseline,
+    }
 }
 
 fn make_ir_fixture(
@@ -268,23 +291,21 @@ fn check_negative_controls(r_val: &ScalingReport) -> TestRes {
 #[test]
 fn r9_a21_backend_validation_and_spill_reuse_pmu_scaling() -> TestRes {
     let (jit, syms) = compile_scaling_jit()?;
-    // Pre-allocate all 5-vector Low-ZIR fixtures strictly outside measured closures.
-    let mut val_s = make_ir_fixture(&jit, syms.mk_val, 64)?;
-    let mut val_l = make_ir_fixture(&jit, syms.mk_val, 512)?;
-    let r_val = check_scaling(
+    // Construct cold 5-vector Low-ZIR fixtures strictly outside measured closures so `FlatSlab`
+    // small-cap pooling does not distort the `64 -> 512` (`130 -> 1026` ops) bytes ratio; return
+    // `fx` so `OwnedIrFixture::drop` runs outside the PMU measurement window.
+    let r_val = check_scaling_fresh(
         "a21_lz_validate_crypto_64_to_512",
         64,
         8,
-        |n| n == 64,
-        |&is_small| {
-            let fx = if is_small { &mut val_s } else { &mut val_l };
-            let st = call_ir_i64(&jit, syms.val, fx);
+        make_val_ir_fixture_cold,
+        |mut fx| {
+            let st = call_ir_i64(&jit, syms.val, &mut fx);
             assert_eq!(st, 0);
-            black_box(st);
+            assert_eq!(fx.ctx.heap.live_objects(), fx.live_baseline);
+            (black_box(st), fx)
         },
     )?;
-    assert_eq!(val_s.ctx.heap.live_objects(), val_s.live_baseline);
-    assert_eq!(val_l.ctx.heap.live_objects(), val_l.live_baseline);
     assert_linear(&r_val, BytesExpectation::MustAllocate)?;
 
     let mut sp_s = make_ir_fixture(&jit, syms.mk_spill, 128)?;
