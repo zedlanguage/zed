@@ -71,7 +71,13 @@ nb_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
 nb_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
 
-nb_fill(n: int, v: int) -> [int] = for i in 0..<n { v };
+local nb_fill_cap(lim: int[0..=1048576], v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < lim;
+  out' = out.push(v);
+}.out;
+
+nb_fill(n: int, v: int) -> [int] = if n is int[0..=1048576] then nb_fill_cap(n, v) else for _ in 0..<n { v };
 
 nb_mix(a: int, b: int) -> int {
   m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
@@ -142,16 +148,15 @@ local nb_build_csr_kahn(g: NbGraph) -> ([int], [int], [int], [int]) {
     in_d' = nb_set(in_d, i, if a >= 0 { 1 } else { 0 } + if b >= 0 && b != a { 1 } else { 0 });
   };
   pref = loop i {
+    initial .off, .acc = (nb_fill(n + 1, 0), 0);
     while i < n;
-    initial .off = [0];
-    initial .acc = 0;
-    off' = off.push(acc + nb_get(degs.out_d, i, 0));
-    acc' = acc + nb_get(degs.out_d, i, 0);
+    na = acc + nb_get(degs.out_d, i, 0);
+    off' = nb_set(off, i + 1, na);
+    acc' = na;
   };
   dst = loop i {
+    initial cur, .dst = (pref.off, nb_fill(pref.acc, 0));
     while i < n;
-    initial cur = pref.off;
-    initial .dst = nb_fill(pref.acc, 0);
     a = nb_get(g.dep_a, i, -1);
     b = nb_get(g.dep_b, i, -1);
     d1 = if a >= 0 then nb_set(dst, nb_get(cur, a, 0), i) else dst;
@@ -160,34 +165,36 @@ local nb_build_csr_kahn(g: NbGraph) -> ([int], [int], [int], [int]) {
     cur' = if b >= 0 && b != a then nb_set(c1, b, nb_get(c1, b, 0) + 1) else c1;
   }.dst;
   seeds = loop i {
+    initial .q, .qlen = (nb_fill(n, 0), 0);
     while i < n;
-    initial .q: [int] = [];
-    q' = if nb_get(degs.in_d, i, 0) == 0 then q.push(i) else q;
-  }.q;
+    if nb_get(degs.in_d, i, 0) == 0 {
+      q' = nb_set(q, qlen, i);
+      qlen' = qlen + 1;
+    };
+  };
   kahn = loop head {
-    initial q = seeds;
-    initial in_d = degs.in_d;
-    initial .ord: [int] = [];
-    initial .rnk = nb_fill(n, -1);
-    while head < q.len;
+    initial .q, .qlen, in_d, .rnk = (seeds.q, seeds.qlen, degs.in_d, nb_fill(n, -1));
+    while head < qlen;
     u = nb_get(q, head, 0);
     step = loop {
-      initial ei = nb_get(pref.off, u, 0);
-      initial .q2 = q;
-      initial .ind2 = in_d;
+      initial ei, .q2, .ql2, .ind2 = (nb_get(pref.off, u, 0), q, qlen, in_d);
       while ei < nb_get(pref.off, u + 1, 0);
       w = nb_get(dst, ei, 0);
       rem = nb_get(ind2, w, 0) - 1;
       ind2' = nb_set(ind2, w, rem);
-      q2' = if rem == 0 then q2.push(w) else q2;
+      if rem == 0 {
+        q2' = nb_set(q2, ql2, w);
+        ql2' = ql2 + 1;
+      };
       ei' = ei + 1;
     };
     q' = step.q2;
+    qlen' = step.ql2;
     in_d' = step.ind2;
-    ord' = ord.push(u);
-    rnk' = nb_set(rnk, u, ord.len);
+    rnk' = nb_set(rnk, u, head);
   };
-  (pref.off, dst, kahn.ord, kahn.rnk)
+  ord = if kahn.qlen == n then kahn.q else for i in 0..<kahn.qlen { nb_get(kahn.q, i, 0) };
+  (pref.off, dst, ord, kahn.rnk)
 }
 
 /// Validates [g], builds forward CSR adjacency and Kahn topological order in O(V + E), and evaluates all
@@ -242,9 +249,7 @@ nb_eval_full(g: NbGraph) -> NbState {
 local nb_heap_push(rk: [int], id: [int], key: int, node: int) -> ([int], [int]) {
   r0 = rk.push(key);
   lp = loop {
-    initial pos = r0.len - 1;
-    initial .rr = r0;
-    initial .ii = id.push(node);
+    initial pos, .rr, .ii = (r0.len - 1, r0, id.push(node));
     while pos > 0;
     par = (pos - 1) div 2;
     pk = nb_get(rr, par, 0);
@@ -260,9 +265,7 @@ local nb_heap_push(rk: [int], id: [int], key: int, node: int) -> ([int], [int]) 
 local nb_heap_sift(rr0: [int], ii0: [int]) -> ([int], [int]) {
   sz = rr0.len;
   lp = loop {
-    initial pos = 0;
-    initial .rr = rr0;
-    initial .ii = ii0;
+    initial pos, .rr, .ii = (0, rr0, ii0);
     while pos * 2 + 1 < sz;
     l = pos * 2 + 1;
     best = if l + 1 < sz && nb_get(rr, l + 1, 0) < nb_get(rr, l, 0) then l + 1 else l;
@@ -282,10 +285,7 @@ local nb_push_children(st: NbState, u: int, gen: int, seen: [int], rk0: [int], i
   [int],
 ) {
   lp = loop {
-    initial ei = nb_get(st.fwd_off, u, 0);
-    initial .sg = seen;
-    initial .rk = rk0;
-    initial .id = id0;
+    initial ei, .sg, .rk, .id = (nb_get(st.fwd_off, u, 0), seen, rk0, id0);
     while ei < nb_get(st.fwd_off, u + 1, 0);
     w = nb_get(st.fwd_dst, ei, 0);
     fr = nb_get(sg, w, 0) != gen;
@@ -315,14 +315,11 @@ nb_eval_cell_edit(st: NbState, cell_id: int, new_const: int) -> NbEditOut = if !
     tot0 = bitXor(bitXor(st.total_digest, nb_total_term(cell_id, old_d0)), nb_total_term(cell_id, new_d0));
     (sg0, hrk0, hid0) = nb_push_children(st, cell_id, gen, nb_set(st.seen_gen, cell_id, gen), [], []);
     prop = loop {
-      initial .sg = sg0;
-      initial hrk = hrk0;
-      initial hid = hid0;
-      initial .vals = nb_set(st.out_vals, cell_id, new_const);
-      initial .digs = nb_set(st.out_digests, cell_id, new_d0);
-      initial .tot = tot0;
-      initial .recomp = 1;
-      initial .cuts = 0;
+      initial .sg, hrk, hid, .tot, .recomp, .cuts = (sg0, hrk0, hid0, tot0, 1, 0);
+      initial .vals, .digs = (
+        nb_set(st.out_vals, cell_id, new_const),
+        nb_set(st.out_digests, cell_id, new_d0),
+      );
       while hrk.len > 0;
       u = nb_get(hid, 0, 0);
       (rr1, lr1) = match hrk.pop() { #empty -> ([], 0), (rest, last) -> (rest, last) };
@@ -334,13 +331,9 @@ nb_eval_cell_edit(st: NbState, cell_id: int, new_const: int) -> NbEditOut = if !
       a = nb_get(g1.dep_a, u, -1);
       b = nb_get(g1.dep_b, u, -1);
       op = nb_get(g1.ops, u, 0);
-      vu = nb_eval_op(
-        op,
-        if a >= 0 then nb_get(vals, a, 0) else 0,
-        if b >= 0 then nb_get(vals, b, 0) else 0,
-        nb_get(g1.const_vals, u, 0),
-        nb_get(g1.scale_vals, u, 1),
-      );
+      va = if a >= 0 then nb_get(vals, a, 0) else 0;
+      vb = if b >= 0 then nb_get(vals, b, 0) else 0;
+      vu = nb_eval_op(op, va, vb, nb_get(g1.const_vals, u, 0), nb_get(g1.scale_vals, u, 1));
       old_du = nb_get(digs, u, 0);
       new_du = nb_cell_digest(u, op, nb_get(st.eff_strata, u, 0), vu);
       chg = vu != nb_get(vals, u, 0) || new_du != old_du;
@@ -401,27 +394,14 @@ nb_serialize_znb(st: NbState) -> Utf8String = if !st.ok {
     b = nb_get(st.graph.dep_b, i, -1);
     deps = if a >= 0 && b >= 0 && b != a { "[" ++ nb_int_str(a) ++ "," ++ nb_int_str(b) ++ "]" } else if a
       >= 0 { "[" ++ nb_int_str(a) ++ "]" } else if b >= 0 { "[" ++ nb_int_str(b) ++ "]" } else { "[]" };
-    row = "{\"id\":"
-      ++ nb_int_str(i)
-      ++ nb_jf("op", nb_get(st.graph.ops, i, 0))
-      ++ ",\"stratum\":\""
-      ++ nb_stratum_name(nb_get(st.eff_strata, i, 0))
-      ++ "\""
-      ++ nb_jf("val", nb_get(st.out_vals, i, 0))
-      ++ nb_jf("digest", nb_get(st.out_digests, i, 0))
-      ++ ",\"deps\":"
-      ++ deps
-      ++ "}";
-    out' = out ++ if i == 0 { "" } else { "," } ++ row;
+    p1 = "{\"id\":" ++ nb_int_str(i) ++ nb_jf("op", nb_get(st.graph.ops, i, 0));
+    p2 = ",\"stratum\":\"" ++ nb_stratum_name(nb_get(st.eff_strata, i, 0)) ++ "\"";
+    p3 = nb_jf("val", nb_get(st.out_vals, i, 0)) ++ nb_jf("digest", nb_get(st.out_digests, i, 0));
+    out' = out ++ if i == 0 { "" } else { "," } ++ p1 ++ p2 ++ p3 ++ ",\"deps\":" ++ deps ++ "}";
   }.out;
-  "{\"schema_version\":1,\"format\":\"znb\",\"ok\":true"
-    ++ nb_jf("cell_count", st.graph.n)
-    ++ nb_jf("notebook_digest", st.total_digest)
-    ++ nb_jf("eval_count", st.eval_count)
-    ++ nb_jf("cutoff_count", st.cutoff_count)
-    ++ ",\"cells\":["
-    ++ cells
-    ++ "]}"
+  hdr = "{\"schema_version\":1,\"format\":\"znb\",\"ok\":true" ++ nb_jf("cell_count", st.graph.n);
+  cnts = nb_jf("notebook_digest", st.total_digest) ++ nb_jf("eval_count", st.eval_count);
+  hdr ++ cnts ++ nb_jf("cutoff_count", st.cutoff_count) ++ ",\"cells\":[" ++ cells ++ "]}"
 };
 
 nb_byte(bs: Bytes, i: int) -> int[-1..=255] = bs.get(i) else #outOfBounds -> -1;
@@ -446,12 +426,7 @@ nb_validate_znb_bytes(bs: Bytes) -> NbZnbCheck = if bs.len < 20
   lp = loop i {
     while i < bs.len;
     initial .stack: [int] = [];
-    initial .in_str = false;
-    initial esc = false;
-    initial .bad = false;
-    initial saw_fmt = false;
-    initial .has_tag = false;
-    initial .objects = 0;
+    initial .in_str, esc, .bad, saw_fmt, .has_tag, .objects = (false, false, false, false, false, 0);
     b = nb_byte(bs, i);
     sr = if in_str { (stack, false) } else {
       match b {
@@ -484,9 +459,32 @@ nb_validate_znb_bytes(bs: Bytes) -> NbZnbCheck = if bs.len < 20
 // --- 4. Benchmark Builder for Linear Build & O(1) Early-Cutoff Scaling ---
 /// Constructs an [n]-cell chain behind a narrow-waist clamp at cell 1 so edits above the threshold trigger
 /// O(1) early cutoff across the remaining downstream affine cells.
+local nb_build_chain_cap(cnt: int[0..=1048576]) -> NbGraph {
+  lp = loop i {
+    initial .ops: [int] = [];
+    initial .dep_a: [int] = [];
+    initial .cv: [int] = [];
+    initial .bs: [int] = [];
+    while i < cnt;
+    ops' = ops.push(match i { 0 -> 0, 1 -> 3, _ -> 4 });
+    dep_a' = dep_a.push(i - 1);
+    cv' = cv.push(match i { 0 -> 100, 1 -> 50, _ -> i mod 7 + 1 });
+    bs' = bs.push(if i == 0 then 2 else 0);
+  };
+  NbGraph(
+    n: cnt,
+    ops: lp.ops,
+    dep_a: lp.dep_a,
+    dep_b: nb_fill_cap(cnt, -1),
+    const_vals: lp.cv,
+    scale_vals: nb_fill_cap(cnt, 1),
+    base_strata: lp.bs,
+  )
+}
+
 nb_build_narrow_waist_chain(n: int) -> NbGraph {
   cnt = max(n, 4);
-  NbGraph(
+  if cnt is int[0..=1048576] then nb_build_chain_cap(cnt) else NbGraph(
     n: cnt,
     ops: for i in 0..<cnt { match i { 0 -> 0, 1 -> 3, _ -> 4 } },
     dep_a: for i in 0..<cnt { i - 1 },

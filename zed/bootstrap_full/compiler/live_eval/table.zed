@@ -264,6 +264,40 @@ le_table_add(cap: LeLivePatchCap, m: LeZirModule, tier: int, t: LeLiveCodeTable)
   }
 }
 
+local le_table_swap_err(cap: LeLivePatchCap, tier: int, v_err: int, old: LeSlot) -> int = if v_err
+  != le_ok() { v_err } else if !cap.allow_table_mutation || tier == le_tier_native() && !cap.allow_native {
+  le_err_cap_denied()
+} else if !old.defined || old.tombstoned {
+  if old.tombstoned then le_err_fn_removed() else le_err_invalid_slot()
+} else { le_ok() };
+
+local le_swap_alpha_idx(
+  nslots: [LeSlot],
+  ak0: [int],
+  av0: [int],
+  amask: int,
+  alive: int,
+  atomb: int,
+  old_ah: int,
+  new_ah: int,
+  slot_id: int,
+) -> ([int], [int], int, int, int) {
+  del = if old_ah != new_ah && old_ah > 0 then le_alpha_delete_raw(ak0, av0, amask, old_ah, slot_id) else (
+    ak0,
+    av0,
+    false,
+  );
+  lv1 = if del[2] && alive > 0 then alive - 1 else alive;
+  tb1 = if del[2] then atomb + 1 else atomb;
+  if (lv1 + tb1 + 1) * 2 >= amask + 1 {
+    rb = le_rebuild_alpha_index(nslots);
+    (rb[0], rb[1], rb[2], rb[3], 0)
+  } else {
+    ins = le_alpha_insert_raw(del[0], del[1], amask, new_ah, slot_id);
+    (ins[0], ins[1], amask, lv1 + ins[2], tb1 + ins[3])
+  }
+}
+
 /// Executes `table swap` in the live-eval bytecode/ZIR interpreter and code table returning [LeTableOut].
 le_table_swap(
   cap: LeLivePatchCap,
@@ -272,28 +306,39 @@ le_table_swap(
   tier: int,
   t: LeLiveCodeTable,
 ) -> LeTableOut {
-  empty_h = LeHandle(slot_id: -1, page_id: 0, sig_hash: 0, alpha_hash: 0);
   v_err = le_verify_zir(cap.eval_cap, m);
   old = le_get_slot(t.slots, slot_id);
-  if v_err != le_ok() {
-    LeTableOut(ok: false, err: v_err, table: t, handle: empty_h, reclaimed: 0)
-  } else if !cap.allow_table_mutation || tier == le_tier_native() && !cap.allow_native {
-    LeTableOut(ok: false, err: le_err_cap_denied(), table: t, handle: empty_h, reclaimed: 0)
-  } else if !old.defined || old.tombstoned {
+  swap_err = le_table_swap_err(cap, tier, v_err, old);
+  if swap_err != le_ok() {
     LeTableOut(
       ok: false,
-      err: if old.tombstoned then le_err_fn_removed() else le_err_invalid_slot(),
+      err: swap_err,
       table: t,
-      handle: empty_h,
+      handle: LeHandle(slot_id: -1, page_id: 0, sig_hash: 0, alpha_hash: 0),
       reclaimed: 0,
     )
   } else {
-    next_ep = t.current_epoch + 1;
-    nret = if old.page_id > 0 then t.retired.push(
-      LeRetiredPage(page_id: old.page_id, retired_at: t.current_epoch),
-    ) else t.retired;
+    prof = t.profile;
+    jth = t.jit_threshold;
+    cur_ep = t.current_epoch;
+    npid = t.next_page_id;
+    ncomp = t.native_compiles;
+    recl = t.reclaimed_pages;
+    pins = t.pinned_epochs;
+    slots0 = t.slots;
+    ret0 = t.retired;
+    rhead = t.retired_head;
+    ak0 = t.alpha_keys;
+    av0 = t.alpha_vals;
+    amask = t.alpha_mask;
+    alive = t.alpha_live;
+    atomb = t.alpha_tomb;
+    next_ep = cur_ep + 1;
+    nret = if old.page_id > 0 then ret0.push(
+      LeRetiredPage(page_id: old.page_id, retired_at: cur_ep),
+    ) else ret0;
     is_nat = tier == le_tier_native();
-    pid = if is_nat then t.next_page_id else 0;
+    pid = if is_nat then npid else 0;
     upd = LeSlot(
       defined: true,
       tombstoned: false,
@@ -305,35 +350,25 @@ le_table_swap(
       call_count: old.call_count,
       zir: m,
     );
-    nslots = le_set_slot(t.slots, slot_id, upd);
-    del = if old.alpha_hash != m.alpha_hash && old.alpha_hash > 0 then le_alpha_delete_raw(
-      t.alpha_keys,
-      t.alpha_vals,
-      t.alpha_mask,
-      old.alpha_hash,
-      slot_id,
-    ) else (t.alpha_keys, t.alpha_vals, false);
-    lv1 = if del[2] && t.alpha_live > 0 then t.alpha_live - 1 else t.alpha_live;
-    tb1 = if del[2] then t.alpha_tomb + 1 else t.alpha_tomb;
-    idx = if (lv1 + tb1 + 1) * 2 >= t.alpha_mask + 1 {
-      rb = le_rebuild_alpha_index(nslots);
-      (rb[0], rb[1], rb[2], rb[3], 0)
-    } else {
-      ins = le_alpha_insert_raw(del[0], del[1], t.alpha_mask, m.alpha_hash, slot_id);
-      (ins[0], ins[1], t.alpha_mask, lv1 + ins[2], tb1 + ins[3])
-    };
-    t1 = t with {
-      current_epoch = next_ep,
-      next_page_id = if is_nat then t.next_page_id + 1 else t.next_page_id,
-      native_compiles = if is_nat then t.native_compiles + 1 else t.native_compiles,
-      slots = nslots,
-      retired = nret,
-      alpha_keys = idx[0],
-      alpha_vals = idx[1],
-      alpha_mask = idx[2],
-      alpha_live = idx[3],
-      alpha_tomb = idx[4],
-    };
+    nslots = le_set_slot(slots0, slot_id, upd);
+    idx = le_swap_alpha_idx(nslots, ak0, av0, amask, alive, atomb, old.alpha_hash, m.alpha_hash, slot_id);
+    t1 = LeLiveCodeTable(
+      profile: prof,
+      jit_threshold: jth,
+      current_epoch: next_ep,
+      next_page_id: if is_nat then npid + 1 else npid,
+      native_compiles: if is_nat then ncomp + 1 else ncomp,
+      reclaimed_pages: recl,
+      pinned_epochs: pins,
+      slots: nslots,
+      retired: nret,
+      retired_head: rhead,
+      alpha_keys: idx[0],
+      alpha_vals: idx[1],
+      alpha_mask: idx[2],
+      alpha_live: idx[3],
+      alpha_tomb: idx[4],
+    );
     drained = le_table_drain_retired(t1);
     h = LeHandle(slot_id:, page_id: pid, sig_hash: m.sig_hash, alpha_hash: m.alpha_hash);
     LeTableOut(ok: true, err: le_ok(), table: drained[0], handle: h, reclaimed: drained[1])

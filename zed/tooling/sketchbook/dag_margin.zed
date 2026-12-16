@@ -89,23 +89,27 @@ dagm_set_b(xs: [bool], i: int, v: bool) -> [bool] = if i < 0 || i >= xs.len { xs
   xs.set(i, v) else #outOfBounds -> xs
 };
 
-dagm_fill_i(n: int, v: int) -> [int] {
-  lp = loop i {
-    while i < n;
-    initial .out: [int] = [];
-    out' = out.push(v);
-  };
-  lp.out
-}
+local dagm_fill_i_cap(lim: int[0..=1048576], v: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < lim;
+  out' = out.push(v);
+}.out;
 
-dagm_fill_b(n: int, v: bool) -> [bool] {
-  lp = loop i {
-    while i < n;
-    initial .out: [bool] = [];
-    out' = out.push(v);
-  };
-  lp.out
-}
+dagm_fill_i(n: int, v: int) -> [int] = if n is int[0..=1048576] then dagm_fill_i_cap(
+  n,
+  v,
+) else for _ in 0..<n { v };
+
+local dagm_fill_b_cap(lim: int[0..=1048576], v: bool) -> [bool] = loop i {
+  initial .out: [bool] = [];
+  while i < lim;
+  out' = out.push(v);
+}.out;
+
+dagm_fill_b(n: int, v: bool) -> [bool] = if n is int[0..=1048576] then dagm_fill_b_cap(
+  n,
+  v,
+) else for _ in 0..<n { v };
 
 dagm_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
 
@@ -203,8 +207,8 @@ dagm_layout(inp: DagMarginInput) -> DagMarginLayout {
     pass = loop e {
       while e < m;
       initial .lane_end = dagm_fill_i(dagm_max_track_cap(), -1);
-      initial .e_lanes: [int] = [];
-      initial .e_kinds: [int] = [];
+      initial .e_lanes = dagm_fill_i(m, 0);
+      initial .e_kinds = dagm_fill_i(m, dagm_edge_data());
       initial .l_lane = dagm_fill_i(n, 0);
       initial .l_kind = dagm_fill_i(n, dagm_edge_data());
       initial .max_l = 0;
@@ -219,8 +223,8 @@ dagm_layout(inp: DagMarginInput) -> DagMarginLayout {
       prev_end = dagm_get_i(lane_end, lane, -1);
       next_end = if hi > prev_end then hi else prev_end;
       lane_end' = dagm_set_i(lane_end, lane, next_end);
-      e_lanes' = e_lanes.push(lane);
-      e_kinds' = e_kinds.push(eff_k);
+      e_lanes' = dagm_set_i(e_lanes, e, lane);
+      e_kinds' = dagm_set_i(e_kinds, e, eff_k);
       l_lane' = dagm_set_i(dagm_set_i(l_lane, u, lane), v, lane);
       l_kind' = dagm_set_i(dagm_set_i(l_kind, u, eff_k), v, eff_k);
       if lane + 1 > max_l {
@@ -450,24 +454,21 @@ dagm_render_json(lay: DagMarginLayout) -> Utf8String = if !lay.ok {
 };
 
 /// Linear O(V + E) benchmark helper building and laying out an n-line margin DAG.
-dagm_bench_layout_linear(n: int) -> int {
-  cnt = if n < 4 then 4 else n;
+local dagm_bench_run_cap(cnt: int[4..=1048576]) -> int {
   lines = loop i {
-    while i < cnt;
     initial .st: [int] = [];
     initial .dt: [bool] = [];
     initial .ct: [bool] = [];
-    initial .rg: [int] = [];
+    while i < cnt;
     st' = st.push(i mod 3);
     dt' = dt.push(i mod 5 == 0);
     ct' = ct.push(i mod 7 == 0);
-    rg' = rg.push(0);
   };
   edges = loop i {
-    while i < cnt - 1;
     initial .es: [int] = [];
     initial .ed: [int] = [];
     initial .ek: [int] = [];
+    while i < cnt - 1;
     es' = es.push(i);
     ed' = ed.push(i + 1);
     ek' = ek.push(if i mod 4 == 0 then dagm_edge_reactive() else dagm_edge_data());
@@ -478,11 +479,16 @@ dagm_bench_layout_linear(n: int) -> int {
       line_strata: lines.st,
       line_dirty: lines.dt,
       line_cutoff: lines.ct,
-      line_rank_group: lines.rg,
+      line_rank_group: dagm_fill_i_cap(cnt, 0),
       edge_src: edges.es,
       edge_dst: edges.ed,
       edge_kind: edges.ek,
     ),
   );
   if lay.ok then lay.num_lines * 10 + lay.max_lanes else -1
+}
+
+dagm_bench_layout_linear(n: int) -> int {
+  cnt = if n < 4 then 4 else n;
+  if cnt is int[4..=1048576] then dagm_bench_run_cap(cnt) else -1
 }
