@@ -219,4 +219,34 @@ fn c04_wavefront_elem_kind_mismatch_and_ex_emitters_fail_closed() {
         )
         .is_err()
     );
+    let isa2 = cranelift_native::builder()
+        .expect("native isa 2")
+        .finish(cranelift_codegen::settings::Flags::new(
+            cranelift_codegen::settings::builder(),
+        ))
+        .expect("finish isa 2");
+    let mut bad_rt_mod = cranelift_object::ObjectModule::new(
+        cranelift_object::ObjectBuilder::new(
+            isa2,
+            "wf_emit_bad_rt",
+            cranelift_module::default_libcall_names(),
+        )
+        .expect("obj builder 2"),
+    );
+    let empty_sig2 = bad_rt_mod.make_signature();
+    let _ = bad_rt_mod
+        .declare_function(
+            "zed_rt_wavefront_tiled_2d_run",
+            cranelift_module::Linkage::Import,
+            &empty_sig2,
+        )
+        .expect("dup rt");
+    assert!(
+        zed_codegen::wavefront_tiled::lower_wavefront_tiled_2d_into_module(
+            &mut bad_rt_mod,
+            None,
+            &default_plan("wf_dup_rt"),
+        )
+        .is_err()
+    );
 }
