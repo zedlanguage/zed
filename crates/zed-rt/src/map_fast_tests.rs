@@ -154,8 +154,14 @@ fn probe_index_propagates_comparison_error_without_leaking_or_duplicating() {
     ));
 
     // 3. `pmap_inc_or_insert` propagates `TagMismatch` instead of inserting a duplicate key.
+    #[expect(
+        unsafe_code,
+        reason = "test passes live FlatMap and key words owned by `heap`"
+    )]
+    // SAFETY: `fm` and `probe_key` are live objects allocated by `heap`.
+    let inc_res = unsafe { heap.pmap_inc_or_insert(fm, probe_key, 1) };
     assert!(matches!(
-        heap.pmap_inc_or_insert(fm, probe_key, 1),
+        inc_res,
         Err(RtError::TagMismatch {
             actual: ObjTag::Closure,
             ..
@@ -228,4 +234,91 @@ fn flat_map_kth_selection_matches_sorted_order_and_propagates_errors() {
     heap.dec_rc_inner(clo).unwrap();
     heap.dec_rc_inner(fm).unwrap();
     assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn pmap_inc_or_insert_owned_rejects_cross_heap_invalid_oom_and_preserves_cow_and_rc() {
+    use crate::owned::OwnedWord;
+
+    let mut h1 = RtHeap::new();
+    let mut h2 = RtHeap::new();
+
+    // 1. Cross-heap `map` is rejected cleanly without touching raw pointers or leaking.
+    let foreign_map = h2.alloc_flat_map_owned(&[]).unwrap();
+    let k_int = OwnedWord::int(7);
+    let err = h1
+        .pmap_inc_or_insert_owned(foreign_map, &k_int, 1)
+        .unwrap_err();
+    assert!(matches!(err.error, RtError::RefCount { .. }));
+    h2.release(err.owned).unwrap();
+    assert_eq!(h1.live_objects(), 0);
+    assert_eq!(h2.live_objects(), 0);
+
+    // 2. Cross-heap `key` is rejected cleanly and returns `map` unconsumed.
+    let m1 = h1.alloc_flat_map_owned(&[]).unwrap();
+    let foreign_key = h2
+        .alloc_rope_str_owned("a_long_foreign_heap_string_key_exceeding_14_bytes")
+        .unwrap();
+    let err = h1
+        .pmap_inc_or_insert_owned(m1, &foreign_key, 1)
+        .unwrap_err();
+    assert!(matches!(err.error, RtError::RefCount { .. }));
+    h1.release(err.owned).unwrap();
+    h2.release(foreign_key).unwrap();
+    assert_eq!(h1.live_objects(), 0);
+    assert_eq!(h2.live_objects(), 0);
+
+    // 3. Scalar non-map, non-map heap object (Tuple), and unhashable key (Closure).
+    let err = h1
+        .pmap_inc_or_insert_owned(OwnedWord::int(0), &k_int, 1)
+        .unwrap_err();
+    assert!(matches!(err.error, RtError::NotHeapPtr { .. }));
+    let tup = h1.alloc_tuple_owned(&[&k_int]).unwrap();
+    let err = h1.pmap_inc_or_insert_owned(tup, &k_int, 1).unwrap_err();
+    assert!(matches!(err.error, RtError::TagMismatch { .. }));
+    h1.release(err.owned).unwrap();
+
+    let m2 = h1.alloc_flat_map_owned(&[]).unwrap();
+    let clo = h1.alloc_closure_owned(0x1000, 1, &[]).unwrap();
+    let err = h1.pmap_inc_or_insert_owned(m2, &clo, 1).unwrap_err();
+    assert!(matches!(err.error, RtError::TagMismatch { .. }));
+    h1.release(err.owned).unwrap();
+    h1.release(clo).unwrap();
+
+    // 4. OOM rollback preserves `map` inside `ReleaseError` with zero leaks.
+    let m3 = h1.alloc_flat_map_owned(&[]).unwrap();
+    h1.max_live_bytes = Some(h1.stats().live_bytes);
+    let err = h1.pmap_inc_or_insert_owned(m3, &k_int, 1).unwrap_err();
+    assert!(matches!(err.error, RtError::OutOfMemory { .. }));
+    h1.max_live_bytes = None;
+
+    // 5. RC == 1 in-place reuse keeps the same allocation; RC > 1 CoW preserves snapshot.
+    let m4 = h1.pmap_inc_or_insert_owned(err.owned, &k_int, 5).unwrap();
+    let addr_before = m4.payload_bits();
+    let m5 = h1.pmap_inc_or_insert_owned(m4, &k_int, 3).unwrap();
+    assert_eq!(m5.payload_bits(), addr_before);
+    assert_eq!(
+        h1.pmap_get_inner(m5.as_raw_word(), k_int.as_raw_word())
+            .unwrap(),
+        Some(Word::int(8))
+    );
+
+    let snap = h1.retain_owned(&m5).unwrap();
+    let m6 = h1.pmap_inc_or_insert_owned(m5, &k_int, 10).unwrap();
+    assert_ne!(m6.payload_bits(), snap.payload_bits());
+    assert_eq!(
+        h1.pmap_get_inner(snap.as_raw_word(), k_int.as_raw_word())
+            .unwrap(),
+        Some(Word::int(8))
+    );
+    assert_eq!(
+        h1.pmap_get_inner(m6.as_raw_word(), k_int.as_raw_word())
+            .unwrap(),
+        Some(Word::int(18))
+    );
+
+    h1.release(snap).unwrap();
+    h1.release(m6).unwrap();
+    assert_eq!(h1.live_objects(), 0);
+    assert_eq!(h2.live_objects(), 0);
 }

@@ -321,16 +321,18 @@ main() -> int = 0;
     rep_rd.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     rep_rd.assert_bytes(BytesExpectation::ExpectZero)?;
 
-    // Probe C: O(1) in-place FlatMap `pmap_inc_or_insert` on rc == 1 tables (1_024 -> 8_192, ExpectZero).
+    // Probe C: O(1) in-place `pmap_inc_or_insert_owned` on rc == 1 FlatMaps (1_024 -> 8_192, ExpectZero).
     let mut rt_heap = zed_rt::RtHeap::new();
-    let mut rt_s = rt_heap.alloc_flat_map_empty()?;
+    let mut rt_s = rt_heap.alloc_flat_map_owned(&[])?;
     for i in 0..1_024i64 {
-        rt_s = rt_heap.pmap_inc_or_insert(rt_s, zed_rt::Word::int(i), 1)?;
+        rt_s = rt_heap.pmap_inc_or_insert_owned(rt_s, &OwnedWord::int(i), 1)?;
     }
-    let mut rt_l = rt_heap.alloc_flat_map_empty()?;
+    let mut rt_l = rt_heap.alloc_flat_map_owned(&[])?;
     for i in 0..8_192i64 {
-        rt_l = rt_heap.pmap_inc_or_insert(rt_l, zed_rt::Word::int(i), 1)?;
+        rt_l = rt_heap.pmap_inc_or_insert_owned(rt_l, &OwnedWord::int(i), 1)?;
     }
+    let mut rt_s = Some(rt_s);
+    let mut rt_l = Some(rt_l);
     let rep_upd = check_scaling(
         "o22_flatmap_o1_inc_inplace_expect_zero",
         1_024,
@@ -342,11 +344,14 @@ main() -> int = 0;
             } else {
                 (&mut rt_l, 8_191i64)
             };
+            let mut cur = slot.take().expect("map");
             for i in 0..4_096i64 {
-                let k = zed_rt::Word::int((i * 13 + 7) & mask);
-                *slot = rt_heap.pmap_inc_or_insert(*slot, k, 1).expect("inc");
+                let k = OwnedWord::int((i * 13 + 7) & mask);
+                cur = rt_heap.pmap_inc_or_insert_owned(cur, &k, 1).expect("inc");
             }
-            black_box(slot.payload_bits())
+            let bits = cur.payload_bits();
+            *slot = Some(cur);
+            black_box(bits)
         },
     )?;
     eprintln!(
@@ -361,6 +366,13 @@ main() -> int = 0;
     );
     rep_upd.assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })?;
     rep_upd.assert_bytes(BytesExpectation::ExpectZero)?;
+    if let Some(m) = rt_s {
+        rt_heap.release(m)?;
+    }
+    if let Some(m) = rt_l {
+        rt_heap.release(m)?;
+    }
+    assert_eq!(rt_heap.live_objects(), 0);
     ctx_o1.heap.release(tbl_s)?;
     ctx_o1.heap.release(tbl_l)?;
     assert_eq!(ctx_o1.heap.live_objects(), 0);

@@ -21,7 +21,7 @@ use zed_driver::{
     BuildConfig, CompileConfig, DiagFormat, MAX_STANDALONE_AOT_BYTES, MiddleEndLevel, OracleConfig,
     build_aot, compile_source_with_mode, verify_differential_with_mode,
 };
-use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, RtHeap, Word};
+use zed_rt::{DEFAULT_STACK_LIMIT, OwnedWord, RtContext, RtHeap};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -379,21 +379,26 @@ fn wave_o15c_scaling_1x_to_8x_expect_zero_and_must_allocate() -> TestRes {
         5,
         |n| {
             let mut h = RtHeap::new();
-            let mut m = h.alloc_flat_map_empty().expect("flat map");
+            let mut m = h.alloc_flat_map_owned(&[]).expect("flat map");
             for k in 0..32i64 {
-                m = h.pmap_inc_or_insert(m, Word::int(k), 1).expect("seed");
+                m = h
+                    .pmap_inc_or_insert_owned(m, &OwnedWord::int(k), 1)
+                    .expect("seed");
             }
-            RefCell::new((h, m, n))
+            RefCell::new((h, Some(m), n))
         },
         |cell| {
             let mut guard = cell.borrow_mut();
-            let (h, m, n) = &mut *guard;
+            let (h, m_slot, n) = &mut *guard;
+            let mut m = m_slot.take().expect("map");
             for i in 0..*n {
-                *m = h
-                    .pmap_inc_or_insert(*m, Word::int((i & 31) as i64), 1)
+                m = h
+                    .pmap_inc_or_insert_owned(m, &OwnedWord::int((i & 31) as i64), 1)
                     .expect("inc");
             }
-            black_box(m.payload_bits())
+            let bits = m.payload_bits();
+            *m_slot = Some(m);
+            black_box(bits)
         },
     )?;
     rep_zero.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
