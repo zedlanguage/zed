@@ -4,7 +4,7 @@ This guide provides crystal-clear, reproducible instructions for both everyday b
 
 1. **Build & self-verify `v0.0.1` from prebuilt 6-target native + WASI release binaries** (zero Rust toolchain required).
 2. **Cross-compile standalone programs across all 6 native OS/ISA targets + WASI** with zero external platform SDKs.
-3. **Run the 110-module pure-Zed selfhost verification and benchmark suites** (`PortCaps = []`).
+3. **Run the 146-module pure-Zed selfhost verification, benchmark, and parity suites** (`PortCaps = []`).
 4. **Bootstrap from scratch from the retired Rust genesis compiler (`rust-bootstrap-v0.1`)**, verifying the hermetic bit-identical `stage1 -> stage2 == stage3` fixpoint, Wheeler Diverse Double-Compiling (DDC) equivalence, and Lean 4 (`--trust=0`) proof-kernel soundness.
 
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
@@ -151,9 +151,9 @@ readelf -l build/cross/app-x86_64-linux   # verify zero RWX PT_LOAD & non-exec G
 
 ---
 
-## 3. Running the Pure-Zed Selfhost Verification & Benchmark Suites (110 Modules)
+## 3. Running the Pure-Zed Selfhost Verification, Benchmark & Parity Suites (146 Modules)
 
-Zed ships a **15-part, 95-module pure-Zed verification suite** plus a **15-module selfhost benchmark suite** (110 modules total, `PortCaps = []`, zero Rust test harness) that every release artifact executes natively before publication:
+Zed ships a **15-part, 95-module pure-Zed verification suite**, a **15-module selfhost benchmark suite**, an **11-module gap-closure suite**, and a **25-module pre-retirement parity suite** (**146 modules total**, `PortCaps = []`, zero Rust test harness) executed natively by the zero-GC exact Perceus RC self-hosted compiler (`146 MB` peak RSS) before publication:
 
 | Suite Directory | Modules | Focus Areas |
 | --- | ---: | --- |
@@ -173,8 +173,10 @@ Zed ships a **15-part, 95-module pure-Zed verification suite** plus a **15-modul
 | `zed/tests/selfhost_suite_part14/` | 6 | `FlatF64`/`Bytes` fast paths & `Theta` loop-builder preallocation, small-helper inlining & scalar tuple/record returns, algebraic/bitwise e-graph rule replay, arch/PE selfhost closure |
 | `zed/tests/selfhost_suite_part15/` | 7 | LSP JSON-RPC/hover/completion, `CanonFmt` & ZedDoc parity, agent query/edit & dirty-cone, package manifest & capability lattice, diagnostic spans & error recovery, design/wiki nomenclature audit, and cross-function stateful fusion parity |
 | `zed/tests/selfhost_bench_suite/` | 15 | Scaling & performance benchmarks (`b01`–`b08`, `b10`–`b15`, `zedc bench --dot-assign --size 64`) plus `b09_negative_controls.zed` |
+| `zed/tests/pure_zed_gap_closure/` | 11 | Pure-Zed selfhost CLI, runtime, and backend gap-closure tests (`t01`–`t11`, `PortCaps = []`) |
+| `zed/tests/pure_zed_pre_retire_parity/` | 25 | Pre-retirement Rust-vs-pure-Zed compiler parity and regression suites |
 
-Run all 110 pure-Zed verification and benchmark modules with strict warning denial and zero test caching:
+Run all 146 pure-Zed verification, benchmark, and parity modules with strict warning denial and zero test caching:
 
 ```bash
 ZEDC=./zedc-x86_64-linux
@@ -195,7 +197,9 @@ for dir in \
   zed/tests/selfhost_suite_part13 \
   zed/tests/selfhost_suite_part14 \
   zed/tests/selfhost_suite_part15 \
-  zed/tests/selfhost_bench_suite; do
+  zed/tests/selfhost_bench_suite \
+  zed/tests/pure_zed_gap_closure \
+  zed/tests/pure_zed_pre_retire_parity; do
   matched=0
   for suite in "$dir"/*.zed; do
     [ -f "$suite" ] || continue
