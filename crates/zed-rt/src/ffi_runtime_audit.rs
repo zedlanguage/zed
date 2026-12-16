@@ -97,20 +97,34 @@ fn audit_elf64_sections(bytes: &[u8]) -> bool {
         return false;
     }
     let strtab = if shstrndx < shnum {
-        let base = shoff.saturating_add(shstrndx.saturating_mul(shentsize));
+        let Some(base) = shstrndx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))
+        else {
+            return false;
+        };
         (
-            read_u64(bytes, base + 24).unwrap_or(0) as usize,
-            read_u64(bytes, base + 32).unwrap_or(0) as usize,
+            base.checked_add(24)
+                .and_then(|o| read_u64(bytes, o))
+                .unwrap_or(0) as usize,
+            base.checked_add(32)
+                .and_then(|o| read_u64(bytes, o))
+                .unwrap_or(0) as usize,
         )
     } else {
         (0, 0)
     };
     for idx in 0..shnum {
-        let base = shoff.saturating_add(idx.saturating_mul(shentsize));
+        let Some(base) = idx
+            .checked_mul(shentsize)
+            .and_then(|o| shoff.checked_add(o))
+        else {
+            return false;
+        };
         let (Some(name_off), Some(sh_type), Some(sh_size)) = (
             read_u32(bytes, base),
-            read_u32(bytes, base + 4),
-            read_u64(bytes, base + 32),
+            base.checked_add(4).and_then(|o| read_u32(bytes, o)),
+            base.checked_add(32).and_then(|o| read_u64(bytes, o)),
         ) else {
             return false;
         };
@@ -137,11 +151,19 @@ fn audit_elf64_dynamic(bytes: &[u8]) -> bool {
     let phoff = read_u64(bytes, 32).unwrap_or(0) as usize;
     let phentsize = usize::from(read_u16(bytes, 54).unwrap_or(0));
     let phnum = usize::from(read_u16(bytes, 56).unwrap_or(0));
-    if phoff == 0 || phnum == 0 || phentsize < 56 {
+    if phoff == 0 || phnum == 0 {
         return true;
     }
+    if phentsize < 56 {
+        return false;
+    }
     for idx in 0..phnum {
-        let base = phoff.saturating_add(idx.saturating_mul(phentsize));
+        let Some(base) = idx
+            .checked_mul(phentsize)
+            .and_then(|o| phoff.checked_add(o))
+        else {
+            return false;
+        };
         let Some(p_type) = read_u32(bytes, base) else {
             return false;
         };
@@ -149,12 +171,18 @@ fn audit_elf64_dynamic(bytes: &[u8]) -> bool {
             continue;
         }
         let (Some(off), Some(filesz)) = (
-            read_u64(bytes, base + 8).map(|v| v as usize),
-            read_u64(bytes, base + 32).map(|v| v as usize),
+            base.checked_add(8)
+                .and_then(|o| read_u64(bytes, o))
+                .and_then(|v| usize::try_from(v).ok()),
+            base.checked_add(32)
+                .and_then(|o| read_u64(bytes, o))
+                .and_then(|v| usize::try_from(v).ok()),
         ) else {
             return false;
         };
-        let end = off.saturating_add(filesz).min(bytes.len());
+        let Some(end) = off.checked_add(filesz).filter(|&e| e <= bytes.len()) else {
+            return false;
+        };
         let mut pos = off;
         while pos + 16 <= end {
             let tag = read_u64(bytes, pos).unwrap_or(0) as i64;

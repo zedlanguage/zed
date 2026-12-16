@@ -194,7 +194,26 @@ pub fn encode_frame_into(
             atom: FailureAtom::Lost,
         });
     }
-    let total = IPC_FRAME_HEADER_BYTES + frame.handles.len() * 8 + frame.payload.len();
+    let Ok(payload_u32) = u32::try_from(frame.payload.len()) else {
+        return Err(IsolateFailure::ResourceLimit {
+            kind: "max_payload_bytes",
+            detail: format!("payload length {} exceeds u32::MAX", frame.payload.len()),
+            atom: FailureAtom::Lost,
+        });
+    };
+    let Some(total) = frame
+        .handles
+        .len()
+        .checked_mul(8)
+        .and_then(|h| h.checked_add(IPC_FRAME_HEADER_BYTES))
+        .and_then(|b| b.checked_add(frame.payload.len()))
+    else {
+        return Err(IsolateFailure::ResourceLimit {
+            kind: "max_payload_bytes",
+            detail: "IPC frame total size overflow".to_owned(),
+            atom: FailureAtom::Lost,
+        });
+    };
     out.clear();
     out.reserve(total);
     out.extend_from_slice(&IPC_FRAME_MAGIC);
@@ -204,7 +223,7 @@ pub fn encode_frame_into(
     out.extend_from_slice(&frame.seq.to_le_bytes());
     out.extend_from_slice(&frame.opcode.to_le_bytes());
     out.extend_from_slice(&(frame.handles.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(frame.payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&payload_u32.to_le_bytes());
     let digest_pos = out.len();
     out.extend_from_slice(&[0u8; 32]);
     for h in &frame.handles {

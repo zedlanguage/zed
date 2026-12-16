@@ -272,23 +272,23 @@ pub(crate) fn execute_ffi_call_direct(
     let Some(raw_args) = marshal_words_to_raw(rt, &desc, args) else {
         return lost;
     };
-    let sym_ptr = {
+    let ret_bits = {
         let ffi = rt.ffi_mut();
         if !validate_and_consume_handle_params(ffi, &desc, &raw_args) {
             return lost;
         }
-        match ffi
+        let Some(sym) = ffi
             .ensure_lib(&desc.library)
             .and_then(|h| h.symbol(&desc.symbol))
-        {
-            Some(p) => p,
-            None => return lost,
-        }
-    };
-    let Some(ret_bits) =
-        invoke_c_symbol_isolated_fp(sym_ptr, &desc.param_prims, &raw_args, desc.ret_prim)
-    else {
-        return lost;
+        else {
+            return lost;
+        };
+        let Some(bits) =
+            invoke_c_symbol_isolated_fp(sym, &desc.param_prims, &raw_args, desc.ret_prim)
+        else {
+            return lost;
+        };
+        bits
     };
     marshal_raw_to_word_inner(rt, &desc, ret_bits, None)
 }

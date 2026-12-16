@@ -146,6 +146,12 @@ pub(super) fn write_all_raw(fd: RawFd, bytes: &[u8]) -> io::Result<()> {
                 )
             })
         })?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "zero-byte memfd write",
+            ));
+        }
         pos += n;
     }
     Ok(())
@@ -410,6 +416,12 @@ fn decode_wait_status(wstatus: c_int) -> WaitTermination {
 
 /// Calls `waitpid` (blocking or `WNOHANG`), retrying on `EINTR`.
 pub(super) fn wait_pid_status(pid: i32, blocking: bool) -> io::Result<Option<WaitTermination>> {
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid child pid",
+        ));
+    }
     let opts = if blocking { 0 } else { WNOHANG };
     let mut wstatus: c_int = 0;
     let rc = retry_on_eintr(|| {

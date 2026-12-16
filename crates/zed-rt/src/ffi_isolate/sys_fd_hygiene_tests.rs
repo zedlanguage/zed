@@ -157,3 +157,63 @@ fn fd_hygiene_close_range_proc_fallback_and_live_pre_exec() -> Result<(), Box<dy
     assert_ne!(get_fd_flags(raw1) & FD_CLOEXEC, 0);
     Ok(())
 }
+
+#[test]
+fn sys_linux_wait_pid_guard_and_deadline_edges() -> io::Result<()> {
+    use super::sys_linux::{
+        NonblockStep, apply_nonblock_step, check_rc_bool, check_rc_unit, kill_pgroup, pgroup_alive,
+        read_exact_timeout, set_fd_nonblocking, wait_pid_status, write_all_raw, write_all_timeout,
+    };
+
+    assert!(check_rc_unit(-1).is_err());
+    assert!(check_rc_bool(-1).is_err());
+    assert!(write_all_raw(-1, b"x").is_err());
+    kill_pgroup(0);
+    kill_pgroup(i32::MAX);
+    assert!(!pgroup_alive(0));
+    assert!(!pgroup_alive(i32::MAX));
+
+    let mut idx = 0usize;
+    assert!(apply_nonblock_step(Ok(0), &mut idx, true).is_err());
+    assert!(matches!(
+        apply_nonblock_step(
+            Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            &mut idx,
+            false
+        )?,
+        NonblockStep::Continue
+    ));
+    assert!(apply_nonblock_step(Err(io::Error::other("io")), &mut idx, false).is_err());
+
+    let err0 = wait_pid_status(0, false).expect_err("pid 0 must fail closed");
+    assert_eq!(err0.kind(), io::ErrorKind::InvalidInput);
+    let err_neg = wait_pid_status(-42, true).expect_err("negative pid must fail closed");
+    assert_eq!(err_neg.kind(), io::ErrorKind::InvalidInput);
+    assert!(wait_pid_status(i32::MAX, false).is_err());
+
+    let (r, w) = create_cloexec_pipe()?;
+    set_fd_nonblocking(r.as_raw_fd())?;
+    set_fd_nonblocking(w.as_raw_fd())?;
+
+    let mut dst = [0u8; 4];
+    let err_to =
+        read_exact_timeout(r.as_raw_fd(), &mut dst, 1).expect_err("expired deadline must time out");
+    assert_eq!(err_to.kind(), io::ErrorKind::TimedOut);
+    assert!(set_fd_nonblocking(-1).is_err());
+    let soon = crate::port_cap::read_linux_monotonic_ns()
+        .unwrap_or(0)
+        .saturating_add(5_000_000);
+    let err_poll_to = read_exact_timeout(r.as_raw_fd(), &mut dst, soon)
+        .expect_err("short future deadline must time out in poll");
+    assert_eq!(err_poll_to.kind(), io::ErrorKind::TimedOut);
+
+    write_all_timeout(w.as_raw_fd(), b"ping", u64::MAX)?;
+    assert!(read_exact_timeout(r.as_raw_fd(), &mut dst, u64::MAX)?);
+    assert_eq!(&dst, b"ping");
+
+    drop(r);
+    let err_bp =
+        write_all_timeout(w.as_raw_fd(), b"x", u64::MAX).expect_err("closed read end must fail");
+    assert_eq!(err_bp.kind(), io::ErrorKind::BrokenPipe);
+    Ok(())
+}
