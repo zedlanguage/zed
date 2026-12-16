@@ -3,7 +3,7 @@
 //! narrowing, and compile-time constant-map per-key value tracking.
 
 use zed_hash::FastHashMap;
-use zed_intern::SymId;
+use zed_intern::{Interner, SymId};
 use zed_num::Int;
 use zed_resolve::{DefId, Resolution, ResolvedUnit};
 use zed_syntax::ast::{AstArena, BinOp, DisplayExpr, Expr, ExprId};
@@ -23,7 +23,7 @@ pub(crate) enum ConstMapKey {
     Bool(bool),
     Int(Int),
     Atom(SymId),
-    Str(SymId),
+    Str(String),
     Tuple(Vec<ConstMapKey>),
 }
 
@@ -130,6 +130,7 @@ pub(crate) fn is_exact_singleton_type(arena: &TypeArena, ty: TypeId) -> bool {
 pub(crate) fn extract_const_map_key(
     arena: &TypeArena,
     ast: &AstArena,
+    interner: &Interner,
     expr_id: Option<ExprId>,
     ty: TypeId,
 ) -> Option<ConstMapKey> {
@@ -154,13 +155,12 @@ pub(crate) fn extract_const_map_key(
                 None
             }
         }
-        Some(TypeNode::Utf8String) => {
-            let eid = unwrapped?;
-            match ast.expr(eid) {
-                Some(Expr::String(sym)) => Some(ConstMapKey::Str(*sym)),
-                _ => None,
+        Some(TypeNode::Utf8String) => match ast.expr(unwrapped?) {
+            Some(Expr::String(sym)) => {
+                crate::lit::unescape_string_lit(interner.resolve(*sym)?).map(ConstMapKey::Str)
             }
-        }
+            _ => None,
+        },
         Some(TypeNode::Tuple(elem_tys)) => {
             let ast_elems = unwrapped.and_then(|eid| match ast.expr(eid) {
                 Some(Expr::Tuple(es)) if es.len() == elem_tys.len() => Some(es.as_slice()),
@@ -169,7 +169,7 @@ pub(crate) fn extract_const_map_key(
             let mut out = Vec::with_capacity(elem_tys.len());
             for (i, &et) in elem_tys.iter().enumerate() {
                 let sub_expr = ast_elems.and_then(|es| es.get(i).copied());
-                out.push(extract_const_map_key(arena, ast, sub_expr, et)?);
+                out.push(extract_const_map_key(arena, ast, interner, sub_expr, et)?);
             }
             Some(ConstMapKey::Tuple(out))
         }
@@ -182,6 +182,7 @@ pub(crate) fn extract_const_map_key(
 pub(crate) fn synthesize_map_literal(
     env: &mut TypeEnv,
     ast: &AstArena,
+    interner: &Interner,
     id: ExprId,
     keys: &[TypeId],
     vals: &[TypeId],
@@ -204,7 +205,7 @@ pub(crate) fn synthesize_map_literal(
     let mut all_const = true;
     for (i, (&kt, &vt)) in keys.iter().zip(vals.iter()).enumerate() {
         let k_expr = key_exprs.and_then(|es| es.get(i).map(|&(k, _)| k));
-        if let Some(ck) = extract_const_map_key(&env.arena, ast, k_expr, kt) {
+        if let Some(ck) = extract_const_map_key(&env.arena, ast, interner, k_expr, kt) {
             const_entries.insert(ck, vt);
         } else {
             all_const = false;
@@ -228,6 +229,7 @@ pub(crate) fn synthesize_map_literal(
 pub(crate) fn synthesize_map_ctor(
     env: &mut TypeEnv,
     ast: &AstArena,
+    interner: &Interner,
     call_id: ExprId,
     keys: &[TypeId],
     vals: &[TypeId],
@@ -258,7 +260,7 @@ pub(crate) fn synthesize_map_ctor(
                     Some(Expr::Tuple(pair)) if pair.len() == 2 => Some(pair[0]),
                     _ => None,
                 });
-            if let Some(ck) = extract_const_map_key(&env.arena, ast, k_expr, kt) {
+            if let Some(ck) = extract_const_map_key(&env.arena, ast, interner, k_expr, kt) {
                 const_entries.insert(ck, vt);
             } else {
                 all_const = false;
@@ -298,12 +300,10 @@ pub(crate) fn apply_map_set_guarantee(
     };
     let next_k = env.arena.union([perm, k_ty]);
     let next_v = env.arena.union([val, v_ty]);
-    if let Some((recv_expr, key_expr)) = method_call_recv_and_arg0(ast, call_id)
-        && let Some(mut info) = env
-            .const_maps
-            .lookup_expr(recv_expr, ast, resolved)
-            .cloned()
-        && let Some(ck) = extract_const_map_key(&env.arena, ast, Some(key_expr), k_ty)
+    let interner = inputs.interner;
+    if let Some((re, ke)) = method_call_recv_and_arg0(ast, call_id)
+        && let Some(mut info) = env.const_maps.lookup_expr(re, ast, resolved).cloned()
+        && let Some(ck) = extract_const_map_key(&env.arena, ast, interner, Some(ke), k_ty)
     {
         info.entries.insert(ck, v_ty);
         env.const_maps.exprs.insert(call_id, info);
@@ -327,12 +327,10 @@ pub(crate) fn apply_map_remove_guarantee(
     } else {
         perm
     };
-    if let Some((recv_expr, key_expr)) = method_call_recv_and_arg0(ast, call_id)
-        && let Some(mut info) = env
-            .const_maps
-            .lookup_expr(recv_expr, ast, resolved)
-            .cloned()
-        && let Some(ck) = extract_const_map_key(&env.arena, ast, Some(key_expr), k_ty)
+    let interner = inputs.interner;
+    if let Some((re, ke)) = method_call_recv_and_arg0(ast, call_id)
+        && let Some(mut info) = env.const_maps.lookup_expr(re, ast, resolved).cloned()
+        && let Some(ck) = extract_const_map_key(&env.arena, ast, interner, Some(ke), k_ty)
     {
         info.entries.remove(&ck);
         env.const_maps.exprs.insert(call_id, info);
@@ -345,19 +343,19 @@ pub(crate) fn apply_map_remove_guarantee(
 /// rather than `0 | 1 | 2`).
 pub(crate) fn try_lookup_const_map(
     env: &TypeEnv,
-    ast: &AstArena,
-    resolved: &ResolvedUnit,
+    inputs: &crate::infer::CheckInputs<'_>,
     recv_expr: ExprId,
     key_expr: Option<ExprId>,
     key_ty: TypeId,
 ) -> Option<LookupOutcome> {
+    let (ast, resolved) = (inputs.ast, inputs.resolved);
     if let Some(def_id) = resolve_single_var(ast, resolved, recv_expr)
         && env.narrowed.contains_key(def_id)
     {
         return None;
     }
     let info = env.const_maps.lookup_expr(recv_expr, ast, resolved)?;
-    let ck = extract_const_map_key(&env.arena, ast, key_expr, key_ty)?;
+    let ck = extract_const_map_key(&env.arena, ast, inputs.interner, key_expr, key_ty)?;
     if let Some(&val_ty) = info.entries.get(&ck) {
         return Some(LookupOutcome::Total(val_ty));
     }
@@ -489,8 +487,7 @@ pub(crate) fn lookup_map_get(
     key_ty: TypeId,
 ) -> LookupOutcome {
     if let Some((re, ke)) = method_call_recv_and_arg0(inputs.ast, call_id)
-        && let Some(out) =
-            try_lookup_const_map(env, inputs.ast, inputs.resolved, re, Some(ke), key_ty)
+        && let Some(out) = try_lookup_const_map(env, inputs, re, Some(ke), key_ty)
     {
         return out;
     }

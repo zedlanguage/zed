@@ -24,6 +24,7 @@ pub(super) fn check_local_callable_defaults(
     params: &[Param],
     param_tys: &[TypeId],
     this_ty: Option<TypeId>,
+    param_offset: usize,
 ) {
     let mark = env.begin_tx();
     let def_ctx = FnContext {
@@ -31,8 +32,11 @@ pub(super) fn check_local_callable_defaults(
         ..FnContext::default()
     };
     for (i, (p, &pty)) in params.iter().zip(param_tys).enumerate() {
+        let slot = i + param_offset;
         if let Some(def_expr) = p.default {
-            crate::arrow_names::sites::set_expected_param_default_shape(env, def_id, i, def_expr);
+            crate::arrow_names::sites::set_expected_param_default_shape(
+                env, def_id, slot, def_expr,
+            );
             let dty = check_expr_iter(env, inputs, def_expr, CheckMode::Check(pty), def_ctx);
             let dspan = inputs.ast.expr_span(def_expr).unwrap_or(p.span);
             let ann_sp = p.ty.and_then(|t| inputs.ast.type_span(t));
@@ -51,14 +55,14 @@ pub(super) fn check_local_callable_defaults(
                 },
             );
             crate::arrow_names::sites::check_param_default_shape(
-                env, inputs, def_id, i, def_expr, dspan, ann_sp,
+                env, inputs, def_id, slot, def_expr, dspan, ann_sp,
             );
         }
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
-            crate::where_refine::bind_param_refinement(env, def_id, i, pdef);
-            crate::arrow_names::sites::bind_param_shape(env, def_id, i, pdef);
+            crate::where_refine::bind_param_refinement(env, def_id, slot, pdef);
+            crate::arrow_names::sites::bind_param_shape(env, def_id, slot, pdef);
         }
     }
     env.rollback_branch_narrowings(mark);

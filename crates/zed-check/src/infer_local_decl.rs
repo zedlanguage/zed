@@ -267,12 +267,12 @@ fn schedule_local_callable(
     };
     let def_id = inputs.resolved.decl_def(inp.decl_id);
     if let Some(d) = def_id {
+        let off = usize::from(inp.is_method);
         if let Some(sig) = env.fn_sigs.get(&d) {
-            for (ty, p) in param_tys.iter_mut().zip(&sig.params) {
+            for (ty, p) in param_tys.iter_mut().zip(sig.params.iter().skip(off)) {
                 *ty = p.ty;
             }
         }
-        let off = usize::from(inp.is_method);
         crate::where_refine::record_callable_refinements(env, d, inp.params, off, inp.ret_ty_ast);
         crate::arrow_names::sites::record_callable_shapes(env, d, inp.params, off, inp.ret_ty_ast);
         if !env.def_types.contains_key(d) {
@@ -303,6 +303,7 @@ fn schedule_local_callable(
         ret_hole_ast,
         body: inp.body,
         this_ty: inp.this_ty,
+        is_method: inp.is_method,
         decl_span: inp.decl_span,
         annots: inp.annots,
         proofs: inputs.ast.decl_proofs(inp.decl_id).to_vec(),
@@ -314,6 +315,7 @@ fn schedule_local_callable(
         inp.params,
         &param_tys,
         inp.this_ty,
+        usize::from(inp.is_method),
     );
 }
 
@@ -325,12 +327,13 @@ fn enter_local_fn_body(
     work: &mut Vec<Step>,
 ) {
     let mark = env.begin_tx();
+    let off = usize::from(spec.is_method);
     for (i, (p, &pty)) in spec.params.iter().zip(&spec.param_tys).enumerate() {
         if let Some(pdef) = env.binder_def(p.name, p.span) {
             env.set_def_type(pdef, pty);
             env.bind_scope_sym(p.name, pdef);
-            crate::where_refine::bind_param_refinement(env, spec.def_id, i, pdef);
-            crate::arrow_names::sites::bind_param_shape(env, spec.def_id, i, pdef);
+            crate::where_refine::bind_param_refinement(env, spec.def_id, i + off, pdef);
+            crate::arrow_names::sites::bind_param_shape(env, spec.def_id, i + off, pdef);
         }
     }
     let fn_ctx = FnContext {

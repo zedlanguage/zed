@@ -242,8 +242,12 @@ local check_foldl_method(
               push_bad_op(env3, interner, r0.span, "foldl", [r0.ty, p0], msg)
             } else { env3 };
             (eb, a1) = check_cb_elem_param(ea, interner, "foldl", shape.val_ty, p1, r1.span, atoms0);
-            u = ty_union(eb.arena, [r0.ty, sig[1]]);
-            (eb with { arena = u.arena }, a1, u.id)
+            ec = if sig[1].raw != eb.arena.never.raw && !sub_ok(eb.arena, sig[1], p0) {
+              msg = "`foldl` step return type does not match accumulator parameter type";
+              push_bad_op(eb, interner, r1.span, "foldl", [sig[1], p0], msg)
+            } else { eb };
+            u = ty_union(ec.arena, [r0.ty, sig[1]]);
+            (ec with { arena = u.arena }, a1, u.id)
           },
         };
         a_fin = push_non_never(atoms1, atoms_r, env4.arena.never);

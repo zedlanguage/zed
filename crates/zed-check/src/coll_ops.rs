@@ -287,14 +287,7 @@ pub(crate) fn check_index_op(
     let const_outcome = if cop == CollectionOp::MapGet
         && let Some(zed_syntax::ast::Expr::Index { receiver, index }) = inputs.ast.expr(id)
     {
-        map_guarantee::try_lookup_const_map(
-            env,
-            inputs.ast,
-            inputs.resolved,
-            *receiver,
-            Some(*index),
-            key_ty,
-        )
+        map_guarantee::try_lookup_const_map(env, inputs, *receiver, Some(*index), key_ty)
     } else {
         None
     };

@@ -92,6 +92,7 @@ fn check_map_ctor(
     let map_ty = super::map_guarantee::synthesize_map_ctor(
         env,
         ast,
+        interner,
         call_id,
         &keys,
         &vals,

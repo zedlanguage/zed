@@ -52,6 +52,7 @@ pub(crate) struct LocalFnBodySpec {
     pub(crate) ret_hole_ast: Option<zed_syntax::ast::TypeId>,
     pub(crate) body: ExprId,
     pub(crate) this_ty: Option<TypeId>,
+    pub(crate) is_method: bool,
     pub(crate) decl_span: Span,
     pub(crate) annots: Vec<Annot>,
     pub(crate) proofs: Vec<ExprId>,

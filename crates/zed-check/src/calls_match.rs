@@ -87,17 +87,25 @@ pub(crate) fn resolve_indirect_call(
 }
 
 pub(crate) fn collect_arrow_arms(arena: &TypeArena, ty: TypeId) -> Vec<(Vec<TypeId>, TypeId)> {
-    match arena.get(crate::rec::peel_mu_head(arena, ty)) {
-        Some(TypeNode::Fn { params, ret }) => vec![(params.to_vec(), *ret)],
-        Some(TypeNode::Inter(items)) => items
-            .iter()
-            .filter_map(|&id| match arena.get(crate::rec::peel_mu_head(arena, id)) {
-                Some(TypeNode::Fn { params, ret }) => Some((params.to_vec(), *ret)),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+    let mut stack = vec![ty];
+    let mut visited = zed_hash::FastHashSet::default();
+    let mut out = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let head = crate::rec::peel_mu_head(arena, cur);
+        if !visited.insert(head) {
+            continue;
+        }
+        match arena.get(head) {
+            Some(TypeNode::Fn { params, ret }) => out.push((params.to_vec(), *ret)),
+            Some(TypeNode::Inter(items)) => {
+                for &id in items.iter().rev() {
+                    stack.push(id);
+                }
+            }
+            _ => {}
+        }
     }
+    out
 }
 
 fn check_single_arrow_call(

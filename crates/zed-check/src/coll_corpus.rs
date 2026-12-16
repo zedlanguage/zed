@@ -201,6 +201,16 @@ fn check_foldl_method(
                 rest[1].span,
                 &mut atoms,
             );
+            if ret != env.arena.never && !is_subtype(&env.arena, ret, params[0]).unwrap_or(false) {
+                push_bad_op(
+                    env,
+                    interner,
+                    rest[1].span,
+                    "foldl",
+                    &[ret, params[0]],
+                    "`foldl` step return type does not match accumulator parameter type",
+                );
+            }
             env.arena.union([init_ty, ret])
         }
         _ => {

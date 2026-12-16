@@ -143,22 +143,38 @@ resolve_indirect_call(
 }
 
 /// Extracts all callable arrow `(params, ret)` arms from a function or intersection-of-arrows type.
-collect_arrow_arms(arena: TypeArena, ty: TypeId) -> [([TypeId], TypeId)] = match arena_get(
-  arena,
-  peel_mu_head(arena, ty),
-) {
-  #fnTy(params, ret) -> [(params, ret)],
-  #inter(items) -> loop i {
+collect_arrow_arms(arena: TypeArena, ty: TypeId) -> [([TypeId], TypeId)] {
+  loop {
+    initial .stack: [TypeId] = [ty];
+    initial .seen: Set(int) = Set();
     initial .out: [([TypeId], TypeId)] = [];
-    while i < items.len;
-    id = items[i] else #outOfBounds -> arena.never;
-    out' = match arena_get(arena, peel_mu_head(arena, id)) {
-      #fnTy(params, ret) -> out.push((params, ret)),
-      _ -> out,
+    while stack.len > 0;
+    (st0, cur) = stack.pop() else #empty -> (stack, arena.never);
+    head = peel_mu_head(arena, cur);
+    if head.raw in seen {
+      stack' = st0;
+    } else {
+      seen' = seen.insert(head.raw);
+      match arena_get(arena, head) {
+        #fnTy(params, ret) -> {
+          out' = out.push((params, ret));
+          stack' = st0;
+        },
+        #inter(items) -> {
+          stack' = loop j {
+            initial .w = st0;
+            while j < items.len;
+            rev_idx = items.len - 1 - j;
+            w' = w.push(items[rev_idx] else #outOfBounds -> arena.never);
+          }.w;
+        },
+        _ -> {
+          stack' = st0;
+        },
+      };
     };
-  }.out,
-  _ -> [],
-};
+  }.out
+}
 
 /// Checks an indirect call against a single arrow `(params) -> ret`.
 local check_single_arrow_call(

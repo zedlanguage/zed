@@ -6,7 +6,7 @@ use zed_domains::Interval;
 use zed_hash::FastHashSet;
 use zed_intern::{Interner, SymId};
 use zed_span::Span;
-use zed_syntax::ast::{DisplayExpr, Expr, ExprId, UnaryOp};
+use zed_syntax::ast::{DisplayExpr, Expr, ExprId};
 use zed_types::{FacetRegistry, TypeId, extract_atoms, is_disjoint, is_subtype, without_atoms};
 
 use crate::coll_ops::CollectionOp;
@@ -291,7 +291,14 @@ pub(crate) fn finish_display_expr(
     }
     env.coll_ops
         .insert(id, crate::coll_ops::CollectionOp::MapMake);
-    crate::coll_ops::map_guarantee::synthesize_map_literal(env, inputs.ast, id, &keys, &vs)
+    crate::coll_ops::map_guarantee::synthesize_map_literal(
+        env,
+        inputs.ast,
+        inputs.interner,
+        id,
+        &keys,
+        &vs,
+    )
 }
 
 /// Completes indexing synthesis for `receiver[index]`.
@@ -371,47 +378,23 @@ pub const E_DUP_MAP_KEY: &str = "E_DUP_MAP_KEY";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MapLitKey {
-    Int(i128),
-    Str(SymId),
+    Int(zed_num::Int),
+    Str(String),
     Bool(bool),
     Atom(SymId),
 }
 
-fn parse_int_lit_key(raw: &str) -> Option<i128> {
-    let clean: String = raw.chars().filter(|&c| c != '_').collect();
-    if let Some(hex) = clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-    {
-        i128::from_str_radix(hex, 16).ok()
-    } else if let Some(bin) = clean
-        .strip_prefix("0b")
-        .or_else(|| clean.strip_prefix("0B"))
-    {
-        i128::from_str_radix(bin, 2).ok()
-    } else if let Some(oct) = clean
-        .strip_prefix("0o")
-        .or_else(|| clean.strip_prefix("0O"))
-    {
-        i128::from_str_radix(oct, 8).ok()
-    } else {
-        clean.parse::<i128>().ok()
+fn static_map_lit_key(inputs: &CheckInputs<'_>, mut key: ExprId) -> Option<MapLitKey> {
+    while let Some(Expr::Annotated { expr, .. }) = inputs.ast.expr(key) {
+        key = *expr;
     }
-}
-
-fn static_map_lit_key(inputs: &CheckInputs<'_>, key: ExprId) -> Option<MapLitKey> {
+    if let Some(n) = crate::lit::eval_const_int(inputs.ast, inputs.interner, key) {
+        return Some(MapLitKey::Int(n));
+    }
     match inputs.ast.expr(key)? {
-        Expr::Int(sym) => parse_int_lit_key(inputs.interner.resolve(*sym)?).map(MapLitKey::Int),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            operand,
-        } => match inputs.ast.expr(*operand)? {
-            Expr::Int(sym) => parse_int_lit_key(inputs.interner.resolve(*sym)?)
-                .and_then(i128::checked_neg)
-                .map(MapLitKey::Int),
-            _ => None,
-        },
-        Expr::String(sym) => Some(MapLitKey::Str(*sym)),
+        Expr::String(sym) => {
+            crate::lit::unescape_string_lit(inputs.interner.resolve(*sym)?).map(MapLitKey::Str)
+        }
         Expr::Bool(b) => Some(MapLitKey::Bool(*b)),
         Expr::Atom(sym) => Some(MapLitKey::Atom(*sym)),
         _ => None,
