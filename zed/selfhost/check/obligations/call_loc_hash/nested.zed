@@ -1,59 +1,124 @@
-//! Callback-position predicates and `Match`/`Else` callback branch frames (`design/04-06 §1.1(6)`).
+//! Scoped `Match`/`Else` callback classifiers and nested `Decl::{Struct, Push, IndexedDef}` handlers
+//! (`design/04-06 §1.1(6)`).
 //!
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/nested.rs
 
-import syntax.ast.expr_ops.{CallArg};
+import check.obligations.call_loc_hash.defaults.{default_index_decl_has_impure_param, has_annot, peel_annots};
 
-import intern.interner.{StringInterner, interner_resolve};
+import check.obligations.call_loc_hash.effect_scope.{
+  ScopedEffFrame,
+  bind_pat_unknown,
+  classify_rhs_callable_flags,
+  collect_annot_exprs,
+  collect_pat_binders_full,
+  is_pure_non_callable_expr_node,
+};
 
-import syntax.ast.{AstArena, arena_expr};
+import check.obligations.call_loc_hash.effect_scope_frames.{step_nested_decl_inline};
 
-import syntax.ast.ids.{ExprId, PatId};
+import check.obligations.call_loc_hash.env.{
+  ScopedDiagEnv,
+  is_diag_push_target,
+  scoped_env_bind_nested_fn,
+  scoped_env_bind_struct,
+  scoped_env_is_effectful_callee,
+  scoped_env_pop_scope,
+  scoped_env_pop_to,
+  scoped_env_push_scope,
+  scoped_env_set_local_var,
+};
+
+import check.obligations.call_loc_hash.scan_refs.{
+  UnitScan,
+  unit_scan_bind_local,
+  unit_scan_enter_scope,
+  unit_scan_pop_scope,
+};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.ids.{DeclId, ExprId, PatId};
 
 /// Worklist frame for scoped callback expression scanning.
+///
+/// Mirrors `nested::CbFrame`.
 type CbFrame = #expr(ExprId) | #bindPat(PatId) | #popScope;
 
+/// Digest-hashing worklist task emitted by `plan_nested_decl_stmt`.
+///
+/// Mirrors `call_loc_hash::HashTask`.
+type NestedHashTask = #expr(ExprId)
+  | #nestedFn(DeclId)
+  | #nestedDecl(DeclId)
+  | #bindNestedFn(SymId, DeclId, bool)
+  | #bindStruct(SymId, DeclId)
+  | #bindLocal(SymId, bool, bool, bool);
+
+/// Planned digest tasks and lexical bindings for a nested declaration statement.
+///
+/// Mirrors `call_loc_hash::PlannedStmt`.
+struct NestedPlannedStmt { tasks: [NestedHashTask], binds: [NestedHashTask], bind_first: bool }
+
+/// Creates an empty [NestedPlannedStmt].
+nested_planned_stmt_empty() -> NestedPlannedStmt = NestedPlannedStmt(tasks: [], binds: [], bind_first: false);
+
+/// Creates a [NestedPlannedStmt] with [tasks] and no lexical bindings.
+nested_planned_stmt_tasks(tasks: [NestedHashTask]) -> NestedPlannedStmt = NestedPlannedStmt(
+  tasks:,
+  binds: [],
+  bind_first: false,
+);
+
 /// Returns `true` when argument [idx] of HOF [hof_name] occupies callback position.
+///
+/// Mirrors `nested::is_hof_cb_arg_pos`.
 is_hof_cb_arg_pos(it: StringInterner, hof_name: Utf8String, arg: CallArg, idx: int, last_idx: int) -> bool {
   is_two_cb = hof_name == "rekey" || hof_name == "reindex";
   match arg.label {
     #none -> is_two_cb || idx == last_idx,
-    ls -> match interner_resolve(it, ls) {
-      "f" -> true,
-      "fn" -> true,
-      "cb" -> true,
-      "callback" -> true,
-      "func" -> true,
-      "pred" -> true,
-      "predicate" -> true,
-      "mapper" -> true,
-      "reducer" -> true,
-      "key" -> true,
-      "val" -> true,
-      "value" -> true,
-      "keyFn" -> true,
-      "valFn" -> true,
-      "by" -> true,
-      "cmp" -> true,
-      "compare" -> true,
-      "op" -> true,
-      "step" -> true,
-      "action" -> true,
-      "handler" -> true,
-      "init" -> false,
-      "initial" -> false,
-      "acc" -> false,
-      "seed" -> false,
-      "default" -> false,
-      "start" -> false,
-      "count" -> false,
-      "n" -> false,
-      _ -> is_two_cb || idx == last_idx,
+    ls -> {
+      lbl = interner_resolve(it, ls);
+      if lbl == "f"
+        || lbl == "fn"
+        || lbl == "cb"
+        || lbl == "callback"
+        || lbl == "func"
+        || lbl == "pred"
+        || lbl == "predicate"
+        || lbl == "mapper"
+        || lbl == "reducer"
+        || lbl == "key"
+        || lbl == "val"
+        || lbl == "value"
+        || lbl == "keyFn"
+        || lbl == "valFn"
+        || lbl == "by"
+        || lbl == "cmp"
+        || lbl == "compare"
+        || lbl == "op"
+        || lbl == "step"
+        || lbl == "action"
+        || lbl == "handler" { true } else if lbl == "init"
+        || lbl == "initial"
+        || lbl == "acc"
+        || lbl == "seed"
+        || lbl == "default"
+        || lbl == "start"
+        || lbl == "count"
+        || lbl == "n" { false } else { is_two_cb || idx == last_idx }
     },
   }
 }
 
 /// Pushes conditional/`Match`/`Else`/wrapper frames for callback scanning; returns `(matched, next_stack)`.
+///
+/// Mirrors `nested::push_match_else_cb_frames`.
 push_match_else_cb_frames(ast: AstArena, eid: ExprId, stk: [CbFrame]) -> (bool, [CbFrame]) = match arena_expr(
   ast,
   eid,
@@ -107,3 +172,319 @@ push_match_else_cb_frames(ast: AstArena, eid: ExprId, stk: [CbFrame]) -> (bool, 
   #without(wo) -> (true, stk.push(#expr(wo.base))),
   _ -> (false, stk),
 };
+
+/// Returns `true` when [e] is a non-callable pure value or collection display.
+is_pure_cb_val(e: Expr) -> bool = e is #array(_)
+  || e is #tuple(_)
+  || e is #record(_)
+  || e is #display(_)
+  || is_pure_non_callable_expr_node(e);
+
+/// Returns `true` when [sym] is bound in [sc] as `#unknownCallable`.
+is_local_unknown_callable(sc: UnitScan, sym: SymId) -> bool = match sc.local_depth.get(sym.raw) {
+  #notFound -> false,
+  entry -> entry.kind is #unknownCallable,
+};
+
+/// Evaluates one expression frame during `arg_expr_has_unknown_callback`.
+///
+/// Mirrors `nested::step_scan_cb_expr`.
+step_scan_cb_expr(ast: AstArena, sc: UnitScan, eid: ExprId, is_cb_pos: bool, stk: [CbFrame]) -> (
+  bool,
+  [CbFrame],
+) {
+  (pushed, s1) = push_match_else_cb_frames(ast, eid, stk);
+  if pushed { (false, s1) } else {
+    match arena_expr(ast, eid) {
+      #none -> (is_cb_pos, s1),
+      #name(sym) -> (is_local_unknown_callable(sc, sym), s1),
+      #block(b) -> if b.stmts.len > 0 { (true, s1) } else {
+        s2 = match b.tail { #none -> s1, t -> s1.push(#expr(t)) };
+        (false, s2)
+      },
+      #lambda(_) -> (false, s1),
+      e -> if is_pure_cb_val(e) then (false, s1) else (is_cb_pos, s1),
+    }
+  }
+}
+
+/// Strictly iterative scoped check for whether [root] may evaluate to an unknown local callable.
+///
+/// Mirrors `nested::arg_expr_has_unknown_callback`.
+arg_expr_has_unknown_callback(ast: AstArena, sc0: UnitScan, root: ExprId, is_cb_pos: bool) -> (
+  UnitScan,
+  bool,
+) {
+  saved = sc0.scope_depth;
+  st = loop {
+    initial .sc = sc0;
+    initial .stk: [CbFrame] = [#expr(root)];
+    initial .found = false;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (s0, frame) -> match frame {
+        #popScope -> {
+          sc' = unit_scan_pop_scope(sc);
+          stk' = s0;
+        },
+        #bindPat(pid) -> {
+          sc1 = unit_scan_enter_scope(sc);
+          syms = collect_pat_binders_full(ast, pid);
+          sc' = loop i {
+            initial .c = sc1;
+            while i < syms.len;
+            c' = unit_scan_bind_local(c, syms[i] else #outOfBounds -> SymId(raw: 0), #unknownCallable);
+          }.c;
+          stk' = s0;
+        },
+        #expr(eid) -> {
+          (hit, s1) = step_scan_cb_expr(ast, sc, eid, is_cb_pos, s0);
+          if hit {
+            sc' = loop {
+              initial .c = sc;
+              while c.scope_depth > saved;
+              c' = unit_scan_pop_scope(c);
+            }.c;
+            found' = true;
+            break;
+          } else {
+            stk' = s1;
+          };
+        },
+      },
+    };
+  };
+  (st.sc, st.found)
+}
+
+/// Checks whether a lambda body is conservative-effectful under locally bound [params].
+eval_lambda_cb_body(
+  ast: AstArena,
+  it: StringInterner,
+  env0: ScopedDiagEnv,
+  params: [Param],
+  body: ExprId,
+) -> (ScopedDiagEnv, bool) {
+  env1 = scoped_env_push_scope(env0);
+  env2 = loop i {
+    initial .e = env1;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        e' = scoped_env_set_local_var(e, p.name, false, false, true);
+      },
+    };
+  }.e;
+  (imp, unk) = classify_rhs_callable_flags(ast, it, env2, body);
+  env3 = scoped_env_pop_scope(env2);
+  (env3, imp || unk)
+}
+
+/// Evaluates one expression frame during `expr_is_effectful_callback`.
+///
+/// Mirrors `nested::step_eff_cb_expr`.
+step_eff_cb_expr(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  eid: ExprId,
+  strict: bool,
+  is_cb_pos: bool,
+  kids: [(ExprId, bool, bool)] | #none,
+  stk: [CbFrame],
+) -> (ScopedDiagEnv, [(ExprId, bool, bool)] | #none, [CbFrame], bool) {
+  (pushed, s1) = push_match_else_cb_frames(ast, eid, stk);
+  if pushed { (env, kids, s1, false) } else {
+    match arena_expr(ast, eid) {
+      #none -> (env, kids, s1, is_cb_pos),
+      #name(sym) -> (env, kids, s1, scoped_env_is_effectful_callee(env, it, sym, strict)),
+      #lambda(lam) -> match kids {
+        #none -> {
+          (env1, eff) = eval_lambda_cb_body(ast, it, env, lam.params, lam.body);
+          (env1, #none, s1, eff)
+        },
+        ks -> if lam.params.len == 0 { (env, ks.push((lam.body, false, false)), s1, false) } else {
+          (env1, eff) = eval_lambda_cb_body(ast, it, env, lam.params, lam.body);
+          (env1, ks, s1, eff)
+        },
+      },
+      #block(b) -> if b.stmts.len > 0 { (env, kids, s1, true) } else {
+        s2 = match b.tail { #none -> s1, t -> s1.push(#expr(t)) };
+        (env, kids, s2, false)
+      },
+      e -> (env, kids, s1, if is_pure_cb_val(e) then false else is_cb_pos),
+    }
+  }
+}
+
+/// Strictly iterative scoped check for whether [root] evaluates to an effectful HOF callback.
+///
+/// Mirrors `nested::expr_is_effectful_callback`.
+expr_is_effectful_callback(
+  ast: AstArena,
+  it: StringInterner,
+  env0: ScopedDiagEnv,
+  root: ExprId,
+  strict: bool,
+  is_cb_pos: bool,
+  kids0: [(ExprId, bool, bool)] | #none,
+) -> (ScopedDiagEnv, [(ExprId, bool, bool)] | #none, bool) {
+  saved = env0.scope_stack.len;
+  st = loop {
+    initial .env = env0;
+    initial .kids = kids0;
+    initial .stk: [CbFrame] = [#expr(root)];
+    initial .found = false;
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (s0, frame) -> match frame {
+        #popScope -> {
+          env' = scoped_env_pop_scope(env);
+          stk' = s0;
+        },
+        #bindPat(pid) -> {
+          env' = bind_pat_unknown(ast, pid, scoped_env_push_scope(env));
+          stk' = s0;
+        },
+        #expr(eid) -> {
+          (e1, k1, s1, hit) = step_eff_cb_expr(ast, it, env, eid, strict, is_cb_pos, kids, s0);
+          if hit {
+            env' = scoped_env_pop_to(e1, saved);
+            kids' = k1;
+            found' = true;
+            break;
+          } else {
+            env' = e1;
+            kids' = k1;
+            stk' = s1;
+          };
+        },
+      },
+    };
+  };
+  (st.env, st.kids, st.found)
+}
+
+/// Handles a nested `Stmt::Decl(did)` inside scoped effect evaluation.
+///
+/// Mirrors `nested::step_scoped_decl_stmt`.
+step_scoped_decl_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  did: DeclId,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+  vals: [bool],
+) -> (ScopedDiagEnv, [ScopedEffFrame], [bool]) = step_nested_decl_inline(
+  ast,
+  it,
+  env,
+  did,
+  check_control,
+  in_loop,
+  frames,
+  vals,
+);
+
+/// Plans digest tasks and bindings for a nested `Decl::Function` or `Decl::Method`.
+plan_nested_fn_like(
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  name: SymId,
+  inner: DeclId,
+  is_annot_diag: bool,
+  annot_tasks: [NestedHashTask],
+) -> (ScopedDiagEnv, NestedPlannedStmt) {
+  (env1, _, is_impure) = scoped_env_bind_nested_fn(env, it, name, inner, is_annot_diag, false);
+  has_imp_def = default_index_decl_has_impure_param(env1.diag_index.defaults, inner);
+  erasable = is_annot_diag && !is_impure && !has_imp_def && annot_tasks.len == 0;
+  ts = if erasable then annot_tasks else annot_tasks.push(#nestedFn(inner));
+  (env1, NestedPlannedStmt(tasks: ts, binds: [#bindNestedFn(name, inner, is_annot_diag)], bind_first: true))
+}
+
+/// Plans semantic-digest hashing and lexical binding tasks for a nested `Stmt::Decl(did)`.
+///
+/// Mirrors `nested::plan_nested_decl_stmt`.
+plan_nested_decl_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  did: DeclId,
+  value_has_effect: bool,
+  keys_all_pure: bool,
+  is_erased_expr: bool,
+) -> (ScopedDiagEnv, NestedPlannedStmt) {
+  (annots, inner) = peel_annots(ast, did);
+  is_annot_diag = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+  annot_exprs = collect_annot_exprs(annots);
+  annot_tasks = loop i {
+    initial .ts: [NestedHashTask] = [];
+    while i < annot_exprs.len;
+    ts' = ts.push(#expr(annot_exprs[i] else #outOfBounds -> -1));
+  }.ts;
+  match arena_decl(ast, inner) {
+    #bind(db) -> {
+      (imp, unk) = classify_rhs_callable_flags(ast, it, env, db.value);
+      binds = loop i {
+        initial .bs: [NestedHashTask] = [];
+        while i < db.targets.len;
+        match db.targets[i] {
+          #outOfBounds -> {
+            break;
+          },
+          t -> {
+            bs' = match t { #name(sym) -> bs.push(#bindLocal(sym, false, imp, unk)), _ -> bs };
+          },
+        };
+      }.bs;
+      (env, NestedPlannedStmt(tasks: annot_tasks.push(#expr(db.value)), binds:, bind_first: false))
+    },
+    #expr(e) -> if annot_tasks.len == 0 && !value_has_effect && (is_annot_diag || is_erased_expr) {
+      (env, nested_planned_stmt_empty())
+    } else { (env, nested_planned_stmt_tasks(annot_tasks.push(#expr(e)))) },
+    #function(df) -> plan_nested_fn_like(it, env, df.name, inner, is_annot_diag, annot_tasks),
+    #method(dm) -> plan_nested_fn_like(it, env, dm.name, inner, is_annot_diag, annot_tasks),
+    #struct(ds) -> {
+      env1 = scoped_env_bind_struct(env, ds.name, inner);
+      (
+        env1,
+        NestedPlannedStmt(
+          tasks: annot_tasks.push(#nestedDecl(inner)),
+          binds: [#bindStruct(ds.name, inner)],
+          bind_first: true,
+        ),
+      )
+    },
+    #push(dp) -> {
+      diag_erasable = is_diag_push_target(dp.target, env, it)
+        && !value_has_effect
+        && keys_all_pure
+        && annot_tasks.len == 0;
+      ts = if diag_erasable then annot_tasks else annot_tasks.push(#nestedDecl(inner));
+      (env, nested_planned_stmt_tasks(ts))
+    },
+    #indexedDef(di) -> {
+      env1 = scoped_env_set_local_var(env, di.name, false, false, false);
+      (
+        env1,
+        NestedPlannedStmt(
+          tasks: annot_tasks.push(#nestedDecl(inner)),
+          binds: [#bindLocal(di.name, false, false, false)],
+          bind_first: false,
+        ),
+      )
+    },
+    _ -> (env, nested_planned_stmt_tasks(annot_tasks)),
+  }
+}

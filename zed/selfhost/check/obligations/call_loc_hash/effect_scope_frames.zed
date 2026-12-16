@@ -1,0 +1,493 @@
+//! Lexically scoped expression and statement frame planners for `eval_non_diag_effect`
+//! (`design/04-06 §1.1(6)`).
+//!
+//! Mirrors: crates/zed-check/src/obligations/call_loc_hash/effect_scope.rs (frame planners)
+
+import check.obligations.call_loc_hash.defaults.{has_annot, peel_annots};
+
+import check.obligations.call_loc_hash.effect_scope.{
+  ScopedEffFrame,
+  classify_rhs_callable_flags,
+  classify_sym_flags,
+  collect_annot_exprs,
+  collect_indexed_exprs,
+  map_iife_param_to_arg,
+  push_stmt_expr_list,
+};
+
+import check.obligations.call_loc_hash.env.{
+  ScopedDiagEnv,
+  is_diag_push_target,
+  is_primed_loop_push,
+  scoped_env_bind_nested_fn,
+  scoped_env_bind_struct,
+};
+
+import intern.interner.{StringInterner};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr, ForGen};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+import syntax.ast.gen_keys.{InitTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Pushes a `#match` or `#else` expression's finish and arm-scope frames onto [frames].
+///
+/// Mirrors `effect_scope::push_match_or_else_frames`.
+push_match_or_else_frames(
+  eid: ExprId,
+  expr: Expr,
+  start_epoch: int,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+) -> [ScopedEffFrame] = match expr {
+  #match(me) -> {
+    n = loop i {
+      initial .acc = 1;
+      while i < me.arms.len;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        a -> {
+          extra = match a.guard { #none -> 0, _ -> 1 };
+          acc' = acc + 1 + extra;
+        },
+      };
+    }.acc;
+    f1 = frames.push(#finish(eid, start_epoch, check_control, in_loop, n));
+    f2 = loop {
+      initial i = me.arms.len - 1;
+      initial .fs = f1;
+      while i >= 0;
+      match me.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          s1 = fs.push(#popScope).push(#eval(arm.body, check_control, in_loop));
+          s2 = match arm.guard { #none -> s1, g -> s1.push(#eval(g, check_control, in_loop)) };
+          fs' = s2.push(#bindPat(arm.pat)).push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.fs;
+    f2.push(#eval(me.scrutinee, check_control, in_loop))
+  },
+  #else(ee) -> {
+    f1 = frames.push(#finish(eid, start_epoch, check_control, in_loop, 1 + ee.arms.len));
+    f2 = loop {
+      initial i = ee.arms.len - 1;
+      initial .fs = f1;
+      while i >= 0;
+      match ee.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          s1 = fs.push(#popScope).push(#eval(arm.body, check_control, in_loop));
+          s2 = match arm.pat { #none -> s1, p -> s1.push(#bindPat(p)) };
+          fs' = s2.push(#enterScope);
+        },
+      };
+      i' = i - 1;
+    }.fs;
+    f2.push(#eval(ee.expr, check_control, in_loop))
+  },
+  _ -> frames,
+};
+
+/// Pushes a `#for` comprehension's finish, generator-binder, guard, and body frames onto [frames].
+///
+/// Mirrors `effect_scope::push_for_frames`.
+push_for_frames(
+  eid: ExprId,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  body: ExprId,
+  start_epoch: int,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+) -> [ScopedEffFrame] {
+  has_g = match guard { #none -> 0, _ -> 1 };
+  f1 = frames
+    .push(#finish(eid, start_epoch, check_control, in_loop, gens.len + has_g + 1))
+    .push(#popScope)
+    .push(#eval(body, check_control, in_loop));
+  f2 = match guard { #none -> f1, g -> f1.push(#eval(g, check_control, in_loop)) };
+  f3 = loop {
+    initial i = gens.len - 1;
+    initial .fs = f2;
+    while i >= 0;
+    match gens[i] {
+      #outOfBounds -> {
+        break;
+      },
+      g -> {
+        s1 = loop j {
+          initial .bs = fs;
+          while j < g.binders.len;
+          match g.binders[j] {
+            #outOfBounds -> {
+              break;
+            },
+            b -> {
+              bs' = match b { #name(sym) -> bs.push(#bindLocalFlags(sym, false, true)), _ -> bs };
+            },
+          };
+        }.bs;
+        fs' = s1.push(#eval(g.iter, check_control, in_loop));
+      },
+    };
+    i' = i - 1;
+  }.fs;
+  f3.push(#enterScope)
+}
+
+/// Collects per-argument callable flags and value expressions for an IIFE call.
+collect_iife_arg_info(ast: AstArena, it: StringInterner, env: ScopedDiagEnv, args: [CallArg]) -> (
+  [(bool, bool)],
+  [ExprId],
+) {
+  st = loop i {
+    initial .fl: [(bool, bool)] = [];
+    initial .ea: [ExprId] = [];
+    while i < args.len;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> {
+        pair = match arg.value {
+          #none -> match arg.label { #none -> (false, true), lbl -> classify_sym_flags(it, env, lbl) },
+          v -> classify_rhs_callable_flags(ast, it, env, v),
+        };
+        fl' = fl.push(pair);
+        ea' = match arg.value { #none -> ea, v -> ea.push(v) };
+      },
+    };
+  };
+  (st.fl, st.ea)
+}
+
+/// Pushes an immediately invoked lambda expression's arg evaluation and param binding frames.
+///
+/// Mirrors `effect_scope::push_iife_frames`.
+push_iife_frames(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  call_eid: ExprId,
+  params: [Param],
+  body: ExprId,
+  args: [CallArg],
+  start_epoch: int,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+) -> [ScopedEffFrame] {
+  param_to_arg = map_iife_param_to_arg(params, args);
+  (arg_flags, eval_args) = collect_iife_arg_info(ast, it, env, args);
+  omitted_defaults = loop i {
+    initial .cnt = 0;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        slot = param_to_arg[i] else #outOfBounds -> #none;
+        if slot is #none && !(p.default is #none) {
+          cnt' = cnt + 1;
+        };
+      },
+    };
+  }.cnt;
+  f1 = frames
+    .push(#finish(call_eid, start_epoch, check_control, in_loop, eval_args.len + omitted_defaults + 1))
+    .push(#popScope)
+    .push(#eval(body, false, false));
+  f2 = loop {
+    initial i = params.len - 1;
+    initial .fs = f1;
+    while i >= 0;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        slot = param_to_arg[i] else #outOfBounds -> #none;
+        fs' = match slot {
+          #none -> match p.default {
+            #none -> fs.push(#bindLocalFlags(p.name, false, true)),
+            def -> fs.push(#bindLocalFromExpr(p.name, def)).push(#eval(def, check_control, in_loop)),
+          },
+          ai -> {
+            pair = arg_flags[ai] else #outOfBounds -> (false, true);
+            fs.push(#bindLocalFlags(p.name, pair[0], pair[1]))
+          },
+        };
+      },
+    };
+    i' = i - 1;
+  }.fs;
+  f3 = f2.push(#enterScope);
+  loop {
+    initial i = eval_args.len - 1;
+    initial .fs = f3;
+    while i >= 0;
+    fs' = fs.push(#eval(eval_args[i] else #outOfBounds -> -1, check_control, in_loop));
+    i' = i - 1;
+  }.fs
+}
+
+/// Dispatches lexically scoped expression forms (`#block`, `#match`, `#else`, `#for`, `#loop`, IIFE `#call`)
+/// onto [frames]; returns `(handled, updated_frames)`.
+///
+/// Mirrors `effect_scope::push_scoped_expr_frames`.
+push_scoped_expr_frames(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  eid: ExprId,
+  expr: Expr,
+  start_epoch: int,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+) -> (bool, [ScopedEffFrame]) = match expr {
+  #block(b) -> {
+    has_tail = match b.tail { #none -> 0, _ -> 1 };
+    f1 = frames
+      .push(#finish(eid, start_epoch, check_control, in_loop, b.stmts.len + has_tail))
+      .push(#popScope);
+    f2 = match b.tail { #none -> f1, t -> f1.push(#eval(t, check_control, in_loop)) };
+    f3 = loop {
+      initial i = b.stmts.len - 1;
+      initial .fs = f2;
+      while i >= 0;
+      fs' = fs.push(#evalStmt(b.stmts[i] else #outOfBounds -> -1, check_control, in_loop));
+      i' = i - 1;
+    }.fs;
+    (true, f3.push(#enterScope))
+  },
+  #match(_) -> (true, push_match_or_else_frames(eid, expr, start_epoch, check_control, in_loop, frames)),
+  #else(_) -> (true, push_match_or_else_frames(eid, expr, start_epoch, check_control, in_loop, frames)),
+  #for(fe) -> (
+    true,
+    push_for_frames(eid, fe.gens, fe.guard, fe.body, start_epoch, check_control, in_loop, frames),
+  ),
+  #loop(le) -> {
+    f1 = frames
+      .push(#finish(eid, start_epoch, check_control, in_loop, 1))
+      .push(#popScope)
+      .push(#eval(le.body, check_control, true));
+    f2: [ScopedEffFrame] = match le.step_var {
+      #none -> f1,
+      sv -> f1.push(#bindLocalFlags(sv, false, false)),
+    };
+    (true, f2.push(#enterScope))
+  },
+  #call(ce) -> match arena_expr(ast, ce.callee) {
+    #lambda(lam) -> (
+      true,
+      push_iife_frames(
+        ast,
+        it,
+        env,
+        eid,
+        lam.params,
+        lam.body,
+        ce.args,
+        start_epoch,
+        check_control,
+        in_loop,
+        frames,
+      ),
+    ),
+    _ -> (false, frames),
+  },
+  _ -> (false, frames),
+};
+
+/// Queues local binding frames and value evaluation for a `Stmt::Initial` node.
+///
+/// Mirrors `effect_scope::step_initial_stmt`.
+step_initial_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  target: InitTarget,
+  value: ExprId,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+) -> [ScopedEffFrame] {
+  (imp, unk) = classify_rhs_callable_flags(ast, it, env, value);
+  f1 = match target {
+    #typed(t) -> frames.push(#bindLocalFlags(t.name, imp, unk)),
+    #names(ns) -> loop i {
+      initial .fs = frames;
+      while i < ns.len;
+      match ns[i] {
+        #outOfBounds -> {
+          break;
+        },
+        n -> {
+          fs' = fs.push(#bindLocalFlags(n, imp, unk));
+        },
+      };
+    }.fs,
+    _ -> frames,
+  };
+  f1.push(#eval(value, check_control, in_loop))
+}
+
+/// Handles a nested `Stmt::Decl(did)` inside `step_scoped_stmt`.
+step_nested_decl_inline(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  did: DeclId,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+  vals: [bool],
+) -> (ScopedDiagEnv, [ScopedEffFrame], [bool]) {
+  (annots, inner) = peel_annots(ast, did);
+  annot_exprs = collect_annot_exprs(annots);
+  match arena_decl(ast, inner) {
+    #push(dp) -> if !is_primed_loop_push(dp.target, it) && !is_diag_push_target(dp.target, env, it) {
+      (env, frames, vals.push(true))
+    } else {
+      es1 = loop i {
+        initial .e2 = annot_exprs;
+        while i < dp.target.keys.len;
+        e2' = e2.push(dp.target.keys[i] else #outOfBounds -> -1);
+      }.e2.push(dp.value);
+      (f1, v1) = push_stmt_expr_list(es1, check_control, in_loop, frames, vals);
+      (env, f1, v1)
+    },
+    #function(df) -> {
+      is_d = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+      (env1, _, _) = scoped_env_bind_nested_fn(env, it, df.name, inner, is_d, is_d);
+      (f1, v1) = push_stmt_expr_list(annot_exprs, check_control, in_loop, frames, vals);
+      (env1, f1, v1)
+    },
+    #method(dm) -> {
+      is_d = has_annot(annots, it, "diagnostic") || has_annot(annots, it, "log");
+      (env1, _, _) = scoped_env_bind_nested_fn(env, it, dm.name, inner, is_d, is_d);
+      (f1, v1) = push_stmt_expr_list(annot_exprs, check_control, in_loop, frames, vals);
+      (env1, f1, v1)
+    },
+    #bind(db) -> {
+      (imp, unk) = classify_rhs_callable_flags(ast, it, env, db.value);
+      f1 = loop i {
+        initial .fs = frames;
+        while i < db.targets.len;
+        match db.targets[i] {
+          #outOfBounds -> {
+            break;
+          },
+          t -> {
+            fs' = match t { #name(sym) -> fs.push(#bindLocalFlags(sym, imp, unk)), _ -> fs };
+          },
+        };
+      }.fs;
+      (f2, v2) = push_stmt_expr_list(annot_exprs.push(db.value), check_control, in_loop, f1, vals);
+      (env, f2, v2)
+    },
+    #indexedDef(di) -> {
+      f1 = frames.push(#bindLocalFlags(di.name, false, false));
+      ix = collect_indexed_exprs(di.keys, di.value, di.boundaries);
+      es1 = loop i {
+        initial .e2 = annot_exprs;
+        while i < ix.len;
+        e2' = e2.push(ix[i] else #outOfBounds -> -1);
+      }.e2;
+      (f2, v2) = push_stmt_expr_list(es1, check_control, in_loop, f1, vals);
+      (env, f2, v2)
+    },
+    #struct(ds) -> {
+      env1 = scoped_env_bind_struct(env, ds.name, inner);
+      (f1, v1) = push_stmt_expr_list(annot_exprs, check_control, in_loop, frames, vals);
+      (env1, f1, v1)
+    },
+    #expr(e) -> {
+      (f1, v1) = push_stmt_expr_list(annot_exprs.push(e), check_control, in_loop, frames, vals);
+      (env, f1, v1)
+    },
+    _ -> {
+      (f1, v1) = push_stmt_expr_list(annot_exprs, check_control, in_loop, frames, vals);
+      (env, f1, v1)
+    },
+  }
+}
+
+/// Evaluates one statement [sid] in a lexically scoped block for non-diagnostic effects.
+///
+/// Mirrors `effect_scope::step_scoped_stmt`.
+step_scoped_stmt(
+  ast: AstArena,
+  it: StringInterner,
+  env: ScopedDiagEnv,
+  sid: StmtId,
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+  vals: [bool],
+) -> (ScopedDiagEnv, [ScopedEffFrame], [bool]) = match arena_stmt(ast, sid) {
+  #emit(_) -> (env, frames, vals.push(true)),
+  #return(es) -> if check_control { (env, frames, vals.push(true)) } else {
+    (f1, v1) = push_stmt_expr_list(es, check_control, in_loop, frames, vals);
+    (env, f1, v1)
+  },
+  #break -> if check_control && !in_loop { (env, frames, vals.push(true)) } else {
+    (env, frames, vals.push(false))
+  },
+  #bind(b) -> {
+    (imp, unk) = classify_rhs_callable_flags(ast, it, env, b.value);
+    f1 = loop i {
+      initial .fs = frames;
+      while i < b.targets.len;
+      match b.targets[i] {
+        #outOfBounds -> {
+          break;
+        },
+        t -> {
+          fs' = match t { #name(sym) -> fs.push(#bindLocalFlags(sym, imp, unk)), _ -> fs };
+        },
+      };
+    }.fs;
+    (env, f1.push(#eval(b.value, check_control, in_loop)), vals)
+  },
+  #initial(si) -> (
+    env,
+    step_initial_stmt(ast, it, env, si.target, si.value, check_control, in_loop, frames),
+    vals,
+  ),
+  #push(sp) -> if !is_primed_loop_push(sp.target, it) && !is_diag_push_target(sp.target, env, it) {
+    (env, frames, vals.push(true))
+  } else {
+    es = sp.target.keys.push(sp.value);
+    (f1, v1) = push_stmt_expr_list(es, check_control, in_loop, frames, vals);
+    (env, f1, v1)
+  },
+  #expr(e) -> (env, frames.push(#eval(e, check_control, in_loop)), vals),
+  #while(e) -> (env, frames.push(#eval(e, check_control, in_loop)), vals),
+  #until(e) -> (env, frames.push(#eval(e, check_control, in_loop)), vals),
+  #indexedDef(si) -> {
+    f1 = frames.push(#bindLocalFlags(si.name, false, false));
+    es = collect_indexed_exprs(si.keys, si.value, si.boundaries);
+    (f2, v2) = push_stmt_expr_list(es, check_control, in_loop, f1, vals);
+    (env, f2, v2)
+  },
+  #decl(did) -> step_nested_decl_inline(ast, it, env, did, check_control, in_loop, frames, vals),
+  _ -> (env, frames, vals.push(false)),
+};

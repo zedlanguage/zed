@@ -1,4 +1,6 @@
-//! Block-local function, binding, and indexed declaration lowering coordination for ZIR and kernel bridge.
+//! Block-local `Stmt::Decl` lowering for `ZirLowerer` and `KernelLowerer`: zero-capture local functions lift
+//! to private ZIR functions, capturing local functions lower to closures, and local binds mirror
+//! `Stmt::Bind`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl.rs
 
@@ -8,21 +10,57 @@ import kernel.term.{TermArena, term_alloc_spanned};
 
 import kernel.value_types.{TermId};
 
+import resolve.lookup.{ResolvedUnit};
+
 import resolve.model.{DefId};
 
-import span.types.{Span};
+import span.types.{Span, span_synthetic};
 
-import syntax.ast.{arena_decl};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
 
-import syntax.ast.ids.{DeclId};
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
 import zir.facts.{EdgeFact};
 
-import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_lambda, zir_set_region_results};
+import check.elab.{ElabError, unwrap_annotated};
 
-/// Completion payload for a lifted block-local function in `ZirLowerer`.
+import check.elab.kernel_bridge_step.{KBlockItem, KStep, KernelLowerer};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  zir_bind_def,
+  zir_def_fact_ro,
+  zir_emit_lambda,
+  zir_set_region_results,
+};
+
+import check.elab.lower_local_decl.indexed.{lower_zir_local_indexed_def};
+
+import check.elab.lower_local_decl.local_kernel_decl as lkd;
+
+import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+
+import check.elab.lower_local_decl.order.zir_edges.{allocate_lifted_zir_fn_meta};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.typed_unit.{TypedUnit};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{SavedLambdaEnv};
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Completion payload for a closure-converted block-local function in `ZirLowerer`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::LocalFuncStep`.
 struct LocalFuncStep {
@@ -32,6 +70,18 @@ struct LocalFuncStep {
   param_count: int,
   captures: [ValueId],
   fn_fact: EdgeFact,
+  span: Span,
+}
+
+/// Continuation state for a lifted zero-capture self-recursive local function in `ZirLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::LocalFuncStep` (lifted form).
+struct LiftedLocalFuncStep {
+  saved: SavedLambdaEnv,
+  body_rid: RegionId,
+  def_id: DefId,
+  fid: FuncId,
+  name: SymId,
   span: Span,
 }
 
@@ -52,6 +102,22 @@ finish_zir_local_func(ctx: ZirLowerer, step: LocalFuncStep, body_val: ValueId) -
   zir_bind_def(c2, step.def_id, step.name, lam_v)
 }
 
+/// Closes a lifted zero-capture local function body region and restores `step.saved`.
+///
+/// Mirrors `crates/zed-check/src/elab/block_elab/destruct.rs::finish_zir_local_func`.
+finish_lifted_zir_local_func(ctx: ZirLowerer, step: LiftedLocalFuncStep, body_val: ValueId) -> ZirLowerer {
+  c1 = zir_set_region_results(ctx, step.body_rid, [body_val]);
+  c1 with {
+    cur_region = step.saved.region,
+    def_values = step.saved.def_values,
+    scope_syms = step.saved.scope_syms,
+    def_undo = step.saved.def_undo,
+    sym_undo = step.saved.sym_undo,
+    this_val = step.saved.this_val,
+    non_tail_depth = step.saved.non_tail_depth,
+  }
+}
+
 /// Wraps kernel [body] in `Term::Let { name, value, body }`.
 ///
 /// Mirrors `wrap_kdef_let`.
@@ -59,6 +125,15 @@ wrap_kdef_let(ta: TermArena, name: SymId, value: TermId, body: TermId, span: Spa
   TermArena,
   TermId,
 ) = term_alloc_spanned(ta, #letBind(name, value, body), span);
+
+/// Wraps [body] in `Term::Let(sym, val_term, body)`, substituting pre-lowered local `IndexedDef` terms and
+/// expanding mutual local-function SCC packs in `KernelLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::wrap_kdef_let`.
+wrap_kdef_let_ctx(ctx: KernelLowerer, sym: SymId, val_term: TermId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = lkd.wrap_kdef_let_ctx(ctx, sym, val_term, body, span);
 
 /// Emits a kernel `#lambda` term for local function declaration `decl_id`.
 ///
@@ -73,3 +148,248 @@ is_local_func_decl(ctx: ZirLowerer, decl_id: DeclId) -> bool = match arena_decl(
   #function(_) -> true,
   _ -> false,
 };
+
+/// Returns `true` when [root] references [target] anywhere inside its AST subtree, including selected
+/// overloaded calls and string-interpolation converters.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::expr_refs_def`.
+expr_refs_def(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, root: ExprId, target: DefId) -> bool {
+  refs = visit_expr_def_refs(ast, resolved, typed, root);
+  loop i {
+    initial .found = false;
+    while i < refs.len && !found;
+    d = refs[i] else #outOfBounds -> DefId(raw: INVALID_ID);
+    if d.raw == target.raw {
+      found' = true;
+    };
+  }.found
+}
+
+/// Lowers a block-local `Stmt::Decl` inside `ZirLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::exec_zir_local_decl`.
+exec_zir_local_decl(
+  ctx: ZirLowerer,
+  raw_decl_id: DeclId,
+  stmt_span: Span,
+  work: [LowerStep],
+  vals: [ValueId],
+) -> (ZirLowerer, [LowerStep], [ValueId]) | #err(ElabError) {
+  decl_id = unwrap_annotated(ctx.ast, raw_decl_id);
+  dspan = match arena_decl_span(ctx.ast, decl_id) { #none -> stmt_span, sp -> sp };
+  match arena_decl(ctx.ast, decl_id) {
+    #none -> (ctx, work, vals),
+    #bind(b) -> {
+      w1 = work.push(#finishBindStmt(b.targets, dspan)).push(#popNonTail).push(#enterExpr(b.value));
+      (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, w1, vals)
+    },
+    #function(f) -> match enter_zir_local_fn(ctx, decl_id, f.name, f.params, f.body, dspan, work) {
+      #err(e) -> #err(e),
+      (c1, w1) -> (c1, w1, vals),
+    },
+    #expr(e) -> {
+      w1 = work.push(#popDiscard).push(#popNonTail).push(#enterExpr(e));
+      (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, w1, vals)
+    },
+    #push(p) -> {
+      w1 = work.push(#popDiscard).push(#popNonTail).push(#enterExpr(p.value));
+      (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, w1, vals)
+    },
+    #method(_) -> #err(#unsupportedExpr("block-local method declaration", dspan)),
+    #indexedDef(ix) -> match exec_zir_indexed_def(
+      ctx,
+      decl_id,
+      ix.name,
+      ix.keys,
+      ix.value,
+      ix.boundaries,
+      dspan,
+    ) {
+      #err(e) -> #err(e),
+      c1 -> (c1, work, vals),
+    },
+    _ -> (ctx, work, vals),
+  }
+}
+
+/// Lowers a block-local `Stmt::IndexedDef` or `Decl::IndexedDef` in `ZirLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::exec_zir_indexed_def`.
+exec_zir_indexed_def(
+  ctx: ZirLowerer,
+  decl_id: DeclId | #none,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  span: Span,
+) -> ZirLowerer | #err(ElabError) {
+  def_opt = match decl_id {
+    #none -> ctx.binder_defs.get(sym_span_key(name, span)) else #notFound -> #none,
+    did -> match resolved_decl_def(ctx.resolved, did) {
+      #none -> ctx.binder_defs.get(sym_span_key(name, span)) else #notFound -> #none,
+      d -> d,
+    },
+  };
+  match def_opt {
+    #none -> #err(#unresolvedBinding(name, span)),
+    def_id -> lower_zir_local_indexed_def(ctx, def_id, name, keys, value, boundaries, span),
+  }
+}
+
+/// Lowers a loop-body `Stmt::IndexedDef` or `Decl::IndexedDef` to a kernel `TermId`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::eval_kernel_loop_indexed_def`.
+eval_kernel_loop_indexed_def(
+  ctx: KernelLowerer,
+  decl_id: DeclId | #none,
+  stmt_id: StmtId,
+  name: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = lkd.eval_kernel_loop_indexed_def(
+  ctx,
+  decl_id,
+  stmt_id,
+  name,
+  span,
+);
+
+/// Schedules ZIR lowering for a block-local `#function` declaration (already-bound, lifted zero-capture, or
+/// ordinary local lambda).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::enter_zir_local_fn`.
+enter_zir_local_fn(
+  ctx: ZirLowerer,
+  decl_id: DeclId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) | #err(ElabError) = match resolved_decl_def(ctx.resolved, decl_id) {
+  #none -> #err(#unresolvedBinding(name, span)),
+  def_id -> {
+    has_val = match ctx.def_values.get(def_id.raw) { #notFound -> false, _ -> true };
+    if has_val { (ctx, work) } else {
+      has_meta = match ctx.func_metas.get(def_id.raw) { #notFound -> false, _ -> true };
+      if has_meta {
+        match enter_lifted_zir_local_fn(ctx, def_id, name, params, body, span, work) {
+          #err(e) -> #err(e),
+          (c1, _, w1) -> (c1, w1),
+        }
+      } else {
+        fn_fact = zir_def_fact_ro(ctx, def_id);
+        (ctx, work.push(#enterLambda(params, body, fn_fact, span)))
+      }
+    }
+  },
+};
+
+/// Enters the body region of a pre-allocated zero-capture lifted block-local function, saving outer lexical
+/// state and binding formal parameters.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::enter_lifted_zir_local_fn`.
+enter_lifted_zir_local_fn(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, LiftedLocalFuncStep, [LowerStep]) | #err(ElabError) = match ctx.func_metas.get(def_id.raw) {
+  #notFound -> #err(#unresolvedBinding(name, span)),
+  meta -> {
+    saved = SavedLambdaEnv(
+      region: ctx.cur_region,
+      def_values: ctx.def_values,
+      scope_syms: ctx.scope_syms,
+      def_undo: ctx.def_undo,
+      sym_undo: ctx.sym_undo,
+      this_val: ctx.this_val,
+      non_tail_depth: ctx.non_tail_depth,
+    );
+    def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+    st = loop i {
+      initial .dv: Map(int, ValueId) = Map();
+      initial .ss: Map(int, DefId) = Map();
+      while i < params.len;
+      p = params[i] else #outOfBounds -> def_p;
+      (dv1, ss1) = match ctx.binder_defs.get(sym_span_key(p.name, p.span)) {
+        #notFound -> (dv, ss),
+        p_def -> if i < meta.param_vids.len {
+          p_vid = get_int_or(meta.param_vids, i, 0);
+          (dv.set(p_def.raw, p_vid), ss.set(p.name.raw, p_def))
+        } else { (dv, ss) },
+      };
+      dv' = dv1;
+      ss' = ss1;
+    };
+    c1 = ctx with {
+      cur_region = meta.body_rid,
+      def_values = st.dv,
+      scope_syms = st.ss,
+      def_undo = [],
+      sym_undo = [],
+      this_val = #none,
+      non_tail_depth = 0,
+    };
+    step = LiftedLocalFuncStep(saved:, body_rid: meta.body_rid, def_id:, fid: meta.func_id, name:, span:);
+    (c1, step, work.push(#enterExpr(body)))
+  },
+};
+
+/// Schedules kernel-oracle lowering for a block-local `Stmt::Decl`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::enter_kernel_local_decl`.
+enter_kernel_local_decl(
+  ctx: KernelLowerer,
+  raw_decl_id: DeclId,
+  stmt_span: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) | #err(ElabError) = lkd.enter_kernel_local_decl(
+  ctx,
+  raw_decl_id,
+  stmt_span,
+  items,
+  stmt_chunks,
+);
+
+/// Lowers a block-local `Stmt::IndexedDef` or `Decl::IndexedDef` inside `KernelLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::enter_kernel_indexed_def`.
+enter_kernel_indexed_def(
+  ctx: KernelLowerer,
+  decl_id: DeclId | #none,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  dspan: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) | #err(ElabError) = lkd.enter_kernel_indexed_def(
+  ctx,
+  decl_id,
+  name,
+  keys,
+  value,
+  boundaries,
+  dspan,
+  items,
+  stmt_chunks,
+);
+
+/// Pre-allocates a private ZIR function and `FuncMeta` entry for a provably zero-capture block-local
+/// function.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::allocate_lifted_zir_fn`.
+allocate_lifted_zir_fn(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+) -> ZirLowerer = allocate_lifted_zir_fn_meta(ctx, def_id, name, params, body, span);

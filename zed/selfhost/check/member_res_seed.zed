@@ -1,0 +1,271 @@
+//! Nominal struct-origin seeding helpers for [MemberResTable].
+//!
+//! Mirrors: crates/zed-check/src/member_res.rs (origin seeding helpers)
+
+import check.member_res.{MemberOriginState};
+
+import check.s5b_core.env.{TypeEnv};
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_decl_def, lookup_type_resolution};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_count,
+  arena_decl_span,
+  arena_stmt,
+  arena_stmt_count,
+  arena_stmt_span,
+};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Looks up a binder `DefId` in [env] by `(sym, span)`.
+lookup_binder_def(env: TypeEnv, name: SymId, span: Span) -> DefId | #none = env.binder_defs.get(
+  (name.raw, span.start.raw, span.end.raw),
+)
+  else #notFound -> #none;
+
+/// Resolves an AST type node [ast_ty] to a declared `struct` `DefId` when present in [env].
+resolve_ast_ty_struct(env: TypeEnv, resolved: ResolvedUnit, ast_ty: int) -> DefId
+  | #none = match lookup_type_resolution(resolved.tables, ast_ty) {
+  #resSingle(def_id) -> match env.struct_defs.get(def_id.raw) { #notFound -> #none, _ -> def_id },
+  _ -> #none,
+};
+
+/// Seeds function/method parameter and return struct origins for [decl_id].
+seed_fn_like_origins(
+  st: MemberOriginState,
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  decl_id: DeclId,
+  params: [Param],
+  ret_ty: int | #none,
+) -> MemberOriginState {
+  st1 = match lookup_decl_def(resolved.tables, decl_id) {
+    #none -> st,
+    fn_def -> match ret_ty {
+      #none -> st,
+      rt -> match resolve_ast_ty_struct(env, resolved, rt) {
+        #none -> st,
+        sdef -> st with { fn_ret_struct_origin = st.fn_ret_struct_origin.set(fn_def.raw, sdef) },
+      },
+    },
+  };
+  loop i {
+    initial .cur = st1;
+    while i < params.len;
+    match params[i] {
+      #outOfBounds -> {
+        break;
+      },
+      p -> {
+        cur' = match p.ty {
+          #none -> cur,
+          pty -> match resolve_ast_ty_struct(env, resolved, pty) {
+            #none -> cur,
+            sdef -> match lookup_binder_def(env, p.name, p.span) {
+              #none -> cur,
+              pdef -> cur with { def_struct_origin = cur.def_struct_origin.set(pdef.raw, sdef) },
+            },
+          },
+        };
+      },
+    };
+  }.cur
+}
+
+/// Seeds single-target binding origins for a declaration or statement `bind`.
+seed_single_bind_origin(
+  st: MemberOriginState,
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  def_id: DefId,
+  ty_opt: int | #none,
+  value: ExprId,
+) -> MemberOriginState {
+  st1 = st with { bind_rhs_expr = st.bind_rhs_expr.set(def_id.raw, value) };
+  match ty_opt {
+    #none -> st1,
+    tid -> match resolve_ast_ty_struct(env, resolved, tid) {
+      #none -> st1,
+      sdef -> st1 with { def_struct_origin = st1.def_struct_origin.set(def_id.raw, sdef) },
+    },
+  }
+}
+
+/// Extracts the single bound symbol from [targets] when `targets` is `[#name(sym)]`.
+single_bind_name(targets: [BindTarget]) -> SymId | #none = if targets.len == 1 {
+  match targets[0] { #name(sym) -> sym, _ -> #none }
+} else { #none };
+
+/// Seeds nominal struct origins for one declaration [decl_id].
+seed_decl_origins(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  decl_id: DeclId,
+) -> MemberOriginState = match arena_decl(ast, decl_id) {
+  #function(f) -> seed_fn_like_origins(st, env, resolved, decl_id, f.params, f.ret_ty),
+  #method(m) -> seed_fn_like_origins(st, env, resolved, decl_id, m.params, m.ret_ty),
+  #struct(sd) -> match lookup_decl_def(resolved.tables, decl_id) {
+    #none -> st,
+    owner -> loop i {
+      initial .cur = st;
+      while i < sd.fields.len;
+      match sd.fields[i] {
+        #outOfBounds -> {
+          break;
+        },
+        fld -> {
+          cur' = match fld {
+            #typed(tf) -> match resolve_ast_ty_struct(env, resolved, tf.ty) {
+              #none -> cur,
+              sdef -> cur with {
+                field_struct_origin = cur.field_struct_origin.set((owner.raw, tf.name.raw), sdef),
+              },
+            },
+            _ -> cur,
+          };
+        },
+      };
+    }.cur,
+  },
+  #bind(b) -> match single_bind_name(b.targets) {
+    #none -> st,
+    sym -> {
+      def_opt = match lookup_decl_def(resolved.tables, decl_id) {
+        #none -> match arena_decl_span(ast, decl_id) {
+          #none -> #none,
+          sp -> lookup_binder_def(env, sym, sp),
+        },
+        d -> d,
+      };
+      match def_opt {
+        #none -> st,
+        def_id -> seed_single_bind_origin(st, env, resolved, def_id, b.ty, b.value),
+      }
+    },
+  },
+  _ -> st,
+};
+
+/// Seeds nominal struct origins for one statement [stmt_id].
+seed_stmt_origins(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  stmt_id: StmtId,
+) -> MemberOriginState = match arena_stmt(ast, stmt_id) {
+  #bind(b) -> match single_bind_name(b.targets) {
+    #none -> st,
+    sym -> match arena_stmt_span(ast, stmt_id) {
+      #none -> st,
+      sp -> match lookup_binder_def(env, sym, sp) {
+        #none -> st,
+        def_id -> seed_single_bind_origin(st, env, resolved, def_id, b.ty, b.value),
+      },
+    },
+  },
+  _ -> st,
+};
+
+/// Seeds struct-by-record-type and resolver `DefKind` field/method maps into [st].
+seed_def_and_struct_maps(st: MemberOriginState, env: TypeEnv, resolved: ResolvedUnit) -> MemberOriginState {
+  s_keys = env.struct_defs.keys();
+  st1 = loop i {
+    initial .cur = st;
+    while i < s_keys.len;
+    match s_keys[i] {
+      #outOfBounds -> {
+        break;
+      },
+      sraw -> {
+        cur' = match env.struct_defs.get(sraw) {
+          #notFound -> cur,
+          info -> {
+            prev: [DefId] = cur.struct_by_record_ty.get(info.record_ty.raw) else #notFound -> [];
+            cur with {
+              struct_by_record_ty = cur.struct_by_record_ty.set(
+                info.record_ty.raw,
+                prev.push(DefId(raw: sraw)),
+              ),
+            }
+          },
+        };
+      },
+    };
+  }.cur;
+  loop i {
+    initial .cur = st1;
+    while i < resolved.defs.len;
+    match resolved.defs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      info -> {
+        cur' = match info.kind {
+          #dkField(owner) -> cur with {
+            struct_field_defs = cur.struct_field_defs.set((owner.raw, info.name.raw), DefId(raw: i)),
+          },
+          #dkMethod(receiver) -> match env.struct_by_name.get(receiver.raw) {
+            #notFound -> cur,
+            sdef -> cur with { method_recv_struct = cur.method_recv_struct.set(i, sdef) },
+          },
+          _ -> cur,
+        };
+      },
+    };
+  }.cur
+}
+
+/// Lazily populates [st] once after struct lowering and signature collection.
+///
+/// Mirrors `member_res::ensure_seeded`.
+ensure_seeded(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+) -> MemberOriginState {
+  if st.seeded { st } else {
+    st1 = seed_def_and_struct_maps(st with { seeded = true }, env, resolved);
+    dc = arena_decl_count(ast);
+    st2 = loop raw {
+      initial .cur = st1;
+      while raw < dc;
+      cur' = seed_decl_origins(cur, env, ast, resolved, raw);
+    }.cur;
+    sc = arena_stmt_count(ast);
+    loop raw {
+      initial .cur = st2;
+      while raw < sc;
+      cur' = seed_stmt_origins(cur, env, ast, resolved, raw);
+    }.cur
+  }
+}
+
+/// Seeds nominal struct-origin indices once after struct lowering and signature collection.
+///
+/// Mirrors `member_res::seed_struct_origins`.
+seed_struct_origins(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  _top_decls: [DeclId],
+) -> MemberOriginState = ensure_seeded(st, env, ast, resolved);

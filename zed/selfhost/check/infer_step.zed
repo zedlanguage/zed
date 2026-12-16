@@ -15,9 +15,20 @@ import resolve.model.{DefId};
 
 import span.types.{Span};
 
-import syntax.ast.decl_annot.{Annot};
+import syntax.ast.decl_annot.{Annot, BindTarget};
 
-import syntax.ast.expr_ops.{BinOp, FieldUpdate, ParBoolOp, Param, RangeKind, RecordField, UnaryOp};
+import syntax.ast.expr_ops.{
+  BinOp,
+  CallArg,
+  ElseArm,
+  FieldUpdate,
+  MatchArm,
+  ParBoolOp,
+  Param,
+  RangeKind,
+  RecordField,
+  UnaryOp,
+};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
@@ -36,12 +47,22 @@ callable_frame_new(ctx: FnContext, fn_def: DefId | #none) -> CallableFrame = Cal
   return_tys: [],
 );
 
+/// Creates a [CallableFrame] with no associated function definition (`CallableFrame::new`).
+callable_frame_plain(ctx: FnContext) -> CallableFrame = callable_frame_new(ctx, #none);
+
+/// Creates a [CallableFrame] with explicit [fn_def] (`CallableFrame::with_def`).
+callable_frame_with_def(ctx: FnContext, fn_def: DefId | #none) -> CallableFrame = callable_frame_new(
+  ctx,
+  fn_def,
+);
+
 /// Deferred local-function body checking specification.
 struct LocalFnBodySpec {
   def_id: DefId | #none,
   params: [Param],
   param_tys: [TypeId],
   declared_ret: (TypeId, Span) | #none,
+  ret_hole_ast: int | #none,
   body: ExprId,
   this_ty: TypeId | #none,
   decl_span: Span,
@@ -54,6 +75,7 @@ struct LocalFnFinishSpec {
   def_id: DefId | #none,
   param_tys: [TypeId],
   declared_ret: (TypeId, Span) | #none,
+  ret_hole_ast: int | #none,
   body: ExprId,
   decl_span: Span,
   has_checked_annot: bool,
@@ -70,13 +92,69 @@ struct IfElseFrame {
   else_unreachable: bool,
 }
 
+/// Completion state for short-circuit boolean expressions (`&&` / `||`).
+struct ShortCircuitFinishSpec { id: ExprId, op: BinOp, mark: TxMark, rhs_unreachable: bool, span: Span }
+
+/// Completion state for local `bind` statements.
+struct BindStmtFinishSpec {
+  targets: [BindTarget],
+  ann_ty: (TypeId, Span) | #none,
+  val_expr: ExprId,
+  stmt_span: Span,
+}
+
+/// State carried across `if` condition and `then` branch transitions.
+struct IfBranchSpec {
+  id: ExprId,
+  cond: ExprId,
+  then_br: ExprId,
+  else_br: ExprId | #none,
+  mode: CheckMode,
+  then_mark: TxMark | #none,
+  then_unreachable: bool,
+}
+
+/// State carried across lambda entry and completion.
+struct LambdaStepSpec { id: ExprId, params: [Param], param_tys: [TypeId], body: ExprId, mode: CheckMode }
+
+/// State carried across call and method-call entry/completion steps.
+struct CallStepSpec {
+  id: ExprId,
+  callee: ExprId | #none,
+  name: SymId,
+  args: [CallArg],
+  arg_meta: [(SymId | #none, Span)],
+  has_callee_ty: bool,
+  recv_span: Span,
+  span: Span,
+}
+
+/// State carried across `else` expression arm iteration.
+struct ElseArmStepSpec {
+  id: ExprId,
+  base: ExprId,
+  arms: [ElseArm],
+  idx: int,
+  non_atom: TypeId,
+  remaining_atoms: TypeId,
+  arm_tys: [TypeId],
+  mode: CheckMode,
+  mark: TxMark | #none,
+}
+
+/// State carried across `match` entry and scrutinee completion.
+struct MatchEntrySpec { id: ExprId, scrutinee: ExprId, arms: [MatchArm], mode: CheckMode }
+
 /// Explicit heap worklist frame driving iterative bidirectional expression checking.
 type Step = #stEnterExpr(ExprId, CheckMode)
   | #stFinishUnary(ExprId, UnaryOp, Span)
   | #stFinishBinary(ExprId, BinOp, Span, Span)
   | #stAfterShortCircuitLhs(ExprId, BinOp, ExprId, ExprId, Span)
+  | #stFinishShortCircuit(ShortCircuitFinishSpec)
   | #stAfterReduceLhs(ExprId, ExprId, ExprId, Span)
   | #stFinishReduce(ExprId, ExprId, TypeId, ExprId, Span)
+  | #stAfterRemapSource(ExprId, Span)
+  | #stFinishRemap(ExprId, Span)
   | #stFinishIs(ExprId, bool, int)
   | #stFinishRange(ExprId, RangeKind, bool, Span)
   | #stFinishTuple(ExprId, int)
@@ -91,15 +169,66 @@ type Step = #stEnterExpr(ExprId, CheckMode)
   | #stEnterWith(ExprId, ExprId, [FieldUpdate], Span)
   | #stFinishWith(ExprId, [FieldUpdate], Span)
   | #stEnterBlock(ExprId, [StmtId], ExprId | #none, CheckMode, Span)
+  | #stExecStmt(StmtId)
+  | #stFinishBindStmt(BindStmtFinishSpec)
+  | #stFinishReturnStmt(ExprId | #none, int, Span)
+  | #stEnterLocalFnBody(LocalFnBodySpec)
+  | #stFinishLocalFn(LocalFnFinishSpec)
+  | #stFinishLocalContractPred(SymId, Span)
+  | #stFinishAnnotated(ExprId)
   | #stFinishBlock(ExprId, TxMark, Span)
   | #stEnterIf(ExprId, ExprId, ExprId, ExprId | #none, CheckMode, Span)
+  | #stAfterIfCond(IfBranchSpec)
+  | #stAfterIfThen(IfBranchSpec)
   | #stFinishIf(IfElseFrame)
+  | #stAfterIfElse(IfElseFrame)
+  | #stEnterLambda(LambdaStepSpec)
+  | #stFinishLambda(LambdaStepSpec, TxMark)
+  | #stFinishLambdaInterBranch(LambdaStepSpec, TxMark)
+  | #stEnterCall(CallStepSpec)
+  | #stAfterCallCallee(CallStepSpec)
+  | #stFinishCall(CallStepSpec)
+  | #stEnterMethodCall(CallStepSpec)
+  | #stAfterMethodRecv(CallStepSpec)
+  | #stEnterElse(ElseArmStepSpec)
+  | #stAfterElseBase(ElseArmStepSpec)
+  | #stNextElseArm(ElseArmStepSpec)
+  | #stAfterElseArm(ElseArmStepSpec)
+  | #stEnterMatch(MatchEntrySpec)
+  | #stAfterMatchScrutinee(MatchEntrySpec)
   | #stNextMatchArm(MatchCheckState)
   | #stAfterMatchGuard(ExprId, ExprId, CheckMode)
   | #stAfterMatchArm(MatchCheckState, TxMark)
   | #stFinishParBool(ExprId, ParBoolOp, int, Span)
   | #stEvalPunArg(SymId, Span, PunSite, CheckMode)
-  | #stFinishLocalFn(LocalFnFinishSpec);
+  | #stPopDiscard;
+
+/// Returns the expression handle whose typing finishes on [step] for `SeqOrderFact` propagation.
+///
+/// Mirrors `Step::order_expr_id`.
+step_order_expr_id(step: Step) -> ExprId | #none = match step {
+  #stEnterExpr(id, _) -> id,
+  #stFinishRange(id, _, _, _) -> id,
+  #stFinishArray(id, _) -> id,
+  #stFinishDisplay(id, _, _) -> id,
+  #stFinishBlock(id, _, _) -> id,
+  #stFinishField(id, _, _, _, _) -> id,
+  #stFinishCall(cs) -> cs.id,
+  #stFinishFacet(id, _, _, _) -> id,
+  #stNextElseArm(es) -> es.id,
+  #stFinishIf(f) -> f.id,
+  #stAfterIfElse(f) -> f.id,
+  #stNextMatchArm(st) -> st.id,
+  _ -> #none,
+};
+
+/// Formats the diagnostic message when an unexpected [step] reaches [router].
+///
+/// Mirrors `infer_step::unrouted_step`.
+unrouted_step_msg(router: Utf8String, step: Step) -> Utf8String = match step_order_expr_id(step) {
+  #none -> "unrouted Step variant reached " ++ router,
+  _ -> "unrouted ordered Step variant reached " ++ router,
+};
 
 /// Pushes `#stEnterExpr(eid, #synth)` frames onto [work] in reverse order so `exprs[0]` runs first.
 push_synth_rev(exprs: [ExprId], work: [Step]) -> [Step] = loop {
@@ -107,5 +236,14 @@ push_synth_rev(exprs: [ExprId], work: [Step]) -> [Step] = loop {
   initial .w = work;
   while i >= 0;
   w' = w.push(#stEnterExpr(exprs[i] else #outOfBounds -> -1, #synth));
+  i' = i - 1;
+}.w;
+
+/// Pushes `#stEnterExpr(eid, mode)` frames onto [work] in reverse order so `exprs[0]` runs first.
+push_mode_rev(exprs: [ExprId], mode: CheckMode, work: [Step]) -> [Step] = loop {
+  initial i = exprs.len - 1;
+  initial .w = work;
+  while i >= 0;
+  w' = w.push(#stEnterExpr(exprs[i] else #outOfBounds -> -1, mode));
   i' = i - 1;
 }.w;

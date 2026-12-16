@@ -1,0 +1,454 @@
+//! Polarity algebra, clamped-branch recognition, and iterative `@monotone` body verification helpers backing
+//! `check.fix_check.monotone`.
+//!
+//! Mirrors: crates/zed-check/src/fix_check/monotone.rs
+
+import check.fix_check.guards.{unwrap_single_expr_block_opt};
+
+import check.gen.boundary_expr.{extract_const_i64};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Minimum signed 64-bit integer bound for checked negation in `extract_var_plus_const`.
+local I64_MIN = -9223372036854775807 - 1;
+
+/// Polarity tag used by `@monotone` call, method, and clamped-branch evaluators.
+type MonPol = #invariant
+  | #monotone
+  | #antiMonotone
+  | #bitMonotone
+  | #bitAntiMonotone
+  | #defMonotone
+  | #unknown;
+
+/// Worklist step for iterative `@monotone` body verification.
+local type MonStep = #eval(ExprId)
+  | #unary(UnaryOp)
+  | #binary(BinOp)
+  | #call(SymId | #none, int)
+  | #method(SymId, int);
+
+/// Returns `true` iff [name] is a built-in monotone lattice operation (`max`, `min`, `bitOr`, `bitAnd`).
+monotone_is_prelude_builtin(name: Utf8String) -> bool {
+  name == "max" || name == "min" || name == "bitOr" || name == "bitAnd"
+}
+
+/// Returns `true` iff [p] is `#invariant` or `#monotone`.
+mon_pol_is_mono_or_inv(p: MonPol) -> bool = p is #invariant || p is #monotone;
+
+/// Returns `true` iff [p] lies in the natural order (`#invariant`, `#monotone`, or `#antiMonotone`).
+local mon_pol_is_natural(p: MonPol) -> bool = p is #invariant || p is #monotone || p is #antiMonotone;
+
+/// Returns `true` iff [p] lies in the bitwise order (`#invariant`, `#bitMonotone`, or `#bitAntiMonotone`).
+local mon_pol_is_bit(p: MonPol) -> bool = p is #invariant || p is #bitMonotone || p is #bitAntiMonotone;
+
+/// Flips natural-order polarity (`#monotone` <-> `#antiMonotone`).
+local mon_pol_flip(p: MonPol) -> MonPol = match p {
+  #invariant -> #invariant,
+  #monotone -> #antiMonotone,
+  #antiMonotone -> #monotone,
+  _ -> #unknown,
+};
+
+/// Joins two [MonPol] polarities conservatively.
+local mon_pol_join(a: MonPol, b: MonPol) -> MonPol = match a {
+  #invariant -> b,
+  #unknown -> #unknown,
+  pa -> match b { #invariant -> pa, pb -> if pa == pb then pa else #unknown },
+};
+
+/// Evaluates membership polarity `elem in coll` / `coll.contains(elem)`.
+local eval_in_mon_pol(elem: MonPol, coll: MonPol) -> MonPol = if elem is #invariant
+  && mon_pol_is_natural(coll) { coll } else { #unknown };
+
+/// Folds [init] and [args] under a verified `@monotone` callable requiring every operand to be monotone or
+/// invariant.
+fold_monotone_operands(init: MonPol, args: [MonPol]) -> MonPol {
+  if !mon_pol_is_mono_or_inv(init) { #unknown } else {
+    loop i {
+      initial .acc = init;
+      while i < args.len && !(acc is #unknown);
+      match args[i] {
+        #outOfBounds -> {
+          break;
+        },
+        p -> if !mon_pol_is_mono_or_inv(p) {
+          acc' = #unknown;
+        } else {
+          acc' = mon_pol_join(acc, p);
+        },
+      };
+    }.acc
+  }
+}
+
+/// Returns `true` iff every polarity in [args] is `#invariant`.
+local all_invariant(args: [MonPol]) -> bool = loop i {
+  initial .ok = true;
+  while i < args.len && ok;
+  match args[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> if !(a is #invariant) {
+      ok' = false;
+    },
+  };
+}.ok;
+
+/// Evaluates whitelist polarity for a method call (`recv.method(args...)`).
+eval_method_pol(
+  it: StringInterner,
+  method: SymId,
+  recv: MonPol,
+  args: [MonPol],
+  is_monotone_def: bool,
+  is_user_selected: bool,
+  is_local_selected: bool,
+) -> MonPol {
+  if recv is #invariant && all_invariant(args) {
+    if is_local_selected then #unknown else #invariant
+  } else if is_monotone_def { fold_monotone_operands(recv, args) } else if is_user_selected {
+    #unknown
+  } else if args.len != 1 { #unknown } else {
+    a0 = args[0] else #outOfBounds -> #unknown;
+    nm = match interner_resolve(it, method) { #none -> "", s -> s };
+    if nm == "union" && mon_pol_is_mono_or_inv(recv) && mon_pol_is_mono_or_inv(a0) {
+      mon_pol_join(recv, a0)
+    } else if nm == "insert" && a0 is #invariant && mon_pol_is_mono_or_inv(recv) { recv } else if (nm == "max"
+      || nm == "min")
+      && mon_pol_is_natural(recv)
+      && mon_pol_is_natural(a0) { mon_pol_join(recv, a0) } else if nm == "contains" {
+      eval_in_mon_pol(a0, recv)
+    } else { #unknown }
+  }
+}
+
+/// Evaluates whitelist polarity for a named function call (`callee(args...)`).
+eval_call_pol(
+  it: StringInterner,
+  callee: SymId,
+  args: [MonPol],
+  is_monotone_def: bool,
+  is_prelude_builtin: bool,
+  is_non_capturing_static: bool,
+) -> MonPol {
+  if all_invariant(args) {
+    if is_non_capturing_static then #invariant else #unknown
+  } else if is_monotone_def { fold_monotone_operands(#invariant, args) } else if !is_prelude_builtin
+    || args.len != 2 { #unknown } else {
+    a = args[0] else #outOfBounds -> #unknown;
+    b = args[1] else #outOfBounds -> #unknown;
+    nm = match interner_resolve(it, callee) { #none -> "", s -> s };
+    if (nm == "max" || nm == "min") && mon_pol_is_natural(a) && mon_pol_is_natural(b) {
+      mon_pol_join(a, b)
+    } else if (nm == "bitOr" || nm == "bitAnd") && mon_pol_is_bit(a) && mon_pol_is_bit(b) {
+      mon_pol_join(a, b)
+    } else { #unknown }
+  }
+}
+
+/// Reverses a relational comparison operator when swapping operands.
+flip_cmp(op: BinOp) -> BinOp | #none = match op {
+  #lt -> #gt,
+  #le -> #ge,
+  #gt -> #lt,
+  #ge -> #le,
+  _ -> #none,
+};
+
+/// Extracts signed constant offset `k` from `var`, `var + k`, `k + var`, or `var - k`.
+extract_var_plus_const(ast: AstArena, it: StringInterner, eid: ExprId, var: SymId) -> int
+  | #none = match arena_expr(ast, eid) {
+  #name(s) -> if s.raw == var.raw then 0 else #none,
+  #binary(b) -> {
+    lhs_is_var = match arena_expr(ast, b.lhs) { #name(s) -> s.raw == var.raw, _ -> false };
+    rhs_is_var = match arena_expr(ast, b.rhs) { #name(s) -> s.raw == var.raw, _ -> false };
+    if b.op is #add && lhs_is_var { extract_const_i64(ast, it, b.rhs) } else if b.op is #add && rhs_is_var {
+      extract_const_i64(ast, it, b.lhs)
+    } else if b.op is #sub && lhs_is_var {
+      match extract_const_i64(ast, it, b.rhs) { #none -> #none, k -> if k == I64_MIN then #none else -k }
+    } else { #none }
+  },
+  _ -> #none,
+};
+
+/// Matches a branch pair `(var + offset, const)` in either order for [eval_clamped_if_pol].
+local match_clamped_branches(
+  ast: AstArena,
+  it: StringInterner,
+  cmp_op: BinOp,
+  t_inner: ExprId,
+  e_inner: ExprId,
+  var: SymId,
+) -> (bool, int, int) | #none = match extract_var_plus_const(ast, it, t_inner, var) {
+  #none -> match extract_const_i64(ast, it, t_inner) {
+    #none -> #none,
+    c -> match extract_var_plus_const(ast, it, e_inner, var) {
+      #none -> #none,
+      off -> (cmp_op is #gt || cmp_op is #ge, off, c),
+    },
+  },
+  off -> match extract_const_i64(ast, it, e_inner) {
+    #none -> #none,
+    c -> (cmp_op is #lt || cmp_op is #le, off, c),
+  },
+};
+
+/// Recognizes provably monotone clamped integer branches such as `if n < 100 { n + 1 } else { 100 }`.
+eval_clamped_if_pol(
+  ast: AstArena,
+  it: StringInterner,
+  cond: ExprId,
+  then_br: ExprId,
+  else_br: ExprId,
+  is_var_monotone: SymId -> bool,
+  disallow_arith_shift: bool,
+) -> MonPol | #none = match arena_expr(ast, cond) {
+  #binary(b) -> {
+    parsed: (SymId, BinOp, int) | #none = match arena_expr(ast, b.lhs) {
+      #name(v) -> match extract_const_i64(ast, it, b.rhs) { #none -> #none, c -> (v, b.op, c) },
+      _ -> match arena_expr(ast, b.rhs) {
+        #name(v) -> match flip_cmp(b.op) {
+          #none -> #none,
+          fop -> match extract_const_i64(ast, it, b.lhs) { #none -> #none, c -> (v, fop, c) },
+        },
+        _ -> #none,
+      },
+    };
+    match parsed {
+      #none -> #none,
+      p -> {
+        cmp_ok = p[1] is #lt || p[1] is #le || p[1] is #gt || p[1] is #ge;
+        if !cmp_ok || !is_var_monotone(p[0]) { #none } else {
+          match unwrap_single_expr_block_opt(ast, then_br) {
+            #none -> #none,
+            t_in -> match unwrap_single_expr_block_opt(ast, else_br) {
+              #none -> #none,
+              e_in -> match match_clamped_branches(ast, it, p[1], t_in, e_in, p[0]) {
+                #none -> #none,
+                br -> if disallow_arith_shift && br[1] != 0 { #none } else {
+                  ok = if br[0] {
+                    x_max = p[2] - (if p[1] is #lt || p[1] is #ge then 1 else 0);
+                    x_max + br[1] <= br[2]
+                  } else {
+                    x_min = p[2] + (if p[1] is #gt || p[1] is #le then 1 else 0);
+                    br[2] <= x_min + br[1]
+                  };
+                  if ok then #monotone else #none
+                },
+              },
+            },
+          }
+        }
+      },
+    }
+  },
+  _ -> #none,
+};
+
+/// Combines binary operator polarity inside `@monotone` body verification.
+local combine_mon_bin(op: BinOp, lp: MonPol, rp: MonPol) -> MonPol = match op {
+  #add -> mon_pol_join(lp, rp),
+  #sub -> mon_pol_join(lp, mon_pol_flip(rp)),
+  #or -> mon_pol_join(lp, rp),
+  #and -> mon_pol_join(lp, rp),
+  #concat -> mon_pol_join(lp, rp),
+  #ge -> if lp is #invariant { mon_pol_flip(rp) } else if rp is #invariant { lp } else { #unknown },
+  #gt -> if lp is #invariant { mon_pol_flip(rp) } else if rp is #invariant { lp } else { #unknown },
+  #le -> if lp is #invariant { rp } else if rp is #invariant { mon_pol_flip(lp) } else { #unknown },
+  #lt -> if lp is #invariant { rp } else if rp is #invariant { mon_pol_flip(lp) } else { #unknown },
+  #in -> eval_in_mon_pol(lp, rp),
+  #notIn -> mon_pol_flip(eval_in_mon_pol(lp, rp)),
+  _ -> if lp is #invariant && rp is #invariant then #invariant else #unknown,
+};
+
+/// Steps one `#eval(eid)` frame in iterative `@monotone` body verification.
+local step_mon_eval(
+  ast: AstArena,
+  it: StringInterner,
+  param_map: Map(int, bool),
+  this_pol: MonPol,
+  eid: ExprId,
+  rest: [MonStep],
+  vs: [MonPol],
+) -> ([MonStep], [MonPol]) = match arena_expr(ast, eid) {
+  #int(_) -> (rest, vs.push(#invariant)),
+  #bool(_) -> (rest, vs.push(#invariant)),
+  #string(_) -> (rest, vs.push(#invariant)),
+  #atom(_) -> (rest, vs.push(#invariant)),
+  #this -> (rest, vs.push(this_pol)),
+  #name(s) -> (rest, vs.push(if param_map.contains(s.raw) then #monotone else #invariant)),
+  #unary(u) -> (rest.push(#unary(u.op)).push(#eval(u.operand)), vs),
+  #binary(b) -> (rest.push(#binary(b.op)).push(#eval(b.rhs)).push(#eval(b.lhs)), vs),
+  #block(bl) -> if bl.stmts.len == 0 {
+    match bl.tail { #none -> (rest, vs.push(#invariant)), t -> (rest.push(#eval(t)), vs) }
+  } else { (rest, vs.push(#unknown)) },
+  #if(ie) -> match ie.else_branch {
+    #none -> (rest, vs.push(#unknown)),
+    eb -> match eval_clamped_if_pol(
+      ast,
+      it,
+      ie.cond,
+      ie.then_branch,
+      eb,
+      s -> param_map.contains(s.raw),
+      false,
+    ) {
+      #none -> (rest, vs.push(#unknown)),
+      p -> (rest, vs.push(p)),
+    },
+  },
+  #call(c) -> {
+    cs: SymId | #none = match arena_expr(ast, c.callee) { #name(s) -> s, _ -> #none };
+    s1 = rest.push(#call(cs, c.args.len));
+    s2 = loop {
+      initial i = c.args.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = match c.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(#eval(v)) } };
+      i' = i - 1;
+    }.s;
+    (s2, vs)
+  },
+  #methodCall(mc) -> {
+    s1 = rest.push(#method(mc.method, mc.args.len));
+    s2 = loop {
+      initial i = mc.args.len - 1;
+      initial .s = s1;
+      while i >= 0;
+      s' = match mc.args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(#eval(v)) } };
+      i' = i - 1;
+    }.s;
+    (s2.push(#eval(mc.receiver)), vs)
+  },
+  _ -> (rest, vs.push(#unknown)),
+};
+
+/// Pops [n] polarities from [vs] in reverse order, returning `(remaining_stack, popped_args)`.
+local pop_n_pols(vs: [MonPol], n: int) -> ([MonPol], [MonPol]) {
+  rev = loop {
+    initial .s = vs;
+    initial .acc: [MonPol] = [];
+    initial rem = n;
+    while rem > 0 && s.len > 0;
+    match s.pop() {
+      #empty -> {
+        break;
+      },
+      (s1, p) -> {
+        s' = s1;
+        acc' = acc.push(p);
+        rem' = rem - 1;
+      },
+    };
+  };
+  fwd = loop {
+    initial i = rev.acc.len - 1;
+    initial .out: [MonPol] = [];
+    while i >= 0;
+    out' = out.push(rev.acc[i] else #outOfBounds -> #unknown);
+    i' = i - 1;
+  }.out;
+  (rev.s, fwd)
+}
+
+/// Statically verifies that [body] is monotone in [params] (and `this` when [is_method]) given [verified].
+verify_monotone_body(
+  ast: AstArena,
+  it: StringInterner,
+  params: [Param],
+  body: ExprId,
+  is_method: bool,
+  verified: Map(int, bool),
+) -> bool {
+  pmap = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < params.len;
+    m' = match params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, true) };
+  }.m;
+  this_pol: MonPol = if is_method then #monotone else #invariant;
+  vals = loop {
+    initial stk: [MonStep] = [#eval(body)];
+    initial .vs: [MonPol] = [];
+    while stk.len > 0;
+    match stk.pop() {
+      #empty -> {
+        break;
+      },
+      (rest, step) -> match step {
+        #eval(eid) -> {
+          r = step_mon_eval(ast, it, pmap, this_pol, eid, rest, vs);
+          stk' = r[0];
+          vs' = r[1];
+        },
+        #unary(op) -> {
+          stk' = rest;
+          match vs.pop() {
+            #empty -> {
+              break;
+            },
+            (r0, p) -> {
+              vs' = r0.push(match op { #neg -> mon_pol_flip(p), #not -> mon_pol_flip(p) });
+            },
+          };
+        },
+        #binary(op) -> {
+          stk' = rest;
+          match vs.pop() {
+            #empty -> {
+              break;
+            },
+            (r1, rp) -> match r1.pop() {
+              #empty -> {
+                break;
+              },
+              (r0, lp) -> {
+                vs' = r0.push(combine_mon_bin(op, lp, rp));
+              },
+            },
+          };
+        },
+        #call(cs_opt, n) -> {
+          stk' = rest;
+          popped = pop_n_pols(vs, n);
+          out_p: MonPol = match cs_opt {
+            #none -> #unknown,
+            cs -> {
+              cn = match interner_resolve(it, cs) { #none -> "", s -> s };
+              eval_call_pol(
+                it,
+                cs,
+                popped[1],
+                verified.contains(cs.raw),
+                monotone_is_prelude_builtin(cn),
+                !pmap.contains(cs.raw),
+              )
+            },
+          };
+          vs' = popped[0].push(out_p);
+        },
+        #method(ms, n) -> {
+          stk' = rest;
+          popped = pop_n_pols(vs, n);
+          match popped[0].pop() {
+            #empty -> {
+              break;
+            },
+            (r0, recv_p) -> {
+              out_p = eval_method_pol(it, ms, recv_p, popped[1], verified.contains(ms.raw), false, false);
+              vs' = r0.push(out_p);
+            },
+          };
+        },
+      },
+    };
+  }.vs;
+  mon_pol_is_mono_or_inv(vals[vals.len - 1] else #outOfBounds -> #unknown)
+}

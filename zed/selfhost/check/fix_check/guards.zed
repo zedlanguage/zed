@@ -1,4 +1,6 @@
-//! Guard helpers, `FixClassification` model types, keyed-push analysis, and failure-atom checks.
+//! Absence-guarded partial-map insertion, loose failure-atom exclusion, `FixClassification` model types, and
+//! keyed-push uniqueness helpers backing `check.fix_check.updates` (`design/03-04 §4.6`,
+//! `design/06-04 §4.3 #11`, `R5-03/ddg-static-gen-b`).
 //!
 //! Mirrors: crates/zed-check/src/fix_check/guards.rs
 
@@ -8,7 +10,11 @@ import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import span.types.{Span};
 
-import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.gen.{GenVarUpdate};
 
 import syntax.ast.ids.{ExprId};
 
@@ -47,6 +53,49 @@ struct FixClassification {
 /// Key expression shape recognized for keyed definedness pushes `m'[k] <- v`.
 type PushKeyForm = #constInt(int) | #varKey(SymId) | #dynamicKey;
 
+/// Full static key form for proving pairwise distinctness across `m'[k_i] <- v_i` pushes.
+type RichPushKeyForm = #intConst(int)
+  | #affine(SymId, int)
+  | #strConst(SymId)
+  | #atomConst(SymId)
+  | #boolConst(bool)
+  | #opaque;
+
+/// Minimal polarity projection needed by absence-guard and definedness-argument checks.
+type GuardPolKind = #invariant | #defMonotone | #other;
+
+/// Unwraps a zero-statement `{ tail }` block expression iteratively, returning `#none` if a block has
+/// statements or no tail.
+unwrap_single_expr_block_opt(ast: AstArena, eid: ExprId) -> ExprId | #none = loop {
+  initial .cur: ExprId | #none = eid;
+  initial done = false;
+  while !done;
+  match cur {
+    #none -> {
+      done' = true;
+    },
+    c -> match arena_expr(ast, c) {
+      #block(b) -> if b.stmts.len > 0 {
+        cur' = #none;
+        done' = true;
+      } else {
+        match b.tail {
+          #none -> {
+            cur' = #none;
+            done' = true;
+          },
+          t -> {
+            cur' = t;
+          },
+        }
+      },
+      _ -> {
+        done' = true;
+      },
+    },
+  };
+}.cur;
+
 /// Unwraps a zero-statement `{ tail }` block expression iteratively.
 unwrap_single_expr_block(ast: AstArena, eid: ExprId) -> ExprId = loop {
   initial .cur = eid;
@@ -77,32 +126,198 @@ is_map_type(arena: TypeArena, ty: TypeId) -> bool = match ty_arena_get(arena, ty
   _ -> false,
 };
 
+/// Returns `true` iff expression [eid] has a partial map/morphism carrier in [expr_types].
+is_map_expr_type(arena: TypeArena, expr_types: Map(int, TypeId), eid: ExprId) -> bool = match expr_types.get(
+  eid,
+) {
+  #notFound -> false,
+  ty -> is_map_type(arena, ty),
+};
+
+/// Returns `true` iff [base] follows common map/memo identifier naming conventions.
+base_looks_like_map(it: StringInterner, base: SymId) -> bool = match interner_resolve(it, base) {
+  "m" -> true,
+  "map" -> true,
+  "memo" -> true,
+  "tbl" -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff expressions [a] and [b] are syntactically identical simple keys.
+simple_key_eq(ast: AstArena, a: ExprId, b: ExprId) -> bool = match arena_expr(ast, a) {
+  #name(x) -> match arena_expr(ast, b) { #name(y) -> x.raw == y.raw, _ -> false },
+  #int(x) -> match arena_expr(ast, b) { #int(y) -> x.raw == y.raw, _ -> false },
+  #string(x) -> match arena_expr(ast, b) { #string(y) -> x.raw == y.raw, _ -> false },
+  #atom(x) -> match arena_expr(ast, b) { #atom(y) -> x.raw == y.raw, _ -> false },
+  #bool(x) -> match arena_expr(ast, b) { #bool(y) -> x == y, _ -> false },
+  _ -> false,
+};
+
 /// Returns `true` iff [eid] may synthesize loose failure atoms (forbidden in `fix` steps).
 expr_yields_loose_failure_atoms(arena: TypeArena, expr_types: Map(int, TypeId), eid: ExprId) -> bool {
   match expr_types.get(eid) { #notFound -> false, ty -> has_atoms(arena, ty) }
 }
 
+/// Pushes all argument value expressions of [args] onto [stk].
+local push_call_arg_values(args: [CallArg], stk: [ExprId]) -> [ExprId] = loop i {
+  initial .s = stk;
+  while i < args.len;
+  s' = match args[i] { #outOfBounds -> s, a -> match a.value { #none -> s, v -> s.push(v) } };
+}.s;
+
+/// Pushes all unhandled child expressions of [eid] onto [stk] for loose failure-atom scanning.
+local push_atom_check_children(ast: AstArena, eid: ExprId, stk: [ExprId]) -> [ExprId] = match arena_expr(
+  ast,
+  eid,
+) {
+  #else(el) -> loop i {
+    initial .s = stk;
+    while i < el.arms.len;
+    s' = match el.arms[i] { #outOfBounds -> s, a -> s.push(a.body) };
+  }.s,
+  #unary(u) -> stk.push(u.operand),
+  #field(f) -> stk.push(f.receiver),
+  #binary(b) -> stk.push(b.lhs).push(b.rhs),
+  #index(ix) -> stk.push(ix.receiver).push(ix.index),
+  #call(c) -> push_call_arg_values(c.args, stk.push(c.callee)),
+  #methodCall(mc) -> push_call_arg_values(mc.args, stk.push(mc.receiver)),
+  #if(ie) -> {
+    s1 = stk.push(ie.cond).push(ie.then_branch);
+    match ie.else_branch { #none -> s1, eb -> s1.push(eb) }
+  },
+  #match(m) -> loop i {
+    initial .s = stk.push(m.scrutinee);
+    while i < m.arms.len;
+    s' = match m.arms[i] {
+      #outOfBounds -> s,
+      a -> {
+        s1 = match a.guard { #none -> s, g -> s.push(g) };
+        s1.push(a.body)
+      },
+    };
+  }.s,
+  #tuple(xs) -> stk ++ xs,
+  #array(xs) -> stk ++ xs,
+  #display(d) -> match d {
+    #set(xs) -> stk ++ xs,
+    #map(pairs) -> loop i {
+      initial .s = stk;
+      while i < pairs.len;
+      s' = match pairs[i] { #outOfBounds -> s, p -> s.push(p[0]).push(p[1]) };
+    }.s,
+    _ -> stk,
+  },
+  #block(b) -> if b.stmts.len == 0 { match b.tail { #none -> stk, t -> stk.push(t) } } else { stk },
+  _ -> stk,
+};
+
+/// Returns `true` iff [root] or any unhandled subexpression inside [root] carries loose failure atoms in
+/// [expr_types] (`design/06-04 §4.3 #11`).
+expr_tree_yields_loose_failure_atoms(
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  ast: AstArena,
+  root: ExprId,
+) -> bool = loop {
+  initial stk: [ExprId] = [root];
+  initial .found = false;
+  while stk.len > 0 && !found;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (rest, eid) -> if expr_yields_loose_failure_atoms(arena, expr_types, eid) {
+      found' = true;
+      stk' = rest;
+    } else {
+      stk' = push_atom_check_children(ast, eid, rest);
+    },
+  };
+}.found;
+
+/// Parses a membership guard on [base] (`k in base`, `k not in base`, `base.contains(k)`, and arbitrarily
+/// nested `!`), returning `(key_expr, insert_on_then)` or `#none`.
+parse_membership_guard_for_base(
+  ast: AstArena,
+  it: StringInterner,
+  user_selected_calls: Map(int, bool),
+  base: SymId,
+  cond: ExprId,
+) -> (ExprId, bool) | #none {
+  peeled = loop {
+    initial .cur = cond;
+    initial .neg = false;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #unary(u) -> if u.op is #not {
+        cur' = u.operand;
+        neg' = !neg;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  inner: (ExprId, bool) | #none = match arena_expr(ast, peeled.cur) {
+    #binary(b) -> if b.op is #in {
+      match arena_expr(ast, b.rhs) {
+        #name(s) -> if s.raw == base.raw then (b.lhs, false) else #none,
+        _ -> #none,
+      }
+    } else if b.op is #notIn {
+      match arena_expr(ast, b.rhs) {
+        #name(s) -> if s.raw == base.raw then (b.lhs, true) else #none,
+        _ -> #none,
+      }
+    } else { #none },
+    #methodCall(mc) -> {
+      recv_ok = match arena_expr(ast, mc.receiver) { #name(s) -> s.raw == base.raw, _ -> false };
+      nm_ok = match interner_resolve(it, mc.method) { "contains" -> true, _ -> false };
+      if recv_ok && nm_ok && mc.args.len == 1 && !user_selected_calls.contains(peeled.cur) {
+        match mc.args[0] { #outOfBounds -> #none, a0 -> match a0.value { #none -> #none, ke -> (ke, false) } }
+      } else { #none }
+    },
+    _ -> #none,
+  };
+  match inner { #none -> #none, r -> (r[0], if peeled.neg then !r[1] else r[1]) }
+}
+
 /// Parses an absence guard (`!(k in m)` or `k not in m` or `!m.contains(k)`), returning
 /// `(map_sym, key_expr)`.
 parse_membership_guard(ast: AstArena, it: StringInterner, cond: ExprId) -> (SymId, ExprId) | #none {
-  match arena_expr(ast, cond) {
-    #binary(b) -> if b.op is #notIn {
+  peeled = loop {
+    initial .cur = cond;
+    initial .neg = false;
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #unary(u) -> if u.op is #not {
+        cur' = u.operand;
+        neg' = !neg;
+      } else {
+        done' = true;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match arena_expr(ast, peeled.cur) {
+    #binary(b) -> if b.op is #notIn && !peeled.neg {
+      match arena_expr(ast, b.rhs) { #name(ms) -> (ms, b.lhs), _ -> #none }
+    } else if b.op is #in && peeled.neg {
       match arena_expr(ast, b.rhs) { #name(ms) -> (ms, b.lhs), _ -> #none }
     } else { #none },
-    #unary(u) -> if u.op is #not {
-      match arena_expr(ast, u.operand) {
-        #binary(b) -> if b.op is #in {
-          match arena_expr(ast, b.rhs) { #name(ms) -> (ms, b.lhs), _ -> #none }
-        } else { #none },
-        #methodCall(mc) -> if match interner_resolve(it, mc.method) { "contains" -> true, _ -> false } {
-          match arena_expr(ast, mc.receiver) {
-            #name(ms) -> match mc.args[0] {
-              #outOfBounds -> #none,
-              a0 -> match a0.value { #none -> #none, ke -> (ms, ke) },
-            },
-            _ -> #none,
-          }
-        } else { #none },
+    #methodCall(mc) -> if peeled.neg
+      && match interner_resolve(it, mc.method) { "contains" -> true, _ -> false } {
+      match arena_expr(ast, mc.receiver) {
+        #name(ms) -> match mc.args[0] {
+          #outOfBounds -> #none,
+          a0 -> match a0.value { #none -> #none, ke -> (ms, ke) },
+        },
         _ -> #none,
       }
     } else { #none },
@@ -110,11 +325,173 @@ parse_membership_guard(ast: AstArena, it: StringInterner, cond: ExprId) -> (SymI
   }
 }
 
+/// Recognizes an absence-guarded partial-map insert (`if k in m { m } else { m.set(k, v) }` and
+/// negated/contains equivalents) while verifying key invariance, value invariance, and absence of loose
+/// failure atoms (`F-09`).
+try_classify_absence_guarded_insert(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  user_selected_calls: Map(int, bool),
+  eval_pol: ExprId -> GuardPolKind,
+  base: SymId,
+  cond: ExprId,
+  then_b: ExprId,
+  else_b: ExprId,
+) -> bool = match parse_membership_guard_for_base(ast, it, user_selected_calls, base, cond) {
+  #none -> false,
+  guard -> if !(eval_pol(guard[0]) is #invariant) { false } else {
+    insert_br = if guard[1] then then_b else else_b;
+    id_br = if guard[1] then else_b else then_b;
+    match unwrap_single_expr_block_opt(ast, id_br) {
+      #none -> false,
+      id_inner -> {
+        id_ok = match arena_expr(ast, id_inner) { #name(s) -> s.raw == base.raw, _ -> false };
+        if !id_ok { false } else {
+          match unwrap_single_expr_block_opt(ast, insert_br) {
+            #none -> false,
+            ins_inner -> match arena_expr(ast, ins_inner) {
+              #methodCall(mc) -> {
+                recv_ok = match arena_expr(ast, mc.receiver) { #name(s) -> s.raw == base.raw, _ -> false };
+                nm_ok = match interner_resolve(it, mc.method) { "set" -> true, "insert" -> true, _ -> false };
+                if !recv_ok || !nm_ok || user_selected_calls.contains(ins_inner) || mc.args.len != 2 {
+                  false
+                } else {
+                  kv = match mc.args[0] { #outOfBounds -> #none, a -> a.value };
+                  vv = match mc.args[1] { #outOfBounds -> #none, a -> a.value };
+                  match kv {
+                    #none -> false,
+                    sk -> match vv {
+                      #none -> false,
+                      sv -> simple_key_eq(ast, guard[0], sk)
+                        && eval_pol(sv) is #invariant
+                        && !expr_tree_yields_loose_failure_atoms(arena, expr_types, ast, sv),
+                    },
+                  }
+                }
+              },
+              _ -> false,
+            },
+          }
+        }
+      },
+    }
+  },
+};
+
 /// Classifies a keyed push `m'[k] <- v` key expression into a [PushKeyForm].
 classify_keyed_push(ast: AstArena, it: StringInterner, key_expr: ExprId) -> PushKeyForm {
   match extract_affine_expr(ast, it, key_expr) {
     #const(c) -> #constInt(c),
     #varOffset(v) -> if v.offset == 0 then #varKey(v.var) else #dynamicKey,
     _ -> #dynamicKey,
+  }
+}
+
+/// Classifies a keyed push `m'[k] <- v` key expression into a full [RichPushKeyForm].
+classify_push_key(ast: AstArena, it: StringInterner, key_expr: ExprId) -> RichPushKeyForm {
+  match extract_affine_expr(ast, it, key_expr) {
+    #const(c) -> #intConst(c),
+    #varOffset(v) -> #affine(v.var, v.offset),
+    _ -> match arena_expr(ast, key_expr) {
+      #string(s) -> #strConst(s),
+      #atom(s) -> #atomConst(s),
+      #bool(b) -> #boolConst(b),
+      _ -> #opaque,
+    },
+  }
+}
+
+/// Returns `true` iff two static push key forms [a] and [b] are provably pairwise distinct.
+push_keys_provably_distinct(a: RichPushKeyForm, b: RichPushKeyForm) -> bool = match a {
+  #intConst(x) -> match b { #intConst(y) -> x != y, _ -> false },
+  #affine(v1, o1) -> match b { #affine(v2, o2) -> v1.raw == v2.raw && o1 != o2, _ -> false },
+  #strConst(x) -> match b { #strConst(y) -> x.raw != y.raw, _ -> false },
+  #atomConst(x) -> match b { #atomConst(y) -> x.raw != y.raw, _ -> false },
+  #boolConst(x) -> match b { #boolConst(y) -> x != y, _ -> false },
+  #opaque -> false,
+};
+
+/// Validates a keyed push update `m'[k] <- v` against invariance, loose failure-atom exclusion, and pairwise
+/// key distinctness against [push_keys]. Returns `#err(true)` for overwrite risk and `#err(false)` for
+/// non-monotone value.
+classify_keyed_push_update(
+  ast: AstArena,
+  it: StringInterner,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  eval_pol: ExprId -> GuardPolKind,
+  upd: GenVarUpdate,
+  push_keys: [RichPushKeyForm],
+) -> #ok([RichPushKeyForm]) | #err(bool) = match upd.stmt {
+  #none -> #err(true),
+  sid -> match arena_stmt(ast, sid) {
+    #push(p) -> if p.target.keys.len != 1 { #err(true) } else {
+      ke = p.target.keys[0] else #outOfBounds -> -1;
+      if !(eval_pol(ke) is #invariant) { #err(true) } else if !(eval_pol(p.value) is #invariant)
+        || expr_tree_yields_loose_failure_atoms(arena, expr_types, ast, p.value) { #err(false) } else {
+        kf = classify_push_key(ast, it, ke);
+        conflict = loop i {
+          initial .bad = false;
+          while i < push_keys.len && !bad;
+          match push_keys[i] {
+            #outOfBounds -> {
+              break;
+            },
+            prev -> if !push_keys_provably_distinct(prev, kf) {
+              bad' = true;
+            },
+          };
+        }.bad;
+        if conflict then #err(true) else #ok(push_keys.push(kf))
+      }
+    },
+    _ -> #err(true),
+  },
+};
+
+/// Validates arguments to `insertIfAbsent(k, v)` or `mergeNew(delta)` under definedness-monotone rules.
+check_definedness_args(
+  ast: AstArena,
+  arena: TypeArena,
+  expr_types: Map(int, TypeId),
+  eval_pol: ExprId -> GuardPolKind,
+  args: [CallArg],
+  is_insert_if_absent: bool,
+) -> #ok(ExprId | #none) | #err(bool) {
+  if is_insert_if_absent {
+    if args.len != 2 { #err(true) } else {
+      match args[0] {
+        #outOfBounds -> #err(true),
+        ka -> match args[1] {
+          #outOfBounds -> #err(true),
+          va -> match ka.value {
+            #none -> #err(true),
+            k -> match va.value {
+              #none -> #err(true),
+              v -> if !(eval_pol(k) is #invariant) { #err(true) } else if !(eval_pol(v) is #invariant)
+                || expr_tree_yields_loose_failure_atoms(arena, expr_types, ast, v) { #err(false) } else {
+                #ok(#none)
+              },
+            },
+          },
+        },
+      }
+    }
+  } else if args.len != 1 { #err(true) } else {
+    match args[0] {
+      #outOfBounds -> #err(true),
+      da -> match da.value {
+        #none -> #err(true),
+        delta -> {
+          p = eval_pol(delta);
+          if !(p is #invariant || p is #defMonotone)
+            || expr_tree_yields_loose_failure_atoms(arena, expr_types, ast, delta) { #err(false) } else {
+            #ok(delta)
+          }
+        },
+      },
+    }
   }
 }

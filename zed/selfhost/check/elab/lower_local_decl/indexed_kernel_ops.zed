@@ -1,0 +1,233 @@
+//! Helper operations for kernel-oracle `IndexedDef` lowering: local function registration, range bound
+//! lowering, Z-combinator loop emission, and nested N-D `#mapSet` construction.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs
+
+import intern.interner.{SymId};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_int};
+
+import num.int.{int_from_zed};
+
+import resolve.lookup.{resolved_unit_def};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{arena_decl, arena_decl_span, arena_expr};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{ElabError, unwrap_annotated};
+
+import check.elab.kernel_bridge.{lower_kexpr_iter};
+
+import check.elab.kernel_bridge_rec.{wrap_z_combinator};
+
+import check.elab.kernel_bridge_step.{KFuncInfo, KernelLowerer, kalloc, kfresh_sym};
+
+import check.elab.lower_local_decl.order.def_refs.{push_indexed_rhs_exprs, visit_expr_def_refs};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+/// Arity `(i, acc)` of the step lambda generated for each quantified indexed-definition axis.
+local KBOUND_STEP_ARITY = 2;
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Allocates a kernel primitive call `Term::Prim(prim, args)` at [span].
+kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #prim(prim, args),
+  span,
+);
+
+/// Replaces slot [idx] of `[TermId]` at `RC=1`.
+set_term_at(xs: [TermId], idx: int, val: TermId) -> [TermId] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Registers any unrecorded block-local `#function` declarations referenced inside an indexed definition's
+/// keys, value, or boundary clauses so `ctx.func_infos` can resolve calls to them.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::ensure_local_fn_infos_registered`.
+ensure_local_fn_infos_registered(
+  ctx: KernelLowerer,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+) -> KernelLowerer {
+  exprs = push_indexed_rhs_exprs(keys, value, boundaries, []);
+  needs_scan = loop i {
+    initial .hit = false;
+    while i < exprs.len && !hit;
+    eid = exprs[i] else #outOfBounds -> INVALID_ID;
+    refs = visit_expr_def_refs(ctx.ast, ctx.resolved, ctx.typed, eid);
+    hit' = has_unregistered_local_fn(ctx, refs);
+  }.hit;
+  if !needs_scan { ctx } else { scan_register_local_fn_infos(ctx) }
+}
+
+/// Returns `true` when any `DefId` in [refs] is a non-top-level `#func` missing from `ctx.func_infos`.
+local has_unregistered_local_fn(ctx: KernelLowerer, refs: [DefId]) -> bool = loop i {
+  initial .found = false;
+  while i < refs.len && !found;
+  d = refs[i] else #outOfBounds -> DefId(raw: INVALID_ID);
+  is_missing = match ctx.func_infos.get(d.raw) { #notFound -> true, _ -> false };
+  is_local_fn = if is_missing {
+    match resolved_unit_def(ctx.resolved, d) { #none -> false, info -> !info.is_top && info.kind is #func }
+  } else { false };
+  if is_local_fn {
+    found' = true;
+  };
+}.found;
+
+/// Scans `ctx.ast.decls` and inserts `KFuncInfo` for every non-top-level `#function` missing from
+/// `ctx.func_infos`.
+local scan_register_local_fn_infos(ctx: KernelLowerer) -> KernelLowerer = loop raw {
+  initial .c = ctx;
+  while raw < c.ast.decls.len;
+  decl_id = unwrap_annotated(c.ast, raw);
+  c' = match arena_decl(c.ast, decl_id) {
+    #function(f) -> match resolved_decl_def(c.resolved, decl_id) {
+      #none -> c,
+      def_id -> {
+        missing = match c.func_infos.get(def_id.raw) { #notFound -> true, _ -> false };
+        local_ok = missing
+          && match resolved_unit_def(c.resolved, def_id) { #none -> false, info -> !info.is_top };
+        if local_ok {
+          sp = match arena_decl_span(c.ast, decl_id) { #none -> span_synthetic(), s -> s };
+          fi = KFuncInfo(name: f.name, params: f.params, is_method: false, body: f.body, span: sp);
+          c with { func_infos = c.func_infos.set(def_id.raw, fi) }
+        } else { c }
+      },
+    },
+    _ -> c,
+  };
+}.c;
+
+/// Lowers range expression [iter] (`lo..<hi` or `lo..=hi`) into inclusive kernel `(lo_t, hi_t)` bounds.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::lower_kernel_range_bounds`.
+lower_kernel_range_bounds(ctx: KernelLowerer, iter: ExprId, span: Span) -> (KernelLowerer, TermId, TermId)
+  | #err(ElabError) = match arena_expr(ctx.ast, iter) {
+  #range(r) -> match r.end {
+    #none -> #err(#unsupportedExpr("open range indexed definition key domain", span)),
+    end_e -> {
+      (c1, lo_t) = lower_kexpr_iter(ctx, r.start);
+      match c1.err {
+        #none -> {
+          (c2, raw_hi) = lower_kexpr_iter(c1, end_e);
+          match c2.err {
+            #none -> match r.kind {
+              #below -> {
+                (va1, one_v) = val_int(c2.va, int_from_zed(1));
+                (c3, one_t) = kalloc(c2 with { va = va1 }, #lit(one_v), span);
+                (c4, hi_t) = kprim(c3, #sub, [raw_hi, one_t], span);
+                (c4, lo_t, hi_t)
+              },
+              _ -> (c2, lo_t, raw_hi),
+            },
+            e -> #err(e),
+          }
+        },
+        e -> #err(e),
+      }
+    },
+  },
+  _ -> #err(#unsupportedExpr("non-range indexed definition key domain", span)),
+};
+
+/// Finishes one quantified axis loop by wrapping its `(i, acc)` step lambda in a call-by-value Z-combinator
+/// and binding the inclusive upper/lower [bound_t] once outside the loop.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::finish_kbound_loop`.
+finish_kbound_loop(
+  ctx: KernelLowerer,
+  step_fn_sym: SymId,
+  i_sym: SymId,
+  bound_sym: SymId,
+  acc_sym: SymId,
+  init_t: TermId,
+  bound_t: TermId,
+  cond: TermId,
+  next_acc: TermId,
+  acc: TermId,
+  step_prim: Prim,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (va1, one_v) = val_int(ctx.va, int_from_zed(1));
+  (c1, one_t) = kalloc(ctx with { va = va1 }, #lit(one_v), span);
+  (c2, i_var2) = kalloc(c1, #var(i_sym), span);
+  (c3, next_i) = kprim(c2, step_prim, [i_var2, one_t], span);
+  (c4, rec_ref) = kalloc(c3, #var(step_fn_sym), span);
+  (c5, rec_call) = kalloc(c4, #app(rec_ref, [next_i, next_acc]), span);
+  (c6, acc_var2) = kalloc(c5, #var(acc_sym), span);
+  (c7, body) = kalloc(c6, #ifExpr(cond, rec_call, acc_var2), span);
+  (c8, lam) = kalloc(c7, #lambda([i_sym, acc_sym], body), span);
+  (c9, fixed) = wrap_z_combinator(c8, step_fn_sym, KBOUND_STEP_ARITY, lam, span);
+  (c10, call) = kalloc(c9, #app(fixed, [init_t, acc]), span);
+  kalloc(c10, #letBind(bound_sym, bound_t, call), span)
+}
+
+/// Emits 1D or nested N-D kernel `#mapSet` updates for `root_map[keys[0]]...[keys[d-1]] = val`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::emit_kernel_nested_map_set`.
+emit_kernel_nested_map_set(ctx: KernelLowerer, root_map: TermId, keys: [TermId], val: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  if keys.len <= 1 {
+    k0 = keys[0] else #outOfBounds -> TermId(raw: 0);
+    kprim(ctx, #mapSet, [root_map, k0, val], span)
+  } else {
+    (c0, root_sym) = kfresh_sym(ctx);
+    down = loop i {
+      initial .c = c0;
+      initial .map_syms: [SymId] = [root_sym];
+      initial .bindings: [(SymId, TermId)] = [(root_sym, root_map)];
+      while i < keys.len - 1;
+      cur_sym = map_syms[map_syms.len - 1] else #outOfBounds -> root_sym;
+      k = keys[i] else #outOfBounds -> TermId(raw: 0);
+      (c1, cur_v1) = kalloc(c, #var(cur_sym), span);
+      (c2, cur_v2) = kalloc(c1, #var(cur_sym), span);
+      (c3, has) = kprim(c2, #containsKey, [k, cur_v1], span);
+      (c4, got) = kprim(c3, #mapGet, [cur_v2, k], span);
+      (c5, empty_m) = kprim(c4, #mapMake, [], span);
+      (c6, sub) = kalloc(c5, #ifExpr(has, got, empty_m), span);
+      (c7, sub_sym) = kfresh_sym(c6);
+      c' = c7;
+      map_syms' = map_syms.push(sub_sym);
+      bindings' = bindings.push((sub_sym, sub));
+    };
+    up = loop step {
+      initial .c = down.c;
+      initial .updated = val;
+      while step < keys.len;
+      level = keys.len - 1 - step;
+      msym = down.map_syms[level] else #outOfBounds -> root_sym;
+      kv = keys[level] else #outOfBounds -> TermId(raw: 0);
+      (c1, m_var) = kalloc(c, #var(msym), span);
+      (c2, nxt) = kprim(c1, #mapSet, [m_var, kv, updated], span);
+      c' = c2;
+      updated' = nxt;
+    };
+    wrapped = loop step {
+      initial .c = up.c;
+      initial .body = up.updated;
+      while step < down.bindings.len;
+      idx = down.bindings.len - 1 - step;
+      (sym, expr_t) = down.bindings[idx] else #outOfBounds -> (root_sym, root_map);
+      (c1, let_t) = kalloc(c, #letBind(sym, expr_t, body), span);
+      c' = c1;
+      body' = let_t;
+    };
+    (wrapped.c, wrapped.body)
+  }
+}

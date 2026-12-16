@@ -1,16 +1,137 @@
-//! Mutual-recursion fixed-point tuple wrapper for nested block-local functions in `zed-kernel`.
+//! Call-by-value mutual Z-combinator wrapping and fixed-point tuple projection for block-local mutually
+//! recursive functions in `zed-kernel`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_kernel.rs
 
 import intern.interner.{SymId};
 
-import kernel.term.{TermArena, term_alloc_spanned};
+import kernel.term.{TermArena, term_alloc_spanned, term_get};
 
 import kernel.value_types.{TermId, ValArena, val_int};
 
 import num.int.{int_from_zed};
 
+import resolve.model.{DefId};
+
 import span.types.{Span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge_step.{
+  KBlockItem,
+  KFuncInfo,
+  KernelLowerer,
+  def_sym,
+  kalloc,
+  kbind_scope,
+  kfresh_sym,
+};
+
+import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.util.{sym_span_key};
+
+/// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).
+local DEF_SYM_TAG_BIT = 0x8000_0000;
+
+/// Mask extracting the raw `DefId` index from a tagged synthetic kernel symbol (`0x7FFF_FFFF`).
+local DEF_SYM_RAW_MASK = 0x7FFF_FFFF;
+
+/// Block-local function declaration metadata queued for kernel lowering.
+///
+/// ## Fields
+/// - [decl_id]: Unwrapped `#function` declaration handle.
+/// - [name]: Surface function identifier symbol.
+/// - [params]: Formal parameter list.
+/// - [body]: Function body expression handle.
+/// - [span]: Declaration source span.
+struct KernelLocalFn { decl_id: DeclId, name: SymId, params: [Param], body: ExprId, span: Span }
+
+/// Registers a block-local function in `ctx.func_infos` and reports its synthetic `def_sym` and whether its
+/// body self-references its own `DefId`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_kernel.rs::enter_kernel_local_fn`.
+enter_kernel_local_fn(ctx: KernelLowerer, info: KernelLocalFn) -> #ok((KernelLowerer, SymId, bool))
+  | #err(ElabError) = match resolved_decl_def(ctx.resolved, info.decl_id) {
+  #none -> #err(#unresolvedBinding(info.name, info.span)),
+  def_id -> {
+    finfo = KFuncInfo(
+      name: info.name,
+      params: info.params,
+      is_method: false,
+      body: info.body,
+      span: info.span,
+    );
+    c1 = ctx with { func_infos = ctx.func_infos.set(def_id.raw, finfo) };
+    refs = visit_expr_def_refs(c1.ast, c1.resolved, c1.typed, info.body);
+    self_rec = def_list_contains(refs, def_id);
+    #ok((c1, def_sym(def_id), self_rec))
+  },
+};
+
+/// Re-binds all prior lexical block binding items in [items] into `ctx.scope_syms`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_kernel.rs::bind_prior_kblock_items`.
+bind_prior_kblock_items(ctx: KernelLowerer, items: [KBlockItem]) -> KernelLowerer = loop i {
+  initial .c = ctx;
+  while i < items.len;
+  c' = match items[i] {
+    #outOfBounds -> c,
+    #bind(targets, _, span) -> bind_prior_targets(c, targets, span),
+    #discard(_, _) -> c,
+  };
+}.c;
+
+/// Re-binds a tagged synthetic `def_sym` (`0x8000_0000 | def_id`) to its surface name in `ctx.scope_syms`.
+bind_prior_def_sym(ctx: KernelLowerer, sym: SymId) -> KernelLowerer {
+  if bitAnd(sym.raw, DEF_SYM_TAG_BIT) == 0 { ctx } else {
+    raw_d = bitAnd(sym.raw, DEF_SYM_RAW_MASK);
+    if raw_d >= 0 && raw_d < ctx.resolved.defs.len {
+      match ctx.resolved.defs[raw_d] { #outOfBounds -> ctx, info -> kbind_scope(ctx, info.name, sym) }
+    } else { ctx }
+  }
+}
+
+/// Wraps a packed tuple of `k >= 2` raw mutually-recursive local-function lambdas in a call-by-value mutual
+/// Z-combinator inside [KernelLowerer].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_kernel.rs::try_wrap_kmutual_scc_let`.
+try_wrap_kmutual_scc_let(
+  ctx: KernelLowerer,
+  first_sym: SymId,
+  val_term: TermId,
+  body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #none = match term_get(ctx.arena, val_term) {
+  #tuple(raw_lams) -> if raw_lams.len < 2 { #none } else {
+    match unwind_scc_let_syms(ctx.arena, first_sym, body, raw_lams.len) {
+      #none -> #none,
+      (syms, inner_body) -> {
+        (c1, rec_fn_sym) = kfresh_sym(ctx);
+        match wrap_all_kmutual_members(c1, raw_lams, syms, rec_fn_sym, span) {
+          #none -> #none,
+          (c2, wrapped_lams) -> {
+            (c3, tup) = kalloc(c2, #tuple(wrapped_lams), span);
+            (c4, pack) = kalloc(c3, #lambda([rec_fn_sym], tup), span);
+            (c5, fixed_tup) = apply_kthunk_z(c4, pack, span);
+            (c6, scc_sym) = kfresh_sym(c5);
+            (c7, out) = project_scc_tuple_lets(c6, scc_sym, syms, inner_body, span);
+            kalloc(c7, #letBind(scc_sym, fixed_tup, out), span)
+          },
+        }
+      },
+    }
+  },
+  _ -> #none,
+};
 
 /// Wraps a mutually recursive SCC of kernel lambdas `[lam_0, ..., lam_{k-1}]` inside a single `Term::Fix`
 /// tuple projection, projecting member `i` via `Prim::TupleGet(i)` into [body_term].
@@ -47,6 +168,148 @@ wrap_mutual_kernel_scc(
   (va2, ta4, cont) = bind_tuple_projections(va1, ta3, tuple_sym, member_syms, body_term, span);
   (ta5, wrapped) = term_alloc_spanned(ta4, #letBind(tuple_sym, fix_t, cont), span);
   (va2, ta5, wrapped)
+}
+
+/// Returns `true` when [refs] contains [target].
+local def_list_contains(refs: [DefId], target: DefId) -> bool = loop i {
+  initial .hit = false;
+  while i < refs.len && !hit;
+  hit' = match refs[i] { #outOfBounds -> false, d -> d.raw == target.raw };
+}.hit;
+
+/// Binds each `#name(sym)` target in [targets] to its resolved `def_sym`.
+local bind_prior_targets(ctx: KernelLowerer, targets: [BindTarget], span: Span) -> KernelLowerer = loop i {
+  initial .c = ctx;
+  while i < targets.len;
+  c' = match targets[i] {
+    #name(sym) -> match c.binder_defs.get(sym_span_key(sym, span)) {
+      #notFound -> c,
+      d -> kbind_scope(c, sym, def_sym(d)),
+    },
+    _ -> c,
+  };
+}.c;
+
+/// Unwinds `count - 1` placeholder `#letBind` wrappers around [body] to recover all SCC member symbols.
+local unwind_scc_let_syms(ta: TermArena, first_sym: SymId, body: TermId, count: int) -> ([SymId], TermId)
+  | #none {
+  st = loop k {
+    initial .syms: [SymId] = [first_sym];
+    initial .cur = body;
+    initial .ok = true;
+    while k < count - 1 && ok;
+    match term_get(ta, cur) {
+      #letBind(nm, _, nxt) -> {
+        syms' = syms.push(nm);
+        cur' = nxt;
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if st.ok then (st.syms, st.cur) else #none
+}
+
+/// Wraps every raw member lambda in [raw_lams] so calling it forces `rec_fn_sym()` and projects all peers.
+local wrap_all_kmutual_members(
+  ctx: KernelLowerer,
+  raw_lams: [TermId],
+  syms: [SymId],
+  rec_fn_sym: SymId,
+  span: Span,
+) -> (KernelLowerer, [TermId]) | #none {
+  st = loop i {
+    initial .c = ctx;
+    initial .out: [TermId] = [];
+    initial .ok = true;
+    while i < raw_lams.len && ok;
+    match raw_lams[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      raw_id -> match wrap_kmutual_member(c, raw_id, syms, rec_fn_sym, span) {
+        #none -> {
+          ok' = false;
+        },
+        (c1, w) -> {
+          c' = c1;
+          out' = out.push(w);
+        },
+      },
+    };
+  };
+  if st.ok then (st.c, st.out) else #none
+}
+
+/// Wraps one raw member lambda `#lambda(params, body)` to lazily unpack all [syms] via `rec_fn_sym()`.
+local wrap_kmutual_member(
+  ctx: KernelLowerer,
+  raw_lam_id: TermId,
+  syms: [SymId],
+  rec_fn_sym: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #none = match term_get(ctx.arena, raw_lam_id) {
+  #lambda(params, lam_body0) -> {
+    (c1, tup_sym) = kfresh_sym(ctx);
+    (c2, lam_body) = project_scc_tuple_lets(c1, tup_sym, syms, lam_body0, span);
+    (c3, rec_ref) = kalloc(c2, #var(rec_fn_sym), span);
+    (c4, rec_call) = kalloc(c3, #app(rec_ref, []), span);
+    (c5, wrapped_body) = kalloc(c4, #letBind(tup_sym, rec_call, lam_body), span);
+    kalloc(c5, #lambda(params, wrapped_body), span)
+  },
+  _ -> #none,
+};
+
+/// Wraps [inner] in `let syms[slot] = tuple_get(tup_sym, slot) in ...` from last to first.
+local project_scc_tuple_lets(
+  ctx: KernelLowerer,
+  tup_sym: SymId,
+  syms: [SymId],
+  inner: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  st = loop k {
+    initial .c = ctx;
+    initial .cur = inner;
+    while k < syms.len;
+    slot = syms.len - 1 - k;
+    peer_sym = syms[slot] else #outOfBounds -> SymId(raw: 0);
+    (c1, proj) = ktuple_get(c, tup_sym, slot, span);
+    (c2, nxt) = kalloc(c1, #letBind(peer_sym, proj, cur), span);
+    c' = c2;
+    cur' = nxt;
+  };
+  (st.c, st.cur)
+}
+
+/// Emits `#prim(#tupleGet, [#var(tup_sym), #lit(slot)])` on [ctx].
+local ktuple_get(ctx: KernelLowerer, tup_sym: SymId, slot: int, span: Span) -> (KernelLowerer, TermId) {
+  (c1, tup_ref) = kalloc(ctx, #var(tup_sym), span);
+  (va1, iv) = val_int(c1.va, int_from_zed(slot));
+  (c2, idx) = kalloc(c1 with { va = va1 }, #lit(iv), span);
+  kalloc(c2, #prim(#tupleGet, [tup_ref, idx]), span)
+}
+
+/// Applies the call-by-value thunked Z-combinator to [pack].
+local apply_kthunk_z(ctx: KernelLowerer, pack: TermId, span: Span) -> (KernelLowerer, TermId) {
+  (c1, f_sym) = kfresh_sym(ctx);
+  (c2, h1) = kz_half_thunk(c1, f_sym, span);
+  (c3, h2) = kz_half_thunk(c2, f_sym, span);
+  (c4, app) = kalloc(c3, #app(h1, [h2]), span);
+  kalloc(c4, #letBind(f_sym, pack, app), span)
+}
+
+/// Builds one half of the call-by-value thunked Z-combinator: `\x -> f (\() -> x x)`.
+local kz_half_thunk(ctx: KernelLowerer, f_sym: SymId, span: Span) -> (KernelLowerer, TermId) {
+  (c1, x_sym) = kfresh_sym(ctx);
+  (c2, x1) = kalloc(c1, #var(x_sym), span);
+  (c3, x2) = kalloc(c2, #var(x_sym), span);
+  (c4, xx) = kalloc(c3, #app(x1, [x2]), span);
+  (c5, thunk) = kalloc(c4, #lambda([], xx), span);
+  (c6, f_ref) = kalloc(c5, #var(f_sym), span);
+  (c7, call_f) = kalloc(c6, #app(f_ref, [thunk]), span);
+  kalloc(c7, #lambda([x_sym], call_f), span)
 }
 
 /// Wraps [inner] in `let member_syms[i] = tuple_get(tuple_sym, i) in ...`.

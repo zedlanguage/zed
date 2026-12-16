@@ -1,89 +1,289 @@
-//! Iterative definition-reference collection for dependency-ordered block statements and nested declarations.
+//! Shared intra-block expression def-reference traversal, omitted-default dependency expansion, causal
+//! barrier detection, capture propagation, and Tarjan SCC builder for ZIR and Kernel block ordering.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs
 
-import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+import ds.graph.{digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
 
-import resolve.model.{DefId, OverloadSetId};
+import ds.id.{node_id};
 
-import resolve.overload_slice.{candidate_view_to_raw_vec};
+import ds.scc.{SccResult, tarjan_scc};
 
-import syntax.ast.{AstArena, arena_expr};
+import intern.interner.{SymId};
 
-import syntax.ast.ids.{ExprId};
+import resolve.lookup.{ResolvedUnit};
 
-import check.s4_core.ast_walk.{push_expr_children, resolved_call_arg_pun, resolved_expr_res};
+import resolve.model.{DefId};
 
-import check.s4_core.typed_unit.{TypedUnit, typed_selected_call};
+import span.types.{Span};
 
-import check.s4_core.util.{sort_dedup_ints};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
 
-/// Iteratively collects all `DefId.raw` references occurring inside expression [root] in deduplicated order
-/// (`O(|root| log |refs|)`).
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{arena_carriers};
+
+import types.carrier.{carrier_mask_contains};
+
+import check.elab.{unwrap_annotated};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
+
+import check.elab.lower_local_decl.order.def_refs_defaults.{
+  walk_expr_def_refs,
+  walk_expr_def_refs_with_defaults,
+};
+
+import check.s4_core.ast_walk.{push_expr_children, resolved_decl_def};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_expr_type};
+
+import check.s4_core.util.{set_bool_at, sym_span_key};
+
+/// Diagnostic message when a statement-function dependency cycle prevents valid block reordering.
+MSG_STMT_FN_CYCLE = "local function used before its captured binding is defined";
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Returns `true` when statement [sid] is a non-commuting causal/effectful statement (port push/read, `*.`
+/// mutation, `return`/`break`/loop stop, or failure-discard guard) that must preserve relative order.
 ///
-/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::visit_expr_def_refs`.
-///
-/// ## Params
-/// - [ast]: Parsed AST arena.
-/// - [resolved]: Resolved unit tables.
-/// - [typed]: Checked `TypedUnit`.
-/// - [root]: Root expression handle.
-///
-/// ## Returns
-/// Sorted deduplicated referenced `DefId` list.
-visit_expr_def_refs(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, root: ExprId) -> [DefId] {
-  raws = loop {
-    initial stack: [ExprId] = [root];
-    initial .acc: [int] = [];
-    while stack.len > 0;
-    (rest, eid) = stack.pop() else #empty -> ([], -1);
-    acc1 = collect_node_defs(ast, resolved, typed, eid, acc);
-    acc' = acc1;
-    stack' = push_expr_children(ast, eid, rest);
-  }.acc;
-  dedup = sort_dedup_ints(raws);
-  loop i {
-    initial .out: [DefId] = [];
-    while i < dedup.len;
-    out' = out.push(DefId(raw: dedup[i] else #outOfBounds -> -1));
-  }.out
-}
-
-/// Collects direct `DefId.raw` references at expression [eid] onto [acc].
-local collect_node_defs(
-  ast: AstArena,
-  resolved: ResolvedUnit,
-  typed: TypedUnit,
-  eid: ExprId,
-  acc: [int],
-) -> [int] {
-  a0 = match typed_selected_call(typed, eid) { #none -> acc, d -> acc.push(d.raw) };
-  a1 = match resolved_expr_res(resolved, eid) {
-    #resSingle(d) -> a0.push(d.raw),
-    #resOverload(os_id) -> append_cands(resolved, os_id, a0),
-    #resUfcs(u) -> append_cands(resolved, u.candidates, a0),
-    _ -> a0,
-  };
-  match arena_expr(ast, eid) {
-    #call(c) -> collect_pun_defs(resolved, eid, c.args.len, a1),
-    #methodCall(mc) -> collect_pun_defs(resolved, eid, mc.args.len, a1),
-    _ -> a1,
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::stmt_is_causal_barrier`.
+stmt_is_causal_barrier(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, sid: StmtId) -> bool {
+  match arena_stmt(ast, sid) {
+    #none -> false,
+    #push(_) -> true,
+    #emit(_) -> true,
+    #return(_) -> true,
+    #break -> true,
+    #while(_) -> true,
+    #until(_) -> true,
+    #initial(_) -> true,
+    #expr(e) -> expr_has_causal_effect(ast, resolved, typed, e) || expr_may_fail(typed, e),
+    #bind(b) -> expr_has_causal_effect(ast, resolved, typed, b.value),
+    #indexedDef(_) -> false,
+    #error -> false,
+    #decl(raw) -> match arena_decl(ast, unwrap_annotated(ast, raw)) {
+      #push(_) -> true,
+      #expr(e) -> expr_has_causal_effect(ast, resolved, typed, e) || expr_may_fail(typed, e),
+      #bind(b) -> expr_has_causal_effect(ast, resolved, typed, b.value),
+      _ -> false,
+    },
   }
 }
 
-/// Appends candidate raw `DefId`s from overload set [os_id].
-local append_cands(resolved: ResolvedUnit, os_id: OverloadSetId, acc: [int]) -> [int] {
-  raws = candidate_view_to_raw_vec(resolved_unit_overload_candidates(resolved, os_id));
-  loop i {
-    initial .out = acc;
-    while i < raws.len;
-    out' = out.push(raws[i] else #outOfBounds -> -1);
-  }.out
+/// Returns `true` when [root] contains a mutating method call (`*.`) or facet read (`::`) in its subtree.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::expr_has_causal_effect`.
+expr_has_causal_effect(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, root: ExprId) -> bool {
+  _ = resolved;
+  _ = typed;
+  empty_s: [ExprId] = [];
+  loop {
+    initial stack: [ExprId] = [root];
+    initial .causal = false;
+    while stack.len > 0 && !causal;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, INVALID_ID);
+    hit = match arena_expr(ast, eid) { #mutMethodCall(_) -> true, #readFacet(_) -> true, _ -> false };
+    if hit {
+      causal' = true;
+      stack' = rest;
+    } else {
+      stack' = push_expr_children(ast, eid, rest);
+    };
+  }.causal
 }
 
-/// Collects resolved punned call-argument targets for call [call_id].
-local collect_pun_defs(resolved: ResolvedUnit, call_id: ExprId, argc: int, acc: [int]) -> [int] = loop idx {
-  initial .out = acc;
-  while idx < argc;
-  out' = match resolved_call_arg_pun(resolved, call_id, idx) { #resSingle(d) -> out.push(d.raw), _ -> out };
-}.out;
+/// Returns `true` when expression [eid] may produce a loose failure atom.
+local expr_may_fail(typed: TypedUnit, eid: ExprId) -> bool = match typed_expr_type(typed, eid) {
+  #none -> false,
+  ty -> carrier_mask_contains(arena_carriers(typed.arena, ty), #atom),
+};
+
+/// Builds Tarjan SCCs over [count] sibling block items connected by directed dependency [edges].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::build_sibling_sccs`.
+build_sibling_sccs(count: int, edges: [[int]]) -> SccResult {
+  gb = loop src {
+    initial .b = digraph_builder_with_nodes(count);
+    while src < edges.len;
+    dsts: [int] = edges[src] else #outOfBounds -> [];
+    b' = loop j {
+      initial .bi = b;
+      while j < dsts.len;
+      dst = dsts[j] else #outOfBounds -> INVALID_ID;
+      bi' = if dst >= 0 && dst < count then digraph_builder_add_edge(bi, node_id(src), node_id(dst)) else bi;
+    }.bi;
+  }.b;
+  tarjan_scc(digraph_builder_build(gb))
+}
+
+/// Returns `true` when the trailing `#execStmt` run on [work] contains an unregistered local `#function`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::has_unregistered_local_fn`.
+has_unregistered_local_fn(ctx: ZirLowerer, local_fn_params: Map(int, [Param]), work: [LowerStep]) -> bool {
+  loop idx {
+    initial .found = false;
+    initial .go = true;
+    while idx < work.len && !found && go;
+    pos = work.len - 1 - idx;
+    (f1, g1) = match work[pos] {
+      #outOfBounds -> (false, false),
+      #execStmt(sid) -> (stmt_is_unregistered_local_fn(ctx, local_fn_params, sid), true),
+      _ -> (false, false),
+    };
+    found' = f1;
+    go' = g1;
+  }.found
+}
+
+/// Returns `true` when [sid] is a local `#function` declaration not yet registered in [ctx] or
+/// [local_fn_params].
+local stmt_is_unregistered_local_fn(
+  ctx: ZirLowerer,
+  local_fn_params: Map(int, [Param]),
+  sid: StmtId,
+) -> bool = match arena_stmt(ctx.ast, sid) {
+  #decl(raw) -> {
+    did = unwrap_annotated(ctx.ast, raw);
+    match arena_decl(ctx.ast, did) {
+      #function(_) -> match resolved_decl_def(ctx.resolved, did) {
+        #none -> false,
+        d -> {
+          in_meta = match ctx.func_metas.get(d.raw) { #notFound -> false, _ -> true };
+          in_params = match local_fn_params.get(d.raw) { #notFound -> false, _ -> true };
+          !in_meta && !in_params
+        },
+      },
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Transitively propagates capturing flags backward along reverse call edges [rev_edges] via BFS.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::propagate_capturing_flags`.
+propagate_capturing_flags(capturing: [bool], rev_edges: [[int]]) -> [bool] {
+  seed = loop i {
+    initial .q: [int] = [];
+    while i < capturing.len;
+    is_cap = capturing[i] else #outOfBounds -> false;
+    q' = if is_cap then q.push(i) else q;
+  }.q;
+  loop {
+    initial .caps = capturing;
+    initial queue = seed;
+    initial head = 0;
+    while head < queue.len;
+    j = queue[head] else #outOfBounds -> INVALID_ID;
+    head' = head + 1;
+    callers: [int] = rev_edges[j] else #outOfBounds -> [];
+    step = loop k {
+      initial .c = caps;
+      initial .q = queue;
+      while k < callers.len;
+      caller = callers[k] else #outOfBounds -> INVALID_ID;
+      already = c[caller] else #outOfBounds -> true;
+      if caller >= 0 && caller < c.len && !already {
+        c' = set_bool_at(c, caller, true);
+        q' = q.push(caller);
+      };
+    };
+    caps' = step.c;
+    queue' = step.q;
+  }.caps
+}
+
+/// Collects `(out_defs, pending_binds)` for plain `#name` targets of a bind statement at [span].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::collect_bind_defs`.
+collect_bind_defs(ctx: ZirLowerer, targets: [BindTarget], span: Span) -> ([DefId], [(SymId, DefId)]) {
+  st = loop i {
+    initial .defs: [DefId] = [];
+    initial .pending: [(SymId, DefId)] = [];
+    while i < targets.len;
+    (d1, p1) = match targets[i] {
+      #name(sym) -> match ctx.binder_defs.get(sym_span_key(sym, span)) {
+        #notFound -> (defs, pending),
+        d -> (defs.push(d), pending.push((sym, d))),
+      },
+      _ -> (defs, pending),
+    };
+    defs' = d1;
+    pending' = p1;
+  };
+  (st.defs, st.pending)
+}
+
+/// Collects all RHS expressions evaluated by statement [sid] (including indexed-def keys and boundaries).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::stmt_rhs_exprs`.
+stmt_rhs_exprs(ast: AstArena, sid: StmtId) -> [ExprId] = match arena_stmt(ast, sid) {
+  #bind(b) -> [b.value],
+  #expr(e) -> [e],
+  #push(p) -> [p.value],
+  #emit(em) -> [em.value],
+  #indexedDef(ix) -> push_indexed_rhs_exprs(ix.keys, ix.value, ix.boundaries, []),
+  #decl(raw) -> match arena_decl(ast, unwrap_annotated(ast, raw)) {
+    #bind(b) -> [b.value],
+    #expr(e) -> [e],
+    #push(p) -> [p.value],
+    #indexedDef(ix) -> push_indexed_rhs_exprs(ix.keys, ix.value, ix.boundaries, []),
+    _ -> [],
+  },
+  _ -> [],
+};
+
+/// Appends key, value, and boundary expressions of an indexed definition onto [out].
+push_indexed_rhs_exprs(
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  out: [ExprId],
+) -> [ExprId] {
+  o1 = push_index_key_exprs(keys, out).push(value);
+  loop i {
+    initial .acc = o1;
+    while i < boundaries.len;
+    acc' = match boundaries[i] { #outOfBounds -> acc, b -> push_index_key_exprs(b.keys, acc).push(b.value) };
+  }.acc
+}
+
+/// Appends every expression contained inside [keys] onto [out].
+local push_index_key_exprs(keys: [IndexKey], out: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = out;
+  while i < keys.len;
+  acc' = match keys[i] { #bound(b) -> acc.push(b.iter), #expr(e) -> acc.push(e.expr), #outOfBounds -> acc };
+}.acc;
+
+/// Iteratively collects all `DefId` references occurring inside expression [root] in deduplicated order
+/// (`O(|root| log |refs|)`), including selected calls, interpolation converters, and pun sites.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::visit_expr_def_refs`.
+visit_expr_def_refs(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  root: ExprId,
+) -> [DefId] = walk_expr_def_refs(ast, resolved, typed, root);
+
+/// Collects all `DefId`s referenced by [root], transitively following parameter default expressions actually
+/// omitted at call and string-interpolation sites using [param_table].
+///
+/// Mirrors
+/// `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::collect_expr_def_refs_with_defaults`.
+collect_expr_def_refs_with_defaults(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  root: ExprId,
+  param_table: Map(int, [Param]),
+) -> [DefId] = walk_expr_def_refs_with_defaults(ast, resolved, typed, root, param_table);

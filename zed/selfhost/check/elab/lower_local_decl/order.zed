@@ -1,22 +1,60 @@
-//! Block-entry pre-registration of nested local declarations and dependency-ordered ZIR statement ordering.
+//! Block-entry pre-registration of nested local declarations, zero-capture lifting, intra-block sibling
+//! dependency analysis, and callee-first topological ordering for `ZirLowerer` and `KernelLowerer`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/order.rs
+
+import intern.interner.{SymId};
 
 import resolve.lookup.{ResolvedUnit};
 
 import resolve.model.{DefId};
 
-import syntax.ast.{AstArena, arena_decl, arena_stmt};
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_stmt, arena_stmt_span};
+
+import syntax.ast.expr_ops.{Param};
 
 import syntax.ast.ids.{DeclId, StmtId};
 
-import check.elab.{unwrap_annotated};
+import zir.ir_ids.{ValueId};
+
+import check.elab.{ElabError, unwrap_annotated};
+
+import check.elab.lower_closure.{compute_lambda_captures_typed};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
+
+import check.elab.lower_local_decl.order.def_refs.{
+  collect_bind_defs,
+  has_unregistered_local_fn,
+  propagate_capturing_flags,
+};
 
 import check.elab.lower_local_decl.order.kernel_order.{order_kblock_chunks};
 
+import check.elab.lower_local_decl.order.zir_edges.{
+  BlockLocalFn,
+  ZirBlockItem,
+  allocate_lifted_zir_fn_meta,
+  build_zir_block_edges,
+  index_zir_block_defs,
+  reorder_zir_block_items,
+};
+
 import check.s4_core.ast_walk.{resolved_decl_def};
 
+import check.s4_core.closure_types.{CaptureInputs};
+
 import check.s4_core.typed_unit.{TypedUnit};
+
+import check.s4_core.util.{set_bool_at, sym_span_key};
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Placeholder `ValueId` temporarily inserted for pending sibling bindings during capture analysis.
+local PENDING_SENTINEL_VAL: ValueId = 2147483647;
 
 /// Descriptor of a nested local function discovered during block pre-registration.
 ///
@@ -29,18 +67,10 @@ struct LocalFnEntry { decl_id: DeclId, def_id: DefId }
 /// functions are registered before any body lowers.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::pre_register_zir_block_at_entry`.
-///
-/// ## Params
-/// - [ast]: Parsed AST arena.
-/// - [resolved]: Resolved unit tables.
-/// - [stmts]: Block statement slice.
-///
-/// ## Returns
-/// Ordered `[LocalFnEntry]` list in declaration order.
 collect_block_local_fns(ast: AstArena, resolved: ResolvedUnit, stmts: [StmtId]) -> [LocalFnEntry] = loop i {
   initial .out: [LocalFnEntry] = [];
   while i < stmts.len;
-  sid = stmts[i] else #outOfBounds -> -1;
+  sid = stmts[i] else #outOfBounds -> INVALID_ID;
   out' = match arena_stmt(ast, sid) {
     #decl(raw_did) -> {
       did = unwrap_annotated(ast, raw_did);
@@ -65,3 +95,338 @@ order_zir_block_stmts(
   typed: TypedUnit,
   stmts: [StmtId],
 ) -> [StmtId] = order_kblock_chunks(ast, resolved, typed, stmts);
+
+/// Pre-registers and dependency-orders block-local functions once at block entry so earlier ordinary
+/// statements and earlier local functions can call later lifted or capturing local functions.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::pre_register_zir_block_at_entry`.
+pre_register_zir_block_at_entry(ctx: ZirLowerer, local_fn_params: Map(int, [Param]), work: [LowerStep]) -> (
+  ZirLowerer,
+  Map(int, [Param]),
+  [LowerStep],
+)
+  | #err(ElabError) {
+  if !has_unregistered_local_fn(ctx, local_fn_params, work) { (ctx, local_fn_params, work) } else {
+    (base, items, fns, pending_binds) = collect_zir_block_items(ctx, work);
+    (c1, capturing, fn_edges, fn_bind_deps) = analyze_zir_block_captures(ctx, fns, pending_binds);
+    reg = register_block_fns(c1, local_fn_params, fns, capturing);
+    by_def = index_zir_block_defs(items, fns, capturing);
+    edges = build_zir_block_edges(reg.ctx, reg.params, items, fns, capturing, fn_edges, fn_bind_deps, by_def);
+    if !has_forward_edge(edges) { (reg.ctx, reg.params, work) } else {
+      match reorder_zir_block_items(base, items, fns, edges, work) {
+        #err(e) -> #err(e),
+        work1 -> (reg.ctx, reg.params, work1),
+      }
+    }
+  }
+}
+
+/// Pair of updated `ZirLowerer` and local function parameter table.
+local struct RegBlockFns { ctx: ZirLowerer, params: Map(int, [Param]) }
+
+/// Registers each block-local function either as a lifted zero-capture ZIR function or in `local_fn_params`.
+local register_block_fns(
+  ctx: ZirLowerer,
+  local_fn_params: Map(int, [Param]),
+  fns: [BlockLocalFn],
+  capturing: [bool],
+) -> RegBlockFns {
+  st = loop i {
+    initial .c = ctx;
+    initial .pm = local_fn_params;
+    while i < fns.len;
+    (c1, pm1) = match fns[i] {
+      #outOfBounds -> (c, pm),
+      f -> if capturing[i] else #outOfBounds -> true { (c, pm.set(f.def_id.raw, f.params)) } else {
+        (allocate_lifted_zir_fn_meta(c, f.def_id, f.name, f.params, f.body, f.span), pm)
+      },
+    };
+    c' = c1;
+    pm' = pm1;
+  };
+  RegBlockFns(ctx: st.c, params: st.pm)
+}
+
+/// Returns `true` when any item `i` has a dependency edge to a later item `j > i`.
+local has_forward_edge(edges: [[int]]) -> bool = loop i {
+  initial .found = false;
+  while i < edges.len && !found;
+  es: [int] = edges[i] else #outOfBounds -> [];
+  found' = loop k {
+    initial .hit = false;
+    while k < es.len && !hit;
+    j = es[k] else #outOfBounds -> INVALID_ID;
+    hit' = j > i;
+  }.hit;
+}.found;
+
+/// Collects the trailing `#execStmt` run on [work] into `(base, items, fns, pending_binds)`.
+local collect_zir_block_items(ctx: ZirLowerer, work: [LowerStep]) -> (
+  int,
+  [ZirBlockItem],
+  [BlockLocalFn],
+  [(SymId, DefId)],
+) {
+  st = loop idx {
+    initial .base = work.len;
+    initial .items: [ZirBlockItem] = [];
+    initial .fns: [BlockLocalFn] = [];
+    initial .pending: [(SymId, DefId)] = [];
+    initial .go = true;
+    while idx < work.len && go;
+    pos = work.len - 1 - idx;
+    match work[pos] {
+      #execStmt(sid) -> {
+        base' = pos;
+        (it1, fn1, pb1) = collect_one_zir_stmt(ctx, sid, items, fns, pending);
+        items' = it1;
+        fns' = fn1;
+        pending' = pb1;
+      },
+      _ -> {
+        go' = false;
+      },
+    };
+  };
+  (st.base, st.items, st.fns, st.pending)
+}
+
+/// Classifies one statement [sid] into `(items, fns, pending_binds)`.
+local collect_one_zir_stmt(
+  ctx: ZirLowerer,
+  sid: StmtId,
+  items: [ZirBlockItem],
+  fns: [BlockLocalFn],
+  pending: [(SymId, DefId)],
+) -> ([ZirBlockItem], [BlockLocalFn], [(SymId, DefId)]) {
+  sspan = match arena_stmt_span(ctx.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ctx.ast, sid) {
+    #decl(raw) -> push_zir_decl(ctx, unwrap_annotated(ctx.ast, raw), sid, items, fns, pending),
+    #bind(b) -> {
+      (bdefs, p_new) = collect_bind_defs(ctx, b.targets, sspan);
+      (items.push(#stmt(sid, bdefs)), fns, append_sym_defs(pending, p_new))
+    },
+    #indexedDef(ix) -> match ctx.binder_defs.get(sym_span_key(ix.name, sspan)) {
+      #notFound -> (items.push(#stmt(sid, [])), fns, pending),
+      d -> (items.push(#stmt(sid, [d])), fns, pending.push((ix.name, d))),
+    },
+    _ -> (items.push(#stmt(sid, [])), fns, pending),
+  }
+}
+
+/// Classifies one unwrapped declaration [decl_id] inside statement [stmt_id].
+local push_zir_decl(
+  ctx: ZirLowerer,
+  decl_id: DeclId,
+  stmt_id: StmtId,
+  items: [ZirBlockItem],
+  fns: [BlockLocalFn],
+  pending: [(SymId, DefId)],
+) -> ([ZirBlockItem], [BlockLocalFn], [(SymId, DefId)]) {
+  span = match arena_decl_span(ctx.ast, decl_id) { #none -> span_synthetic(), s -> s };
+  match arena_decl(ctx.ast, decl_id) {
+    #function(f) -> match resolved_decl_def(ctx.resolved, decl_id) {
+      #none -> (items.push(#stmt(stmt_id, [])), fns, pending),
+      def_id -> match ctx.func_metas.get(def_id.raw) {
+        #notFound -> {
+          fn_idx = fns.len;
+          entry = BlockLocalFn(
+            def_id:,
+            name: f.name,
+            params: f.params,
+            body: f.body,
+            span:,
+            item_idx: items.len,
+          );
+          (items.push(#localFn(fn_idx, stmt_id)), fns.push(entry), pending)
+        },
+        _ -> (items.push(#stmt(stmt_id, [])), fns, pending),
+      },
+    },
+    #bind(b) -> {
+      (bdefs, p_new) = collect_bind_defs(ctx, b.targets, span);
+      (items.push(#stmt(stmt_id, bdefs)), fns, append_sym_defs(pending, p_new))
+    },
+    #indexedDef(ix) -> {
+      d_opt = match resolved_decl_def(ctx.resolved, decl_id) {
+        #none -> ctx.binder_defs.get(sym_span_key(ix.name, span)) else #notFound -> #none,
+        d -> d,
+      };
+      match d_opt {
+        #none -> (items.push(#stmt(stmt_id, [])), fns, pending),
+        d -> (items.push(#stmt(stmt_id, [d])), fns, pending.push((ix.name, d))),
+      }
+    },
+    _ -> (items.push(#stmt(stmt_id, [])), fns, pending),
+  }
+}
+
+/// Appends `(SymId, DefId)` pairs from [extra] onto [dst].
+local append_sym_defs(dst: [(SymId, DefId)], extra: [(SymId, DefId)]) -> [(SymId, DefId)] = loop i {
+  initial .out = dst;
+  while i < extra.len;
+  out' = match extra[i] { #outOfBounds -> out, pair -> out.push(pair) };
+}.out;
+
+/// Analyzes captures and sibling dependencies for all block-local functions [fns], propagating capturing
+/// flags transitively across mutual calls.
+local analyze_zir_block_captures(ctx: ZirLowerer, fns: [BlockLocalFn], pending_binds: [(SymId, DefId)]) -> (
+  ZirLowerer,
+  [bool],
+  [[int]],
+  [[DefId]],
+) {
+  fn_index = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < fns.len;
+    m' = match fns[i] { #outOfBounds -> m, f -> m.set(f.def_id.raw, i) };
+  }.m;
+  bind_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < pending_binds.len;
+    s' = match pending_binds[i] { #outOfBounds -> s, (_, d) -> s.insert(d.raw) };
+  }.s;
+  saved_dv = ctx.def_values;
+  saved_ss = ctx.scope_syms;
+  dv_tmp = seed_temp_def_values(saved_dv, pending_binds, fns);
+  ss_tmp = seed_temp_scope_syms(saved_ss, pending_binds, fns);
+  c_tmp = ctx with { def_values = dv_tmp, scope_syms = ss_tmp };
+  (c_after, cap0, edges, rev_edges, bind_deps) = collect_zir_fn_captures(c_tmp, fns, fn_index, bind_set);
+  c_restored = c_after with { def_values = saved_dv, scope_syms = saved_ss };
+  capturing = propagate_capturing_flags(cap0, rev_edges);
+  (c_restored, capturing, edges, bind_deps)
+}
+
+/// Inserts sentinel values into [dv] for pending bindings and local functions not yet bound.
+local seed_temp_def_values(
+  dv: Map(int, ValueId),
+  pending_binds: [(SymId, DefId)],
+  fns: [BlockLocalFn],
+) -> Map(int, ValueId) {
+  dv1 = loop i {
+    initial .m = dv;
+    while i < pending_binds.len;
+    m' = match pending_binds[i] {
+      #outOfBounds -> m,
+      (_, d) -> match m.get(d.raw) { #notFound -> m.set(d.raw, PENDING_SENTINEL_VAL), _ -> m },
+    };
+  }.m;
+  loop i {
+    initial .m = dv1;
+    while i < fns.len;
+    m' = match fns[i] {
+      #outOfBounds -> m,
+      f -> match m.get(f.def_id.raw) { #notFound -> m.set(f.def_id.raw, PENDING_SENTINEL_VAL), _ -> m },
+    };
+  }.m
+}
+
+/// Inserts `(sym -> def_id)` into [ss] for pending bindings and local functions.
+local seed_temp_scope_syms(ss: Map(int, DefId), pending_binds: [(SymId, DefId)], fns: [BlockLocalFn]) -> Map(
+  int,
+  DefId,
+) {
+  ss1 = loop i {
+    initial .m = ss;
+    while i < pending_binds.len;
+    m' = match pending_binds[i] { #outOfBounds -> m, (sym, d) -> m.set(sym.raw, d) };
+  }.m;
+  loop i {
+    initial .m = ss1;
+    while i < fns.len;
+    m' = match fns[i] { #outOfBounds -> m, f -> m.set(f.name.raw, f.def_id) };
+  }.m
+}
+
+/// Runs `compute_lambda_captures_typed` for each local function in [fns] and builds call/bind dependency
+/// graphs.
+local collect_zir_fn_captures(
+  ctx: ZirLowerer,
+  fns: [BlockLocalFn],
+  fn_index: Map(int, int),
+  bind_set: Set(int),
+) -> (ZirLowerer, [bool], [[int]], [[int]], [[DefId]]) {
+  n = fns.len;
+  cap0: [bool] = for _i in 0..<n { false };
+  empty_e: [[int]] = for _i in 0..<n { [] };
+  empty_b: [[DefId]] = for _i in 0..<n { [] };
+  cap_inputs = CaptureInputs(
+    ast: ctx.ast,
+    resolved: ctx.resolved,
+    binder_defs: ctx.binder_defs,
+    outer_locals: ctx.def_values,
+    outer_scope_syms: ctx.scope_syms,
+    has_this: ctx.this_val is not #none,
+  );
+  st = loop i {
+    initial .sc = ctx.capture_scratch;
+    initial .cap = cap0;
+    initial .edges = empty_e;
+    initial .rev = empty_e;
+    initial .bdeps = empty_b;
+    while i < n;
+    (sc1, step) = match fns[i] {
+      #outOfBounds -> (sc, FnCapAccum(cap:, edges:, rev:, bdeps:)),
+      f -> {
+        (sc_next, cs) = compute_lambda_captures_typed(cap_inputs, ctx.typed, f.params, f.body, sc);
+        c0 = if cs.captures_this then set_bool_at(cap, i, true) else cap;
+        (sc_next, record_fn_free_defs(i, cs.free_defs, fn_index, bind_set, c0, edges, rev, bdeps))
+      },
+    };
+    sc' = sc1;
+    cap' = step.cap;
+    edges' = step.edges;
+    rev' = step.rev;
+    bdeps' = step.bdeps;
+  };
+  (ctx with { capture_scratch = st.sc }, st.cap, st.edges, st.rev, st.bdeps)
+}
+
+/// Aggregated capture-graph state updated per free variable of one local function.
+local struct FnCapAccum { cap: [bool], edges: [[int]], rev: [[int]], bdeps: [[DefId]] }
+
+/// Records free definitions [free_defs] of local function [i] into call edges, reverse edges, and bind deps.
+local record_fn_free_defs(
+  i: int,
+  free_defs: [DefId],
+  fn_index: Map(int, int),
+  bind_set: Set(int),
+  cap_in: [bool],
+  edges_in: [[int]],
+  rev_in: [[int]],
+  bdeps_in: [[DefId]],
+) -> FnCapAccum {
+  st = loop k {
+    initial .cap = cap_in;
+    initial .edges = edges_in;
+    initial .rev = rev_in;
+    initial .bdeps = bdeps_in;
+    while k < free_defs.len;
+    d = free_defs[k] else #outOfBounds -> DefId(raw: INVALID_ID);
+    match fn_index.get(d.raw) {
+      #notFound -> {
+        cap' = set_bool_at(cap, i, true);
+        if bind_set.contains(d.raw) {
+          bdeps' = push_def_row(bdeps, i, d);
+        };
+      },
+      j -> if j != i {
+        edges' = push_int_row(edges, i, j);
+        rev' = push_int_row(rev, j, i);
+      },
+    };
+  };
+  FnCapAccum(cap: st.cap, edges: st.edges, rev: st.rev, bdeps: st.bdeps)
+}
+
+/// Appends [val] to row [idx] of `[[int]]` at `RC=1`.
+local push_int_row(rows: [[int]], idx: int, val: int) -> [[int]] = if idx >= 0 && idx < rows.len {
+  row: [int] = rows[idx] else #outOfBounds -> [];
+  rows.set(idx, row.push(val)) else #outOfBounds -> []
+} else { rows };
+
+/// Appends [val] to row [idx] of `[[DefId]]` at `RC=1`.
+local push_def_row(rows: [[DefId]], idx: int, val: DefId) -> [[DefId]] = if idx >= 0 && idx < rows.len {
+  row: [DefId] = rows[idx] else #outOfBounds -> [];
+  rows.set(idx, row.push(val)) else #outOfBounds -> []
+} else { rows };

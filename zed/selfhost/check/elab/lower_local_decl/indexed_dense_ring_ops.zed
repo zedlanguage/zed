@@ -1,0 +1,258 @@
+//! Range-bound lowering and 1D row-loop / boundary application helpers backing
+//! `check.elab.lower_local_decl.indexed_dense_ring` and `indexed_dense_flat`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_ring.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr.{lower_expr_iter};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_def_fact_ro,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{emit_offset_idx, widen_axis_step_fact};
+
+import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, Ring2ColBoundary, Ring2Row0Boundary};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Lowers the inclusive upper bound of [axis] into `ctx.cur_region`.
+lower_axis_hi(ctx: ZirLowerer, axis: DenseAxisPlan, span: Span) -> #ok((ZirLowerer, ValueId))
+  | #err(ElabError) = match axis.hi_spec {
+  #constHi(c) -> #ok(zir_emit_const(ctx, ctx.cur_region, #int(c), int_const_fact(c), span)),
+  #defHi(_, _) -> match lower_expr_iter(ctx, axis.hi_expr) {
+    #err(e) -> #err(e),
+    #ok((c1, raw_hi)) -> if !axis.hi_below { #ok((c1, raw_hi)) } else {
+      reg = c1.cur_region;
+      (c2, one) = zir_emit_const(c1, reg, #int(1), int_const_fact(1), span);
+      #ok(zir_emit_prim(c2, reg, #sub, [raw_hi, one], edge_fact_typed(#int), span))
+    },
+  },
+};
+
+/// Lowers a closed or half-open range expression [iter] into inclusive `(lo_v, hi_v)` values.
+lower_zir_range_bounds(ctx: ZirLowerer, iter: ExprId, span: Span) -> #ok((ZirLowerer, ValueId, ValueId))
+  | #err(ElabError) = match arena_expr(ctx.ast, iter) {
+  #range(r) -> match r.end {
+    #none -> #err(#unsupportedExpr("open range in dense indexed family", span)),
+    end_e -> match lower_expr_iter(ctx, r.start) {
+      #err(e) -> #err(e),
+      #ok((c1, lo_v)) -> match lower_expr_iter(c1, end_e) {
+        #err(e) -> #err(e),
+        #ok((c2, raw_hi)) -> match r.kind {
+          #below -> {
+            reg = c2.cur_region;
+            (c3, one) = zir_emit_const(c2, reg, #int(1), int_const_fact(1), span);
+            (c4, hi_v) = zir_emit_prim(c3, reg, #sub, [raw_hi, one], edge_fact_typed(#int), span);
+            #ok((c4, lo_v, hi_v))
+          },
+          _ -> #ok((c2, lo_v, raw_hi)),
+        },
+      },
+    },
+  },
+  _ -> #err(#unsupportedExpr("non-range iterator in dense indexed family", span)),
+};
+
+/// Emits a 1D row-populating `Gamma`/`Theta` loop over `k in lo_v..=hi_v`, storing `rhs_expr` at
+/// `k - axis1.lo`.
+emit_ring2_1d_row_theta(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  k_sym: SymId,
+  k_span: Span,
+  lo_v: ValueId,
+  hi_v: ValueId,
+  k_fact: EdgeFact,
+  row: ValueId,
+  row_fact: EdgeFact,
+  axis1: DenseAxisPlan,
+  rhs_expr: ExprId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  (c1, enter) = zir_emit_prim(ctx, reg, #le, [lo_v, hi_v], edge_fact_typed(#bool), span);
+  (c2, br_z, pz) = zir_create_region(c1, #gammaBranch, [param_spec_new(row_fact)]);
+  c3 = zir_set_region_results(c2, br_z, [get_int_or(pz, 0, row)]);
+  (c4, br_r, pr) = zir_create_region(c3, #gammaBranch, [param_spec_new(row_fact)]);
+  specs = [param_spec_named(k_sym, k_fact), param_spec_new(row_fact)];
+  (c5, tbody, tp) = zir_create_region(c4, #thetaBody, specs);
+  p_k = get_int_or(tp, 0, lo_v);
+  p_r = get_int_or(tp, 1, row);
+  c6 = c5 with { cur_region = tbody };
+  mark = zir_scope_mark(c6);
+  c7 = match c6.binder_defs.get(sym_span_key(k_sym, k_span)) {
+    #notFound -> c6,
+    k_def -> zir_bind_def(c6, k_def, k_sym, p_k),
+  };
+  match lower_expr_iter(c7, rhs_expr) {
+    #err(e) -> #err(e),
+    #ok((c8, vv)) -> {
+      c9 = zir_rollback_scope(c8, mark);
+      (c10, idx) = emit_offset_idx(c9, tbody, p_k, axis1.lo, axis1.hi_max, span);
+      (c11, next_r) = zir_emit_prim(c10, tbody, #arraySet, [p_r, idx, vv], row_fact, span);
+      (c12, one) = zir_emit_const(c11, tbody, #int(1), int_const_fact(1), span);
+      (c13, next_k) = zir_emit_prim(c12, tbody, #add, [p_k, one], k_fact, span);
+      (c14, cont) = zir_emit_prim(c13, tbody, #le, [next_k, hi_v], edge_fact_typed(#bool), span);
+      c15 = zir_set_region_results(c14, tbody, [cont, next_k, next_r]);
+      (c16, touts) = zir_emit_theta(
+        c15,
+        br_r,
+        tbody,
+        [lo_v, get_int_or(pr, 0, row)],
+        [k_fact, row_fact],
+        span,
+      );
+      c17 = zir_set_region_results(c16, br_r, [get_int_or(touts, 1, get_int_or(pr, 0, row))]);
+      c18 = c17 with { cur_region = reg };
+      #ok(zir_emit_gamma(c18, reg, enter, [row], [br_z, br_r], row_fact, span))
+    },
+  }
+}
+
+/// Applies every row-0 boundary clause onto [row0_init].
+apply_all_row0_boundaries(
+  ctx: ZirLowerer,
+  row0_init: ValueId,
+  bounds: [Ring2Row0Boundary],
+  axis1: DenseAxisPlan,
+  row_fact: EdgeFact,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  st = loop i {
+    initial .c = ctx;
+    initial .r = row0_init;
+    initial .err: ElabError | #none = #none;
+    while i < bounds.len && err is #none;
+    match bounds[i] {
+      #outOfBounds -> {
+        break;
+      },
+      rb -> match apply_ring2_row0_boundary(c, r, rb, axis1, row_fact) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok((c1, r1)) -> {
+          c' = c1;
+          r' = r1;
+        },
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.c, st.r)), e -> #err(e) }
+}
+
+/// Applies all per-row fixed-column boundary clauses onto [cur_row] inside [obody].
+apply_all_col_boundaries(
+  ctx: ZirLowerer,
+  obody: RegionId,
+  p_i: ValueId,
+  cur_row: ValueId,
+  col_bounds: [Ring2ColBoundary],
+  axis1: DenseAxisPlan,
+  row_fact: EdgeFact,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  st = loop k {
+    initial .c = ctx;
+    initial .r = cur_row;
+    initial .err: ElabError | #none = #none;
+    while k < col_bounds.len && err is #none;
+    match col_bounds[k] {
+      #outOfBounds -> {
+        break;
+      },
+      cb -> {
+        cb_mark = zir_scope_mark(c);
+        c1 = match c.binder_defs.get(sym_span_key(cb.row_sym, cb.row_span)) {
+          #notFound -> c,
+          cb_def -> zir_bind_def(c, cb_def, cb.row_sym, p_i),
+        };
+        match lower_expr_iter(c1, cb.value) {
+          #err(e) -> {
+            err' = e;
+          },
+          #ok((c2, bv)) -> {
+            c3 = zir_rollback_scope(c2, cb_mark);
+            off = cb.col_const - axis1.lo;
+            (c4, c_idx) = zir_emit_const(c3, obody, #int(off), int_const_fact(off), cb.span);
+            (c5, r1) = zir_emit_prim(c4, obody, #arraySet, [r, c_idx, bv], row_fact, cb.span);
+            c' = c5;
+            r' = r1;
+          },
+        };
+      },
+    };
+  };
+  match st.err { #none -> #ok((st.c, st.r)), e -> #err(e) }
+}
+
+/// Applies one row-0 boundary clause (`#expr` single cell or `#bound` range loop) onto [row0].
+local apply_ring2_row0_boundary(
+  ctx: ZirLowerer,
+  row0: ValueId,
+  rb: Ring2Row0Boundary,
+  axis1: DenseAxisPlan,
+  row_fact: EdgeFact,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  reg = ctx.cur_region;
+  match rb.col_key {
+    #expr(ek) -> match lower_expr_iter(ctx, ek.expr) {
+      #err(e) -> #err(e),
+      #ok((c1, kv)) -> match lower_expr_iter(c1, rb.value) {
+        #err(e) -> #err(e),
+        #ok((c2, vv)) -> {
+          (c3, idx) = emit_offset_idx(c2, reg, kv, axis1.lo, axis1.hi_max, rb.span);
+          #ok(zir_emit_prim(c3, reg, #arraySet, [row0, idx, vv], row_fact, rb.span))
+        },
+      },
+    },
+    #bound(bk) -> match lower_zir_range_bounds(ctx, bk.iter, bk.span) {
+      #err(e) -> #err(e),
+      #ok((c1, lo_v, hi_v)) -> {
+        k_fact = match c1.binder_defs.get(sym_span_key(bk.name, bk.span)) {
+          #notFound -> edge_fact_typed(#int),
+          d -> widen_axis_step_fact(zir_def_fact_ro(c1, d), false),
+        };
+        emit_ring2_1d_row_theta(
+          c1,
+          reg,
+          bk.name,
+          bk.span,
+          lo_v,
+          hi_v,
+          k_fact,
+          row0,
+          row_fact,
+          axis1,
+          rb.value,
+          rb.span,
+        )
+      },
+    },
+  }
+}

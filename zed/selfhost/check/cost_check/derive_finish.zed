@@ -1,96 +1,428 @@
-//! Bottom-up cost reduction combinators for binary ops, arms, loops, sequences, and blocks.
+//! Post-order reduction combinators, block/scope undo-log helpers, and block-item collection for iterative
+//! cost derivation (`R6-03/cost-plan`).
 //!
 //! Mirrors: crates/zed-check/src/cost_check/derive_finish.rs
 
-import check.cost_check.derive_size.{DerivedCost, dc_branch, dc_const_one, dc_seq, dc_zero};
+import check.cost_check.annot_expr.{SizeScope};
 
-import check.cost_check.expr.{CostExpr, cost_constant, cost_is_zero, cost_zero};
+import check.cost_check.derive_size.{DerivedCost, dc_branch, dc_const_one, dc_seq, dc_zero, size_expr_of};
 
-import check.cost_check.expr_ops.{cost_add, cost_log_upper, cost_mul};
+import check.cost_check.expr.{
+  COST_U64_MAX,
+  CostExpr,
+  cost_constant,
+  cost_is_unbounded,
+  cost_is_zero,
+  cost_zero,
+};
+
+import check.cost_check.expr_ops.{
+  cost_add,
+  cost_log_upper,
+  cost_log_upper_coeff_sum,
+  cost_max_join,
+  cost_mul,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
 
 import syntax.ast.expr_ops.{BinOp};
 
-/// Combines binary operator operands `(lhs, rhs)` into one [DerivedCost].
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Stack slot width in bytes for a single local binding or scalar operand.
+SLOT_BYTES = 8;
+
+/// Fixed heap header size in bytes for a materialized array allocation.
+ARRAY_HEADER_BYTES = 24;
+
+/// Stack frame overhead in bytes for a `loop` or `for` iteration frame.
+LOOP_FRAME_BYTES = 16;
+
+/// Heap allocation overhead in bytes for string/array concatenation (`++`).
+CONCAT_ALLOC_BYTES = 16;
+
+/// Lexical scope and materialized-local undo state threaded across block/lambda finish steps.
+///
+/// Mirrors the alias and materialization undo logs in `crates/zed-check/src/cost_check/derive_finish.rs`.
+struct BlockUndoState {
+  scope: SizeScope,
+  alias_undo: [(SymId, CostExpr | #none)],
+  mat_locals: Map(int, bool),
+  mat_undo: [(SymId, bool | #none)],
+}
+
+/// Saturating integer addition clamped at `COST_U64_MAX`.
+local sat_add_u64(a: int, b: int) -> int = if b >= COST_U64_MAX - a then COST_U64_MAX else a + b;
+
+/// Computes heap allocation bytes (`24 + 8 * len`) for an array of symbolic length [len].
+array_alloc_bytes(len: CostExpr) -> CostExpr = cost_add(
+  cost_constant(ARRAY_HEADER_BYTES),
+  cost_mul(len, cost_constant(SLOT_BYTES)),
+);
+
+/// Pops the top [DerivedCost] from [vals], returning `(rest, top_or_unit)`.
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::pop_val`.
+pop_val(vals: [DerivedCost]) -> ([DerivedCost], DerivedCost) = vals.pop() else #empty -> ([], dc_const_one());
+
+/// Combines binary operator operands `(l, r)` into one [DerivedCost] using sequential short-circuit cost for
+/// `&&`/`||` and parallel fork-join depth for strict binary operators.
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::combine_binop`.
 combine_binop(op: BinOp, l: DerivedCost, r: DerivedCost) -> DerivedCost {
   one = cost_constant(1);
-  base = dc_seq(l, r);
+  max_s = max(max(l.stack_bytes_ub, r.stack_bytes_ub), SLOT_BYTES);
   match op {
-    #concat -> base with {
-      work_lb = cost_add(base.work_lb, one),
-      work_ub = cost_add(base.work_ub, one),
-      depth_ub = cost_add(base.depth_ub, one),
-      alloc_bytes_ub = cost_add(base.alloc_bytes_ub, cost_constant(16)),
-      fused = false,
-      materialized = true,
-    },
-    _ -> base with {
-      work_lb = cost_add(base.work_lb, one),
-      work_ub = cost_add(base.work_ub, one),
-      depth_ub = cost_add(base.depth_ub, one),
-    },
+    #and -> DerivedCost(
+      work_lb: cost_add(l.work_lb, one),
+      work_ub: cost_add(cost_add(l.work_ub, r.work_ub), one),
+      depth_ub: cost_add(cost_add(l.depth_ub, r.depth_ub), one),
+      alloc_bytes_ub: cost_add(l.alloc_bytes_ub, r.alloc_bytes_ub),
+      stack_bytes_ub: max_s,
+      fused: l.fused && r.fused,
+      materialized: false,
+    ),
+    #or -> DerivedCost(
+      work_lb: cost_add(l.work_lb, one),
+      work_ub: cost_add(cost_add(l.work_ub, r.work_ub), one),
+      depth_ub: cost_add(cost_add(l.depth_ub, r.depth_ub), one),
+      alloc_bytes_ub: cost_add(l.alloc_bytes_ub, r.alloc_bytes_ub),
+      stack_bytes_ub: max_s,
+      fused: l.fused && r.fused,
+      materialized: false,
+    ),
+    #concat -> DerivedCost(
+      work_lb: cost_add(cost_add(l.work_lb, r.work_lb), one),
+      work_ub: cost_add(cost_add(l.work_ub, r.work_ub), one),
+      depth_ub: cost_add(cost_max_join(l.depth_ub, r.depth_ub), one),
+      alloc_bytes_ub: cost_add(
+        cost_add(l.alloc_bytes_ub, r.alloc_bytes_ub),
+        cost_constant(CONCAT_ALLOC_BYTES),
+      ),
+      stack_bytes_ub: max_s,
+      fused: false,
+      materialized: true,
+    ),
+    _ -> DerivedCost(
+      work_lb: cost_add(cost_add(l.work_lb, r.work_lb), one),
+      work_ub: cost_add(cost_add(l.work_ub, r.work_ub), one),
+      depth_ub: cost_add(cost_max_join(l.depth_ub, r.depth_ub), one),
+      alloc_bytes_ub: cost_add(l.alloc_bytes_ub, r.alloc_bytes_ub),
+      stack_bytes_ub: max_s,
+      fused: l.fused && r.fused,
+      materialized: false,
+    ),
   }
 }
 
-/// Folds a slice of sequential costs [items] left-to-right, adding optional array allocation.
+/// Folds a slice of sequential costs [items] left-to-right, adding construction cost and optional array
+/// allocation or tuple/record stack slots.
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_seq`.
 finish_seq(items: [DerivedCost], alloc_array: bool, elem_count: int) -> DerivedCost {
-  acc = loop i {
+  one = cost_constant(1);
+  acc0 = loop i {
     initial .cur = dc_zero();
     while i < items.len;
     cur' = match items[i] { #outOfBounds -> cur, it -> dc_seq(cur, it) };
   }.cur;
+  acc = acc0 with {
+    work_lb = cost_add(acc0.work_lb, one),
+    work_ub = cost_add(acc0.work_ub, one),
+    depth_ub = cost_add(acc0.depth_ub, one),
+  };
   if alloc_array {
-    acc with {
-      alloc_bytes_ub = cost_add(acc.alloc_bytes_ub, cost_constant(elem_count * 8)),
-      materialized = true,
-    }
-  } else { acc }
+    bytes = array_alloc_bytes(cost_constant(elem_count));
+    acc with { alloc_bytes_ub = cost_add(acc.alloc_bytes_ub, bytes), materialized = true }
+  } else { acc with { stack_bytes_ub = sat_add_u64(acc.stack_bytes_ub, SLOT_BYTES * elem_count) } }
 }
 
-/// Joins [scrut] with [arm_costs] via control-flow branching.
-finish_arms(scrut: DerivedCost, arm_costs: [DerivedCost]) -> DerivedCost {
-  if arm_costs.len == 0 { scrut } else {
+/// Joins [scrut] with [arm_costs] via control-flow branching (no arm guards).
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_arms`.
+finish_arms(scrut: DerivedCost, arm_costs: [DerivedCost]) -> DerivedCost = finish_arms_guarded(
+  scrut,
+  [],
+  arm_costs,
+);
+
+/// Joins [scrut], sequential arm [guard_costs], and branched [arm_costs] with dispatch overhead.
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_arms`.
+finish_arms_guarded(scrut: DerivedCost, guard_costs: [DerivedCost], arm_costs: [DerivedCost]) -> DerivedCost {
+  guards_acc = loop i {
+    initial .g = dc_zero();
+    while i < guard_costs.len;
+    g' = match guard_costs[i] {
+      #outOfBounds -> g,
+      gc -> g with {
+        work_ub = cost_add(g.work_ub, gc.work_ub),
+        depth_ub = cost_add(g.depth_ub, gc.depth_ub),
+        alloc_bytes_ub = cost_add(g.alloc_bytes_ub, gc.alloc_bytes_ub),
+        stack_bytes_ub = max(g.stack_bytes_ub, gc.stack_bytes_ub),
+        fused = g.fused && gc.fused,
+      },
+    };
+  }.g;
+  arms_cost = if arm_costs.len == 0 { dc_zero() } else {
     first = arm_costs[0] else #outOfBounds -> dc_const_one();
-    joined = loop i {
+    loop i {
       initial .cur = first;
       while i < arm_costs.len;
       if i > 0 {
         cur' = dc_branch(cur, arm_costs[i] else #outOfBounds -> dc_const_one());
       };
-    }.cur;
-    dc_seq(scrut, joined)
-  }
+    }.cur
+  };
+  dc_seq(dc_seq(dc_seq(scrut, guards_acc), arms_cost), dc_const_one())
 }
 
-/// Combines a loop body cost [body] with proved trip count [trip].
+/// Combines a sequential `loop` body cost [body] with proved trip count [trip].
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_loop`.
 finish_loop(body: DerivedCost, trip: CostExpr) -> DerivedCost {
   one = cost_constant(1);
+  step_w = cost_add(body.work_ub, one);
+  step_d = cost_add(body.depth_ub, one);
   DerivedCost(
     work_lb: one,
-    work_ub: cost_add(cost_mul(trip, body.work_ub), one),
-    depth_ub: cost_add(cost_mul(trip, body.depth_ub), one),
+    work_ub: cost_add(cost_mul(trip, step_w), one),
+    depth_ub: cost_add(cost_mul(trip, step_d), one),
     alloc_bytes_ub: cost_mul(trip, body.alloc_bytes_ub),
-    stack_bytes_ub: body.stack_bytes_ub + 32,
+    stack_bytes_ub: sat_add_u64(body.stack_bytes_ub, LOOP_FRAME_BYTES),
     fused: body.fused,
     materialized: body.materialized,
   )
 }
 
 /// Combines a `for` comprehension over [gens_cost] and [body] with parallel depth `log(trip) + body.depth`.
-finish_for_loop(gens_cost: DerivedCost, body: DerivedCost, trip: CostExpr) -> DerivedCost {
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_for`.
+finish_for_loop(
+  gens_cost: DerivedCost,
+  body: DerivedCost,
+  trip: CostExpr,
+) -> DerivedCost = finish_for_guarded(gens_cost, #none, body, trip, #none);
+
+/// Combines a `for` comprehension over [gens_cost], optional [guard_opt], [body], symbolic [trip], and
+/// optional exact constant trip count [exact_const_trip].
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_for`.
+finish_for_guarded(
+  gens_cost: DerivedCost,
+  guard_opt: DerivedCost | #none,
+  body: DerivedCost,
+  trip: CostExpr,
+  exact_const_trip: int | #none,
+) -> DerivedCost {
+  guard = match guard_opt { #none -> dc_zero(), g -> g };
   one = cost_constant(1);
-  iter_w = cost_mul(trip, body.work_ub);
-  iter_d = if cost_is_zero(trip) then cost_zero() else cost_add(cost_log_upper(trip), body.depth_ub);
-  iter_alloc = cost_mul(trip, cost_add(body.alloc_bytes_ub, cost_constant(8)));
-  dc_seq(
-    gens_cost,
-    DerivedCost(
-      work_lb: one,
-      work_ub: cost_add(iter_w, one),
-      depth_ub: cost_add(iter_d, one),
-      alloc_bytes_ub: iter_alloc,
-      stack_bytes_ub: body.stack_bytes_ub + 32,
-      fused: body.fused,
-      materialized: true,
-    ),
+  w_lb = match exact_const_trip {
+    #none -> cost_add(gens_cost.work_lb, one),
+    k -> cost_add(cost_add(gens_cost.work_lb, cost_mul(cost_constant(k), body.work_lb)), one),
+  };
+  (w_add, d_add) = if cost_is_zero(trip) { (cost_zero(), cost_zero()) } else {
+    ov = cost_constant(cost_log_upper_coeff_sum(trip));
+    iter_w = cost_add(cost_add(body.work_ub, guard.work_ub), ov);
+    iter_d = cost_add(cost_add(body.depth_ub, guard.depth_ub), cost_log_upper(trip));
+    (cost_mul(trip, iter_w), iter_d)
+  };
+  iter_alloc = cost_mul(trip, cost_add(body.alloc_bytes_ub, guard.alloc_bytes_ub));
+  alloc = cost_add(cost_add(gens_cost.alloc_bytes_ub, iter_alloc), array_alloc_bytes(trip));
+  max_stk = max(max(gens_cost.stack_bytes_ub, body.stack_bytes_ub), guard.stack_bytes_ub);
+  DerivedCost(
+    work_lb: w_lb,
+    work_ub: cost_add(cost_add(gens_cost.work_ub, w_add), one),
+    depth_ub: cost_add(cost_add(gens_cost.depth_ub, d_add), one),
+    alloc_bytes_ub: alloc,
+    stack_bytes_ub: sat_add_u64(max_stk, LOOP_FRAME_BYTES),
+    fused: gens_cost.fused && body.fused && guard.fused,
+    materialized: true,
   )
 }
+
+/// Folds sequential block item costs [items], falling back to unit cost on empty blocks and adding
+/// [bind_slots] stack bytes.
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::finish_block`.
+finish_block_costs(items: [DerivedCost], bind_slots: int) -> DerivedCost {
+  acc = if items.len == 0 { dc_const_one() } else {
+    loop i {
+      initial .cur = dc_zero();
+      while i < items.len;
+      cur' = match items[i] { #outOfBounds -> cur, it -> dc_seq(cur, it) };
+    }.cur
+  };
+  acc with { stack_bytes_ub = sat_add_u64(acc.stack_bytes_ub, bind_slots) }
+}
+
+/// Restores `scope.local_aliases` back to watermark [saved_aliases] by unwinding [alias_undo].
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::restore_aliases_to`.
+restore_aliases_to(scope: SizeScope, alias_undo: [(SymId, CostExpr | #none)], saved_aliases: int) -> (
+  SizeScope,
+  [(SymId, CostExpr | #none)],
+) {
+  def_entry: (SymId, CostExpr | #none) = (SymId(raw: 0), #none);
+  empty_u: [(SymId, CostExpr | #none)] = [];
+  st = loop {
+    initial .sc = scope;
+    initial .undo = alias_undo;
+    while undo.len > saved_aliases;
+    (u1, entry) = undo.pop() else #empty -> (empty_u, def_entry);
+    sym = entry[0];
+    la1 = match entry[1] {
+      #none -> sc.local_aliases.remove(sym.raw),
+      old -> sc.local_aliases.set(sym.raw, old),
+    };
+    sc' = sc with { local_aliases = la1 };
+    undo' = u1;
+  };
+  (st.sc, st.undo)
+}
+
+/// Restores materialized-local flags back to watermark [saved_mat] by unwinding [mat_undo].
+restore_mat_locals_to(mat_locals: Map(int, bool), mat_undo: [(SymId, bool | #none)], saved_mat: int) -> (
+  Map(int, bool),
+  [(SymId, bool | #none)],
+) {
+  def_entry: (SymId, bool | #none) = (SymId(raw: 0), #none);
+  empty_u: [(SymId, bool | #none)] = [];
+  st = loop {
+    initial .ml = mat_locals;
+    initial .undo = mat_undo;
+    while undo.len > saved_mat;
+    (u1, entry) = undo.pop() else #empty -> (empty_u, def_entry);
+    sym = entry[0];
+    ml' = match entry[1] { #none -> ml.remove(sym.raw), old -> ml.set(sym.raw, old) };
+    undo' = u1;
+  };
+  (st.ml, st.undo)
+}
+
+/// Restores both lexical size-alias and materialized-local undo logs on block exit.
+///
+/// Mirrors the undo-log restoration in `crates/zed-check/src/cost_check/derive_finish.rs::finish_block`.
+finish_block_undo(state: BlockUndoState, saved_aliases: int, saved_mat: int) -> BlockUndoState {
+  (sc1, au1) = restore_aliases_to(state.scope, state.alias_undo, saved_aliases);
+  (ml1, mu1) = restore_mat_locals_to(state.mat_locals, state.mat_undo, saved_mat);
+  BlockUndoState(scope: sc1, alias_undo: au1, mat_locals: ml1, mat_undo: mu1)
+}
+
+/// Records a local binding's symbolic size alias and materialized flag into [state].
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::record_bind_step`.
+record_bind_step(
+  ast: AstArena,
+  it: StringInterner,
+  state: BlockUndoState,
+  sym: SymId,
+  val_expr: ExprId,
+  top_val: DerivedCost | #none,
+) -> BlockUndoState {
+  sz = size_expr_of(ast, it, val_expr, state.scope);
+  should_alias = !cost_is_unbounded(sz)
+    || state.scope.param_idx.contains(sym.raw)
+    || state.scope.local_aliases.contains(sym.raw);
+  (sc1, au1) = if should_alias {
+    prev: CostExpr | #none = state.scope.local_aliases.get(sym.raw) else #notFound -> #none;
+    (
+      state.scope with { local_aliases = state.scope.local_aliases.set(sym.raw, sz) },
+      state.alias_undo.push((sym, prev)),
+    )
+  } else { (state.scope, state.alias_undo) };
+  is_mat = match top_val { #none -> false, tv -> tv.materialized };
+  (ml1, mu1) = if is_mat {
+    prev_m: bool | #none = state.mat_locals.get(sym.raw) else #notFound -> #none;
+    (state.mat_locals.set(sym.raw, true), state.mat_undo.push((sym, prev_m)))
+  } else { (state.mat_locals, state.mat_undo) };
+  BlockUndoState(scope: sc1, alias_undo: au1, mat_locals: ml1, mat_undo: mu1)
+}
+
+/// Shadows lambda parameter symbols [params] as `#unbounded` in [state.scope] with undo entries.
+///
+/// Mirrors `Frame::ShadowLambdaParams` in `crates/zed-check/src/cost_check/derive_finish.rs`.
+shadow_lambda_params(state: BlockUndoState, params: [SymId]) -> BlockUndoState = loop i {
+  initial .st = state;
+  while i < params.len;
+  st' = match params[i] {
+    #outOfBounds -> st,
+    p -> {
+      prev: CostExpr | #none = st.scope.local_aliases.get(p.raw) else #notFound -> #none;
+      st with {
+        scope = st.scope with { local_aliases = st.scope.local_aliases.set(p.raw, #unbounded) },
+        alias_undo = st.alias_undo.push((p, prev)),
+      }
+    },
+  };
+}.st;
+
+/// Collects `(optional_bound_sym, expr_id)` items and total binding stack slots from block statements and
+/// optional [tail].
+///
+/// Mirrors `crates/zed-check/src/cost_check/derive_finish.rs::collect_block_items`.
+collect_block_items(ast: AstArena, stmts: [StmtId], tail: ExprId | #none) -> (
+  [(SymId | #none, ExprId)],
+  int,
+) {
+  st = loop i {
+    initial .items: [(SymId | #none, ExprId)] = [];
+    initial .slots = 0;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    (items', slots') = match arena_stmt(ast, sid) {
+      #bind(sb) -> {
+        n_t = if sb.targets.len > 1 then sb.targets.len else 1;
+        sym: SymId | #none = if sb.targets.len == 1 {
+          match sb.targets[0] { #outOfBounds -> #none, #name(s) -> s, #wild -> #none }
+        } else { #none };
+        (items.push((sym, sb.value)), sat_add_u64(slots, SLOT_BYTES * n_t))
+      },
+      #initial(si) -> (items.push((#none, si.value)), slots),
+      #while(e) -> (items.push((#none, e)), slots),
+      #until(e) -> (items.push((#none, e)), slots),
+      #expr(e) -> (items.push((#none, e)), slots),
+      #push(p) -> (items.push((#none, p.value)), slots),
+      #emit(se) -> (items.push((#none, se.value)), slots),
+      #indexedDef(ix) -> (items.push((#none, ix.value)), slots),
+      #return(vs) -> (push_none_exprs(items, vs), slots),
+      #decl(did) -> {
+        unw = unwrap_annot_decl(ast, did);
+        next_items = match arena_decl(ast, unw) {
+          #expr(e) -> items.push((#none, e)),
+          #bind(db) -> items.push((#none, db.value)),
+          _ -> items,
+        };
+        (next_items, slots)
+      },
+      _ -> (items, slots),
+    };
+  };
+  final_items = match tail { #none -> st.items, t -> st.items.push((#none, t)) };
+  (final_items, st.slots)
+}
+
+/// Appends `(#none, e)` for each `e` in [vs] onto [items].
+local push_none_exprs(items: [(SymId | #none, ExprId)], vs: [ExprId]) -> [(SymId | #none, ExprId)] = loop i {
+  initial .acc = items;
+  while i < vs.len;
+  acc' = match vs[i] { #outOfBounds -> acc, v -> acc.push((#none, v)) };
+}.acc;
+
+/// Unwraps `#annotated` wrappers around a local declaration handle.
+local unwrap_annot_decl(ast: AstArena, raw_did: int) -> int = loop {
+  initial .cur = raw_did;
+  initial done = false;
+  while !done;
+  match arena_decl(ast, cur) {
+    #annotated(an) -> {
+      cur' = an.decl;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;

@@ -1,0 +1,220 @@
+//! Iterative ZIR constant materialization for `ScanIdentity` monoid identity elements (`R3-02b2`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_r3_finish.rs (scan identity synthesis).
+
+import intern.interner.{SymId};
+
+import num.float.{CanonF64, F32_POS_INF_BITS, F32_SIGN_MASK, F64_POS_INF_BITS, F64_SIGN_MASK};
+
+import num.float32.{CanonF32};
+
+import num.rat.{rat_one, rat_zero};
+
+import span.types.{Span};
+
+import zir.facts.{ZirRecordField, ZirType, edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{ConstVal};
+
+import zir.scan_plan.{ScanIdentity};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const, zir_emit_prim};
+
+/// IEEE-754 `f64` bit pattern for `1.0` (`0x3ff0_0000_0000_0000`).
+local F64_ONE_BITS = 4607182418800017408;
+
+/// IEEE-754 `f32` bit pattern for `1.0` (`0x3f80_0000`).
+local F32_ONE_BITS = 1065353216;
+
+/// Special IEEE-754 identity value selector.
+local type FloatIdentityVal = #negZero | #one | #posInf | #negInf;
+
+/// Worklist frame for iterative `ScanIdentity` constant synthesis.
+local type ScanIdFrame = #enter(ScanIdentity, ZirType | #none) | #packTuple(int) | #packRecord([SymId]);
+
+/// Maps a scalar [ScanIdentity] to its `(ConstVal, ZirType)` pair (defaulting float identities to `f64`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::scan_identity_const`.
+scan_identity_const(id: ScanIdentity) -> (ConstVal, ZirType) = scan_identity_const_typed(id, false);
+
+/// Maps a scalar [ScanIdentity] to its `(ConstVal, ZirType)` pair, selecting `f32` when [is_f32] is `true`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::scan_identity_const_typed`.
+scan_identity_const_typed(id: ScanIdentity, is_f32: bool) -> (ConstVal, ZirType) = match id {
+  #intZero -> (#int(0), #int),
+  #intOne -> (#int(1), #int),
+  #intMinusOne -> (#int(-1), #int),
+  #ratZero -> (#rat(rat_zero()), #rat),
+  #ratOne -> (#rat(rat_one()), #rat),
+  #boolTrue -> (#bool(true), #bool),
+  #boolFalse -> (#bool(false), #bool),
+  #floatNegZero -> float_identity_const(#negZero, is_f32),
+  #floatOne -> float_identity_const(#one, is_f32),
+  #floatPosInf -> float_identity_const(#posInf, is_f32),
+  #floatNegInf -> float_identity_const(#negInf, is_f32),
+  #emptyStr -> (#str(""), #str),
+  _ -> (#unit, #unit),
+};
+
+/// Materializes an exact IEEE-754 special constant (`-0.0`, `1.0`, `+inf`, `-inf`) as `f32` or `f64`.
+local float_identity_const(val: FloatIdentityVal, is_f32: bool) -> (ConstVal, ZirType) = if is_f32 {
+  bits = match val {
+    #negZero -> F32_SIGN_MASK,
+    #one -> F32_ONE_BITS,
+    #posInf -> F32_POS_INF_BITS,
+    #negInf -> bitOr(F32_SIGN_MASK, F32_POS_INF_BITS),
+  };
+  (#f32(CanonF32(bits:)), #f32)
+} else {
+  bits = match val {
+    #negZero -> F64_SIGN_MASK,
+    #one -> F64_ONE_BITS,
+    #posInf -> F64_POS_INF_BITS,
+    #negInf -> bitOr(F64_SIGN_MASK, F64_POS_INF_BITS),
+  };
+  (#f64(CanonF64(bits:)), #f64)
+};
+
+/// Iteratively emits ZIR nodes materializing [root] (scalars, empty array/bytes, nested tuples, and records)
+/// into `ctx.cur_region`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::emit_scan_identity_const`.
+emit_scan_identity_const(ctx: ZirLowerer, root: ScanIdentity, acc_ty: ZirType | #none, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  empty_f: [ScanIdFrame] = [];
+  def_f: ScanIdFrame = #packTuple(0);
+  st = loop {
+    initial .c = ctx;
+    initial stk: [ScanIdFrame] = [#enter(root, acc_ty)];
+    initial .out: [ValueId] = [];
+    initial .out_tys: [ZirType] = [];
+    while stk.len > 0;
+    (s0, frame) = stk.pop() else #empty -> (empty_f, def_f);
+    match frame {
+      #enter(sub_id, ty_opt) -> match sub_id {
+        #tuple(elems) -> {
+          stk' = push_tuple_or_record_frames(s0, elems, ty_opt);
+        },
+        #emptyArray -> {
+          arr_ty: ZirType = match ty_opt { #none -> #array(#unknown), t -> t };
+          (c1, v) = zir_emit_prim(c, c.cur_region, #arrayMake, [], edge_fact_typed(arr_ty), span);
+          c' = c1;
+          stk' = s0;
+          out' = out.push(v);
+          out_tys' = out_tys.push(arr_ty);
+        },
+        #emptyBytes -> {
+          (c1, v) = zir_emit_prim(c, c.cur_region, #bytesMake, [], edge_fact_typed(#bytes), span);
+          c' = c1;
+          stk' = s0;
+          out' = out.push(v);
+          out_tys' = out_tys.push(#bytes);
+        },
+        other -> {
+          is_f32 = match ty_opt { #f32 -> true, _ -> false };
+          (cv, ty) = scan_identity_const_typed(other, is_f32);
+          (c1, v) = zir_emit_const(c, c.cur_region, cv, edge_fact_typed(ty), span);
+          c' = c1;
+          stk' = s0;
+          out' = out.push(v);
+          out_tys' = out_tys.push(ty);
+        },
+      },
+      #packTuple(count) -> {
+        start = if out.len >= count then out.len - count else 0;
+        items = out.slice(start, out.len);
+        tys = out_tys.slice(start, out_tys.len);
+        tup_ty: ZirType = #tuple(tys);
+        (c1, v) = zir_emit_prim(c, c.cur_region, #tupleMake, items, edge_fact_typed(tup_ty), span);
+        c' = c1;
+        stk' = s0;
+        out' = out.slice(0, start).push(v);
+        out_tys' = out_tys.slice(0, start).push(tup_ty);
+      },
+      #packRecord(names) -> {
+        start = if out.len >= names.len then out.len - names.len else 0;
+        items = out.slice(start, out.len);
+        tys = out_tys.slice(start, out_tys.len);
+        (c1, v, rec_ty) = emit_scan_record_make(c, names, items, tys, span);
+        c' = c1;
+        stk' = s0;
+        out' = out.slice(0, start).push(v);
+        out_tys' = out_tys.slice(0, start).push(rec_ty);
+      },
+    };
+  };
+  res_v = st.out[st.out.len - 1] else #outOfBounds -> 0;
+  (st.c, res_v)
+}
+
+/// Pushes `#packRecord` or `#packTuple` followed by reversed `#enter` child frames onto [stk].
+local push_tuple_or_record_frames(
+  stk: [ScanIdFrame],
+  elems: [ScanIdentity],
+  ty_opt: ZirType | #none,
+) -> [ScanIdFrame] = match ty_opt {
+  #record(fields) -> if fields.len == elems.len {
+    names = loop i {
+      initial .acc: [SymId] = [];
+      while i < fields.len;
+      acc' = match fields[i] { #outOfBounds -> acc, f -> acc.push(f.field) };
+    }.acc;
+    s1 = stk.push(#packRecord(names));
+    loop {
+      initial idx = elems.len - 1;
+      initial .s = s1;
+      while idx >= 0;
+      sub = elems[idx] else #outOfBounds -> #noIdentity;
+      ft: ZirType | #none = match fields[idx] { #outOfBounds -> #none, f -> f.ty };
+      s' = s.push(#enter(sub, ft));
+      idx' = idx - 1;
+    }.s
+  } else { push_tuple_frames(stk, elems, #none) },
+  other -> push_tuple_frames(stk, elems, other),
+};
+
+/// Pushes `#packTuple` and reversed `#enter` child frames onto [stk].
+local push_tuple_frames(stk: [ScanIdFrame], elems: [ScanIdentity], ty_opt: ZirType | #none) -> [ScanIdFrame] {
+  s1 = stk.push(#packTuple(elems.len));
+  loop {
+    initial idx = elems.len - 1;
+    initial .s = s1;
+    while idx >= 0;
+    sub = elems[idx] else #outOfBounds -> #noIdentity;
+    sub_ty: ZirType | #none = match ty_opt { #tuple(ts) -> ts[idx] else #outOfBounds -> #none, _ -> #none };
+    s' = s.push(#enter(sub, sub_ty));
+    idx' = idx - 1;
+  }.s
+}
+
+/// Emits `#recordMake` pairing interned atom tags with materialized field values.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::emit_scan_record_make`.
+local emit_scan_record_make(
+  ctx: ZirLowerer,
+  names: [SymId],
+  items: [ValueId],
+  tys: [ZirType],
+  span: Span,
+) -> (ZirLowerer, ValueId, ZirType) {
+  st = loop i {
+    initial .c = ctx;
+    initial .ops: [ValueId] = [];
+    initial .fields: [ZirRecordField] = [];
+    while i < names.len;
+    nm = names[i] else #outOfBounds -> SymId(raw: 0);
+    val = items[i] else #outOfBounds -> 0;
+    fty: ZirType = tys[i] else #outOfBounds -> #unknown;
+    (c1, tag_v) = zir_emit_const(c, c.cur_region, #atom(nm), edge_fact_typed(#atomSym(nm)), span);
+    c' = c1;
+    ops' = ops.push(tag_v).push(val);
+    fields' = fields.push(ZirRecordField(field: nm, ty: fty));
+  };
+  rec_ty: ZirType = #record(st.fields);
+  (c2, v) = zir_emit_prim(st.c, st.c.cur_region, #recordMake, st.ops, edge_fact_typed(rec_ty), span);
+  (c2, v, rec_ty)
+}

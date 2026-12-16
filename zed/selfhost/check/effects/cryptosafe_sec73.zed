@@ -1,5 +1,80 @@
-//! Mirrors: crates/zed-check/src/effects/cryptosafe_sec73.rs Extended `@cryptosafe` rejected secret
-//! operations (`design/04-04 §7.3`, `CHK-S-08`).
+//! Extended `@cryptosafe` rejected secret operations (`design/04-04 §7.3`, `CHK-S-08`).
+//!
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_sec73.rs
+
+import check.effects.cryptosafe_bind.{CryptoCtx, CryptoScan, crypto_scan_new};
+
+import check.effects.cryptosafe_callee.{propagate_secret_defs};
+
+import check.effects.cryptosafe_leak.{E_CRYPTOSAFE_SECRET_LOOP};
+
+import check.effects.cryptosafe_prop.{expr_secret_mask};
+
+import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets};
+
+import check.effects.dead_types.{DeadBranchTable, dead_is_branch_dead};
+
+import check.s3_core.env.{
+  CheckEnv,
+  ResolvedView,
+  check_env_expr_ty,
+  check_env_push_diag,
+  rv_decl_def,
+  rv_expr_resolution,
+};
+
+import diag.model.{diag_error, diag_with_note};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{
+  AstArena,
+  arena_decl,
+  arena_decl_count,
+  arena_expr,
+  arena_expr_count,
+  arena_expr_span,
+  arena_stmt,
+  arena_stmt_span,
+};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{ForGen};
+
+import syntax.ast.expr_ops.{BinOp, CallArg, DisplayExpr};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import types.arena_node.{arena_get};
+
+/// Permanent diagnostic code for non-DIT division/modulo/exponentiation on secrets.
+E_CRYPTOSAFE_SECRET_DIV = "E_CRYPTOSAFE_SECRET_DIV";
+
+/// Permanent diagnostic code for variable-time float arithmetic/conversions on secrets.
+E_CRYPTOSAFE_SECRET_FLOAT = "E_CRYPTOSAFE_SECRET_FLOAT";
+
+/// Permanent diagnostic code for secret arguments passed to non-`@cryptosafe` `@foreign` calls.
+E_CRYPTOSAFE_SECRET_FOREIGN = "E_CRYPTOSAFE_SECRET_FOREIGN";
+
+/// Permanent diagnostic code for port I/O carrying secret values inside `@cryptosafe`.
+E_CRYPTOSAFE_SECRET_PORT = "E_CRYPTOSAFE_SECRET_PORT";
+
+/// Permanent diagnostic code for secret-keyed sets/maps or secret-indexed `patch`/`splice`.
+E_CRYPTOSAFE_SECRET_ALLOC = "E_CRYPTOSAFE_SECRET_ALLOC";
+
+/// Recorded §7.3 violation `(code, span, msg)`.
+local struct Sec73Violation { code: Utf8String, span: Span, msg: Utf8String }
+
+/// Rolling memoization and violation accumulator threaded through §7.3 checks.
+local struct Sec73Acc { memo: Map(int, int), out: [Sec73Violation] }
+
+/// Appends one [Sec73Violation] onto [acc.out].
+local acc_push(acc: Sec73Acc, code: Utf8String, span: Span, msg: Utf8String) -> Sec73Acc = acc with {
+  out = acc.out.push(Sec73Violation(code:, span:, msg:)),
+};
 
 /// Returns `true` when [name] is a floating-point conversion builtin rejected on secret operands.
 sec73_is_float_conv(name: Utf8String) -> bool = name == "f16"
@@ -31,7 +106,386 @@ sec73_rejects_binary(
   rhs_const_int: bool,
   is_float: bool,
 ) -> Utf8String = if !lhs_secret && !rhs_secret then "" else if (op == "div" || op == "mod")
-  && !rhs_const_int then "E_CRYPTOSAFE_SECRET_DIV" else if op == "/" then "E_CRYPTOSAFE_SECRET_DIV" else if op
+  && !rhs_const_int then E_CRYPTOSAFE_SECRET_DIV else if op == "/" then E_CRYPTOSAFE_SECRET_DIV else if op
   == "^"
-  && rhs_secret then "E_CRYPTOSAFE_SECRET_DIV" else if is_float
-  && (op == "+" || op == "-" || op == "*") then "E_CRYPTOSAFE_SECRET_FLOAT" else "";
+  && rhs_secret then E_CRYPTOSAFE_SECRET_DIV else if is_float
+  && (op == "+" || op == "-" || op == "*") then E_CRYPTOSAFE_SECRET_FLOAT else "";
+
+/// Runs the extended `design/04-04 §7.3` `@cryptosafe` leak check in `O(|AST|)` time.
+///
+/// Mirrors `crates/zed-check/src/effects/cryptosafe_sec73.rs::check_cryptosafe_sec73`.
+check_cryptosafe_sec73(
+  env: CheckEnv,
+  dead: DeadBranchTable,
+  ast: AstArena,
+  top_decls: [DeclId],
+  resolved: ResolvedView,
+  interner: StringInterner,
+) -> CheckEnv {
+  ctx = CryptoCtx(env:, ast:, resolved:, interner:);
+  scan0 = collect_cryptosafe_and_secrets(ctx, top_decls, crypto_scan_new());
+  if scan0.cryptosafe_exprs.len == 0 { env } else {
+    scan1 = propagate_secret_defs(ctx, dead, scan0);
+    foreign_defs = collect_non_cs_foreign_defs(ast, resolved, interner);
+    found = scan_sec73_violations(ctx, dead, scan1, foreign_defs);
+    note = "`@cryptosafe` forbids variable-time or secret-dependent operations (`design/04-04 §7.3`)";
+    loop i {
+      initial .e = env;
+      while i < found.len;
+      e' = match found[i] {
+        #outOfBounds -> e,
+        v -> check_env_push_diag(e, diag_with_note(diag_error(v.code, v.span, v.msg), note)),
+      };
+    }.e
+  }
+}
+
+/// Returns `true` when any annotation in [annots] has name [target].
+local annots_have_name(annots: [Annot], interner: StringInterner, target: Utf8String) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  hit' = match annots[i] {
+    #outOfBounds -> hit,
+    a -> match interner_resolve(interner, a.name) { #none -> false, s -> s == target },
+  };
+}.hit;
+
+/// Collects raw `DefId`s of `@foreign` declarations that are not also annotated `@cryptosafe`.
+local collect_non_cs_foreign_defs(ast: AstArena, resolved: ResolvedView, interner: StringInterner) -> Set(
+  int,
+) {
+  n = arena_decl_count(ast);
+  loop raw {
+    initial .out: Set(int) = Set();
+    while raw < n;
+    unw = loop {
+      initial .did = raw;
+      initial .is_f = false;
+      initial .is_cs = false;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, did) {
+        #annotated(an) -> {
+          if annots_have_name(an.annots, interner, "foreign") {
+            is_f' = true;
+          };
+          if annots_have_name(an.annots, interner, "cryptosafe") {
+            is_cs' = true;
+          };
+          did' = an.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    };
+    if unw.is_f && !unw.is_cs {
+      out' = match rv_decl_def(resolved, unw.did) { #none -> out, d -> out.insert(d.raw) };
+    };
+  }.out
+}
+
+/// Returns `true` when [eid] is a compile-time constant integer literal (possibly negated).
+local is_const_int_literal(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+  #int(_) -> true,
+  #unary(u) -> match u.op {
+    #neg -> match arena_expr(ast, u.operand) { #int(_) -> true, _ -> false },
+    _ -> false,
+  },
+  _ -> false,
+};
+
+/// Returns `true` when expression [eid] has a semantic floating-point type in [env].
+local expr_is_float(env: CheckEnv, eid: ExprId) -> bool = match check_env_expr_ty(env, eid) {
+  #none -> false,
+  ty -> match arena_get(env.arena, ty) { #float(_) -> true, _ -> false },
+};
+
+/// Returns `(updated_memo, depends)` for whether [eid] depends on a secret masked by [cs_mask].
+local expr_depends_on_secret(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  eid: ExprId,
+  cs_mask: int,
+  memo: Map(int, int),
+) -> (Map(int, int), bool) {
+  dep = expr_secret_mask(ctx.ast, ctx.resolved, scan, eid, memo);
+  (dep.memo, bitAnd(dep.mask, cs_mask) != 0)
+}
+
+/// Returns `(updated_memo, any_secret)` for whether any argument value in [args] depends on a secret.
+local any_arg_secret(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  args: [CallArg],
+  cs_mask: int,
+  memo: Map(int, int),
+) -> (Map(int, int), bool) {
+  res = loop i {
+    initial .mm = memo;
+    initial .hit = false;
+    while i < args.len && !hit;
+    (mm', hit') = match args[i] {
+      #outOfBounds -> (mm, hit),
+      a -> match a.value { #none -> (mm, hit), v -> expr_depends_on_secret(ctx, scan, v, cs_mask, mm) },
+    };
+  };
+  (res.mm, res.hit)
+}
+
+/// Scans all live `@cryptosafe` expressions in [ctx.ast] for §7.3 violations.
+local scan_sec73_violations(
+  ctx: CryptoCtx,
+  dead: DeadBranchTable,
+  scan: CryptoScan,
+  foreign_defs: Set(int),
+) -> [Sec73Violation] {
+  n = arena_expr_count(ctx.ast);
+  loop raw {
+    initial .acc = Sec73Acc(memo: Map(), out: []);
+    while raw < n;
+    cs_mask = scan.cryptosafe_exprs.get(raw) else #notFound -> 0;
+    if cs_mask != 0 && !dead_is_branch_dead(dead, raw) {
+      sp = match arena_expr_span(ctx.ast, raw) { #none -> span_synthetic(), s -> s };
+      acc' = match arena_expr(ctx.ast, raw) {
+        #binary(b) -> check_binary_sec73(ctx, scan, b.op, b.lhs, b.rhs, cs_mask, sp, acc),
+        #call(c) -> check_call_sec73(ctx, scan, foreign_defs, c.callee, c.args, cs_mask, sp, acc),
+        #methodCall(mc) -> check_method_sec73(ctx, scan, mc.method, mc.args, cs_mask, sp, acc),
+        #for(fe) -> check_for_sec73(ctx, scan, fe.gens, fe.guard, cs_mask, sp, acc),
+        #display(disp) -> check_display_sec73(ctx, scan, disp, cs_mask, sp, acc),
+        #block(blk) -> check_block_push_sec73(ctx, scan, blk.stmts, cs_mask, sp, acc),
+        _ -> acc,
+      };
+    };
+  }.acc.out
+}
+
+/// Checks one `#binary` expression for §7.3 non-DIT division, exponentiation, or float ops on secrets.
+local check_binary_sec73(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  op: BinOp,
+  lhs: ExprId,
+  rhs: ExprId,
+  cs_mask: int,
+  sp: Span,
+  acc: Sec73Acc,
+) -> Sec73Acc {
+  (m1, lhs_s) = expr_depends_on_secret(ctx, scan, lhs, cs_mask, acc.memo);
+  (m2, rhs_s) = expr_depends_on_secret(ctx, scan, rhs, cs_mask, m1);
+  a0 = acc with { memo = m2 };
+  if !lhs_s && !rhs_s { a0 } else {
+    div_msg = "non-constant `div`/`mod` on secret inside `@cryptosafe`; use constant divisor or `ctDivRem`";
+    fl_msg = "floating-point arithmetic on secret inside `@cryptosafe` is not data-independent time";
+    is_fl = expr_is_float(ctx.env, lhs) || expr_is_float(ctx.env, rhs);
+    match op {
+      #intDiv -> if !is_const_int_literal(ctx.ast, rhs) then acc_push(
+        a0,
+        E_CRYPTOSAFE_SECRET_DIV,
+        sp,
+        div_msg,
+      ) else a0,
+      #mod -> if !is_const_int_literal(ctx.ast, rhs) then acc_push(
+        a0,
+        E_CRYPTOSAFE_SECRET_DIV,
+        sp,
+        div_msg,
+      ) else a0,
+      #div -> acc_push(
+        a0,
+        E_CRYPTOSAFE_SECRET_DIV,
+        sp,
+        "variable-time `/` division on secret inside `@cryptosafe`",
+      ),
+      #pow -> if rhs_s then acc_push(
+        a0,
+        E_CRYPTOSAFE_SECRET_DIV,
+        sp,
+        "secret exponent in `^` inside `@cryptosafe` leaks exponent bits",
+      ) else a0,
+      #add -> if is_fl then acc_push(a0, E_CRYPTOSAFE_SECRET_FLOAT, sp, fl_msg) else a0,
+      #sub -> if is_fl then acc_push(a0, E_CRYPTOSAFE_SECRET_FLOAT, sp, fl_msg) else a0,
+      #mul -> if is_fl then acc_push(a0, E_CRYPTOSAFE_SECRET_FLOAT, sp, fl_msg) else a0,
+      _ -> a0,
+    }
+  }
+}
+
+/// Checks one `#call` expression for secret float conversions or non-`@cryptosafe` `@foreign` calls.
+local check_call_sec73(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  foreign_defs: Set(int),
+  callee: ExprId,
+  args: [CallArg],
+  cs_mask: int,
+  sp: Span,
+  acc: Sec73Acc,
+) -> Sec73Acc {
+  (m1, has_sec) = any_arg_secret(ctx, scan, args, cs_mask, acc.memo);
+  a0 = acc with { memo = m1 };
+  if !has_sec { a0 } else {
+    a1 = match arena_expr(ctx.ast, callee) {
+      #name(sym) -> {
+        cname = match interner_resolve(ctx.interner, sym) { #none -> "", s -> s };
+        if sec73_is_float_conv(cname) then acc_push(
+          a0,
+          E_CRYPTOSAFE_SECRET_FLOAT,
+          sp,
+          "floating-point conversion of secret inside `@cryptosafe`",
+        ) else a0
+      },
+      _ -> a0,
+    };
+    match rv_expr_resolution(ctx.resolved, callee) {
+      #resSingle(def_id) -> if foreign_defs.contains(def_id.raw) then acc_push(
+        a1,
+        E_CRYPTOSAFE_SECRET_FOREIGN,
+        sp,
+        "secret argument passed to non-`@cryptosafe` `@foreign` function",
+      ) else a1,
+      _ -> a1,
+    }
+  }
+}
+
+/// Checks one `#methodCall` expression for secret arguments to port or alloc/hash-key methods.
+local check_method_sec73(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  method: SymId,
+  args: [CallArg],
+  cs_mask: int,
+  sp: Span,
+  acc: Sec73Acc,
+) -> Sec73Acc {
+  name = match interner_resolve(ctx.interner, method) { #none -> "", s -> s };
+  if sec73_is_port_method(name) {
+    (m1, has_sec) = any_arg_secret(ctx, scan, args, cs_mask, acc.memo);
+    a0 = acc with { memo = m1 };
+    if has_sec then acc_push(
+      a0,
+      E_CRYPTOSAFE_SECRET_PORT,
+      sp,
+      "secret argument in port operation inside `@cryptosafe`",
+    ) else a0
+  } else if sec73_is_alloc_key_method(name) {
+    (m1, has_sec) = any_arg_secret(ctx, scan, args, cs_mask, acc.memo);
+    a0 = acc with { memo = m1 };
+    if has_sec then acc_push(
+      a0,
+      E_CRYPTOSAFE_SECRET_ALLOC,
+      sp,
+      "secret-dependent key/index in collection operation inside `@cryptosafe`",
+    ) else a0
+  } else { acc }
+}
+
+/// Checks one `#for` expression for secret-dependent generator bounds (excluding fixed array literals) or
+/// `where` guards.
+local check_for_sec73(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  gens: [ForGen],
+  guard: ExprId | #none,
+  cs_mask: int,
+  sp: Span,
+  acc: Sec73Acc,
+) -> Sec73Acc {
+  gres = loop i {
+    initial .mm = acc.memo;
+    initial .hit = false;
+    while i < gens.len && !hit;
+    (mm', hit') = match gens[i] {
+      #outOfBounds -> (mm, hit),
+      g -> match arena_expr(ctx.ast, g.iter) {
+        #array(_) -> (mm, hit),
+        _ -> expr_depends_on_secret(ctx, scan, g.iter, cs_mask, mm),
+      },
+    };
+  };
+  (m2, guard_sec) = match guard {
+    #none -> (gres.mm, false),
+    ge -> expr_depends_on_secret(ctx, scan, ge, cs_mask, gres.mm),
+  };
+  a0 = acc with { memo = m2 };
+  if gres.hit || guard_sec then acc_push(
+    a0,
+    E_CRYPTOSAFE_SECRET_LOOP,
+    sp,
+    "secret-dependent `for` bound or filter inside `@cryptosafe`",
+  ) else a0
+}
+
+/// Checks `#display(#set(...))` and `#display(#map(...))` for secret elements or keys.
+local check_display_sec73(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  disp: DisplayExpr,
+  cs_mask: int,
+  sp: Span,
+  acc: Sec73Acc,
+) -> Sec73Acc = match disp {
+  #set(items) -> {
+    res = loop i {
+      initial .mm = acc.memo;
+      initial .hit = false;
+      while i < items.len && !hit;
+      (mm', hit') = match items[i] {
+        #outOfBounds -> (mm, hit),
+        it -> expr_depends_on_secret(ctx, scan, it, cs_mask, mm),
+      };
+    };
+    a0 = acc with { memo = res.mm };
+    if res.hit then acc_push(
+      a0,
+      E_CRYPTOSAFE_SECRET_ALLOC,
+      sp,
+      "secret-keyed set display inside `@cryptosafe` leaks key order/hash",
+    ) else a0
+  },
+  #map(entries) -> {
+    res = loop i {
+      initial .mm = acc.memo;
+      initial .hit = false;
+      while i < entries.len && !hit;
+      (mm', hit') = match entries[i] {
+        #outOfBounds -> (mm, hit),
+        pair -> expr_depends_on_secret(ctx, scan, pair[0], cs_mask, mm),
+      };
+    };
+    a0 = acc with { memo = res.mm };
+    if res.hit then acc_push(
+      a0,
+      E_CRYPTOSAFE_SECRET_ALLOC,
+      sp,
+      "secret-keyed map display inside `@cryptosafe` leaks key order/hash",
+    ) else a0
+  },
+  #empty -> acc,
+};
+
+/// Checks `Stmt::Push` statements inside a `#block` for secret values pushed to a port.
+local check_block_push_sec73(
+  ctx: CryptoCtx,
+  scan: CryptoScan,
+  stmts: [StmtId],
+  cs_mask: int,
+  blk_sp: Span,
+  acc: Sec73Acc,
+) -> Sec73Acc = loop i {
+  initial .cur = acc;
+  while i < stmts.len;
+  sid = stmts[i] else #outOfBounds -> 0;
+  cur' = match arena_stmt(ctx.ast, sid) {
+    #push(p) -> {
+      (m1, sec) = expr_depends_on_secret(ctx, scan, p.value, cs_mask, cur.memo);
+      a0 = cur with { memo = m1 };
+      if sec {
+        sp = match arena_stmt_span(ctx.ast, sid) { #none -> blk_sp, s -> s };
+        acc_push(a0, E_CRYPTOSAFE_SECRET_PORT, sp, "secret value pushed to port inside `@cryptosafe`")
+      } else { a0 }
+    },
+    _ -> cur,
+  };
+}.cur;

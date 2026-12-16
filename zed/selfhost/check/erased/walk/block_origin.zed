@@ -1,16 +1,473 @@
-//! Block-tail callable purity origin resolution for `@erased` specification checks.
+//! Block-return and control-flow `Stmt::Return` callable-origin resolution for `@erased` with strictly
+//! `O(S + K)` bucketed lexical type-scope interleaving (`R6-R9-U2`).
 //!
 //! Mirrors: crates/zed-check/src/erased/walk/block_origin.rs
 
 import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, index_is_top_impure_sym};
 
-import intern.interner.{StringInterner};
+import check.erased.type_scope.{TypeTarget};
 
-import syntax.ast.{AstArena, arena_expr};
+import intern.interner.{StringInterner, SymId};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
 
-/// Resolves the callable purity origin of a block expression's tail expression iteratively.
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+/// Explicit-stack frame for iterative callable-origin evaluation with lexical type-scope interleaving.
+type OriginFrame = #eval(ExprId)
+  | #retEval(ExprId)
+  | #finish(ExprId, CallableOrigin, int)
+  | #retFinish(ExprId, CallableOrigin, int)
+  | #pushStructScope
+  | #popStructScope
+  | #bindType(SymId, TypeTarget);
+
+/// Block-local binding recorded while scanning statements inside an `Expr::Block`.
+local type BlockLocal = #expr(ExprId, int) | #nestedDecl(DeclId);
+
+/// Joins two [CallableOrigin] values, taking the more conservative impurity class.
+local block_origin_join(a: CallableOrigin, b: CallableOrigin) -> CallableOrigin = match a {
+  #knownImpure -> #knownImpure,
+  #opaque -> if b is #knownImpure then #knownImpure else #opaque,
+  #topSym(s) -> match b { #knownImpure -> #knownImpure, #opaque -> #opaque, _ -> #topSym(s) },
+  #knownPure -> b,
+};
+
+/// Returns the [CallableOrigin] of a nested function/method declaration [did] from [idx].
+local nested_decl_origin_local(
+  idx: ErasedIndex,
+  did: DeclId,
+) -> CallableOrigin = if idx.impure_nested_decls.contains(did) { #knownImpure } else { #knownPure };
+
+/// Peels `#annotated` wrappers from declaration [did].
+local unwrap_decl(ast: AstArena, did: DeclId) -> DeclId = loop {
+  initial .c = did;
+  while arena_decl(ast, c) is #annotated(_);
+  c' = match arena_decl(ast, c) { #annotated(a) -> a.decl, _ -> c };
+}.c;
+
+/// Returns `true` iff [eid] is a scalar or primitive expression that cannot carry a callable value.
+is_scalar_origin_expr(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+  #int(_) -> true,
+  #rat(_) -> true,
+  #float(_) -> true,
+  #string(_) -> true,
+  #bool(_) -> true,
+  #atom(_) -> true,
+  #unary(_) -> true,
+  #binary(_) -> true,
+  #range(_) -> true,
+  #is(_) -> true,
+  #stringInterp(_) -> true,
+  _ -> false,
+};
+
+/// Pushes child evaluation and return-origin frames onto [frames] for [eid].
+push_origin_children(
+  frames: [OriginFrame],
+  eid: ExprId,
+  base: CallableOrigin,
+  kids: [ExprId],
+  ret_kids: [ExprId],
+  is_ret: bool,
+) -> [OriginFrame] {
+  total = kids.len + ret_kids.len;
+  f1 = frames.push(if is_ret then #retFinish(eid, base, total) else #finish(eid, base, total));
+  f2 = loop {
+    initial i = ret_kids.len - 1;
+    initial .fs = f1;
+    while i >= 0;
+    fs' = fs.push(#retEval(ret_kids[i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.fs;
+  loop {
+    initial i = kids.len - 1;
+    initial .fs = f2;
+    while i >= 0;
+    fs' = fs.push(#eval(kids[i] else #outOfBounds -> -1));
+    i' = i - 1;
+  }.fs
+}
+
+/// Records `#name` bind targets in [locals] at type-scope prefix [prefix].
+local record_bind_targets(
+  targets: [BindTarget],
+  value: ExprId,
+  prefix: int,
+  locals: Map(int, BlockLocal),
+) -> Map(int, BlockLocal) = loop i {
+  initial .m = locals;
+  while i < targets.len;
+  m' = match targets[i] { #outOfBounds -> m, #name(sym) -> m.set(sym.raw, #expr(value, prefix)), #wild -> m };
+}.m;
+
+/// Resolves a block value/return expression [root] by following [locals] hops up to [max_hops], appending
+/// non-scalar child expressions onto [kids] and returning any direct [CallableOrigin].
+local resolve_block_val(
+  ast: AstArena,
+  idx: ErasedIndex,
+  root: ExprId,
+  init_prefix: int,
+  locals: Map(int, BlockLocal),
+  max_hops: int,
+  kids: [(ExprId, bool, int)],
+) -> (CallableOrigin, [(ExprId, bool, int)]) {
+  hop = loop i {
+    initial .cur = root;
+    initial .pfx = init_prefix;
+    initial .direct: CallableOrigin | #none = #none;
+    initial done = false;
+    while i <= max_hops && !done;
+    match arena_expr(ast, cur) {
+      #name(sym) -> match locals.get(sym.raw) {
+        #notFound -> {
+          done' = true;
+        },
+        #expr(next_e, next_p) -> {
+          cur' = next_e;
+          pfx' = next_p;
+        },
+        #nestedDecl(did) -> {
+          direct' = nested_decl_origin_local(idx, did);
+          done' = true;
+        },
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  };
+  match hop.direct {
+    #none -> if is_scalar_origin_expr(ast, hop.cur) { (#knownPure, kids) } else {
+      k1 = kids.push((hop.cur, false, hop.pfx));
+      is_name = match arena_expr(ast, hop.cur) { #name(_) -> true, _ -> false };
+      if is_name { (#knownPure, k1) } else {
+        lkeys = locals.keys();
+        res = loop j {
+          initial .ks = k1;
+          initial .orig: CallableOrigin = #knownPure;
+          while j < lkeys.len;
+          lk = lkeys[j] else #outOfBounds -> -1;
+          match locals.get(lk) {
+            #notFound -> {
+              break;
+            },
+            #expr(e, p) -> {
+              ks' = ks.push((e, false, p));
+            },
+            #nestedDecl(did) -> {
+              orig' = block_origin_join(orig, nested_decl_origin_local(idx, did));
+            },
+          };
+        };
+        (res.orig, res.ks)
+      }
+    },
+    orig -> (orig, kids),
+  }
+}
+
+/// Scans one nested declaration [did] inside a block, updating `(locals, block_types, kids)`.
+local record_block_decl_local(
+  ast: AstArena,
+  did: DeclId,
+  prefix: int,
+  locals: Map(int, BlockLocal),
+  block_types: [(SymId, TypeTarget)],
+  kids: [(ExprId, bool, int)],
+) -> (Map(int, BlockLocal), [(SymId, TypeTarget)], [(ExprId, bool, int)]) {
+  cur = unwrap_decl(ast, did);
+  match arena_decl(ast, cur) {
+    #bind(db) -> (
+      record_bind_targets(db.targets, db.value, prefix, locals),
+      block_types,
+      kids.push((db.value, true, prefix)),
+    ),
+    #expr(e) -> (locals, block_types, kids.push((e, true, prefix))),
+    #push(dp) -> (locals, block_types, kids.push((dp.value, true, prefix))),
+    #function(f) -> (locals.set(f.name.raw, #nestedDecl(cur)), block_types, kids),
+    #method(md) -> (locals.set(md.name.raw, #nestedDecl(cur)), block_types, kids),
+    #struct(sd) -> (locals.remove(sd.name.raw), block_types.push((sd.name, #struct(cur))), kids),
+    #typeAlias(ta) -> (locals, block_types.push((ta.name, #alias(cur))), kids),
+    _ -> (locals, block_types, kids),
+  }
+}
+
+/// Scans one statement [sid] inside a block for block-origin frame planning.
+local scan_block_stmt_origin(
+  ast: AstArena,
+  idx: ErasedIndex,
+  sid: StmtId,
+  stmt_count: int,
+  locals: Map(int, BlockLocal),
+  block_types: [(SymId, TypeTarget)],
+  kids: [(ExprId, bool, int)],
+  res: CallableOrigin,
+) -> (Map(int, BlockLocal), [(SymId, TypeTarget)], [(ExprId, bool, int)], CallableOrigin) {
+  prefix = block_types.len;
+  match arena_stmt(ast, sid) {
+    #bind(sb) -> (
+      record_bind_targets(sb.targets, sb.value, prefix, locals),
+      block_types,
+      kids.push((sb.value, true, prefix)),
+      res,
+    ),
+    #initial(si) -> {
+      loc2 = match si.target {
+        #typed(it) -> locals.set(it.name.raw, #expr(si.value, prefix)),
+        #names(ns) -> loop j {
+          initial .m = locals;
+          while j < ns.len;
+          m' = match ns[j] { #outOfBounds -> m, n -> m.set(n.raw, #expr(si.value, prefix)) };
+        }.m,
+        _ -> locals,
+      };
+      (loc2, block_types, kids.push((si.value, true, prefix)), res)
+    },
+    #decl(did) -> {
+      r = record_block_decl_local(ast, did, prefix, locals, block_types, kids);
+      (r[0], r[1], r[2], res)
+    },
+    #return(vals_e) -> {
+      r = loop j {
+        initial .ks = kids;
+        initial .o = res;
+        while j < vals_e.len;
+        v = vals_e[j] else #outOfBounds -> -1;
+        rv = resolve_block_val(ast, idx, v, prefix, locals, stmt_count, ks);
+        o' = block_origin_join(o, rv[0]);
+        ks' = rv[1];
+      };
+      (locals, block_types, r.ks, r.o)
+    },
+    #expr(e) -> (locals, block_types, kids.push((e, true, prefix)), res),
+    #while(e) -> (locals, block_types, kids.push((e, true, prefix)), res),
+    #until(e) -> (locals, block_types, kids.push((e, true, prefix)), res),
+    #push(sp) -> (locals, block_types, kids.push((sp.value, true, prefix)), res),
+    #emit(se) -> (locals, block_types, kids.push((se.value, true, prefix)), res),
+    _ -> (locals, block_types, kids, res),
+  }
+}
+
+/// Scans all statements and optional tail of a block, returning `(origin, block_types, kids)`.
+local scan_block_origin(ast: AstArena, idx: ErasedIndex, stmts: [StmtId], tail: ExprId | #none) -> (
+  CallableOrigin,
+  [(SymId, TypeTarget)],
+  [(ExprId, bool, int)],
+) {
+  sc = loop i {
+    initial .locs: Map(int, BlockLocal) = Map();
+    initial .bts: [(SymId, TypeTarget)] = [];
+    initial .ks: [(ExprId, bool, int)] = [];
+    initial .res: CallableOrigin = #knownPure;
+    while i < stmts.len;
+    sid = stmts[i] else #outOfBounds -> -1;
+    r = scan_block_stmt_origin(ast, idx, sid, stmts.len, locs, bts, ks, res);
+    locs' = r[0];
+    bts' = r[1];
+    ks' = r[2];
+    res' = r[3];
+  };
+  match tail {
+    #none -> (sc.res, sc.bts, sc.ks),
+    t -> {
+      rv = resolve_block_val(ast, idx, t, sc.bts.len, sc.locs, stmts.len, sc.ks);
+      (block_origin_join(sc.res, rv[0]), sc.bts, rv[1])
+    },
+  }
+}
+
+/// Emits `#finish` and `O(S + K)` prefix-bucketed type-scope and child origin frames onto [frames].
+local emit_block_origin_frames(
+  eid: ExprId,
+  res: CallableOrigin,
+  block_types: [(SymId, TypeTarget)],
+  kids: [(ExprId, bool, int)],
+  frames: [OriginFrame],
+  vals: [CallableOrigin],
+) -> ([OriginFrame], [CallableOrigin]) = if kids.len == 0 { (frames, vals.push(res)) } else {
+  f1 = frames.push(#finish(eid, res, kids.len));
+  if block_types.len == 0 {
+    f2 = loop {
+      initial i = kids.len - 1;
+      initial .fs = f1;
+      while i >= 0;
+      fs' = match kids[i] { #outOfBounds -> fs, k -> fs.push(if k[1] then #retEval(k[0]) else #eval(k[0])) };
+      i' = i - 1;
+    }.fs;
+    (f2, vals)
+  } else {
+    max_lvl = block_types.len;
+    buckets = loop i {
+      initial .bm: Map(int, [(ExprId, bool)]) = Map();
+      while i < kids.len;
+      bm' = match kids[i] {
+        #outOfBounds -> bm,
+        k -> {
+          lvl = if k[2] > max_lvl then max_lvl else k[2];
+          prev: [(ExprId, bool)] = bm.get(lvl) else #notFound -> [];
+          bm.set(lvl, prev.push((k[0], k[1])))
+        },
+      };
+    }.bm;
+    f2 = loop {
+      initial lvl = max_lvl;
+      initial .fs = f1.push(#popStructScope);
+      while lvl >= 0;
+      grp: [(ExprId, bool)] = buckets.get(lvl) else #notFound -> [];
+      fs1 = loop {
+        initial j = grp.len - 1;
+        initial .gfs = fs;
+        while j >= 0;
+        gfs' = match grp[j] {
+          #outOfBounds -> gfs,
+          k -> gfs.push(if k[1] then #retEval(k[0]) else #eval(k[0])),
+        };
+        j' = j - 1;
+      }.gfs;
+      fs' = if lvl > 0 {
+        match block_types[lvl - 1] { #outOfBounds -> fs1, bt -> fs1.push(#bindType(bt[0], bt[1])) }
+      } else { fs1 };
+      lvl' = lvl - 1;
+    }.fs;
+    (f2.push(#pushStructScope), vals)
+  }
+};
+
+/// Plans origin-evaluation frames for an `Expr::Block`, sequentially bringing block-local `struct` and `type`
+/// declarations into scope in strictly `O(S + K)` linear time (`R6-R9-U2`).
+push_block_origin_frames(
+  ast: AstArena,
+  idx: ErasedIndex,
+  eid: ExprId,
+  stmts: [StmtId],
+  tail: ExprId | #none,
+  frames: [OriginFrame],
+  vals: [CallableOrigin],
+) -> ([OriginFrame], [CallableOrigin]) = if stmts.len == 0 {
+  match tail {
+    #none -> (frames, vals.push(#knownPure)),
+    t -> (push_origin_children(frames, eid, #knownPure, [t], [], false), vals),
+  }
+} else {
+  fin = scan_block_origin(ast, idx, stmts, tail);
+  emit_block_origin_frames(eid, fin[0], fin[1], fin[2], frames, vals)
+};
+
+/// Updates `(kids, orig)` for one statement [sid] inside a loop body.
+local step_loop_stmt_origin(
+  ast: AstArena,
+  idx: ErasedIndex,
+  sid: StmtId,
+  ks: [ExprId],
+  orig: CallableOrigin,
+) -> ([ExprId], CallableOrigin) = match arena_stmt(ast, sid) {
+  #initial(si) -> (ks.push(si.value), orig),
+  #bind(sb) -> (ks.push(sb.value), orig),
+  #push(sp) -> (ks.push(sp.value), orig),
+  #return(vs) -> (ks ++ vs, orig),
+  #decl(did) -> {
+    cur = unwrap_decl(ast, did);
+    match arena_decl(ast, cur) {
+      #bind(db) -> (ks.push(db.value), orig),
+      #push(dp) -> (ks.push(dp.value), orig),
+      #function(_) -> (ks, block_origin_join(orig, nested_decl_origin_local(idx, cur))),
+      #method(_) -> (ks, block_origin_join(orig, nested_decl_origin_local(idx, cur))),
+      _ -> (ks, orig),
+    }
+  },
+  _ -> (ks, orig),
+};
+
+/// Classifies the state/result callable origin of an `Expr::Loop` body by collecting initializers, bindings,
+/// primed pushes, returns, and tail expressions.
+step_loop_origin(ast: AstArena, idx: ErasedIndex, body: ExprId, kids: [ExprId]) -> (
+  CallableOrigin,
+  [ExprId],
+) = match arena_expr(ast, body) {
+  #block(b) -> {
+    res = loop i {
+      initial .ks = kids;
+      initial .orig: CallableOrigin = #knownPure;
+      while i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      nxt = step_loop_stmt_origin(ast, idx, sid, ks, orig);
+      ks' = nxt[0];
+      orig' = nxt[1];
+    };
+    ks2 = match b.tail { #none -> res.ks, t -> res.ks.push(t) };
+    (res.orig, ks2)
+  },
+  _ -> (#knownPure, kids.push(body)),
+};
+
+/// Collects child branch expressions for `#if`, `#match`, `#else`, and `#for` origin stepping.
+step_branch_origin(ast: AstArena, eid: ExprId, kids: [ExprId]) -> (
+  CallableOrigin,
+  [ExprId],
+) = match arena_expr(ast, eid) {
+  #if(ie) -> {
+    k1 = kids.push(ie.then_branch);
+    (#knownPure, match ie.else_branch { #none -> k1, eb -> k1.push(eb) })
+  },
+  #match(m) -> {
+    k1 = loop i {
+      initial .ks = kids;
+      initial .need_scrut = false;
+      while i < m.arms.len;
+      match m.arms[i] {
+        #outOfBounds -> {
+          break;
+        },
+        arm -> {
+          ks' = ks.push(arm.body);
+          if !need_scrut && !is_scalar_origin_expr(ast, arm.body) {
+            need_scrut' = true;
+          };
+        },
+      };
+    };
+    (#knownPure, if k1.need_scrut then k1.ks.push(m.scrutinee) else k1.ks)
+  },
+  #else(el) -> {
+    k1 = loop i {
+      initial .ks = kids.push(el.expr);
+      while i < el.arms.len;
+      ks' = match el.arms[i] { #outOfBounds -> ks, a -> ks.push(a.body) };
+    }.ks;
+    (#knownPure, k1)
+  },
+  #for(fe) -> {
+    k1 = loop i {
+      initial .ks = kids;
+      while i < fe.gens.len;
+      ks' = match fe.gens[i] { #outOfBounds -> ks, g -> ks.push(g.iter) };
+    }.ks;
+    (#knownPure, k1.push(fe.body))
+  },
+  _ -> (#knownPure, kids),
+};
+
+/// Evaluates the direct leaf [CallableOrigin] of a single resolved expression [eid].
+local leaf_origin(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  eid: ExprId,
+) -> CallableOrigin = match arena_expr(ast, eid) {
+  #name(sym) -> match st.local_origins.get(sym.raw) {
+    #notFound -> if index_is_top_impure_sym(idx, interner, sym) then #knownImpure else #topSym(sym),
+    orig -> orig,
+  },
+  #lambda(_) -> if idx.impure_exprs.contains(eid) then #knownImpure else #knownPure,
+  _ -> #knownPure,
+};
+
+/// Resolves the callable purity origin of a block expression [root], honoring block-local bindings, nested
+/// function declarations, and `Stmt::Return` values iteratively.
 resolve_block_tail_origin(
   ast: AstArena,
   interner: StringInterner,
@@ -18,33 +475,23 @@ resolve_block_tail_origin(
   st: WalkState,
   root: ExprId,
 ) -> CallableOrigin {
-  tail = loop {
+  tail_root = loop {
     initial .cur = root;
-    initial done = false;
-    while !done;
-    match arena_expr(ast, cur) {
-      #block(b) -> match b.tail {
-        #none -> {
-          done' = true;
-        },
-        t -> {
-          cur' = t;
-        },
-      },
-      #annotated(a) -> {
-        cur' = a.expr;
-      },
-      _ -> {
-        done' = true;
-      },
-    };
+    while arena_expr(ast, cur) is #annotated(_);
+    cur' = match arena_expr(ast, cur) { #annotated(a) -> a.expr, _ -> cur };
   }.cur;
-  match arena_expr(ast, tail) {
-    #name(sym) -> match st.local_origins.get(sym.raw) {
-      #notFound -> if index_is_top_impure_sym(idx, interner, sym) then #knownImpure else #topSym(sym),
-      orig -> orig,
+  match arena_expr(ast, tail_root) {
+    #block(b) -> {
+      fin = scan_block_origin(ast, idx, b.stmts, b.tail);
+      loop i {
+        initial .acc = fin[0];
+        while i < fin[2].len && !(acc is #knownImpure);
+        acc' = match fin[2][i] {
+          #outOfBounds -> acc,
+          k -> if k[1] then acc else block_origin_join(acc, leaf_origin(ast, interner, idx, st, k[0])),
+        };
+      }.acc
     },
-    #lambda(_) -> if idx.impure_exprs.contains(tail) then #knownImpure else #knownPure,
-    _ -> #knownPure,
+    _ -> leaf_origin(ast, interner, idx, st, tail_root),
   }
 }

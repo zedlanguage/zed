@@ -1,36 +1,86 @@
-//! ZIR completion lowering for R3 sequence ordering, prefix scans, and 3-region / N-way joins (`R3-02b`).
+//! Completion-step ZIR emission for `R3-02b2` ordered sequences, prefix scans, and relational / `diff` /
+//! N-way / interval / range-algebra joins.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_r3_finish.rs
 
+import intern.interner.{interner_resolve};
+
 import span.types.{Span};
 
-import zir.facts.{EdgeFact, edge_fact_typed};
+import syntax.ast.{arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
 
 import zir.ir_ids.{ValueId};
 
-import zir.ir_ops.{PrimOp};
+import zir.ir_ops.{ConstVal, PrimOp};
+
+import zir.remap_emit.{builder_emit_discard};
+
+import zir.scan_plan.{ScanIdentity};
 
 import check.elab.call_reorder.{reorder_zir_coll_args};
 
-import check.elab.lower_expr_step.{ZirLowerer, drain_vals, zir_emit_const, zir_emit_prim};
+import check.elab.lower_expr_step.{ZirLowerer, drain_vals, pop_val, zir_emit_const, zir_emit_prim};
 
-import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags, scan_identity_tag};
+import check.elab.lower_r3_finish.scan_id.{
+  emit_scan_identity_const,
+  scan_identity_const,
+  scan_identity_const_typed,
+};
+
+import check.elab.lower_r3_ops.{
+  JOIN3_FLAG_HAS_HANDLERS,
+  NWAY_MODE_JOIN_INNER,
+  SLICE_KEY_FLAG_DESC,
+  SLICE_KEY_FLAG_HAS_KEY_FN,
+  SLICE_KEY_FLAG_INCLUSIVE_HI,
+  SLICE_KEY_FLAG_RANGE_ARG,
+  SORT_FLAG_DESC,
+  SORT_FLAG_HAS_KEY_FN,
+  SORT_FLAG_REVERSE_ONLY,
+  SliceOpMode,
+};
+
+import check.elab.r3_plan_flags.{encode_join_policy_flags, encode_scan_flags};
 
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
 import check.s4_core.typed_unit.{typed_indirect_call_arg_order};
 
+import check.s4_core.util.{get_int_or};
+
 import check.s4_core.zir_step_types.{R3Step};
 
+/// Maximum signed 64-bit integer sentinel used as open upper bound for `#drop` in `#seqSlice`.
+local I64_MAX_SENTINEL = 9223372036854775807;
+
+/// Minimum argument count for a 3-region binary join carrying 3 explicit Venn handler closures.
+local JOIN3_HANDLER_ARG_COUNT = 5;
+
+/// Fine-grained R3 completion frame mirroring every variant of Rust `lower_r3_ops::R3Step`.
+type DetailedR3Step = #seqSort(int, bool, EdgeFact, Span)
+  | #seqChunkBy(EdgeFact, Span)
+  | #seqOrderedValues(EdgeFact, Span)
+  | #seqFilter(bool, EdgeFact, Span)
+  | #seqSlice(SliceOpMode, EdgeFact, Span)
+  | #seqSliceByKey(int, int, EdgeFact, Span)
+  | #prefixScan(int, bool, bool, ScanIdentity | #none, EdgeFact, Span)
+  | #join3(int, bool, EdgeFact, Span)
+  | #joinDiff(int, EdgeFact, Span)
+  | #joinNWay(int, int, EdgeFact, Span);
+
 /// Finalizes one `R3Step` (`#order`, `#scan`, or `#join`), emitting the corresponding ZIR sequence, scan, or
-/// join primitive node with its checked plan flag constants.
+/// join primitive node with its checked plan flag constants and synthesized scan identity.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::run_r3_step`.
 run_r3_step(ctx: ZirLowerer, step: R3Step, vals: [ValueId]) -> (ZirLowerer, [ValueId]) = match step {
   #order(call_id, plan, count, fact, span) -> {
     (v_rest, raw) = drain_vals(vals, count);
     args = reorder_zir_coll_args(typed_indirect_call_arg_order(ctx.typed, call_id), raw);
-    (c1, out_v) = emit_zir_order_op(ctx, plan, args, fact, span);
+    (c1, out_v) = emit_zir_order_op(ctx, call_id, plan, args, fact, span);
     (c1, v_rest.push(out_v))
   },
   #scan(call_id, plan, count, fact, span) -> {
@@ -42,34 +92,275 @@ run_r3_step(ctx: ZirLowerer, step: R3Step, vals: [ValueId]) -> (ZirLowerer, [Val
   #join(call_id, plan, count, fact, span) -> {
     (v_rest, raw) = drain_vals(vals, count);
     args = reorder_zir_coll_args(typed_indirect_call_arg_order(ctx.typed, call_id), raw);
-    (c1, out_v) = emit_zir_join_op(ctx, plan, args, fact, span);
+    (c1, out_v) = emit_zir_join_op(ctx, call_id, plan, args, fact, span);
     (c1, v_rest.push(out_v))
   },
 };
 
-/// Emits the ZIR primitive for an ordered sequence operation.
+/// Executes a fine-grained [DetailedR3Step] completion frame directly over [vals].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::run_r3_step`.
+run_detailed_r3_step(ctx: ZirLowerer, step: DetailedR3Step, vals: [ValueId]) -> (ZirLowerer, [ValueId]) {
+  (c1, v_rest, out_v) = match step {
+    #seqSort(flags, has_key_fn, fact, span) -> emit_det_seq_sort(ctx, flags, has_key_fn, fact, span, vals),
+    #seqChunkBy(fact, span) -> {
+      (vr, args) = drain_vals(vals, 2);
+      (c0, v) = zir_emit_prim(ctx, ctx.cur_region, #seqChunkBy, args, fact, span);
+      (c0, vr, v)
+    },
+    #seqOrderedValues(fact, span) -> {
+      (vr, src) = pop_val(vals);
+      (c0, v) = zir_emit_prim(ctx, ctx.cur_region, #seqOrderedValues, [src], fact, span);
+      (c0, vr, v)
+    },
+    #seqFilter(is_set, fact, span) -> emit_det_seq_filter(ctx, is_set, fact, span, vals),
+    #seqSlice(mode, fact, span) -> {
+      (vr, args) = drain_vals(vals, 2);
+      (c0, v) = emit_seq_slice_prim(ctx, mode, args, fact, span);
+      (c0, vr, v)
+    },
+    #seqSliceByKey(flags, arg_count, fact, span) -> emit_det_slice_by_key(
+      ctx,
+      flags,
+      arg_count,
+      fact,
+      span,
+      vals,
+    ),
+    #prefixScan(flags, use_unit_step, has_init, synth_id, fact, span) -> emit_det_prefix_scan(
+      ctx,
+      flags,
+      use_unit_step,
+      has_init,
+      synth_id,
+      fact,
+      span,
+      vals,
+    ),
+    #join3(flags, has_handlers, fact, span) -> emit_det_join3(ctx, flags, has_handlers, fact, span, vals),
+    #joinDiff(mode, fact, span) -> {
+      (vr, raw) = drain_vals(vals, 2);
+      (c0, mv) = emit_i64_const(ctx, mode, span);
+      (c2, v) = zir_emit_prim(
+        c0,
+        c0.cur_region,
+        #joinDiff,
+        [get_int_or(raw, 0, 0), get_int_or(raw, 1, 0), mv],
+        fact,
+        span,
+      );
+      (c2, vr, v)
+    },
+    #joinNWay(mode, count, fact, span) -> {
+      (vr, raw) = drain_vals(vals, count);
+      (c0, mv) = emit_i64_const(ctx, mode, span);
+      (c2, v) = zir_emit_prim(c0, c0.cur_region, #joinNWay, [mv] ++ raw, fact, span);
+      (c2, vr, v)
+    },
+  };
+  (c1, v_rest.push(out_v))
+}
+
+/// Re-exports scalar `ScanIdentity` constant mapping for unit tests and callers.
+r3_scan_identity_const(id: ScanIdentity) -> (ConstVal, ZirType) = scan_identity_const(id);
+
+/// Re-exports typed `ScanIdentity` constant mapping (`f32` vs `f64`).
+r3_scan_identity_const_typed(id: ScanIdentity, is_f32: bool) -> (
+  ConstVal,
+  ZirType,
+) = scan_identity_const_typed(id, is_f32);
+
+/// Emits `#seqSort` with encoded sort flags and optional key-extractor closure.
+local emit_det_seq_sort(
+  ctx: ZirLowerer,
+  flags: int,
+  has_key_fn: bool,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId], ValueId) {
+  cnt = if has_key_fn then 2 else 1;
+  (vr, args) = drain_vals(vals, cnt);
+  (c0, fv) = emit_i64_const(ctx, flags, span);
+  op_args: [ValueId] = if has_key_fn { [get_int_or(args, 0, 0), fv, get_int_or(args, 1, 0)] } else {
+    [get_int_or(args, 0, 0), fv]
+  };
+  (c1, v) = zir_emit_prim(c0, c0.cur_region, #seqSort, op_args, fact, span);
+  (c1, vr, v)
+}
+
+/// Emits `#discard` with `#dropExplicit` and wraps non-set results in `#seqOrderedValues`.
+local emit_det_seq_filter(ctx: ZirLowerer, is_set: bool, fact: EdgeFact, span: Span, vals: [ValueId]) -> (
+  ZirLowerer,
+  [ValueId],
+  ValueId,
+) {
+  (vr, args) = drain_vals(vals, 2);
+  disc_fact = if is_set then fact else edge_fact_typed(#unknown);
+  match builder_emit_discard(
+    ctx.builder,
+    ctx.cur_region,
+    get_int_or(args, 0, 0),
+    get_int_or(args, 1, 0),
+    false,
+    #dropExplicit,
+    #none,
+    disc_fact,
+    span,
+  ) {
+    #err(e) -> (ctx with { err = #zir(e) }, vr, 0),
+    (b1, _, disc) -> {
+      c1 = ctx with { builder = b1 };
+      if is_set { (c1, vr, disc) } else {
+        (c2, v) = zir_emit_prim(c1, c1.cur_region, #seqOrderedValues, [disc], fact, span);
+        (c2, vr, v)
+      }
+    },
+  }
+}
+
+/// Emits `#seqSliceByKey` with encoded flags inserted after the receiver operand.
+local emit_det_slice_by_key(
+  ctx: ZirLowerer,
+  flags: int,
+  arg_count: int,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId], ValueId) {
+  (vr, raw) = drain_vals(vals, arg_count);
+  (c0, fv) = emit_i64_const(ctx, flags, span);
+  op_args = [get_int_or(raw, 0, 0), fv] ++ raw.slice(1, raw.len);
+  (c1, v) = zir_emit_prim(c0, c0.cur_region, #seqSliceByKey, op_args, fact, span);
+  (c1, vr, v)
+}
+
+/// Emits `#prefixScan` with optional unit step placeholder and explicit or synthesized identity element.
+local emit_det_prefix_scan(
+  ctx: ZirLowerer,
+  flags: int,
+  use_unit_step: bool,
+  has_explicit_init: bool,
+  synth_identity: ScanIdentity | #none,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId], ValueId) {
+  cnt = 1 + (if !use_unit_step then 1 else 0) + (if has_explicit_init then 1 else 0);
+  (vr, raw) = drain_vals(vals, cnt);
+  (c0, step_val, next_idx) = if use_unit_step {
+    (cu, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span);
+    (cu, uv, 1)
+  } else { (ctx, get_int_or(raw, 1, 0), 2) };
+  (c1, fv) = emit_i64_const(c0, flags, span);
+  base_args = [get_int_or(raw, 0, 0), fv, step_val];
+  (c2, op_args) = if has_explicit_init { (c1, base_args.push(get_int_or(raw, next_idx, 0))) } else {
+    match synth_identity {
+      #none -> (c1, base_args),
+      id -> {
+        acc_ty: ZirType | #none = match fact.ty { #array(elem) -> elem, _ -> #none };
+        (ci, id_v) = emit_scan_identity_const(c1, id, acc_ty, span);
+        (ci, base_args.push(id_v))
+      },
+    }
+  };
+  (c3, v) = zir_emit_prim(c2, c2.cur_region, #prefixScan, op_args, fact, span);
+  (c3, vr, v)
+}
+
+/// Emits `#join3` with encoded flags and optional 3 Venn region handler closures.
+local emit_det_join3(
+  ctx: ZirLowerer,
+  flags: int,
+  has_handlers: bool,
+  fact: EdgeFact,
+  span: Span,
+  vals: [ValueId],
+) -> (ZirLowerer, [ValueId], ValueId) {
+  cnt = if has_handlers then JOIN3_HANDLER_ARG_COUNT else 2;
+  (vr, raw) = drain_vals(vals, cnt);
+  (c0, fv) = emit_i64_const(ctx, flags, span);
+  base = [get_int_or(raw, 0, 0), get_int_or(raw, 1, 0), fv];
+  op_args = if has_handlers then base ++ raw.slice(2, JOIN3_HANDLER_ARG_COUNT) else base;
+  (c1, v) = zir_emit_prim(c0, c0.cur_region, #join3, op_args, fact, span);
+  (c1, vr, v)
+}
+
+/// Emits the ZIR primitive for an ordered sequence operation from [CheckedOrderPlan].
 local emit_zir_order_op(
   ctx: ZirLowerer,
+  call_id: ExprId,
   plan: CheckedOrderPlan,
   args: [ValueId],
   fact: EdgeFact,
   span: Span,
+) -> (ZirLowerer, ValueId) = match plan.op {
+  #orderedValues -> zir_emit_prim(ctx, ctx.cur_region, #seqOrderedValues, args, fact, span),
+  #sort(is_desc) -> {
+    mname = call_site_name(ctx, call_id);
+    if mname == "reverse" {
+      (c0, fv) = emit_i64_const(ctx, SORT_FLAG_REVERSE_ONLY, span);
+      zir_emit_prim(c0, c0.cur_region, #seqSort, [get_int_or(args, 0, 0), fv], fact, span)
+    } else {
+      has_key = args.len >= 2;
+      f0 = if is_desc then SORT_FLAG_DESC else 0;
+      flags = if has_key then bitOr(f0, SORT_FLAG_HAS_KEY_FN) else f0;
+      (c0, fv) = emit_i64_const(ctx, flags, span);
+      op_args: [ValueId] = if has_key { [get_int_or(args, 0, 0), fv, get_int_or(args, 1, 0)] } else {
+        [get_int_or(args, 0, 0), fv]
+      };
+      zir_emit_prim(c0, c0.cur_region, #seqSort, op_args, fact, span)
+    }
+  },
+  #chunkBy -> zir_emit_prim(ctx, ctx.cur_region, #seqChunkBy, args, fact, span),
+  #seqSlice -> {
+    mname = call_site_name(ctx, call_id);
+    mode: SliceOpMode = if mname == "take" { #take } else if mname == "drop" { #drop } else { #rangeArg };
+    emit_seq_slice_prim(ctx, mode, args, fact, span)
+  },
+  #seqSliceByKey -> {
+    f0 = if plan.order_fact is #descending then SLICE_KEY_FLAG_DESC else 0;
+    is_range = args.len == 2;
+    f1 = bitOr(f0, if is_range then SLICE_KEY_FLAG_RANGE_ARG else SLICE_KEY_FLAG_INCLUSIVE_HI);
+    flags = if args.len >= 4 then bitOr(f1, SLICE_KEY_FLAG_HAS_KEY_FN) else f1;
+    (c0, fv) = emit_i64_const(ctx, flags, span);
+    op_args = [get_int_or(args, 0, 0), fv] ++ args.slice(1, args.len);
+    zir_emit_prim(c0, c0.cur_region, #seqSliceByKey, op_args, fact, span)
+  },
+  #first -> zir_emit_prim(ctx, ctx.cur_region, #arrayGet, args, fact, span),
+  #last -> zir_emit_prim(ctx, ctx.cur_region, #arrayGet, args, fact, span),
+  #minBy -> zir_emit_prim(ctx, ctx.cur_region, #seqSort, args, fact, span),
+  #maxBy -> zir_emit_prim(ctx, ctx.cur_region, #seqSort, args, fact, span),
+};
+
+/// Emits `#seqSlice` with mode-specific `(lo, hi)` bounds (`take`, `drop`, or `slice(range)`).
+local emit_seq_slice_prim(
+  ctx: ZirLowerer,
+  mode: SliceOpMode,
+  args: [ValueId],
+  fact: EdgeFact,
+  span: Span,
 ) -> (ZirLowerer, ValueId) {
-  op: PrimOp = match plan.op {
-    #orderedValues -> #seqOrderedValues,
-    #sort(_) -> #seqSort,
-    #chunkBy -> #seqChunkBy,
-    #seqSlice -> #seqSlice,
-    #seqSliceByKey -> #seqSliceByKey,
-    #first -> #arrayGet,
-    #last -> #arrayGet,
-    #minBy -> #seqSort,
-    #maxBy -> #seqSort,
+  a0 = get_int_or(args, 0, 0);
+  a1 = get_int_or(args, 1, 0);
+  (c1, op_args) = match mode {
+    #take -> {
+      (cz, zv) = emit_i64_const(ctx, 0, span);
+      (cz, [a0, zv, a1])
+    },
+    #drop -> {
+      (cm, mv) = emit_i64_const(ctx, I64_MAX_SENTINEL, span);
+      (cm, [a0, a1, mv])
+    },
+    #rangeArg -> {
+      (cu, uv) = zir_emit_const(ctx, ctx.cur_region, #unit, edge_fact_typed(#unit), span);
+      (cu, [a0, a1, uv])
+    },
   };
-  zir_emit_prim(ctx, ctx.cur_region, op, args, fact, span)
+  zir_emit_prim(c1, c1.cur_region, #seqSlice, op_args, fact, span)
 }
 
-/// Emits `#prefixScan` with encoded scan-mode and identity flag operands.
+/// Emits `#prefixScan` with encoded scan flags and explicit or synthesized identity constant.
 local emit_zir_scan_op(
   ctx: ZirLowerer,
   plan: CheckedScanPlan,
@@ -77,27 +368,67 @@ local emit_zir_scan_op(
   fact: EdgeFact,
   span: Span,
 ) -> (ZirLowerer, ValueId) {
-  int_f = edge_fact_typed(#int);
-  (c1, fl_v) = zir_emit_const(ctx, ctx.cur_region, #int(encode_scan_flags(plan)), int_f, span);
-  (c2, id_v) = zir_emit_const(c1, c1.cur_region, #int(scan_identity_tag(plan.identity)), int_f, span);
-  zir_emit_prim(c2, c2.cur_region, #prefixScan, args.push(fl_v).push(id_v), fact, span)
+  (c0, fv) = emit_i64_const(ctx, encode_scan_flags(plan), span);
+  base = [get_int_or(args, 0, 0), fv, get_int_or(args, 1, 0)];
+  (c1, op_args) = if args.len >= 3 { (c0, base.push(get_int_or(args, 2, 0))) } else {
+    match plan.identity {
+      #noIdentity -> (c0, base),
+      id -> {
+        acc_ty: ZirType | #none = match fact.ty { #array(elem) -> elem, _ -> #none };
+        (ci, id_v) = emit_scan_identity_const(c0, id, acc_ty, span);
+        (ci, base.push(id_v))
+      },
+    }
+  };
+  zir_emit_prim(c1, c1.cur_region, #prefixScan, op_args, fact, span)
 }
 
-/// Emits `#join3` or `#joinNWay` with encoded Venn policy flags.
+/// Emits `#join3`, `#joinDiff`, or `#joinNWay` with encoded Venn policy or mode constants.
 local emit_zir_join_op(
   ctx: ZirLowerer,
+  call_id: ExprId,
   plan: CheckedJoinPlan,
   args: [ValueId],
   fact: EdgeFact,
   span: Span,
-) -> (ZirLowerer, ValueId) {
-  (c1, fl_v) = zir_emit_const(
-    ctx,
-    ctx.cur_region,
-    #int(encode_join_policy_flags(plan)),
-    edge_fact_typed(#int),
+) -> (ZirLowerer, ValueId) = if plan.is_nway {
+  (c0, mv) = emit_i64_const(ctx, NWAY_MODE_JOIN_INNER, span);
+  zir_emit_prim(c0, c0.cur_region, #joinNWay, [mv] ++ args, fact, span)
+} else if call_site_name(ctx, call_id) == "diff" {
+  (c0, mv) = emit_i64_const(ctx, encode_join_policy_flags(plan), span);
+  zir_emit_prim(
+    c0,
+    c0.cur_region,
+    #joinDiff,
+    [get_int_or(args, 0, 0), get_int_or(args, 1, 0), mv],
+    fact,
     span,
-  );
-  op: PrimOp = if plan.is_nway then #joinNWay else #join3;
-  zir_emit_prim(c1, c1.cur_region, op, args.push(fl_v), fact, span)
-}
+  )
+} else {
+  has_h = args.len >= JOIN3_HANDLER_ARG_COUNT;
+  f0 = encode_join_policy_flags(plan);
+  flags = if has_h then bitOr(f0, JOIN3_FLAG_HAS_HANDLERS) else f0;
+  (c0, fv) = emit_i64_const(ctx, flags, span);
+  base = [get_int_or(args, 0, 0), get_int_or(args, 1, 0), fv];
+  op_args = if has_h then base ++ args.slice(2, JOIN3_HANDLER_ARG_COUNT) else base;
+  zir_emit_prim(c0, c0.cur_region, #join3, op_args, fact, span)
+};
+
+/// Emits an integer constant node into `ctx.cur_region`.
+local emit_i64_const(ctx: ZirLowerer, n: int, span: Span) -> (ZirLowerer, ValueId) = zir_emit_const(
+  ctx,
+  ctx.cur_region,
+  #int(n),
+  edge_fact_typed(#int),
+  span,
+);
+
+/// Resolves the method or free-callee name of [call_id], or `""`.
+local call_site_name(ctx: ZirLowerer, call_id: ExprId) -> Utf8String = match arena_expr(ctx.ast, call_id) {
+  #methodCall(mc) -> match interner_resolve(ctx.interner, mc.method) { #none -> "", s -> s },
+  #call(c) -> match arena_expr(ctx.ast, c.callee) {
+    #name(sym) -> match interner_resolve(ctx.interner, sym) { #none -> "", s -> s },
+    _ -> "",
+  },
+  _ -> "",
+};

@@ -1,0 +1,351 @@
+//! Expression nominal struct-origin resolution and member projection recording for [MemberResTable].
+//!
+//! Mirrors: crates/zed-check/src/member_res.rs (origin resolution and recording helpers)
+
+import check.member_res.{
+  MemberOriginState,
+  MemberResolution,
+  member_res_table_expr_struct_owner,
+  member_res_table_insert,
+  member_res_table_insert_struct_origin,
+};
+
+import check.member_res_seed.{ensure_seeded, lookup_binder_def};
+
+import check.s5b_core.env.{TypeEnv};
+
+import check.s5b_core.types_base.{StructFieldInfo, StructInfo};
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.lookup_tables.{lookup_expr_resolution, lookup_pat_resolution};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_pat_span};
+
+import syntax.ast.ids.{ExprId, PatId};
+
+import types.arena_node.{TypeId};
+
+/// Finds field metadata for [field] inside [sinfo], or `#none`.
+find_struct_field(sinfo: StructInfo, field: SymId) -> StructFieldInfo | #none = loop i {
+  initial .found: StructFieldInfo | #none = #none;
+  while i < sinfo.fields.len;
+  match sinfo.fields[i] {
+    #outOfBounds -> {
+      break;
+    },
+    fi -> if fi.name.raw == field.raw {
+      found' = fi;
+      break;
+    },
+  };
+}.found;
+
+/// Fallback lookup by unique structural record type when syntactic origin walking stops.
+resolve_record_ty_fallback(
+  st: MemberOriginState,
+  env: TypeEnv,
+  start_expr: ExprId,
+  pure_ty_fallback: TypeId | #none,
+) -> (MemberOriginState, DefId | #none) {
+  pure_ty = match pure_ty_fallback {
+    #none -> env.expr_types.get(start_expr) else #notFound -> #none,
+    t -> t,
+  };
+  match pure_ty {
+    #none -> (st, #none),
+    pt -> match st.struct_by_record_ty.get(pt.raw) {
+      #notFound -> (st, #none),
+      sdefs -> if sdefs.len == 1 {
+        sdef = sdefs[0] else #outOfBounds -> DefId(raw: -1);
+        if sdef.raw >= 0 {
+          (st with { table = member_res_table_insert_struct_origin(st.table, start_expr, sdef) }, sdef)
+        } else { (st, #none) }
+      } else { (st, #none) },
+    },
+  }
+}
+
+/// Returns `true` when [key] is present in [visited].
+map_has_int(visited: Map(int, bool), key: int) -> bool = match visited.get(key) {
+  #notFound -> false,
+  _ -> true,
+};
+
+/// Resolves one `#name(sym)` step during `walk_expr_struct_origin`.
+step_walk_name(
+  cur_st: MemberOriginState,
+  env: TypeEnv,
+  resolved: ResolvedUnit,
+  cur_expr: ExprId,
+  sym: SymId,
+  visited_defs: Map(int, bool),
+) -> #found(DefId) | #next(ExprId, Map(int, bool)) | #stop {
+  def_opt = match lookup_expr_resolution(resolved.tables, cur_expr) {
+    #resSingle(d) -> d,
+    _ -> env.scope_syms.get(sym.raw) else #notFound -> #none,
+  };
+  match def_opt {
+    #none -> #stop,
+    def_id -> match cur_st.def_struct_origin.get(def_id.raw) {
+      #notFound -> if map_has_int(visited_defs, def_id.raw) { #stop } else {
+        vd1 = visited_defs.set(def_id.raw, true);
+        match cur_st.bind_rhs_expr.get(def_id.raw) { #notFound -> #stop, rhs -> #next(rhs, vd1) }
+      },
+      sdef -> #found(sdef),
+    },
+  }
+}
+
+/// Resolves the nominal struct origin of `this` in the active method, or `#none`.
+lookup_this_struct(cur_st: MemberOriginState, env: TypeEnv) -> DefId | #none = match env.active_fn_def {
+  #none -> #none,
+  fdef -> cur_st.method_recv_struct.get(fdef.raw) else #notFound -> #none,
+};
+
+/// Unwraps transparent wrapper expressions (`@annot`, `with`, `else`, tail `block`) to their base expr.
+unwrap_origin_wrapper(ast: AstArena, eid: ExprId) -> ExprId | #none = match arena_expr(ast, eid) {
+  #annotated(a) -> a.expr,
+  #with(w) -> w.base,
+  #else(e) -> e.expr,
+  #block(b) -> b.tail,
+  _ -> #none,
+};
+
+/// Walks syntactic chains (`this`, local bindings, `with`, `else`, blocks) to locate a struct origin.
+walk_expr_struct_origin(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  start_expr: ExprId,
+) -> (MemberOriginState, DefId | #none, bool) {
+  walk = loop {
+    initial .cur_st = st;
+    initial .cur_expr = start_expr;
+    initial .visited_exprs: Map(int, bool) = Map();
+    initial .visited_defs: Map(int, bool) = Map();
+    initial .found: DefId | #none = #none;
+    initial .stop_record = false;
+    match member_res_table_expr_struct_owner(cur_st.table, cur_expr) {
+      #some(cached) -> {
+        cur_st' = cur_st with {
+          table = member_res_table_insert_struct_origin(cur_st.table, start_expr, cached),
+        };
+        found' = cached;
+        break;
+      },
+      #none -> {
+        if map_has_int(visited_exprs, cur_expr) {
+          break;
+        } else {
+          visited_exprs' = visited_exprs.set(cur_expr, true);
+        };
+        match arena_expr(ast, cur_expr) {
+          #this -> match lookup_this_struct(cur_st, env) {
+            #none -> {
+              break;
+            },
+            sdef -> {
+              cur_st' = cur_st with {
+                table = member_res_table_insert_struct_origin(cur_st.table, start_expr, sdef),
+              };
+              found' = sdef;
+              break;
+            },
+          },
+          #name(sym) -> match step_walk_name(cur_st, env, resolved, cur_expr, sym, visited_defs) {
+            #stop -> {
+              break;
+            },
+            #next(rhs, vd1) -> {
+              visited_defs' = vd1;
+              cur_expr' = rhs;
+            },
+            #found(sdef) -> {
+              cur_st' = cur_st with {
+                table = member_res_table_insert_struct_origin(cur_st.table, start_expr, sdef),
+              };
+              found' = sdef;
+              break;
+            },
+          },
+          #record(_) -> {
+            stop_record' = true;
+            break;
+          },
+          _ -> match unwrap_origin_wrapper(ast, cur_expr) {
+            #none -> {
+              break;
+            },
+            next_e -> {
+              cur_expr' = next_e;
+            },
+          },
+        };
+      },
+    };
+  };
+  (walk.cur_st, walk.found, walk.stop_record)
+}
+
+/// Resolves the nominal owning `struct` `DefId` of [start_expr] via cached origins, `this`, local bindings,
+/// wrapper expressions, and unique structural record-type fallback.
+///
+/// Mirrors `member_res::resolve_expr_struct_origin`.
+resolve_expr_struct_origin(
+  st0: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  start_expr: ExprId,
+  pure_ty_fallback: TypeId | #none,
+) -> (MemberOriginState, DefId | #none) {
+  st = ensure_seeded(st0, env, ast, resolved);
+  (st1, found, stop_record) = walk_expr_struct_origin(st, env, ast, resolved, start_expr);
+  match found {
+    #none -> if stop_record { (st1, #none) } else {
+      resolve_record_ty_fallback(st1, env, start_expr, pure_ty_fallback)
+    },
+    sdef -> (st1, sdef),
+  }
+}
+
+/// Records the nominal struct origin produced by a `StructName(...)` constructor call.
+///
+/// Mirrors `member_res::record_ctor_origin`.
+record_ctor_origin(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  call_id: ExprId,
+  struct_def: DefId,
+) -> MemberOriginState {
+  st1 = ensure_seeded(st, env, ast, resolved);
+  st1 with { table = member_res_table_insert_struct_origin(st1.table, call_id, struct_def) }
+}
+
+/// Propagates a scrutinee's nominal struct origin onto a simple variable match pattern.
+///
+/// Mirrors `member_res::record_match_pat_origin`.
+record_match_pat_origin(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  pat: PatId,
+  scrutinee: ExprId,
+) -> MemberOriginState {
+  st1 = ensure_seeded(st, env, ast, resolved);
+  match arena_pat(ast, pat) {
+    #name(sym) -> {
+      def_opt = match lookup_pat_resolution(resolved.tables, pat) {
+        #resSingle(d) -> d,
+        _ -> match arena_pat_span(ast, pat) { #none -> #none, sp -> lookup_binder_def(env, sym, sp) },
+      };
+      match def_opt {
+        #none -> st1,
+        def_id -> {
+          (st2, sdef_opt) = resolve_expr_struct_origin(st1, env, ast, resolved, scrutinee, #none);
+          match sdef_opt {
+            #none -> st2,
+            sdef -> st2 with { def_struct_origin = st2.def_struct_origin.set(def_id.raw, sdef) },
+          }
+        },
+      }
+    },
+    _ -> st1,
+  }
+}
+
+/// Propagates nominal struct origin through `base with { ... }` updates.
+///
+/// Mirrors `member_res::record_with_origin`.
+record_with_origin(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  id: ExprId,
+) -> MemberOriginState {
+  st1 = ensure_seeded(st, env, ast, resolved);
+  match arena_expr(ast, id) {
+    #with(w) -> {
+      (st2, sdef_opt) = resolve_expr_struct_origin(st1, env, ast, resolved, w.base, #none);
+      match sdef_opt {
+        #none -> st2,
+        sdef -> st2 with { table = member_res_table_insert_struct_origin(st2.table, id, sdef) },
+      }
+    },
+    _ -> st1,
+  }
+}
+
+/// Records a checked field projection (`#field` / `#safeField`) in [st].
+///
+/// Mirrors `member_res::record_field_projection`.
+record_field_projection(
+  st: MemberOriginState,
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  id: ExprId,
+  field: SymId,
+  pure_recv_ty: TypeId,
+  field_ty: TypeId,
+) -> MemberOriginState {
+  st1 = ensure_seeded(st, env, ast, resolved);
+  recv_opt: ExprId | #none = match arena_expr(ast, id) {
+    #field(f) -> f.receiver,
+    #safeField(sf) -> sf.receiver,
+    _ -> #none,
+  };
+  match recv_opt {
+    #none -> st1,
+    receiver -> {
+      (st2, sdef_opt) = resolve_expr_struct_origin(st1, env, ast, resolved, receiver, pure_recv_ty);
+      match sdef_opt {
+        #none -> st2 with {
+          table = member_res_table_insert(st2.table, id, #memberRecordField(field_name: field, field_ty:)),
+        },
+        sdef -> match env.struct_defs.get(sdef.raw) {
+          #notFound -> st2 with {
+            table = member_res_table_insert(st2.table, id, #memberRecordField(field_name: field, field_ty:)),
+          },
+          sinfo -> match find_struct_field(sinfo, field) {
+            #none -> st2 with {
+              table = member_res_table_insert(
+                st2.table,
+                id,
+                #memberRecordField(field_name: field, field_ty:),
+              ),
+            },
+            finfo -> {
+              fdef: #none | #some(DefId) = match st2.struct_field_defs.get((sdef.raw, field.raw)) {
+                #notFound -> #none,
+                d -> #some(d),
+              };
+              t1 = match st2.field_struct_origin.get((sdef.raw, field.raw)) {
+                #notFound -> st2.table,
+                nested_sdef -> member_res_table_insert_struct_origin(st2.table, id, nested_sdef),
+              };
+              mres: MemberResolution = #memberStructField(
+                struct_def: sdef,
+                field_def: fdef,
+                field_name: field,
+                field_span: finfo.span,
+                field_ty:,
+              );
+              st2 with { table = member_res_table_insert(t1, id, mres) }
+            },
+          },
+        },
+      }
+    },
+  }
+}

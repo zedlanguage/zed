@@ -3,11 +3,15 @@
 //!
 //! Mirrors: crates/zed-check/src/member_res.rs
 
+import check.s5b_core.types_base.{FnSig};
+
 import intern.interner.{SymId};
 
 import resolve.model.{DefId};
 
 import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
 
 import syntax.ast.ids.{ExprId};
 
@@ -40,10 +44,40 @@ type MemberResolution = #memberStructField(
 /// - [expr_struct_origins]: Map from expression handle to nominal owning `struct` `DefId`.
 struct MemberResTable { entries: Map(int, MemberResolution), expr_struct_origins: Map(int, DefId) }
 
+/// Checking-time state tracking nominal struct origins alongside [MemberResTable].
+///
+/// Mirrors `member_res::MemberOriginState`.
+struct MemberOriginState {
+  table: MemberResTable,
+  seeded: bool,
+  struct_by_record_ty: Map(int, [DefId]),
+  struct_field_defs: Map((int, int), DefId),
+  def_struct_origin: Map(int, DefId),
+  fn_ret_struct_origin: Map(int, DefId),
+  field_struct_origin: Map((int, int), DefId),
+  method_recv_struct: Map(int, DefId),
+  bind_rhs_expr: Map(int, ExprId),
+}
+
 /// Creates an empty [MemberResTable].
 ///
 /// Mirrors `MemberResTable::new`.
 member_res_table_new() -> MemberResTable = MemberResTable(entries: Map(), expr_struct_origins: Map());
+
+/// Creates an empty [MemberOriginState].
+///
+/// Mirrors `MemberOriginState::default`.
+member_origin_state_new() -> MemberOriginState = MemberOriginState(
+  table: member_res_table_new(),
+  seeded: false,
+  struct_by_record_ty: Map(),
+  struct_field_defs: Map(),
+  def_struct_origin: Map(),
+  fn_ret_struct_origin: Map(),
+  field_struct_origin: Map(),
+  method_recv_struct: Map(),
+  bind_rhs_expr: Map(),
+);
 
 /// Inserts or replaces the resolved member target for [expr] in `O(1)`.
 ///
@@ -90,3 +124,100 @@ member_res_table_len(table: MemberResTable) -> int = table.entries.len;
 ///
 /// Mirrors `MemberResTable::is_empty`.
 member_res_table_is_empty(table: MemberResTable) -> bool = table.entries.len == 0;
+
+/// Inserts `(eid, res)` into `acc` sorted by ascending `ExprId`.
+insert_sorted_entry(acc: [(ExprId, MemberResolution)], eid: ExprId, res: MemberResolution) -> [(
+  ExprId,
+  MemberResolution,
+)] {
+  st = loop i {
+    initial .out: [(ExprId, MemberResolution)] = [];
+    initial .placed = false;
+    while i < acc.len;
+    match acc[i] {
+      #outOfBounds -> {
+        break;
+      },
+      item -> if !placed && eid < item[0] {
+        out' = out.push((eid, res)).push(item);
+        placed' = true;
+      } else {
+        out' = out.push(item);
+      },
+    };
+  };
+  if st.placed then st.out else st.out.push((eid, res))
+}
+
+/// Returns all `(ExprId, MemberResolution)` entries in ascending [ExprId] order.
+///
+/// Mirrors `MemberResTable::iter`.
+member_res_table_iter(table: MemberResTable) -> [(ExprId, MemberResolution)] {
+  ks = table.entries.keys();
+  loop i {
+    initial .acc: [(ExprId, MemberResolution)] = [];
+    while i < ks.len;
+    match ks[i] {
+      #outOfBounds -> {
+        break;
+      },
+      eid -> {
+        acc' = match table.entries.get(eid) { #notFound -> acc, res -> insert_sorted_entry(acc, eid, res) };
+      },
+    };
+  }.acc
+}
+
+/// Records a resolved method or UFCS call site in [state] and propagates struct return origins.
+///
+/// Mirrors `member_res::record_selected_call_member`.
+record_selected_call_member(
+  state: MemberOriginState,
+  call_id: ExprId,
+  is_member_site: bool,
+  chosen: FnSig,
+  ret_ty: TypeId,
+) -> MemberOriginState {
+  t1 = match state.fn_ret_struct_origin.get(chosen.def_id.raw) {
+    #notFound -> state.table,
+    sdef -> member_res_table_insert_struct_origin(state.table, call_id, sdef),
+  };
+  t2 = if is_member_site {
+    member_res_table_insert(
+      t1,
+      call_id,
+      #memberMethod(method_def: chosen.def_id, method_name: chosen.name, method_span: chosen.span, ret_ty:),
+    )
+  } else { t1 };
+  state with { table = t2 }
+}
+
+/// Returns `true` when [eid] is a member projection or method call expression in [ast].
+is_member_expr(ast: AstArena, eid: ExprId) -> bool = match arena_expr(ast, eid) {
+  #field(_) -> true,
+  #safeField(_) -> true,
+  #methodCall(_) -> true,
+  #mutMethodCall(_) -> true,
+  _ -> false,
+};
+
+/// Prunes non-member call entries from [state], keeping canonical member projection and method entries.
+///
+/// Mirrors `member_res::finalize_member_resolutions`.
+finalize_member_resolutions(state: MemberOriginState, ast: AstArena) -> MemberOriginState {
+  entries = member_res_table_iter(state.table);
+  rebuilt_entries = loop i {
+    initial .m: Map(int, MemberResolution) = Map();
+    while i < entries.len;
+    match entries[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pair -> {
+        m' = if is_member_expr(ast, pair[0]) then m.set(pair[0], pair[1]) else m;
+      },
+    };
+  }.m;
+  rebuilt = MemberResTable(entries: rebuilt_entries, expr_struct_origins: state.table.expr_struct_origins);
+  state with { table = rebuilt }
+}

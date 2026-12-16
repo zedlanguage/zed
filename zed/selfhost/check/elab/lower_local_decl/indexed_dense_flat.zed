@@ -1,0 +1,427 @@
+//! Flat 1D and 2D clause-lowering and signed-axis `Gamma`/`Theta` emission helpers backing
+//! `check.elab.lower_local_decl.indexed_dense`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense.rs
+
+import intern.interner.{SymId};
+
+import span.types.{Span};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import zir.builder.{param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr.{lower_expr_iter};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_def_fact_ro,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{
+  OptDenseMax,
+  emit_flat_2d_idx,
+  emit_offset_idx,
+  widen_axis_step_fact,
+};
+
+import check.elab.lower_local_decl.indexed_dense_ring_ops.{lower_zir_range_bounds};
+
+import check.elab.lower_local_decl.indexed_sched.{derive_indexed_axis_schedule};
+
+import check.s4_core.plan_types.{SignedAxisStep};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Geometry descriptor for lowering 1D or 2D flat dense clauses.
+type FlatGeo = #d1(int, int) | #d2(int, int, ValueId, OptDenseMax);
+
+/// Returns `(init_i, step_op, cmp_op, bound_v)` for an ascending or [descending] flat-axis loop.
+flat_axis_loop_ops_impl(descending: bool, lo_v: ValueId, hi_v: ValueId) -> (
+  ValueId,
+  PrimOp,
+  PrimOp,
+  ValueId,
+) = if descending then (hi_v, #sub, #ge, lo_v) else (lo_v, #add, #le, hi_v);
+
+/// Lowers all boundary clauses followed by the main recurrence clause onto [buf0].
+lower_flat_all_clauses(
+  ctx: ZirLowerer,
+  name: SymId,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  boundaries: [BoundaryItem],
+  keys: [IndexKey],
+  value: ExprId,
+  buf0: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  st = loop i {
+    initial .c = ctx;
+    initial .b = buf0;
+    initial .err: ElabError | #none = #none;
+    while i < boundaries.len && err is #none;
+    match boundaries[i] {
+      #outOfBounds -> {
+        break;
+      },
+      bi -> match lower_flat_clause(c, name, buf_fact, geo, bi.keys, bi.value, b, bi.span) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok((c1, b1)) -> {
+          c' = c1;
+          b' = b1;
+        },
+      },
+    };
+  };
+  match st.err {
+    #none -> lower_flat_clause(st.c, name, buf_fact, geo, keys, value, st.b, span),
+    e -> #err(e),
+  }
+}
+
+/// Lowers one 1D or 2D flat clause following its derived signed-axis schedule.
+local lower_flat_clause(
+  ctx: ZirLowerer,
+  name: SymId,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  keys: [IndexKey],
+  value: ExprId,
+  buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  axis_vars = collect_bound_key_syms(keys);
+  sched = match derive_indexed_axis_schedule(ctx.ast, ctx.interner, name, axis_vars, value) {
+    #none -> default_axis_schedule(keys.len),
+    s -> s,
+  };
+  kvals = loop i {
+    initial .ks: [ValueId] = [];
+    while i < keys.len;
+    ks' = ks.push(0);
+  }.ks;
+  lower_flat_steps(ctx, name, buf_fact, geo, keys, sched, 0, value, kvals, buf, span)
+}
+
+/// Collects binder symbols from [keys] (using placeholder `0` for expression keys).
+local collect_bound_key_syms(keys: [IndexKey]) -> [SymId] = loop i {
+  initial .out: [SymId] = [];
+  while i < keys.len;
+  s = match keys[i] { #bound(b) -> b.name, _ -> SymId(raw: 0) };
+  out' = out.push(s);
+}.out;
+
+/// Builds default ascending axis schedule `[0, 1, ...]`.
+local default_axis_schedule(n: int) -> [SignedAxisStep] = loop i {
+  initial .out: [SignedAxisStep] = [];
+  while i < n;
+  out' = out.push(SignedAxisStep(axis: i, ascending: true));
+}.out;
+
+/// Dispatches up to 2 scheduled axis steps (`0`, `1`, or leaf store) without unbounded recursion.
+local lower_flat_steps(
+  ctx: ZirLowerer,
+  name: SymId,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  keys: [IndexKey],
+  sched: [SignedAxisStep],
+  step_idx: int,
+  value: ExprId,
+  kvals: [ValueId],
+  buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) = if step_idx >= sched.len {
+  lower_flat_leaf(ctx, buf_fact, geo, value, kvals, buf, span)
+} else {
+  step = sched[step_idx] else #outOfBounds -> SignedAxisStep(axis: 0, ascending: true);
+  match keys[step.axis] {
+    #outOfBounds -> lower_flat_leaf(ctx, buf_fact, geo, value, kvals, buf, span),
+    #expr(ek) -> match lower_expr_iter(ctx, ek.expr) {
+      #err(e) -> #err(e),
+      #ok((c1, kv)) -> {
+        kvals1 = kvals.set(step.axis, kv) else #outOfBounds -> kvals;
+        if step_idx + 1 >= sched.len { lower_flat_leaf(c1, buf_fact, geo, value, kvals1, buf, span) } else {
+          lower_flat_step_inner(c1, name, buf_fact, geo, keys, sched, step_idx + 1, value, kvals1, buf, span)
+        }
+      },
+    },
+    #bound(bk) -> lower_flat_bound_step(
+      ctx,
+      name,
+      buf_fact,
+      geo,
+      bk.name,
+      bk.iter,
+      bk.span,
+      step,
+      keys,
+      sched,
+      step_idx,
+      value,
+      kvals,
+      buf,
+      span,
+    ),
+  }
+};
+
+/// Handles the second (innermost) axis step of a 2D clause.
+local lower_flat_step_inner(
+  ctx: ZirLowerer,
+  name: SymId,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  keys: [IndexKey],
+  sched: [SignedAxisStep],
+  step_idx: int,
+  value: ExprId,
+  kvals: [ValueId],
+  buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  step = sched[step_idx] else #outOfBounds -> SignedAxisStep(axis: 1, ascending: true);
+  match keys[step.axis] {
+    #outOfBounds -> lower_flat_leaf(ctx, buf_fact, geo, value, kvals, buf, span),
+    #expr(ek) -> match lower_expr_iter(ctx, ek.expr) {
+      #err(e) -> #err(e),
+      #ok((c1, kv)) -> {
+        kvals1 = kvals.set(step.axis, kv) else #outOfBounds -> kvals;
+        lower_flat_leaf(c1, buf_fact, geo, value, kvals1, buf, span)
+      },
+    },
+    #bound(bk) -> lower_flat_bound_leaf(
+      ctx,
+      name,
+      buf_fact,
+      geo,
+      bk.name,
+      bk.iter,
+      bk.span,
+      step,
+      value,
+      kvals,
+      buf,
+      span,
+    ),
+  }
+}
+
+/// Lowers the leaf RHS expression and writes it into [buf] at the flat 1D or 2D offset.
+local lower_flat_leaf(
+  ctx: ZirLowerer,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  value: ExprId,
+  kvals: [ValueId],
+  buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) = match lower_expr_iter(ctx, value) {
+  #err(e) -> #err(e),
+  #ok((c1, rhs_v)) -> {
+    reg = c1.cur_region;
+    (c2, flat) = match geo {
+      #d1(lo0, hi0_max) -> emit_offset_idx(c1, reg, get_int_or(kvals, 0, 0), lo0, hi0_max, span),
+      #d2(lo0, lo1, stride_v, total_max) -> emit_flat_2d_idx(
+        c1,
+        reg,
+        get_int_or(kvals, 0, 0),
+        get_int_or(kvals, 1, 0),
+        lo0,
+        lo1,
+        stride_v,
+        total_max,
+        span,
+      ),
+    };
+    #ok(zir_emit_prim(c2, reg, #arraySet, [buf, flat, rhs_v], buf_fact, span))
+  },
+};
+
+/// Emits a zero-trip `Gamma` + `Theta` loop for an outer bound axis step.
+local lower_flat_bound_step(
+  ctx: ZirLowerer,
+  name: SymId,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  k_sym: SymId,
+  iter: ExprId,
+  k_span: Span,
+  step: SignedAxisStep,
+  keys: [IndexKey],
+  sched: [SignedAxisStep],
+  step_idx: int,
+  value: ExprId,
+  kvals: [ValueId],
+  buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) = match lower_zir_range_bounds(ctx, iter, k_span) {
+  #err(e) -> #err(e),
+  #ok((c0, lo_v, hi_v)) -> {
+    (init_i, op, cmp, bound_v) = flat_axis_loop_ops_impl(!step.ascending, lo_v, hi_v);
+    parent = c0.cur_region;
+    axis_f = match c0.binder_defs.get(sym_span_key(k_sym, k_span)) {
+      #notFound -> edge_fact_typed(#int),
+      d -> widen_axis_step_fact(zir_def_fact_ro(c0, d), !step.ascending),
+    };
+    (c1, enter) = zir_emit_prim(c0, parent, #le, [lo_v, hi_v], edge_fact_typed(#bool), span);
+    (c2, br_z, pz) = zir_create_region(c1, #gammaBranch, [param_spec_new(buf_fact)]);
+    c3 = zir_set_region_results(c2, br_z, [get_int_or(pz, 0, buf)]);
+    (c4, br_r, pr) = zir_create_region(c3, #gammaBranch, [param_spec_new(buf_fact)]);
+    specs = [param_spec_named(k_sym, axis_f), param_spec_named(name, buf_fact)];
+    (c5, tbody, tp) = zir_create_region(c4, #thetaBody, specs);
+    p_k = get_int_or(tp, 0, init_i);
+    p_buf = get_int_or(tp, 1, buf);
+    c6 = c5 with { cur_region = tbody };
+    mark = zir_scope_mark(c6);
+    c7 = match c6.binder_defs.get(sym_span_key(k_sym, k_span)) {
+      #notFound -> c6,
+      k_def -> zir_bind_def(c6, k_def, k_sym, p_k),
+    };
+    kvals1 = kvals.set(step.axis, p_k) else #outOfBounds -> kvals;
+    body_res = if step_idx + 1 >= sched.len {
+      lower_flat_leaf(c7, buf_fact, geo, value, kvals1, p_buf, span)
+    } else {
+      lower_flat_step_inner(c7, name, buf_fact, geo, keys, sched, step_idx + 1, value, kvals1, p_buf, span)
+    };
+    match body_res {
+      #err(e) -> #err(e),
+      #ok((c8, next_buf)) -> finish_flat_bound_theta(
+        zir_rollback_scope(c8, mark),
+        parent,
+        br_z,
+        br_r,
+        tbody,
+        pr,
+        enter,
+        init_i,
+        p_k,
+        op,
+        cmp,
+        bound_v,
+        axis_f,
+        buf_fact,
+        buf,
+        next_buf,
+        span,
+      ),
+    }
+  },
+};
+
+/// Emits a zero-trip `Gamma` + `Theta` loop for an innermost bound axis step.
+local lower_flat_bound_leaf(
+  ctx: ZirLowerer,
+  name: SymId,
+  buf_fact: EdgeFact,
+  geo: FlatGeo,
+  k_sym: SymId,
+  iter: ExprId,
+  k_span: Span,
+  step: SignedAxisStep,
+  value: ExprId,
+  kvals: [ValueId],
+  buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) = match lower_zir_range_bounds(ctx, iter, k_span) {
+  #err(e) -> #err(e),
+  #ok((c0, lo_v, hi_v)) -> {
+    (init_i, op, cmp, bound_v) = flat_axis_loop_ops_impl(!step.ascending, lo_v, hi_v);
+    parent = c0.cur_region;
+    axis_f = match c0.binder_defs.get(sym_span_key(k_sym, k_span)) {
+      #notFound -> edge_fact_typed(#int),
+      d -> widen_axis_step_fact(zir_def_fact_ro(c0, d), !step.ascending),
+    };
+    (c1, enter) = zir_emit_prim(c0, parent, #le, [lo_v, hi_v], edge_fact_typed(#bool), span);
+    (c2, br_z, pz) = zir_create_region(c1, #gammaBranch, [param_spec_new(buf_fact)]);
+    c3 = zir_set_region_results(c2, br_z, [get_int_or(pz, 0, buf)]);
+    (c4, br_r, pr) = zir_create_region(c3, #gammaBranch, [param_spec_new(buf_fact)]);
+    specs = [param_spec_named(k_sym, axis_f), param_spec_named(name, buf_fact)];
+    (c5, tbody, tp) = zir_create_region(c4, #thetaBody, specs);
+    p_k = get_int_or(tp, 0, init_i);
+    p_buf = get_int_or(tp, 1, buf);
+    c6 = c5 with { cur_region = tbody };
+    mark = zir_scope_mark(c6);
+    c7 = match c6.binder_defs.get(sym_span_key(k_sym, k_span)) {
+      #notFound -> c6,
+      k_def -> zir_bind_def(c6, k_def, k_sym, p_k),
+    };
+    kvals1 = kvals.set(step.axis, p_k) else #outOfBounds -> kvals;
+    match lower_flat_leaf(c7, buf_fact, geo, value, kvals1, p_buf, span) {
+      #err(e) -> #err(e),
+      #ok((c8, next_buf)) -> finish_flat_bound_theta(
+        zir_rollback_scope(c8, mark),
+        parent,
+        br_z,
+        br_r,
+        tbody,
+        pr,
+        enter,
+        init_i,
+        p_k,
+        op,
+        cmp,
+        bound_v,
+        axis_f,
+        buf_fact,
+        buf,
+        next_buf,
+        span,
+      ),
+    }
+  },
+};
+
+/// Finishes the `Theta` step increment, continuation check, and outer `Gamma` for a bound flat axis.
+local finish_flat_bound_theta(
+  ctx: ZirLowerer,
+  parent: RegionId,
+  br_z: RegionId,
+  br_r: RegionId,
+  tbody: RegionId,
+  pr: [ValueId],
+  enter: ValueId,
+  init_i: ValueId,
+  p_k: ValueId,
+  op: PrimOp,
+  cmp: PrimOp,
+  bound_v: ValueId,
+  axis_f: EdgeFact,
+  buf_fact: EdgeFact,
+  buf: ValueId,
+  next_buf: ValueId,
+  span: Span,
+) -> #ok((ZirLowerer, ValueId)) | #err(ElabError) {
+  (c1, one) = zir_emit_const(ctx, tbody, #int(1), int_const_fact(1), span);
+  (c2, next_i) = zir_emit_prim(c1, tbody, op, [p_k, one], axis_f, span);
+  (c3, cont) = zir_emit_prim(c2, tbody, cmp, [next_i, bound_v], edge_fact_typed(#bool), span);
+  c4 = zir_set_region_results(c3, tbody, [cont, next_i, next_buf]);
+  (c5, touts) = zir_emit_theta(c4, br_r, tbody, [init_i, get_int_or(pr, 0, buf)], [axis_f, buf_fact], span);
+  c6 = zir_set_region_results(c5, br_r, [get_int_or(touts, 1, get_int_or(pr, 0, buf))]);
+  c7 = c6 with { cur_region = parent };
+  #ok(zir_emit_gamma(c7, parent, enter, [buf], [br_z, br_r], buf_fact, span))
+}

@@ -1,0 +1,334 @@
+//! Expression def-reference walker and omitted-default dependency expansion backing `order.def_refs`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit, resolved_unit_overload_candidates};
+
+import resolve.model.{DefId, OverloadSetId};
+
+import resolve.overload_slice.{candidate_view_to_raw_vec};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.expr_ops.{CallArg, Param, RecordField};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{match_call_args};
+
+import check.s4_core.ast_walk.{push_expr_children, resolved_call_arg_pun, resolved_expr_res};
+
+import check.s4_core.check_types.{InterpHolePlan};
+
+import check.s4_core.typed_unit.{
+  TypedUnit,
+  typed_interp_holes,
+  typed_selected_call,
+  typed_selected_pun_entry,
+};
+
+import check.s4_core.util.{sort_dedup_ints};
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// State returned from walking one expression root while queueing omitted default expressions.
+local struct DefaultWalkState { work: [ExprId], seen: Set(ExprId), raws: [int] }
+
+/// Iteratively collects all `DefId` references occurring inside expression [root] in deduplicated order
+/// (`O(|root| log |refs|)`), including selected calls, interpolation converters, and pun sites.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::visit_expr_def_refs`.
+walk_expr_def_refs(ast: AstArena, resolved: ResolvedUnit, typed: TypedUnit, root: ExprId) -> [DefId] {
+  empty_s: [ExprId] = [];
+  raws = loop {
+    initial stack: [ExprId] = [root];
+    initial .acc: [int] = [];
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, INVALID_ID);
+    acc' = collect_node_defs(ast, resolved, typed, eid, acc);
+    stack' = push_expr_children(ast, eid, rest);
+  }.acc;
+  raws_to_dedup_defs(raws)
+}
+
+/// Collects all `DefId`s referenced by [root], transitively following parameter default expressions actually
+/// omitted at call and string-interpolation sites using [param_table].
+///
+/// Mirrors
+/// `crates/zed-check/src/elab/lower_local_decl/order/def_refs.rs::collect_expr_def_refs_with_defaults`.
+walk_expr_def_refs_with_defaults(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  root: ExprId,
+  param_table: Map(int, [Param]),
+) -> [DefId] {
+  empty_s: [ExprId] = [];
+  st = loop {
+    initial work: [ExprId] = [root];
+    initial seen_defs: Set(ExprId) = Set();
+    initial .raws: [int] = [];
+    while work.len > 0;
+    (w0, cur_root) = work.pop() else #empty -> (empty_s, INVALID_ID);
+    sub = walk_root_with_defaults(ast, resolved, typed, cur_root, param_table, seen_defs, w0, raws);
+    work' = sub.work;
+    seen_defs' = sub.seen;
+    raws' = sub.raws;
+  };
+  raws_to_dedup_defs(st.raws)
+}
+
+/// Walks one expression root [cur_root], recording direct def refs and queueing omitted default expressions.
+local walk_root_with_defaults(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  cur_root: ExprId,
+  param_table: Map(int, [Param]),
+  seen_in: Set(ExprId),
+  work_in: [ExprId],
+  raws_in: [int],
+) -> DefaultWalkState {
+  empty_s: [ExprId] = [];
+  st = loop {
+    initial stack: [ExprId] = [cur_root];
+    initial .work = work_in;
+    initial .seen = seen_in;
+    initial .raws = raws_in;
+    while stack.len > 0;
+    (rest, eid) = stack.pop() else #empty -> (empty_s, INVALID_ID);
+    r1 = collect_node_defs(ast, resolved, typed, eid, raws);
+    (w1, s1) = match typed_selected_call(typed, eid) {
+      #none -> (work, seen),
+      callee -> queue_omitted_call_defaults(ast, eid, callee, param_table, seen, work),
+    };
+    (w2, s2) = queue_interp_defaults(typed, eid, param_table, s1, w1);
+    raws' = r1;
+    work' = w2;
+    seen' = s2;
+    stack' = push_expr_children(ast, eid, rest);
+  };
+  DefaultWalkState(work: st.work, seen: st.seen, raws: st.raws)
+}
+
+/// Queues omitted parameter defaults (skipping slot 0) for string-interpolation converter callees at [eid].
+local queue_interp_defaults(
+  typed: TypedUnit,
+  eid: ExprId,
+  param_table: Map(int, [Param]),
+  seen_in: Set(ExprId),
+  work_in: [ExprId],
+) -> ([ExprId], Set(ExprId)) = match typed_interp_holes(typed, eid) {
+  #none -> (work_in, seen_in),
+  holes -> {
+    st = loop i {
+      initial .w = work_in;
+      initial .s = seen_in;
+      while i < holes.len;
+      def_h = InterpHolePlan(expr: INVALID_ID, callee: #none, is_str: false, is_f32: false);
+      h = holes[i] else #outOfBounds -> def_h;
+      (w1, s1) = match h.callee {
+        #none -> (w, s),
+        d -> match param_table.get(d.raw) {
+          #notFound -> (w, s),
+          params -> queue_param_defaults_from(params, 1, s, w),
+        },
+      };
+      w' = w1;
+      s' = s1;
+    };
+    (st.w, st.s)
+  },
+};
+
+/// Queues omitted parameter defaults at call site [call_eid] targeting [callee].
+local queue_omitted_call_defaults(
+  ast: AstArena,
+  call_eid: ExprId,
+  callee: DefId,
+  param_table: Map(int, [Param]),
+  seen_in: Set(ExprId),
+  work_in: [ExprId],
+) -> ([ExprId], Set(ExprId)) = match param_table.get(callee.raw) {
+  #notFound -> (work_in, seen_in),
+  params -> if !params_have_default(params) { (work_in, seen_in) } else {
+    match arena_expr(ast, call_eid) {
+      #infixCall(_) -> queue_param_defaults_from(params, 2, seen_in, work_in),
+      #call(c) -> queue_matched_defaults(params, #none, c.args, seen_in, work_in),
+      #methodCall(mc) -> queue_matched_defaults(params, mc.receiver, mc.args, seen_in, work_in),
+      #field(f) -> queue_matched_defaults(params, f.receiver, [], seen_in, work_in),
+      _ -> (work_in, seen_in),
+    }
+  },
+};
+
+/// Queues `#default` expressions selected by `match_call_args`.
+local queue_matched_defaults(
+  params: [Param],
+  receiver: ExprId | #none,
+  args: [CallArg],
+  seen_in: Set(ExprId),
+  work_in: [ExprId],
+) -> ([ExprId], Set(ExprId)) {
+  matched = match_call_args(params, false, receiver, args);
+  st = loop i {
+    initial .w = work_in;
+    initial .s = seen_in;
+    while i < matched.len;
+    (w1, s1) = match matched[i] {
+      #default(de) -> if !s.contains(de) then (w.push(de), s.insert(de)) else (w, s),
+      _ -> (w, s),
+    };
+    w' = w1;
+    s' = s1;
+  };
+  (st.w, st.s)
+}
+
+/// Queues default expressions from `params[start..]` not yet in [seen_in].
+local queue_param_defaults_from(params: [Param], start: int, seen_in: Set(ExprId), work_in: [ExprId]) -> (
+  [ExprId],
+  Set(ExprId),
+) {
+  def_p = Param(name: SymId(raw: INVALID_ID), ty: #none, default: #none, span: span_synthetic());
+  st = loop i {
+    initial .w = work_in;
+    initial .s = seen_in;
+    while i < params.len;
+    (w1, s1) = if i >= start {
+      p = params[i] else #outOfBounds -> def_p;
+      match p.default {
+        #none -> (w, s),
+        de -> if !s.contains(de) then (w.push(de), s.insert(de)) else (w, s),
+      }
+    } else { (w, s) };
+    w' = w1;
+    s' = s1;
+  };
+  (st.w, st.s)
+}
+
+/// Returns `true` when at least one parameter in [params] carries a default expression.
+local params_have_default(params: [Param]) -> bool {
+  def_p = Param(name: SymId(raw: INVALID_ID), ty: #none, default: #none, span: span_synthetic());
+  loop i {
+    initial .hit = false;
+    while i < params.len && !hit;
+    p = params[i] else #outOfBounds -> def_p;
+    if p.default is not #none {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Collects direct `DefId.raw` references at expression [eid] onto [acc].
+local collect_node_defs(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  eid: ExprId,
+  acc: [int],
+) -> [int] {
+  a0 = match typed_selected_call(typed, eid) { #none -> acc, d -> acc.push(d.raw) };
+  a1 = match resolved_expr_res(resolved, eid) {
+    #resSingle(d) -> a0.push(d.raw),
+    #resOverload(os_id) -> append_cands(resolved, os_id, a0),
+    #resUfcs(u) -> append_cands(resolved, u.candidates, a0),
+    _ -> a0,
+  };
+  a2 = collect_interp_defs(typed, eid, a1);
+  collect_pun_node_defs(ast, resolved, typed, eid, a2)
+}
+
+/// Appends interpolation converter callee `DefId.raw`s recorded on [eid].
+local collect_interp_defs(typed: TypedUnit, eid: ExprId, acc: [int]) -> [int] = match typed_interp_holes(
+  typed,
+  eid,
+) {
+  #none -> acc,
+  holes -> loop i {
+    initial .out = acc;
+    while i < holes.len;
+    def_h = InterpHolePlan(expr: INVALID_ID, callee: #none, is_str: false, is_f32: false);
+    h = holes[i] else #outOfBounds -> def_h;
+    out' = match h.callee { #none -> out, d -> out.push(d.raw) };
+  }.out,
+};
+
+/// Appends candidate raw `DefId`s from overload set [os_id].
+local append_cands(resolved: ResolvedUnit, os_id: OverloadSetId, acc: [int]) -> [int] {
+  raws = candidate_view_to_raw_vec(resolved_unit_overload_candidates(resolved, os_id));
+  loop i {
+    initial .out = acc;
+    while i < raws.len;
+    out' = out.push(raws[i] else #outOfBounds -> INVALID_ID);
+  }.out
+}
+
+/// Collects punned call-argument and record-field `DefId.raw` targets at [eid].
+local collect_pun_node_defs(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  eid: ExprId,
+  acc: [int],
+) -> [int] = match arena_expr(ast, eid) {
+  #call(c) -> collect_call_pun_defs(resolved, typed, eid, c.args, acc),
+  #methodCall(mc) -> collect_call_pun_defs(resolved, typed, eid, mc.args, acc),
+  #record(fields) -> collect_record_pun_defs(typed, eid, fields, acc),
+  _ -> acc,
+};
+
+/// Collects resolved and type-selected punned call-argument targets for [call_id].
+local collect_call_pun_defs(
+  resolved: ResolvedUnit,
+  typed: TypedUnit,
+  call_id: ExprId,
+  args: [CallArg],
+  acc: [int],
+) -> [int] {
+  def_arg = CallArg(label: #none, value: #none, span: span_synthetic());
+  loop idx {
+    initial .out = acc;
+    while idx < args.len;
+    a = args[idx] else #outOfBounds -> def_arg;
+    o1 = match resolved_call_arg_pun(resolved, call_id, idx) { #resSingle(d) -> out.push(d.raw), _ -> out };
+    out' = if a.value is #none {
+      match typed_selected_pun_entry(typed, #callArg(call_id, idx)) {
+        #some(opt_d) -> match opt_d { #none -> o1, d -> o1.push(d.raw) },
+        #absent -> o1,
+      }
+    } else { o1 };
+  }.out
+}
+
+/// Collects type-selected punned record-field targets for [rec_id].
+local collect_record_pun_defs(typed: TypedUnit, rec_id: ExprId, fields: [RecordField], acc: [int]) -> [int] {
+  def_f = RecordField(name: SymId(raw: INVALID_ID), value: #none, span: span_synthetic());
+  loop idx {
+    initial .out = acc;
+    while idx < fields.len;
+    f = fields[idx] else #outOfBounds -> def_f;
+    out' = if f.value is #none {
+      match typed_selected_pun_entry(typed, #recordField(rec_id, idx)) {
+        #some(opt_d) -> match opt_d { #none -> out, d -> out.push(d.raw) },
+        #absent -> out,
+      }
+    } else { out };
+  }.out
+}
+
+/// Deduplicates and sorts raw `DefId` integers into `[DefId]`.
+local raws_to_dedup_defs(raws: [int]) -> [DefId] {
+  dedup = sort_dedup_ints(raws);
+  loop i {
+    initial .out: [DefId] = [];
+    while i < dedup.len;
+    out' = out.push(DefId(raw: dedup[i] else #outOfBounds -> INVALID_ID));
+  }.out
+}

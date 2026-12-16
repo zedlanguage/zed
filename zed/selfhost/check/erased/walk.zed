@@ -1,31 +1,48 @@
-//! Explicit-stack worklist driver for the `@erased` ghost-field & purity audit.
+//! Strictly iterative `O(V + E)` explicit-stack worklist driver, lexically scoped variable/erased/origin
+//! tracking, and helper resolution routines for `@erased`.
 //!
 //! Mirrors: crates/zed-check/src/erased/walk.rs
 
 import check.erased.index.{
+  CallableOrigin,
   ErasedIndex,
   WalkState,
   WalkTask,
+  index_is_top_impure_sym,
+  index_owner_for_erased_field,
   walk_state_bind_local,
   walk_state_pop_scope,
   walk_state_push_scope,
 };
 
-import check.erased.model.{SpecContext};
+import check.erased.model.{
+  ErasedImpureInfo,
+  ErasedRuntimeReadInfo,
+  SpecContext,
+  erased_sym_str,
+  spec_context_allows_erased_read,
+  spec_context_requires_pure,
+};
 
 import check.erased.nested_decls.{push_indexed_def_tasks, push_push_stmt_tasks, step_nested_decl};
 
-import check.erased.recv.{step_pat};
+import check.erased.recv.{infer_receiver_kind, step_pat};
+
+import check.erased.struct_coerce.{check_struct_to_record_coercion};
+
+import check.erased.type_scope.{RecvKind, scoped_struct_bind, scoped_ty_bind_alias, scoped_ty_bind_struct};
 
 import check.erased.walk.call_purity.{push_annot_tasks};
 
+import check.erased.walk.origin.{expr_callable_origin};
+
 import check.erased.walk_step.{step_expr, step_stmt};
 
-import intern.interner.{StringInterner};
+import intern.interner.{StringInterner, SymId};
 
-import span.types.{Span};
+import span.types.{Span, span_synthetic};
 
-import syntax.ast.{AstArena};
+import syntax.ast.{AstArena, arena_expr_span};
 
 import syntax.ast.decl.{PushTarget};
 
@@ -34,6 +51,199 @@ import syntax.ast.decl_annot.{Annot};
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 
 import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.ast.remap.{RemapClause};
+
+/// Binds a lexically scoped `struct` declaration [sym] -> [decl_id] in [st], shadowing any variable with the
+/// same name in `var_structs`.
+walk_state_bind_struct(st: WalkState, sym: SymId, decl_id: DeclId) -> WalkState {
+  ss = scoped_struct_bind(st.struct_scope, sym, decl_id);
+  ts = scoped_ty_bind_struct(st.type_scope, sym, decl_id);
+  match st.var_structs.get(sym.raw) {
+    #notFound -> st with { struct_scope = ss, type_scope = ts },
+    prev -> st with {
+      struct_scope = ss,
+      type_scope = ts,
+      var_structs = st.var_structs.remove(sym.raw),
+      scope_undo = st.scope_undo.push((sym.raw, #present(prev))),
+    },
+  }
+}
+
+/// Binds a lexically scoped `type` alias [sym] -> [decl_id] in [st].
+walk_state_bind_type_alias(st: WalkState, sym: SymId, decl_id: DeclId) -> WalkState = st with {
+  type_scope = scoped_ty_bind_alias(st.type_scope, sym, decl_id),
+};
+
+/// Updates the enclosing function [SpecContext], return struct, and return type in [st].
+walk_state_set_fn_ctx(
+  st: WalkState,
+  fn_ctx: SpecContext,
+  fn_ret_struct: DeclId | #none,
+  fn_ret_ty: int | #none,
+) -> WalkState = st with { fn_ctx = fn_ctx, fn_ret_struct = fn_ret_struct, fn_ret_ty = fn_ret_ty };
+
+/// Resolves the [CallableOrigin] of symbol [sym] in the current lexical scope [st] or top-level [idx].
+walk_state_callable_origin_of_name(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  sym: SymId,
+) -> CallableOrigin = match st.local_origins.get(sym.raw) {
+  #notFound -> if index_is_top_impure_sym(idx, interner, sym) then #knownImpure else #knownPure,
+  orig -> orig,
+};
+
+/// Returns `true` iff invoking method [method] is known or conservatively treated as impure in [st]/[idx].
+walk_state_is_impure_method_call(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  method: SymId,
+) -> bool = match st.local_origins.get(method.raw) {
+  #knownImpure -> true,
+  #opaque -> true,
+  _ -> index_is_top_impure_sym(idx, interner, method),
+};
+
+/// Resolves the callable origin of [expr_id] in the live scope [st] and binds [sym] in [st].
+walk_bind_local_from_expr(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  sym: SymId,
+  struct_ty: RecvKind | #none,
+  is_erased: bool,
+  expr_id: ExprId,
+) -> WalkState {
+  origin = expr_callable_origin(ast, interner, idx, st, expr_id);
+  walk_state_bind_local(st, sym, struct_ty, is_erased, origin)
+}
+
+/// Binds a `for`-comprehension or `remap` element variable [sym] from iterable expression [iter_expr].
+walk_bind_for_elem(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  sym: SymId,
+  iter_expr: ExprId,
+) -> WalkState {
+  elem_kind: RecvKind | #none = match infer_receiver_kind(ast, idx, st, iter_expr) {
+    #arrayOf(s) -> #struct(s),
+    _ -> #none,
+  };
+  elem_origin = expr_callable_origin(ast, interner, idx, st, iter_expr);
+  walk_state_bind_local(st, sym, elem_kind, false, elem_origin)
+}
+
+/// Checks whether coercing [expr_id] into [target_ty] exposes any `@erased` struct fields under [ctx].
+walk_check_coercion(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  expr_id: ExprId,
+  target_ty: int,
+  ctx: SpecContext,
+) -> WalkState {
+  sp = arena_expr_span(ast, expr_id) else #none -> span_synthetic();
+  kind = infer_receiver_kind(ast, idx, st, expr_id);
+  check_struct_to_record_coercion(ast, interner, idx, st, target_ty, true, kind, sp, ctx)
+}
+
+/// Pushes `#expr` walk tasks for every index key expression in [keys] onto [stack].
+push_index_keys(stack: [WalkTask], keys: [IndexKey], ctx: SpecContext) -> [WalkTask] = loop i {
+  initial .s = stack;
+  while i < keys.len;
+  s' = match keys[i] {
+    #outOfBounds -> s,
+    #bound(kb) -> s.push(#expr(kb.iter, ctx, #none)),
+    #expr(ke) -> s.push(#expr(ke.expr, ctx, #none)),
+  };
+}.s;
+
+/// Audits a field projection `(receiver_kind, field)` at [span] under [ctx], recording either a verified
+/// specification read or a runtime-read refusal.
+check_field_read(
+  st: WalkState,
+  idx: ErasedIndex,
+  interner: StringInterner,
+  receiver_kind: RecvKind | #none,
+  field: SymId,
+  span: Span,
+  ctx: SpecContext,
+) -> WalkState = match index_owner_for_erased_field(idx, receiver_kind, field) {
+  #none -> st,
+  owner -> if spec_context_allows_erased_read(ctx) {
+    st with { spec_reads_verified = st.spec_reads_verified + 1 }
+  } else {
+    info = ErasedRuntimeReadInfo(
+      span:,
+      owner: erased_sym_str(interner, owner),
+      field: erased_sym_str(interner, field),
+      is_field: true,
+    );
+    st with { refusals = st.refusals.push(#runtimeRead(info)) }
+  },
+};
+
+/// Steps a calculus-register `remap` clause [r], auditing reducer purity in pure contexts and scheduling
+/// scoped binder and output expression walk tasks in LIFO order.
+step_remap_expr(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+  r: RemapClause,
+  ctx: SpecContext,
+) -> (WalkState, [WalkTask]) {
+  st1 = if spec_context_requires_pure(ctx) {
+    match r.reducer {
+      #none -> st,
+      red -> if expr_callable_origin(ast, interner, idx, st, red) is #knownPure { st } else {
+        sp = arena_expr_span(ast, red) else #none -> span_synthetic();
+        info = ErasedImpureInfo(span: sp, construct: "remap reducer with non-pure or unknown effect");
+        st with { refusals = st.refusals.push(#impureExpr(info)) }
+      },
+    }
+  } else { st };
+  s1 = stack.push(#popScope);
+  s2: [WalkTask] = match r.reducer { #none -> s1, red -> s1.push(#expr(red, ctx, #none)) };
+  s3 = s2.push(#expr(r.out_val, ctx, #none));
+  s4 = loop {
+    initial i = r.out_keys.len - 1;
+    initial .s = s3;
+    while i >= 0;
+    s' = match r.out_keys[i] { #outOfBounds -> s, k -> s.push(#expr(k.expr, ctx, #none)) };
+    i' = i - 1;
+  }.s;
+  s5: [WalkTask] = match r.val_binder.name {
+    #none -> s4,
+    sym -> {
+      elem_kind: RecvKind | #none = match infer_receiver_kind(ast, idx, st1, r.source) {
+        #arrayOf(sd) -> #struct(sd),
+        _ -> #none,
+      };
+      elem_origin = expr_callable_origin(ast, interner, idx, st1, r.source);
+      s4.push(#bindLocal(sym, elem_kind, false, elem_origin))
+    },
+  };
+  s6 = loop {
+    initial i = r.key_binders.len - 1;
+    initial .s = s5;
+    while i >= 0;
+    s' = match r.key_binders[i] {
+      #outOfBounds -> s,
+      kb -> match kb.name { #none -> s, sym -> s.push(#bindLocal(sym, #none, false, #knownPure)) },
+    };
+    i' = i - 1;
+  }.s;
+  s7 = s6.push(#expr(r.source, ctx, #none)).push(#pushScope);
+  (st1, s7)
+}
 
 /// Runs the explicit-stack [WalkTask] loop to completion in strictly `O(V + E)` time.
 drain_walk_tasks(
@@ -87,6 +297,15 @@ drain_walk_tasks(
   };
 }.cur;
 
+/// Runs a pre-populated explicit-stack [WalkTask] worklist [stack] to completion.
+walk_tasks(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  stack: [WalkTask],
+) -> WalkState = drain_walk_tasks(ast, interner, idx, st, stack);
+
 /// Walks annotations [annots] under [fallback_ctx].
 walk_annots(
   ast: AstArena,
@@ -99,6 +318,16 @@ walk_annots(
   tasks = push_annot_tasks([], annots, interner, fallback_ctx);
   drain_walk_tasks(ast, interner, idx, st, tasks)
 }
+
+/// Walks an expression [eid] without an expected target struct.
+walk_expr(
+  ast: AstArena,
+  interner: StringInterner,
+  idx: ErasedIndex,
+  st: WalkState,
+  eid: ExprId,
+  ctx: SpecContext,
+) -> WalkState = walk_expr_with_target(ast, interner, idx, st, eid, ctx, #none);
 
 /// Walks an expression [eid] with optional expected target struct [tgt].
 walk_expr_with_target(

@@ -3,11 +3,13 @@
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense.rs
 
-import intern.interner.{SymId};
+import intern.interner.{SymId, interner_get};
 
 import resolve.model.{DefId};
 
 import span.types.{Span};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 
 import syntax.ast.ids.{ExprId};
 
@@ -15,11 +17,33 @@ import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_prim};
+import zir.ir_ops.{PrimOp};
 
-import check.elab.lower_local_decl.indexed_dense_ops.{emit_axis_len, emit_dummy_elem, emit_prefill_array};
+import zir.theta.{ThetaWavefrontSpec};
 
-import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, DenseFamilyPlan, dense_2d_total_max};
+import check.elab.{ElabError};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_bind_def, zir_emit_const, zir_emit_prim};
+
+import check.elab.lower_local_decl.indexed_dense_flat.{
+  FlatGeo,
+  flat_axis_loop_ops_impl,
+  lower_flat_all_clauses,
+};
+
+import check.elab.lower_local_decl.indexed_dense_ops.{
+  bounded_int_fact,
+  emit_axis_len,
+  emit_dummy_elem,
+  emit_prefill_array,
+};
+
+import check.elab.lower_local_decl.indexed_dense_plan.{
+  DenseAxisPlan,
+  DenseFamilyPlan,
+  dense_2d_total_max,
+  plan_dense_family,
+};
 
 import check.elab.lower_local_decl.indexed_dense_read.{
   DenseFamilyEntry,
@@ -27,9 +51,17 @@ import check.elab.lower_local_decl.indexed_dense_read.{
   finish_dense_family_read,
 };
 
-import check.elab.lower_local_decl.indexed_dense_ring.{Ring2Build, allocate_ring2_buffers};
+import check.elab.lower_local_decl.indexed_dense_ring.{
+  Ring2Build,
+  allocate_ring2_buffers,
+  lower_ring2_family,
+};
+
+import check.elab.lower_local_decl.indexed_dense_ring_ops.{lower_axis_hi};
 
 import check.elab.lower_local_decl.indexed_dense_scalar.{emit_scalar_ring_post_read};
+
+import check.elab.lower_local_decl.indexed_dense_scan.{attach_family_theta_plan};
 
 /// Peels [dims] nested `#map` type layers off [ty] to recover the element `ZirType`.
 peel_map_elem_ty(ty: ZirType, dims: int) -> ZirType = loop i {
@@ -37,6 +69,191 @@ peel_map_elem_ty(ty: ZirType, dims: int) -> ZirType = loop i {
   while i < dims;
   cur' = match cur { #map(_, v) -> v, _ -> #unknown };
 }.cur;
+
+/// Returns `(init_i, step_op, cmp_op, bound_v)` for an ascending or [descending] flat-axis loop.
+flat_axis_loop_ops(descending: bool, lo_v: ValueId, hi_v: ValueId) -> (
+  ValueId,
+  PrimOp,
+  PrimOp,
+  ValueId,
+) = flat_axis_loop_ops_impl(descending, lo_v, hi_v);
+
+/// Attempts to lower a block-local 1D or 2D `IndexedDef` using dense flat-array (`W5`) or `FixedRing(2)`
+/// ping-pong (`W6`) storage. Returns `#ok((ctx, entry))` when handled or `#ok((ctx, #none))` to fall back.
+try_lower_zir_dense_indexed_def(
+  ctx: ZirLowerer,
+  block_expr: ExprId,
+  def_id: DefId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  map_fact: EdgeFact,
+  wavefront: ThetaWavefrontSpec | #none,
+  span: Span,
+) -> #ok((ZirLowerer, DenseFamilyEntry | #none)) | #err(ElabError) {
+  match plan_dense_family(ctx, block_expr, def_id, name, keys, value, boundaries, span) {
+    #none -> #ok((ctx, #none)),
+    plan -> {
+      elem_ty = peel_map_elem_ty(map_fact.ty, keys.len);
+      match plan {
+        #ring2(axis0, axis1, i_sym, i_span, j_sym, j_span, row0_bounds, col_bounds, needs_last_col, lag) -> {
+          b = Ring2Build(
+            def_id:,
+            name:,
+            elem_ty:,
+            value:,
+            span:,
+            axis0:,
+            axis1:,
+            i_sym:,
+            j_sym:,
+            row0_bounds:,
+            col_bounds:,
+            needs_last_col:,
+            outer_max_lag: lag,
+          );
+          match lower_ring2_family(ctx, b, i_span, j_span, wavefront) {
+            #err(e) -> #err(e),
+            #ok((c1, entry)) -> #ok((c1, entry)),
+          }
+        },
+        #flat1D(axis0) -> match lower_flat_1d_family(
+          ctx,
+          def_id,
+          name,
+          keys,
+          value,
+          boundaries,
+          axis0,
+          wavefront,
+          span,
+        ) {
+          #err(e) -> #err(e),
+          #ok((c1, entry)) -> #ok((c1, entry)),
+        },
+        #flat2D(axis0, axis1, outer_max_lag) -> match lower_flat_2d_family(
+          ctx,
+          def_id,
+          name,
+          keys,
+          value,
+          boundaries,
+          axis0,
+          axis1,
+          outer_max_lag,
+          wavefront,
+          span,
+        ) {
+          #err(e) -> #err(e),
+          #ok((c1, entry)) -> #ok((c1, entry)),
+        },
+        #scalarRing1D(ring) -> {
+          (c1, dummy) = emit_dummy_elem(ctx, ctx.cur_region, ring.elem_ty, span);
+          entry: DenseFamilyEntry = #postScalarRing1D(ring.hi_spec, dummy, ring.main_lo, dummy, []);
+          #ok((c1, entry))
+        },
+      }
+    },
+  }
+}
+
+/// Lowers a 1D bounded non-escaping family into a flat contiguous array (`W5`).
+local lower_flat_1d_family(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  axis0: DenseAxisPlan,
+  wavefront: ThetaWavefrontSpec | #none,
+  span: Span,
+) -> #ok((ZirLowerer, DenseFamilyEntry)) | #err(ElabError) {
+  parent = ctx.cur_region;
+  match lower_axis_hi(ctx, axis0, span) {
+    #err(e) -> #err(e),
+    #ok((c0, hi0_v)) -> {
+      (c1, len_v, len_max) = emit_axis_len(c0, parent, axis0.lo, hi0_v, axis0.hi_max, span);
+      nf = match interner_get(c1.interner, "notFound") { #none -> SymId(raw: 0), s -> s };
+      (c2, fill) = zir_emit_const(c1, parent, #atom(nf), edge_fact_typed(#atomSym(nf)), span);
+      buf_fact = edge_fact_typed(#array(#unknown));
+      (c3, buf0) = emit_prefill_array(c2, parent, len_v, #maxBound(len_max), fill, buf_fact, span);
+      geo: FlatGeo = #d1(axis0.lo, axis0.hi_max);
+      match lower_flat_all_clauses(c3, name, buf_fact, geo, boundaries, keys, value, buf0, span) {
+        #err(e) -> #err(e),
+        #ok((c4, buf)) -> {
+          c5 = zir_bind_def(c4, def_id, name, buf);
+          exact_len: int | #none = match axis0.hi_spec {
+            #constHi(c) -> if c - axis0.main_lo + 1 > 0 then c - axis0.main_lo + 1 else 0,
+            #defHi(_, _) -> #none,
+          };
+          c6 = attach_family_theta_plan(c5, name, buf_fact.ty, #fullHistory, 1, exact_len, wavefront, span);
+          #ok((c6, #postFlat1D(buf, axis0.lo, hi0_v, axis0.hi_max)))
+        },
+      }
+    },
+  }
+}
+
+/// Lowers a 2D bounded non-escaping family into a row-major flat contiguous array (`W5`).
+local lower_flat_2d_family(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  axis0: DenseAxisPlan,
+  axis1: DenseAxisPlan,
+  outer_max_lag: int,
+  wavefront: ThetaWavefrontSpec | #none,
+  span: Span,
+) -> #ok((ZirLowerer, DenseFamilyEntry)) | #err(ElabError) {
+  parent = ctx.cur_region;
+  match lower_axis_hi(ctx, axis0, span) {
+    #err(e) -> #err(e),
+    #ok((c0, hi0_v)) -> match lower_axis_hi(c0, axis1, span) {
+      #err(e) -> #err(e),
+      #ok((c1, hi1_v)) -> {
+        (c2, rows_v, _) = emit_axis_len(c1, parent, axis0.lo, hi0_v, axis0.hi_max, span);
+        (c3, stride_v, _) = emit_axis_len(c2, parent, axis1.lo, hi1_v, axis1.hi_max, span);
+        total_max = dense_2d_total_max(axis0, axis1);
+        total_f = match total_max {
+          #noBound -> edge_fact_typed(#int),
+          #maxBound(m) -> bounded_int_fact(1, m),
+        };
+        (c4, total_v) = zir_emit_prim(c3, parent, #mul, [rows_v, stride_v], total_f, span);
+        nf = match interner_get(c4.interner, "notFound") { #none -> SymId(raw: 0), s -> s };
+        (c5, fill) = zir_emit_const(c4, parent, #atom(nf), edge_fact_typed(#atomSym(nf)), span);
+        buf_fact = edge_fact_typed(#array(#unknown));
+        (c6, buf0) = emit_prefill_array(c5, parent, total_v, total_max, fill, buf_fact, span);
+        geo: FlatGeo = #d2(axis0.lo, axis1.lo, stride_v, total_max);
+        match lower_flat_all_clauses(c6, name, buf_fact, geo, boundaries, keys, value, buf0, span) {
+          #err(e) -> #err(e),
+          #ok((c7, buf)) -> {
+            c8 = zir_bind_def(c7, def_id, name, buf);
+            exact_outer: int | #none = match axis0.hi_spec {
+              #constHi(c) -> if c - axis0.main_lo + 1 > 0 then c - axis0.main_lo + 1 else 0,
+              #defHi(_, _) -> #none,
+            };
+            c9 = attach_family_theta_plan(
+              c8,
+              name,
+              buf_fact.ty,
+              #fullHistory,
+              outer_max_lag,
+              exact_outer,
+              wavefront,
+              span,
+            );
+            #ok((c9, #postFlat2D(buf, axis0.lo, hi0_v, axis1.lo, hi1_v, stride_v, total_max)))
+          },
+        }
+      },
+    },
+  }
+}
 
 /// Allocates the prefilled dense flat storage buffer for a planned 1D, 2D, or `FixedRing(2)` family.
 allocate_dense_family_storage(

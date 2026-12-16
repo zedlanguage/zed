@@ -1,0 +1,188 @@
+//! Helper operations for ZIR indexed-definition lowering: clause axis scheduling, range bound lowering,
+//! nested N-D `#mapSet` emission, and indexed statement AST extraction.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr.{lower_expr_iter};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_expr_fact,
+  zir_set_region_results,
+};
+
+import check.elab.lower_local_decl.indexed_sched.{derive_indexed_axis_schedule};
+
+import check.elab.lower_local_decl.order.def_refs.{push_indexed_rhs_exprs};
+
+import check.s4_core.plan_types.{SignedAxisStep};
+
+import check.s4_core.util.{get_int_or};
+
+/// Derives a full clause traversal schedule covering both point `#expr` keys and quantified `#bound` keys.
+derive_clause_axis_schedule(
+  ast: AstArena,
+  interner: StringInterner,
+  family_name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  span: Span,
+) -> [SignedAxisStep] | #err(ElabError) {
+  split = loop i {
+    initial .expr_steps: [SignedAxisStep] = [];
+    initial .bound_axes: [int] = [];
+    initial .bound_vars: [SymId] = [];
+    while i < keys.len;
+    (es1, ba1, bv1) = match keys[i] {
+      #expr(_) -> (expr_steps.push(SignedAxisStep(axis: i, ascending: true)), bound_axes, bound_vars),
+      #bound(b) -> (expr_steps, bound_axes.push(i), bound_vars.push(b.name)),
+      #outOfBounds -> (expr_steps, bound_axes, bound_vars),
+    };
+    expr_steps' = es1;
+    bound_axes' = ba1;
+    bound_vars' = bv1;
+  };
+  if split.bound_vars.len == 0 { split.expr_steps } else {
+    match derive_indexed_axis_schedule(ast, interner, family_name, split.bound_vars, value) {
+      #none -> #err(#unsupportedExpr("cyclic indexed definition recurrence", span)),
+      sched -> loop i {
+        initial .out = split.expr_steps;
+        while i < sched.len;
+        s = sched[i] else #outOfBounds -> SignedAxisStep(axis: 0, ascending: true);
+        orig_ax = get_int_or(split.bound_axes, s.axis, 0);
+        out' = out.push(SignedAxisStep(axis: orig_ax, ascending: s.ascending));
+      }.out,
+    }
+  }
+}
+
+/// Lowers range expression [iter] (`lo..<hi` or `lo..=hi`) into inclusive `(lo_v, hi_v)` bounds.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed.rs::lower_zir_range_bounds`.
+lower_zir_range_bounds(ctx: ZirLowerer, iter: ExprId, span: Span) -> (ZirLowerer, ValueId, ValueId)
+  | #err(ElabError) = match arena_expr(ctx.ast, iter) {
+  #range(r) -> match r.end {
+    #none -> #err(#unsupportedExpr("open range indexed definition key domain", span)),
+    end_e -> match lower_expr_iter(ctx, r.start) {
+      #err(e) -> #err(e),
+      #ok((c1, lo_v)) -> match lower_expr_iter(c1, end_e) {
+        #err(e) -> #err(e),
+        #ok((c2, raw_hi)) -> match r.kind {
+          #below -> {
+            (c3, one) = zir_emit_const(c2, c2.cur_region, #int(1), edge_fact_typed(#int), span);
+            (c4, sub_f) = zir_expr_fact(c3, end_e);
+            (c5, hi_v) = zir_emit_prim(c4, c4.cur_region, #sub, [raw_hi, one], sub_f, span);
+            (c5, lo_v, hi_v)
+          },
+          _ -> (c2, lo_v, raw_hi),
+        },
+      },
+    },
+  },
+  _ -> #err(#unsupportedExpr("non-range indexed definition key domain", span)),
+};
+
+/// Emits 1D or nested N-D `#mapSet` updates for `root_map[keys[0]]...[keys[d-1]] = val`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed.rs::emit_zir_nested_map_set`.
+emit_zir_nested_map_set(
+  ctx: ZirLowerer,
+  root_map: ValueId,
+  keys: [ValueId],
+  val: ValueId,
+  map_fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  if keys.len <= 1 {
+    k0 = get_int_or(keys, 0, 0);
+    zir_emit_prim(ctx, ctx.cur_region, #mapSet, [root_map, k0, val], map_fact, span)
+  } else {
+    reg = ctx.cur_region;
+    bool_f = edge_fact_typed(#bool);
+    inner_f = edge_fact_unknown();
+    down = loop i {
+      initial .c = ctx;
+      initial .maps: [ValueId] = [root_map];
+      while i < keys.len - 1;
+      cur = get_int_or(maps, maps.len - 1, root_map);
+      k = get_int_or(keys, i, 0);
+      (c1, has) = zir_emit_prim(c, reg, #mapContains, [cur, k], bool_f, span);
+      (c2, br_empty, _) = zir_create_region(c1, #gammaBranch, []);
+      (c3, empty_m) = zir_emit_prim(c2, br_empty, #mapMake, [], inner_f, span);
+      c4 = zir_set_region_results(c3, br_empty, [empty_m]);
+      (c5, br_has, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, got) = zir_emit_prim(c5, br_has, #mapGet, [cur, k], inner_f, span);
+      c7 = zir_set_region_results(c6, br_has, [got]);
+      (c8, sub) = zir_emit_gamma(c7, reg, has, [], [br_empty, br_has], inner_f, span);
+      c' = c8;
+      maps' = maps.push(sub);
+    };
+    up = loop step {
+      initial .c = down.c;
+      initial .updated = val;
+      while step < keys.len;
+      level = keys.len - 1 - step;
+      fact = if level == 0 then map_fact else inner_f;
+      m_v = get_int_or(down.maps, level, root_map);
+      k_v = get_int_or(keys, level, 0);
+      (c1, nxt) = zir_emit_prim(c, reg, #mapSet, [m_v, k_v, updated], fact, span);
+      c' = c1;
+      updated' = nxt;
+    };
+    (up.c, up.updated)
+  }
+}
+
+/// Extracts `(keys, value, boundaries)` from a `Stmt::IndexedDef` or unwrapped `Decl::IndexedDef`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed.rs::extract_indexed_stmt_parts`.
+extract_indexed_stmt_parts(ast: AstArena, decl_id: DeclId | #none, stmt_id: StmtId) -> (
+  [IndexKey],
+  ExprId,
+  [BoundaryItem],
+)
+  | #none = match decl_id {
+  #none -> match arena_stmt(ast, stmt_id) {
+    #indexedDef(ix) -> (ix.keys, ix.value, ix.boundaries),
+    _ -> #none,
+  },
+  did -> match arena_decl(ast, did) { #indexedDef(ix) -> (ix.keys, ix.value, ix.boundaries), _ -> #none },
+};
+
+/// Pushes all key, value, and boundary expressions of a loop-local `IndexedDef` onto [out].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed.rs::push_indexed_stmt_exprs`.
+push_indexed_stmt_exprs(
+  ast: AstArena,
+  decl_id: DeclId | #none,
+  stmt_id: StmtId,
+  out: [ExprId],
+) -> [ExprId] = match extract_indexed_stmt_parts(ast, decl_id, stmt_id) {
+  #none -> out,
+  (keys, value, boundaries) -> push_indexed_rhs_exprs(keys, value, boundaries, out),
+};
+
+/// Replaces slot [idx] of `[ValueId]` at `RC=1`.
+set_val_at(xs: [ValueId], idx: int, val: ValueId) -> [ValueId] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };

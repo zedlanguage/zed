@@ -1,17 +1,25 @@
-//! Iterative ZIR entry helpers for R3 ordered sequences (`.sort`, `.orderedValues`, `.chunkBy`, `.slice`),
-//! prefix scans (`.scan`), and 3-region / N-way joins (`R3-02b`).
+//! Iterative RVSDG ZIR entry lowering for `R3-02b2` ordered sequences (`.sort`, `.orderedValues`, `.chunkBy`,
+//! `.take`/`.drop`/`.slice`/`.sliceByKey`), prefix scans (`.scan`), and 3-region / `diff` / N-way joins.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_r3_ops.rs
 
+import intern.interner.{interner_resolve};
+
 import span.types.{Span};
+
+import syntax.ast.{arena_expr};
 
 import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId};
 
+import types.arena_node.{arena_get};
+
 import zir.facts.{EdgeFact};
 
-import check.elab.{ArgSource};
+import check.elab.{ArgPun, ArgSource, ElabError};
+
+import check.elab.call_reorder.{written_index_for_slot};
 
 import check.elab.lower_call_args.{raw_arg_sources};
 
@@ -19,14 +27,126 @@ import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
 
 import check.s4_core.plan_types.{CheckedJoinPlan, CheckedOrderPlan, CheckedScanPlan};
 
+import check.s4_core.typed_unit.{TypedUnit, typed_expr_type, typed_indirect_call_arg_order};
+
+/// Bit flag indicating descending sort order in `#seqSort`.
+SORT_FLAG_DESC = 1;
+
+/// Bit flag indicating reverse-only fast path in `#seqSort`.
+SORT_FLAG_REVERSE_ONLY = 2;
+
+/// Bit flag indicating an explicit key-extractor closure argument in `#seqSort`.
+SORT_FLAG_HAS_KEY_FN = 4;
+
+/// Bit flag indicating descending order in `#seqSliceByKey`.
+SLICE_KEY_FLAG_DESC = 1;
+
+/// Bit flag indicating an explicit key-extractor closure in `#seqSliceByKey`.
+SLICE_KEY_FLAG_HAS_KEY_FN = 2;
+
+/// Bit flag indicating a single `Range` argument in `#seqSliceByKey`.
+SLICE_KEY_FLAG_RANGE_ARG = 4;
+
+/// Bit flag indicating an inclusive upper bound in `#seqSliceByKey`.
+SLICE_KEY_FLAG_INCLUSIVE_HI = 8;
+
+/// Bit flag indicating the key projection may fail in `#seqSliceByKey`.
+SLICE_KEY_FLAG_KEY_FN_MAY_FAIL = 16;
+
+/// Bit flag indicating an identity key projection in `#seqSliceByKey`.
+SLICE_KEY_FLAG_KEY_PROJ_IDENTITY = 32;
+
+/// Bit flag indicating 3 explicit Venn region handlers in `#join3`.
+JOIN3_FLAG_HAS_HANDLERS = 1024;
+
+/// Bit flag indicating left-semi join semantics in `#join3`.
+JOIN3_FLAG_LEFT_SEMI = 2048;
+
+/// N-way join mode code for inner N-way join.
+NWAY_MODE_JOIN_INNER = 0;
+
+/// N-way join mode code for N-way zip.
+NWAY_MODE_ZIP = 1;
+
+/// N-way join mode code for closed interval join.
+NWAY_MODE_INTERVAL_CLOSED = 2;
+
+/// N-way join mode code for half-open interval join.
+NWAY_MODE_INTERVAL_HALF_OPEN = 3;
+
+/// N-way join mode code for range union.
+NWAY_MODE_RANGE_UNION = 4;
+
+/// N-way join mode code for range intersection.
+NWAY_MODE_RANGE_INTERSECT = 5;
+
+/// N-way join mode code for range difference.
+NWAY_MODE_RANGE_DIFF = 6;
+
+/// Minimum argument-source count for a 3-region binary join with 3 explicit handler closures.
+local JOIN3_HANDLER_MIN_SOURCES = 8;
+
+/// Indices of the three handler closures `(left_only, both, right_only)` in full `join3` call args.
+local JOIN3_HANDLER_IDX_LEFT = 5;
+
+local JOIN3_HANDLER_IDX_BOTH = 6;
+
+local JOIN3_HANDLER_IDX_RIGHT = 7;
+
 /// Slice mode distinguishing rank-indexed vs key-range sequence slicing.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::SeqSliceMode`.
 type SeqSliceMode = #byRank | #byKey;
 
+/// Fine-grained rank-slice lowering mode (`take`, `drop`, or `slice(range)`).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::SeqSliceMode`.
+type SliceOpMode = #take | #drop | #rangeArg;
+
+/// Returns `true` when expression [eid] has a pure semantic `#array` type.
+is_pure_array_expr(typed: TypedUnit, eid: ExprId) -> bool = match typed_expr_type(typed, eid) {
+  #none -> false,
+  ty -> match arena_get(typed.arena, ty) { #array(_, _) -> true, _ -> false },
+};
+
+/// Returns `true` when expression [eid] has a pure semantic `#set` type.
+is_pure_set_expr(typed: TypedUnit, eid: ExprId) -> bool = match typed_expr_type(typed, eid) {
+  #none -> false,
+  ty -> match arena_get(typed.arena, ty) { #set(_) -> true, _ -> false },
+};
+
+/// Returns `true` when expression [eid] has a pure semantic `#fnTy` function type.
+is_pure_fn_expr(typed: TypedUnit, eid: ExprId) -> bool = match typed_expr_type(typed, eid) {
+  #none -> false,
+  ty -> match arena_get(typed.arena, ty) { #fnTy(_, _) -> true, _ -> false },
+};
+
+/// Converts one AST [CallArg] into an [ArgSource], returning `#err(ElabError)` for an empty argument.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::call_arg_source`.
+call_arg_source(arg: CallArg, span: Span) -> ArgSource | #err(ElabError) = match arg.value {
+  #none -> match arg.label {
+    #none -> #err(#unsupportedExpr("empty call argument", span)),
+    sym -> #pun(ArgPun(sym:, span: arg.span, site: #none)),
+  },
+  e -> #expr(e),
+};
+
+/// Pushes [finish], `#popNonTail`, and `[#evalArg(src)]` in reverse onto [work], incrementing
+/// `ctx.non_tail_depth`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::push_eval_args`.
+push_eval_args(ctx: ZirLowerer, work: [LowerStep], finish: LowerStep, sources: [ArgSource]) -> (
+  ZirLowerer,
+  [LowerStep],
+) {
+  w0 = work.push(finish).push(#popNonTail);
+  (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, push_r3_srcs_rev(w0, sources))
+}
+
 /// Schedules ZIR lowering for a checked `CheckedOrderPlan` call onto [work].
 ///
-/// Mirrors `enter_r3_order`.
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::enter_r3_order`.
 enter_r3_order(
   ctx: ZirLowerer,
   call_id: ExprId,
@@ -36,15 +156,146 @@ enter_r3_order(
   fact: EdgeFact,
   span: Span,
   work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) = match plan.op {
+  #orderedValues -> enter_r3_order_unary(ctx, call_id, plan, receiver, args, fact, span, work),
+  #sort(_) -> enter_r3_sort_call(ctx, call_id, plan, receiver, args, fact, span, work),
+  #chunkBy -> enter_r3_order_checked_args(ctx, call_id, plan, receiver, args, fact, span, work),
+  #seqSlice -> enter_r3_order_checked_args(ctx, call_id, plan, receiver, args, fact, span, work),
+  #seqSliceByKey -> enter_r3_slice_by_key_call(ctx, call_id, plan, receiver, args, fact, span, work),
+  _ -> {
+    srcs = raw_arg_sources(call_id, receiver, args);
+    push_eval_args(ctx, work, #r3(#order(call_id, plan, srcs.len, fact, span)), srcs)
+  },
+};
+
+/// Schedules unary `#orderedValues` lowering over its receiver (or first argument).
+local enter_r3_order_unary(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedOrderPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
 ) -> (ZirLowerer, [LowerStep]) {
-  srcs = raw_arg_sources(call_id, receiver, args);
-  w0 = work.push(#r3(#order(call_id, plan, srcs.len, fact, span)));
-  (ctx, push_r3_srcs_rev(w0, srcs))
+  srcs: [ArgSource] = match receiver { #none -> raw_arg_sources(call_id, #none, args), r -> [#expr(r)] };
+  push_eval_args(ctx, work, #r3(#order(call_id, plan, srcs.len, fact, span)), srcs)
+}
+
+/// Schedules `.sort` / `.sortDesc` / `.sortBy` / `.sortByDesc` / `.reverse` lowering.
+local enter_r3_sort_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedOrderPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) = match receiver {
+  #none -> {
+    srcs = raw_arg_sources(call_id, #none, args);
+    push_eval_args(ctx, work, #r3(#order(call_id, plan, srcs.len, fact, span)), srcs)
+  },
+  r -> {
+    mname = call_method_name(ctx, call_id);
+    has_key_fn = mname == "sortBy" || mname == "sortByDesc";
+    if has_key_fn && args.len > 0 {
+      match args[0] {
+        #outOfBounds -> push_eval_args(ctx, work, #r3(#order(call_id, plan, 1, fact, span)), [#expr(r)]),
+        a0 -> match call_arg_source(a0, span) {
+          #err(e) -> (ctx with { err = e }, work),
+          src0 -> push_eval_args(ctx, work, #r3(#order(call_id, plan, 2, fact, span)), [#expr(r), src0]),
+        },
+      }
+    } else { push_eval_args(ctx, work, #r3(#order(call_id, plan, 1, fact, span)), [#expr(r)]) }
+  },
+};
+
+/// Schedules `.sliceByKey(...)`, placing bound arguments before an optional leading key-projection closure.
+local enter_r3_slice_by_key_call(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedOrderPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) = match receiver {
+  #none -> enter_r3_order_checked_args(ctx, call_id, plan, #none, args, fact, span, work),
+  r -> {
+    has_key_fn = args.len >= 2
+      && match args[0] {
+        #outOfBounds -> false,
+        a0 -> match a0.value { #none -> false, e -> is_pure_fn_expr(ctx.typed, e) },
+      };
+    bound_start = if has_key_fn then 1 else 0;
+    st = loop i {
+      initial .cur: [ArgSource] = [#expr(r)];
+      initial .err_opt: ElabError | #none = #none;
+      while i < args.len && err_opt is #none;
+      if i >= bound_start {
+        match args[i] {
+          #outOfBounds -> {
+            break;
+          },
+          ba -> match call_arg_source(ba, span) {
+            #err(e) -> {
+              err_opt' = e;
+            },
+            src -> {
+              cur' = cur.push(src);
+            },
+          },
+        };
+      };
+    };
+    match st.err_opt {
+      #none -> {
+        final_res = if has_key_fn {
+          match args[0] {
+            #outOfBounds -> (ctx, st.cur),
+            a0 -> match call_arg_source(a0, span) {
+              #err(e) -> (ctx with { err = e }, st.cur),
+              src -> (ctx, st.cur.push(src)),
+            },
+          }
+        } else { (ctx, st.cur) };
+        c1 = final_res[0];
+        srcs = final_res[1];
+        if c1.err is #none {
+          push_eval_args(c1, work, #r3(#order(call_id, plan, srcs.len, fact, span)), srcs)
+        } else { (c1, work) }
+      },
+      e -> (ctx with { err = e }, work),
+    }
+  },
+};
+
+/// Schedules an order call validating every [CallArg] via [call_arg_source].
+local enter_r3_order_checked_args(
+  ctx: ZirLowerer,
+  call_id: ExprId,
+  plan: CheckedOrderPlan,
+  receiver: ExprId | #none,
+  args: [CallArg],
+  fact: EdgeFact,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) {
+  base: [ArgSource] = match receiver { #none -> [], r -> [#expr(r)] };
+  res = collect_checked_call_args(base, args, span);
+  match res[1] {
+    #none -> push_eval_args(ctx, work, #r3(#order(call_id, plan, res[0].len, fact, span)), res[0]),
+    e -> (ctx with { err = e }, work),
+  }
 }
 
 /// Schedules ZIR lowering for a checked `CheckedScanPlan` call onto [work].
 ///
-/// Mirrors `enter_r3_scan`.
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::enter_r3_scan`.
 enter_r3_scan(
   ctx: ZirLowerer,
   call_id: ExprId,
@@ -54,15 +305,27 @@ enter_r3_scan(
   fact: EdgeFact,
   span: Span,
   work: [LowerStep],
-) -> (ZirLowerer, [LowerStep]) {
-  srcs = raw_arg_sources(call_id, receiver, args);
-  w0 = work.push(#r3(#scan(call_id, plan, srcs.len, fact, span)));
-  (ctx, push_r3_srcs_rev(w0, srcs))
-}
+) -> (ZirLowerer, [LowerStep]) = match receiver {
+  #none -> (ctx with { err = #unsupportedExpr("invalid scan expression", span) }, work),
+  r -> {
+    is_one_arg = args.len == 1;
+    perm = typed_indirect_call_arg_order(ctx.typed, call_id);
+    init_idx = written_index_for_slot(perm, 0);
+    step_idx = if is_one_arg then 0 else written_index_for_slot(perm, 1);
+    res = if is_one_arg { append_indexed_arg([#expr(r)], args, step_idx, span) } else {
+      r1 = append_indexed_arg([#expr(r)], args, step_idx, span);
+      match r1[1] { #none -> append_indexed_arg(r1[0], args, init_idx, span), e -> (r1[0], e) }
+    };
+    match res[1] {
+      #none -> push_eval_args(ctx, work, #r3(#scan(call_id, plan, res[0].len, fact, span)), res[0]),
+      e -> (ctx with { err = e }, work),
+    }
+  },
+};
 
 /// Schedules ZIR lowering for a checked `CheckedJoinPlan` call onto [work].
 ///
-/// Mirrors `enter_r3_join`.
+/// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::enter_r3_join`.
 enter_r3_join(
   ctx: ZirLowerer,
   call_id: ExprId,
@@ -73,10 +336,64 @@ enter_r3_join(
   span: Span,
   work: [LowerStep],
 ) -> (ZirLowerer, [LowerStep]) {
-  srcs = raw_arg_sources(call_id, receiver, args);
-  w0 = work.push(#r3(#join(call_id, plan, srcs.len, fact, span)));
-  (ctx, push_r3_srcs_rev(w0, srcs))
+  all = raw_arg_sources(call_id, receiver, args);
+  srcs = if plan.is_nway { all } else if all.len >= JOIN3_HANDLER_MIN_SOURCES {
+    [
+      get_src_or(all, 0),
+      get_src_or(all, 1),
+      get_src_or(all, JOIN3_HANDLER_IDX_LEFT),
+      get_src_or(all, JOIN3_HANDLER_IDX_BOTH),
+      get_src_or(all, JOIN3_HANDLER_IDX_RIGHT),
+    ]
+  } else if all.len >= 2 { [get_src_or(all, 0), get_src_or(all, 1)] } else { all };
+  push_eval_args(ctx, work, #r3(#join(call_id, plan, srcs.len, fact, span)), srcs)
 }
+
+/// Validates and appends all [args] onto [base].
+local collect_checked_call_args(base: [ArgSource], args: [CallArg], span: Span) -> (
+  [ArgSource],
+  ElabError | #none,
+) {
+  st = loop i {
+    initial .cur = base;
+    initial .err_opt: ElabError | #none = #none;
+    while i < args.len && err_opt is #none;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> match call_arg_source(a, span) {
+        #err(e) -> {
+          err_opt' = e;
+        },
+        src -> {
+          cur' = cur.push(src);
+        },
+      },
+    };
+  };
+  (st.cur, st.err_opt)
+}
+
+/// Validates and appends `args[idx]` onto [base] when in bounds.
+local append_indexed_arg(base: [ArgSource], args: [CallArg], idx: int, span: Span) -> (
+  [ArgSource],
+  ElabError | #none,
+) = if idx >= 0 && idx < args.len {
+  match args[idx] {
+    #outOfBounds -> (base, #none),
+    a -> match call_arg_source(a, span) { #err(e) -> (base, e), src -> (base.push(src), #none) },
+  }
+} else { (base, #none) };
+
+/// Resolves the method name of a `#methodCall` expression [call_id], or `""` otherwise.
+local call_method_name(ctx: ZirLowerer, call_id: ExprId) -> Utf8String = match arena_expr(ctx.ast, call_id) {
+  #methodCall(mc) -> match interner_resolve(ctx.interner, mc.method) { #none -> "", s -> s },
+  _ -> "",
+};
+
+/// Returns `srcs[idx]` or a sentinel `#expr(-1)` if out of bounds.
+local get_src_or(srcs: [ArgSource], idx: int) -> ArgSource = srcs[idx] else #outOfBounds -> #expr(-1);
 
 /// Pushes `[ArgSource]` onto [work] in reverse order.
 local push_r3_srcs_rev(work: [LowerStep], srcs: [ArgSource]) -> [LowerStep] = loop i {

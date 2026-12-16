@@ -1,0 +1,207 @@
+//! Kernel-oracle block-local declaration dispatch (`Decl::Bind`, `Decl::Function`, `Decl::IndexedDef`,
+//! `Decl::Expr`, `Decl::Push`) and `Term::Let` wrapping for `KernelLowerer`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl.rs (kernel-side lowering).
+
+import intern.interner.{SymId};
+
+import kernel.term.{term_get};
+
+import kernel.value_types.{TermId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span};
+
+import syntax.ast.{arena_decl, arena_decl_span};
+
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+import check.elab.{ElabError, unwrap_annotated};
+
+import check.elab.kernel_bridge_step.{KBlockItem, KStep, KernelLowerer, kalloc};
+
+import check.elab.lower_local_decl.indexed_kernel.{
+  lower_kernel_indexed_def_term,
+  lower_kernel_local_indexed_def,
+  wrap_kindexed_let,
+};
+
+import check.elab.lower_local_decl.indexed_ops.{extract_indexed_stmt_parts};
+
+import check.elab.lower_local_decl.mutual_kernel.{
+  KernelLocalFn,
+  enter_kernel_local_fn,
+  try_wrap_kmutual_scc_let,
+};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.util.{sym_span_key};
+
+/// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).
+local DEF_SYM_TAG_BIT = 0x8000_0000;
+
+/// Mask extracting the raw `DefId` index from a tagged synthetic kernel symbol (`0x7FFF_FFFF`).
+local DEF_SYM_RAW_MASK = 0x7FFF_FFFF;
+
+/// Wraps [body] in `Term::Let(sym, val_term, body)`, substituting pre-lowered local `IndexedDef` terms and
+/// expanding mutual local-function SCC packs in `KernelLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::wrap_kdef_let`.
+wrap_kdef_let_ctx(ctx: KernelLowerer, sym: SymId, val_term: TermId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  if bitAnd(sym.raw, DEF_SYM_TAG_BIT) != 0 {
+    def_id = DefId(raw: bitAnd(sym.raw, DEF_SYM_RAW_MASK));
+    has_fi = match ctx.func_infos.get(def_id.raw) { #notFound -> false, _ -> true };
+    mutual_res: (KernelLowerer, TermId) | #none = if has_fi {
+      try_wrap_kmutual_scc_let(ctx, sym, val_term, body, span)
+    } else { #none };
+    match mutual_res {
+      #none -> {
+        is_empty_tup = match term_get(ctx.arena, val_term) { #tuple(vs) -> vs.len == 0, _ -> false };
+        if is_empty_tup {
+          match ctx.def_terms.get(def_id.raw) {
+            #notFound -> kalloc(ctx, #letBind(sym, val_term, body), span),
+            pre_term -> wrap_kindexed_let(ctx, def_id, sym, pre_term, body, span),
+          }
+        } else { kalloc(ctx, #letBind(sym, val_term, body), span) }
+      },
+      res -> res,
+    }
+  } else { kalloc(ctx, #letBind(sym, val_term, body), span) }
+}
+
+/// Lowers a loop-body `Stmt::IndexedDef` or `Decl::IndexedDef` to a kernel `TermId`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::eval_kernel_loop_indexed_def`.
+eval_kernel_loop_indexed_def(
+  ctx: KernelLowerer,
+  decl_id: DeclId | #none,
+  stmt_id: StmtId,
+  name: SymId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = match extract_indexed_stmt_parts(ctx.ast, decl_id, stmt_id) {
+  #none -> #err(#unsupportedExpr("missing indexed definition", span)),
+  (keys, value, boundaries) -> {
+    def_opt = match decl_id {
+      #none -> ctx.binder_defs.get(sym_span_key(name, span)) else #notFound -> #none,
+      did -> match resolved_decl_def(ctx.resolved, did) {
+        #none -> ctx.binder_defs.get(sym_span_key(name, span)) else #notFound -> #none,
+        d -> d,
+      },
+    };
+    match def_opt {
+      #none -> #err(#unresolvedBinding(name, span)),
+      def_id -> lower_kernel_indexed_def_term(ctx, def_id, name, keys, value, boundaries, span),
+    }
+  },
+};
+
+/// Schedules kernel-oracle lowering for a block-local `Stmt::Decl`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::enter_kernel_local_decl`.
+enter_kernel_local_decl(
+  ctx: KernelLowerer,
+  raw_decl_id: DeclId,
+  stmt_span: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) | #err(ElabError) {
+  decl_id = unwrap_annotated(ctx.ast, raw_decl_id);
+  dspan = match arena_decl_span(ctx.ast, decl_id) { #none -> stmt_span, sp -> sp };
+  match arena_decl(ctx.ast, decl_id) {
+    #none -> (ctx, items, stmt_chunks),
+    #bind(b) -> push_kbind_stmt(ctx, b.targets, b.value, dspan, items, stmt_chunks),
+    #function(f) -> {
+      klf = KernelLocalFn(decl_id:, name: f.name, params: f.params, body: f.body, span: dspan);
+      match enter_kernel_local_fn(ctx, klf) {
+        #err(e) -> #err(e),
+        #ok((c1, _, _)) -> (c1, items, stmt_chunks),
+      }
+    },
+    #expr(e) -> {
+      (c1, unit_t) = kalloc(ctx, #tuple([]), dspan);
+      chunks1 = stmt_chunks.push([#popNonTail, #enterExpr(e), #pushNonTail]);
+      items1 = items.push(#discard(unit_t, dspan));
+      (c1, items1, chunks1)
+    },
+    #push(p) -> {
+      (c1, unit_t) = kalloc(ctx, #tuple([]), dspan);
+      chunks1 = stmt_chunks.push([#popNonTail, #enterExpr(p.value), #pushNonTail]);
+      items1 = items.push(#discard(unit_t, dspan));
+      (c1, items1, chunks1)
+    },
+    #method(_) -> #err(#unsupportedExpr("block-local method declaration", dspan)),
+    #indexedDef(ix) -> enter_kernel_indexed_def(
+      ctx,
+      decl_id,
+      ix.name,
+      ix.keys,
+      ix.value,
+      ix.boundaries,
+      dspan,
+      items,
+      stmt_chunks,
+    ),
+    _ -> (ctx, items, stmt_chunks),
+  }
+}
+
+/// Schedules a kernel-oracle block-local `#bind` declaration onto [items] and [stmt_chunks].
+local push_kbind_stmt(
+  ctx: KernelLowerer,
+  targets: [BindTarget],
+  value: ExprId,
+  dspan: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) {
+  (c1, unit_t) = kalloc(ctx, #tuple([]), dspan);
+  chunks1 = stmt_chunks.push([#popNonTail, #enterExpr(value), #pushNonTail]);
+  items1 = items.push(#bind(targets, unit_t, dspan));
+  (c1, items1, chunks1)
+}
+
+/// Lowers a block-local `Stmt::IndexedDef` or `Decl::IndexedDef` inside `KernelLowerer`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::enter_kernel_indexed_def`.
+enter_kernel_indexed_def(
+  ctx: KernelLowerer,
+  decl_id: DeclId | #none,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  dspan: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) | #err(ElabError) {
+  def_opt = match decl_id {
+    #none -> ctx.binder_defs.get(sym_span_key(name, dspan)) else #notFound -> #none,
+    did -> match resolved_decl_def(ctx.resolved, did) {
+      #none -> ctx.binder_defs.get(sym_span_key(name, dspan)) else #notFound -> #none,
+      d -> d,
+    },
+  };
+  match def_opt {
+    #none -> #err(#unresolvedBinding(name, dspan)),
+    def_id -> lower_kernel_local_indexed_def(
+      ctx,
+      def_id,
+      name,
+      keys,
+      value,
+      boundaries,
+      dspan,
+      items,
+      stmt_chunks,
+    ),
+  }
+}

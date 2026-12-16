@@ -1,0 +1,97 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative control for Wave SH-STUB-5
+//! (`cost_check/derive_finish`, `where_refine/normalize_float`, `member_res`, and `error_bounds`).
+
+import check.cost_check.derive_finish.{finish_block_costs, finish_seq};
+
+import check.cost_check.derive_size.{DerivedCost, dc_const_one};
+
+import check.error_bounds.{ext_float_abs_floor, ext_float_unit_roundoff};
+
+import check.member_res.{member_res_table_get, member_res_table_insert, member_res_table_new};
+
+import check.where_refine.normalize_float.{float_finite_domain, try_apply_float_cmp};
+
+import domains.low_float.{FloatFormat};
+
+import intern.interner.{SymId};
+
+import num.int.{Int};
+
+import types.arena.{ty_arena_new, ty_float};
+
+/// IEEE-754 `f64` bit representation of `1.0`.
+local F64_ONE_BITS = 4607182418800017408;
+
+/// Extracts a small integer tag from a [Int].
+bigint_small_val(b: Int) -> int = match b.repr { #small(v) -> v, #big(_) -> 1 };
+
+/// Measured `O(n)` benchmark: folds `n` sequence cost items via `finish_seq` and `finish_block_costs`.
+bench_cost_seq_n(n: int) -> int {
+  c1 = dc_const_one();
+  items = loop i {
+    initial .acc: [DerivedCost] = [];
+    while i < n;
+    acc' = acc.push(c1);
+  }.acc;
+  seq_c = finish_seq(items, true, n);
+  blk = finish_block_costs([seq_c], n);
+  match blk.work_ub { #sum(ts) -> ts.len, #unbounded -> n }
+}
+
+/// Measured `O(n)` benchmark: performs `n` bit-exact IEEE-754 float comparison narrowings.
+bench_float_narrow_n(n: int) -> int {
+  ar0 = ty_arena_new();
+  tf = ty_float(ar0, float_finite_domain(#f64));
+  ar1 = tf.arena;
+  f64_ty = tf.id;
+  loop i {
+    initial .ar = ar1;
+    initial .hits = 0;
+    while i < n;
+    pol = i mod 2 == 0;
+    (ar_next, res) = try_apply_float_cmp(ar, f64_ty, #lt, F64_ONE_BITS, pol);
+    delta = match res { #none -> 0, _ -> 1 };
+    ar' = ar_next;
+    hits' = hits + delta;
+  }.hits
+}
+
+/// Measured `O(n)` benchmark: inserts `n` entries into `MemberResTable` and queries each once.
+bench_member_res_n(n: int) -> int {
+  ar = ty_arena_new();
+  res = #memberRecordField(field_name: SymId(raw: 1), field_ty: ar.int_ty);
+  tbl = loop i {
+    initial .t = member_res_table_new();
+    while i < n;
+    t' = member_res_table_insert(t, i, res);
+  }.t;
+  loop i {
+    initial .found = 0;
+    while i < n;
+    hit = match member_res_table_get(tbl, i) { #none -> 0, _ -> 1 };
+    found' = found + hit;
+  }.found
+}
+
+/// Measured `O(1)` fast-path benchmark: queries IEEE-754 float format roundoff and floor budgets.
+bench_error_bounds_o1(n: int) -> int {
+  fmt: FloatFormat = if n mod 2 == 0 then #f64 else #bf16;
+  u = ext_float_unit_roundoff(fmt);
+  fl = ext_float_abs_floor(fmt);
+  bigint_small_val(u.num) + bigint_small_val(fl.num)
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+bench_neg_quadratic_n(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 7;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Entry point required by workspace loader.
+main() -> int = bench_error_bounds_o1(64);

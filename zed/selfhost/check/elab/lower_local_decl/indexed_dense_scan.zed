@@ -1,21 +1,64 @@
-//! Non-escaping block-read analysis, nested-index matching, and immutable upper-bound endpoint equality
-//! backing `check.elab.lower_local_decl.indexed_dense_plan`.
+//! Non-escaping block-read analysis, nested-index matching, immutable upper-bound endpoint equality, and
+//! family `ThetaLoopPlan` / `ThetaWavefrontSpec` attachment backing
+//! `check.elab.lower_local_decl.indexed_dense_plan`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scan.rs
 
-import intern.interner.{StringInterner, SymId, interner_resolve};
+import intern.interner.{StringInterner, SymId};
 
 import resolve.lookup.{ResolvedUnit};
 
 import resolve.model.{DefId};
 
+import span.types.{Span};
+
 import syntax.ast.{AstArena, arena_expr};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.ids.{ExprId, StmtId};
 
-import zir.theta.{ThetaLoopPlan, ThetaRetentionSpec, ThetaWavefrontSpec};
+import zir.attached_plans.{builder_attach_theta_plan};
 
-import check.s4_core.util.{parse_int_lexeme};
+import zir.facts.{ZirType};
+
+import zir.theta.{
+  ThetaGenVarSpec,
+  ThetaLoopKind,
+  ThetaLoopPlan,
+  ThetaRetentionSpec,
+  ThetaStepCountSpec,
+  ThetaStopSpec,
+  ThetaWavefrontSpec,
+  theta_key_only_split_default,
+};
+
+import zir.theta_hash.{theta_plan_new, theta_plan_with_wavefront};
+
+import zir.theta_validate.{validate_theta_plan};
+
+import check.elab.block_elab.{block_exposed_field_syms};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_local_decl.indexed_dense_scan_walk.{
+  ScanWorkResult,
+  expr_mentions_def_walk,
+  is_single_def_name,
+  match_def_nested_index_walk,
+  push_stmt_scan_exprs,
+  reverse_expr_ids,
+  scan_exprs_for_reads,
+  stmt_defines_def,
+  stmt_defines_family_name,
+};
+
+import check.gen.boundary_expr.{extract_const_i64};
+
+import check.s4_core.ast_walk.{resolved_expr_res};
+
+import check.s4_core.util.{get_int_or};
+
+/// Fixed ring size (`2` rows) for lag-1 2D ping-pong families (`W6`).
+local RING2_RETENTION_FRAMES = 2;
 
 /// Loop-invariant upper-bound endpoint specification for one bounded family axis.
 ///
@@ -24,20 +67,11 @@ import check.s4_core.util.{parse_int_lexeme};
 /// - [#defHi]: Immutable local/parameter `DefId` plus constant integer offset.
 type HiSpec = #constHi(int) | #defHi(DefId, int);
 
-/// Extracts a compile-time integer constant from [eid] when [eid] is an integer literal or negated literal.
-local scan_const_i64(ast: AstArena, interner: StringInterner, eid: ExprId) -> int | #none = match arena_expr(
-  ast,
-  eid,
-) {
-  #int(lit) -> match interner_resolve(interner, lit) { #none -> #none, s -> parse_int_lexeme(s, false) },
-  #unary(u) -> match u.op {
-    #neg -> match arena_expr(ast, u.operand) {
-      #int(lit) -> match interner_resolve(interner, lit) { #none -> #none, s -> parse_int_lexeme(s, true) },
-      _ -> #none,
-    },
-    _ -> #none,
-  },
-  _ -> #none,
+/// Returns `true` when [a] and [b] represent the exact same upper-bound endpoint.
+hi_spec_eq(a: HiSpec, b: HiSpec) -> bool = match (a, b) {
+  (#constHi(x), #constHi(y)) -> x == y,
+  (#defHi(d1, o1), #defHi(d2, o2)) -> d1.raw == d2.raw && o1 == o2,
+  _ -> false,
 };
 
 /// Tests whether [expr] statically equals [spec] (same constant or same immutable `DefId` plus offset).
@@ -48,34 +82,70 @@ expr_matches_hi(
   expr: ExprId,
   spec: HiSpec,
 ) -> bool = match spec {
-  #constHi(c) -> match scan_const_i64(ast, interner, expr) { #none -> false, v -> v == c },
-  #defHi(def, offset) -> if offset == 0 {
+  #constHi(c) -> match extract_const_i64(ast, interner, expr) { #none -> false, v -> v == c },
+  #defHi(def, offset) -> if offset == 0 { is_single_def_name(ast, resolved, expr, def) } else {
     match arena_expr(ast, expr) {
-      #name(_) -> match resolved.tables.expr_res.get(expr) { #resSingle(d) -> d.raw == def.raw, _ -> false },
-      _ -> false,
-    }
-  } else {
-    match arena_expr(ast, expr) {
-      #binary(bin) -> {
-        lhs_ok = match arena_expr(ast, bin.lhs) {
-          #name(_) -> match resolved.tables.expr_res.get(bin.lhs) {
-            #resSingle(d) -> d.raw == def.raw,
-            _ -> false,
-          },
+      #binary(bin) -> if !is_single_def_name(ast, resolved, bin.lhs, def) { false } else {
+        match (bin.op, extract_const_i64(ast, interner, bin.rhs)) {
+          (#add, #none) -> false,
+          (#add, k) -> k == offset,
+          (#sub, #none) -> false,
+          (#sub, k) -> 0 - k == offset,
           _ -> false,
-        };
-        if !lhs_ok { false } else {
-          match (bin.op, scan_const_i64(ast, interner, bin.rhs)) {
-            (#add, k) -> k == offset,
-            (#sub, k) -> 0 - k == offset,
-            _ -> false,
-          }
         }
       },
       _ -> false,
     }
   },
 };
+
+/// Scans [block_expr] after [def_id]'s defining statement, returning all full [dims]-indexed reads if
+/// [def_id] never escapes and has no later piecewise piece.
+scan_block_family_reads(
+  ctx: ZirLowerer,
+  block_expr: ExprId,
+  def_id: DefId,
+  name: SymId,
+  dims: int,
+) -> [[ExprId]] | #none {
+  exposed = block_exposed_field_syms(ctx.typed, block_expr);
+  if sym_list_contains(exposed, name) { #none } else {
+    match arena_expr(ctx.ast, block_expr) {
+      #block(blk) -> {
+        def_pos = find_def_stmt_pos(ctx, blk.stmts, def_id);
+        if def_pos < 0 { #none } else {
+          collected = collect_post_def_work(ctx, blk.stmts, def_pos + 1, def_id, name, blk.tail);
+          if !collected.ok { #none } else { scan_exprs_for_reads(ctx, def_id, name, dims, collected.work) }
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Returns `true` iff every reference to [def_id] inside [root] is a full [dims]-indexed read.
+all_expr_refs_full_index(ctx: ZirLowerer, def_id: DefId, name: SymId, dims: int, root: ExprId) -> bool {
+  scan_exprs_for_reads(ctx, def_id, name, dims, [root]) is not #none
+}
+
+/// Collects all full [dims]-indexed reads of [def_id] inside [root] (`#none` on any non-index use).
+collect_def_index_reads(ctx: ZirLowerer, def_id: DefId, dims: int, root: ExprId) -> [[ExprId]] | #none {
+  name = if def_id.raw >= 0 && def_id.raw < ctx.resolved.defs.len {
+    match ctx.resolved.defs[def_id.raw] { #outOfBounds -> SymId(raw: 0), info -> info.name }
+  } else { SymId(raw: 0) };
+  scan_exprs_for_reads(ctx, def_id, name, dims, [root])
+}
+
+/// Returns `true` if [root] contains any reference resolving to [def_id].
+expr_mentions_def(ctx: ZirLowerer, def_id: DefId, root: ExprId) -> bool = expr_mentions_def_walk(
+  ctx,
+  def_id,
+  root,
+);
+
+/// Matches a [dims]-level nested `#index` whose base resolves to [def_id].
+match_def_nested_index(ctx: ZirLowerer, eid: ExprId, def_id: DefId, dims: int) -> [ExprId]
+  | #none = match_def_nested_index_walk(ctx, eid, def_id, dims);
 
 /// Unwraps nested `#index` expressions `[base][k0][k1]...` into `(base_expr, [k0, k1, ...])`.
 unwrap_nested_index(ast: AstArena, eid: ExprId) -> (ExprId, [ExprId]) {
@@ -89,19 +159,13 @@ unwrap_nested_index(ast: AstArena, eid: ExprId) -> (ExprId, [ExprId]) {
       _ -> (cur, rev_idxs, false),
     };
   };
-  idxs = loop i {
-    initial .out: [ExprId] = [];
-    while i < st.rev_idxs.len;
-    k = st.rev_idxs.len - 1 - i;
-    out' = match st.rev_idxs[k] { #outOfBounds -> out, e -> out.push(e) };
-  }.out;
-  (st.cur, idxs)
+  (st.cur, reverse_expr_ids(st.rev_idxs))
 }
 
 /// Checks whether [expr] references [target] directly as a name or resolution match.
 expr_is_def_ref(ast: AstArena, resolved: ResolvedUnit, expr: ExprId, target: DefId, name: SymId) -> bool {
   match arena_expr(ast, expr) {
-    #name(sym) -> match resolved.tables.expr_res.get(expr) {
+    #name(sym) -> match resolved_expr_res(resolved, expr) {
       #resSingle(d) -> d.raw == target.raw,
       _ -> sym.raw == name.raw,
     },
@@ -117,10 +181,126 @@ build_family_wavefront_spec(normal: [int], dep_vecs: [[int]]) -> ThetaWavefrontS
 
 /// Builds a canonical `ThetaLoopPlan` retention tag for dense (`#inPlaceZero`) or `FixedRing(2)` families.
 family_retention_spec(use_ring2: bool) -> ThetaRetentionSpec = if use_ring2 then #fixedRing(
-  2,
+  RING2_RETENTION_FRAMES,
 ) else #inPlaceZero;
 
 /// Attaches [wf] onto an existing [plan] for a lowered indexed family (`W5`).
 attach_wavefront_to_plan(plan: ThetaLoopPlan, wf: ThetaWavefrontSpec) -> ThetaLoopPlan = plan with {
   wavefront = #some(wf),
 };
+
+/// Attaches a validated [ThetaLoopPlan] (carrying optional certified [wavefront] and [retention]) to
+/// `ctx.builder`.
+attach_family_theta_plan(
+  ctx: ZirLowerer,
+  name: SymId,
+  state_ty: ZirType,
+  retention: ThetaRetentionSpec,
+  outer_max_lag: int,
+  exact_outer_len: int | #none,
+  wavefront: ThetaWavefrontSpec | #none,
+  span: Span,
+) -> ZirLowerer {
+  has_deps = match wavefront { #none -> false, wf -> wf.dependence_vectors.len > 0 };
+  kind: ThetaLoopKind = if has_deps || outer_max_lag >= 1 then #genLoop else #forParallelFam;
+  step_count: ThetaStepCountSpec = match exact_outer_len {
+    #none -> #presburgerSymbolic(0, true),
+    n -> #exactConst(n),
+  };
+  gv = ThetaGenVarSpec(
+    slot: 0,
+    ty: state_ty,
+    local_var: false,
+    carry_forward: false,
+    max_lookback: outer_max_lag,
+    retention:,
+    may_carry_skipped_sentinel: false,
+    debug_name: #some(name),
+  );
+  stops = [
+    ThetaStopSpec(kind: #whileBefore, is_presburger: true, can_bubble_atom: false, reads_primed: false),
+  ];
+  base_plan = theta_plan_new(
+    kind,
+    [gv],
+    [],
+    stops,
+    [],
+    step_count,
+    #none,
+    theta_key_only_split_default(),
+    true,
+    #some(name),
+    span,
+    ctx.interner,
+  );
+  plan = match wavefront { #none -> base_plan, wf -> theta_plan_with_wavefront(base_plan, wf, ctx.interner) };
+  match validate_theta_plan(plan) {
+    #ok -> ctx with { builder = builder_attach_theta_plan(ctx.builder, plan) },
+    #err(_) -> ctx,
+  }
+}
+
+/// Attaches the certified wavefront [ThetaLoopPlan] on the fallback `Map` path when a 2D+ family carries a
+/// certified hyperplane schedule (`W5`).
+attach_fallback_wavefront_plan(
+  ctx: ZirLowerer,
+  name: SymId,
+  map_ty: ZirType,
+  wavefront: ThetaWavefrontSpec,
+  span: Span,
+) -> ZirLowerer {
+  outer_lag = max_axis0_lag_from_wavefront(wavefront);
+  attach_family_theta_plan(ctx, name, map_ty, #fullHistory, outer_lag, #none, wavefront, span)
+}
+
+/// Returns the maximum positive outer-axis lag across [wf]'s dependence vectors (`0` when none).
+max_axis0_lag_from_wavefront(wf: ThetaWavefrontSpec) -> int = loop i {
+  initial .best = 0;
+  while i < wf.dependence_vectors.len;
+  d0 = match wf.dependence_vectors[i] { #outOfBounds -> 0, v -> get_int_or(v, 0, 0) };
+  best' = if d0 > best then d0 else best;
+}.best;
+
+/// Returns `true` when [syms] contains [target].
+local sym_list_contains(syms: [SymId], target: SymId) -> bool = loop i {
+  initial .hit = false;
+  while i < syms.len && !hit;
+  hit' = match syms[i] { #outOfBounds -> false, s -> s.raw == target.raw };
+}.hit;
+
+/// Finds the statement index in [stmts] defining [def_id], or `-1` when absent.
+local find_def_stmt_pos(ctx: ZirLowerer, stmts: [StmtId], def_id: DefId) -> int = loop i {
+  initial .pos = -1;
+  while i < stmts.len && pos < 0;
+  sid = stmts[i] else #outOfBounds -> -1;
+  pos' = if stmt_defines_def(ctx, sid, def_id) then i else -1;
+}.pos;
+
+/// Collects worklist expressions from `stmts[start..]` and optional [tail], rejecting later piecewise pieces.
+local collect_post_def_work(
+  ctx: ZirLowerer,
+  stmts: [StmtId],
+  start: int,
+  def_id: DefId,
+  name: SymId,
+  tail: ExprId | #none,
+) -> ScanWorkResult {
+  st = loop {
+    initial .cur = start;
+    initial .work: [ExprId] = [];
+    initial .ok = true;
+    while cur < stmts.len && ok;
+    sid = stmts[cur] else #outOfBounds -> -1;
+    if stmt_defines_family_name(ctx.ast, sid, name) {
+      ok' = false;
+    } else {
+      res = push_stmt_scan_exprs(ctx, def_id, sid, work);
+      ok' = res.ok;
+      work' = res.work;
+    };
+    cur' = cur + 1;
+  };
+  w_final = match tail { #none -> st.work, t -> st.work.push(t) };
+  ScanWorkResult(ok: st.ok, work: w_final)
+}

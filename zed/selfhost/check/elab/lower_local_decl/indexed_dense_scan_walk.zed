@@ -1,0 +1,299 @@
+//! Statement/expression child walkers and non-escaping read scanners backing
+//! `check.elab.lower_local_decl.indexed_dense_scan`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_scan.rs
+
+import intern.interner.{SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_stmt_span};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, RecordField};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import check.elab.{unwrap_annotated};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.reach_walk.{push_indexed_def_exprs};
+
+import check.gen.boundary_expr.{push_expr_children};
+
+import check.s4_core.ast_walk.{resolved_decl_def, resolved_expr_res};
+
+import check.s4_core.util.{sym_span_key};
+
+/// Result of collecting or scanning worklist expressions.
+struct ScanWorkResult { ok: bool, work: [ExprId] }
+
+/// Returns `true` when [expr] is a `#name` expression resolving uniquely to [def].
+is_single_def_name(ast: AstArena, resolved: ResolvedUnit, expr: ExprId, def: DefId) -> bool {
+  match arena_expr(ast, expr) {
+    #name(_) -> match resolved_expr_res(resolved, expr) { #resSingle(d) -> d.raw == def.raw, _ -> false },
+    _ -> false,
+  }
+}
+
+/// Reverses an `ExprId` slice.
+reverse_expr_ids(rev: [ExprId]) -> [ExprId] = loop i {
+  initial .out: [ExprId] = [];
+  while i < rev.len;
+  k = rev.len - 1 - i;
+  out' = match rev[k] { #outOfBounds -> out, e -> out.push(e) };
+}.out;
+
+/// Appends all expression handles in [es] onto [stack].
+push_expr_id_slice(es: [ExprId], stack: [ExprId]) -> [ExprId] = loop i {
+  initial .acc = stack;
+  while i < es.len;
+  acc' = match es[i] { #outOfBounds -> acc, e -> acc.push(e) };
+}.acc;
+
+/// Returns `true` if [root] contains any reference resolving to [def_id].
+expr_mentions_def_walk(ctx: ZirLowerer, def_id: DefId, root: ExprId) -> bool = loop {
+  initial work: [ExprId] = [root];
+  initial .found = false;
+  while work.len > 0 && !found;
+  (rest, eid) = work.pop() else #empty -> ([], -1);
+  match arena_expr(ctx.ast, eid) {
+    #none -> {
+      work' = rest;
+    },
+    expr -> if is_single_def_name(ctx.ast, ctx.resolved, eid, def_id) {
+      found' = true;
+      work' = [];
+    } else {
+      work' = push_all_expr_kids(ctx.ast, expr, rest);
+    },
+  };
+}.found;
+
+/// Matches a [dims]-level nested `#index` whose base resolves to [def_id].
+match_def_nested_index_walk(ctx: ZirLowerer, eid: ExprId, def_id: DefId, dims: int) -> [ExprId] | #none {
+  st = loop k {
+    initial .cur = eid;
+    initial .rev: [ExprId] = [];
+    initial .ok = true;
+    while k < dims && ok;
+    match arena_expr(ctx.ast, cur) {
+      #index(ix) -> {
+        rev' = rev.push(ix.index);
+        cur' = ix.receiver;
+      },
+      _ -> {
+        ok' = false;
+      },
+    };
+  };
+  if !st.ok || !is_single_def_name(ctx.ast, ctx.resolved, st.cur, def_id) { #none } else {
+    reverse_expr_ids(st.rev)
+  }
+}
+
+/// Checks whether statement [sid] defines [def_id].
+stmt_defines_def(ctx: ZirLowerer, sid: StmtId, def_id: DefId) -> bool {
+  sp = match arena_stmt_span(ctx.ast, sid) { #none -> span_synthetic(), s -> s };
+  match arena_stmt(ctx.ast, sid) {
+    #indexedDef(idx) -> match ctx.binder_defs.get(sym_span_key(idx.name, sp)) {
+      #notFound -> false,
+      d -> d.raw == def_id.raw,
+    },
+    #decl(raw) -> {
+      did = unwrap_annotated(ctx.ast, raw);
+      match resolved_decl_def(ctx.resolved, did) { #none -> false, d -> d.raw == def_id.raw }
+    },
+    _ -> false,
+  }
+}
+
+/// Checks whether statement [sid] declares an indexed family named [name].
+stmt_defines_family_name(ast: AstArena, sid: StmtId, name: SymId) -> bool = match arena_stmt(ast, sid) {
+  #indexedDef(idx) -> idx.name.raw == name.raw,
+  #decl(raw) -> {
+    did = unwrap_annotated(ast, raw);
+    match arena_decl(ast, did) { #indexedDef(idx) -> idx.name.raw == name.raw, _ -> false }
+  },
+  _ -> false,
+};
+
+/// Worklist scan verifying every use of [def_id] is a full [dims]-indexed read, returning all index tuples.
+scan_exprs_for_reads(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  dims: int,
+  init_work: [ExprId],
+) -> [[ExprId]] | #none {
+  st = loop {
+    initial work = init_work;
+    initial .reads: [[ExprId]] = [];
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (rest, eid) = work.pop() else #empty -> ([], -1);
+    match arena_expr(ctx.ast, eid) {
+      #none -> {
+        work' = rest;
+      },
+      expr -> match match_def_nested_index_walk(ctx, eid, def_id, dims) {
+        #none -> {
+          step = scan_non_index_expr(ctx, def_id, name, eid, expr, rest);
+          ok' = step.ok;
+          work' = step.work;
+        },
+        idxs -> {
+          reads' = reads.push(idxs);
+          work' = push_expr_id_slice(idxs, rest);
+        },
+      },
+    };
+  };
+  if st.ok then st.reads else #none
+}
+
+/// Pushes child expressions of statement [sid] for non-escaping read scanning, rejecting nested function
+/// captures of [def_id].
+push_stmt_scan_exprs(ctx: ZirLowerer, def_id: DefId, sid: StmtId, work: [ExprId]) -> ScanWorkResult {
+  match arena_stmt(ctx.ast, sid) {
+    #decl(raw) -> {
+      did = unwrap_annotated(ctx.ast, raw);
+      match arena_decl(ctx.ast, did) {
+        #function(f) -> ScanWorkResult(ok: !expr_mentions_def_walk(ctx, def_id, f.body), work:),
+        _ -> ScanWorkResult(ok: true, work: push_single_stmt_kids(ctx.ast, sid, work)),
+      }
+    },
+    _ -> ScanWorkResult(ok: true, work: push_single_stmt_kids(ctx.ast, sid, work)),
+  }
+}
+
+/// Processes one non-index expression during [scan_exprs_for_reads].
+local scan_non_index_expr(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  eid: ExprId,
+  expr: Expr,
+  rest: [ExprId],
+) -> ScanWorkResult = match expr {
+  #name(_) -> if is_single_def_name(ctx.ast, ctx.resolved, eid, def_id) {
+    ScanWorkResult(ok: false, work: rest)
+  } else { ScanWorkResult(ok: true, work: rest) },
+  #lambda(lam) -> ScanWorkResult(ok: !expr_mentions_def_walk(ctx, def_id, lam.body), work: rest),
+  #record(fs) -> scan_record_fields_work(fs, name, rest),
+  #call(c) -> scan_call_args_work(c.args, name, rest.push(c.callee)),
+  #methodCall(mc) -> scan_call_args_work(mc.args, name, rest.push(mc.receiver)),
+  #mutMethodCall(mc) -> scan_call_args_work(mc.args, name, rest.push(mc.receiver)),
+  #withFacet(wf) -> scan_call_args_work(wf.args, name, rest.push(wf.base)),
+  #block(blk) -> {
+    w0 = match blk.tail { #none -> rest, t -> rest.push(t) };
+    r = loop i {
+      initial .acc = w0;
+      initial .ok = true;
+      while i < blk.stmts.len && ok;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      step = push_stmt_scan_exprs(ctx, def_id, sid, acc);
+      ok' = step.ok;
+      acc' = step.work;
+    };
+    ScanWorkResult(ok: r.ok, work: r.acc)
+  },
+  _ -> ScanWorkResult(ok: true, work: push_all_expr_kids(ctx.ast, expr, rest)),
+};
+
+/// Scans record fields, rejecting punned fields matching [name].
+local scan_record_fields_work(fs: [RecordField], name: SymId, rest: [ExprId]) -> ScanWorkResult {
+  st = loop i {
+    initial .acc = rest;
+    initial .ok = true;
+    while i < fs.len && ok;
+    match fs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> match f.value {
+        #none -> if f.name.raw == name.raw {
+          ok' = false;
+        },
+        v -> {
+          acc' = acc.push(v);
+        },
+      },
+    };
+  };
+  ScanWorkResult(ok: st.ok, work: st.acc)
+}
+
+/// Scans call arguments, rejecting punned arguments whose label matches [name].
+local scan_call_args_work(args: [CallArg], name: SymId, rest: [ExprId]) -> ScanWorkResult {
+  st = loop i {
+    initial .acc = rest;
+    initial .ok = true;
+    while i < args.len && ok;
+    match args[i] {
+      #outOfBounds -> {
+        break;
+      },
+      a -> match a.value {
+        #none -> if match a.label { #none -> false, lbl -> lbl.raw == name.raw } {
+          ok' = false;
+        },
+        v -> {
+          acc' = acc.push(v);
+        },
+      },
+    };
+  };
+  ScanWorkResult(ok: st.ok, work: st.acc)
+}
+
+/// Appends every child expression of [expr] onto [stack].
+local push_all_expr_kids(ast: AstArena, expr: Expr, stack: [ExprId]) -> [ExprId] = match expr {
+  #loop(lp) -> stack.push(lp.body),
+  #lambda(lam) -> stack.push(lam.body),
+  #annotated(an) -> stack.push(an.expr),
+  #without(wo) -> stack.push(wo.base),
+  #parBool(pb) -> push_expr_id_slice(pb.operands, stack),
+  #display(disp) -> match disp { #set(ops) -> push_expr_id_slice(ops, stack), _ -> stack },
+  #block(blk) -> {
+    s0 = match blk.tail { #none -> stack, t -> stack.push(t) };
+    loop i {
+      initial .acc = s0;
+      while i < blk.stmts.len;
+      sid = blk.stmts[i] else #outOfBounds -> -1;
+      acc' = push_single_stmt_kids(ast, sid, acc);
+    }.acc
+  },
+  _ -> push_expr_children(ast, expr, stack),
+};
+
+/// Appends every child expression of statement [sid] onto [stack].
+local push_single_stmt_kids(ast: AstArena, sid: StmtId, stack: [ExprId]) -> [ExprId] = match arena_stmt(
+  ast,
+  sid,
+) {
+  #emit(e) -> stack.push(e.value),
+  #bind(b) -> stack.push(b.value),
+  #while(v) -> stack.push(v),
+  #until(v) -> stack.push(v),
+  #expr(v) -> stack.push(v),
+  #initial(init) -> stack.push(init.value),
+  #push(p) -> push_expr_id_slice(p.target.keys, stack.push(p.value)),
+  #return(es) -> push_expr_id_slice(es, stack),
+  #indexedDef(idx) -> push_indexed_def_exprs(idx.keys, idx.value, idx.boundaries, stack),
+  #decl(raw) -> match arena_decl(ast, unwrap_annotated(ast, raw)) {
+    #bind(b) -> stack.push(b.value),
+    #expr(v) -> stack.push(v),
+    #push(p) -> stack.push(p.value),
+    #function(f) -> stack.push(f.body),
+    #indexedDef(idx) -> push_indexed_def_exprs(idx.keys, idx.value, idx.boundaries, stack),
+    _ -> stack,
+  },
+  _ -> stack,
+};

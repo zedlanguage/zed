@@ -1,98 +1,157 @@
-//! Tarjan SCC partitioning and lifted ZIR function allocation for mutually recursive block-local functions.
+//! Closure-converted ZIR lifting, Tarjan SCC partitioning, and overload-alias handling for capturing self-
+//! and mutually-recursive block-local functions.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs
 
-import ds.graph.{DiGraphBuilder, digraph_builder_add_edge, digraph_builder_build, digraph_builder_with_nodes};
-
-import ds.id.{NodeId, node_id};
-
-import ds.scc.{tarjan_scc};
-
-import intern.interner.{sym_id};
+import intern.interner.{SymId, sym_id};
 
 import resolve.model.{DefId};
 
-import span.types.{Span};
+import span.types.{Span, span_synthetic};
 
 import syntax.ast.{AstArena, arena_decl};
 
-import syntax.ast.ids.{DeclId};
+import syntax.ast.expr_ops.{Param};
 
-import zir.builder.{ParamSpec, builder_begin_function};
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena.{ty_arena_get};
+
+import types.arena_node.{TypeId};
+
+import zir.builder.{
+  ParamSpec,
+  builder_add_function,
+  builder_begin_function,
+  param_spec_named,
+  param_spec_new,
+};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
 
 import zir.ir_ids.{FuncId, RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer};
+import check.elab.{ElabError};
+
+import check.elab.lower_expr.{lower_expr_iter};
+
+import check.elab.lower_expr_step.{
+  LowerStep,
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_def_fact_ro,
+  zir_emit_apply,
+  zir_emit_lambda,
+  zir_set_region_results,
+};
+
+import check.elab.lower_local_decl.mutual_zir_caps.{
+  collect_shared_outer_captures,
+  gather_outer_capture_vals,
+  value_edge_fact,
+};
+
+import check.elab.lower_local_decl.mutual_zir_collect.{
+  CapturingRecMember,
+  collect_capturing_rec_group,
+  compute_local_fn_sccs_impl,
+  lower_zir_overload_alias,
+};
 
 import check.elab.lower_local_decl.order.{LocalFnEntry};
 
-import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+import check.elab.lower_ty.{lower_type_to_edge_fact};
 
-import check.s4_core.util.{get_int_or};
+import check.s4_core.typed_unit.{typed_def_type};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{SavedLambdaEnv};
+
+/// Allocated private ZIR helper function backing one member of a capturing recursive SCC.
+///
+/// ## Fields
+/// - [def_id]: Member definition id.
+/// - [name]: Surface function symbol.
+/// - [params]: Formal parameters.
+/// - [body]: Body expression handle.
+/// - [span]: Declaration span.
+/// - [fid]: Allocated lifted ZIR `FuncId`.
+/// - [body_rid]: Function body `RegionId`.
+/// - [param_vids]: Parameter + capture `ValueId`s in [body_rid].
+/// - [param_facts]: Lowered `EdgeFact`s for formal parameters.
+/// - [ret_fact]: Lowered return `EdgeFact`.
+/// - [fn_fact]: Function value `EdgeFact`.
+struct AllocatedRecMember {
+  def_id: DefId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  fid: FuncId,
+  body_rid: RegionId,
+  param_vids: [ValueId],
+  param_facts: [EdgeFact],
+  ret_fact: EdgeFact,
+  fn_fact: EdgeFact,
+}
 
 /// Computes dependency-first Tarjan SCCs over a slice of block-local functions [fns] in `O(V + E)` time.
 ///
 /// Mirrors `compute_local_fn_sccs` in `mutual_zir.rs`.
+compute_local_fn_sccs(ctx: ZirLowerer, fns: [LocalFnEntry]) -> [[int]] = compute_local_fn_sccs_impl(ctx, fns);
+
+/// Collects a capturing mutual local-function group sitting at the top of [work] starting from [first].
 ///
-/// ## Params
-/// - [ctx]: Active `ZirLowerer`.
-/// - [fns]: Block-local function declarations.
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs::collect_capturing_rec_group`.
+collect_capturing_rec_group_zir(
+  ctx: ZirLowerer,
+  local_fn_defs: Set(int),
+  first: CapturingRecMember,
+  work: [LowerStep],
+) -> [CapturingRecMember] | #none = collect_capturing_rec_group(ctx, local_fn_defs, first, work);
+
+/// Handles an un-selected overload or overload-alias `#name` inside [ZirLowerer].
 ///
-/// ## Returns
-/// Topological list of SCCs, each containing indices into [fns].
-compute_local_fn_sccs(ctx: ZirLowerer, fns: [LocalFnEntry]) -> [[int]] {
-  n = fns.len;
-  if n == 0 { [] } else {
-    idx_by_def = loop i {
-      initial .m: Map(int, int) = Map();
-      while i < n;
-      m' = match fns[i] { #outOfBounds -> m, e -> m.set(e.def_id.raw, i) };
-    }.m;
-    gb = loop i {
-      initial .b = digraph_builder_with_nodes(n);
-      while i < n;
-      b' = add_local_fn_edges(ctx, fns, i, idx_by_def, b);
-    }.b;
-    g = digraph_builder_build(gb);
-    scc_res = tarjan_scc(g);
-    loop c {
-      initial .out: [[int]] = [];
-      while c < scc_res.components.len;
-      comp: [NodeId] = scc_res.components[c] else #outOfBounds -> [];
-      row = loop j {
-        initial .r: [int] = [];
-        while j < comp.len;
-        nd = comp[j] else #outOfBounds -> node_id(0);
-        r' = r.push(nd.raw);
-      }.r;
-      out' = out.push(row);
-    }.out
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs::lower_zir_overload_alias`.
+handle_zir_overload_alias(ctx: ZirLowerer, span: Span, work: [LowerStep], vals: [ValueId]) -> #ok(
+  (ZirLowerer, [ValueId], DefId),
+)
+  | #err(ElabError) = lower_zir_overload_alias(ctx, span, work, vals);
+
+/// Lowers a capturing self-recursive (`len == 1`) or mutually-recursive (`len >= 2`) local-function SCC via
+/// closure-converted private ZIR helper functions and wrapper `Lambda` closures (zero RC cycles).
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs::lower_capturing_rec_zir_scc`.
+lower_capturing_rec_zir_scc(ctx: ZirLowerer, members: [CapturingRecMember]) -> #ok(ZirLowerer)
+  | #err(ElabError) {
+  scc_defs = loop i {
+    initial .s: Set(int) = Set();
+    while i < members.len;
+    s' = match members[i] { #outOfBounds -> s, m -> s.insert(m.def_id.raw) };
+  }.s;
+  (c1, cap_this, cap_defs) = collect_shared_outer_captures(ctx, members, scc_defs);
+  (outer_cap_vids, cap_facts, active_cap_defs) = gather_outer_capture_vals(c1, cap_this, cap_defs);
+  (c2, allocs) = allocate_all_rec_helpers(c1, members, cap_facts, active_cap_defs, cap_this);
+  match lower_all_rec_helper_bodies(c2, allocs, cap_this, active_cap_defs) {
+    #err(e) -> #err(e),
+    #ok(c3) -> {
+      c4 = loop i {
+        initial .c = c3;
+        while i < allocs.len;
+        c' = match allocs[i] {
+          #outOfBounds -> c,
+          m -> {
+            (ca, outer_lam) = emit_rec_wrapper_lambda(c, c.cur_region, m, outer_cap_vids, cap_facts, m.span);
+            zir_bind_def(ca, m.def_id, m.name, outer_lam)
+          },
+        };
+      }.c;
+      #ok(c4)
+    },
   }
 }
-
-/// Adds directed call edges `i -> callee_idx` for local function `fns[i]`.
-local add_local_fn_edges(
-  ctx: ZirLowerer,
-  fns: [LocalFnEntry],
-  i: int,
-  idx_by_def: Map(int, int),
-  gb: DiGraphBuilder,
-) -> DiGraphBuilder = match fns[i] {
-  #outOfBounds -> gb,
-  entry -> match arena_decl(ctx.ast, entry.decl_id) {
-    #function(f) -> {
-      refs = visit_expr_def_refs(ctx.ast, ctx.resolved, ctx.typed, f.body);
-      loop j {
-        initial .b = gb;
-        while j < refs.len;
-        d = refs[j] else #outOfBounds -> DefId(raw: -1);
-        dst = idx_by_def.get(d.raw) else #notFound -> -1;
-        b' = if dst >= 0 then digraph_builder_add_edge(b, node_id(i), node_id(dst)) else b;
-      }.b
-    },
-    _ -> gb,
-  },
-};
 
 /// Allocates a top-level lifted ZIR function for a block-local function declaration.
 ///
@@ -115,4 +174,288 @@ scc_is_recursive(ast: AstArena, fns: [LocalFnEntry], comp: [int]) -> bool {
   _ = ast;
   _ = fns;
   comp.len > 1 || get_int_or(comp, 0, -1) >= 0
+}
+
+/// Allocates private lifted ZIR helper functions for every member in [members].
+local allocate_all_rec_helpers(
+  ctx: ZirLowerer,
+  members: [CapturingRecMember],
+  cap_facts: [EdgeFact],
+  cap_defs: [DefId],
+  cap_this: bool,
+) -> (ZirLowerer, [AllocatedRecMember]) {
+  st = loop i {
+    initial .c = ctx;
+    initial .out: [AllocatedRecMember] = [];
+    while i < members.len;
+    match members[i] {
+      #outOfBounds -> {
+        break;
+      },
+      m -> {
+        (c1, alloc) = allocate_rec_helper_fn(c, m, cap_facts, cap_defs, cap_this);
+        c' = c1;
+        out' = out.push(alloc);
+      },
+    };
+  };
+  (st.c, st.out)
+}
+
+/// Allocates one private ZIR helper function for capturing recursive member [m].
+local allocate_rec_helper_fn(
+  ctx: ZirLowerer,
+  m: CapturingRecMember,
+  cap_facts: [EdgeFact],
+  cap_defs: [DefId],
+  cap_this: bool,
+) -> (ZirLowerer, AllocatedRecMember) {
+  empty_tys: [TypeId] = [];
+  (fn_param_tys, ret_ty) = match typed_def_type(ctx.typed, m.def_id) {
+    #none -> (empty_tys, ctx.typed.arena.any),
+    tid -> match ty_arena_get(ctx.typed.arena, tid) {
+      #fnTy(ps, ret) -> (ps, ret),
+      _ -> (empty_tys, ctx.typed.arena.any),
+    },
+  };
+  def_p = Param(name: sym_id(0), ty: #none, default: #none, span: span_synthetic());
+  p_st = loop i {
+    initial .specs: [ParamSpec] = [];
+    initial .pfacts: [EdgeFact] = [];
+    while i < m.params.len;
+    p = m.params[i] else #outOfBounds -> def_p;
+    pty: TypeId = fn_param_tys[i] else #outOfBounds -> ctx.typed.arena.any;
+    pf = lower_type_to_edge_fact(ctx.typed.arena, pty);
+    specs' = specs.push(param_spec_named(p.name, pf));
+    pfacts' = pfacts.push(pf);
+  };
+  cap_offset = if cap_this then 1 else 0;
+  specs1 = if cap_this {
+    match cap_facts[0] { #outOfBounds -> p_st.specs, tf -> p_st.specs.push(param_spec_new(tf)) }
+  } else { p_st.specs };
+  specs2 = loop j {
+    initial .sp = specs1;
+    while j < cap_defs.len;
+    d = cap_defs[j] else #outOfBounds -> DefId(raw: -1);
+    cf = cap_facts[j + cap_offset] else #outOfBounds -> edge_fact_unknown();
+    nm_opt: #none | #some(SymId) = if d.raw >= 0 && d.raw < ctx.resolved.defs.len {
+      match ctx.resolved.defs[d.raw] { #outOfBounds -> #none, info -> #some(info.name) }
+    } else { #none };
+    sp' = sp.push(ParamSpec(name: nm_opt, fact: cf));
+  }.sp;
+  ret_fact = lower_type_to_edge_fact(ctx.typed.arena, ret_ty);
+  fn_fact = zir_def_fact_ro(ctx, m.def_id);
+  (c1, body_rid, param_vids) = zir_create_region(ctx, #function, specs2);
+  (c2, fid) = match builder_add_function(c1.builder, m.name, body_rid, false, m.span) {
+    #err(ze) -> (c1 with { err = #zir(ze) }, 0),
+    (b1, f) -> (c1 with { builder = b1 }, f),
+  };
+  alloc = AllocatedRecMember(
+    def_id: m.def_id,
+    name: m.name,
+    params: m.params,
+    body: m.body,
+    span: m.span,
+    fid:,
+    body_rid:,
+    param_vids:,
+    param_facts: p_st.pfacts,
+    ret_fact:,
+    fn_fact:,
+  );
+  (c2, alloc)
+}
+
+/// Lowers every allocated helper body in [allocs].
+local lower_all_rec_helper_bodies(
+  ctx: ZirLowerer,
+  allocs: [AllocatedRecMember],
+  cap_this: bool,
+  cap_defs: [DefId],
+) -> #ok(ZirLowerer) | #err(ElabError) {
+  st = loop i {
+    initial .c = ctx;
+    initial .err: ElabError | #none = #none;
+    while i < allocs.len && err is #none;
+    match allocs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      m -> match lower_rec_helper_body(c, allocs, m, cap_this, cap_defs) {
+        #err(e) -> {
+          err' = e;
+        },
+        #ok(c1) -> {
+          c' = c1;
+        },
+      },
+    };
+  };
+  match st.err { #none -> #ok(st.c), e -> #err(e) }
+}
+
+/// Lowers one private helper body [m] with formal params, inner captures, and recursive peer wrappers in
+/// scope, restoring the enclosing [SavedLambdaEnv] afterward.
+local lower_rec_helper_body(
+  ctx: ZirLowerer,
+  allocs: [AllocatedRecMember],
+  m: AllocatedRecMember,
+  cap_this: bool,
+  cap_defs: [DefId],
+) -> #ok(ZirLowerer) | #err(ElabError) {
+  saved = SavedLambdaEnv(
+    region: ctx.cur_region,
+    def_values: ctx.def_values,
+    scope_syms: ctx.scope_syms,
+    def_undo: ctx.def_undo,
+    sym_undo: ctx.sym_undo,
+    this_val: ctx.this_val,
+    non_tail_depth: ctx.non_tail_depth,
+  );
+  c0 = ctx with {
+    cur_region = m.body_rid,
+    def_values = Map(),
+    scope_syms = Map(),
+    def_undo = [],
+    sym_undo = [],
+    this_val = #none,
+    non_tail_depth = 0,
+  };
+  c1 = bind_rec_helper_params(c0, m);
+  (c2, inner_vids, inner_facts) = bind_rec_helper_caps(c1, m, cap_this, cap_defs);
+  c3 = bind_rec_helper_peers(c2, allocs, m.body_rid, inner_vids, inner_facts, m.span);
+  match lower_expr_iter(c3, m.body) {
+    #err(e) -> #err(e),
+    #ok((c4, body_val)) -> {
+      c5 = restore_saved_lambda_env(c4, saved);
+      #ok(zir_set_region_results(c5, m.body_rid, [body_val]))
+    },
+  }
+}
+
+/// Binds formal parameters of [m] into `ctx.def_values` and `ctx.scope_syms`.
+local bind_rec_helper_params(ctx: ZirLowerer, m: AllocatedRecMember) -> ZirLowerer = loop i {
+  initial .c = ctx;
+  while i < m.params.len;
+  c' = match m.params[i] {
+    #outOfBounds -> c,
+    p -> match c.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> c,
+      p_def -> match m.param_vids[i] {
+        #outOfBounds -> c,
+        p_vid -> c with {
+          def_values = c.def_values.set(p_def.raw, p_vid),
+          scope_syms = c.scope_syms.set(p.name.raw, p_def),
+        },
+      },
+    },
+  };
+}.c;
+
+/// Binds inner capture parameters (`this` + `cap_defs`) of [m] and returns `(ctx, inner_vids, inner_facts)`.
+local bind_rec_helper_caps(ctx: ZirLowerer, m: AllocatedRecMember, cap_this: bool, cap_defs: [DefId]) -> (
+  ZirLowerer,
+  [ValueId],
+  [EdgeFact],
+) {
+  slot0 = m.params.len;
+  (c0, slot1, iv0, if0) = if cap_this {
+    match m.param_vids[slot0] {
+      #outOfBounds -> (ctx, slot0, [], []),
+      tv -> (ctx with { this_val = tv }, slot0 + 1, [tv], [value_edge_fact(ctx, tv)]),
+    }
+  } else { (ctx, slot0, [], []) };
+  st = loop i {
+    initial .c = c0;
+    initial .slot = slot1;
+    initial .vids: [ValueId] = iv0;
+    initial .facts: [EdgeFact] = if0;
+    while i < cap_defs.len;
+    match cap_defs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      d -> match m.param_vids[slot] {
+        #outOfBounds -> {
+          break;
+        },
+        cv -> {
+          ss1 = if d.raw >= 0 && d.raw < c.resolved.defs.len {
+            match c.resolved.defs[d.raw] {
+              #outOfBounds -> c.scope_syms,
+              info -> c.scope_syms.set(info.name.raw, d),
+            }
+          } else { c.scope_syms };
+          c' = c with { def_values = c.def_values.set(d.raw, cv), scope_syms = ss1 };
+          vids' = vids.push(cv);
+          facts' = facts.push(value_edge_fact(c, cv));
+          slot' = slot + 1;
+        },
+      },
+    };
+  };
+  (st.c, st.vids, st.facts)
+}
+
+/// Emits and binds wrapper lambdas for every peer in [allocs] inside [body_rid].
+local bind_rec_helper_peers(
+  ctx: ZirLowerer,
+  allocs: [AllocatedRecMember],
+  body_rid: RegionId,
+  inner_vids: [ValueId],
+  inner_facts: [EdgeFact],
+  span: Span,
+) -> ZirLowerer = loop i {
+  initial .c = ctx;
+  while i < allocs.len;
+  c' = match allocs[i] {
+    #outOfBounds -> c,
+    peer -> {
+      (ca, self_lam) = emit_rec_wrapper_lambda(c, body_rid, peer, inner_vids, inner_facts, span);
+      ca with {
+        def_values = ca.def_values.set(peer.def_id.raw, self_lam),
+        scope_syms = ca.scope_syms.set(peer.name.raw, peer.def_id),
+      }
+    },
+  };
+}.c;
+
+/// Restores a previously saved [SavedLambdaEnv] onto [ctx].
+local restore_saved_lambda_env(ctx: ZirLowerer, saved: SavedLambdaEnv) -> ZirLowerer = ctx with {
+  cur_region = saved.region,
+  def_values = saved.def_values,
+  scope_syms = saved.scope_syms,
+  def_undo = saved.def_undo,
+  sym_undo = saved.sym_undo,
+  this_val = saved.this_val,
+  non_tail_depth = saved.non_tail_depth,
+};
+
+/// Emits a thin wrapper `Lambda` node in [parent_rid] forwarding formal params + [cap_vids] directly to
+/// `target.fid`.
+local emit_rec_wrapper_lambda(
+  ctx: ZirLowerer,
+  parent_rid: RegionId,
+  target: AllocatedRecMember,
+  cap_vids: [ValueId],
+  cap_facts: [EdgeFact],
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  specs0 = loop i {
+    initial .sp: [ParamSpec] = [];
+    while i < target.params.len && i < target.param_facts.len;
+    sp' = match target.params[i] {
+      #outOfBounds -> sp,
+      p -> match target.param_facts[i] { #outOfBounds -> sp, pf -> sp.push(param_spec_named(p.name, pf)) },
+    };
+  }.sp;
+  specs = loop i {
+    initial .sp = specs0;
+    while i < cap_facts.len;
+    sp' = match cap_facts[i] { #outOfBounds -> sp, cf -> sp.push(param_spec_new(cf)) };
+  }.sp;
+  (c1, lam_rid, lam_params) = zir_create_region(ctx, #lambda, specs);
+  (c2, call_res) = zir_emit_apply(c1, lam_rid, #direct(target.fid), lam_params, target.ret_fact, span);
+  c3 = zir_set_region_results(c2, lam_rid, [call_res]);
+  zir_emit_lambda(c3, parent_rid, lam_rid, target.params.len, cap_vids, target.fn_fact, span)
 }

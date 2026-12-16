@@ -1,0 +1,455 @@
+//! Dependency-edge construction, indexed-family chaining, Tarjan SCC reordering, and lifted ZIR function
+//! metadata allocation backing `order.zed`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/order.rs
+
+import ds.id.{NodeId};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.{AstArena, arena_decl, arena_stmt};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+import types.arena_node.{TypeId, arena_get};
+
+import zir.builder.{ParamSpec, builder_begin_function, param_spec_named};
+
+import zir.facts.{EdgeFact};
+
+import check.elab.{ElabError, unwrap_annotated};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer};
+
+import check.elab.lower_local_decl.order.def_refs.{
+  MSG_STMT_FN_CYCLE,
+  build_sibling_sccs,
+  collect_expr_def_refs_with_defaults,
+  stmt_is_causal_barrier,
+  stmt_rhs_exprs,
+};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.typed_unit.{typed_def_type};
+
+import check.s4_core.util.{sort_dedup_ints};
+
+import check.s4_core.zir_step_types.{FuncMeta};
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Metadata for one nested block-local `#function` collected at block entry.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::BlockLocalFn`.
+struct BlockLocalFn { def_id: DefId, name: SymId, params: [Param], body: ExprId, span: Span, item_idx: int }
+
+/// Classified sibling item inside a ZIR block statement slice.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::ZirBlockItem`.
+type ZirBlockItem = #localFn(int, StmtId) | #stmt(StmtId, [DefId]);
+
+/// Pre-allocates a private lifted ZIR function and `FuncMeta` entry for a provably zero-capture block-local
+/// function.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl.rs::allocate_lifted_zir_fn`.
+allocate_lifted_zir_fn_meta(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+) -> ZirLowerer {
+  empty_tys: [TypeId] = [];
+  (fn_param_tys, ret_ty): ([TypeId], TypeId) = match typed_def_type(ctx.typed, def_id) {
+    #none -> (empty_tys, ctx.typed.arena.any),
+    tid -> match arena_get(ctx.typed.arena, tid) {
+      #fnTy(ps, r) -> (ps, r),
+      _ -> (empty_tys, ctx.typed.arena.any),
+    },
+  };
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  built = loop i {
+    initial .specs: [ParamSpec] = [];
+    initial .pfacts: [EdgeFact] = [];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    pty = fn_param_tys[i] else #outOfBounds -> ctx.typed.arena.any;
+    pf = lower_type_to_edge_fact(ctx.typed.arena, pty);
+    specs' = specs.push(param_spec_named(p.name, pf));
+    pfacts' = pfacts.push(pf);
+  };
+  ret_fact = lower_type_to_edge_fact(ctx.typed.arena, ret_ty);
+  match builder_begin_function(ctx.builder, name, built.specs, false, span) {
+    #err(ze) -> ctx with { err = #zir(ze) },
+    (b1, fid, body_rid, param_vids) -> {
+      meta = FuncMeta(
+        func_id: fid,
+        body_rid:,
+        param_vids:,
+        param_facts: built.pfacts,
+        ret_fact:,
+        ast_params: params,
+        is_method: false,
+        body_expr: body,
+      );
+      ctx with {
+        builder = b1,
+        func_ids = ctx.func_ids.set(def_id.raw, fid),
+        func_metas = ctx.func_metas.set(def_id.raw, meta),
+      }
+    },
+  }
+}
+
+/// Indexes `DefId.raw -> item_idx` for capturing local functions and statement bindings in [items].
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::index_zir_block_defs`.
+index_zir_block_defs(items: [ZirBlockItem], fns: [BlockLocalFn], capturing: [bool]) -> Map(int, int) {
+  def_fn = BlockLocalFn(
+    def_id: DefId(raw: INVALID_ID),
+    name: SymId(raw: 0),
+    params: [],
+    body: INVALID_ID,
+    span: span_synthetic(),
+    item_idx: 0,
+  );
+  loop idx {
+    initial .by_def: Map(int, int) = Map();
+    while idx < items.len;
+    by_def' = match items[idx] {
+      #outOfBounds -> by_def,
+      #localFn(fn_idx, _) -> if capturing[fn_idx] else #outOfBounds -> false {
+        f = fns[fn_idx] else #outOfBounds -> def_fn;
+        by_def.set(f.def_id.raw, idx)
+      } else { by_def },
+      #stmt(_, bind_defs) -> loop j {
+        initial .m = by_def;
+        while j < bind_defs.len;
+        d = bind_defs[j] else #outOfBounds -> DefId(raw: INVALID_ID);
+        m' = m.set(d.raw, idx);
+      }.m,
+    };
+  }.by_def
+}
+
+/// Builds directed dependency adjacency lists across sibling block [items], chaining causal barriers and
+/// piecewise indexed-family definitions.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::build_zir_block_edges`.
+build_zir_block_edges(
+  ctx: ZirLowerer,
+  local_fn_params: Map(int, [Param]),
+  items: [ZirBlockItem],
+  fns: [BlockLocalFn],
+  capturing: [bool],
+  fn_edges: [[int]],
+  fn_bind_deps: [[DefId]],
+  by_def: Map(int, int),
+) -> [[int]] {
+  param_table = merge_param_tables(ctx, fns, local_fn_params);
+  (final_indexed, def_family) = collect_zir_indexed_families(ctx.ast, items);
+  loop idx {
+    initial .edges: [[int]] = [];
+    initial prev_barrier = INVALID_ID;
+    initial last_indexed: Map(int, int) = Map();
+    while idx < items.len;
+    (row, pb1, li1) = match items[idx] {
+      #outOfBounds -> ([], prev_barrier, last_indexed),
+      #localFn(fn_idx, _) -> (
+        build_fn_item_edges(
+          idx,
+          fn_idx,
+          fns,
+          capturing,
+          fn_edges,
+          fn_bind_deps,
+          by_def,
+          final_indexed,
+          def_family,
+        ),
+        prev_barrier,
+        last_indexed,
+      ),
+      #stmt(sid, _) -> build_stmt_item_edges(
+        ctx,
+        param_table,
+        idx,
+        sid,
+        prev_barrier,
+        last_indexed,
+        by_def,
+        final_indexed,
+        def_family,
+      ),
+    };
+    edges' = edges.push(row);
+    prev_barrier' = pb1;
+    last_indexed' = li1;
+  }.edges
+}
+
+/// Merges `ctx.func_metas` AST parameters (for top-level and block-local functions) with [local_fn_params].
+local merge_param_tables(ctx: ZirLowerer, fns: [BlockLocalFn], local_fn_params: Map(int, [Param])) -> Map(
+  int,
+  [Param],
+) {
+  m1 = loop i {
+    initial .m = local_fn_params;
+    while i < ctx.func_order.len;
+    d = ctx.func_order[i] else #outOfBounds -> DefId(raw: INVALID_ID);
+    m' = match m.get(d.raw) {
+      #notFound -> match ctx.func_metas.get(d.raw) { #notFound -> m, meta -> m.set(d.raw, meta.ast_params) },
+      _ -> m,
+    };
+  }.m;
+  loop i {
+    initial .m = m1;
+    while i < fns.len;
+    m' = match fns[i] {
+      #outOfBounds -> m,
+      f -> match m.get(f.def_id.raw) { #notFound -> m.set(f.def_id.raw, f.params), _ -> m },
+    };
+  }.m
+}
+
+/// Resolves a referenced [target] `DefId` to its defining sibling item index, respecting piecewise indexed
+/// family finality.
+local resolve_dep(
+  target: DefId,
+  cur_fam: SymId | #none,
+  by_def: Map(int, int),
+  final_indexed: Map(int, int),
+  def_family: Map(int, SymId),
+) -> int = match def_family.get(target.raw) {
+  #notFound -> by_def.get(target.raw) else #notFound -> INVALID_ID,
+  fam -> {
+    same = match cur_fam { #none -> false, cf -> cf.raw == fam.raw };
+    if same then INVALID_ID else final_indexed.get(fam.raw) else #notFound -> INVALID_ID
+  },
+};
+
+/// Builds outgoing dependency edges for a capturing `#localFn` item at [idx].
+local build_fn_item_edges(
+  idx: int,
+  fn_idx: int,
+  fns: [BlockLocalFn],
+  capturing: [bool],
+  fn_edges: [[int]],
+  fn_bind_deps: [[DefId]],
+  by_def: Map(int, int),
+  final_indexed: Map(int, int),
+  def_family: Map(int, SymId),
+) -> [int] = if !(capturing[fn_idx] else #outOfBounds -> false) { [] } else {
+  def_fn = BlockLocalFn(
+    def_id: DefId(raw: INVALID_ID),
+    name: SymId(raw: 0),
+    params: [],
+    body: INVALID_ID,
+    span: span_synthetic(),
+    item_idx: 0,
+  );
+  f_deps: [int] = fn_edges[fn_idx] else #outOfBounds -> [];
+  r0 = loop k {
+    initial .acc: [int] = [];
+    while k < f_deps.len;
+    j = f_deps[k] else #outOfBounds -> INVALID_ID;
+    is_cap = capturing[j] else #outOfBounds -> false;
+    acc' = if is_cap {
+      target_f = fns[j] else #outOfBounds -> def_fn;
+      acc.push(target_f.item_idx)
+    } else { acc };
+  }.acc;
+  b_deps: [DefId] = fn_bind_deps[fn_idx] else #outOfBounds -> [];
+  loop k {
+    initial .acc = r0;
+    while k < b_deps.len;
+    bd = b_deps[k] else #outOfBounds -> DefId(raw: INVALID_ID);
+    b_item = resolve_dep(bd, #none, by_def, final_indexed, def_family);
+    acc' = if b_item >= 0 && b_item != idx then acc.push(b_item) else acc;
+  }.acc
+};
+
+/// Builds outgoing dependency edges for a `#stmt` item at [idx], updating causal-barrier and indexed-family
+/// trackers.
+local build_stmt_item_edges(
+  ctx: ZirLowerer,
+  param_table: Map(int, [Param]),
+  idx: int,
+  sid: StmtId,
+  prev_barrier: int,
+  last_indexed: Map(int, int),
+  by_def: Map(int, int),
+  final_indexed: Map(int, int),
+  def_family: Map(int, SymId),
+) -> ([int], int, Map(int, int)) {
+  cur_fam = stmt_indexed_family_name(ctx.ast, sid);
+  empty_row: [int] = [];
+  (r0, li1): ([int], Map(int, int)) = match cur_fam {
+    #none -> (empty_row, last_indexed),
+    fam -> {
+      prev_idx = last_indexed.get(fam.raw) else #notFound -> INVALID_ID;
+      r_next: [int] = if prev_idx >= 0 then [prev_idx] else empty_row;
+      (r_next, last_indexed.set(fam.raw, idx))
+    },
+  };
+  is_bar = stmt_is_causal_barrier(ctx.ast, ctx.resolved, ctx.typed, sid);
+  (r1, pb1): ([int], int) = if is_bar {
+    r_next: [int] = if prev_barrier >= 0 then r0.push(prev_barrier) else r0;
+    (r_next, idx)
+  } else { (r0, prev_barrier) };
+  refs = collect_zir_stmt_refs(ctx, param_table, sid);
+  r2 = loop k {
+    initial .acc: [int] = r1;
+    while k < refs.len;
+    target = refs[k] else #outOfBounds -> DefId(raw: INVALID_ID);
+    j = resolve_dep(target, cur_fam, by_def, final_indexed, def_family);
+    acc' = if j >= 0 && j != idx then acc.push(j) else acc;
+  }.acc;
+  (r2, pb1, li1)
+}
+
+/// Collects `(final_indexed_item_by_family_sym, def_to_family_sym)` across [items].
+local collect_zir_indexed_families(ast: AstArena, items: [ZirBlockItem]) -> (Map(int, int), Map(int, SymId)) {
+  st = loop idx {
+    initial .final_idx: Map(int, int) = Map();
+    initial .def_fam: Map(int, SymId) = Map();
+    while idx < items.len;
+    (f1, d1) = match items[idx] {
+      #stmt(sid, bind_defs) -> match stmt_indexed_family_name(ast, sid) {
+        #none -> (final_idx, def_fam),
+        fam -> {
+          df_next = loop k {
+            initial .m = def_fam;
+            while k < bind_defs.len;
+            bd = bind_defs[k] else #outOfBounds -> DefId(raw: INVALID_ID);
+            m' = m.set(bd.raw, fam);
+          }.m;
+          (final_idx.set(fam.raw, idx), df_next)
+        },
+      },
+      _ -> (final_idx, def_fam),
+    };
+    final_idx' = f1;
+    def_fam' = d1;
+  };
+  (st.final_idx, st.def_fam)
+}
+
+/// Collects all `DefId`s referenced by statement [sid]'s RHS expressions including omitted call defaults.
+local collect_zir_stmt_refs(ctx: ZirLowerer, param_table: Map(int, [Param]), sid: StmtId) -> [DefId] {
+  rhses = stmt_rhs_exprs(ctx.ast, sid);
+  raws = loop i {
+    initial .acc: [int] = [];
+    while i < rhses.len;
+    rhs = rhses[i] else #outOfBounds -> INVALID_ID;
+    refs = collect_expr_def_refs_with_defaults(ctx.ast, ctx.resolved, ctx.typed, rhs, param_table);
+    acc' = loop j {
+      initial .a = acc;
+      while j < refs.len;
+      d = refs[j] else #outOfBounds -> DefId(raw: INVALID_ID);
+      a' = a.push(d.raw);
+    }.a;
+  }.acc;
+  dedup = sort_dedup_ints(raws);
+  loop i {
+    initial .out: [DefId] = [];
+    while i < dedup.len;
+    out' = out.push(DefId(raw: dedup[i] else #outOfBounds -> INVALID_ID));
+  }.out
+}
+
+/// Returns the indexed family name symbol if [sid] is a `Stmt::IndexedDef` or `Decl::IndexedDef`.
+stmt_indexed_family_name(ast: AstArena, sid: StmtId) -> SymId | #none = match arena_stmt(ast, sid) {
+  #indexedDef(ix) -> ix.name,
+  #decl(raw) -> match arena_decl(ast, unwrap_annotated(ast, raw)) { #indexedDef(ix) -> ix.name, _ -> #none },
+  _ -> #none,
+};
+
+/// Reorders trailing `#execStmt` items on [work] from [base] into callee-first Tarjan SCC order, rejecting
+/// statement-function dependency cycles.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/order.rs::reorder_zir_block_items`.
+reorder_zir_block_items(
+  base: int,
+  items: [ZirBlockItem],
+  fns: [BlockLocalFn],
+  edges: [[int]],
+  work: [LowerStep],
+) -> [LowerStep] | #err(ElabError) {
+  sccs = build_sibling_sccs(items.len, edges);
+  cycle_err = detect_stmt_fn_cycle(items, fns, sccs.components);
+  match cycle_err {
+    #none -> {
+      w0 = work.slice(0, base);
+      loop c_rev {
+        initial .w = w0;
+        while c_rev < sccs.components.len;
+        ci = sccs.components.len - 1 - c_rev;
+        comp: [NodeId] = sccs.components[ci] else #outOfBounds -> [];
+        raws = loop j {
+          initial .ns: [int] = [];
+          while j < comp.len;
+          nd = comp[j] else #outOfBounds -> NodeId(raw: 0);
+          ns' = ns.push(nd.raw);
+        }.ns;
+        sorted = sort_dedup_ints(raws);
+        w' = loop k {
+          initial .wi = w;
+          while k < sorted.len;
+          idx = sorted[sorted.len - 1 - k] else #outOfBounds -> INVALID_ID;
+          wi' = match items[idx] {
+            #outOfBounds -> wi,
+            #localFn(_, sid) -> wi.push(#execStmt(sid)),
+            #stmt(sid, _) -> wi.push(#execStmt(sid)),
+          };
+        }.wi;
+      }.w
+    },
+    err_sp -> #err(#unsupportedExpr(MSG_STMT_FN_CYCLE, err_sp)),
+  }
+}
+
+/// Checks Tarjan SCCs for any multi-node cycle containing a `#stmt`, returning its diagnostic span or
+/// `#none`.
+local detect_stmt_fn_cycle(items: [ZirBlockItem], fns: [BlockLocalFn], components: [[NodeId]]) -> Span
+  | #none {
+  fallback_sp = match fns[0] { #outOfBounds -> span_synthetic(), f -> f.span };
+  loop c {
+    initial .err_sp: Span | #none = #none;
+    while c < components.len && err_sp is #none;
+    comp: [NodeId] = components[c] else #outOfBounds -> [];
+    if comp.len >= 2 {
+      scan = loop j {
+        initial .has_stmt = false;
+        initial .fn_sp: Span | #none = #none;
+        while j < comp.len;
+        nd = comp[j] else #outOfBounds -> NodeId(raw: 0);
+        (hs1, sp1) = match items[nd.raw] {
+          #localFn(fn_idx, _) -> {
+            next_sp = match fn_sp {
+              #none -> match fns[fn_idx] { #outOfBounds -> #none, f -> f.span },
+              s -> s,
+            };
+            (has_stmt, next_sp)
+          },
+          #stmt(_, _) -> (true, fn_sp),
+          #outOfBounds -> (has_stmt, fn_sp),
+        };
+        has_stmt' = hs1;
+        fn_sp' = sp1;
+      };
+      if scan.has_stmt {
+        err_sp' = match scan.fn_sp { #none -> fallback_sp, s -> s };
+      };
+    };
+  }.err_sp
+}

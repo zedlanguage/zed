@@ -10,14 +10,35 @@ import span.types.{Span};
 
 import syntax.ast.ids.{ExprId};
 
+import zir.builder.{param_spec_named, param_spec_new};
+
+import zir.builder_emit.{builder_emit_gamma};
+
 import zir.facts.{EdgeFact, ZirType, edge_fact_typed};
 
 import zir.ir_ids.{RegionId, ValueId};
 
-import check.elab.lower_expr_step.{ZirLowerer, zir_emit_prim};
+import zir.theta.{ThetaWavefrontSpec};
+
+import check.elab.{ElabError};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_bind_def,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_rollback_scope,
+  zir_scope_mark,
+  zir_set_region_results,
+};
+
+import check.elab.lower_gen.unpacked.{int_const_fact};
 
 import check.elab.lower_local_decl.indexed_dense_ops.{
   OptDenseMax,
+  bounded_int_fact,
   emit_axis_len,
   emit_dummy_elem,
   emit_offset_idx,
@@ -27,6 +48,20 @@ import check.elab.lower_local_decl.indexed_dense_ops.{
 import check.elab.lower_local_decl.indexed_dense_plan.{DenseAxisPlan, Ring2ColBoundary, Ring2Row0Boundary};
 
 import check.elab.lower_local_decl.indexed_dense_read.{DenseFamilyEntry};
+
+import check.elab.lower_local_decl.indexed_dense_ring_ops.{
+  apply_all_col_boundaries,
+  apply_all_row0_boundaries,
+  emit_ring2_1d_row_theta,
+  lower_axis_hi,
+};
+
+import check.elab.lower_local_decl.indexed_dense_scan.{attach_family_theta_plan};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+/// Fixed ring size (`2` rows) for lag-1 2D ping-pong families (`W6`).
+local RING2_FRAMES = 2;
 
 /// Construction bundle for lowering a lag-1 2D indexed family into two ping-pong rows (`W6`).
 ///
@@ -109,4 +144,273 @@ allocate_ring2_buffers(
     init_col,
   );
   Ring2Buffers(ctx: c6, row0:, scratch_row:, init_col:, entry:)
+}
+
+/// Lowers a lag-1 2D family with final-row/col reads using two ping-pong rows (`W6`).
+lower_ring2_family(
+  ctx: ZirLowerer,
+  b: Ring2Build,
+  i_span: Span,
+  j_span: Span,
+  wavefront: ThetaWavefrontSpec | #none,
+) -> #ok((ZirLowerer, DenseFamilyEntry)) | #err(ElabError) {
+  parent = ctx.cur_region;
+  match lower_axis_hi(ctx, b.axis0, b.span) {
+    #err(e) -> #err(e),
+    #ok((c0, hi0_v)) -> match lower_axis_hi(c0, b.axis1, b.span) {
+      #err(e) -> #err(e),
+      #ok((c1, hi1_v)) -> {
+        (c2, stride_v, stride_max) = emit_axis_len(c1, parent, b.axis1.lo, hi1_v, b.axis1.hi_max, b.span);
+        row_fact = edge_fact_typed(#array(b.elem_ty));
+        (c3, dummy) = emit_dummy_elem(c2, parent, b.elem_ty, b.span);
+        (c4, row0_init) = emit_prefill_array(
+          c3,
+          parent,
+          stride_v,
+          #maxBound(stride_max),
+          dummy,
+          row_fact,
+          b.span,
+        );
+        match apply_all_row0_boundaries(c4, row0_init, b.row0_bounds, b.axis1, row_fact) {
+          #err(e) -> #err(e),
+          #ok((c5, row0)) -> finish_ring2_lowering(
+            c5,
+            b,
+            i_span,
+            j_span,
+            wavefront,
+            parent,
+            hi0_v,
+            hi1_v,
+            stride_v,
+            stride_max,
+            dummy,
+            row0,
+            row_fact,
+          ),
+        }
+      },
+    },
+  }
+}
+
+/// Allocates scratch row, emits outer ping-pong `Gamma`/`Theta`, binds the family, and attaches
+/// `ThetaLoopPlan`.
+local finish_ring2_lowering(
+  ctx: ZirLowerer,
+  b: Ring2Build,
+  i_span: Span,
+  j_span: Span,
+  wavefront: ThetaWavefrontSpec | #none,
+  parent: RegionId,
+  hi0_v: ValueId,
+  hi1_v: ValueId,
+  stride_v: ValueId,
+  stride_max: int,
+  dummy: ValueId,
+  row0: ValueId,
+  row_fact: EdgeFact,
+) -> #ok((ZirLowerer, DenseFamilyEntry)) | #err(ElabError) {
+  (c1, scratch_row) = emit_prefill_array(
+    ctx,
+    parent,
+    stride_v,
+    #maxBound(stride_max),
+    dummy,
+    row_fact,
+    b.span,
+  );
+  (c2, last_col_idx) = emit_offset_idx(c1, parent, hi1_v, b.axis1.lo, b.axis1.hi_max, b.span);
+  (c3, init_col) = if b.needs_last_col {
+    (ca, c0) = zir_emit_prim(c2, parent, #arrayGet, [row0, last_col_idx], edge_fact_typed(b.elem_ty), b.span);
+    (cb, arr) = zir_emit_prim(ca, parent, #arrayMake, [c0], row_fact, b.span);
+    (cb, #maxBound(arr))
+  } else { (c2, #noBound) };
+  match emit_ring2_outer_gamma(
+    c3,
+    b,
+    i_span,
+    j_span,
+    hi0_v,
+    hi1_v,
+    last_col_idx,
+    row_fact,
+    row0,
+    scratch_row,
+    init_col,
+  ) {
+    #err(e) -> #err(e),
+    #ok((c4, final_row, last_col)) -> {
+      entry: DenseFamilyEntry = #postRing2(
+        b.axis0.lo,
+        b.axis0.hi_spec,
+        hi0_v,
+        b.axis0.hi_max,
+        b.axis1.lo,
+        b.axis1.hi_spec,
+        hi1_v,
+        b.axis1.hi_max,
+        final_row,
+        last_col,
+      );
+      c5 = zir_bind_def(c4, b.def_id, b.name, final_row);
+      exact_outer: int | #none = match b.axis0.hi_spec {
+        #constHi(c) -> if c - b.axis0.main_lo + 1 > 0 then c - b.axis0.main_lo + 1 else 0,
+        #defHi(_, _) -> #none,
+      };
+      lag = if b.outer_max_lag > 1 then b.outer_max_lag else 1;
+      c6 = attach_family_theta_plan(
+        c5,
+        b.name,
+        row_fact.ty,
+        #fixedRing(RING2_FRAMES),
+        lag,
+        exact_outer,
+        wavefront,
+        b.span,
+      );
+      #ok((c6, entry))
+    },
+  }
+}
+
+/// Emits the outer zero-trip `Gamma` guard and ping-pong row `Theta` loop.
+local emit_ring2_outer_gamma(
+  ctx: ZirLowerer,
+  b: Ring2Build,
+  i_span: Span,
+  j_span: Span,
+  hi0_v: ValueId,
+  hi1_v: ValueId,
+  last_col_idx: ValueId,
+  row_fact: EdgeFact,
+  row0: ValueId,
+  scratch_row: ValueId,
+  init_col: OptDenseMax,
+) -> #ok((ZirLowerer, ValueId, OptDenseMax)) | #err(ElabError) {
+  parent = ctx.cur_region;
+  i_fact = bounded_int_fact(b.axis0.main_lo, b.axis0.hi_max + 1);
+  (c1, lo0_v) = zir_emit_const(ctx, parent, #int(b.axis0.main_lo), i_fact, b.span);
+  (c2, enter) = zir_emit_prim(c1, parent, #le, [lo0_v, hi0_v], edge_fact_typed(#bool), b.span);
+  fwd = match init_col { #noBound -> [row0, scratch_row], #maxBound(ic) -> [row0, scratch_row, ic] };
+  fwd_specs = match init_col {
+    #noBound -> [param_spec_new(row_fact), param_spec_new(row_fact)],
+    #maxBound(_) -> [param_spec_new(row_fact), param_spec_new(row_fact), param_spec_new(row_fact)],
+  };
+  out_facts = if b.needs_last_col then [row_fact, row_fact] else [row_fact];
+  (c3, br_zero, pz) = zir_create_region(c2, #gammaBranch, fwd_specs);
+  zres = if b.needs_last_col { [get_int_or(pz, 0, row0), get_int_or(pz, 2, row0)] } else {
+    [get_int_or(pz, 0, row0)]
+  };
+  c4 = zir_set_region_results(c3, br_zero, zres);
+  (c5, br_run, pr) = zir_create_region(c4, #gammaBranch, fwd_specs);
+  match emit_ring2_outer_theta(
+    c5,
+    b,
+    i_span,
+    j_span,
+    br_run,
+    pr,
+    lo0_v,
+    hi0_v,
+    hi1_v,
+    last_col_idx,
+    i_fact,
+    row_fact,
+  ) {
+    #err(e) -> #err(e),
+    #ok(c6) -> {
+      c7 = c6 with { cur_region = parent };
+      match builder_emit_gamma(c7.builder, parent, enter, fwd, [br_zero, br_run], out_facts, b.span) {
+        #err(ze) -> #err(#zir(ze)),
+        (b1, _, gouts) -> {
+          final_row = get_int_or(gouts, 0, row0);
+          last_col: OptDenseMax = if b.needs_last_col { #maxBound(get_int_or(gouts, 1, row0)) } else {
+            #noBound
+          };
+          #ok((c7 with { builder = b1 }, final_row, last_col))
+        },
+      }
+    },
+  }
+}
+
+/// Emits the outer row-stepping `Theta` inside `br_run` with ping-pong row swap `(cur_row, prev_row)`.
+local emit_ring2_outer_theta(
+  ctx: ZirLowerer,
+  b: Ring2Build,
+  i_span: Span,
+  j_span: Span,
+  br_run: RegionId,
+  pr: [ValueId],
+  lo0_v: ValueId,
+  hi0_v: ValueId,
+  hi1_v: ValueId,
+  last_col_idx: ValueId,
+  i_fact: EdgeFact,
+  row_fact: EdgeFact,
+) -> #ok(ZirLowerer) | #err(ElabError) {
+  j_fact = bounded_int_fact(b.axis1.main_lo, b.axis1.hi_max + 1);
+  t_specs0 = [param_spec_named(b.i_sym, i_fact), param_spec_new(row_fact), param_spec_new(row_fact)];
+  t_specs = if b.needs_last_col then t_specs0.push(param_spec_new(row_fact)) else t_specs0;
+  t_out = if b.needs_last_col then [i_fact, row_fact, row_fact, row_fact] else [i_fact, row_fact, row_fact];
+  (c1, obody, tp) = zir_create_region(ctx, #thetaBody, t_specs);
+  c2 = c1 with { cur_region = obody };
+  i_mark = zir_scope_mark(c2);
+  p_i = get_int_or(tp, 0, lo0_v);
+  p_prev = get_int_or(tp, 1, 0);
+  p_cur = get_int_or(tp, 2, 0);
+  c3 = match c2.binder_defs.get(sym_span_key(b.i_sym, i_span)) {
+    #notFound -> c2,
+    i_def -> zir_bind_def(c2, i_def, b.i_sym, p_i),
+  };
+  match apply_all_col_boundaries(c3, obody, p_i, p_cur, b.col_bounds, b.axis1, row_fact) {
+    #err(e) -> #err(e),
+    #ok((c4, cur_after_cb)) -> {
+      (c4a, lo1_v) = zir_emit_const(c4, obody, #int(b.axis1.main_lo), j_fact, b.span);
+      match emit_ring2_1d_row_theta(
+        c4a,
+        obody,
+        b.j_sym,
+        j_span,
+        lo1_v,
+        hi1_v,
+        j_fact,
+        cur_after_cb,
+        row_fact,
+        b.axis1,
+        b.value,
+        b.span,
+      ) {
+        #err(e) -> #err(e),
+        #ok((c5, cur_row)) -> {
+          c6 = zir_rollback_scope(c5, i_mark);
+          (c7, one) = zir_emit_const(c6, obody, #int(1), int_const_fact(1), b.span);
+          (c8, next_i) = zir_emit_prim(c7, obody, #add, [p_i, one], i_fact, b.span);
+          (c9, cont_i) = zir_emit_prim(c8, obody, #le, [next_i, hi0_v], edge_fact_typed(#bool), b.span);
+          (c10, ores) = if b.needs_last_col {
+            (ca, ci) = zir_emit_prim(
+              c9,
+              obody,
+              #arrayGet,
+              [cur_row, last_col_idx],
+              edge_fact_typed(b.elem_ty),
+              b.span,
+            );
+            (cb, ncol) = zir_emit_prim(ca, obody, #arrayPush, [get_int_or(tp, 3, 0), ci], row_fact, b.span);
+            (cb, [cont_i, next_i, cur_row, p_prev, ncol])
+          } else { (c9, [cont_i, next_i, cur_row, p_prev]) };
+          c11 = zir_set_region_results(c10, obody, ores);
+          t_in0 = [lo0_v, get_int_or(pr, 0, 0), get_int_or(pr, 1, 0)];
+          t_in = if b.needs_last_col then t_in0.push(get_int_or(pr, 2, 0)) else t_in0;
+          (c12, touts) = zir_emit_theta(c11, br_run, obody, t_in, t_out, b.span);
+          rres = if b.needs_last_col { [get_int_or(touts, 1, 0), get_int_or(touts, 3, 0)] } else {
+            [get_int_or(touts, 1, 0)]
+          };
+          #ok(zir_set_region_results(c12, br_run, rres))
+        },
+      }
+    },
+  }
 }

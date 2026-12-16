@@ -1,0 +1,137 @@
+//! Shared outer-capture collection and edge-fact lookup helpers backing
+//! `check.elab.lower_local_decl.mutual_zir`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/mutual_zir.rs
+
+import resolve.model.{DefId};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_closure.{compute_lambda_captures_typed};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import check.elab.lower_local_decl.mutual_zir_collect.{CapturingRecMember};
+
+import check.s4_core.closure_types.{CaptureInputs};
+
+import check.s4_core.util.{get_int_or};
+
+/// Looks up the `EdgeFact` of [vid] in `ctx.builder.module`, falling back to `edge_fact_unknown()`.
+value_edge_fact(ctx: ZirLowerer, vid: ValueId) -> EdgeFact = match zir_edge_fact(ctx.builder.module, vid) {
+  #none -> edge_fact_unknown(),
+  #some(ef) -> ef,
+};
+
+/// Collects the sorted union of outer free captures across all SCC [members], excluding [scc_defs].
+collect_shared_outer_captures(ctx: ZirLowerer, members: [CapturingRecMember], scc_defs: Set(int)) -> (
+  ZirLowerer,
+  bool,
+  [DefId],
+) {
+  cap_inputs = CaptureInputs(
+    ast: ctx.ast,
+    resolved: ctx.resolved,
+    binder_defs: ctx.binder_defs,
+    outer_locals: ctx.def_values,
+    outer_scope_syms: ctx.scope_syms,
+    has_this: ctx.this_val is not #none,
+  );
+  st = loop i {
+    initial .sc = ctx.capture_scratch;
+    initial .cap_this = false;
+    initial .free_set: Set(int) = Set();
+    initial .free_list: [int] = [];
+    while i < members.len;
+    match members[i] {
+      #outOfBounds -> {
+        break;
+      },
+      m -> {
+        (sc1, caps) = compute_lambda_captures_typed(cap_inputs, ctx.typed, m.params, m.body, sc);
+        sc' = sc1;
+        cap_this' = cap_this || caps.captures_this;
+        added = loop j {
+          initial .fs = free_set;
+          initial .fl = free_list;
+          while j < caps.free_defs.len;
+          match caps.free_defs[j] {
+            #outOfBounds -> {
+              break;
+            },
+            d -> if !scc_defs.contains(d.raw) && !fs.contains(d.raw) {
+              fs' = fs.insert(d.raw);
+              fl' = fl.push(d.raw);
+            },
+          };
+        };
+        free_set' = added.fs;
+        free_list' = added.fl;
+      },
+    };
+  };
+  sorted = sort_int_ids(st.free_list);
+  free_defs = loop i {
+    initial .out: [DefId] = [];
+    while i < sorted.len;
+    out' = out.push(DefId(raw: get_int_or(sorted, i, 0)));
+  }.out;
+  (ctx with { capture_scratch = st.sc }, st.cap_this, free_defs)
+}
+
+/// Gathers active outer capture `(vids, facts, active_defs)` from [ctx] for [cap_this] and [cap_defs].
+gather_outer_capture_vals(ctx: ZirLowerer, cap_this: bool, cap_defs: [DefId]) -> (
+  [ValueId],
+  [EdgeFact],
+  [DefId],
+) {
+  (v0, f0) = if cap_this {
+    match ctx.this_val { #none -> ([], []), tv -> ([tv], [value_edge_fact(ctx, tv)]) }
+  } else { ([], []) };
+  st = loop i {
+    initial .vids: [ValueId] = v0;
+    initial .facts: [EdgeFact] = f0;
+    initial .active: [DefId] = [];
+    while i < cap_defs.len;
+    match cap_defs[i] {
+      #outOfBounds -> {
+        break;
+      },
+      d -> {
+        (v1, f1, a1) = match ctx.def_values.get(d.raw) {
+          #notFound -> (vids, facts, active),
+          ov -> (vids.push(ov), facts.push(value_edge_fact(ctx, ov)), active.push(d)),
+        };
+        vids' = v1;
+        facts' = f1;
+        active' = a1;
+      },
+    };
+  };
+  (st.vids, st.facts, st.active)
+}
+
+/// Insertion-sorts a small integer array ascending for deterministic capture parameter ordering.
+local sort_int_ids(xs: [int]) -> [int] = loop i {
+  initial .arr = xs;
+  while i < arr.len;
+  key = get_int_or(arr, i, 0);
+  arr' = loop {
+    initial .a = arr;
+    initial .j = i - 1;
+    initial .go = true;
+    while j >= 0 && go;
+    cur = get_int_or(a, j, 0);
+    if cur > key {
+      a1 = a.set(j + 1, cur) else #outOfBounds -> a;
+      a' = a1.set(j, key) else #outOfBounds -> a1;
+      j' = j - 1;
+    } else {
+      go' = false;
+    };
+  }.a;
+}.arr;

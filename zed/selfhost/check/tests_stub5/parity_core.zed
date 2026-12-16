@@ -1,0 +1,181 @@
+//! Pure-Zed unit and 4-way differential parity driver for Wave SH-STUB-5 upgraded checker modules
+//! (`cost_check/derive_finish`, `effects/cryptosafe_sec73`, `error_bounds`, `member_res`,
+//! `where_refine/normalize_float`, and `store_schema/migration`).
+
+import check.cost_check.derive_finish.{
+  array_alloc_bytes,
+  combine_binop,
+  finish_arms_guarded,
+  finish_block_costs,
+  finish_loop,
+  finish_seq,
+};
+
+import check.cost_check.derive_size.{dc_const_one};
+
+import check.cost_check.expr.{cost_constant};
+
+import check.effects.cryptosafe_sec73.{
+  sec73_is_alloc_key_method,
+  sec73_is_float_conv,
+  sec73_is_port_method,
+  sec73_rejects_binary,
+};
+
+import check.error_bounds.{
+  eb_rat_inv_pow2,
+  ext_carrier_label,
+  ext_float_abs_floor,
+  ext_float_label,
+  ext_float_max_finite,
+  ext_float_unit_roundoff,
+};
+
+import check.member_res.{
+  MemberResolution,
+  member_res_table_expr_struct_owner,
+  member_res_table_get,
+  member_res_table_insert,
+  member_res_table_insert_struct_origin,
+  member_res_table_is_empty,
+  member_res_table_iter,
+  member_res_table_len,
+  member_res_table_new,
+};
+
+import check.store_schema.migration.{migration_plan_empty};
+
+import check.where_refine.normalize_float.{
+  apply_float_class_finite,
+  cmp_to_int_interval,
+  detect_base_float_kind,
+  float_finite_domain,
+  refine_cmp_to_where,
+  try_apply_float_cmp,
+};
+
+import domains.low_float.{FloatFormat};
+
+import intern.interner.{SymId};
+
+import num.int.{Int};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import types.arena.{ty_arena_new, ty_float};
+
+import types.float_domain.{float_domain_is_empty};
+
+/// IEEE-754 `f64` bit representation of `1.0`.
+local F64_ONE_BITS = 4607182418800017408;
+
+/// Extracts a small positive flag from a [Int].
+bigint_pos_flag(b: Int) -> int = match b.repr { #small(v) -> if v > 0 then 1 else 0, #big(_) -> 1 };
+
+/// Probes `cost_check/derive_finish` arithmetic, sequence, branch, loop, and block cost combinators.
+probe_cost_derive_finish() -> int {
+  c1 = dc_const_one();
+  c2 = combine_binop(#add, c1, c1);
+  c3 = combine_binop(#and, c1, c2);
+  seq_alloc = finish_seq([c1, c2, c3], true, 3);
+  seq_plain = finish_seq([c1, c2], false, 2);
+  arms = finish_arms_guarded(c1, [c1], [c2, c3]);
+  lp = finish_loop(c2, cost_constant(4));
+  blk = finish_block_costs([seq_alloc, seq_plain, arms, lp], 2);
+  ab = array_alloc_bytes(cost_constant(8));
+  s1 = match blk.work_ub { #sum(ts) -> if ts.len > 0 then 1 else 0, #unbounded -> 0 };
+  s2 = match ab { #sum(ts) -> if ts.len > 0 then 2 else 0, #unbounded -> 0 };
+  s1 + s2
+}
+
+/// Probes `effects/cryptosafe_sec73` classification predicates (normal and negative cases).
+probe_cryptosafe_sec73() -> int {
+  a = if sec73_is_float_conv("f64") then 1 else 0;
+  b = if sec73_is_float_conv("int") then 0 else 2;
+  c = if sec73_is_port_method("send") then 4 else 0;
+  d = if sec73_is_alloc_key_method("patch") then 8 else 0;
+  e = match sec73_rejects_binary(#div, false, true, #none, false) { #none -> 0, _ -> 16 };
+  f = match sec73_rejects_binary(#add, false, false, #none, false) { #none -> 32, _ -> 0 };
+  a + b + c + d + e + f
+}
+
+/// Probes `error_bounds` extended IEEE-754 float carrier queries (`f64`, `bf16`).
+probe_error_bounds() -> int {
+  f64_fmt: FloatFormat = #f64;
+  bf16_fmt: FloatFormat = #bf16;
+  l1 = ext_float_label(f64_fmt);
+  l2 = ext_carrier_label(#extFloat(bf16_fmt));
+  u = ext_float_unit_roundoff(f64_fmt);
+  fl = ext_float_abs_floor(bf16_fmt);
+  mx = ext_float_max_finite(f64_fmt);
+  r = eb_rat_inv_pow2(4);
+  ok1 = if l1 == "f64" && l2 == "bf16" then 1 else 0;
+  ok2 = bigint_pos_flag(u.den) + bigint_pos_flag(fl.den) + bigint_pos_flag(mx.num) + bigint_pos_flag(r.den);
+  ok1 + ok2
+}
+
+/// Probes `member_res` insertion, lookup, struct origin tracking, and ascending-`ExprId` iteration.
+probe_member_res() -> int {
+  ar = ty_arena_new();
+  t0 = member_res_table_new();
+  empty_ok = if member_res_table_is_empty(t0) then 1 else 0;
+  r1: MemberResolution = #memberRecordField(field_name: SymId(raw: 10), field_ty: ar.int_ty);
+  r2: MemberResolution = #memberRecordField(field_name: SymId(raw: 20), field_ty: ar.bool_ty);
+  t1 = member_res_table_insert(t0, 9, r2);
+  t2 = member_res_table_insert(t1, 3, r1);
+  t3 = member_res_table_insert_struct_origin(t2, 3, DefId(raw: 77));
+  len_ok = if member_res_table_len(t3) == 2 then 2 else 0;
+  got_ok = match member_res_table_get(t3, 3) { #none -> 0, _ -> 4 };
+  own_ok = match member_res_table_expr_struct_owner(t3, 3) {
+    #some(d) -> if d.raw == 77 then 8 else 0,
+    #none -> 0,
+  };
+  sorted = member_res_table_iter(t3);
+  ord_ok = if sorted.len == 2 {
+    e0 = match sorted[0] { #outOfBounds -> 99, (k, _) -> k };
+    e1 = match sorted[1] { #outOfBounds -> 0, (k, _) -> k };
+    if e0 < e1 then 16 else 0
+  } else { 0 };
+  empty_ok + len_ok + got_ok + own_ok + ord_ok
+}
+
+/// Probes `where_refine/normalize_float` IEEE-754 carrier detection, finite refinement, and comparison
+/// narrowing.
+probe_normalize_float() -> int {
+  ar0 = ty_arena_new();
+  tf = ty_float(ar0, float_finite_domain(#f64));
+  ar1 = tf.arena;
+  f64_ty = tf.id;
+  det_ok = match detect_base_float_kind(ar1, f64_ty) { #f64 -> 1, _ -> 0 };
+  (ar2, fin_res) = apply_float_class_finite(ar1, f64_ty);
+  fin_ok = match fin_res { #none -> 0, _ -> 2 };
+  (_, cmp_res) = try_apply_float_cmp(ar2, f64_ty, #lt, F64_ONE_BITS, true);
+  cmp_ok = match cmp_res { #none -> 0, _ -> 4 };
+  iv = cmp_to_int_interval(#ge, 5);
+  iv_ok = match iv {
+    #range((lo_b, _)) -> match lo_b { #finite(v) -> if v == 5 then 8 else 0, _ -> 0 },
+    #empty -> 0,
+  };
+  op_ok = match refine_cmp_to_where(#ne) { #ne -> 16, _ -> 0 };
+  dom_ok = if float_domain_is_empty(float_finite_domain(#bf16)) then 0 else 32;
+  det_ok + fin_ok + cmp_ok + iv_ok + op_ok + dom_ok
+}
+
+/// Probes `store_schema/migration` empty plan creation.
+probe_migration_plan() -> int {
+  plan = migration_plan_empty(1, 2, span_synthetic());
+  if plan.from_version == 1 && plan.to_version == 2 && plan.steps.len == 0 then 1 else 0
+}
+
+/// Entry point returning a deterministic checksum across all Wave SH-STUB-5 core probes.
+main() -> int {
+  c = probe_cost_derive_finish();
+  s = probe_cryptosafe_sec73();
+  e = probe_error_bounds();
+  m = probe_member_res();
+  f = probe_normalize_float();
+  p = probe_migration_plan();
+  c * 10000 + s * 100 + e * 10 + m + f + p
+}

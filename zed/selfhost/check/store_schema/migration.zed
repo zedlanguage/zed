@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-check/src/store_schema/migration.rs
 
+import check.s5b_core.ports_meta.{StoreBackendKind};
+
 import check.store_schema.migration_checks.{
   check_column_evolution,
   check_primary_key_evolution,
@@ -12,8 +14,10 @@ import check.store_schema.migration_plan.{index_plan_steps};
 
 import check.store_schema.types.{
   MigrationChange,
+  MigrationChangeKind,
   MigrationPlan,
   MigrationReport,
+  PortCommitStrength,
   ValidatedStoreSchema,
   VersionedStoreSchema,
   e_store_migration_breaking,
@@ -26,10 +30,260 @@ import diag.model.{DiagDoc, diag_error};
 
 import intern.interner.{StringInterner, SymId};
 
+import span.types.{Span, span_synthetic};
+
 import types.arena_node.{TypeArena};
 
-/// Result of [check_validated_migration] or [check_store_migration].
+/// ASCII codepoint for `'0'`.
+local ASCII_ZERO = 48;
+
+/// Decimal radix for integer formatting.
+local DEC_RADIX = 10;
+
+/// Minimum schema count required for a migration chain.
+local MIN_CHAIN_SCHEMAS = 2;
+
+/// Commit-strength ordering ranks (`Raw < Idempotent < Transactional`).
+local COMMIT_RANK_RAW = 0;
+
+/// Commit-strength rank for idempotent stores.
+local COMMIT_RANK_IDEMPOTENT = 1;
+
+/// Commit-strength rank for transactional stores.
+local COMMIT_RANK_TRANSACTIONAL = 2;
+
+/// Canonical ordering ranks for [MigrationChangeKind] variants.
+local KIND_RANK_ADDED_SAFE = 0;
+
+/// Rank for `#mcColumnAddedBackfilled`.
+local KIND_RANK_ADDED_BACKFILLED = 1;
+
+/// Rank for `#mcColumnRenamed`.
+local KIND_RANK_RENAMED = 2;
+
+/// Rank for `#mcColumnWidened`.
+local KIND_RANK_WIDENED = 3;
+
+/// Rank for `#mcColumnConverted`.
+local KIND_RANK_CONVERTED = 4;
+
+/// Rank for `#mcColumnNullsCoalesced`.
+local KIND_RANK_COALESCED = 5;
+
+/// Rank for `#mcColumnNullabilityWidened`.
+local KIND_RANK_NULL_WIDENED = 6;
+
+/// Rank for `#mcColumnDroppedWithTransform`.
+local KIND_RANK_DROPPED = 7;
+
+/// Rank for `#mcUniqueConstraintAdded`.
+local KIND_RANK_UNIQUE_ADDED = 8;
+
+/// Rank for `#mcUniqueConstraintDropped`.
+local KIND_RANK_UNIQUE_DROPPED = 9;
+
+/// Rank for `#mcPrimaryKeyRebuilt`.
+local KIND_RANK_PK_REBUILT = 10;
+
+/// Result of [check_validated_migration], [check_store_migration], or [check_schema_migration].
 type CheckMigrationRes = #ok(MigrationReport) | #err([DiagDoc]);
+
+/// Result of [check_migration_chain].
+type CheckMigrationChainRes = #ok([MigrationReport]) | #err([DiagDoc]);
+
+/// Constructs an empty strict-lossless [MigrationPlan] between [from_version] and [to_version].
+migration_plan_empty(from_version: int, to_version: int, span: Span) -> MigrationPlan = MigrationPlan(
+  from_version:,
+  to_version:,
+  steps: [],
+  mode: #strictLossless,
+  span:,
+);
+
+/// Formats an integer into decimal UTF-8 text.
+local fmt_int(n: int) -> Utf8String = if n == 0 { "0" } else {
+  neg = n < 0;
+  mag = if neg then -n else n;
+  digits = loop {
+    initial x = mag;
+    initial .acc = "";
+    while x > 0;
+    d = x mod DEC_RADIX;
+    ch = if d >= 0 && d < DEC_RADIX then from_codepoint(ASCII_ZERO + d) else "0";
+    acc' = ch ++ acc;
+    x' = x div DEC_RADIX;
+  }.acc;
+  if neg then "-" ++ digits else digits
+};
+
+/// Returns the monotonic commit-strength rank of [c].
+local commit_rank(c: PortCommitStrength) -> int = match c {
+  #pcRaw -> COMMIT_RANK_RAW,
+  #pcIdempotent -> COMMIT_RANK_IDEMPOTENT,
+  #pcTransactional -> COMMIT_RANK_TRANSACTIONAL,
+};
+
+/// Returns the display name of [c] matching Rust's `Debug` formatting.
+local commit_strength_name(c: PortCommitStrength) -> Utf8String = match c {
+  #pcRaw -> "Raw",
+  #pcIdempotent -> "Idempotent",
+  #pcTransactional -> "Transactional",
+};
+
+/// Returns the canonical backend name of [k].
+local store_backend_name(k: StoreBackendKind) -> Utf8String = match k {
+  #storePostgres -> "postgres",
+  #storeFile -> "file",
+  #storeKv -> "kv",
+  #storeSqlite -> "sqlite",
+  #storeCustom(name) -> name,
+};
+
+/// Returns `true` iff [a] and [b] represent the same [StoreBackendKind].
+local store_backend_eq(a: StoreBackendKind, b: StoreBackendKind) -> bool = match (a, b) {
+  (#storePostgres, #storePostgres) -> true,
+  (#storeFile, #storeFile) -> true,
+  (#storeKv, #storeKv) -> true,
+  (#storeSqlite, #storeSqlite) -> true,
+  (#storeCustom(na), #storeCustom(nb)) -> na == nb,
+  _ -> false,
+};
+
+/// Returns the canonical discriminant rank of [k] for deterministic change sorting.
+local change_kind_rank(k: MigrationChangeKind) -> int = match k {
+  #mcColumnAddedSafe -> KIND_RANK_ADDED_SAFE,
+  #mcColumnAddedBackfilled -> KIND_RANK_ADDED_BACKFILLED,
+  #mcColumnRenamed -> KIND_RANK_RENAMED,
+  #mcColumnWidened -> KIND_RANK_WIDENED,
+  #mcColumnConverted -> KIND_RANK_CONVERTED,
+  #mcColumnNullsCoalesced -> KIND_RANK_COALESCED,
+  #mcColumnNullabilityWidened -> KIND_RANK_NULL_WIDENED,
+  #mcColumnDroppedWithTransform -> KIND_RANK_DROPPED,
+  #mcUniqueConstraintAdded -> KIND_RANK_UNIQUE_ADDED,
+  #mcUniqueConstraintDropped -> KIND_RANK_UNIQUE_DROPPED,
+  #mcPrimaryKeyRebuilt -> KIND_RANK_PK_REBUILT,
+};
+
+/// Lexicographical byte comparison on two UTF-8 strings (`-1`, `0`, `1`).
+local str_cmp(a: Utf8String, b: Utf8String) -> int {
+  n = if a.byte_len < b.byte_len then a.byte_len else b.byte_len;
+  diff = loop i {
+    initial .ord = 0;
+    while i < n && ord == 0;
+    ba = a.byte_at(i) else #outOfBounds -> 0;
+    bb = b.byte_at(i) else #outOfBounds -> 0;
+    if ba != bb {
+      ord' = if ba < bb then -1 else 1;
+    };
+  }.ord;
+  if diff != 0 { diff } else if a.byte_len < b.byte_len { -1 } else if a.byte_len > b.byte_len { 1 } else {
+    0
+  }
+}
+
+/// Returns `true` iff [a] precedes [b] in canonical `(sym_name, kind_rank)` order.
+local change_lt(it: StringInterner, a: MigrationChange, b: MigrationChange) -> bool {
+  c = str_cmp(sym_name(it, a.subject), sym_name(it, b.subject));
+  if c != 0 then c < 0 else change_kind_rank(a.kind) < change_kind_rank(b.kind)
+}
+
+/// Sorts [changes] canonically by `(sym_name(it, subject), change_kind_rank(kind))`.
+local sort_changes(changes: [MigrationChange], it: StringInterner) -> [MigrationChange] {
+  fallback = MigrationChange(kind: #mcColumnAddedSafe, subject: SymId(raw: 0), lossless: true);
+  loop i {
+    initial .out: [MigrationChange] = [];
+    while i < changes.len;
+    item = changes[i] else #outOfBounds -> fallback;
+    pos = loop j {
+      initial .idx = out.len;
+      while j < out.len && idx == out.len;
+      cur = out[j] else #outOfBounds -> fallback;
+      if change_lt(it, item, cur) {
+        idx' = j;
+      };
+    }.idx;
+    next_out = loop k {
+      initial .acc: [MigrationChange] = [];
+      while k < pos;
+      acc' = acc.push(out[k] else #outOfBounds -> fallback);
+    }.acc.push(item);
+    out' = loop k {
+      initial .acc = next_out;
+      initial idx = pos;
+      while idx < out.len;
+      acc' = acc.push(out[idx] else #outOfBounds -> fallback);
+      idx' = idx + 1;
+    }.acc;
+  }.out
+}
+
+/// Verifies version monotonicity, plan version alignment, backend stability, and commit-strength
+/// non-downgrade.
+local check_migration_headers(
+  from: ValidatedStoreSchema,
+  to: ValidatedStoreSchema,
+  plan: MigrationPlan,
+  it: StringInterner,
+  diags0: [DiagDoc],
+) -> [DiagDoc] {
+  d1 = if to.raw.version <= from.raw.version {
+    diags0.push(
+      diag_error(
+        e_store_migration_breaking(),
+        to.raw.span,
+        "schema version must strictly increase: "
+          ++ fmt_int(from.raw.version)
+          ++ " -> "
+          ++ fmt_int(to.raw.version),
+      ),
+    )
+  } else { diags0 };
+  d2 = if plan.from_version != from.raw.version || plan.to_version != to.raw.version {
+    d1.push(
+      diag_error(
+        e_store_migration_breaking(),
+        plan.span,
+        "migration plan versions ("
+          ++ fmt_int(plan.from_version)
+          ++ " -> "
+          ++ fmt_int(plan.to_version)
+          ++ ") do not match schemas ("
+          ++ fmt_int(from.raw.version)
+          ++ " -> "
+          ++ fmt_int(to.raw.version)
+          ++ ")",
+      ),
+    )
+  } else { d1 };
+  d3 = if !store_backend_eq(from.raw.kind, to.raw.kind) {
+    d2.push(
+      diag_error(
+        e_store_migration_breaking(),
+        to.raw.span,
+        "store backend kind cannot change during migration ("
+          ++ store_backend_name(from.raw.kind)
+          ++ " -> "
+          ++ store_backend_name(to.raw.kind)
+          ++ ")",
+      ),
+    )
+  } else { d2 };
+  if commit_rank(to.raw.commit_strength) < commit_rank(from.raw.commit_strength) {
+    d3.push(
+      diag_error(
+        e_store_migration_breaking(),
+        to.raw.span,
+        "store `"
+          ++ sym_name(it, to.raw.name)
+          ++ "` cannot downgrade commit strength from `"
+          ++ commit_strength_name(from.raw.commit_strength)
+          ++ "` to `"
+          ++ commit_strength_name(to.raw.commit_strength)
+          ++ "`",
+      ),
+    )
+  } else { d3 }
+}
 
 /// Verifies a [MigrationPlan] transitioning between already-validated [from] and [to] schemas.
 check_validated_migration(
@@ -39,33 +293,17 @@ check_validated_migration(
   arena: TypeArena,
   it: StringInterner,
 ) -> CheckMigrationRes {
-  d0: [DiagDoc] = if from.raw.version != plan.from_version || to.raw.version != plan.to_version {
-    [
-      diag_error(
-        e_store_migration_breaking(),
-        plan.span,
-        "migration plan version mismatch for store `" ++ sym_name(it, to.raw.name) ++ "`",
-      ),
-    ]
-  } else { [] };
-  d1 = if to.raw.version <= from.raw.version {
-    d0.push(
-      diag_error(
-        e_store_migration_breaking(),
-        plan.span,
-        "target schema version must be strictly greater than source schema version",
-      ),
-    )
-  } else { d0 };
+  d1 = check_migration_headers(from, to, plan, it, []);
   (indexed, d2) = index_plan_steps(from, to, plan, it, d1);
   d3 = check_primary_key_evolution(from, to, indexed, it, d2);
   (c1, d4) = check_column_evolution(from, to, indexed, arena, it, [], d3);
   (c2, d5) = check_unique_index_evolution(from, to, indexed, it, c1, d4);
   if d5.len > 0 { #err(d5) } else {
+    sorted = sort_changes(c2, it);
     all_lossless = loop i {
       initial .ok = true;
-      while i < c2.len && ok;
-      ch = c2[i]
+      while i < sorted.len && ok;
+      ch = sorted[i]
         else #outOfBounds -> MigrationChange(
           kind: #mcColumnAddedSafe,
           subject: SymId(raw: 0),
@@ -81,7 +319,7 @@ check_validated_migration(
         to_version: to.raw.version,
         from_fingerprint: from.fingerprint,
         to_fingerprint: to.fingerprint,
-        changes: c2,
+        changes: sorted,
         all_lossless:,
       ),
     )
@@ -102,3 +340,107 @@ check_store_migration(
     #ok(to_v) -> check_validated_migration(from_v, to_v, plan, arena, it),
   },
 };
+
+/// Validates both schemas and checks the transition `from_raw -> to_raw` governed by [plan].
+///
+/// Mirrors `migration::check_schema_migration`.
+check_schema_migration(
+  from_raw: VersionedStoreSchema,
+  to_raw: VersionedStoreSchema,
+  plan: MigrationPlan,
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationRes = check_store_migration(from_raw, to_raw, plan, arena, it);
+
+/// Validates every schema in [schemas] and checks each adjacent step in [plans].
+local run_validated_chain(
+  validated: [ValidatedStoreSchema],
+  plans: [MigrationPlan],
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationChainRes {
+  rep_st = loop i {
+    initial .reps: [MigrationReport] = [];
+    initial .err: [DiagDoc] | #none = #none;
+    while i < plans.len && err is #none;
+    match plans[i] {
+      #outOfBounds -> {
+        break;
+      },
+      pl -> match validated[i] {
+        #outOfBounds -> {
+          break;
+        },
+        va -> match validated[i + 1] {
+          #outOfBounds -> {
+            break;
+          },
+          vb -> match check_validated_migration(va, vb, pl, arena, it) {
+            #err(ds) -> {
+              err' = ds;
+            },
+            #ok(rep) -> {
+              reps' = reps.push(rep);
+            },
+          },
+        },
+      },
+    };
+  };
+  match rep_st.err { #none -> #ok(rep_st.reps), ds -> #err(ds) }
+}
+
+/// Iteratively verifies a linear chain of schema versions `[v0, v1, ..., vk]` paired with `k` [plans].
+check_migration_chain(
+  schemas: [VersionedStoreSchema],
+  plans: [MigrationPlan],
+  arena: TypeArena,
+  it: StringInterner,
+) -> CheckMigrationChainRes {
+  if schemas.len < MIN_CHAIN_SCHEMAS {
+    #err(
+      [
+        diag_error(
+          e_store_migration_breaking(),
+          span_synthetic(),
+          "migration chain requires at least two schema versions",
+        ),
+      ],
+    )
+  } else if plans.len + 1 != schemas.len {
+    #err(
+      [
+        diag_error(
+          e_store_migration_breaking(),
+          span_synthetic(),
+          "migration chain expected "
+            ++ fmt_int(schemas.len - 1)
+            ++ " plans for "
+            ++ fmt_int(schemas.len)
+            ++ " schemas, found "
+            ++ fmt_int(plans.len),
+        ),
+      ],
+    )
+  } else {
+    val_st = loop i {
+      initial .acc: [ValidatedStoreSchema] = [];
+      initial .err: [DiagDoc] | #none = #none;
+      while i < schemas.len && err is #none;
+      match schemas[i] {
+        #outOfBounds -> {
+          break;
+        },
+        sc -> match validate_store_schema(sc, it) {
+          #err(ds) -> {
+            err' = ds;
+          },
+          #ok(v) -> {
+            acc' = acc.push(v);
+          },
+        },
+      };
+    };
+    match val_st.err { #none -> run_validated_chain(val_st.acc, plans, arena, it), ds -> #err(ds) }
+  }
+}

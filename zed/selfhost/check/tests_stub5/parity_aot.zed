@@ -1,0 +1,75 @@
+//! Compact 4-way differential parity and `< 1 MB` stripped AOT ELF driver for Wave SH-STUB-5
+//! (`cost_check/derive_finish` and `member_res`).
+
+import check.cost_check.derive_finish.{
+  array_alloc_bytes,
+  combine_binop,
+  finish_arms_guarded,
+  finish_block_costs,
+  finish_loop,
+  finish_seq,
+};
+
+import check.cost_check.derive_size.{dc_const_one};
+
+import check.cost_check.expr.{cost_constant};
+
+import check.member_res.{
+  MemberResolution,
+  member_res_table_expr_struct_owner,
+  member_res_table_get,
+  member_res_table_insert,
+  member_res_table_insert_struct_origin,
+  member_res_table_is_empty,
+  member_res_table_iter,
+  member_res_table_len,
+  member_res_table_new,
+};
+
+import intern.interner.{SymId};
+
+import resolve.model.{DefId};
+
+import types.arena_node.{TypeId};
+
+/// Probes `cost_check/derive_finish` arithmetic, sequence, branch, loop, and block cost combinators.
+probe_cost() -> int {
+  c1 = dc_const_one();
+  c2 = combine_binop(#add, c1, c1);
+  c3 = combine_binop(#and, c1, c2);
+  seq_alloc = finish_seq([c1, c2, c3], true, 3);
+  arms = finish_arms_guarded(c1, [c1], [c2, c3]);
+  lp = finish_loop(c2, cost_constant(4));
+  blk = finish_block_costs([seq_alloc, arms, lp], 2);
+  ab = array_alloc_bytes(cost_constant(8));
+  s1 = match blk.work_ub { #sum(ts) -> if ts.len > 0 then 1 else 0, #unbounded -> 0 };
+  s2 = match ab { #sum(ts) -> if ts.len > 0 then 2 else 0, #unbounded -> 0 };
+  s1 + s2
+}
+
+/// Probes `member_res` insertion, lookup, struct origin tracking, and ascending-`ExprId` iteration.
+probe_member() -> int {
+  t0 = member_res_table_new();
+  empty_ok = if member_res_table_is_empty(t0) then 1 else 0;
+  r1: MemberResolution = #memberRecordField(field_name: SymId(raw: 10), field_ty: TypeId(raw: 1));
+  r2: MemberResolution = #memberRecordField(field_name: SymId(raw: 20), field_ty: TypeId(raw: 2));
+  t1 = member_res_table_insert(t0, 9, r2);
+  t2 = member_res_table_insert(t1, 3, r1);
+  t3 = member_res_table_insert_struct_origin(t2, 3, DefId(raw: 77));
+  len_ok = if member_res_table_len(t3) == 2 then 2 else 0;
+  got_ok = match member_res_table_get(t3, 3) { #none -> 0, _ -> 4 };
+  own_ok = match member_res_table_expr_struct_owner(t3, 3) {
+    #some(d) -> if d.raw == 77 then 8 else 0,
+    #none -> 0,
+  };
+  sorted = member_res_table_iter(t3);
+  ord_ok = if sorted.len == 2 {
+    e0 = match sorted[0] { #outOfBounds -> 99, (k, _) -> k };
+    e1 = match sorted[1] { #outOfBounds -> 0, (k, _) -> k };
+    if e0 < e1 then 16 else 0
+  } else { 0 };
+  empty_ok + len_ok + got_ok + own_ok + ord_ok
+}
+
+/// Entry point returning a deterministic checksum for 4-way differential parity and AOT ELF audit.
+main() -> int = probe_cost() * 100 + probe_member();

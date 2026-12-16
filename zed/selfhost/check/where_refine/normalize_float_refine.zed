@@ -1,0 +1,385 @@
+//! Bracket comparison (`T[op rhs]`), measure (`len`/`card`/`num`/`den`), and static rational literal
+//! refinement lowering (`design/04-02 §1.2.1`).
+//!
+//! Mirrors: crates/zed-check/src/where_refine/normalize_float.rs
+
+import check.lit.{e_invalid_range, eval_const_int, int_to_f64_bits, parse_rat_lit, round_f64_bits};
+
+import check.lit.range.{eval_const_bound};
+
+import check.s5b_core.env.{TypeEnv, env_push_diag};
+
+import check.where_refine.normalize_float.{
+  cmp_to_int_interval,
+  detect_base_float_kind,
+  refine_cmp_to_where,
+  try_apply_float_cmp,
+};
+
+import diag.model.{diag_error};
+
+import domains.bound.{Bound};
+
+import domains.congruence.{cong_top};
+
+import domains.core_rat.{Rat, rat_from_int, rat_neg};
+
+import domains.interval.{Interval, iv_at_least, iv_closed, iv_meet};
+
+import domains.product.{IntDomain, idom_meet, idom_reduce};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.ids.{ExprId};
+
+import syntax.ast.ty_pat_refine.{MeasureConstraint, RefineCmpOp, RefineMeasure};
+
+import types.arena.{ty_arena_get, ty_array_len, ty_int_interval};
+
+import types.arena_node.{TypeId, arena_carriers};
+
+import types.arena_ops.{ty_inter};
+
+import types.carrier.{carrier_mask_contains};
+
+import types.float_domain.{FloatKind};
+
+import types.subtype.{arena_is_subtype};
+
+/// Maximum interval count retained when meeting measure integer domains.
+local IDOM_MEET_MAX_INTERVALS = 256;
+
+/// Residual measure-domain accumulator populated by [lower_measure_refinement].
+struct MeasureDomains {
+  len_domain: IntDomain | #none,
+  card_domain: IntDomain | #none,
+  num_domain: IntDomain | #none,
+  den_domain: IntDomain | #none,
+}
+
+/// Constructs an empty [MeasureDomains] accumulator.
+measure_domains_empty() -> MeasureDomains = MeasureDomains(
+  len_domain: #none,
+  card_domain: #none,
+  num_domain: #none,
+  den_domain: #none,
+);
+
+/// Records an `E_INVALID_RANGE` diagnostic on [env] and returns `(updated_env, arena.never)`.
+local push_invalid_range(env: TypeEnv, span: Span, msg: Utf8String) -> (TypeEnv, TypeId) {
+  (env_push_diag(env, diag_error(e_invalid_range(), span, msg)), env.arena.never)
+}
+
+/// Evaluates [root] as a compile-time integer constant bound.
+local eval_const_range_int(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  root: ExprId,
+) -> int | #none = match eval_const_bound(env, ast, resolved, it, #none, root) { #crInt(n) -> n, _ -> #none };
+
+/// Evaluates [root] as a compile-time `f64` bit-pattern constant bound rounded to [target_float].
+local eval_const_range_f64(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  target_float: FloatKind | #none,
+  root: ExprId,
+) -> int | #none = match eval_const_bound(env, ast, resolved, it, target_float, root) {
+  #crFloat(v, _) -> v,
+  #crInt(n) -> round_f64_bits(int_to_f64_bits(n), match target_float { #none -> #f64, k -> k }),
+  #none -> #none,
+};
+
+/// Lowers a bracket comparison refinement `T[op rhs]` over `int` or IEEE-754 float carriers.
+lower_cmp_refinement(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  base: TypeId,
+  op: RefineCmpOp,
+  rhs: ExprId,
+  span: Span,
+) -> (TypeEnv, TypeId) = if arena_is_subtype(env.arena, base.raw, env.arena.int_ty.raw) {
+  match eval_const_range_int(env, ast, resolved, it, rhs) {
+    #none -> push_invalid_range(
+      env,
+      span,
+      "integer comparison refinement bound must be a compile-time integer constant",
+    ),
+    k -> {
+      r_ty = ty_int_interval(env.arena, cmp_to_int_interval(op, k));
+      nxt = ty_inter(r_ty.arena, [base, r_ty.id]);
+      env1 = env with { arena = nxt.arena };
+      if nxt.id.raw == env1.arena.never.raw {
+        push_invalid_range(env1, span, "empty integer comparison refinement")
+      } else { (env1, nxt.id) }
+    },
+  }
+} else {
+  match detect_base_float_kind(env.arena, base) {
+    #none -> push_invalid_range(
+      env,
+      span,
+      "comparison refinement base must be `int` or a floating-point type",
+    ),
+    fkind -> match eval_const_range_f64(env, ast, resolved, it, fkind, rhs) {
+      #none -> push_invalid_range(
+        env,
+        span,
+        "floating-point comparison refinement bound must be a compile-time numeric constant",
+      ),
+      v_bits -> {
+        res = try_apply_float_cmp(env.arena, base, refine_cmp_to_where(op), v_bits, true);
+        env1 = env with { arena = res[0] };
+        match res[1] {
+          #none -> push_invalid_range(env1, span, "invalid floating-point comparison refinement"),
+          ty -> if ty.raw == env1.arena.never.raw {
+            push_invalid_range(env1, span, "empty floating-point comparison refinement")
+          } else { (env1, ty) },
+        }
+      },
+    },
+  }
+};
+
+/// Meets optional [dst] with [src], returning `(consistent, merged)`.
+local meet_opt_measure(dst: IntDomain | #none, src: IntDomain) -> (bool, IntDomain | #none) = match dst {
+  #none -> (true, src),
+  lhs -> match idom_meet(lhs, src, IDOM_MEET_MAX_INTERVALS) {
+    #some(tight) -> (true, tight),
+    #none -> (false, lhs),
+    #refusal(_) -> (true, lhs),
+  },
+};
+
+/// Evaluates a [MeasureConstraint] into a reduced [IntDomain] clamped to optional [min_bound].
+local eval_measure_domain(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  constraint: MeasureConstraint,
+  min_bound: int | #none,
+  span: Span,
+) -> (TypeEnv, IntDomain | #none) {
+  raw_res: (TypeEnv, Interval | #none) = match constraint {
+    #cmp(mc) -> match eval_const_range_int(env, ast, resolved, it, mc.rhs) {
+      #none -> (push_invalid_range(env, span, "measure bound must be a compile-time integer")[0], #none),
+      k -> (env, cmp_to_int_interval(mc.op, k)),
+    },
+    #range(mr) -> {
+      lo_res: (TypeEnv, Bound | #none) = match mr.low {
+        #none -> (env, #negInf),
+        e -> match eval_const_range_int(env, ast, resolved, it, e) {
+          #none -> (
+            push_invalid_range(env, span, "measure range lower bound must be a compile-time integer")[0],
+            #none,
+          ),
+          v -> (env, #finite(v:)),
+        },
+      };
+      match lo_res[1] {
+        #none -> (lo_res[0], #none),
+        lo -> {
+          hi_res: (TypeEnv, Bound | #none) = match (mr.kind, mr.high) {
+            (#open, _) -> (lo_res[0], #posInf),
+            (_, #none) -> (lo_res[0], #posInf),
+            (kind, e) -> match eval_const_range_int(lo_res[0], ast, resolved, it, e) {
+              #none -> (
+                push_invalid_range(
+                  lo_res[0],
+                  span,
+                  "measure range upper bound must be a compile-time integer",
+                )[0],
+                #none,
+              ),
+              v -> (lo_res[0], #finite(v: if kind is #below then v - 1 else v)),
+            },
+          };
+          match hi_res[1] { #none -> (hi_res[0], #none), hi -> (hi_res[0], iv_closed(lo, hi)) }
+        },
+      }
+    },
+  };
+  match raw_res[1] {
+    #none -> (raw_res[0], #none),
+    raw_iv -> {
+      iv = match min_bound { #none -> raw_iv, mv -> iv_meet(raw_iv, iv_at_least(mv)) };
+      match idom_reduce(iv, cong_top(), #none) {
+        #none -> (
+          push_invalid_range(raw_res[0], span, "empty or out-of-domain measure refinement")[0],
+          #none,
+        ),
+        dom -> (raw_res[0], dom),
+      }
+    },
+  }
+}
+
+/// Applies a `len` measure domain [dom] onto array, string, or bytes [base].
+local apply_len_measure(env: TypeEnv, base: TypeId, dom: IntDomain, span: Span, extra: MeasureDomains) -> (
+  TypeEnv,
+  TypeId,
+  MeasureDomains,
+) = match ty_arena_get(env.arena, base) {
+  #array(elem, prev_len) -> {
+    merged: IntDomain | #none = match prev_len {
+      #none -> dom,
+      prev -> match idom_meet(prev, dom, IDOM_MEET_MAX_INTERVALS) { #some(t) -> t, _ -> #none },
+    };
+    match merged {
+      #none -> {
+        r = push_invalid_range(env, span, "empty array `len` refinement");
+        (r[0], r[1], extra)
+      },
+      tight -> {
+        ar = ty_array_len(env.arena, elem, tight);
+        (env with { arena = ar.arena }, ar.id, extra)
+      },
+    }
+  },
+  _ -> {
+    cs = arena_carriers(env.arena, base);
+    if carrier_mask_contains(cs, #utf8String) || carrier_mask_contains(cs, #bytes) {
+      m = meet_opt_measure(extra.len_domain, dom);
+      if !m[0] {
+        r = push_invalid_range(env, span, "empty `len` refinement");
+        (r[0], r[1], extra)
+      } else { (env, base, extra with { len_domain = m[1] }) }
+    } else {
+      r = push_invalid_range(env, span, "measure `len` requires a string, `Bytes`, or array base type");
+      (r[0], r[1], extra)
+    }
+  },
+};
+
+/// Lowers a bracket measure refinement (`len`, `card`, `num`, `den`) onto [base] and [extra].
+lower_measure_refinement(
+  env: TypeEnv,
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  it: StringInterner,
+  base: TypeId,
+  measure: RefineMeasure,
+  constraint: MeasureConstraint,
+  span: Span,
+  extra: MeasureDomains,
+) -> (TypeEnv, TypeId, MeasureDomains) {
+  min_b: int | #none = match measure { #len -> 0, #card -> 0, #den -> 1, #num -> #none };
+  ev = eval_measure_domain(env, ast, resolved, it, constraint, min_b, span);
+  env1 = ev[0];
+  match ev[1] {
+    #none -> (env1, env1.arena.never, extra),
+    dom -> match measure {
+      #len -> apply_len_measure(env1, base, dom, span, extra),
+      #card -> {
+        cs = arena_carriers(env1.arena, base);
+        if carrier_mask_contains(cs, #set) || carrier_mask_contains(cs, #map) {
+          m = meet_opt_measure(extra.card_domain, dom);
+          if !m[0] {
+            r = push_invalid_range(env1, span, "empty `card` refinement");
+            (r[0], r[1], extra)
+          } else { (env1, base, extra with { card_domain = m[1] }) }
+        } else {
+          r = push_invalid_range(env1, span, "measure `card` requires a `Set` or `Map` base type");
+          (r[0], r[1], extra)
+        }
+      },
+      #num -> {
+        cs = arena_carriers(env1.arena, base);
+        if !carrier_mask_contains(cs, #rat) {
+          r = push_invalid_range(env1, span, "measure `num`/`den` requires base type `rat`");
+          (r[0], r[1], extra)
+        } else {
+          m = meet_opt_measure(extra.num_domain, dom);
+          if !m[0] {
+            r = push_invalid_range(env1, span, "empty rational measure refinement");
+            (r[0], r[1], extra)
+          } else { (env1, base, extra with { num_domain = m[1] }) }
+        }
+      },
+      #den -> {
+        cs = arena_carriers(env1.arena, base);
+        if !carrier_mask_contains(cs, #rat) {
+          r = push_invalid_range(env1, span, "measure `num`/`den` requires base type `rat`");
+          (r[0], r[1], extra)
+        } else {
+          m = meet_opt_measure(extra.den_domain, dom);
+          if !m[0] {
+            r = push_invalid_range(env1, span, "empty rational measure refinement");
+            (r[0], r[1], extra)
+          } else { (env1, base, extra with { den_domain = m[1] }) }
+        }
+      },
+    },
+  }
+}
+
+/// Peels trivial single-tail blocks and annotation wrappers around [expr].
+local unwrap_annot_or_block(ast: AstArena, expr: ExprId) -> ExprId = loop {
+  initial .cur = expr;
+  initial done = false;
+  while !done;
+  match arena_expr(ast, cur) {
+    #annotated(ae) -> {
+      cur' = ae.expr;
+    },
+    #block(bl) -> if bl.stmts.len == 0 {
+      match bl.tail {
+        #none -> {
+          done' = true;
+        },
+        t -> {
+          cur' = t;
+        },
+      }
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.cur;
+
+/// Evaluates a static rational or integer literal expression (with optional unary negation).
+eval_static_rat(ast: AstArena, it: StringInterner, root: ExprId) -> Rat | #none = loop {
+  initial cur = root;
+  initial neg = false;
+  initial done = false;
+  initial .res: Rat | #none = #none;
+  while !done;
+  e = unwrap_annot_or_block(ast, cur);
+  match arena_expr(ast, e) {
+    #rat(sym) -> {
+      done' = true;
+      res' = match interner_resolve(it, sym) {
+        #none -> #none,
+        raw -> match parse_rat_lit(raw) { #none -> #none, r -> if neg then rat_neg(r) else r },
+      };
+    },
+    #int(_) -> {
+      done' = true;
+      res' = match eval_const_int(ast, it, e) { #none -> #none, n -> rat_from_int(if neg then -n else n) };
+    },
+    #unary(u) -> if u.op is #neg {
+      neg' = !neg;
+      cur' = u.operand;
+    } else {
+      done' = true;
+    },
+    _ -> {
+      done' = true;
+    },
+  };
+}.res;

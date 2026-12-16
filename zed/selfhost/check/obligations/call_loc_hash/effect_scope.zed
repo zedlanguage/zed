@@ -1,22 +1,139 @@
-//! Lexically scoped pattern binder, indexed-expr, and statement helpers for subtree effect queries.
+//! Lexically scoped pattern binder, indexed-expr, classifier, and statement-list helpers for
+//! `eval_non_diag_effect` (`design/04-06 §1.1(6)`).
 //!
 //! Mirrors: crates/zed-check/src/obligations/call_loc_hash/effect_scope.rs
 
+import check.obligations.call_loc_hash.env.{
+  ScopedDiagEnv,
+  scoped_env_is_effectful_callee,
+  scoped_env_is_effectful_fn,
+  scoped_env_set_local_var,
+};
+
+import intern.interner.{StringInterner, SymId};
+
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
 import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
 
-import check.obligations.call_loc_hash.env.{ScopedDiagEnv, scoped_env_set_local_var};
+import syntax.ast.ids.{ExprId, PatId, StmtId};
 
-import check.ports_consume.walk.{collect_pat_binders};
+import syntax.ast.ty_pat.{PatField};
 
-import intern.interner.{SymId};
+/// Explicit worklist frame for lexically scoped subtree effect evaluation.
+///
+/// Mirrors `effect::EffFrame`.
+type ScopedEffFrame = #eval(ExprId, bool, bool)
+  | #evalStmt(StmtId, bool, bool)
+  | #finish(ExprId, int, bool, bool, int)
+  | #orValues(int)
+  | #enterScope
+  | #popScope
+  | #bindLocalFlags(SymId, bool, bool)
+  | #bindLocalFromExpr(SymId, ExprId)
+  | #bindPat(PatId);
 
-import syntax.ast.{AstArena};
+/// Appends pattern field sub-patterns to [stk0] and punned field symbols to [out0].
+push_pat_fields(fields: [PatField], stk0: [PatId], out0: [SymId]) -> ([PatId], [SymId]) {
+  st = loop i {
+    initial .stk = stk0;
+    initial .out = out0;
+    while i < fields.len;
+    match fields[i] {
+      #outOfBounds -> {
+        break;
+      },
+      f -> match f.pat {
+        #none -> {
+          out' = out.push(f.name);
+        },
+        p -> {
+          stk' = stk.push(p);
+        },
+      },
+    };
+  };
+  (st.stk, st.out)
+}
 
-import syntax.ast.ids.{ExprId, PatId};
+/// Pushes all pattern IDs in [ps] onto [stk0].
+push_pat_ids(ps: [PatId], stk0: [PatId]) -> [PatId] = loop i {
+  initial .stk = stk0;
+  while i < ps.len;
+  match ps[i] {
+    #outOfBounds -> {
+      break;
+    },
+    p -> {
+      stk' = stk.push(p);
+    },
+  };
+}.stk;
+
+/// Strictly iterative collector of all variable binder symbols introduced by pattern [root].
+///
+/// Mirrors `effect_scope::for_each_pat_binder`.
+collect_pat_binders_full(ast: AstArena, root: PatId) -> [SymId] = loop {
+  initial .stk: [PatId] = [root];
+  initial .out: [SymId] = [];
+  while stk.len > 0;
+  match stk.pop() {
+    #empty -> {
+      break;
+    },
+    (s0, pid) -> match arena_pat(ast, pid) {
+      #name(sym) -> {
+        stk' = s0;
+        out' = out.push(sym);
+      },
+      #is(pi) -> {
+        stk' = s0;
+        out' = match pi.binder { #none -> out, sym -> out.push(sym) };
+      },
+      #tuple(ps) -> {
+        stk' = push_pat_ids(ps, s0);
+      },
+      #or(ps) -> {
+        stk' = push_pat_ids(ps, s0);
+      },
+      #atom(pa) -> {
+        s1 = push_pat_ids(pa.ordered, s0);
+        (s2, o2) = push_pat_fields(pa.fields, s1, out);
+        stk' = s2;
+        out' = o2;
+      },
+      #ctor(pc) -> {
+        (s2, o2) = push_pat_fields(pc.fields, s0, out);
+        stk' = s2;
+        out' = o2;
+      },
+      #record(fields) -> {
+        (s2, o2) = push_pat_fields(fields, s0, out);
+        stk' = s2;
+        out' = o2;
+      },
+      #list(pl) -> {
+        stk' = push_pat_ids(pl.items, s0);
+        out' = match pl.rest { #none -> out, r -> out.push(r) };
+      },
+      _ -> {
+        stk' = s0;
+      },
+    },
+  };
+}.out;
 
 /// Binds every variable introduced by pattern [root] as an unknown callable in [env].
+///
+/// Mirrors `effect_scope::bind_pat_unknown`.
 bind_pat_unknown(ast: AstArena, root: PatId, env: ScopedDiagEnv) -> ScopedDiagEnv {
-  syms = collect_pat_binders(ast, root, []);
+  syms = collect_pat_binders_full(ast, root);
   loop i {
     initial .e = env;
     while i < syms.len;
@@ -25,6 +142,8 @@ bind_pat_unknown(ast: AstArena, root: PatId, env: ScopedDiagEnv) -> ScopedDiagEn
 }
 
 /// Collects all key, boundary-key, boundary-value, and body expressions of an indexed definition.
+///
+/// Mirrors `nested::collect_indexed_exprs`.
 collect_indexed_exprs(keys: [IndexKey], value: ExprId, boundaries: [BoundaryItem]) -> [ExprId] {
   e1 = loop i {
     initial .a: [ExprId] = [];
@@ -70,3 +189,145 @@ collect_indexed_exprs(keys: [IndexKey], value: ExprId, boundaries: [BoundaryItem
   }.a;
   e2.push(value)
 }
+
+/// Returns `true` when [expr] is syntactically guaranteed to produce a non-callable pure value.
+///
+/// Mirrors `effect_scope::is_pure_non_callable_expr`.
+is_pure_non_callable_expr_node(expr: Expr) -> bool = match expr {
+  #int(_) -> true,
+  #rat(_) -> true,
+  #float(_) -> true,
+  #string(_) -> true,
+  #bool(_) -> true,
+  #atom(_) -> true,
+  #range(_) -> true,
+  #stringInterp(_) -> true,
+  #is(_) -> true,
+  #unary(_) -> true,
+  #binary(_) -> true,
+  _ -> false,
+};
+
+/// Classifies a bare identifier [sym] into `(is_impure_callable, is_unknown_callable)`.
+///
+/// Mirrors `effect_scope::classify_sym_flags`.
+classify_sym_flags(it: StringInterner, env: ScopedDiagEnv, sym: SymId) -> (bool, bool) {
+  if scoped_env_is_effectful_fn(env, it, sym) { (true, false) } else if scoped_env_is_effectful_callee(
+    env,
+    it,
+    sym,
+    false,
+  ) { (false, true) } else { (false, false) }
+}
+
+/// Classifies a local RHS expression [eid] into `(is_impure_callable, is_unknown_callable)`.
+classify_rhs_callable_flags(ast: AstArena, it: StringInterner, env: ScopedDiagEnv, eid: ExprId) -> (
+  bool,
+  bool,
+) = match arena_expr(ast, eid) {
+  #none -> (false, true),
+  #name(sym) -> classify_sym_flags(it, env, sym),
+  #annotated(a) -> classify_rhs_callable_flags(ast, it, env, a.expr),
+  #withFacet(wf) -> classify_rhs_callable_flags(ast, it, env, wf.base),
+  #without(wo) -> classify_rhs_callable_flags(ast, it, env, wo.base),
+  #array(_) -> (false, false),
+  #tuple(_) -> (false, false),
+  #record(_) -> (false, false),
+  #display(_) -> (false, false),
+  e -> if is_pure_non_callable_expr_node(e) then (false, false) else (false, true),
+};
+
+/// Maps each lambda parameter index to its matching argument index under A7 named/positional rules.
+///
+/// Mirrors `call_loc_nested::map_iife_param_to_arg`.
+map_iife_param_to_arg(params: [Param], args: [CallArg]) -> [int | #none] {
+  init_map = loop i {
+    initial .m: [int | #none] = [];
+    while i < params.len;
+    m' = m.push(#none);
+  }.m;
+  loop ai {
+    initial .slots = init_map;
+    initial .pos = 0;
+    while ai < args.len;
+    match args[ai] {
+      #outOfBounds -> {
+        break;
+      },
+      arg -> match arg.label {
+        #none -> if pos < params.len {
+          slots' = slots.set(pos, ai) else #outOfBounds -> slots;
+          pos' = pos + 1;
+        },
+        lbl -> {
+          pidx = loop j {
+            initial .f = -1;
+            while j < params.len;
+            match params[j] {
+              #outOfBounds -> {
+                break;
+              },
+              p -> if p.name.raw == lbl.raw {
+                f' = j;
+                break;
+              },
+            };
+          }.f;
+          if pidx >= 0 {
+            slots' = slots.set(pidx, ai) else #outOfBounds -> slots;
+          };
+        },
+      },
+    };
+  }.slots
+}
+
+/// Queues expression list [es] onto [frames] / [vals] with `#orValues` reduction when `es.len > 1`.
+///
+/// Mirrors `effect_scope::push_stmt_expr_list`.
+push_stmt_expr_list(
+  es: [ExprId],
+  check_control: bool,
+  in_loop: bool,
+  frames: [ScopedEffFrame],
+  vals: [bool],
+) -> ([ScopedEffFrame], [bool]) {
+  if es.len == 0 { (frames, vals.push(false)) } else if es.len == 1 {
+    (frames.push(#eval(es[0] else #outOfBounds -> -1, check_control, in_loop)), vals)
+  } else {
+    f1 = frames.push(#orValues(es.len));
+    f2 = loop {
+      initial i = es.len - 1;
+      initial .fs = f1;
+      while i >= 0;
+      fs' = fs.push(#eval(es[i] else #outOfBounds -> -1, check_control, in_loop));
+      i' = i - 1;
+    }.fs;
+    (f2, vals)
+  }
+}
+
+/// Collects value expressions from annotation argument lists.
+collect_annot_exprs(annots: [Annot]) -> [ExprId] = loop i {
+  initial .es: [ExprId] = [];
+  while i < annots.len;
+  match annots[i] {
+    #outOfBounds -> {
+      break;
+    },
+    a -> {
+      es' = loop j {
+        initial .e2 = es;
+        while j < a.args.len;
+        match a.args[j] {
+          #outOfBounds -> {
+            break;
+          },
+          arg -> {
+            e2' = match arg.value { #none -> e2, v -> e2.push(v) };
+          },
+        };
+      }.e2;
+    },
+  };
+}.es;

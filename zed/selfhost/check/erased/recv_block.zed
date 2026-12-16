@@ -1,74 +1,483 @@
-//! Block-tail receiver shape resolution and struct field default auditing for `@erased`.
+//! Sequential block-expression receiver-shape resolution, flattened struct default auditing, and
+//! return-origin control-flow stepping for `@erased`.
 //!
 //! Mirrors: crates/zed-check/src/erased/recv_block.rs
 
-import check.erased.index.{ErasedIndex, WalkState, WalkTask};
+import check.erased.index.{CallableOrigin, ErasedIndex, WalkState, WalkTask};
 
 import check.erased.model.{SpecContext};
 
-import check.erased.type_scope.{FlattenedStructField, RecvKind, scoped_struct_get};
+import check.erased.type_scope.{FlattenedStructField, RecvKind, TypeTarget, scoped_struct_get, scoped_ty_get};
 
-import syntax.ast.{AstArena, arena_expr};
+import intern.interner.{SymId};
 
-import syntax.ast.ids.{DeclId, ExprId};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
 
-/// Resolves the [RecvKind] of a block's trailing expression iteratively.
-resolve_block_recv_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, root: ExprId) -> RecvKind | #none {
-  tail = loop {
-    initial .cur = root;
+import syntax.ast.decl_annot.{BindTarget};
+
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+
+/// Projection step collected while peeling an expression chain inside a block.
+local type BlockRecvStep = #field(SymId) | #method(SymId) | #index;
+
+/// Merges an explicit annotation [RecvKind] with an inferred RHS [RecvKind].
+local merge_block_bind_kind(explicit: RecvKind | #none, inferred: RecvKind | #none) -> RecvKind
+  | #none = match explicit {
+  #anonRecord -> match inferred { #none -> #anonRecord, inf -> inf },
+  #none -> inferred,
+  other -> other,
+};
+
+/// Resolves a type symbol [sym] against block-local [b_types] first, then outer lexical/top-level scopes.
+local lookup_block_type_target(
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  cur_owner: DeclId | #none,
+  sym: SymId,
+) -> TypeTarget | #none = match cur_owner {
+  #none -> match b_types.get(sym.raw) { #notFound -> scoped_ty_get(st.type_scope, sym), t -> t },
+  _ -> idx.top_type_targets.get(sym.raw) else #notFound -> #none,
+};
+
+/// Resolves AST type [ty_id] to a [RecvKind] honoring block-local `struct` and `type` declarations.
+local resolve_block_ty(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  ty_id: TypeId,
+) -> RecvKind | #none {
+  resolve_block_ty_in(ast, idx, st, b_types, #none, ty_id, 0)
+}
+
+/// Extracts the trailing symbol from a `#name` or `#apply` AST type, if present.
+local type_path_tail(ast: AstArena, tid: TypeId) -> SymId | #none = match arena_ty(ast, tid) {
+  #name(path) -> if path.len > 0 { path[path.len - 1] else #outOfBounds -> #none } else { #none },
+  #apply(ap) -> if ap.path.len > 0 { ap.path[ap.path.len - 1] else #outOfBounds -> #none } else { #none },
+  _ -> #none,
+};
+
+/// Depth-bounded helper resolving [ty_id] (including `[Elem]` arrays and alias chains) in [b_types].
+local resolve_block_ty_in(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  init_owner: DeclId | #none,
+  init_ty: TypeId,
+  depth: int,
+) -> RecvKind | #none = if depth > 4 { #none } else {
+  loop {
+    initial cur_owner = init_owner;
+    initial cur_ty = init_ty;
+    initial visited: Map(int, bool) = Map();
+    initial .res: RecvKind | #none = #none;
     initial done = false;
     while !done;
-    match arena_expr(ast, cur) {
-      #block(b) -> match b.tail {
+    match arena_ty(ast, cur_ty) {
+      #array(elem) -> {
+        res' = match resolve_block_ty_in(ast, idx, st, b_types, cur_owner, elem, depth + 1) {
+          #struct(d) -> #arrayOf(d),
+          _ -> #none,
+        };
+        done' = true;
+      },
+      #record(_) -> {
+        res' = #anonRecord;
+        done' = true;
+      },
+      _ -> match type_path_tail(ast, cur_ty) {
         #none -> {
           done' = true;
         },
-        t -> {
-          cur' = t;
+        sym -> match lookup_block_type_target(idx, st, b_types, cur_owner, sym) {
+          #none -> {
+            done' = true;
+          },
+          #struct(d) -> {
+            res' = #struct(d);
+            done' = true;
+          },
+          #alias(adid) -> if visited.contains(adid) {
+            done' = true;
+          } else {
+            visited' = visited.set(adid, true);
+            match idx.type_alias_rhs.get(adid) {
+              #notFound -> {
+                done' = true;
+              },
+              rhs -> {
+                cur_ty' = rhs;
+                cur_owner' = adid;
+              },
+            };
+          },
         },
+      },
+    };
+  }.res
+};
+
+/// Applies one collected [BlockRecvStep] onto [rk].
+local apply_block_recv_step(idx: ErasedIndex, rk: RecvKind, step: BlockRecvStep) -> RecvKind
+  | #none = match rk {
+  #struct(sd) -> match step {
+    #field(f) -> idx.field_kinds.get((sd, f.raw)) else #notFound -> #none,
+    #method(m) -> idx.method_return_kinds.get((sd, m.raw)) else #notFound -> #none,
+    #index -> #none,
+  },
+  #arrayOf(sd) -> match step { #index -> #struct(sd), _ -> #none },
+  _ -> #none,
+};
+
+/// Resolves the [RecvKind] of an expression [root] inside a block with local [b_types] and [b_vars].
+local resolve_block_expr_kind(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  b_vars: Map(int, RecvKind | #none),
+  root: ExprId,
+) -> RecvKind | #none {
+  unw = loop {
+    initial .cur = root;
+    initial .steps: [BlockRecvStep] = [];
+    initial done = false;
+    while !done;
+    match arena_expr(ast, cur) {
+      #field(f) -> {
+        steps' = steps.push(#field(f.field));
+        cur' = f.receiver;
+      },
+      #safeField(f) -> {
+        steps' = steps.push(#field(f.field));
+        cur' = f.receiver;
+      },
+      #methodCall(mc) -> {
+        steps' = steps.push(#method(mc.method));
+        cur' = mc.receiver;
+      },
+      #index(ix) -> {
+        steps' = steps.push(#index);
+        cur' = ix.receiver;
+      },
+      #with(w) -> {
+        cur' = w.base;
+      },
+      #withFacet(wf) -> {
+        cur' = wf.base;
+      },
+      #without(wo) -> {
+        cur' = wo.base;
       },
       #annotated(a) -> {
         cur' = a.expr;
+      },
+      #block(b) -> if b.stmts.len == 0 {
+        match b.tail {
+          #none -> {
+            done' = true;
+          },
+          t -> {
+            cur' = t;
+          },
+        }
+      } else {
+        done' = true;
       },
       _ -> {
         done' = true;
       },
     };
-  }.cur;
-  match arena_expr(ast, tail) {
+  };
+  leaf: RecvKind | #none = match arena_expr(ast, unw.cur) {
     #this -> match st.this_struct { #none -> #none, d -> #struct(d) },
-    #name(sym) -> st.var_structs.get(sym.raw) else #notFound -> #none,
     #record(_) -> #literalRecord,
+    #name(s) -> match b_vars.get(s.raw) {
+      #notFound -> st.var_structs.get(s.raw) else #notFound -> #none,
+      v -> v,
+    },
     #call(c) -> match arena_expr(ast, c.callee) {
-      #name(sym) -> if st.var_structs.contains(sym.raw) { #none } else {
-        match scoped_struct_get(st.struct_scope, sym) {
-          #none -> idx.fn_return_kinds.get(sym.raw) else #notFound -> #none,
+      #name(s) -> if b_vars.contains(s.raw) || st.var_structs.contains(s.raw) { #none } else {
+        b_sd: DeclId | #none = match b_types.get(s.raw) { #struct(d) -> d, _ -> #none };
+        match b_sd {
+          #none -> match scoped_struct_get(st.struct_scope, s) {
+            #none -> idx.fn_return_kinds.get(s.raw) else #notFound -> #none,
+            d -> #struct(d),
+          },
           d -> #struct(d),
         }
       },
       _ -> #none,
     },
     _ -> #none,
+  };
+  loop {
+    initial i = unw.steps.len - 1;
+    initial .rk: RecvKind | #none = leaf;
+    while i >= 0 && rk is not #none;
+    match unw.steps[i] {
+      #outOfBounds -> {
+        break;
+      },
+      step -> {
+        rk' = apply_block_recv_step(idx, rk, step);
+      },
+    };
+    i' = i - 1;
+  }.rk
+}
+
+/// Records block-local bindings from `targets : ty = value` into [b_vars].
+local record_block_bind(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  b_vars: Map(int, RecvKind | #none),
+  targets: [BindTarget],
+  ty: TypeId | #none,
+  value: ExprId,
+) -> Map(int, RecvKind | #none) {
+  explicit: RecvKind | #none = match ty { #none -> #none, t -> resolve_block_ty(ast, idx, st, b_types, t) };
+  inferred = resolve_block_expr_kind(ast, idx, st, b_types, b_vars, value);
+  k = merge_block_bind_kind(explicit, inferred);
+  loop i {
+    initial .bv = b_vars;
+    while i < targets.len;
+    bv' = match targets[i] {
+      #outOfBounds -> bv,
+      #name(s) -> bv.set(s.raw, if targets.len == 1 then k else #none),
+      #wild -> bv,
+    };
+  }.bv
+}
+
+/// Processes one statement [sid] in a block, updating `(b_types, b_vars, early_return)`.
+local step_block_stmt_recv(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  b_vars: Map(int, RecvKind | #none),
+  sid: StmtId,
+) -> (Map(int, TypeTarget), Map(int, RecvKind | #none), bool) = match arena_stmt(ast, sid) {
+  #return(_) -> (b_types, b_vars, true),
+  #bind(sb) -> (
+    b_types,
+    record_block_bind(ast, idx, st, b_types, b_vars, sb.targets, sb.ty, sb.value),
+    false,
+  ),
+  #initial(si) -> match si.target {
+    #typed(it) -> {
+      explicit = resolve_block_ty(ast, idx, st, b_types, it.ty);
+      inferred = resolve_block_expr_kind(ast, idx, st, b_types, b_vars, si.value);
+      (b_types, b_vars.set(it.name.raw, merge_block_bind_kind(explicit, inferred)), false)
+    },
+    #names(ns) -> {
+      k: RecvKind | #none = if ns.len == 1 {
+        resolve_block_expr_kind(ast, idx, st, b_types, b_vars, si.value)
+      } else { #none };
+      bv2 = loop j {
+        initial .bv = b_vars;
+        while j < ns.len;
+        bv' = match ns[j] { #outOfBounds -> bv, n -> bv.set(n.raw, k) };
+      }.bv;
+      (b_types, bv2, false)
+    },
+    _ -> (b_types, b_vars, false),
+  },
+  #decl(did) -> {
+    cur = loop {
+      initial .c = did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
+        },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    match arena_decl(ast, cur) {
+      #struct(sd) -> (b_types.set(sd.name.raw, #struct(cur)), b_vars.remove(sd.name.raw), false),
+      #typeAlias(ta) -> (b_types.set(ta.name.raw, #alias(cur)), b_vars, false),
+      #bind(db) -> (
+        b_types,
+        record_block_bind(ast, idx, st, b_types, b_vars, db.targets, db.ty, db.value),
+        false,
+      ),
+      _ -> (b_types, b_vars, false),
+    }
+  },
+  _ -> (b_types, b_vars, false),
+};
+
+/// Sequentially resolves the [RecvKind] of a block expression [root], honoring block-local `struct`, `type`,
+/// and local bindings without mutating [st] (`R6-R9-U2`).
+resolve_block_recv_kind(ast: AstArena, idx: ErasedIndex, st: WalkState, root: ExprId) -> RecvKind
+  | #none = match arena_expr(ast, root) {
+  #block(b) -> match b.tail {
+    #none -> #none,
+    tail -> {
+      res = loop i {
+        initial .bt: Map(int, TypeTarget) = Map();
+        initial .bv: Map(int, RecvKind | #none) = Map();
+        initial .early = false;
+        while i < b.stmts.len && !early;
+        sid = b.stmts[i] else #outOfBounds -> -1;
+        r = step_block_stmt_recv(ast, idx, st, bt, bv, sid);
+        bt' = r[0];
+        bv' = r[1];
+        early' = r[2];
+      };
+      if res.early then #none else resolve_block_expr_kind(ast, idx, st, res.bt, res.bv, tail)
+    },
+  },
+  _ -> resolve_block_expr_kind(ast, idx, st, Map(), Map(), root),
+};
+
+/// Schedules audit tasks for every default expression on struct [struct_decl] with earlier sibling fields
+/// bound left-to-right inside an isolated scope (`R6-R9-U2`).
+collect_struct_default_tasks(idx: ErasedIndex, struct_decl: DeclId) -> [WalkTask] {
+  ffs: [FlattenedStructField] = idx.struct_flat_fields.get(struct_decl) else #notFound -> [];
+  if ffs.len == 0 { [] } else {
+    t1 = loop {
+      initial i = ffs.len - 1;
+      initial .tasks: [WalkTask] = [#popScope];
+      while i >= 0;
+      tasks' = match ffs[i] {
+        #outOfBounds -> tasks,
+        ff -> {
+          is_erased = idx.erased_fields.contains((struct_decl, ff.name.raw));
+          fkind: RecvKind | #none = idx.field_kinds.get((struct_decl, ff.name.raw)) else #notFound -> #none;
+          orig: CallableOrigin = if idx.arrow_fields.contains((struct_decl, ff.name.raw)) { #opaque } else {
+            #knownPure
+          };
+          t_bind = tasks.push(#bindLocal(ff.name, fkind, is_erased, orig));
+          match ff.default_expr {
+            #none -> t_bind,
+            def_e -> {
+              ctx: SpecContext = if is_erased then #erasedExpr else #runtime;
+              tgt: DeclId | #none = match fkind { #struct(d) -> d, _ -> #none };
+              t_bind.push(#expr(def_e, ctx, tgt))
+            },
+          }
+        },
+      };
+      i' = i - 1;
+    }.tasks;
+    t1.push(#pushScope)
   }
 }
 
-/// Schedules audit tasks for every default expression on struct [struct_decl].
-collect_struct_default_tasks(idx: ErasedIndex, struct_decl: DeclId) -> [WalkTask] {
-  ffs: [FlattenedStructField] = idx.struct_flat_fields.get(struct_decl) else #notFound -> [];
-  loop i {
-    initial .tasks: [WalkTask] = [];
-    while i < ffs.len;
-    tasks' = match ffs[i] {
-      #outOfBounds -> tasks,
-      ff -> match ff.default_expr {
-        #none -> tasks,
-        def_e -> {
-          ctx: SpecContext = if idx.erased_fields.contains((struct_decl, ff.name.raw)) { #erasedExpr } else {
-            #runtime
-          };
-          tasks.push(#expr(def_e, ctx, #none))
+/// Collects direct `Stmt::Return` values and child expressions from one statement [sid].
+local step_ret_stmt(ast: AstArena, sid: StmtId, val_kids: [ExprId], ret_kids: [ExprId]) -> (
+  [ExprId],
+  [ExprId],
+) = match arena_stmt(ast, sid) {
+  #return(vals) -> (val_kids ++ vals, ret_kids),
+  #expr(e) -> (val_kids, ret_kids.push(e)),
+  #bind(sb) -> (val_kids, ret_kids.push(sb.value)),
+  #initial(si) -> (val_kids, ret_kids.push(si.value)),
+  #while(e) -> (val_kids, ret_kids.push(e)),
+  #until(e) -> (val_kids, ret_kids.push(e)),
+  #push(sp) -> (val_kids, ret_kids.push(sp.value)),
+  #emit(se) -> (val_kids, ret_kids.push(se.value)),
+  #decl(did) -> {
+    cur = loop {
+      initial .c = did;
+      initial done = false;
+      while !done;
+      match arena_decl(ast, c) {
+        #annotated(a) -> {
+          c' = a.decl;
         },
-      },
+        _ -> {
+          done' = true;
+        },
+      };
+    }.c;
+    match arena_decl(ast, cur) {
+      #expr(e) -> (val_kids, ret_kids.push(e)),
+      #bind(db) -> (val_kids, ret_kids.push(db.value)),
+      #push(dp) -> (val_kids, ret_kids.push(dp.value)),
+      _ -> (val_kids, ret_kids),
+    }
+  },
+  _ -> (val_kids, ret_kids),
+};
+
+/// Collects direct `Stmt::Return` value origins (`val_kids`) and child control-flow expressions (`ret_kids`)
+/// for [eid], strictly stopping at inner `#lambda` and `#function`/`#method` boundaries.
+step_ret_origin(ast: AstArena, eid: ExprId, val_kids: [ExprId], ret_kids: [ExprId]) -> (
+  [ExprId],
+  [ExprId],
+) = match arena_expr(ast, eid) {
+  #lambda(_) -> (val_kids, ret_kids),
+  #block(b) -> {
+    res = loop i {
+      initial .vk = val_kids;
+      initial .rk = ret_kids;
+      while i < b.stmts.len;
+      sid = b.stmts[i] else #outOfBounds -> -1;
+      r = step_ret_stmt(ast, sid, vk, rk);
+      vk' = r[0];
+      rk' = r[1];
     };
-  }.tasks
-}
+    rk2 = match b.tail { #none -> res.rk, t -> res.rk.push(t) };
+    (res.vk, rk2)
+  },
+  #if(ie) -> {
+    rk1 = ret_kids.push(ie.cond).push(ie.then_branch);
+    (val_kids, match ie.else_branch { #none -> rk1, eb -> rk1.push(eb) })
+  },
+  #match(m) -> {
+    rk1 = loop i {
+      initial .rk = ret_kids.push(m.scrutinee);
+      while i < m.arms.len;
+      rk' = match m.arms[i] {
+        #outOfBounds -> rk,
+        a -> {
+          r0 = match a.guard { #none -> rk, g -> rk.push(g) };
+          r0.push(a.body)
+        },
+      };
+    }.rk;
+    (val_kids, rk1)
+  },
+  #else(el) -> {
+    rk1 = loop i {
+      initial .rk = ret_kids.push(el.expr);
+      while i < el.arms.len;
+      rk' = match el.arms[i] { #outOfBounds -> rk, a -> rk.push(a.body) };
+    }.rk;
+    (val_kids, rk1)
+  },
+  #loop(lp) -> (val_kids, ret_kids.push(lp.body)),
+  #for(fe) -> {
+    rk1 = loop i {
+      initial .rk = ret_kids;
+      while i < fe.gens.len;
+      rk' = match fe.gens[i] { #outOfBounds -> rk, g -> rk.push(g.iter) };
+    }.rk;
+    rk2 = match fe.guard { #none -> rk1, g -> rk1.push(g) };
+    (val_kids, rk2.push(fe.body))
+  },
+  #remap(r) -> {
+    rk1 = loop i {
+      initial .rk = ret_kids.push(r.source);
+      while i < r.out_keys.len;
+      rk' = match r.out_keys[i] { #outOfBounds -> rk, ok -> rk.push(ok.expr) };
+    }.rk;
+    rk2 = rk1.push(r.out_val);
+    (val_kids, match r.reducer { #none -> rk2, red -> rk2.push(red) })
+  },
+  #annotated(a) -> (val_kids, ret_kids.push(a.expr)),
+  #withFacet(wf) -> (val_kids, ret_kids.push(wf.base)),
+  #without(wo) -> (val_kids, ret_kids.push(wo.base)),
+  _ -> (val_kids, ret_kids),
+};

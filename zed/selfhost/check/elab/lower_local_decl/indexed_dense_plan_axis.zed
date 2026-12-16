@@ -1,0 +1,312 @@
+//! Bounded-domain range/hi extraction helpers backing `check.elab.lower_local_decl.indexed_dense_plan`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_dense_plan.rs
+
+import intern.interner.{StringInterner, SymId};
+
+import resolve.lookup.{ResolvedUnit};
+
+import span.types.{Span};
+
+import syntax.ast.{AstArena, arena_expr};
+
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.lower_expr_step.{ZirLowerer};
+
+import resolve.model.{DefId};
+
+import check.elab.lower_local_decl.indexed_dense_scan.{HiSpec, collect_def_index_reads, expr_matches_hi};
+
+import check.s4_core.plan_types.{SignedAxisStep};
+
+import check.gen.boundary_expr.{classify_relative_offset, extract_const_i64};
+
+import check.gen.bounds_prop.{type_int_bounds};
+
+import check.s4_core.ast_walk.{resolved_expr_res};
+
+import check.s4_core.typed_unit.{TypedUnit, typed_def_type};
+
+/// Maximum safe `i64` bound (`i64::MAX - 4`) leaving headroom for offset/length arithmetic.
+local I64_MAX_SAFE = 9223372036854775803;
+
+/// State accumulated while scanning boundary clauses for one axis.
+struct AxisBoundScan { ok: bool, lo: int, has_min_req: bool, min_req_hi: int }
+
+/// Parses a closed or half-open integer range `lo..=end` / `lo..<end` with constant [lo].
+parse_closed_range_impl(ast: AstArena, interner: StringInterner, iter: ExprId) -> (int, ExprId, bool)
+  | #none = match arena_expr(ast, iter) {
+  #range(r) -> match r.end {
+    #none -> #none,
+    end_e -> match extract_const_i64(ast, interner, r.start) {
+      #none -> #none,
+      lo -> (lo, end_e, match r.kind { #below -> true, _ -> false }),
+    },
+  },
+  _ -> #none,
+};
+
+/// Extracts a loop-invariant `(HiSpec, hi_max)` upper bound from [expr] (adjusted by `-1` when [below]).
+extract_hi_spec_impl(
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  typed: TypedUnit,
+  expr: ExprId,
+  below: bool,
+) -> (HiSpec, int) | #none = match extract_const_i64(ast, interner, expr) {
+  #none -> match arena_expr(ast, expr) {
+    #name(_) -> match resolved_expr_res(resolved, expr) {
+      #resSingle(def) -> match typed_def_type(typed, def) {
+        #none -> #none,
+        ty -> match type_int_bounds(typed.arena, ty) {
+          #none -> #none,
+          b -> match b.hi {
+            #none -> #none,
+            raw_hi -> {
+              off = if below then -1 else 0;
+              hi_max = raw_hi + off;
+              if hi_max <= I64_MAX_SAFE then (#defHi(def, off), hi_max) else #none
+            },
+          },
+        },
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  },
+  c -> {
+    hi = if below then c - 1 else c;
+    if hi <= I64_MAX_SAFE then (#constHi(hi), hi) else #none
+  },
+};
+
+/// Returns `true` when upper bound [a] is statically guaranteed `<= [b]`.
+hi_le_spec_impl(a: HiSpec, b: HiSpec) -> bool = match (a, b) {
+  (#constHi(x), #constHi(y)) -> x <= y,
+  (#defHi(d1, o1), #defHi(d2, o2)) -> d1.raw == d2.raw && o1 <= o2,
+  _ -> false,
+};
+
+/// Returns `true` when [spec] is statically proven `>= [lo]` using [typed]'s integer bounds.
+hi_proven_ge_impl(typed: TypedUnit, spec: HiSpec, lo: int) -> bool = match spec {
+  #constHi(c) -> c >= lo,
+  #defHi(def, offset) -> match typed_def_type(typed, def) {
+    #none -> false,
+    ty -> match type_int_bounds(typed.arena, ty) {
+      #none -> false,
+      b -> match b.lo { #none -> false, l -> l + offset >= lo },
+    },
+  },
+};
+
+/// Scans all boundary clauses along axis [ax], widening `lo` and checking upper-bound compatibility.
+scan_axis_boundaries(
+  ctx: ZirLowerer,
+  boundaries: [BoundaryItem],
+  ax: int,
+  main_lo: int,
+  hi_spec: HiSpec,
+  hi_max: int,
+) -> AxisBoundScan {
+  s = loop i {
+    initial .ok = true;
+    initial .lo = main_lo;
+    initial .has_min_req = false;
+    initial .min_req_hi = main_lo;
+    while i < boundaries.len && ok;
+    match boundaries[i] {
+      #outOfBounds -> {
+        ok' = false;
+      },
+      b -> match b.keys[ax] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        #expr(ek) -> match extract_const_i64(ctx.ast, ctx.interner, ek.expr) {
+          #none -> {
+            ok' = false;
+          },
+          c -> if c > hi_max {
+            ok' = false;
+          } else {
+            lo' = if c < lo then c else lo;
+            min_req_hi' = if !has_min_req || c > min_req_hi then c else min_req_hi;
+            has_min_req' = true;
+          },
+        },
+        #bound(bb) -> match parse_closed_range_impl(ctx.ast, ctx.interner, bb.iter) {
+          #none -> {
+            ok' = false;
+          },
+          (b_lo, b_end, b_below) -> match extract_hi_spec_impl(
+            ctx.ast,
+            ctx.resolved,
+            ctx.interner,
+            ctx.typed,
+            b_end,
+            b_below,
+          ) {
+            #none -> {
+              ok' = false;
+            },
+            (b_hi, _) -> if !hi_le_spec_impl(b_hi, hi_spec) {
+              ok' = false;
+            } else {
+              lo' = if b_lo < lo then b_lo else lo;
+            },
+          },
+        },
+      },
+    };
+  };
+  AxisBoundScan(ok: s.ok, lo: s.lo, has_min_req: s.has_min_req, min_req_hi: s.min_req_hi)
+}
+
+/// Extracts raw axis bounds `(lo, main_lo, hi_spec, hi_expr, hi_below, hi_max, name, span)` for [main_key].
+extract_axis_raw(ctx: ZirLowerer, main_key: IndexKey, boundaries: [BoundaryItem], ax: int) -> (
+  int,
+  int,
+  HiSpec,
+  ExprId,
+  bool,
+  int,
+  SymId,
+  Span,
+)
+  | #none = match main_key {
+  #expr(_) -> #none,
+  #bound(bk) -> match parse_closed_range_impl(ctx.ast, ctx.interner, bk.iter) {
+    #none -> #none,
+    (main_lo, hi_expr, hi_below) -> match extract_hi_spec_impl(
+      ctx.ast,
+      ctx.resolved,
+      ctx.interner,
+      ctx.typed,
+      hi_expr,
+      hi_below,
+    ) {
+      #none -> #none,
+      (hi_spec, hi_max) -> {
+        st = scan_axis_boundaries(ctx, boundaries, ax, main_lo, hi_spec, hi_max);
+        req_hi = if st.has_min_req && st.min_req_hi > st.lo then st.min_req_hi else st.lo;
+        if !st.ok || !hi_proven_ge_impl(ctx.typed, hi_spec, req_hi) || hi_max - st.lo > I64_MAX_SAFE {
+          #none
+        } else { (st.lo, main_lo, hi_spec, hi_expr, hi_below, hi_max, bk.name, bk.span) }
+      },
+    },
+  },
+};
+
+/// Checks whether [sched] is ascending row-major `[(axis 0, asc), (axis 1, asc)]`.
+is_ascending_row_major_2d(sched: [SignedAxisStep]) -> bool = if sched.len != 2 { false } else {
+  s0 = match sched[0] { #outOfBounds -> false, s -> s.axis == 0 && s.ascending };
+  s1 = match sched[1] { #outOfBounds -> false, s -> s.axis == 1 && s.ascending };
+  s0 && s1
+};
+
+/// Returns `true` when every post-construction read touches row `hi0`.
+all_reads_match_row_hi(ctx: ZirLowerer, post_reads: [[ExprId]], hi0: HiSpec) -> bool = loop i {
+  initial .ok = true;
+  while i < post_reads.len && ok;
+  ok' = match post_reads[i] {
+    #outOfBounds -> false,
+    r -> match r[0] {
+      #outOfBounds -> false,
+      e0 -> expr_matches_hi(ctx.ast, ctx.resolved, ctx.interner, e0, hi0),
+    },
+  };
+}.ok;
+
+/// Returns `true` when every post-construction read touches row `hi0` or column `hi1`.
+all_reads_match_row_or_col_hi(
+  ctx: ZirLowerer,
+  post_reads: [[ExprId]],
+  hi0: HiSpec,
+  hi1: HiSpec,
+) -> bool = loop i {
+  initial .ok = true;
+  while i < post_reads.len && ok;
+  ok' = match post_reads[i] {
+    #outOfBounds -> false,
+    r -> {
+      m0 = match r[0] {
+        #outOfBounds -> false,
+        e0 -> expr_matches_hi(ctx.ast, ctx.resolved, ctx.interner, e0, hi0),
+      };
+      m1 = match r[1] {
+        #outOfBounds -> false,
+        e1 -> expr_matches_hi(ctx.ast, ctx.resolved, ctx.interner, e1, hi1),
+      };
+      m0 || m1
+    },
+  };
+}.ok;
+
+/// Verifies all self-reads in [value] reference only `(i - 1, _)` or `(i, j - k)` / `(i, c < main_lo1)`.
+check_ring2_self_reads(
+  ctx: ZirLowerer,
+  def_id: DefId,
+  i_sym: SymId,
+  j_sym: SymId,
+  main_lo1: int,
+  value: ExprId,
+) -> int | #none = match collect_def_index_reads(ctx, def_id, 2, value) {
+  #none -> #none,
+  reads -> {
+    st = loop i {
+      initial .ok = true;
+      initial .max_lag = 0;
+      while i < reads.len && ok;
+      match reads[i] {
+        #outOfBounds -> {
+          ok' = false;
+        },
+        pair -> {
+          e0 = pair[0] else #outOfBounds -> -1;
+          e1 = pair[1] else #outOfBounds -> -1;
+          match classify_relative_offset(ctx.ast, ctx.interner, e0, i_sym) {
+            #negativeLookback(k) -> if k == 1 {
+              max_lag' = if max_lag < 1 then 1 else max_lag;
+            } else {
+              ok' = false;
+            },
+            #zeroOffset -> {
+              c_rel = classify_relative_offset(ctx.ast, ctx.interner, e1, j_sym);
+              same_row = match c_rel {
+                #negativeLookback(ck) -> ck >= 1,
+                _ -> match extract_const_i64(ctx.ast, ctx.interner, e1) { #none -> false, c -> c < main_lo1 },
+              };
+              if !same_row {
+                ok' = false;
+              };
+            },
+            _ -> {
+              ok' = false;
+            },
+          };
+        },
+      };
+    };
+    if st.ok then st.max_lag else #none
+  },
+};
+
+/// Computes the maximum positive outer-axis lag across all self-reads in [value].
+compute_outer_lag(ctx: ZirLowerer, def_id: DefId, i_sym: SymId, value: ExprId) -> int | #none {
+  match collect_def_index_reads(ctx, def_id, 2, value) {
+    #none -> #none,
+    reads -> loop i {
+      initial .lag = 0;
+      while i < reads.len;
+      e0 = match reads[i] { #outOfBounds -> -1, pair -> pair[0] else #outOfBounds -> -1 };
+      lag' = match classify_relative_offset(ctx.ast, ctx.interner, e0, i_sym) {
+        #negativeLookback(k) -> if k > lag then k else lag,
+        _ -> lag,
+      };
+    }.lag,
+  }
+}

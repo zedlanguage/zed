@@ -1,5 +1,5 @@
-//! Kernel-oracle lowering for `IndexedDef` (`a[i in 0..<n] = expr [with ...]`) into `Term::Fam` / `Term::Gen`
-//! terms matching `indexed_sched` hyperplane order.
+//! Kernel-oracle lowering for `IndexedDef` (`a[i in 0..<n] = expr [with ...]`) into canonical `Map` terms via
+//! call-by-value Z-combinator loops matching `indexed_sched` hyperplane order.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs
 
@@ -11,23 +11,66 @@ import kernel.value_types.{TermId, ValArena, val_int};
 
 import num.int.{int_from_zed};
 
+import resolve.lookup.{resolved_unit_def};
+
+import resolve.model.{DefId, ScopeId};
+
 import span.types.{Span};
 
+import syntax.ast.gen_keys.{BoundaryItem, IndexKey, IndexKeyExpr};
+
+import syntax.ast.ids.{ExprId};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge.{lower_kexpr_iter};
+
+import check.elab.kernel_bridge_step.{
+  KBlockItem,
+  KStep,
+  KernelLowerer,
+  def_sym,
+  kalloc,
+  kbind_scope,
+  kbinder_or_fresh,
+  kfresh_sym,
+  krollback_scope,
+};
+
+import check.elab.lower_local_decl.indexed.{first_scope_def_in_scope};
+
+import check.elab.lower_local_decl.indexed_kernel_ops.{
+  emit_kernel_nested_map_set,
+  ensure_local_fn_infos_registered,
+  finish_kbound_loop,
+  kprim,
+  lower_kernel_range_bounds,
+  set_term_at,
+};
+
+import check.elab.lower_local_decl.indexed_ops.{derive_clause_axis_schedule};
+
 import check.elab.lower_local_decl.indexed_sched.{AxisBound};
+
+import check.elab.lower_local_decl.mutual_kernel.{bind_prior_kblock_items};
+
+import check.s4_core.plan_types.{SignedAxisStep};
+
+/// High tag bit identifying synthetic `DefId` kernel symbols (`0x8000_0000`).
+local DEF_SYM_TAG_BIT = 0x8000_0000;
+
+/// Mask extracting the raw `DefId` index from a tagged synthetic kernel symbol (`0x7FFF_FFFF`).
+local DEF_SYM_RAW_MASK = 0x7FFF_FFFF;
+
+/// Sentinel invalid index/handle used for out-of-bounds guards.
+local INVALID_ID = -1;
+
+/// Shared family metadata threaded while lowering one indexed definition in `KernelLowerer`.
+local struct KIndexedFam { fn_sym: SymId, prior_root: SymId | #none, name: SymId }
 
 /// Emits a kernel `Term::Fam` over constant integer interval `[ab.lo ..< ab.hi_excl)` binding `ab.var`.
 ///
 /// Mirrors `lower_kindexed_1d` in `indexed_kernel.rs`.
-///
-/// ## Params
-/// - [va]: Active kernel `ValArena`.
-/// - [ta]: Active kernel `TermArena`.
-/// - [ab]: Constant `AxisBound`.
-/// - [body_term]: Element kernel `TermId`.
-/// - [span]: Source span.
-///
-/// ## Returns
-/// Triple `(updated_va, updated_ta, fam_term_id)`.
 emit_kernel_indexed_fam(va: ValArena, ta: TermArena, ab: AxisBound, body_term: TermId, span: Span) -> (
   ValArena,
   TermArena,
@@ -53,3 +96,283 @@ emit_kernel_indexed_boundary(
 
 /// Returns a synthetic loop variable symbol for multi-axis kernel lowering.
 indexed_kernel_axis_sym(base: SymId, axis: int) -> SymId = SymId(raw: base.raw + axis);
+
+/// Lowers a block-local `Decl::IndexedDef` inside `KernelLowerer`, storing the synthesized `TermId` in
+/// `ctx.def_terms` for `wrap_kdef_let` and appending the corresponding block item and chunk.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::lower_kernel_local_indexed_def`.
+lower_kernel_local_indexed_def(
+  ctx: KernelLowerer,
+  def_id: DefId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  span: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) | #err(ElabError) {
+  if keys.len == 0 { #err(#unsupportedExpr("empty indexed definition", span)) } else {
+    fn_sym = def_sym(def_id);
+    pre_mark = ctx.sym_undo.len;
+    c0 = bind_prior_kblock_items(ctx, items);
+    match lower_kernel_indexed_def_term(c0, def_id, name, keys, value, boundaries, span) {
+      #err(e) -> #err(e),
+      (c1, acc) -> {
+        c2 = krollback_scope(c1, pre_mark);
+        c3 = c2 with { def_terms = c2.def_terms.set(def_id.raw, acc) };
+        c4 = kbind_scope(c3, name, fn_sym);
+        (c5, empty_tup) = kalloc(c4, #tuple([]), span);
+        chunks1 = stmt_chunks.push([#finishTuple(0, span)]);
+        items1 = items.push(#bind([#name(name)], empty_tup, span));
+        (c5, items1, chunks1)
+      },
+    }
+  }
+}
+
+/// Lowers an `IndexedDef` (`Stmt::IndexedDef` or `Decl::IndexedDef`) to its standalone kernel `TermId`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::lower_kernel_indexed_def_term`.
+lower_kernel_indexed_def_term(
+  ctx: KernelLowerer,
+  def_id: DefId,
+  name: SymId,
+  keys: [IndexKey],
+  value: ExprId,
+  boundaries: [BoundaryItem],
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) {
+  if keys.len == 0 { #err(#unsupportedExpr("empty indexed definition", span)) } else {
+    c0 = ensure_local_fn_infos_registered(ctx, keys, value, boundaries);
+    fn_sym = def_sym(def_id);
+    (c1, prior_root, acc0) = existing_kernel_family_map(c0, def_id, name, span);
+    fam = KIndexedFam(fn_sym:, prior_root:, name:);
+    bst = loop i {
+      initial .c = c1;
+      initial .acc = acc0;
+      initial .err: ElabError | #none = #none;
+      while i < boundaries.len && err is #none;
+      (c2, acc2, e2) = match boundaries[i] {
+        #outOfBounds -> (c, acc, err),
+        b -> match lower_kernel_indexed_clause(c, fam, b.keys, b.value, acc, b.span) {
+          #err(e) -> (c, acc, e),
+          (cn, an) -> (cn, an, err),
+        },
+      };
+      c' = c2;
+      acc' = acc2;
+      err' = e2;
+    };
+    match bst.err {
+      #none -> lower_kernel_indexed_clause(bst.c, fam, keys, value, bst.acc, span),
+      e -> #err(e),
+    }
+  }
+}
+
+/// Reuses a same-scope prior kernel family binding for piecewise extensions, or emits an empty `#mapMake`.
+local existing_kernel_family_map(ctx: KernelLowerer, def_id: DefId, name: SymId, span: Span) -> (
+  KernelLowerer,
+  SymId | #none,
+  TermId,
+) {
+  cur_scope: ScopeId | #none = match resolved_unit_def(ctx.resolved, def_id) {
+    #none -> #none,
+    info -> info.scope,
+  };
+  found = match cur_scope {
+    #none -> #none,
+    sc -> match ctx.scope_syms.get(name.raw) {
+      #notFound -> #none,
+      prior_sym -> if bitAnd(prior_sym.raw, DEF_SYM_TAG_BIT) != 0 {
+        prior_def = DefId(raw: bitAnd(prior_sym.raw, DEF_SYM_RAW_MASK));
+        same_scope = match resolved_unit_def(ctx.resolved, prior_def) {
+          #none -> false,
+          info -> info.scope.raw == sc.raw,
+        };
+        if same_scope {
+          root_sym: SymId | #none = match first_scope_def_in_scope(ctx.resolved, cur_scope, name) {
+            #none -> #none,
+            rd -> if rd.raw != def_id.raw then def_sym(rd) else #none,
+          };
+          (root_sym, prior_sym)
+        } else { #none }
+      } else { #none },
+    },
+  };
+  match found {
+    #none -> {
+      (c1, empty_m) = kprim(ctx, #mapMake, [], span);
+      (c1, #none, empty_m)
+    },
+    (root_sym, prior_sym) -> {
+      (c1, var_t) = kalloc(ctx, #var(prior_sym), span);
+      (c1, root_sym, var_t)
+    },
+  }
+}
+
+/// Wraps [body] in `Term::Let(sym, pre_term, ...)` plus a same-scope family root alias when [def_id] is a
+/// subsequent piecewise `Decl::IndexedDef`.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/indexed_kernel.rs::wrap_kindexed_let`.
+wrap_kindexed_let(
+  ctx: KernelLowerer,
+  def_id: DefId,
+  sym: SymId,
+  pre_term: TermId,
+  body: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, inner) = match resolved_unit_def(ctx.resolved, def_id) {
+    #none -> (ctx, body),
+    info -> match first_scope_def_in_scope(ctx.resolved, info.scope, info.name) {
+      #none -> (ctx, body),
+      root_def -> if root_def.raw != def_id.raw {
+        (ca, alias_val) = kalloc(ctx, #var(sym), span);
+        kalloc(ca, #letBind(def_sym(root_def), alias_val, body), span)
+      } else { (ctx, body) },
+    },
+  };
+  kalloc(c1, #letBind(sym, pre_term, inner), span)
+}
+
+/// Lowers one indexed clause `(keys, value)` into kernel map updates over [acc].
+local lower_kernel_indexed_clause(
+  ctx: KernelLowerer,
+  fam: KIndexedFam,
+  keys: [IndexKey],
+  value: ExprId,
+  acc: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = match derive_clause_axis_schedule(
+  ctx.ast,
+  ctx.interner,
+  fam.name,
+  keys,
+  value,
+  span,
+) {
+  #err(e) -> #err(e),
+  schedule -> {
+    key_terms: [TermId] = for _i in 0..<keys.len { TermId(raw: 0) };
+    lower_kernel_axis(ctx, fam, keys, schedule, 0, value, key_terms, acc, span)
+  },
+};
+
+/// Recursively lowers axis step `schedule[step_idx]` of an indexed clause into kernel terms.
+local lower_kernel_axis(
+  ctx: KernelLowerer,
+  fam: KIndexedFam,
+  keys: [IndexKey],
+  schedule: [SignedAxisStep],
+  step_idx: int,
+  value: ExprId,
+  key_terms: [TermId],
+  acc: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = if step_idx >= schedule.len {
+  (c1, rhs) = lower_kexpr_iter(ctx, value);
+  match c1.err {
+    #none -> {
+      (c2, fam_var) = kalloc(c1, #var(fam.fn_sym), span);
+      (c3, set_term0) = emit_kernel_nested_map_set(c2, fam_var, key_terms, rhs, span);
+      (c4, set_term1) = match fam.prior_root {
+        #none -> (c3, set_term0),
+        root_sym -> if root_sym.raw != fam.fn_sym.raw {
+          (ca, alias_var) = kalloc(c3, #var(fam.fn_sym), span);
+          kalloc(ca, #letBind(root_sym, alias_var, set_term0), span)
+        } else { (c3, set_term0) },
+      };
+      kalloc(c4, #letBind(fam.fn_sym, acc, set_term1), span)
+    },
+    e -> #err(e),
+  }
+} else {
+  step = schedule[step_idx] else #outOfBounds -> SignedAxisStep(axis: 0, ascending: true);
+  def_k: IndexKey = #expr(IndexKeyExpr(expr: INVALID_ID, span:));
+  match keys[step.axis] else #outOfBounds -> def_k {
+    #expr(ek) -> {
+      (c1, kt) = lower_kexpr_iter(ctx, ek.expr);
+      match c1.err {
+        #none -> {
+          kt1 = set_term_at(key_terms, step.axis, kt);
+          lower_kernel_axis(c1, fam, keys, schedule, step_idx + 1, value, kt1, acc, span)
+        },
+        e -> #err(e),
+      }
+    },
+    #bound(bk) -> lower_kernel_bound_axis(
+      ctx,
+      fam,
+      bk.name,
+      bk.iter,
+      bk.span,
+      step,
+      keys,
+      schedule,
+      step_idx,
+      value,
+      key_terms,
+      acc,
+      span,
+    ),
+  }
+};
+
+/// Lowers one quantified axis `k_sym in iter` as a call-by-value Z-combinator loop in `KernelLowerer`.
+local lower_kernel_bound_axis(
+  ctx: KernelLowerer,
+  fam: KIndexedFam,
+  k_sym: SymId,
+  iter: ExprId,
+  k_span: Span,
+  step: SignedAxisStep,
+  keys: [IndexKey],
+  schedule: [SignedAxisStep],
+  step_idx: int,
+  value: ExprId,
+  key_terms: [TermId],
+  acc: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) | #err(ElabError) = match lower_kernel_range_bounds(ctx, iter, k_span) {
+  #err(e) -> #err(e),
+  (c0, lo_t, hi_t) -> {
+    (c1, step_fn_sym) = kfresh_sym(c0);
+    (c2, bound_sym) = kfresh_sym(c1);
+    (c3, acc_sym) = kfresh_sym(c2);
+    (c4, i_sym) = kbinder_or_fresh(c3, k_sym, k_span);
+    mark = c4.sym_undo.len;
+    c5 = kbind_scope(kbind_scope(c4, k_sym, i_sym), fam.name, fam.fn_sym);
+    init_t = if step.ascending then lo_t else hi_t;
+    bound_t = if step.ascending then hi_t else lo_t;
+    cond_prim = if step.ascending then #le else #ge;
+    step_prim = if step.ascending then #add else #sub;
+    (c6, i_var) = kalloc(c5, #var(i_sym), span);
+    (c7, bound_var) = kalloc(c6, #var(bound_sym), span);
+    (c8, acc_var) = kalloc(c7, #var(acc_sym), span);
+    (c9, cond) = kprim(c8, cond_prim, [i_var, bound_var], span);
+    kt1 = set_term_at(key_terms, step.axis, i_var);
+    match lower_kernel_axis(c9, fam, keys, schedule, step_idx + 1, value, kt1, acc_var, span) {
+      #err(e) -> #err(e),
+      (c10, next_acc) -> {
+        c11 = krollback_scope(c10, mark);
+        finish_kbound_loop(
+          c11,
+          step_fn_sym,
+          i_sym,
+          bound_sym,
+          acc_sym,
+          init_t,
+          bound_t,
+          cond,
+          next_acc,
+          acc,
+          step_prim,
+          span,
+        )
+      },
+    }
+  },
+};
