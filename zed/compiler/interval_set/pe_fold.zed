@@ -118,11 +118,9 @@ local pe_empty_node() -> IsPeNode = IsPeNode(
 local pe_gn(ns: [IsPeNode], i: int) -> IsPeNode = ns[i] else #outOfBounds -> pe_empty_node();
 
 /// Copies [len] integers starting at [off] from [pool].
-local pe_slice(pool: [int], off: int, len: int) -> [int] = loop i {
-  while i < len;
-  initial .out: [int] = [];
-  out' = out.push(isa.is_gi(pool, off + i, 0));
-}.out;
+local pe_slice(pool: [int], off: int, len: int) -> [int] = if len <= 0 || off < 0 || off + len > pool.len {
+  []
+} else { pool.slice(off, off + len) };
 
 /// Appends every element of [xs] onto [pool].
 local pe_append(pool: [int], xs: [int]) -> [int] = loop i {
@@ -252,13 +250,37 @@ local pe_node_kind_next(
 ) -> int = if is_const_int || is_size { pe_sv_int() } else if is_rng { pe_sv_range() } else if is_arr
   && col_ok { pe_sv_array() } else if is_set && col_ok || is_alg { pe_sv_set() } else { -1 };
 
-/// Forward partial-evaluation state threaded across topological SSA nodes.
-local struct PeFwdAcc {
+/// Read-only per-node rewrite decision computed before in-place loop accumulator updates.
+local struct PeStepOut {
+  nk: int,
+  set_sv_int: bool,
+  sv_int_v: int,
+  wrote_pool: bool,
+  new_ivs: [int],
+  set_elim: bool,
+  set_rw_kind: bool,
+  rw_kind_v: int,
+  set_rw_imm: bool,
+  rw_imm_v: int,
+  set_spec: bool,
+  scrut_v: int,
+  set_neg: bool,
+  neg_v: int,
+  ct_v: int,
+  strat_v: int,
+  soff_v: int,
+  slen_v: int,
+  did_fold: bool,
+}
+
+/// Computes read-only static propagation and rewrite decisions for node [i] without aliasing accumulators.
+local pe_analyze_node(
+  g: IsPeGraph,
+  i: int,
   sv_kind: [int],
   sv_int: [int],
   sv_off: [int],
   sv_len: [int],
-  elim: [int],
   rw_kind: [int],
   rw_imm: [int],
   rw_scrut: [int],
@@ -268,21 +290,17 @@ local struct PeFwdAcc {
   spec_offs: [int],
   spec_lens: [int],
   pool: [int],
-  folded: int,
-}
-
-/// Processes node [i] of [g] during the forward static propagation and rewrite pass.
-local pe_fold_step(g: IsPeGraph, i: int, s: PeFwdAcc) -> PeFwdAcc {
+) -> PeStepOut {
   nd = pe_gn(g.nodes, i);
   op = nd.op;
-  ka = isa.is_gi(s.sv_kind, nd.a, pe_sv_dyn());
-  kb = isa.is_gi(s.sv_kind, nd.b, pe_sv_dyn());
+  ka = isa.is_gi(sv_kind, nd.a, pe_sv_dyn());
+  kb = isa.is_gi(sv_kind, nd.b, pe_sv_dyn());
   is_const_int = op == is_pe_const_int();
   is_rng = op is int[1..=2] && ka == pe_sv_int() && kb == pe_sv_int();
   is_arr = op == is_pe_array_make();
   is_set = op == is_pe_set_make();
   col = if is_arr || is_set {
-    pe_collect_args(g.args, nd.arg_start, nd.arg_len, s.sv_kind, s.sv_int, s.sv_off, s.sv_len, s.pool)
+    pe_collect_args(g.args, nd.arg_start, nd.arg_len, sv_kind, sv_int, sv_off, sv_len, pool)
   } else { (false, []) };
   a_sr = ka is int[2..=3];
   b_sr = kb is int[2..=3];
@@ -290,86 +308,107 @@ local pe_fold_step(g: IsPeGraph, i: int, s: PeFwdAcc) -> PeFwdAcc {
   is_mem = op is int[8..=9, 14] && a_sr;
   mem_static_x = is_mem && kb == pe_sv_int();
   mem_safe_dyn = is_mem && !mem_static_x && (op == is_pe_type_test() || nd.scrut_ty == is_pe_ty_int());
-  mem_ivs = if is_mem { pe_slice(s.pool, isa.is_gi(s.sv_off, nd.a, 0), isa.is_gi(s.sv_len, nd.a, 0)) } else {
-    []
-  };
-  not_test = op == is_pe_not() && isa.is_gi(s.rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_test_spec();
-  not_const = op == is_pe_not() && isa.is_gi(s.rw_kind, nd.a, is_pe_rw_none()) == is_pe_rw_const_bool();
-  raw_size = if op is int[11..=12] && a_sr { pe_eval_size(op, nd.a, s.sv_off, s.sv_len, s.pool) } else { -1 };
+  mem_ivs = if is_mem { pe_slice(pool, isa.is_gi(sv_off, nd.a, 0), isa.is_gi(sv_len, nd.a, 0)) } else { [] };
+  rwk_a = isa.is_gi(rw_kind, nd.a, is_pe_rw_none());
+  not_test = op == is_pe_not() && rwk_a == is_pe_rw_test_spec();
+  not_const = op == is_pe_not() && rwk_a == is_pe_rw_const_bool();
+  raw_size = if op is int[11..=12] && a_sr { pe_eval_size(op, nd.a, sv_off, sv_len, pool) } else { -1 };
   is_size = raw_size >= 0;
   size_val = if is_size { raw_size } else { 0 };
   wrote_pool = is_rng || (is_arr || is_set) && col[0] || is_alg;
-  new_ivs = if is_rng { pe_eval_rng(op, nd.a, nd.b, s.sv_int) } else if (is_arr || is_set) && col[0] {
+  new_ivs = if is_rng { pe_eval_rng(op, nd.a, nd.b, sv_int) } else if (is_arr || is_set) && col[0] {
     col[1]
-  } else if is_alg { pe_eval_alg(op, ka, kb, nd.a, nd.b, s.sv_int, s.sv_off, s.sv_len, s.pool) } else { [] };
-  nk = pe_node_kind_next(is_const_int, is_size, is_rng, is_arr, is_set, col[0], is_alg);
+  } else if is_alg { pe_eval_alg(op, ka, kb, nd.a, nd.b, sv_int, sv_off, sv_len, pool) } else { [] };
   did_fold = mem_static_x || mem_safe_dyn || not_test || not_const || is_size;
-  s with {
-    pool = if wrote_pool { pe_append(s.pool, new_ivs) } else { s.pool },
-    sv_kind = if nk >= 0 { isa.is_si(s.sv_kind, i, nk) } else { s.sv_kind },
-    sv_int = if is_const_int { isa.is_si(s.sv_int, i, nd.imm) } else if is_size {
-      isa.is_si(s.sv_int, i, size_val)
-    } else { s.sv_int },
-    sv_off = if wrote_pool { isa.is_si(s.sv_off, i, s.pool.len) } else { s.sv_off },
-    sv_len = if wrote_pool { isa.is_si(s.sv_len, i, new_ivs.len) } else { s.sv_len },
-    elim = if is_const_int || wrote_pool || did_fold { isa.is_si(s.elim, i, 1) } else { s.elim },
-    rw_kind = if mem_static_x || not_const {
-      isa.is_si(s.rw_kind, i, is_pe_rw_const_bool())
-    } else if is_size { isa.is_si(s.rw_kind, i, is_pe_rw_const_int()) } else if mem_safe_dyn || not_test {
-      isa.is_si(s.rw_kind, i, is_pe_rw_test_spec())
-    } else { s.rw_kind },
-    rw_imm = if mem_static_x {
-      isa.is_si(s.rw_imm, i, if isa.is_contains_0b(mem_ivs, isa.is_gi(s.sv_int, nd.b, 0)) { 1 } else { 0 })
-    } else if not_const {
-      isa.is_si(s.rw_imm, i, if isa.is_gi(s.rw_imm, nd.a, 0) == 0 { 1 } else { 0 })
-    } else if is_size { isa.is_si(s.rw_imm, i, size_val) } else { s.rw_imm },
-    rw_scrut = if mem_safe_dyn { isa.is_si(s.rw_scrut, i, nd.b) } else if not_test {
-      isa.is_si(s.rw_scrut, i, isa.is_gi(s.rw_scrut, nd.a, -1))
-    } else { s.rw_scrut },
-    rw_neg = if not_test {
-      isa.is_si(s.rw_neg, i, if isa.is_gi(s.rw_neg, nd.a, 0) == 0 { 1 } else { 0 })
-    } else { s.rw_neg },
-    rw_ct = if mem_safe_dyn { isa.is_si(s.rw_ct, i, if nd.constant_time { 1 } else { 0 }) } else if not_test {
-      isa.is_si(s.rw_ct, i, isa.is_gi(s.rw_ct, nd.a, 0))
-    } else { s.rw_ct },
-    rw_strat = if mem_safe_dyn {
-      isa.is_si(s.rw_strat, i, isp.is_classify_strategy(mem_ivs, false, nd.constant_time).strategy)
-    } else if not_test { isa.is_si(s.rw_strat, i, isa.is_gi(s.rw_strat, nd.a, -1)) } else { s.rw_strat },
-    spec_offs = if mem_safe_dyn { isa.is_si(s.spec_offs, i, isa.is_gi(s.sv_off, nd.a, 0)) } else if not_test {
-      isa.is_si(s.spec_offs, i, isa.is_gi(s.spec_offs, nd.a, 0))
-    } else { s.spec_offs },
-    spec_lens = if mem_safe_dyn { isa.is_si(s.spec_lens, i, isa.is_gi(s.sv_len, nd.a, 0)) } else if not_test {
-      isa.is_si(s.spec_lens, i, isa.is_gi(s.spec_lens, nd.a, 0))
-    } else { s.spec_lens },
-    folded = if did_fold { s.folded + 1 } else { s.folded },
-  }
+  PeStepOut(
+    nk: pe_node_kind_next(is_const_int, is_size, is_rng, is_arr, is_set, col[0], is_alg),
+    set_sv_int: is_const_int || is_size,
+    sv_int_v: if is_const_int { nd.imm } else { size_val },
+    wrote_pool:,
+    new_ivs:,
+    set_elim: is_const_int || wrote_pool || did_fold,
+    set_rw_kind: mem_static_x || not_const || is_size || mem_safe_dyn || not_test,
+    rw_kind_v: if mem_static_x || not_const { is_pe_rw_const_bool() } else if is_size {
+      is_pe_rw_const_int()
+    } else { is_pe_rw_test_spec() },
+    set_rw_imm: mem_static_x || not_const || is_size,
+    rw_imm_v: if mem_static_x {
+      if isa.is_contains_0b(mem_ivs, isa.is_gi(sv_int, nd.b, 0)) { 1 } else { 0 }
+    } else if not_const { if isa.is_gi(rw_imm, nd.a, 0) == 0 { 1 } else { 0 } } else { size_val },
+    set_spec: mem_safe_dyn || not_test,
+    scrut_v: if mem_safe_dyn { nd.b } else if not_test { isa.is_gi(rw_scrut, nd.a, -1) } else { -1 },
+    set_neg: not_test,
+    neg_v: if not_test { if isa.is_gi(rw_neg, nd.a, 0) == 0 { 1 } else { 0 } } else { 0 },
+    ct_v: if mem_safe_dyn { if nd.constant_time { 1 } else { 0 } } else if not_test {
+      isa.is_gi(rw_ct, nd.a, 0)
+    } else { 0 },
+    strat_v: if mem_safe_dyn {
+      isp.is_classify_strategy(mem_ivs, false, nd.constant_time).strategy
+    } else if not_test { isa.is_gi(rw_strat, nd.a, -1) } else { -1 },
+    soff_v: if mem_safe_dyn { isa.is_gi(sv_off, nd.a, 0) } else if not_test {
+      isa.is_gi(spec_offs, nd.a, 0)
+    } else { 0 },
+    slen_v: if mem_safe_dyn { isa.is_gi(sv_len, nd.a, 0) } else if not_test {
+      isa.is_gi(spec_lens, nd.a, 0)
+    } else { 0 },
+    did_fold:,
+  )
 }
 
 /// Runs full `O(V + E)` forward static propagation, `TestIntervalSet` rewriting, and DCE on [g].
 is_pe_fold_graph(g: IsPeGraph) -> IsPeResult {
   n = g.nodes.len;
-  s0 = PeFwdAcc(
-    sv_kind: lds.fill_ints(n, pe_sv_dyn()),
-    sv_int: lds.fill_ints(n, 0),
-    sv_off: lds.fill_ints(n, 0),
-    sv_len: lds.fill_ints(n, 0),
-    elim: lds.fill_ints(n, 0),
-    rw_kind: lds.fill_ints(n, is_pe_rw_none()),
-    rw_imm: lds.fill_ints(n, 0),
-    rw_scrut: lds.fill_ints(n, -1),
-    rw_neg: lds.fill_ints(n, 0),
-    rw_ct: lds.fill_ints(n, 0),
-    rw_strat: lds.fill_ints(n, -1),
-    spec_offs: lds.fill_ints(n, 0),
-    spec_lens: lds.fill_ints(n, 0),
-    pool: [],
-    folded: 0,
-  );
   fwd = loop i {
     while i < n;
-    initial .acc = s0;
-    acc' = pe_fold_step(g, i, acc);
-  }.acc;
+    initial .sv_kind = lds.fill_ints(n, pe_sv_dyn());
+    initial .sv_int = lds.fill_ints(n, 0);
+    initial .sv_off = lds.fill_ints(n, 0);
+    initial .sv_len = lds.fill_ints(n, 0);
+    initial .elim = lds.fill_ints(n, 0);
+    initial .rw_kind = lds.fill_ints(n, is_pe_rw_none());
+    initial .rw_imm = lds.fill_ints(n, 0);
+    initial .rw_scrut = lds.fill_ints(n, -1);
+    initial .rw_neg = lds.fill_ints(n, 0);
+    initial .rw_ct = lds.fill_ints(n, 0);
+    initial .rw_strat = lds.fill_ints(n, -1);
+    initial .spec_offs = lds.fill_ints(n, 0);
+    initial .spec_lens = lds.fill_ints(n, 0);
+    initial .pool: [int] = [];
+    initial .folded = 0;
+    d = pe_analyze_node(
+      g,
+      i,
+      sv_kind,
+      sv_int,
+      sv_off,
+      sv_len,
+      rw_kind,
+      rw_imm,
+      rw_scrut,
+      rw_neg,
+      rw_ct,
+      rw_strat,
+      spec_offs,
+      spec_lens,
+      pool,
+    );
+    pool_len0 = pool.len;
+    sv_kind' = if d.nk >= 0 { isa.is_si(sv_kind, i, d.nk) } else { sv_kind };
+    sv_int' = if d.set_sv_int { isa.is_si(sv_int, i, d.sv_int_v) } else { sv_int };
+    sv_off' = if d.wrote_pool { isa.is_si(sv_off, i, pool_len0) } else { sv_off };
+    sv_len' = if d.wrote_pool { isa.is_si(sv_len, i, d.new_ivs.len) } else { sv_len };
+    elim' = if d.set_elim { isa.is_si(elim, i, 1) } else { elim };
+    rw_kind' = if d.set_rw_kind { isa.is_si(rw_kind, i, d.rw_kind_v) } else { rw_kind };
+    rw_imm' = if d.set_rw_imm { isa.is_si(rw_imm, i, d.rw_imm_v) } else { rw_imm };
+    rw_scrut' = if d.set_spec { isa.is_si(rw_scrut, i, d.scrut_v) } else { rw_scrut };
+    rw_neg' = if d.set_neg { isa.is_si(rw_neg, i, d.neg_v) } else { rw_neg };
+    rw_ct' = if d.set_spec { isa.is_si(rw_ct, i, d.ct_v) } else { rw_ct };
+    rw_strat' = if d.set_spec { isa.is_si(rw_strat, i, d.strat_v) } else { rw_strat };
+    spec_offs' = if d.set_spec { isa.is_si(spec_offs, i, d.soff_v) } else { spec_offs };
+    spec_lens' = if d.set_spec { isa.is_si(spec_lens, i, d.slen_v) } else { spec_lens };
+    pool' = if d.wrote_pool { pe_append(pool, d.new_ivs) } else { pool };
+    folded' = if d.did_fold { folded + 1 } else { folded };
+  };
   dce = pe_compute_live(g, fwd.elim, fwd.rw_kind, fwd.rw_scrut);
   IsPeResult(
     ok: true,

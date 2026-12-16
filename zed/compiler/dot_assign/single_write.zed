@@ -393,7 +393,7 @@ local sw_transfer_block(
             && !lds.dense_map_contains(acc.shadows, base);
           a1 = if is_self { sw_add_diag(acc, da_diag_redundant_self_next(), spos) } else { acc };
           acc' = sw_record_write(a1, owned, anc, base, spos, in_multi, false);
-        } else if sym >= 0 {
+        } else if sym >= 0 && (lds.dense_map_contains(owned, sym) || lds.dense_map_contains(anc, sym)) {
           acc' = acc with { shadows = lds.dense_map_set(acc.shadows, sym, 1) };
         };
       }.acc;

@@ -18,14 +18,14 @@ struct ChkRes {
 }
 
 /// Read-only checker context threaded through internal expression/block helpers.
-struct CEnv { ast: m.DaAst, vty: lds.DenseIntMap, in_el: bool }
+struct CEnv { ast: m.DaAst, vty: [int], in_el: bool }
 
 /// Mutable block-scan accumulator threaded through [`chk_stmt`] and [`chk_block_finish`].
 struct BlkSt {
   ds: [int],
   ps: [int],
-  sm: lds.DenseIntMap,
-  vt: lds.DenseIntMap,
+  sm: lds.BitSet,
+  vt: [int],
   eb: lds.BitSet,
   ec: int,
   bare_cnt: int,
@@ -35,9 +35,9 @@ struct BlkSt {
 }
 
 /// Appends diagnostic `(code, pos)` to `(diags, dpos)`.
-local chk_add(diags: [int], dpos: [int], code: int, pos: int) -> m.DaDiagPair = m.DaDiagPair(
-  diags: diags.push(code),
-  pos: dpos.push(pos),
+local chk_add(ds: [int], ps: [int], c: int, p: int) -> m.DaDiagPair = m.DaDiagPair(
+  diags: ds.push(c),
+  pos: ps.push(p),
 );
 
 /// Iteratively strips `Group` and `Annot` wrappers (`design/03-05 §4.1(1)`).
@@ -150,8 +150,8 @@ local chk_expr(ev: CEnv, nid: int, diags: [int], dpos: [int], bindable: bool) ->
       == m.da_nd_str() { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_str(), false) } else if tg
       == m.da_nd_atom() { chk_emp(diags, dpos, m.da_shape_bare(), m.da_ty_atom(), false) } else if tg
       == m.da_nd_ident() {
-      ty = lds.dense_map_get(ev.vty, m.da_gi(ast.a, u, -1)) else #notFound -> m.da_ty_int();
-      chk_emp(diags, dpos, m.da_shape_bare(), ty, false)
+      rt = m.da_gi(ev.vty, m.da_gi(ast.a, u, -1), 0);
+      chk_emp(diags, dpos, m.da_shape_bare(), if rt > 0 { rt - 1 } else { m.da_ty_int() }, false)
     } else if tg == m.da_nd_rec_lit() {
       chk_items(ev, m.da_gi(ast.a, u, 0), m.da_gi(ast.b, u, 0), 2, 1, diags, dpos, m.da_ty_rec(), false)
     } else if tg == m.da_nd_tup_lit() {
@@ -324,10 +324,10 @@ local chk_bind_targets(ast: m.DaAst, sid: int, st: BlkSt, bindable: bool) -> Blk
     is_exp = bitAnd(m.da_gi(ast.items, t0 + i * 3 + 2, 0), 1) != 0;
     primed = sym >= 0 && m.da_gb(ast.syms.is_primed, sym, false);
     if sym >= 0 && !primed {
-      d1 = if lds.dense_map_contains(sm, sym) { chk_add(ds, ps, m.da_diag_dup_def(), spos) } else {
+      d1 = if bs_has(sm, sym) { chk_add(ds, ps, m.da_diag_dup_def(), spos) } else {
         m.DaDiagPair(diags: ds, pos: ps)
       };
-      sm1 = lds.dense_map_set(sm, sym, 1);
+      sm1 = lds.bitset_set(sm, sym);
       if is_exp {
         d2 = if !bindable { chk_add(d1.diags, d1.pos, m.da_diag_unbound_block(), spos) } else { d1 };
         already = bs_has(eb, sym);
@@ -359,9 +359,9 @@ local chk_stmt(ev: CEnv, sid: int, st: BlkSt, bindable: bool) -> BlkSt {
     } else { m.DaDiagPair(diags: rr.diags, pos: rr.diag_pos) };
     bt = chk_bind_targets(ast, sid, st with { ds = d_rhs.diags, ps = d_rhs.pos }, bindable);
     s0 = if m.da_gi(ast.b, sid, 0) == 1 { m.da_gi(ast.items, m.da_gi(ast.a, sid, 0) + 1, -1) } else { -1 };
-    nvt = if s0 >= 0 && !m.da_gb(ast.syms.is_primed, s0, false) {
-      lds.dense_map_set(st.vt, s0, rr.ty_mask)
-    } else { st.vt };
+    nvt = if s0 >= 0 && !m.da_gb(ast.syms.is_primed, s0, false) { m.da_si(st.vt, s0, rr.ty_mask + 1) } else {
+      st.vt
+    };
     bt with { vt = nvt, eff = st.eff || rr.has_eff || chk_stmt_is_primed_only(ast, sid) }
   } else if tg == m.da_nd_stmt_idx() {
     rr = chk_expr(ev_s, m.da_gi(ast.c, sid, -1), st.ds, st.ps, true);
@@ -373,7 +373,7 @@ local chk_stmt(ev: CEnv, sid: int, st: BlkSt, bindable: bool) -> BlkSt {
     st with {
       ds = d1.diags,
       ps = d1.pos,
-      sm = lds.dense_map_set(st.sm, sym, 1),
+      sm = lds.bitset_set(st.sm, sym),
       eb = if is_exp { lds.bitset_set(st.eb, sym) } else { st.eb },
       ec = if is_exp { st.ec + 1 } else { st.ec },
       eff = st.eff || rr.has_eff,
@@ -388,7 +388,7 @@ local chk_stmt(ev: CEnv, sid: int, st: BlkSt, bindable: bool) -> BlkSt {
     st with {
       ds = d1.diags,
       ps = d1.pos,
-      sm = if ack >= 0 { lds.dense_map_set(st.sm, ack, 1) } else { st.sm },
+      sm = if ack >= 0 { lds.bitset_set(st.sm, ack) } else { st.sm },
       eb = if ack_exp && ack >= 0 { lds.bitset_set(st.eb, ack) } else { st.eb },
       ec = if ack_exp && ack >= 0 { st.ec + 1 } else { st.ec },
       eff = true,
@@ -460,7 +460,7 @@ local chk_block(ev: CEnv, blk: int, diags: [int], dpos: [int], bindable: bool, i
   st0 = BlkSt(
     ds: diags,
     ps: dpos,
-    sm: lds.dense_map_new(cap_s),
+    sm: lds.bitset_new(cap_s),
     vt: ev.vty,
     eb: lds.bitset_new(cap_s),
     ec: 0,
@@ -479,7 +479,12 @@ local chk_block(ev: CEnv, blk: int, diags: [int], dpos: [int], bindable: bool, i
 
 /// Checks all top-level declarations in `ast`, returning accumulated diagnostics and root summary.
 da_check_module(ast: m.DaAst) -> ChkRes {
-  ev = CEnv(ast:, vty: lds.dense_map_new(ast.syms.starts.len), in_el: false);
+  vty0 = loop k {
+    initial .a: [int] = [];
+    while k < ast.syms.starts.len;
+    a' = a.push(0);
+  }.a;
+  ev = CEnv(ast:, vty: vty0, in_el: false);
   loop i {
     initial .acc = chk_emp(ast.diags, ast.diag_pos, m.da_shape_empty(), m.da_ty_empty(), false);
     while i < ast.decls.len;

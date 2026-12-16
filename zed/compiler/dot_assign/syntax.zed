@@ -6,6 +6,7 @@ import dot_assign.model.{
   DaToks,
   da_append,
   da_ast_new,
+  da_sym_pool_with_cap,
   da_ast_push_diag,
   da_ast_push_node,
   da_diag_syntax,
@@ -111,7 +112,8 @@ local push_top_bind(ast: DaAst, lf: int, node: int, s0: int, e1: int) -> DaAst {
 da_parse_module(src: [int]) -> DaAst {
   t = da_lex(src);
   dm = da_build_delim_map(t);
-  init_ast = if t.err_count > 0 { da_ast_push_diag(da_ast_new(), da_diag_syntax(), 0) } else { da_ast_new() };
+  base_ast = da_ast_new() with { syms = da_sym_pool_with_cap(t.kinds.len) };
+  init_ast = if t.err_count > 0 { da_ast_push_diag(base_ast, da_diag_syntax(), 0) } else { base_ast };
   loop step {
     initial .p = 0;
     initial .ast = init_ast;

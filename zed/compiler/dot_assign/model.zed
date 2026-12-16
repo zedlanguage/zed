@@ -2,8 +2,6 @@
 //! the self-hosted default-local / dot-exposed compiler mirror (`zed/compiler/dot_assign/model.zed`), bound
 //! onto `libzed.core.ds`.
 
-import libzed.core.ds as lds;
-
 // --- Diagnostic Code Constants (1:1 Mirror of `crates/zed-diag/src/dot_assign_repairs.rs`) ---
 
 /// Retired `local` keyword inside a block body (`E_RETIRED_LOCAL_BINDING`).
@@ -350,22 +348,34 @@ da_hash_slice(src: [int], s: int, e: int) -> int = loop i {
   h' = bitAnd(bitXor(h, b) * 16777619, 1073741823);
 }.h;
 
+/// Creates an empty symbol interner with power-of-two initial buckets >= [min_cap].
+da_sym_pool_with_cap(min_cap: int) -> DaSymPool {
+  bcap = loop {
+    initial .c = 64;
+    while c < min_cap;
+    c' = c * 2;
+  }.c;
+  bks = loop k {
+    while k < bcap;
+    initial .a: [int] = [];
+    a' = a.push(-1);
+  }.a;
+  DaSymPool(starts: [], ends: [], hashes: [], is_primed: [], base_syms: [], is_under: [], buckets: bks)
+}
+
 /// Creates an empty symbol interner with 64 initial open-addressing buckets.
-da_sym_pool_new() -> DaSymPool = DaSymPool(
-  starts: [],
-  ends: [],
-  hashes: [],
-  is_primed: [],
-  base_syms: [],
-  is_under: [],
-  buckets: lds.fill_ints(64, -1),
-);
+da_sym_pool_new() -> DaSymPool = da_sym_pool_with_cap(64);
 
 /// Rehashes symbol interner [pool] into a power-of-two bucket table of size [new_cap].
 local da_sym_rehash(pool: DaSymPool, new_cap: int) -> DaSymPool {
   mask = new_cap - 1;
+  bks0 = loop k {
+    while k < new_cap;
+    initial .a: [int] = [];
+    a' = a.push(-1);
+  }.a;
   nb = loop i {
-    initial .bks = lds.fill_ints(new_cap, -1);
+    initial .bks = bks0;
     while i < pool.starts.len;
     h = da_gi(pool.hashes, i, 0);
     slot = loop p {

@@ -2,8 +2,6 @@
 //! default-local / dot-exposed syntax, primed loop identifiers (`x'`), contextual `then`,
 //! strings/atoms/annotations, and `O(1)` delimiter matching.
 
-import libzed.core.ds as lds;
-
 import dot_assign.model as dm;
 
 import dot_assign.model.{DaToks};
@@ -183,34 +181,25 @@ local lex_one(b: int) -> int = match b {
 };
 
 /// Scans a `//` line comment starting at [p] up to the terminating LF or EOF.
-local lex_scan_line_comment(src: [int], p: int) -> int {
-  n = src.len;
-  loop j {
-    initial .k = p + 2;
-    while j < n - p && k < n && dm.da_gi(src, k, 10) != 10;
-    k' = k + 1;
-  }.k
-}
+local lex_scan_line_comment(src: [int], p: int) -> int = loop j {
+  initial .k = p + 2;
+  while j < src.len - p && k < src.len && dm.da_gi(src, k, 10) != 10;
+  k' = k + 1;
+}.k;
 
 /// Scans identifier continuation bytes starting at [start].
-local lex_scan_ident_end(src: [int], start: int) -> int {
-  n = src.len;
-  loop j {
-    initial .k = start;
-    while j < n - start + 1 && k < n && lex_is_id(dm.da_gi(src, k, 0));
-    k' = k + 1;
-  }.k
-}
+local lex_scan_ident_end(src: [int], start: int) -> int = loop j {
+  initial .k = start;
+  while j < src.len - start + 1 && k < src.len && lex_is_id(dm.da_gi(src, k, 0));
+  k' = k + 1;
+}.k;
 
 /// Scans decimal integer literal digits and `_` separators starting at [p].
-local lex_scan_int_end(src: [int], p: int) -> int {
-  n = src.len;
-  loop j {
-    initial .k = p + 1;
-    while j < n - p && k < n && (lex_is_dig(dm.da_gi(src, k, 0)) || dm.da_gi(src, k, 0) == 95);
-    k' = k + 1;
-  }.k
-}
+local lex_scan_int_end(src: [int], p: int) -> int = loop j {
+  initial .k = p + 1;
+  while j < src.len - p && k < src.len && (lex_is_dig(dm.da_gi(src, k, 0)) || dm.da_gi(src, k, 0) == 95);
+  k' = k + 1;
+}.k;
 
 /// Scans a double-quoted string literal starting at [p], returning `(closed, end_offset)`.
 local lex_scan_string(src: [int], p: int) -> { closed: bool, k: int } {
@@ -231,78 +220,105 @@ local lex_scan_string(src: [int], p: int) -> { closed: bool, k: int } {
   }
 }
 
+/// Preallocates an [n]-element `[int]` array filled with [v] in a single `FlatI64` allocation.
+local lex_fill(n: int, v: int) -> [int] = loop i {
+  initial .a: [int] = [];
+  while i < n;
+  a' = a.push(v);
+}.a;
+
+/// Scans one non-whitespace, non-comment token starting at byte offset [p].
+local lex_next_tok(src: [int], p: int, b0: int, b1: int) -> { bad: int, k: int, q: int } {
+  k3 = lex_three(b0, b1, dm.da_gi(src, p + 2, 0));
+  k2 = lex_two(b0, b1);
+  if lex_is_id0(b0) {
+    q0 = lex_scan_ident_end(src, p + 1);
+    q = if dm.da_gi(src, q0, 0) == 39 { q0 + 1 } else { q0 };
+    {
+      .k = lex_kw_kind(src, p, q);
+      .q = q;
+      .bad = 0;
+    }
+  } else if lex_is_dig(b0) {
+    {
+      .k = dm.da_tk_int();
+      .q = lex_scan_int_end(src, p);
+      .bad = 0;
+    }
+  } else if b0 == 34 {
+    sr = lex_scan_string(src, p);
+    {
+      .k = dm.da_tk_str();
+      .q = sr.k;
+      .bad = if sr.closed { 0 } else { 1 };
+    }
+  } else if b0 is int[35, 64] && lex_is_id0(b1) {
+    {
+      .k = if b0 == 35 { dm.da_tk_atom() } else { dm.da_tk_annot() };
+      .q = lex_scan_ident_end(src, p + 2);
+      .bad = 0;
+    }
+  } else if k3 != 0 || k2 != 0 {
+    w = if k3 != 0 { 3 } else { 2 };
+    {
+      .k = if k3 != 0 { k3 } else { k2 };
+      .q = p + w;
+      .bad = 0;
+    }
+  } else {
+    k1 = lex_one(b0);
+    {
+      .k = k1;
+      .q = p + 1;
+      .bad = if k1 == da_tk_bad() { 1 } else { 0 };
+    }
+  }
+}
+
 /// Lexes UTF-8/ASCII byte vector `src` into a flat `DaToks` stream in `O(N)`.
 da_lex(src: [int]) -> DaToks {
   n = src.len;
+  cap = n + 1;
   lp = loop step {
     initial .p = 0;
-    initial .ks: [int] = [];
-    initial .ss: [int] = [];
-    initial .es: [int] = [];
+    initial .tlen = 0;
+    initial .done = false;
+    initial .ks = lex_fill(cap, 0);
+    initial .ss = lex_fill(cap, 0);
+    initial .es = lex_fill(cap, 0);
     initial .cs: [int] = [];
     initial .err = 0;
-    while step <= n + 1 && p < n;
-    b0 = dm.da_gi(src, p, 0);
-    b1 = dm.da_gi(src, p + 1, 0);
-    k3 = lex_three(b0, b1, dm.da_gi(src, p + 2, 0));
-    k2 = lex_two(b0, b1);
-    if lex_is_ws(b0) {
-      p' = p + 1;
-    } else if b0 == 47 && b1 == 47 {
-      p' = lex_scan_line_comment(src, p);
-      cs' = cs.push(p);
-    } else if b0 == 47 && b1 == 42 {
-      p' = lex_skip_block_comment(src, p + 2);
-      cs' = cs.push(p);
-    } else if lex_is_id0(b0) {
-      q0 = lex_scan_ident_end(src, p + 1);
-      q = if dm.da_gi(src, q0, 0) == 39 { q0 + 1 } else { q0 };
-      p' = q;
-      ks' = ks.push(lex_kw_kind(src, p, q));
-      ss' = ss.push(p);
-      es' = es.push(q);
-    } else if lex_is_dig(b0) {
-      q = lex_scan_int_end(src, p);
-      p' = q;
-      ks' = ks.push(dm.da_tk_int());
-      ss' = ss.push(p);
-      es' = es.push(q);
-    } else if b0 == 34 {
-      sr = lex_scan_string(src, p);
-      p' = sr.k;
-      ks' = ks.push(dm.da_tk_str());
-      ss' = ss.push(p);
-      es' = es.push(sr.k);
-      if !sr.closed {
-        err' = err + 1;
-      };
-    } else if b0 is int[35, 64] && lex_is_id0(b1) {
-      q = lex_scan_ident_end(src, p + 2);
-      p' = q;
-      ks' = ks.push(if b0 == 35 { dm.da_tk_atom() } else { dm.da_tk_annot() });
-      ss' = ss.push(p);
-      es' = es.push(q);
-    } else if k3 != 0 || k2 != 0 {
-      w = if k3 != 0 { 3 } else { 2 };
-      p' = p + w;
-      ks' = ks.push(if k3 != 0 { k3 } else { k2 });
-      ss' = ss.push(p);
-      es' = es.push(p + w);
+    while step <= n + 2 && !done;
+    if p >= n {
+      ks' = dm.da_si(ks, tlen, dm.da_tk_eof());
+      ss' = dm.da_si(ss, tlen, n);
+      es' = dm.da_si(es, tlen, n);
+      tlen' = tlen + 1;
+      done' = true;
     } else {
-      k1 = lex_one(b0);
-      p' = p + 1;
-      ks' = ks.push(k1);
-      ss' = ss.push(p);
-      es' = es.push(p + 1);
-      if k1 == da_tk_bad() {
-        err' = err + 1;
+      b0 = dm.da_gi(src, p, 0);
+      b1 = dm.da_gi(src, p + 1, 0);
+      if lex_is_ws(b0) {
+        p' = p + 1;
+      } else if b0 == 47 && b1 is int[42, 47] {
+        p' = if b1 == 47 { lex_scan_line_comment(src, p) } else { lex_skip_block_comment(src, p + 2) };
+        cs' = cs.push(p);
+      } else {
+        tok = lex_next_tok(src, p, b0, b1);
+        p' = tok.q;
+        ks' = dm.da_si(ks, tlen, tok.k);
+        ss' = dm.da_si(ss, tlen, p);
+        es' = dm.da_si(es, tlen, tok.q);
+        tlen' = tlen + 1;
+        err' = err + tok.bad;
       };
     };
   };
+  m = lp.tlen;
   DaToks(
-    kinds: lp.ks.push(dm.da_tk_eof()),
-    starts: lp.ss.push(n),
-    ends: lp.es.push(n),
+    kinds: lp.ks.slice(0, m),
+    starts: lp.ss.slice(0, m),
+    ends: lp.es.slice(0, m),
     cmts: lp.cs,
     err_count: lp.err,
   )
@@ -311,9 +327,11 @@ da_lex(src: [int]) -> DaToks {
 /// Precomputes `O(1)` matching closer index for every `(`, `{`, `[` in `t` in `O(N)`.
 da_build_delim_map(t: DaToks) -> [int] {
   n = t.kinds.len;
+  pairs0 = lex_fill(n, -1);
+  stk0 = lex_fill(n, -1);
   loop i {
-    initial .pairs = lds.fill_ints(n, -1);
-    initial .stk = lds.fill_ints(n, -1);
+    initial .pairs = pairs0;
+    initial .stk = stk0;
     initial .top = 0;
     while i < n;
     k = dm.da_gi(t.kinds, i, 0);

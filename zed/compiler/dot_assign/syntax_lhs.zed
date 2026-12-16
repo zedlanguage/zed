@@ -6,6 +6,7 @@ import dot_assign.model.{
   DaAstId,
   DaLhsAtom,
   DaToks,
+  da_append,
   da_ast_push_diag,
   da_ast_push_node,
   da_diag_dot_on_state_update,
@@ -374,4 +375,46 @@ lhs_parse_initial(src: [int], t: DaToks, dm: [int], ast: DaAst, pos: int) -> Lhs
     done' = !sep;
   };
   LhsRes(ast: lp.a0, pos: lp.p, td: lp.td, cnt: lp.cnt, shape: 0, whole_exp: false, s0:)
+}
+
+/// Folds 3-stride `(cond, thn, start)` chain [arms] right-to-left into `if..then..else` nodes.
+sc_fold_then_chain(t: DaToks, ast: DaAst, arms: [int], tail: int, ep: int) -> ParseRes {
+  n = arms.len div 3;
+  fold = loop i {
+    initial .a1 = ast;
+    initial .en = tail;
+    while i < n;
+    b = (n - 1 - i) * 3;
+    r = sc_if_n(a1, 1, da_gi(arms, b, -1), da_gi(arms, b + 1, -1), en, da_gi(arms, b + 2, 0), t, ep);
+    a1' = r.ast;
+    en' = r.node;
+  };
+  ParseRes(ast: fold.a1, pos: ep, node: fold.en)
+}
+
+/// Appends [items] onto [ast] and pushes a 2-field node spanning `[s..lhs_end(t, p - 1)]`.
+sc_items_pr2(t: DaToks, ast: DaAst, tag: int, items: [int], cnt: int, s: int, p: int) -> ParseRes {
+  ist = ast.items.len;
+  a1 = ast with { items = da_append(ast.items, items) };
+  sc_pr2(a1, tag, 0, ist, cnt, s, lhs_end(t, p - 1), p)
+}
+
+/// Appends [items] onto [ast] and pushes a full node with `a = a0, b = ist, c = cnt, d = d0`.
+sc_items_pr_n(
+  t: DaToks,
+  ast: DaAst,
+  tag: int,
+  fl: int,
+  a0: int,
+  items: [int],
+  cnt: int,
+  d0: int,
+  s: int,
+  p: int,
+) -> ParseRes {
+  ist = ast.items.len;
+  a1 = ast with { items = da_append(ast.items, items) };
+  if a0 == -2 { sc_pr_n(a1, tag, fl, ist, cnt, d0, -1, s, lhs_end(t, p - 1), p) } else {
+    sc_pr_n(a1, tag, fl, a0, ist, cnt, d0, s, lhs_end(t, p - 1), p)
+  }
 }

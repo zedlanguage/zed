@@ -24,6 +24,13 @@ is_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
 } else { xs };
 
+/// Allocates an exact-size `[int]` of length [n] via single flat slice/concat when possible.
+local is_alloc_exact(a: [int], b: [int], n: int) -> [int] = if n <= 0 { [] } else if n <= a.len {
+  a.slice(0, n)
+} else if n <= b.len { b.slice(0, n) } else if n == a.len + b.len { a ++ b } else if n < a.len + b.len {
+  (a ++ b).slice(0, n)
+} else { lds.fill_ints(n, 0) };
+
 /// Mixes signed 64-bit value [x] into 31-bit deterministic digest [h].
 is_mix(h: int, x: int) -> int {
   x0 = bitAnd(x, 2147483647);
@@ -109,15 +116,6 @@ is_total_len_sat(ivs: [int]) -> int {
 
 // --- Canonical `O(K log K)` Normalization (Monotonic Fast Path + Bottom-Up Merge Sort) ---
 
-/// Appends `[lo..=hi]` onto canonical [out], coalescing if it touches or overlaps the tail.
-local is_push_coalesced(out: [int], lo: int, hi: int) -> [int] = if out.len >= 2 {
-  last_hi_idx = out.len - 1;
-  last_hi = is_gi(out, last_hi_idx, 0);
-  if is_touches_or_overlaps(last_hi, lo) {
-    if hi > last_hi { is_si(out, last_hi_idx, hi) } else { out }
-  } else { out.push(lo).push(hi) }
-} else { out.push(lo).push(hi) };
-
 /// Lexicographic ordering predicate `(a_lo, a_hi) <= (b_lo, b_hi)`.
 local is_pair_le(a_lo: int, a_hi: int, b_lo: int, b_hi: int) -> bool = a_lo < b_lo
   || a_lo == b_lo && a_hi <= b_hi;
@@ -136,11 +134,8 @@ local is_merge_runs(src: [int], dst: [int], l0: int, mid: int, r0: int) -> [int]
   hi = if take_l { is_gi(src, i * 2 + 1, 0) } else { is_gi(src, j * 2 + 1, 0) };
   o1 = is_si(out, w * 2, lo);
   out' = is_si(o1, w * 2 + 1, hi);
-  if take_l {
-    i' = i + 1;
-  } else {
-    j' = j + 1;
-  };
+  i' = if take_l { i + 1 } else { i };
+  j' = if take_l { j } else { j + 1 };
   w' = w + 1;
 }.out;
 
@@ -194,11 +189,27 @@ is_normalize(raw: [int]) -> [int] {
   };
   ordered = if flt.sorted { flt.clean } else { is_sort_pairs(flt.clean) };
   k = ordered.len div 2;
-  loop i {
+  st = loop i {
     while i < k;
+    initial .has_cur = false;
+    initial .cur_lo = 0;
+    initial .cur_hi = 0;
     initial .out: [int] = [];
-    out' = is_push_coalesced(out, is_gi(ordered, i * 2, 0), is_gi(ordered, i * 2 + 1, 0));
-  }.out
+    lo = is_gi(ordered, i * 2, 0);
+    hi = is_gi(ordered, i * 2 + 1, 0);
+    if !has_cur {
+      has_cur' = true;
+      cur_lo' = lo;
+      cur_hi' = hi;
+    } else if is_touches_or_overlaps(cur_hi, lo) {
+      cur_hi' = if hi > cur_hi { hi } else { cur_hi };
+    } else {
+      out' = out.push(cur_lo).push(cur_hi);
+      cur_lo' = lo;
+      cur_hi' = hi;
+    };
+  };
+  if st.has_cur { st.out.push(st.cur_lo).push(st.cur_hi) } else { st.out }
 }
 
 /// Validates that [ivs] is strictly canonical (`len` even, `lo <= hi`, `hi_i + 1 < lo_{i+1}`).
@@ -218,35 +229,85 @@ is_is_canonical(ivs: [int]) -> bool = if bitAnd(ivs.len, 1) != 0 { false } else 
 
 // --- Strict `O(K_1 + K_2)` Two-Pointer Set Algebra ---
 
-/// Computes `O(K_1 + K_2)` two-pointer canonical union of [a] and [b].
-is_union(a: [int], b: [int]) -> [int] {
+/// Counts canonical intervals in `a U b` with zero heap allocations.
+local is_union_count(a: [int], b: [int]) -> int {
   ka = a.len div 2;
   kb = b.len div 2;
-  loop {
+  st = loop {
     initial .i = 0;
     initial .j = 0;
-    initial .out: [int] = [];
+    initial .has_cur = false;
+    initial .cur_hi = 0;
+    initial .cnt = 0;
     while i < ka || j < kb;
     take_a = if i >= ka { false } else if j >= kb { true } else { is_gi(a, i * 2, 0) <= is_gi(b, j * 2, 0) };
     lo = if take_a { is_gi(a, i * 2, 0) } else { is_gi(b, j * 2, 0) };
     hi = if take_a { is_gi(a, i * 2 + 1, 0) } else { is_gi(b, j * 2 + 1, 0) };
-    out' = is_push_coalesced(out, lo, hi);
-    if take_a {
-      i' = i + 1;
+    if !has_cur {
+      has_cur' = true;
+      cur_hi' = hi;
+      cnt' = 1;
+    } else if is_touches_or_overlaps(cur_hi, lo) {
+      cur_hi' = if hi > cur_hi { hi } else { cur_hi };
     } else {
-      j' = j + 1;
+      cur_hi' = hi;
+      cnt' = cnt + 1;
     };
-  }.out
+    i' = if take_a { i + 1 } else { i };
+    j' = if take_a { j } else { j + 1 };
+  };
+  st.cnt
 }
 
-/// Computes `O(K_1 + K_2)` two-pointer canonical intersection of [a] and [b].
-is_intersect(a: [int], b: [int]) -> [int] {
+/// Computes `O(K_1 + K_2)` two-pointer canonical union of [a] and [b] with a single exact allocation.
+is_union(a: [int], b: [int]) -> [int] {
+  ka = a.len div 2;
+  kb = b.len div 2;
+  cnt = is_union_count(a, b);
+  if cnt == 0 { [] } else {
+    st = loop {
+      initial .i = 0;
+      initial .j = 0;
+      initial .w = 0;
+      initial .has_cur = false;
+      initial .cur_lo = 0;
+      initial .cur_hi = 0;
+      initial .out = is_alloc_exact(a, b, cnt * 2);
+      while i < ka || j < kb;
+      take_a = if i >= ka { false } else if j >= kb { true } else {
+        is_gi(a, i * 2, 0) <= is_gi(b, j * 2, 0)
+      };
+      lo = if take_a { is_gi(a, i * 2, 0) } else { is_gi(b, j * 2, 0) };
+      hi = if take_a { is_gi(a, i * 2 + 1, 0) } else { is_gi(b, j * 2 + 1, 0) };
+      if !has_cur {
+        has_cur' = true;
+        cur_lo' = lo;
+        cur_hi' = hi;
+      } else if is_touches_or_overlaps(cur_hi, lo) {
+        cur_hi' = if hi > cur_hi { hi } else { cur_hi };
+      } else {
+        o1 = is_si(out, w * 2, cur_lo);
+        out' = is_si(o1, w * 2 + 1, cur_hi);
+        w' = w + 1;
+        cur_lo' = lo;
+        cur_hi' = hi;
+      };
+      i' = if take_a { i + 1 } else { i };
+      j' = if take_a { j } else { j + 1 };
+    };
+    o1 = is_si(st.out, st.w * 2, st.cur_lo);
+    is_si(o1, st.w * 2 + 1, st.cur_hi)
+  }
+}
+
+/// Counts canonical intervals in `a ∩ b` with zero heap allocations.
+local is_intersect_count(a: [int], b: [int]) -> int {
   ka = a.len div 2;
   kb = b.len div 2;
   loop {
     initial .i = 0;
     initial .j = 0;
-    initial .out: [int] = [];
+    initial .cnt = 0;
     while i < ka && j < kb;
     alo = is_gi(a, i * 2, 0);
     ahi = is_gi(a, i * 2 + 1, 0);
@@ -254,15 +315,67 @@ is_intersect(a: [int], b: [int]) -> [int] {
     bhi = is_gi(b, j * 2 + 1, 0);
     lo = if alo > blo { alo } else { blo };
     hi = if ahi < bhi { ahi } else { bhi };
-    if lo <= hi {
-      out' = out.push(lo).push(hi);
-    };
-    if ahi < bhi {
-      i' = i + 1;
-    } else {
-      j' = j + 1;
-    };
-  }.out
+    cnt' = if lo <= hi { cnt + 1 } else { cnt };
+    i' = if ahi < bhi { i + 1 } else { i };
+    j' = if ahi < bhi { j } else { j + 1 };
+  }.cnt
+}
+
+/// Computes `O(K_1 + K_2)` two-pointer canonical intersection of [a] and [b] with a single exact allocation.
+is_intersect(a: [int], b: [int]) -> [int] {
+  ka = a.len div 2;
+  kb = b.len div 2;
+  cnt = is_intersect_count(a, b);
+  if cnt == 0 { [] } else {
+    loop {
+      initial .i = 0;
+      initial .j = 0;
+      initial .w = 0;
+      initial .out = is_alloc_exact(a, b, cnt * 2);
+      while i < ka && j < kb;
+      alo = is_gi(a, i * 2, 0);
+      ahi = is_gi(a, i * 2 + 1, 0);
+      blo = is_gi(b, j * 2, 0);
+      bhi = is_gi(b, j * 2 + 1, 0);
+      lo = if alo > blo { alo } else { blo };
+      hi = if ahi < bhi { ahi } else { bhi };
+      if lo <= hi {
+        o1 = is_si(out, w * 2, lo);
+        out' = is_si(o1, w * 2 + 1, hi);
+        w' = w + 1;
+      };
+      i' = if ahi < bhi { i + 1 } else { i };
+      j' = if ahi < bhi { j } else { j + 1 };
+    }.out
+  }
+}
+
+/// Counts canonical intervals in `a \ b` with zero heap allocations.
+local is_diff_count(a: [int], b: [int]) -> int {
+  ka = a.len div 2;
+  kb = b.len div 2;
+  imax = is_i64_max();
+  loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .cur_lo = 0;
+    initial .active = false;
+    initial .cnt = 0;
+    while i < ka;
+    alo = if active { cur_lo } else { is_gi(a, i * 2, 0) };
+    ahi = is_gi(a, i * 2 + 1, 0);
+    skip_b = j < kb && is_gi(b, j * 2 + 1, 0) < alo;
+    overlap_b = !skip_b && j < kb && is_gi(b, j * 2, 0) <= ahi;
+    blo = if overlap_b { is_gi(b, j * 2, 0) } else { 0 };
+    bhi = if overlap_b { is_gi(b, j * 2 + 1, 0) } else { 0 };
+    emit_left = overlap_b && blo > alo;
+    exhausted = overlap_b && (bhi >= ahi || bhi == imax);
+    cnt' = if skip_b { cnt } else if overlap_b { if emit_left { cnt + 1 } else { cnt } } else { cnt + 1 };
+    i' = if skip_b { i } else if overlap_b { if exhausted { i + 1 } else { i } } else { i + 1 };
+    j' = if skip_b { j + 1 } else if overlap_b { if exhausted { j } else { j + 1 } } else { j };
+    cur_lo' = if overlap_b && !exhausted { bhi + 1 } else { alo };
+    active' = if skip_b { true } else if overlap_b { !exhausted } else { false };
+  }.cnt
 }
 
 /// Single flat `O(K_1 + K_2)` loop subtraction `a \ b` without `i64::MIN`/`i64::MAX` overflow.
@@ -270,30 +383,44 @@ is_diff(a: [int], b: [int]) -> [int] {
   ka = a.len div 2;
   kb = b.len div 2;
   if ka == 0 || kb == 0 { a } else {
-    imax = is_i64_max();
-    loop {
-      initial .i = 0;
-      initial .j = 0;
-      initial .cur_lo = 0;
-      initial .active = false;
-      initial .out: [int] = [];
-      while i < ka;
-      alo = if active { cur_lo } else { is_gi(a, i * 2, 0) };
-      ahi = is_gi(a, i * 2 + 1, 0);
-      skip_b = j < kb && is_gi(b, j * 2 + 1, 0) < alo;
-      overlap_b = !skip_b && j < kb && is_gi(b, j * 2, 0) <= ahi;
-      blo = if overlap_b { is_gi(b, j * 2, 0) } else { 0 };
-      bhi = if overlap_b { is_gi(b, j * 2 + 1, 0) } else { 0 };
-      emit_left = overlap_b && blo > alo;
-      exhausted = overlap_b && (bhi >= ahi || bhi == imax);
-      out' = if skip_b { out } else if overlap_b {
-        if emit_left { out.push(alo).push(blo - 1) } else { out }
-      } else { out.push(alo).push(ahi) };
-      i' = if skip_b { i } else if overlap_b { if exhausted { i + 1 } else { i } } else { i + 1 };
-      j' = if skip_b { j + 1 } else if overlap_b { if exhausted { j } else { j + 1 } } else { j };
-      cur_lo' = if overlap_b && !exhausted { bhi + 1 } else { alo };
-      active' = if skip_b { true } else if overlap_b { !exhausted } else { false };
-    }.out
+    cnt = is_diff_count(a, b);
+    if cnt == 0 { [] } else {
+      imax = is_i64_max();
+      loop {
+        initial .i = 0;
+        initial .j = 0;
+        initial .w = 0;
+        initial .cur_lo = 0;
+        initial .active = false;
+        initial .out = is_alloc_exact(a, b, cnt * 2);
+        while i < ka;
+        alo = if active { cur_lo } else { is_gi(a, i * 2, 0) };
+        ahi = is_gi(a, i * 2 + 1, 0);
+        skip_b = j < kb && is_gi(b, j * 2 + 1, 0) < alo;
+        overlap_b = !skip_b && j < kb && is_gi(b, j * 2, 0) <= ahi;
+        blo = if overlap_b { is_gi(b, j * 2, 0) } else { 0 };
+        bhi = if overlap_b { is_gi(b, j * 2 + 1, 0) } else { 0 };
+        emit_left = overlap_b && blo > alo;
+        exhausted = overlap_b && (bhi >= ahi || bhi == imax);
+        if !skip_b {
+          if overlap_b {
+            if emit_left {
+              o1 = is_si(out, w * 2, alo);
+              out' = is_si(o1, w * 2 + 1, blo - 1);
+              w' = w + 1;
+            };
+          } else {
+            o1 = is_si(out, w * 2, alo);
+            out' = is_si(o1, w * 2 + 1, ahi);
+            w' = w + 1;
+          };
+        };
+        i' = if skip_b { i } else if overlap_b { if exhausted { i + 1 } else { i } } else { i + 1 };
+        j' = if skip_b { j + 1 } else if overlap_b { if exhausted { j } else { j + 1 } } else { j };
+        cur_lo' = if overlap_b && !exhausted { bhi + 1 } else { alo };
+        active' = if skip_b { true } else if overlap_b { !exhausted } else { false };
+      }.out
+    }
   }
 }
 

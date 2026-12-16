@@ -162,12 +162,18 @@ local uv_scan_block_stmts(ast: DaAst, ist: int, cnt: int, tail: int, stk: [int],
   }
 }
 
+/// Preallocates an [n]-element `[int]` buffer filled with [v] in a single `FlatI64` allocation.
+local uv_fill(n: int, v: int) -> [int] = loop k {
+  initial .a: [int] = [];
+  while k < n;
+  a' = a.push(v);
+}.a;
+
 /// Iterative worklist collecting reachable consumers in `O(V + E)` (excluding dead branches).
 local uv_scan_expr(ast: DaAst, root: int, acc0: UvAcc) -> UvAcc {
   cap = ast.tags.len + 16;
-  stk0 = da_si(lds.fill_ints(cap, -1), 0, root);
   loop step {
-    initial .stk: [int] = stk0;
+    initial .stk: [int] = da_si(uv_fill(cap, -1), 0, root);
     initial .top = if root >= 0 { 1 } else { 0 };
     initial .acc = acc0;
     while step < cap * 4 && top > 0;

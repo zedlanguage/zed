@@ -13,15 +13,15 @@ sc_parse_expr(
   t: m.DaToks,
   dm: [int],
   ast: m.DaAst,
-  pos: int,
-  min_p: int,
+  p: int,
+  mp: int,
   ih: bool,
-) -> sl.ParseRes = p_expr(sl.PEnv(src:, t:, dm:), ast, pos, min_p, ih);
+) -> sl.ParseRes = p_expr(sl.PEnv(src:, t:, dm:), ast, p, mp, ih);
 
 /// Internal Pratt expression entry point using bundled [`sl.PEnv`].
-local p_expr(ev: sl.PEnv, ast: m.DaAst, pos: int, min_p: int, ih: bool) -> sl.ParseRes {
+local p_expr(ev: sl.PEnv, ast: m.DaAst, pos: int, mp: int, ih: bool) -> sl.ParseRes {
   pr = p_prefix(ev, ast, pos, ih);
-  p_infix(ev, pr.ast, pr.pos, pr.node, min_p, ih)
+  p_infix(ev, pr.ast, pr.pos, pr.node, mp, ih)
 }
 
 /// Parses prefix and primary expressions, rejecting leading `.` in expression position.
@@ -101,9 +101,7 @@ local p_paren_or_tuple(ev: sl.PEnv, ast: m.DaAst, pos: int) -> sl.ParseRes {
           done' = !sep && sl.lhs_kind(ev.t, nx.pos) != m.da_tk_rparen();
         };
       };
-      ist = lp.a0.items.len;
-      a1 = lp.a0 with { items = m.da_append(lp.a0.items, lp.es) };
-      sl.sc_pr2(a1, m.da_nd_tup_lit(), 0, ist, lp.es.len, s, sl.lhs_end(ev.t, lp.p - 1), lp.p)
+      sl.sc_items_pr2(ev.t, lp.a0, m.da_nd_tup_lit(), lp.es, lp.es.len, s, lp.p)
     }
   }
 }
@@ -135,18 +133,16 @@ local p_rec_lit(ev: sl.PEnv, ast: m.DaAst, pos: int) -> sl.ParseRes {
       done' = true;
     };
   };
-  ist = lp.a0.items.len;
-  a1 = lp.a0 with { items = m.da_append(lp.a0.items, lp.fd) };
-  sl.sc_pr2(a1, m.da_nd_rec_lit(), 0, ist, lp.cnt, s, sl.lhs_end(ev.t, lp.p - 1), lp.p)
+  sl.sc_items_pr2(ev.t, lp.a0, m.da_nd_rec_lit(), lp.fd, lp.cnt, s, lp.p)
 }
 
 /// Dispatches `if` conditional parsing into `if..then..else` or braced `if { ... }`.
 local p_if(ev: sl.PEnv, ast: m.DaAst, pos: int) -> sl.ParseRes {
   s = sl.lhs_start(ev.t, pos);
-  cond = p_expr(ev, ast, pos + 1, 0, true);
-  if lx.da_is_then_word(ev.src, ev.t, cond.pos) {
-    p_then_else(ev, cond.ast, cond.pos + 1, cond.node, s)
-  } else { p_block_if(ev, cond.ast, cond.pos, cond.node, s) }
+  c = p_expr(ev, ast, pos + 1, 0, true);
+  if lx.da_is_then_word(ev.src, ev.t, c.pos) { p_then_else(ev, c.ast, c.pos + 1, c.node, s) } else {
+    p_block_if(ev, c.ast, c.pos, c.node, s)
+  }
 }
 
 /// Parses a brace-less `then`/`else` arm, flagging mixed braced arms with `E_MIXED_IF_BRANCH_FORM`.
@@ -158,26 +154,45 @@ local p_then_arm(ev: sl.PEnv, ast: m.DaAst, pos: int) -> sl.ParseRes = if sl.lhs
   sl.ParseRes(ast: a1, pos: blk.pos, node: blk.node)
 } else { p_expr(ev, ast, pos, 2, false) };
 
-/// Parses `if cond then expr else expr`, rejecting missing `else` or mixed braced forms.
+/// Parses `if cond then expr else expr` chains iteratively without pinning prior AST snapshots.
 local p_then_else(ev: sl.PEnv, ast: m.DaAst, pos: int, cond_n: int, s: int) -> sl.ParseRes {
-  thn = p_then_arm(ev, ast, pos);
-  if sl.lhs_kind(ev.t, thn.pos) != lx.da_tk_kw_else() {
-    a1 = m.da_ast_push_diag(thn.ast, m.da_diag_if_then_missing_else(), s);
-    sl.sc_if_n(a1, 1, cond_n, thn.node, -1, s, ev.t, thn.pos)
-  } else if sl.lhs_kind(ev.t, thn.pos + 1) == lx.da_tk_kw_if() {
-    c2 = p_expr(ev, thn.ast, thn.pos + 2, 0, true);
-    s2 = sl.lhs_start(ev.t, thn.pos + 1);
-    els = if lx.da_is_then_word(ev.src, ev.t, c2.pos) {
-      p_then_else(ev, c2.ast, c2.pos + 1, c2.node, s2)
+  lp = loop {
+    initial .a0 = ast;
+    initial .p = pos;
+    initial .cn = cond_n;
+    initial .cs0 = s;
+    initial .arms: [int] = [];
+    initial .tail = -1;
+    initial .done = false;
+    while !done;
+    thn = p_then_arm(ev, a0, p);
+    arms' = arms.push(cn).push(thn.node).push(cs0);
+    if sl.lhs_kind(ev.t, thn.pos) != lx.da_tk_kw_else() {
+      a0' = m.da_ast_push_diag(thn.ast, m.da_diag_if_then_missing_else(), cs0);
+      p' = thn.pos;
+      done' = true;
     } else {
-      a1 = m.da_ast_push_diag(c2.ast, m.da_diag_mixed_if_form(), sl.lhs_start(ev.t, c2.pos));
-      p_block_if(ev, a1, c2.pos, c2.node, s2)
+      is_ei = sl.lhs_kind(ev.t, thn.pos + 1) == lx.da_tk_kw_if();
+      s2 = sl.lhs_start(ev.t, thn.pos + 1);
+      c2 = if is_ei { p_expr(ev, thn.ast, thn.pos + 2, 0, true) } else { thn };
+      if is_ei && lx.da_is_then_word(ev.src, ev.t, c2.pos) {
+        a0' = c2.ast;
+        p' = c2.pos + 1;
+        cn' = c2.node;
+        cs0' = s2;
+      } else {
+        els = if is_ei {
+          a1 = m.da_ast_push_diag(c2.ast, m.da_diag_mixed_if_form(), sl.lhs_start(ev.t, c2.pos));
+          p_block_if(ev, a1, c2.pos, c2.node, s2)
+        } else { p_then_arm(ev, thn.ast, thn.pos + 1) };
+        a0' = els.ast;
+        p' = els.pos;
+        tail' = els.node;
+        done' = true;
+      };
     };
-    sl.sc_if_n(els.ast, 1, cond_n, thn.node, els.node, s, ev.t, els.pos)
-  } else {
-    els = p_then_arm(ev, thn.ast, thn.pos + 1);
-    sl.sc_if_n(els.ast, 1, cond_n, thn.node, els.node, s, ev.t, els.pos)
-  }
+  };
+  sl.sc_fold_then_chain(ev.t, lp.a0, lp.arms, lp.tail, lp.p)
 }
 
 /// Parses braced `if cond { ... } [else ...]` chains, rejecting mixed `then` forms.
@@ -190,18 +205,16 @@ local p_block_if(ev: sl.PEnv, ast: m.DaAst, pos: int, cond_n: int, s: int) -> sl
     sl.sc_if_n(thn.ast, 0, cond_n, thn.node, -1, s, ev.t, thn.pos)
   } else {
     nk = sl.lhs_kind(ev.t, thn.pos + 1);
-    if nk == lx.da_tk_kw_if() {
-      c2 = p_expr(ev, thn.ast, thn.pos + 2, 0, true);
-      els = p_block_if(ev, c2.ast, c2.pos, c2.node, sl.lhs_start(ev.t, thn.pos + 1));
-      sl.sc_if_n(els.ast, 0, cond_n, thn.node, els.node, s, ev.t, els.pos)
-    } else if nk == m.da_tk_lbrace() {
-      els = p_block(ev, thn.ast, thn.pos + 1, false);
-      sl.sc_if_n(els.ast, 0, cond_n, thn.node, els.node, s, ev.t, els.pos)
-    } else if nk == m.da_tk_atom() && sl.lhs_kind(ev.t, thn.pos + 2) == m.da_tk_rarrow() {
+    if nk == m.da_tk_atom() && sl.lhs_kind(ev.t, thn.pos + 2) == m.da_tk_rarrow() {
       sl.sc_if_n(thn.ast, 0, cond_n, thn.node, -1, s, ev.t, thn.pos)
     } else {
-      a1 = m.da_ast_push_diag(thn.ast, m.da_diag_mixed_if_form(), sl.lhs_start(ev.t, thn.pos + 1));
-      els = p_expr(ev, a1, thn.pos + 1, 2, false);
+      els = if nk == lx.da_tk_kw_if() {
+        c2 = p_expr(ev, thn.ast, thn.pos + 2, 0, true);
+        p_block_if(ev, c2.ast, c2.pos, c2.node, sl.lhs_start(ev.t, thn.pos + 1))
+      } else if nk == m.da_tk_lbrace() { p_block(ev, thn.ast, thn.pos + 1, false) } else {
+        a1 = m.da_ast_push_diag(thn.ast, m.da_diag_mixed_if_form(), sl.lhs_start(ev.t, thn.pos + 1));
+        p_expr(ev, a1, thn.pos + 1, 2, false)
+      };
       sl.sc_if_n(els.ast, 0, cond_n, thn.node, els.node, s, ev.t, els.pos)
     }
   }
@@ -210,10 +223,10 @@ local p_block_if(ev: sl.PEnv, ast: m.DaAst, pos: int, cond_n: int, s: int) -> sl
 /// Parses `loop [iter] { ... }`.
 local p_loop(ev: sl.PEnv, ast: m.DaAst, pos: int) -> sl.ParseRes {
   s = sl.lhs_start(ev.t, pos);
-  has_v = sl.lhs_kind(ev.t, pos + 1) == m.da_tk_ident();
-  it = if has_v { sl.lhs_intern(ev.src, ev.t, ast, pos + 1) } else { m.DaAstId(ast:, id: -1) };
-  body = p_block(ev, it.ast, if has_v { pos + 2 } else { pos + 1 }, true);
-  sl.sc_pr2(body.ast, m.da_nd_loop(), 0, it.id, body.node, s, sl.lhs_end(ev.t, body.pos - 1), body.pos)
+  hv = sl.lhs_kind(ev.t, pos + 1) == m.da_tk_ident();
+  it = if hv { sl.lhs_intern(ev.src, ev.t, ast, pos + 1) } else { m.DaAstId(ast:, id: -1) };
+  b = p_block(ev, it.ast, if hv { pos + 2 } else { pos + 1 }, true);
+  sl.sc_pr2(b.ast, m.da_nd_loop(), 0, it.id, b.node, s, sl.lhs_end(ev.t, b.pos - 1), b.pos)
 }
 
 /// Parses `for iter in range { ... }`.
@@ -250,9 +263,7 @@ local p_match(ev: sl.PEnv, ast: m.DaAst, pos: int) -> sl.ParseRes {
       cnt' = cnt + 1;
     };
   };
-  ist = lp.a0.items.len;
-  a1 = lp.a0 with { items = m.da_append(lp.a0.items, lp.arms) };
-  sl.sc_pr_n(a1, m.da_nd_match(), 0, sc.node, ist, lp.cnt, -1, s, sl.lhs_end(ev.t, lp.p - 1), lp.p)
+  sl.sc_items_pr_n(ev.t, lp.a0, m.da_nd_match(), 0, sc.node, lp.arms, lp.cnt, -1, s, lp.p)
 }
 
 /// Parses positional, named (`k: v`), and punned (`k:`) call arguments.
@@ -304,17 +315,17 @@ local p_binop(
   lhs: int,
   ls: int,
   k: int,
-  min_p: int,
+  mp: int,
   ih: bool,
 ) -> sl.ParseRes {
   bp = sl.lhs_bin_prec(k);
-  if bp < min_p { sl.ParseRes(ast:, pos:, node: lhs) } else {
+  if bp < mp { sl.ParseRes(ast:, pos:, node: lhs) } else {
     rhs = p_expr(ev, ast, pos + 1, bp + 1, ih);
     is_r = k == m.da_tk_range_ex() || k == m.da_tk_range_in();
     tag = if is_r { m.da_nd_range() } else { m.da_nd_bin() };
     fl = if k == m.da_tk_range_in() { 1 } else if is_r { 0 } else { k };
     r = sl.sc_p_e1(rhs.ast, tag, fl, lhs, rhs.node, ls, m.da_gi(rhs.ast.ends, rhs.node, 0));
-    p_infix(ev, r.ast, rhs.pos, r.id, min_p, ih)
+    p_infix(ev, r.ast, rhs.pos, r.id, mp, ih)
   }
 }
 
@@ -438,14 +449,12 @@ local p_stmt(ev: sl.PEnv, a0: m.DaAst, p: int, k: int) -> sl.ParseRes = if k == 
 };
 
 /// Parses a braced block `{ s1; ...; tail? }`.
-sc_parse_block(
-  src: [int],
-  t: m.DaToks,
-  dm: [int],
-  ast: m.DaAst,
-  pos0: int,
-  in_loop: bool,
-) -> sl.ParseRes = p_block(sl.PEnv(src:, t:, dm:), ast, pos0, in_loop);
+sc_parse_block(src: [int], t: m.DaToks, dm: [int], ast: m.DaAst, p0: int, il: bool) -> sl.ParseRes = p_block(
+  sl.PEnv(src:, t:, dm:),
+  ast,
+  p0,
+  il,
+);
 
 /// Internal braced block parser using bundled [`sl.PEnv`].
 local p_block(ev: sl.PEnv, ast: m.DaAst, pos0: int, in_loop: bool) -> sl.ParseRes {
@@ -486,9 +495,6 @@ local p_block(ev: sl.PEnv, ast: m.DaAst, pos0: int, in_loop: bool) -> sl.ParseRe
       };
     };
   };
-  ist = lp.a0.items.len;
-  a1 = lp.a0 with { items = m.da_append(lp.a0.items, lp.stmts) };
   fl = if in_loop { 1 } else { 0 };
-  e1 = sl.lhs_end(ev.t, lp.p - 1);
-  sl.sc_pr_n(a1, m.da_nd_block(), fl, ist, lp.stmts.len, lp.tail, -1, s0, e1, lp.p)
+  sl.sc_items_pr_n(ev.t, lp.a0, m.da_nd_block(), fl, -2, lp.stmts, lp.stmts.len, lp.tail, s0, lp.p)
 }

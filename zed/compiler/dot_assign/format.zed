@@ -362,8 +362,16 @@ local f_emit_block(
   f_indent(o2, ind).push(125)
 };
 
+/// Returns `true` iff [xs] contains byte [b] (used to skip re-formatting single-line bodies).
+local f_has_byte(xs: [int], b: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = da_gi(xs, i, -1) == b;
+}.found;
+
 /// Emits top-level declaration [did] (`fn`, binding, or `struct`) at `<= 110` cols.
 local f_emit_decl(o: [int], src: [int], ast: DaAst, did: int) -> [int] {
+  o_len0 = o.len;
   tg = da_gi(ast.tags, did, 0);
   fl = da_gi(ast.flags, did, 0);
   o0 = if bitAnd(fl, 1) != 0 { f_lit(o, [108, 111, 99, 97, 108, 32]) } else { o };
@@ -387,10 +395,12 @@ local f_emit_decl(o: [int], src: [int], ast: DaAst, did: int) -> [int] {
     o3 = if bitAnd(fl, 2) != 0 { da_push_slice(f_lit(o2, [32, 45, 62, 32]), src, rs, re) } else { o2 };
     body = da_gi(ast.d, did, -1);
     if bitAnd(fl, 4) != 0 { f_emit_expr(o3.push(32), src, ast, body, 0, 0).push(10) } else {
-      one_line = f_emit_expr(f_lit(o3, [32, 61, 32]), src, ast, body, 0, 0).push(59);
-      if one_line.len - o.len <= da_canon_width() { one_line.push(10) } else {
-        f_emit_expr(f_lit(o3, [32, 61, 10, 32, 32]), src, ast, body, 0, 2).push(59).push(10)
-      }
+      body0 = f_emit_expr([], src, ast, body, 0, 0);
+      if o3.len - o_len0 + 4 + body0.len <= da_canon_width() {
+        f_lit(f_lit(o3, [32, 61, 32]), body0).push(59).push(10)
+      } else if !f_has_byte(body0, 10) {
+        f_lit(f_lit(o3, [32, 61, 10, 32, 32]), body0).push(59).push(10)
+      } else { f_emit_expr(f_lit(o3, [32, 61, 10, 32, 32]), src, ast, body, 0, 2).push(59).push(10) }
     }
   } else if tg == da_nd_decl_bind() { f_emit_stmt(o0, src, ast, da_gi(ast.a, did, -1), 0).push(10) } else {
     da_push_slice(o, src, da_gi(ast.starts, did, 0), da_gi(ast.ends, did, 0)).push(10)
