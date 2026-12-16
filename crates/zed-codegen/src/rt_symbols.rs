@@ -132,8 +132,10 @@ pub struct RtSymbols {
     pub const_str: ClifFuncId,
     /// `zed_jit_prim_unary(ctx, op, atoms, a) -> Word`
     pub prim_unary: ClifFuncId,
-    /// `zed_jit_prim_binary(ctx, op, atoms, a, b) -> Word`
+    /// `zed_jit_prim_binary(ctx, op, atoms, a, b) -> Word` & split shims.
     pub prim_binary: ClifFuncId,
+    /// Split per-op-family binary primitive shims.
+    pub slim_prim: crate::rt_symbols_slim::SlimPrimRtSymbols,
     /// `zed_jit_i64_div_euclid(a, b) -> i64`
     pub i64_div_euclid: ClifFuncId,
     /// `zed_jit_i64_rem_pos(a, b) -> i64`
@@ -392,10 +394,8 @@ fn register_jit_helper_symbols(builder: &mut JITBuilder) {
         "zed_jit_array_with_capacity_owned",
         crate::rt_coll_seq::zed_jit_array_with_capacity_owned as *const u8,
     );
-    reg_syms!(builder, rt_arith => [
-        zed_jit_const_bigint, zed_jit_const_rat, zed_jit_prim_unary,
-        zed_jit_prim_binary, zed_jit_i64_div_euclid, zed_jit_i64_rem_pos,
-    ]);
+    reg_syms!(builder, rt_arith => [zed_jit_const_bigint, zed_jit_const_rat, zed_jit_prim_unary, zed_jit_prim_binary, zed_jit_i64_div_euclid, zed_jit_i64_rem_pos]);
+    crate::rt_symbols_slim::register_slim_prim_rt_symbols(builder);
 }
 
 /// Declares all runtime C-ABI symbols in `module`.
@@ -492,5 +492,6 @@ pub fn declare_rt_symbols<M: Module>(module: &mut M) -> Result<RtSymbols, Codege
         linalg: declare_linalg_rt_symbols(module)?,
         math_fast: declare_math_fast_rt_symbols(module)?,
         pair: declare_pair_rt_symbols(module)?,
+        slim_prim: crate::rt_symbols_slim::declare_slim_prim_rt_symbols(module)?,
     })
 }

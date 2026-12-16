@@ -1,0 +1,219 @@
+//! Cranelift symbol declarations, JIT registration names, and sound ZIR-type-guided callee selection for the
+//! split binary primitive C-ABI shims (`Wave S2`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_symbols_slim.rs
+
+import codegen.s3_core.clif_ir.{IrModule, IrSig, IrType, ir_module_declare_func};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ops.{PrimOp};
+
+/// Required arity for binary primitive operations (`2`).
+local BINARY_ARITY = 2;
+
+/// Declared SSA function IDs for all 9 split binary primitive C-ABI shims.
+///
+/// ## Fields
+/// - [str_concat]: `zed_jit_prim_str_concat(ctx, op, atoms, a, b) -> Word`.
+/// - [int_addsub]: `zed_jit_prim_int_addsub(ctx, op, atoms, a, b) -> Word`.
+/// - [int_mul]: `zed_jit_prim_int_mul(ctx, op, atoms, a, b) -> Word`.
+/// - [int_divmod]: `zed_jit_prim_int_divmod(ctx, op, atoms, a, b) -> Word`.
+/// - [f64_bin]: `zed_jit_prim_f64_bin(ctx, op, atoms, a, b) -> Word`.
+/// - [eq]: `zed_jit_prim_eq(ctx, op, atoms, a, b) -> Word`.
+/// - [ord]: `zed_jit_prim_ord(ctx, op, atoms, a, b) -> Word`.
+/// - [int_ord]: `zed_jit_prim_int_ord(ctx, op, atoms, a, b) -> Word`.
+/// - [f64_ord]: `zed_jit_prim_f64_ord(ctx, op, atoms, a, b) -> Word`.
+struct SlimPrimRtSymbols {
+  str_concat: int,
+  int_addsub: int,
+  int_mul: int,
+  int_divmod: int,
+  f64_bin: int,
+  eq: int,
+  ord: int,
+  int_ord: int,
+  f64_ord: int,
+}
+
+/// Returns the ordered C-ABI symbol names registered for the split binary primitive shims.
+///
+/// ## Returns
+/// Canonical list of all 9 `zed_jit_prim_*` slim shim symbol names.
+slim_prim_symbol_names() -> [Utf8String] = [
+  "zed_jit_prim_str_concat",
+  "zed_jit_prim_int_addsub",
+  "zed_jit_prim_int_mul",
+  "zed_jit_prim_int_divmod",
+  "zed_jit_prim_f64_bin",
+  "zed_jit_prim_eq",
+  "zed_jit_prim_ord",
+  "zed_jit_prim_int_ord",
+  "zed_jit_prim_f64_ord",
+];
+
+/// Declares all 9 split binary primitive C-ABI shims in [m].
+///
+/// ## Params
+/// - [m]: Target `IrModule`.
+///
+/// ## Returns
+/// Updated `(IrModule, SlimPrimRtSymbols)` with imported function IDs.
+declare_slim_prim_rt_symbols(m: IrModule) -> (IrModule, SlimPrimRtSymbols) {
+  ps: [IrType] = [#i64, #i32, #i64, #i64, #i64, #i64, #i64];
+  rs: [IrType] = [#i64, #i64];
+  sig = IrSig(params: ps, returns: rs);
+  m1, str_concat = ir_module_declare_func(m, "zed_jit_prim_str_concat", sig, false);
+  m2, int_addsub = ir_module_declare_func(m1, "zed_jit_prim_int_addsub", sig, false);
+  m3, int_mul = ir_module_declare_func(m2, "zed_jit_prim_int_mul", sig, false);
+  m4, int_divmod = ir_module_declare_func(m3, "zed_jit_prim_int_divmod", sig, false);
+  m5, f64_bin = ir_module_declare_func(m4, "zed_jit_prim_f64_bin", sig, false);
+  m6, eq = ir_module_declare_func(m5, "zed_jit_prim_eq", sig, false);
+  m7, ord = ir_module_declare_func(m6, "zed_jit_prim_ord", sig, false);
+  m8, int_ord = ir_module_declare_func(m7, "zed_jit_prim_int_ord", sig, false);
+  m9, f64_ord = ir_module_declare_func(m8, "zed_jit_prim_f64_ord", sig, false);
+  (
+    m9,
+    SlimPrimRtSymbols(
+      str_concat:,
+      int_addsub:,
+      int_mul:,
+      int_divmod:,
+      f64_bin:,
+      eq:,
+      ord:,
+      int_ord:,
+      f64_ord:,
+    ),
+  )
+}
+
+/// Kind tag used for static operand family matching (`#str`, `#int`, `#float`).
+type SlimTypeKind = #str | #int | #float;
+
+/// Returns `true` when [ty] directly matches [kind].
+local matches_kind(ty: ZirType, kind: SlimTypeKind) -> bool = match kind {
+  #str -> match ty { #str -> true, _ -> false },
+  #int -> match ty { #int -> true, _ -> false },
+  #float -> match ty { #f64 -> true, #f32 -> true, _ -> false },
+};
+
+/// Returns `true` when [ty] is [kind], a failure atom, or a non-empty union thereof.
+local zir_type_only_matches(ty: ZirType, kind: SlimTypeKind) -> bool {
+  if matches_kind(ty, kind) { true } else {
+    match ty {
+      #atomSym(_) -> true,
+      #union(alts) -> if alts.len == 0 { false } else {
+        loop i {
+          initial .ok = true;
+          while i < alts.len && ok;
+          ok' = match alts[i] { #outOfBounds -> false, alt -> zir_type_only_matches(alt, kind) };
+        }.ok
+      },
+      _ -> false,
+    }
+  }
+}
+
+/// Returns `true` when [inputs] has arity `2` and every input edge fact matches [kind].
+local inputs_only_kind(zir: ZirModule, inputs: [int], kind: SlimTypeKind) -> bool {
+  if inputs.len != BINARY_ARITY { false } else {
+    loop i {
+      initial .ok = true;
+      while i < inputs.len && ok;
+      ok' = match inputs[i] {
+        #outOfBounds -> false,
+        vid -> match zir.edge_facts[vid] { #outOfBounds -> false, ef -> zir_type_only_matches(ef.ty, kind) },
+      };
+    }.ok
+  }
+}
+
+/// Returns `true` when [op] is `#add` on two operands statically typed as `Utf8String` (or unions of
+/// `Utf8String` with failure atoms).
+///
+/// ## Params
+/// - [zir]: Active `ZirModule`.
+/// - [op]: Candidate `PrimOp`.
+/// - [inputs]: Operand SSA value IDs.
+///
+/// ## Returns
+/// `true` iff both operands are statically string/failure-atom unions for `#add`.
+is_known_str_concat(zir: ZirModule, op: PrimOp, inputs: [int]) -> bool = match op {
+  #add -> inputs_only_kind(zir, inputs, #str),
+  _ -> false,
+};
+
+/// Returns `true` when both [inputs] are statically typed as `Int` (or unions with failure atoms).
+///
+/// ## Params
+/// - [zir]: Active `ZirModule`.
+/// - [inputs]: Operand SSA value IDs.
+///
+/// ## Returns
+/// `true` iff both operands are statically exact integer/failure-atom unions.
+is_known_int_binop(zir: ZirModule, inputs: [int]) -> bool = inputs_only_kind(zir, inputs, #int);
+
+/// Returns `true` when both [inputs] are statically typed as `F64`/`F32` (or unions with atoms).
+///
+/// ## Params
+/// - [zir]: Active `ZirModule`.
+/// - [inputs]: Operand SSA value IDs.
+///
+/// ## Returns
+/// `true` iff both operands are statically float/failure-atom unions.
+is_known_float_binop(zir: ZirModule, inputs: [int]) -> bool = inputs_only_kind(zir, inputs, #float);
+
+/// Selects the narrowest sound C-ABI binary primitive callee for `(op, inputs)`.
+///
+/// ## Params
+/// - [slim]: Declared [SlimPrimRtSymbols].
+/// - [fallback_prim_binary]: General `zed_jit_prim_binary` function ID fallback.
+/// - [zir]: Active `ZirModule`.
+/// - [op]: Binary `PrimOp`.
+/// - [inputs]: Operand SSA value IDs.
+///
+/// ## Returns
+/// Declared SSA function ID for the narrowest sound runtime shim.
+select_binary_prim_callee(
+  slim: SlimPrimRtSymbols,
+  fallback_prim_binary: int,
+  zir: ZirModule,
+  op: PrimOp,
+  inputs: [int],
+) -> int = match op {
+  #eq -> slim.eq,
+  #ne -> slim.eq,
+  #lt -> select_ord_callee(slim, zir, inputs),
+  #le -> select_ord_callee(slim, zir, inputs),
+  #gt -> select_ord_callee(slim, zir, inputs),
+  #ge -> select_ord_callee(slim, zir, inputs),
+  #add -> if is_known_str_concat(zir, op, inputs) { slim.str_concat } else if is_known_int_binop(
+    zir,
+    inputs,
+  ) { slim.int_addsub } else if is_known_float_binop(zir, inputs) { slim.f64_bin } else {
+    fallback_prim_binary
+  },
+  #sub -> if is_known_int_binop(zir, inputs) { slim.int_addsub } else if is_known_float_binop(zir, inputs) {
+    slim.f64_bin
+  } else { fallback_prim_binary },
+  #mul -> if is_known_int_binop(zir, inputs) { slim.int_mul } else if is_known_float_binop(zir, inputs) {
+    slim.f64_bin
+  } else { fallback_prim_binary },
+  #div -> if is_known_int_binop(zir, inputs) { slim.int_divmod } else if is_known_float_binop(zir, inputs) {
+    slim.f64_bin
+  } else { fallback_prim_binary },
+  #mod -> if is_known_int_binop(zir, inputs) { slim.int_divmod } else if is_known_float_binop(zir, inputs) {
+    slim.f64_bin
+  } else { fallback_prim_binary },
+  _ -> fallback_prim_binary,
+};
+
+/// Selects the narrowest ordering shim (`int_ord`, `f64_ord`, or general `ord`).
+local select_ord_callee(slim: SlimPrimRtSymbols, zir: ZirModule, inputs: [int]) -> int {
+  if is_known_int_binop(zir, inputs) { slim.int_ord } else if is_known_float_binop(zir, inputs) {
+    slim.f64_ord
+  } else { slim.ord }
+}

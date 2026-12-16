@@ -1,0 +1,162 @@
+//! Ultra-slim `stdout`/`stderr`-only OS port host for standalone AOT ELFs.
+//!
+//! Avoids pulling `stdin`, filesystem, and wall-clock machinery into binaries whose granted `PortCaps` only
+//! enable `stdout` and/or `stderr`.
+//!
+//! Mirrors: crates/zed-rt/src/port_stdout.rs
+
+import rt.port_cap.{ClockReading, PortCaps, PortError};
+
+/// POSIX standard output file descriptor (`1`).
+local STDOUT_FD = 1;
+
+/// POSIX standard error file descriptor (`2`).
+local STDERR_FD = 2;
+
+/// Unchecked monotonic nanosecond reading returned when clock is absent (`0`).
+local ZERO_MONOTONIC_NS = 0;
+
+/// Minimal port host implementing only `stdout` and `stderr` writes, failing closed on all other capabilities
+/// (`port_stdout.rs::StdoutOnlyPortHost`).
+///
+/// ## Fields
+/// - [caps]: Enforced `PortCaps` capability set.
+/// - [stdout_buf]: Captured bytes written to `stdout`.
+/// - [stderr_buf]: Captured bytes written to `stderr`.
+struct StdoutOnlyPortHost { caps: PortCaps, stdout_buf: [int], stderr_buf: [int] }
+
+/// Creates a `stdout`/`stderr`-only port host enforcing [caps].
+///
+/// ## Params
+/// - [caps]: Capability grants to enforce.
+///
+/// ## Returns
+/// Initialized [StdoutOnlyPortHost] with empty output buffers.
+stdout_only_port_host_new(caps: PortCaps) -> StdoutOnlyPortHost = StdoutOnlyPortHost(
+  caps:,
+  stdout_buf: [],
+  stderr_buf: [],
+);
+
+/// Returns the capability set enforced by [host].
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+///
+/// ## Returns
+/// Enforced `PortCaps`.
+stdout_only_caps(host: StdoutOnlyPortHost) -> PortCaps = host.caps;
+
+/// Returns the canonical POSIX file descriptor for `stdout` or `stderr`.
+///
+/// ## Params
+/// - [is_stderr]: `true` for `stderr` (`2`), `false` for `stdout` (`1`).
+///
+/// ## Returns
+/// POSIX file descriptor (`1` or `2`).
+stdout_only_fd(is_stderr: bool) -> int = if is_stderr then STDERR_FD else STDOUT_FD;
+
+/// Constructs a `#permissionDenied` `PortError` for [capability] and [target].
+local denied(capability: Utf8String, target: Utf8String) -> PortError = #permissionDenied(capability, target);
+
+/// Appends byte slice [bytes] onto buffer [dst].
+local append_bytes(dst: [int], bytes: [int]) -> [int] = loop i {
+  initial .out = dst;
+  while i < bytes.len;
+  b = bytes[i] else #outOfBounds -> 0;
+  out' = out.push(b);
+}.out;
+
+/// Fails closed on `stdin` line reads (`#permissionDenied("stdin", "stdin")`).
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+///
+/// ## Returns
+/// Permission-denied `PortError`.
+stdout_only_stdin_read_line(host: StdoutOnlyPortHost) -> (StdoutOnlyPortHost, #none | #some(Utf8String))
+  | PortError {
+  _ = host;
+  denied("stdin", "stdin")
+}
+
+/// Writes [bytes] to `stdout` if `host.caps.stdout` is granted, failing closed otherwise.
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+/// - [bytes]: Raw bytes to write.
+///
+/// ## Returns
+/// Updated [StdoutOnlyPortHost] or `#permissionDenied("stdout", "stdout")` `PortError`.
+stdout_only_stdout_write(host: StdoutOnlyPortHost, bytes: [int]) -> StdoutOnlyPortHost | PortError {
+  if !host.caps.stdout { denied("stdout", "stdout") } else {
+    host with { stdout_buf = append_bytes(host.stdout_buf, bytes) }
+  }
+}
+
+/// Writes [bytes] to `stderr` if `host.caps.stderr` is granted, failing closed otherwise.
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+/// - [bytes]: Raw bytes to write.
+///
+/// ## Returns
+/// Updated [StdoutOnlyPortHost] or `#permissionDenied("stderr", "stderr")` `PortError`.
+stdout_only_stderr_write(host: StdoutOnlyPortHost, bytes: [int]) -> StdoutOnlyPortHost | PortError {
+  if !host.caps.stderr { denied("stderr", "stderr") } else {
+    host with { stderr_buf = append_bytes(host.stderr_buf, bytes) }
+  }
+}
+
+/// Fails closed on filesystem reads (`#permissionDenied("fs.read", path)`).
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+/// - [path]: Requested file path.
+///
+/// ## Returns
+/// Permission-denied `PortError`.
+stdout_only_file_read(host: StdoutOnlyPortHost, path: Utf8String) -> (StdoutOnlyPortHost, [int]) | PortError {
+  _ = host;
+  denied("fs.read", path)
+}
+
+/// Fails closed on filesystem writes (`#permissionDenied("fs.write", path)`).
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+/// - [path]: Requested file path.
+/// - [bytes]: Ignored payload bytes.
+///
+/// ## Returns
+/// Permission-denied `PortError`.
+stdout_only_file_write(host: StdoutOnlyPortHost, path: Utf8String, bytes: [int]) -> StdoutOnlyPortHost
+  | PortError {
+  _ = host;
+  _ = bytes;
+  denied("fs.write", path)
+}
+
+/// Fails closed on clock readings (`#permissionDenied("clock", "clock")`).
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+///
+/// ## Returns
+/// Permission-denied `PortError`.
+stdout_only_clock_now(host: StdoutOnlyPortHost) -> (StdoutOnlyPortHost, ClockReading) | PortError {
+  _ = host;
+  denied("clock", "clock")
+}
+
+/// Returns `0` monotonic nanoseconds without capability checks.
+///
+/// ## Params
+/// - [host]: Target [StdoutOnlyPortHost].
+///
+/// ## Returns
+/// Zero monotonic nanoseconds (`0`).
+stdout_only_monotonic_ns_unchecked(host: StdoutOnlyPortHost) -> int {
+  _ = host;
+  ZERO_MONOTONIC_NS
+}

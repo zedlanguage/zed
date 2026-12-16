@@ -13,7 +13,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_rt::tag;
-use zed_zir::PrimOp;
+use zed_zir::{PrimOp, ValueId};
 
 use crate::abi_map::{SsaVal, ValRepr};
 use crate::ssa_coll::unbox_owned_word;
@@ -106,6 +106,7 @@ const SHIFT_BITS_LIMIT: i64 = 64;
 pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    inputs: &[ValueId],
     lhs: SsaVal,
     rhs: SsaVal,
     out_repr: ValRepr,
@@ -116,6 +117,11 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     {
         return None;
     }
+    if crate::rt_symbols_slim::is_known_str_concat(fl.mctx.zir, op, inputs) {
+        return None;
+    }
+    let callee =
+        crate::rt_symbols_slim::select_binary_prim_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
     let arith_op = match op {
         PrimOp::Add => Some(1),
         PrimOp::Sub => Some(2),
@@ -123,7 +129,7 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
         _ => None,
     };
     if let Some(opcode) = arith_op {
-        return Some(emit_boxed_int_arith(fl, op, opcode, args));
+        return Some(emit_boxed_int_arith(fl, op, opcode, callee, args));
     }
     if matches!(op, PrimOp::Shl | PrimOp::Shr) {
         let opcode = if op == PrimOp::Shl { OP_SHL } else { OP_SHR };
@@ -135,10 +141,12 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
     }
     if matches!(op, PrimOp::Div | PrimOp::Mod) {
         let opcode = if op == PrimOp::Div { 4 } else { 5 };
-        return Some(emit_boxed_int_div_mod(fl, op, opcode, args, tag_ok));
+        return Some(emit_boxed_int_div_mod(fl, op, opcode, callee, args, tag_ok));
     }
     let (cc, opcode) = int_cmp_cc(op)?;
-    Some(emit_boxed_int_cmp(fl, opcode, cc, args, tag_ok, out_repr))
+    Some(emit_boxed_int_cmp(
+        fl, opcode, callee, cc, args, tag_ok, out_repr,
+    ))
 }
 
 fn bitop_opcode(op: PrimOp) -> Option<u32> {
@@ -170,12 +178,24 @@ pub(crate) fn call_prim_binary_raw<M: Module>(
     bt: Value,
     bp: Value,
 ) -> (Value, Value) {
+    call_prim_binary_callee(fl, fl.mctx.rt.prim_binary, opcode, at, ap, bt, bp)
+}
+
+pub(crate) fn call_prim_binary_callee<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    callee_id: cranelift_module::FuncId,
+    opcode: u32,
+    at: Value,
+    ap: Value,
+    bt: Value,
+    bp: Value,
+) -> (Value, Value) {
     let op_v = fl.builder.ins().iconst(types::I32, i64::from(opcode));
     let atoms_ptr = fl.atoms_ptr_val();
     let callee = fl
         .mctx
         .clif
-        .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+        .declare_func_in_func(callee_id, fl.builder.func);
     let call = fl
         .builder
         .ins()
@@ -188,6 +208,7 @@ fn emit_boxed_int_arith<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
     opcode: u32,
+    callee: cranelift_module::FuncId,
     args: BoxedIntArgs,
 ) -> SsaVal {
     let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
@@ -225,7 +246,7 @@ fn emit_boxed_int_arith<M: Module>(
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (at, bt) = args.tags_with_default(int_tag);
-    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
+    let (rt, rp) = call_prim_binary_callee(fl, callee, opcode, at, pa, bt, pb);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
@@ -243,6 +264,7 @@ fn emit_boxed_int_div_mod<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
     opcode: u32,
+    callee: cranelift_module::FuncId,
     args: BoxedIntArgs,
     tag_ok: Value,
 ) -> SsaVal {
@@ -277,7 +299,7 @@ fn emit_boxed_int_div_mod<M: Module>(
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (at, bt) = args.tags_with_default(int_tag);
-    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
+    let (rt, rp) = call_prim_binary_callee(fl, callee, opcode, at, pa, bt, pb);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
@@ -291,6 +313,7 @@ fn emit_boxed_int_div_mod<M: Module>(
 fn emit_boxed_int_cmp<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     opcode: u32,
+    callee: cranelift_module::FuncId,
     cc: IntCC,
     args: BoxedIntArgs,
     tag_ok: Value,
@@ -327,7 +350,7 @@ fn emit_boxed_int_cmp<M: Module>(
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (at, bt) = args.tags_with_default(int_tag);
-    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, pa, bt, pb);
+    let (rt, rp) = call_prim_binary_callee(fl, callee, opcode, at, pa, bt, pb);
     if want_bool {
         let SsaVal::Bool(bval) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) else {
             unreachable!("unbox_owned_word(UnboxedBool) always yields SsaVal::Bool");

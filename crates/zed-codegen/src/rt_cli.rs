@@ -195,8 +195,7 @@ pub unsafe fn build_main_args_record(
         owned.push(args_arr);
     }
     if spec.env_sym != u32::MAX {
-        // SAFETY: Empty slice requires no retained elements.
-        let Ok(env_map) = (unsafe { ctx.heap.alloc_pmap(&[]) }) else {
+        let Ok(env_map) = ctx.heap.alloc_pmap_empty() else {
             // SAFETY: `owned` holds our live temporary Words on `ctx.heap`.
             unsafe { release_items(ctx, &owned) };
             return Err(2);
@@ -216,7 +215,13 @@ pub unsafe fn build_main_args_record(
             owned.push(empty_arr);
         }
     }
-    pairs.sort_by_key(|&(id, _)| id);
+    for i in 1..pairs.len() {
+        let mut j = i;
+        while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+            pairs.swap(j - 1, j);
+            j -= 1;
+        }
+    }
     // SAFETY: All values in `pairs` are live owned Words in `ctx.heap`.
     let rec = unsafe { ctx.heap.alloc_record(&pairs) };
     // SAFETY: `alloc_record` retained every value (or failed cleanly); drop our temp owns.

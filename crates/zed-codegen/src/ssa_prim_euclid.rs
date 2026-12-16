@@ -107,7 +107,7 @@ fn emit_euclid_div_min_ovf<M: Module>(
     let callee = fl
         .mctx
         .clif
-        .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+        .declare_func_in_func(fl.mctx.rt.slim_prim.int_divmod, fl.builder.func);
     let call = fl
         .builder
         .ins()
@@ -409,7 +409,7 @@ pub(crate) fn try_emit_small_word_eq<M: Module>(
     let callee = fl
         .mctx
         .clif
-        .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+        .declare_func_in_func(fl.mctx.rt.slim_prim.eq, fl.builder.func);
     let call = fl
         .builder
         .ins()

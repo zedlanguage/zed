@@ -1,11 +1,5 @@
 //! Constant and scalar primitive operation SSA lowering (`R1-08a` `ssa-lower` + `proof-opts`).
 
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{InstBuilder, Value, types};
-use cranelift_module::Module;
-use num_bigint::Sign;
-use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId, ZirType};
-
 use crate::CodegenError;
 use crate::abi_map::{F32_OP_FLAG, SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::coll_ops::try_emit_r3_coll_prim;
@@ -15,6 +9,7 @@ use crate::keypath_ops::try_emit_keypath_prim;
 use crate::match_gen::interval_set::is_interval_set_unit_const;
 use crate::proof_opts::{ConstScalar, NodeOptInfo};
 use crate::rt_arith::encode_rat_blob;
+use crate::rt_symbols_slim::select_binary_prim_callee as bin_callee;
 use crate::scalar_ret_lower as sr;
 use crate::ssa_coll::{
     emit_array_get, emit_array_len, emit_array_slice, emit_atom_is, emit_atom_wrap,
@@ -25,8 +20,6 @@ use crate::ssa_fast_div::{
     emit_fast_i64_arith, resolve_const_i64, resolve_nonneg_i64, try_emit_i64_const_lhs,
     try_emit_i64_const_rhs, try_emit_word_const_fast,
 };
-use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
 use crate::ssa_niche_pair::emit_tuple_make_or_niched;
 use crate::ssa_o15b_fast as o15b;
 use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
@@ -34,8 +27,16 @@ use crate::ssa_prim_boxed_f64 as pf64;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
 use crate::ssa_prim_f64 as sf64;
-use crate::ssa_restitute::has_dismantle_take;
-use crate::ssa_rt_compile::try_emit_r7_prim;
+use crate::{
+    ssa_lower::FuncLowerCtx,
+    ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot},
+};
+use crate::{ssa_restitute::has_dismantle_take, ssa_rt_compile::try_emit_r7_prim};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_module::Module;
+use num_bigint::Sign;
+use zed_zir::{ConstId, ConstVal, NodeId, PrimOp, ValueId, ZirType};
 
 /// Encodes a scalar/boxed [`PrimOp`] into its C-ABI `u32` opcode (`Backend` error otherwise).
 pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
@@ -305,9 +306,9 @@ fn emit_scalar_or_boxed_prim<M: Module>(
     if let Some(fast) = try_emit_unboxed_fast_path(fl, op, inputs, &vals, out_repr, opt, f32_flag) {
         return Ok(convert_repr(&mut fl.builder, fast, out_repr));
     }
-    if let Some(f) =
-        crate::ssa_prim_small_int::try_emit_word_small_int_binop(fl, op, &vals, out_repr, f32_flag)
-    {
+    if let Some(f) = crate::ssa_prim_small_int::try_emit_word_small_int_binop_with_inputs(
+        fl, op, inputs, &vals, out_repr, f32_flag,
+    ) {
         return Ok(f);
     }
     let raw_op = prim_opcode(op)? | f32_flag;
@@ -330,10 +331,11 @@ fn emit_scalar_or_boxed_prim<M: Module>(
         [a, b] => {
             let (at, ap) = box_to_word(&mut fl.builder, *a);
             let (bt, bp) = box_to_word(&mut fl.builder, *b);
+            let callee_id = bin_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
             let callee = fl
                 .mctx
                 .clif
-                .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+                .declare_func_in_func(callee_id, fl.builder.func);
             let call = fl
                 .builder
                 .ins()
@@ -362,7 +364,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
 ) -> Option<SsaVal> {
     let boxed_int = |fl: &mut FuncLowerCtx<'_, '_, M>| {
         (f32_flag == 0)
-            .then(|| try_emit_boxed_int_fast(fl, op, vals[0], vals[1], out_repr))
+            .then(|| try_emit_boxed_int_fast(fl, op, inputs, vals[0], vals[1], out_repr))
             .flatten()
     };
     match vals {

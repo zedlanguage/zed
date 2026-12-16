@@ -191,11 +191,33 @@ pub(crate) fn module_uses_ports(zir: &ZirModule) -> bool {
         .any(|(_, n)| matches!(n.kind, NodeKind::PortCall { .. }))
 }
 
+/// Returns `true` when every `NodeKind::PortCall` in `zir` is a `PortOp::Push`
+/// targeting only `stdout`, `stderr`, or `stdio` (never `stdin`, `clock`, `log`,
+/// or extended sync ports).
+#[must_use]
+pub(crate) fn module_ports_stdout_stderr_only(zir: &ZirModule, names: Option<&Interner>) -> bool {
+    let sym = |name: &str| names.and_then(|i| i.get(name)).map_or(u32::MAX, |s| s.0);
+    let stdout_p = sym("stdout");
+    let stderr_p = sym("stderr");
+    let stdio_p = sym("stdio");
+    let log_p = sym("log");
+    zir.nodes.iter_enumerated().all(|(_, n)| match n.kind {
+        NodeKind::PortCall { port, op } => {
+            op == zed_zir::PortOp::Push
+                && (port.0 == stderr_p
+                    || (port.0 != log_p
+                        && (stdout_p == u32::MAX || port.0 == stdout_p || port.0 == stdio_p)))
+        }
+        _ => true,
+    })
+}
+
 /// Static properties of the lowered module used to pick the narrowest AOT runner.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MainShimFlags {
     pub(crate) has_foreign_imports: bool,
     pub(crate) uses_ports: bool,
+    pub(crate) ports_stdout_stderr_only: bool,
     pub(crate) ret_is_slim_scalar: bool,
 }
 
@@ -236,14 +258,21 @@ pub(crate) fn emit_main_shim<M: Module>(
     };
     let run_sig = aot_run_sig(obj_mod);
     // Select the narrowest C-ABI runner so `--gc-sections` drops unused port/argv/formatter baggage.
-    let runner = if !grants.is_empty()
-        || (flags.uses_ports && config.port_caps.log)
-        || flags.has_foreign_imports
-    {
+    let caps_bits = encode_port_caps(&config.port_caps);
+    let slim_ret = config.output_mode != AotOutputMode::PrintResult || flags.ret_is_slim_scalar;
+    let stdout_only_ports =
+        !flags.uses_ports || flags.ports_stdout_stderr_only || (caps_bits & !(2 | 4)) == 0;
+    let needs_log_host =
+        flags.uses_ports && config.port_caps.log && !flags.ports_stdout_stderr_only;
+    let runner = if !grants.is_empty() || needs_log_host || flags.has_foreign_imports {
         "zed_aot_run"
-    } else if cli_spec.is_some() || (flags.uses_ports && encode_port_caps(&config.port_caps) != 0) {
-        "zed_aot_run_scalar"
-    } else if config.output_mode != AotOutputMode::PrintResult || flags.ret_is_slim_scalar {
+    } else if cli_spec.is_some() || (flags.uses_ports && caps_bits != 0) {
+        if stdout_only_ports && slim_ret {
+            "zed_aot_run_stdout_imm"
+        } else {
+            "zed_aot_run_scalar"
+        }
+    } else if slim_ret {
         "zed_aot_run_pure_imm"
     } else {
         "zed_aot_run_pure"
@@ -398,6 +427,7 @@ pub(crate) fn emit_main_shim_if_requested<M: Module>(
     let flags = MainShimFlags {
         has_foreign_imports: !zir.foreign_imports.is_empty(),
         uses_ports: module_uses_ports(zir),
+        ports_stdout_stderr_only: module_ports_stdout_stderr_only(zir, names),
         ret_is_slim_scalar: entry_ret_is_slim_scalar(zir, opt_plan, entry_meta.zir_id),
     };
     if let Some(main_dbg) = emit_main_shim(

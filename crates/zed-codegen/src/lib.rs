@@ -66,6 +66,9 @@ mod rt_archive_prune;
 mod rt_archive_src;
 pub mod rt_arith;
 mod rt_arith_fast;
+pub(crate) mod rt_arith_slim;
+#[cfg(test)]
+mod rt_arith_slim_tests;
 pub mod rt_atoms;
 mod rt_atoms_hole;
 pub mod rt_cast_str;
@@ -118,6 +121,7 @@ mod rt_restitute_tests;
 pub mod rt_shims;
 pub mod rt_str;
 pub mod rt_symbols;
+mod rt_symbols_slim;
 pub(crate) mod rt_type_test;
 mod rt_type_test_ops;
 #[cfg(test)]

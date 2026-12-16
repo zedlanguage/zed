@@ -8,7 +8,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_rt::tag;
-use zed_zir::PrimOp;
+use zed_zir::{PrimOp, ValueId};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::ssa_coll::unbox_owned_word;
@@ -59,6 +59,7 @@ pub(crate) const fn small_int_fast_eligible(
 /// inside loops (or small modules `<= 32` functions), branching to a cold
 /// `zed_jit_prim_binary` block on any non-`tag::INT` operand, shift out-of-range, or
 /// signed 64-bit overflow.
+#[cfg(test)]
 pub(crate) fn try_emit_word_small_int_binop<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -66,6 +67,20 @@ pub(crate) fn try_emit_word_small_int_binop<M: Module>(
     out_repr: ValRepr,
     f32_flag: u32,
 ) -> Option<SsaVal> {
+    try_emit_word_small_int_binop_with_inputs(fl, op, &[], vals, out_repr, f32_flag)
+}
+
+pub(crate) fn try_emit_word_small_int_binop_with_inputs<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    vals: &[SsaVal],
+    out_repr: ValRepr,
+    f32_flag: u32,
+) -> Option<SsaVal> {
+    if crate::rt_symbols_slim::is_known_str_concat(fl.mctx.zir, op, inputs) {
+        return None;
+    }
     let in_loop = fl.mctx.ext.theta_depth > 0;
     let func_count = fl.mctx.zir.funcs.len();
     if !small_int_fast_eligible(op, f32_flag, in_loop, func_count) {
@@ -99,7 +114,9 @@ pub(crate) fn try_emit_word_small_int_binop<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = emit_slow_prim_binary(fl, raw_op, at, ap, bt, bp);
+    let callee =
+        crate::rt_symbols_slim::select_binary_prim_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
+    let (rt, rp) = emit_slow_prim_binary(fl, callee, raw_op, at, ap, bt, bp);
     fl.builder
         .ins()
         .jump(join_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
@@ -236,6 +253,7 @@ fn emit_small_int_tag_guard<M: Module>(
 
 fn emit_slow_prim_binary<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    callee_id: cranelift_module::FuncId,
     raw_op: u32,
     at: Value,
     ap: Value,
@@ -247,7 +265,7 @@ fn emit_slow_prim_binary<M: Module>(
     let callee = fl
         .mctx
         .clif
-        .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+        .declare_func_in_func(callee_id, fl.builder.func);
     let call = fl
         .builder
         .ins()

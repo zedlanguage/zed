@@ -49,6 +49,49 @@ impl SmallRecordBuf {
     }
 }
 
+fn sift_down_indexed(xs: &mut [(u32, usize, Word)], mut root: usize, end: usize) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            break;
+        }
+        let mut max_idx = root;
+        if (xs[left].0, xs[left].1) > (xs[max_idx].0, xs[max_idx].1) {
+            max_idx = left;
+        }
+        let right = left + 1;
+        if right < end && (xs[right].0, xs[right].1) > (xs[max_idx].0, xs[max_idx].1) {
+            max_idx = right;
+        }
+        if max_idx == root {
+            break;
+        }
+        xs.swap(root, max_idx);
+        root = max_idx;
+    }
+}
+
+fn sort_indexed_fields(xs: &mut [(u32, usize, Word)]) {
+    let n = xs.len();
+    if n <= 16 {
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && (xs[j - 1].0, xs[j - 1].1) > (xs[j].0, xs[j].1) {
+                xs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        return;
+    }
+    for start in (0..n / 2).rev() {
+        sift_down_indexed(xs, start, n);
+    }
+    for end in (1..n).rev() {
+        xs.swap(0, end);
+        sift_down_indexed(xs, 0, end);
+    }
+}
+
 fn canonicalize_record_fields(fields: &[(u32, Word)]) -> SmallRecordBuf {
     let strictly_sorted = fields.windows(2).all(|w| w[0].0 < w[1].0);
     if strictly_sorted && fields.len() <= INLINE_RECORD_CAP {
@@ -71,7 +114,7 @@ fn canonicalize_record_fields(fields: &[(u32, Word)]) -> SmallRecordBuf {
         .enumerate()
         .map(|(i, &(k, v))| (k, i, v))
         .collect();
-    indexed.sort_unstable_by_key(|&(k, i, _)| (k, i));
+    sort_indexed_fields(&mut indexed);
     let mut out: Vec<RecordField> = Vec::with_capacity(indexed.len());
     for (k, _, v) in indexed {
         if let Some(last) = out.last_mut()

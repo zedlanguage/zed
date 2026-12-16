@@ -16,6 +16,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_cli_pure",
     "rt_arith",
     "rt_arith_fast",
+    "rt_arith_slim",
     "rt_cmp",
     "rt_coll",
     "rt_coll_seq",
@@ -150,6 +151,15 @@ export_shim!(zed_jit_const_bigint => rt_arith::zed_jit_const_bigint : (c: *mut R
 export_shim!(zed_jit_const_rat => rt_arith::zed_jit_const_rat : (c: *mut RtContext, a: *const AtomTable, p: *const u8, l: usize) -> Word);
 export_shim!(zed_jit_prim_unary => rt_arith::zed_jit_prim_unary : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64) -> Word);
 export_shim!(zed_jit_prim_binary => rt_arith::zed_jit_prim_binary : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_str_concat => rt_arith_slim::zed_jit_prim_str_concat : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_addsub => rt_arith_slim::zed_jit_prim_int_addsub : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_mul => rt_arith_slim::zed_jit_prim_int_mul : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_divmod => rt_arith_slim::zed_jit_prim_int_divmod : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_f64_bin => rt_arith_slim::zed_jit_prim_f64_bin : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_eq => rt_arith_slim::zed_jit_prim_eq : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_ord => rt_arith_slim::zed_jit_prim_ord : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_int_ord => rt_arith_slim::zed_jit_prim_int_ord : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
+export_shim!(zed_jit_prim_f64_ord => rt_arith_slim::zed_jit_prim_f64_ord : (c: *mut RtContext, op: u32, a: *const AtomTable, at: u64, ap: u64, bt: u64, bp: u64) -> Word);
 export_shim!(zed_jit_pvec_push_owned => rt_coll::zed_jit_pvec_push_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_pvec_pop_owned => rt_coll::zed_jit_pvec_pop_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64) -> Word);
 export_shim!(zed_jit_pvec_set_owned => rt_coll::zed_jit_pvec_set_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
@@ -287,6 +297,21 @@ pub unsafe extern "C" fn zed_aot_run_pure(
 ) -> i32 {
     // SAFETY: Generated main supplies a valid 0-arg entry wrapper for a pure program.
     unsafe { rt_cli_pure::run_aot_pure(entry, stack_limit, output_mode) }
+}
+
+#[expect(unsafe_code, reason = "exporting C-ABI entrypoint for stdout/CLI scalar-return AOT programs")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_aot_run_stdout_imm(
+    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    stack_limit: u32,
+    caps_bits: i32,
+    output_mode: i32,
+    cli_spec: *const rt_cli::AotCliSpec,
+    argc: i32,
+    argv: *const *const u8,
+) -> i32 {
+    // SAFETY: Generated main supplies a valid entry wrapper, optional AotCliSpec, and C argv.
+    unsafe { rt_cli_pure::run_aot_stdout_imm(entry, stack_limit, caps_bits, output_mode, cli_spec, argc, argv) }
 }
 
 #[expect(unsafe_code, reason = "exporting C-ABI entrypoint for pure scalar-return AOT programs")]

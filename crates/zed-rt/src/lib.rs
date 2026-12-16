@@ -195,6 +195,7 @@ mod port_policy_route;
 pub mod port_proc;
 pub mod port_signal;
 mod port_std;
+pub mod port_stdout;
 pub mod port_types;
 pub mod ports;
 pub mod pset;

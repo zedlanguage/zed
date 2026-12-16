@@ -113,11 +113,13 @@ pub(crate) fn try_emit_boxed_f64_fast<M: Module>(
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
     let args = BoxedF64Args::from_ssa(fl, inputs, lhs, rhs, out_repr)?;
+    let callee =
+        crate::rt_symbols_slim::select_binary_prim_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
     if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div) {
-        return emit_boxed_f64_arith(fl, op, args, out_repr);
+        return emit_boxed_f64_arith(fl, op, callee, args, out_repr);
     }
     let cc = f64_cmp_cc(op)?;
-    emit_boxed_f64_cmp(fl, op, cc, args, out_repr)
+    emit_boxed_f64_cmp(fl, op, callee, cc, args, out_repr)
 }
 
 fn f64_cmp_cc(op: PrimOp) -> Option<FloatCC> {
@@ -134,6 +136,7 @@ fn f64_cmp_cc(op: PrimOp) -> Option<FloatCC> {
 
 fn call_prim_binary_slow<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
+    callee_id: cranelift_module::FuncId,
     opcode: u32,
     args: BoxedF64Args,
     f64_tag: Value,
@@ -144,7 +147,7 @@ fn call_prim_binary_slow<M: Module>(
     let callee = fl
         .mctx
         .clif
-        .declare_func_in_func(fl.mctx.rt.prim_binary, fl.builder.func);
+        .declare_func_in_func(callee_id, fl.builder.func);
     let call = fl
         .builder
         .ins()
@@ -156,6 +159,7 @@ fn call_prim_binary_slow<M: Module>(
 fn emit_boxed_f64_arith<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    callee: cranelift_module::FuncId,
     args: BoxedF64Args,
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
@@ -199,7 +203,7 @@ fn emit_boxed_f64_arith<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = call_prim_binary_slow(fl, opcode, args, f64_tag);
+    let (rt, rp) = call_prim_binary_slow(fl, callee, opcode, args, f64_tag);
     if want_f64 {
         if let SsaVal::F64(fval) = unbox_owned_word(fl, ValRepr::UnboxedF64, rt, rp) {
             fl.builder.ins().jump(merge_blk, &[BlockArg::Value(fval)]);
@@ -223,6 +227,7 @@ fn emit_boxed_f64_arith<M: Module>(
 fn emit_boxed_f64_cmp<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    callee: cranelift_module::FuncId,
     cc: FloatCC,
     args: BoxedF64Args,
     out_repr: ValRepr,
@@ -258,7 +263,7 @@ fn emit_boxed_f64_cmp<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (rt, rp) = call_prim_binary_slow(fl, opcode, args, f64_tag);
+    let (rt, rp) = call_prim_binary_slow(fl, callee, opcode, args, f64_tag);
     if want_bool {
         if let SsaVal::Bool(bval) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) {
             fl.builder.ins().jump(merge_blk, &[BlockArg::Value(bval)]);
@@ -293,7 +298,7 @@ pub(crate) fn try_emit_word_or_f64_binop<M: Module>(
                 .or_else(|| try_emit_boxed_f64_fast(fl, op, inputs, vals[0], vals[1], out_repr))
                 .or_else(|| {
                     crate::ssa_prim_boxed::try_emit_boxed_int_fast(
-                        fl, op, vals[0], vals[1], out_repr,
+                        fl, op, inputs, vals[0], vals[1], out_repr,
                     )
                 })
         }

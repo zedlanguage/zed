@@ -214,16 +214,21 @@ pub unsafe fn format_word_slim_into(ctx: &RtContext, word: Word, out: &mut Vec<u
     unsafe_code,
     reason = "releasing owned AOT exit root and verifying zero leaks"
 )]
-unsafe fn finish_pure_teardown(
+unsafe fn finish_pure_teardown_roots(
     ctx: &mut RtContext,
-    ret: Word,
+    pure_roots: &[Word],
     policy: ExitReclaimPolicy,
     exit_code: i32,
 ) -> i32 {
     if policy == ExitReclaimPolicy::FullTeardownVerify {
         ctx.heap.set_retire_quantum(0);
-        // SAFETY: `ret` is an owned live Word returned by the AOT entry wrapper.
-        if unsafe { ctx.heap.dec_rc(ret) }.is_err() || ctx.heap.retire_drain_all().is_err() {
+        for &root in pure_roots {
+            // SAFETY: Every root in `pure_roots` is an owned live Word on `ctx.heap`.
+            if unsafe { ctx.heap.dec_rc(root) }.is_err() {
+                return 2;
+            }
+        }
+        if ctx.heap.retire_drain_all().is_err() {
             return 2;
         }
         if ctx.heap.live_objects() != 0 || ctx.heap.stats().live_bytes != 0 {
@@ -231,6 +236,20 @@ unsafe fn finish_pure_teardown(
         }
     }
     exit_code
+}
+
+#[expect(
+    unsafe_code,
+    reason = "releasing owned AOT exit root and verifying zero leaks"
+)]
+unsafe fn finish_pure_teardown(
+    ctx: &mut RtContext,
+    ret: Word,
+    policy: ExitReclaimPolicy,
+    exit_code: i32,
+) -> i32 {
+    // SAFETY: `ret` is an owned live Word returned by the AOT entry wrapper.
+    unsafe { finish_pure_teardown_roots(ctx, &[ret], policy, exit_code) }
 }
 
 #[expect(unsafe_code, reason = "computing pure AOT exit code for ExitCode mode")]
@@ -311,6 +330,111 @@ pub unsafe fn run_aot_pure(
     let code = unsafe { pure_exit_code(&ctx, ret, output_mode) };
     // SAFETY: `ret` ownership transfers into teardown.
     unsafe { finish_pure_teardown(&mut ctx, ret, policy, code) }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "formatting and exiting slim stdout/CLI AOT entry"
+)]
+unsafe fn finish_stdout_imm(
+    ctx: &mut RtContext,
+    pure_roots: &[Word],
+    ret: Word,
+    raw_output_mode: i32,
+    cli_entry: bool,
+) -> i32 {
+    let (output_mode, policy) = decode_output_mode_and_reclaim(raw_output_mode);
+    // SAFETY: `ret` and `pure_roots` are owned live Words belonging to `ctx.heap`.
+    unsafe {
+        let mut exit_code: i32 = 0;
+        if cli_entry {
+            if ret.is_unit() {
+                exit_code = 0;
+            } else if let Some(n) = ret.as_int() {
+                exit_code = n as i32;
+            } else if user_atom_id_of(ctx, ret).is_some() {
+                exit_code = 1;
+            } else if output_mode == 1 {
+                let mut line = Vec::with_capacity(32);
+                if format_word_slim_into(ctx, ret, &mut line) {
+                    line.push(b'\n');
+                    write_stdout_raw(&line);
+                }
+            }
+        } else if output_mode == 1 {
+            let mut line = Vec::with_capacity(32);
+            if format_word_slim_into(ctx, ret, &mut line) {
+                line.push(b'\n');
+                write_stdout_raw(&line);
+            }
+        } else if output_mode == 2 {
+            exit_code = pure_exit_code(ctx, ret, output_mode);
+        }
+        finish_pure_teardown_roots(ctx, pure_roots, policy, exit_code)
+    }
+}
+
+/// Ultra-slim AOT entrypoint for CLI and/or `stdout`/`stderr`-only programs with
+/// unbounded wall-clock limits and slim scalar/Unit return types.
+///
+/// Avoids pulling `ScalarStdPortHost` (`Stdin`/`BufReader`/`BufWriter`),
+/// `ResourceFinalizerRegistry` (`BTreeMap`), and `format_word_canonical`.
+///
+/// # Safety
+/// `entry` must match `cli_spec`'s arity; `cli_spec` must be null or valid;
+/// `argv` must contain `argc` valid NUL-terminated C strings when `argc > 0`.
+#[expect(unsafe_code, reason = "C-ABI slim stdout/CLI AOT entrypoint driver")]
+pub unsafe fn run_aot_stdout_imm(
+    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    stack_limit: u32,
+    caps_bits: i32,
+    raw_output_mode: i32,
+    cli_spec: *const crate::rt_cli::AotCliSpec,
+    argc: i32,
+    argv: *const *const u8,
+) -> i32 {
+    // SAFETY: Generated main passes null or a valid static descriptor.
+    let spec = unsafe { cli_spec.as_ref() };
+    if spec.is_some_and(|s| s.reserved != 0) {
+        return 2;
+    }
+    let caps = crate::rt_cli::scalar_port_caps(caps_bits);
+    let limits = MainLimits {
+        max_stack_depth: Some(stack_limit),
+        ..MainLimits::unbounded()
+    };
+    let host = Box::new(zed_rt::port_stdout::StdoutOnlyPortHost::new(caps));
+    let mut ctx = RtContext::with_main_limits(limits).with_ports(host);
+    match spec {
+        Some(s) if s.entry_arity == 1 => {
+            // SAFETY: Caller guarantees POSIX `argc`/`argv` validity.
+            let Ok(raw_args) = (unsafe { crate::rt_cli::collect_c_argv(argc, argv) }) else {
+                return 2;
+            };
+            // SAFETY: `ctx` is exclusively borrowed and live.
+            let Ok(main_args) =
+                (unsafe { crate::rt_cli::build_main_args_record(&mut ctx, s, &raw_args) })
+            else {
+                return 2;
+            };
+            // SAFETY: `entry` expects 1 boxed `Word` matching `s.param0_owned`.
+            let ret = unsafe { entry(&raw mut ctx, &raw const main_args, 1) };
+            let roots_buf = [main_args, ret];
+            let pure_roots = if s.param0_owned == 0 {
+                &roots_buf[..]
+            } else {
+                &roots_buf[1..]
+            };
+            // SAFETY: Every word in `pure_roots` is an owned live Word on `ctx.heap`.
+            unsafe { finish_stdout_imm(&mut ctx, pure_roots, ret, raw_output_mode, true) }
+        }
+        _ => {
+            // SAFETY: 0-arg `main()` wrapper invocation.
+            let ret = unsafe { entry(&raw mut ctx, std::ptr::null(), 0) };
+            // SAFETY: `ret` is an owned live Word on `ctx.heap`.
+            unsafe { finish_stdout_imm(&mut ctx, &[ret], ret, raw_output_mode, false) }
+        }
+    }
 }
 
 #[cfg(test)]

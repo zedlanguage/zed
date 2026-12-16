@@ -433,6 +433,7 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             crate::obj_emit_main::MainShimFlags {
                 has_foreign_imports: false,
                 uses_ports: false,
+                ports_stdout_stderr_only: true,
                 ret_is_slim_scalar: false,
             },
         )
@@ -458,6 +459,7 @@ fn build_main_args_oom_rolls_back_with_zero_leaks() {
             crate::obj_emit_main::MainShimFlags {
                 has_foreign_imports: true,
                 uses_ports: false,
+                ports_stdout_stderr_only: true,
                 ret_is_slim_scalar: false,
             },
         )

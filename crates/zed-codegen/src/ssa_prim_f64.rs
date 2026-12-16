@@ -18,7 +18,7 @@ use zed_zir::{PrimOp, ValueId, ZirType};
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, canonicalize_f64_ssa, convert_repr};
 use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_lower::FuncLowerCtx;
-use crate::ssa_prim_boxed::{call_prim_binary_raw, try_emit_boxed_int_fast};
+use crate::ssa_prim_boxed::{call_prim_binary_callee, try_emit_boxed_int_fast};
 
 #[derive(Clone, Copy)]
 enum BoxedF64Args {
@@ -207,7 +207,7 @@ pub(crate) fn try_emit_boxed_word_pair<M: Module>(
     if let Some(res) = try_emit_boxed_f64_fast(fl, op, inputs, lhs, rhs, out_repr) {
         return Some(res);
     }
-    try_emit_boxed_int_fast(fl, op, lhs, rhs, out_repr)
+    try_emit_boxed_int_fast(fl, op, inputs, lhs, rhs, out_repr)
 }
 
 /// Emits an inline `tag::F64` fast path for `Add`, `Sub`, `Mul`, `Div`, `Eq`,
@@ -223,16 +223,19 @@ pub(crate) fn try_emit_boxed_f64_fast<M: Module>(
 ) -> Option<SsaVal> {
     let prefer_f64 = out_repr == ValRepr::UnboxedF64 || any_input_is_f64(fl, inputs);
     let args = BoxedF64Args::from_ssa(lhs, rhs, prefer_f64)?;
+    let callee =
+        crate::rt_symbols_slim::select_binary_prim_callee(&fl.mctx.rt, fl.mctx.zir, op, inputs);
     if matches!(op, PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Div) {
-        return emit_boxed_f64_arith(fl, op, args, out_repr);
+        return emit_boxed_f64_arith(fl, op, callee, args, out_repr);
     }
     let cc = float_cmp_cc(op)?;
-    emit_boxed_f64_cmp(fl, op, cc, args, out_repr)
+    emit_boxed_f64_cmp(fl, op, callee, cc, args, out_repr)
 }
 
 fn emit_boxed_f64_arith<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    callee: cranelift_module::FuncId,
     args: BoxedF64Args,
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
@@ -257,7 +260,7 @@ fn emit_boxed_f64_arith<M: Module>(
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (at, ap, bt, bp) = args.emit_boxed_pair(fl);
-    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, ap, bt, bp);
+    let (rt, rp) = call_prim_binary_callee(fl, callee, opcode, at, ap, bt, bp);
     jump_word_to_f64_merge(fl, merge_blk, want_f64, rt, rp);
     Some(finish_f64_merge(fl, merge_blk, want_f64))
 }
@@ -265,6 +268,7 @@ fn emit_boxed_f64_arith<M: Module>(
 fn emit_boxed_f64_cmp<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
+    callee: cranelift_module::FuncId,
     cc: FloatCC,
     args: BoxedF64Args,
     out_repr: ValRepr,
@@ -301,7 +305,7 @@ fn emit_boxed_f64_cmp<M: Module>(
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (at, ap, bt, bp) = args.emit_boxed_pair(fl);
-    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, ap, bt, bp);
+    let (rt, rp) = call_prim_binary_callee(fl, callee, opcode, at, ap, bt, bp);
     if want_bool {
         let SsaVal::Bool(bval) = unbox_owned_word(fl, ValRepr::UnboxedBool, rt, rp) else {
             unreachable!("unbox_owned_word(UnboxedBool) always yields SsaVal::Bool");
