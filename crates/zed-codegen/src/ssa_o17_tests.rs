@@ -383,6 +383,8 @@ fn ssa_prim_covers_aggregates_and_remaining_scalars() -> TestRes {
         sp(),
     )?;
     let (_, c0) = b.emit_const(r, ConstVal::Int(Int::from(0)), i64_f(), sp())?;
+    let atom_sym_f = EdgeFact::typed(ZirType::Atom(Some(sym)));
+    let (_, k_sym) = b.emit_const(r, ConstVal::Atom(sym), atom_sym_f.clone(), sp())?;
     let outs = vec![
         b.emit_prim(
             r,
@@ -421,7 +423,7 @@ fn ssa_prim_covers_aggregates_and_remaining_scalars() -> TestRes {
         b.emit_prim(
             r,
             PrimOp::RecordMake,
-            &[c0, i],
+            &[k_sym, i],
             EdgeFact::typed(rec_ty.clone()),
             sp(),
         )?

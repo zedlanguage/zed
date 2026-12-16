@@ -57,14 +57,38 @@ fn ep(b: &mut ModuleBuilder, r: zed_zir::RegionId, p: P, a: &[ValueId], f: EdgeF
     b.emit_prim(r, p, a, f, sp()).unwrap().1
 }
 
-fn has_wasm_tools() -> bool {
-    let has = |bin: &str| {
-        Command::new(bin)
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    has("wat2wasm") && has("wasmtime")
+fn has_tool(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn validate_wasm_bytes(wasm: &[u8]) {
+    assert!(
+        wasm.starts_with(b"\0asm\x01\0\0\0") && wasm.len() > 8,
+        "invalid wasm header"
+    );
+    if has_tool("wasm-validate") {
+        let mut child = Command::new("wasm-validate")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("wasm-validate");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(wasm)
+            .expect("write wasm");
+        let out = child.wait_with_output().expect("wait wasm-validate");
+        assert!(
+            out.status.success(),
+            "wasm-validate: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 fn build_and_run_int(
@@ -85,16 +109,9 @@ fn build_and_run_int(
         wat.contains("(func $range_make"),
         "range helpers must be emitted"
     );
-    if !has_wasm_tools() {
-        match compile_wasm(&zir, &names, atoms, WasmHost::Wasi) {
-            Ok(b) => assert!(b.starts_with(b"\0asm")),
-            Err(super::WasmLowerError::Tool(_)) => {}
-            Err(e) => panic!("unexpected compile_wasm error: {e}"),
-        }
-        return None;
-    }
     let wasm = compile_wasm(&zir, &names, atoms, WasmHost::Wasi).expect("compile_wasm");
-    Some(run_wasi_stdout(&wasm))
+    validate_wasm_bytes(&wasm);
+    has_tool("wasmtime").then(|| run_wasi_stdout(&wasm))
 }
 
 fn assert_run_int(actual: Option<String>, expected: &str) {
@@ -154,51 +171,22 @@ fn range_make_exclusive_inclusive_len_get_contains_slice_and_eq() {
     // RangeSlice clamping + RangeContains + Range equality (equal, unequal, vs Unit)
     assert_run_int(
         build_and_run_int(|b, r| {
-            let lo = c_int(b, r, 10);
-            let hi = c_int(b, r, 20);
-            let rng = b
-                .emit_prim(
-                    r,
-                    P::RangeMake { inclusive: false },
-                    &[lo, hi],
-                    unk_f(),
-                    sp(),
-                )
-                .unwrap()
-                .1;
-            let neg = c_int(b, r, -5);
-            let big = c_int(b, r, 50);
-            let sl = b
-                .emit_prim(r, P::RangeSlice, &[rng, neg, big], unk_f(), sp())
-                .unwrap()
-                .1;
-            let eq_same = b.emit_prim(r, P::Eq, &[rng, sl], bool_f(), sp()).unwrap().1;
+            let (lo, hi) = (c_int(b, r, 10), c_int(b, r, 20));
+            let rng = ep(b, r, P::RangeMake { inclusive: false }, &[lo, hi], unk_f());
+            let (neg, big) = (c_int(b, r, -5), c_int(b, r, 50));
+            let sl = ep(b, r, P::RangeSlice, &[rng, neg, big], unk_f());
+            let eq_same = ep(b, r, P::Eq, &[rng, sl], bool_f());
             let unit = b
                 .emit_const(r, ConstVal::Unit, EdgeFact::typed(ZirType::Unit), sp())
                 .unwrap()
                 .1;
-            let ne_unit = b
-                .emit_prim(r, P::Ne, &[rng, unit], bool_f(), sp())
-                .unwrap()
-                .1;
-            let c_in = b
-                .emit_prim(r, P::RangeContains, &[sl, lo], bool_f(), sp())
-                .unwrap()
-                .1;
-            let c_out = b
-                .emit_prim(r, P::RangeContains, &[sl, hi], bool_f(), sp())
-                .unwrap()
-                .1;
-            let not_out = b.emit_prim(r, P::Not, &[c_out], bool_f(), sp()).unwrap().1;
-            let a1 = b
-                .emit_prim(r, P::And, &[eq_same, ne_unit], bool_f(), sp())
-                .unwrap()
-                .1;
-            let a2 = b
-                .emit_prim(r, P::And, &[c_in, not_out], bool_f(), sp())
-                .unwrap()
-                .1;
-            b.emit_prim(r, P::And, &[a1, a2], bool_f(), sp()).unwrap().1
+            let ne_unit = ep(b, r, P::Ne, &[rng, unit], bool_f());
+            let c_in = ep(b, r, P::RangeContains, &[sl, lo], bool_f());
+            let c_out = ep(b, r, P::RangeContains, &[sl, hi], bool_f());
+            let not_out = ep(b, r, P::Not, &[c_out], bool_f());
+            let a1 = ep(b, r, P::And, &[eq_same, ne_unit], bool_f());
+            let a2 = ep(b, r, P::And, &[c_in, not_out], bool_f());
+            ep(b, r, P::And, &[a1, a2], bool_f())
         }),
         "true",
     );

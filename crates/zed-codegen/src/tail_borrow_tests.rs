@@ -75,6 +75,8 @@ fn tail_borrow_unopt_repr_and_direct_indirect_edge_guards() {
 
     let mut zir = b.finish();
     // Add a tier_variant entry to cover tier-exclusion branches in TailBorrowPlan::build.
+    zir.cpu_tiers
+        .push(zed_zir::CpuTierSpec::baseline(zed_zir::TargetArch::host()));
     zir.tier_variants.push(TierVariantEntry {
         base_func: f0,
         tier_idx: 0,
@@ -451,6 +453,8 @@ fn tail_borrow_theta_gamma_load_param_reaching_lambda_and_tier_variants() {
 
     let mut zir = b.finish();
     // Add a tier variant entry to exercise `is_tier` marking (lines 42-47).
+    zir.cpu_tiers
+        .push(zed_zir::CpuTierSpec::baseline(zed_zir::TargetArch::host()));
     zir.tier_variants.push(zed_zir::TierVariantEntry {
         base_func: driver,
         tier_idx: 0,
