@@ -67,7 +67,11 @@ type PrimOpHi = #mapValues
   | #strSplit
   | #strLower
   | #strUpper
-  | #strTrim;
+  | #strTrim
+  | #strNfc
+  | #strNfd
+  | #strNfkc
+  | #strNfkd;
 
 /// Encodes `(tag, payload)` for all 122 `PrimOp` variants for `O(1)` equality testing.
 ///
@@ -215,6 +219,10 @@ local prim_op_key_hi(op: PrimOpHi) -> (int, int) = match op {
   #strLower -> (105, 0),
   #strUpper -> (106, 0),
   #strTrim -> (107, 0),
+  #strNfc -> (124, 0),
+  #strNfd -> (125, 0),
+  #strNfkc -> (126, 0),
+  #strNfkd -> (127, 0),
 };
 
 /// Tests exact equality of two `PrimOp` values across all 122 live variants.

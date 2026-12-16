@@ -410,6 +410,10 @@ local prim_key_hi(op: PrimOp) -> (int, int) = match op {
   #strLower -> (105, 0),
   #strUpper -> (106, 0),
   #strTrim -> (107, 0),
+  #strNfc -> (124, 0),
+  #strNfd -> (125, 0),
+  #strNfkc -> (126, 0),
+  #strNfkd -> (127, 0),
   _ -> (-2, 0),
 };
 

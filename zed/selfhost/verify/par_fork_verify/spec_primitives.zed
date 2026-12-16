@@ -227,6 +227,7 @@ is_pure_total_spec_prim(op: PrimOp) -> bool = match op {
   (#strLen | #strByteLen | #strBytes | #strSlice) -> true,
   (#castToF64 | #castToF32 | #castToStr | #castF32ToStr | #castFloatFormat) -> true,
   (#strCodepoints | #strSplit | #strLower | #strUpper | #strTrim) -> true,
+  (#strNfc | #strNfd | #strNfkc | #strNfkd) -> true,
   #rangeMake(_) -> true,
   (#rangeMakeOpen | #rangeLen | #rangeContains) -> true,
   (#seqMake | #seqConcat | #seqOrderedValues) -> true,

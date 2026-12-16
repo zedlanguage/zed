@@ -239,6 +239,10 @@ local is_total_coll_prim(op: PrimOp) -> bool = match op {
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,
+  #strNfc -> true,
+  #strNfd -> true,
+  #strNfkc -> true,
+  #strNfkd -> true,
   _ -> false,
 };
 

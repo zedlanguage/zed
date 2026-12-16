@@ -195,7 +195,11 @@ local type PrimOpUpper = #setMake
   | #strSplit
   | #strLower
   | #strUpper
-  | #strTrim;
+  | #strTrim
+  | #strNfc
+  | #strNfd
+  | #strNfkc
+  | #strNfkd;
 
 /// Exhaustively classifies the upper 58 `PrimOp` variants (zero wildcard arms).
 local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
@@ -258,6 +262,10 @@ local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
   #strLower -> #pureTotal,
   #strUpper -> #pureTotal,
   #strTrim -> #pureTotal,
+  #strNfc -> #pureTotal,
+  #strNfd -> #pureTotal,
+  #strNfkc -> #pureTotal,
+  #strNfkd -> #pureTotal,
 };
 
 /// Exhaustively classifies all 122 live `PrimOp` variants (lower 64 inline, upper 58 via
