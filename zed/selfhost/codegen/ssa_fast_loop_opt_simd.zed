@@ -1,0 +1,48 @@
+//! Loop-carried `f64x2` block-parameter promotion and dual-lane escape bitmask folding.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt_simd.rs
+
+/// Minimum predecessor count for a loop header eligible for `f64x2` parameter promotion.
+LOOP_PROMOTE_MIN_PREDS = 2;
+
+/// Bitmask value when both `f64x2` lanes satisfy the escape predicate.
+DUAL_ESCAPE_BOTH_MASK = 3;
+
+/// Bitmask value when only lane 0 of an `f64x2` satisfies the escape predicate.
+DUAL_ESCAPE_LANE0_MASK = 1;
+
+/// Candidate `f64` loop-header parameter pair tested for `f64x2` promotion.
+struct LoopF64x2PairSpec {
+  pred_count: int,
+  all_preds_jump: bool,
+  has_vec_backedge: bool,
+  body_packs_pair: bool,
+}
+
+/// Candidate 3-branch dual-lane escape chain tested for `fcmp.f64x2` + `vhigh_bits` folding.
+struct DualEscapeSpec {
+  same_vec: bool,
+  same_cc: bool,
+  same_const_bits: bool,
+  mid1_single_pred: bool,
+  mid2_single_pred: bool,
+}
+
+/// Returns `true` when [s] can promote a paired `f64` loop state into one `f64x2` parameter.
+can_promote_loop_f64x2_pair(s: LoopF64x2PairSpec) -> bool = s.pred_count >= LOOP_PROMOTE_MIN_PREDS
+  && s.all_preds_jump
+  && s.has_vec_backedge
+  && s.body_packs_pair;
+
+/// Returns `true` when [s] can fold into `fcmp.f64x2` + `vhigh_bits.i8` with cold escape dispatch.
+can_fold_dual_escape(s: DualEscapeSpec) -> bool = s.same_vec
+  && s.same_cc
+  && s.same_const_bits
+  && s.mid1_single_pred
+  && s.mid2_single_pred;
+
+/// Returns `true` when [mask] indicates both lanes escaped (`DUAL_ESCAPE_BOTH_MASK`).
+is_dual_escape_both(mask: int) -> bool = mask == DUAL_ESCAPE_BOTH_MASK;
+
+/// Returns `true` when [mask] indicates only lane 0 escaped (`DUAL_ESCAPE_LANE0_MASK`).
+is_dual_escape_lane0(mask: int) -> bool = mask == DUAL_ESCAPE_LANE0_MASK;

@@ -5,6 +5,17 @@
 //! zero exposure to runtime user values, and zero impact on `zed-aot-rt` or AOT
 //! binary size.
 
+#[path = "ssa_fast_loop_opt_clif.rs"]
+pub(crate) mod clif_opt;
+#[cfg(test)]
+#[path = "ssa_fast_loop_opt_clif_tests.rs"]
+mod clif_opt_tests;
+#[path = "ssa_fast_loop_opt_simd.rs"]
+mod simd_opt;
+#[cfg(test)]
+#[path = "ssa_fast_loop_opt_simd_tests.rs"]
+mod simd_opt_tests;
+
 use std::fmt::Write as _;
 
 use cranelift_module::{Module, default_libcall_names};
@@ -113,6 +124,9 @@ pub(crate) fn define_and_capture_top<M: Module>(
     tail_count: usize,
     ctx: &mut cranelift_codegen::Context,
 ) -> Result<(), CodegenError> {
+    if mctx.opt.enabled {
+        clif_opt::optimize_clif_function(&mut ctx.func);
+    }
     if let Some(buf) = &mut mctx.clif_dump {
         let _ = writeln!(
             buf,

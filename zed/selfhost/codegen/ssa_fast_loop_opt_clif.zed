@@ -1,0 +1,30 @@
+//! Post-lowering CLIF SIMD & scalar-loop optimization predicates.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_fast_loop_opt_clif.rs
+
+/// Maximum fixed-point iterations for `f64x2` scalar-pair vectorization.
+CLIF_PAIR_VEC_MAX_ITERS = 2;
+
+/// IEEE-754 binary64 bit pattern for exact `2.0` (`fmul(2.0, x) -> fadd(x, x)`).
+F64_EXACT_TWO_BITS = 0x4000000000000000;
+
+/// Descriptor for a candidate dominating saturating `min(x + 1, limit)` fold.
+struct DominatingIncMinSpec {
+  single_pred: bool,
+  proves_x_lt_limit: bool,
+  limit_lt_i64_max: bool,
+  adds_one_to_x: bool,
+}
+
+/// Returns `true` when [bits] matches IEEE-754 exact `2.0` for `fmul -> fadd` reduction.
+is_f64_exact_two(bits: int) -> bool = bits == F64_EXACT_TWO_BITS;
+
+/// Returns `true` when [spec] proves `min(x + 1, limit) == x + 1` with no signed overflow.
+can_fold_dominating_inc_min(spec: DominatingIncMinSpec) -> bool = spec.single_pred
+  && spec.proves_x_lt_limit
+  && spec.limit_lt_i64_max
+  && spec.adds_one_to_x;
+
+/// Returns `true` when an `extractlane` has a unique consumer block distinct from its def block.
+can_sink_extractlane(use_block_count: int, def_block: int, use_block: int) -> bool = use_block_count == 1
+  && def_block != use_block;

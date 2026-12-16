@@ -21,8 +21,11 @@ use crate::ssa_range_opt::{
 /// scalar `Gamma` diamonds (depth 2 covers `clamp(x, lo, hi)` and 3-way `signum`).
 const MAX_SELECT_GAMMA_DEPTH: u8 = 2;
 
-/// Maximum cheap ALU nodes per arm of a branchless `select` `Gamma`.
+/// Maximum cheap non-constant ALU ops per arm of a branchless `select` `Gamma`.
 const MAX_SELECT_ARM_OPS: usize = 3;
+
+/// Maximum total ZIR nodes (including zero-cost `Const` literals) per arm.
+const MAX_SELECT_ARM_NODES: usize = 6;
 
 const fn is_select_scalar_repr(repr: ValRepr) -> bool {
     matches!(
@@ -137,13 +140,21 @@ fn is_pure_select_region<M: Module>(
         || !rplan.exit_ops.is_empty()
         || !fl.mctx.rc.region_refills(rid).is_empty()
         || fl.mctx.share.has_region_exit_promotions(rid)
-        || rplan.node_order.len() > MAX_SELECT_ARM_OPS;
+        || rplan.node_order.len() > MAX_SELECT_ARM_NODES;
     if dirty {
         return None;
     }
     let mut ops = Vec::with_capacity(rplan.node_order.len());
+    let mut alu_ops = 0usize;
     for &nid in &rplan.node_order {
-        ops.push((nid, classify_select_node(fl, nid, depth)?));
+        let op = classify_select_node(fl, nid, depth)?;
+        if !matches!(op, SelectOp::Const(_)) {
+            alu_ops += 1;
+            if alu_ops > MAX_SELECT_ARM_OPS {
+                return None;
+            }
+        }
+        ops.push((nid, op));
     }
     Some((reg.results[0], ops))
 }

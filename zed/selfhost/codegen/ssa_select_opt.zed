@@ -1,0 +1,18 @@
+//! Branchless nested `select`/`cmov`/`csel` lowering budget predicates.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_select_opt.rs
+
+/// Maximum non-constant ALU ops per arm of a branchless `select` `Gamma`.
+SELECT_MAX_ARM_ALU_OPS = 3;
+
+/// Maximum total ZIR nodes (including zero-cost `Const` literals) per arm.
+SELECT_MAX_ARM_NODES = 6;
+
+/// Candidate pure scalar `Gamma` arm tested for speculative branchless `select`.
+struct SelectArmBudget { total_nodes: int, alu_ops: int, has_rc_ops: bool, has_promotions: bool }
+
+/// Returns `true` when [arm] fits within the branchless `select` ALU and total-node budget.
+can_lower_select_arm(arm: SelectArmBudget) -> bool = !arm.has_rc_ops
+  && !arm.has_promotions
+  && arm.total_nodes <= SELECT_MAX_ARM_NODES
+  && arm.alu_ops <= SELECT_MAX_ARM_ALU_OPS;
