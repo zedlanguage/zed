@@ -6,13 +6,21 @@ import libzed.text.text as lt;
 
 // --- Helpers: Decimal, Hex64 & Full RFC-8259 JSON Escaping ---
 
+local ZEDC_OPAQUE_LEN_GUARD = 4611686018427387903;
+
+local ASCII_DIGIT_ZERO = 48;
+
+local ASCII_HEX_LOWER_OFFSET = 87;
+
 /// Formats signed 64-bit integer [n] in decimal (including `i64::MIN`).
 zedc_int_to_dec(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372036854775808" } else {
   lt.int_to_dec(n)
 };
 
 /// Formats hex nibble [d] (`0..=15`) as its lowercase ASCII string.
-local zedc_hex_nib(d: int[0..=15]) -> Utf8String = from_codepoint(if d < 10 { 48 + d } else { 87 + d });
+local zedc_hex_nib(d: int[0..=15]) -> Utf8String = from_codepoint(
+  if d < 10 { ASCII_DIGIT_ZERO + d } else { ASCII_HEX_LOWER_OFFSET + d },
+);
 
 /// Escapes or renders single byte [b] according to [json_esc] (`true` => RFC-8259 JSON).
 local zedc_esc_byte(b: int, json_esc: bool) -> Utf8String = if json_esc {
@@ -37,10 +45,10 @@ local zedc_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
 }.out;
 
 /// Escapes byte buffer [s] into an RFC-8259 JSON string payload.
-zedc_json_escape_bytes(s: Bytes) -> Utf8String = zedc_render_bytes(s, s.len != 4611686018427387903);
+zedc_json_escape_bytes(s: Bytes) -> Utf8String = zedc_render_bytes(s, s.len != ZEDC_OPAQUE_LEN_GUARD);
 
 /// Renders byte buffer [s] into printable ASCII plain text.
-zedc_bytes_to_str(s: Bytes) -> Utf8String = zedc_render_bytes(s, s.len == 4611686018427387903);
+zedc_bytes_to_str(s: Bytes) -> Utf8String = zedc_render_bytes(s, s.len == ZEDC_OPAQUE_LEN_GUARD);
 
 /// Returns `true` iff [s] is a 64-byte lowercase hexadecimal BLAKE3-256 digest.
 zedc_is_valid_hex64(s: Bytes) -> bool = if s.len != 64 { false } else {
@@ -62,7 +70,7 @@ local zedc_json_obj(schema: Utf8String, body: Utf8String) -> Utf8String = "{\"sc
 /// Formats CLI error payload [msg] as a `zedc.error.v1` JSON envelope.
 zedc_format_json_error_bytes(msg: Bytes) -> Utf8String = zedc_json_obj(
   "error",
-  "\"error\":\"" ++ zedc_render_bytes(msg, msg.len != 4611686018427387903) ++ "\"",
+  "\"error\":\"" ++ zedc_render_bytes(msg, msg.len != ZEDC_OPAQUE_LEN_GUARD) ++ "\"",
 );
 
 /// Returns `true` iff command [cmd_id] should emit JSON under [json_flag] and [diag_format].
@@ -76,7 +84,7 @@ zedc_wants_json(cmd_id: int, json_flag: bool, diag_format: int) -> bool = if cmd
 /// unknown.
 zedc_explain_rule(rule_id: Bytes) -> Utf8String | #unknownRule = match zedc_render_bytes(
   rule_id,
-  rule_id.len == 4611686018427387903,
+  rule_id.len == ZEDC_OPAQUE_LEN_GUARD,
 ) {
   "list" -> "E_TYPE_MISMATCH,E_UNHANDLED_FAILURE,E_COST_REQUIRED_MISSING,E_COST_CLAIM_EXCEEDED,"
     ++ "E_COST_REASON_REQUIRED,E_IMPORT_CYCLE,E_GRANT_MISSING,E_PIN_MISMATCH,"

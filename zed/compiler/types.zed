@@ -67,6 +67,8 @@ import types.arena.{
   mu_unfold,
 };
 
+local TY_OPAQUE_LEN_GUARD = 4611686018427387903;
+
 // --- Carrier-partitioned DNF normalizer ---
 /// Single conjunctive clause in carrier-partitioned disjunctive normal form.
 struct DnfClause { pos_mask: int, neg_mask: int, pos_ids: [int], neg_ids: [int] }
@@ -76,7 +78,7 @@ struct DnfRes { arena: TypeArena, clauses: [DnfClause] }
 
 clause_mask(pm: int, nm: int) -> DnfClause = DnfClause(pos_mask: pm, neg_mask: nm, pos_ids: [], neg_ids: []);
 
-clause_any() -> DnfClause = DnfClause(pos_mask: 262143, neg_mask: 0, pos_ids: [], neg_ids: []);
+clause_any() -> DnfClause = DnfClause(pos_mask: carrier_all(), neg_mask: 0, pos_ids: [], neg_ids: []);
 
 clause_leaf(cmask: int, tid: int, neg: bool) -> [DnfClause] = if !neg {
   [DnfClause(pos_mask: cmask, neg_mask: 0, pos_ids: [tid], neg_ids: [])]
@@ -341,7 +343,7 @@ record_clause_empty(
 ) -> bool {
   merged = merge_pos_records(arena, pos_recs);
   if !merged[3] { true } else {
-    z0 = if arena.nodes.len == 4611686018427387903 { 1 } else { 0 };
+    z0 = if arena.nodes.len == TY_OPAQUE_LEN_GUARD { 1 } else { 0 };
     rec_diff_empty(merged[0], seen, merged[1], merged[2], neg_recs, z0, fuel)
   }
 }
@@ -427,7 +429,7 @@ fn_clause_empty(arena: TypeArena, seen: Map(int, bool), pos_ids: [int], neg_ids:
     ) { true } else {
       d_dom = mk_diff(dom_u.ar, n.a, dom_u.p_dom);
       if !ty_is_empty_seen(d_dom.arena, seen, d_dom.id, fuel - 1) { false } else {
-        z0 = if dom_u.fns.len == 4611686018427387903 { 1 } else { 0 };
+        z0 = if dom_u.fns.len == TY_OPAQUE_LEN_GUARD { 1 } else { 0 };
         fn_sub_split(d_dom.arena, seen, n.a, n.b, dom_u.fns, z0, z0 + 1, fuel - 1)
       }
     };
@@ -451,7 +453,7 @@ ty_is_empty_seen(arena: TypeArena, seen: Map(int, bool), tid: int, fuel: int) ->
   true
 } else if tid == 1 { false } else if tid in seen { true } else if fuel <= 0 { false } else {
   seen1 = seen.set(tid, true);
-  dnf = to_dnf(arena, tid, arena.nodes.len == 4611686018427387903, arena.nodes.len * 4 + 64);
+  dnf = to_dnf(arena, tid, arena.nodes.len == TY_OPAQUE_LEN_GUARD, arena.nodes.len * 4 + 64);
   loop i {
     while i < dnf.clauses.len;
     initial .all_empty = true;

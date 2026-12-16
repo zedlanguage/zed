@@ -389,10 +389,11 @@ local da_sym_rehash(pool: DaSymPool, new_cap: int) -> DaSymPool {
 }
 
 /// Interns raw byte slice `src[s..e]` into [pool] with precomputed [primed] and [base_id] metadata.
+local DA_ASCII_UNDERSCORE = 95;
+
 local da_intern_raw(pool: DaSymPool, src: [int], s: int, e: int, primed: bool, base_id: int) -> DaPoolSym {
-  p0 = if (pool.starts.len + 1) * 2 >= pool.buckets.len { da_sym_rehash(pool, pool.buckets.len * 2) } else {
-    pool
-  };
+  cap0 = pool.buckets.len;
+  p0 = if (pool.starts.len + 1) * 2 >= cap0 { da_sym_rehash(pool, cap0 * 2) } else { pool };
   cap = p0.buckets.len;
   mask = cap - 1;
   h = da_hash_slice(src, s, e);
@@ -413,7 +414,7 @@ local da_intern_raw(pool: DaSymPool, src: [int], s: int, e: int, primed: bool, b
     };
   };
   if probe.found >= 0 { DaPoolSym(pool: p0, sym: probe.found) } else {
-    under = e > s && da_gi(src, s, 0) == 95;
+    under = e > s && da_gi(src, s, 0) == DA_ASCII_UNDERSCORE;
     sid = p0.starts.len;
     p3 = p0 with {
       starts = p0.starts.push(s),

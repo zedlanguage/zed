@@ -12,7 +12,7 @@ ti_gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
 /// Updates integer [idx] of [xs] to [val] in-place when Perceus-unique.
 ti_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 // --- 25-Bit Target-Independent ISA Feature Capability Masks (`zed-zir::cpu_feat`) ---

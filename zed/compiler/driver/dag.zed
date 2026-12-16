@@ -6,23 +6,18 @@ import libzed.core.ds as lds;
 
 // --- Compact Perceus-Friendly Array Helpers ---
 
-/// Returns [xs]`[i]` or `0` on `#outOfBounds`.
 local dag_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
 
-/// Returns [xs]`[i]` or `-1` on `#outOfBounds`.
 local dag_get_m1(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
 
-/// Sets [xs]`[i]` to [v] in place when Perceus-unique, returning [xs] unchanged on `#outOfBounds`.
 local dag_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
   xs.set(i, v) else #outOfBounds -> []
 } else { xs };
 
-/// Returns adjacency list [adj]`[i]` or `[]` on `#outOfBounds`.
 local dag_adj(adj: [[int]], i: int) -> [int] = adj[i] else #outOfBounds -> [];
 
 // --- Deterministic 5-Stage Pipeline Digest Mixer (`L0 -> L1 -> L2 -> L3 -> RT`) ---
 
-/// Mixes one 42-bit digest lane [s] with word [v].
 local dag_mix1(s: int, v: int) -> int = bitAnd(
   bitXor(bitAnd(s, 4398046511103), bitAnd(v, 4398046511103)) * 1000003 + 1469598103,
   4398046511103,
@@ -89,7 +84,6 @@ local dag_eval_at(
 
 // --- Unboxed Binary Min-Heap Keyed by `(topo_rank << 30) | unit_id` ---
 
-/// Swaps heap slots [i] and [j] holding values [vi] and [vj].
 local dag_swap(h: [int], i: int, j: int, vi: int, vj: int) -> [int] = dag_set(dag_set(h, i, vj), j, vi);
 
 /// Pushes packed `(topo_rank << 30) | unit_id` key [item] into min-heap [h0] in `O(log V)`.
@@ -253,9 +247,9 @@ local dag_topo_valid(
     ok' = ok && fresh && dag_get_m1(topo_rank, u) == k;
   }.ok;
   if !perm { false } else {
-    fp = dag_check_edges(n, topo_rank, fwd_adj, Map(), n == 4611686018427387903);
+    fp = dag_check_edges(n, topo_rank, fwd_adj, Map(), n == DAG_OPAQUE_LEN_GUARD);
     if !fp[2] { false } else {
-      rp = dag_check_edges(n, topo_rank, rev_adj, fp[0], n != 4611686018427387903);
+      rp = dag_check_edges(n, topo_rank, rev_adj, fp[0], n != DAG_OPAQUE_LEN_GUARD);
       rp[2] && fp[1] == rp[1]
     }
   }
@@ -361,12 +355,18 @@ local dag_enqueue_dependents(deps: [int], topo_rank: [int], h0: [int], queued0: 
     initial .q = queued0;
     v = dag_get_m1(deps, j);
     if v >= 0 && !(v in q) {
-      h' = dag_heap_push(h, bitOr(shl(dag_get(topo_rank, v), 30), v));
+      h' = dag_heap_push(h, bitOr(shl(dag_get(topo_rank, v), DAG_RANK_SHIFT), v));
       q' = q.set(v, true);
     };
   };
   (sim.h, sim.q)
 }
+
+local DAG_OPAQUE_LEN_GUARD = 4611686018427387903;
+
+local DAG_RANK_SHIFT = 30;
+
+local DAG_NODE_MASK = 1073741823;
 
 /// Updates epoch/counters on [d1] and packages an [`EditWaveReport`].
 local dag_finish_edit(
@@ -411,7 +411,7 @@ local dag_run_dirty_wave(d1: CompileDag, unit_id: int, imps: [int]) -> DagEditRe
     initial .skipped = 0;
     while h.len > 0;
     popped = dag_heap_pop(h);
-    v = bitAnd(popped[1], 1073741823);
+    v = bitAnd(popped[1], DAG_NODE_MASK);
     ev = dag_eval_at(
       v,
       d1.iface_lo,

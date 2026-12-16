@@ -7,6 +7,24 @@
 
 import libzed.math.num as lnum;
 
+local CLIF_DIGEST_SEED = 17;
+
+local CLIF_DIGEST_MUL = 131;
+
+local CLIF_DIGEST_W0_MUL = 37;
+
+local CLIF_DIGEST_ADD = 19;
+
+local CLIF_DIGEST_MOD = 1000000007;
+
+local ELF_MACH_X86_64 = 62;
+
+local ELF_MACH_AARCH64 = 183;
+
+local ELF_MACH_RISCV64 = 243;
+
+local ELF_STRIPPED_MAX_BYTES = 1000000;
+
 // --- 1. Typed IR-to-CLIF Opcode Command Buffer Serializer ---
 
 clif_ty_void() -> int = 0;
@@ -94,7 +112,7 @@ clif_cmd_encode(opcode: int, ty: int, dst: int, a0: int, a1: int) -> ClifCmd | #
 clif_cmd_digest(prev: int, cmd: ClifCmd) -> int {
   w0 = cmd.opcode * 31 + cmd.ty;
   w1 = cmd.dst * 17 + cmd.a0 * 13 + cmd.a1 * 7;
-  (prev * 131 + w0 * 37 + w1 + 19) mod 1000000007
+  (prev * CLIF_DIGEST_MUL + w0 * CLIF_DIGEST_W0_MUL + w1 + CLIF_DIGEST_ADD) mod CLIF_DIGEST_MOD
 }
 
 // --- 2. 16-Byte `Word` ABI Calling Convention Mapper ---
@@ -243,9 +261,9 @@ elf_max_stripped_bytes() -> int = 1000000;
 
 /// Maps ISA code [isa] (`1=x86_64, 2=aarch64, 3=riscv64`) to its ELF `e_machine` constant.
 elf_machine_for_isa(isa: int) -> int | #codegenRejected = match isa {
-  1 -> 62,
-  2 -> 183,
-  3 -> 243,
+  1 -> ELF_MACH_X86_64,
+  2 -> ELF_MACH_AARCH64,
+  3 -> ELF_MACH_RISCV64,
   _ -> #codegenRejected,
 };
 
@@ -256,7 +274,7 @@ elf_align_up(offset: int, align: int) -> int = if align <= 1 { offset } else {
 
 /// Deterministic ELF64 section-offset and size plan returned by [`elf_build_plan`].
 struct ElfPlan {
-  machine: int = 62,
+  machine: int = ELF_MACH_X86_64,
   text_off: int = 64,
   rodata_off: int = 64,
   rela_off: int = 64,
@@ -290,8 +308,9 @@ elf_build_plan(
     sym_sz = if strip_symbols { 0 } else { (func_count + 20) * 24 + func_count * 24 };
     sec_cnt = if strip_symbols { 5 } else { 8 };
     total = elf_align_up(note_off + 32 + sym_sz, 8) + sec_cnt * 64;
-    if strip_symbols && total >= 1000000 { #codegenRejected } else {
-      h = (mach * 97 + text_off * 7 + rodata_off * 11 + rela_off * 13 + total * 19 + sec_cnt) mod 1000000007;
+    if strip_symbols && total >= ELF_STRIPPED_MAX_BYTES { #codegenRejected } else {
+      h = (mach * 97 + text_off * 7 + rodata_off * 11 + rela_off * 13 + total * 19 + sec_cnt)
+        mod CLIF_DIGEST_MOD;
       {
         machine: mach,
         text_off:,
@@ -313,10 +332,10 @@ clif_bench_serialize_linear(n: int) -> int {
   count = if n < 0 { 0 } else { n };
   loop i {
     while i < count;
-    initial .digest = 17;
+    initial .digest = CLIF_DIGEST_SEED;
     w0 = (i mod 4 + 1) * 31 + 4;
     w1 = (i + 1) * 17 + i * 13 + (i + 2) * 7;
-    digest' = (digest * 131 + w0 * 37 + w1 + 19) mod 1000000007;
+    digest' = (digest * CLIF_DIGEST_MUL + w0 * CLIF_DIGEST_W0_MUL + w1 + CLIF_DIGEST_ADD) mod CLIF_DIGEST_MOD;
   }.digest
 }
 
@@ -360,7 +379,7 @@ clif_shim_self_check() -> int {
   c_ctrl_bad = clif_cmd_validate(clif_op_brif(), clif_ty_i64()) else #codegenRejected -> -1;
   cmd0 = clif_cmd_encode(clif_op_iconst(), clif_ty_i64(), 0, 42, 0) else #codegenRejected -> clif_cmd_zero();
   cmd1 = clif_cmd_encode(clif_op_iadd(), clif_ty_i64(), 1, 0, 0) else #codegenRejected -> clif_cmd_zero();
-  d1 = clif_cmd_digest(clif_cmd_digest(17, cmd0), cmd1);
+  d1 = clif_cmd_digest(clif_cmd_digest(CLIF_DIGEST_SEED, cmd0), cmd1);
   cmd_ok = if c_ok > 0
     && c_flt_bad == -1
     && c_ctrl_ok > 0
@@ -392,8 +411,8 @@ clif_shim_self_check() -> int {
     else #codegenRejected -> elf_plan_sentinel(-1);
   ep_huge = elf_build_plan(isa_x86_64_sysv(), 1200000, 0, 0, 1, true, 0)
     else #codegenRejected -> elf_plan_sentinel(-1);
-  elf_ok = if ep_strip.machine == 62
-    && ep_strip.total_bytes < 1000000
+  elf_ok = if ep_strip.machine == ELF_MACH_X86_64
+    && ep_strip.total_bytes < ELF_STRIPPED_MAX_BYTES
     && ep_strip.section_count == 5
     && ep_leak.machine == -1
     && ep_huge.machine == -1 { 1 } else { 0 };

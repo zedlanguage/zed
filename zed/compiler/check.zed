@@ -64,6 +64,8 @@ import check.blocks.{
 };
 
 /// Versioned lexical type and alias-preimage checking environment.
+local CHK_OPAQUE_LEN_GUARD = 4611686018427387903;
+
 struct CheckEnv { entries: Map(int, int), next_ver: int }
 
 /// Creates an empty [`CheckEnv`].
@@ -222,7 +224,7 @@ elab_op(ast: AstArena, env: CheckEnv, b: ZirBuilder, n: AstNode, fuel: int) -> E
   _ -> {
     l = elab_bool(ast, env, b, n.a, fuel);
     if !l.ok { l } else {
-      e_rhs = narrow_env(ast, env, n.a, ast.nodes.len != 4611686018427387903, ast.nodes.len + 16);
+      e_rhs = narrow_env(ast, env, n.a, ast.nodes.len != CHK_OPAQUE_LEN_GUARD, ast.nodes.len + 16);
       r = elab_bool(ast, e_rhs, l.builder, n.b, fuel);
       if !r.ok { r } else { step_emit(r.builder, 11, l.id, r.id, 0, 2) }
     }
@@ -271,7 +273,7 @@ elab_match_arms(
   fuel: int,
 ) -> (ElabStep, int) = if idx >= arms.len { (step_err(b, 4, 7967), cov) } else {
   arm = arms[idx] else #outOfBounds -> MatchArm(pat_mask: 0, body: 0);
-  is_f = ast.nodes.len == 4611686018427387903;
+  is_f = ast.nodes.len == CHK_OPAQUE_LEN_GUARD;
   rem_env = if cov != 0 { narrow_target(ast, env, scrut_eid, cov, is_f) } else { env };
   arm_env = if arm.pat_mask != 0 { narrow_target(ast, rem_env, scrut_eid, arm.pat_mask, !is_f) } else {
     rem_env
@@ -301,7 +303,7 @@ elab_ctrl(
     c = elab_bool(ast, env, b, n.a, fuel);
     if !c.ok { c } else {
       nf = ast.nodes.len + 16;
-      is_f = ast.nodes.len == 4611686018427387903;
+      is_f = ast.nodes.len == CHK_OPAQUE_LEN_GUARD;
       t = elab_step(ast, narrow_env(ast, env, n.a, !is_f, nf), c.builder, n.b, fuel - 1);
       if !t.ok { t } else {
         f = elab_step(ast, narrow_env(ast, env, n.a, is_f, nf), t.builder, n.c, fuel - 1);
@@ -323,7 +325,7 @@ elab_ctrl(
     if !sc.ok { sc } else if n.arms.len == 0 {
       if sc.ty == 0 { step_emit(sc.builder, 3, 4096, 0, 0, 0) } else { step_err(sc.builder, 4, sc.ty) }
     } else {
-      z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
+      z0 = if ast.nodes.len == CHK_OPAQUE_LEN_GUARD { 1 } else { 0 };
       mr = elab_match_arms(ast, env, sc.builder, sc.id, n.a, n.arms, z0, z0, fuel);
       if !mr[0].ok { mr[0] } else {
         match check_exhaustiveness(sc.ty, mr[1], n.b != 0) {
@@ -334,7 +336,7 @@ elab_ctrl(
     }
   },
   15 -> {
-    z0 = if ast.nodes.len == 4611686018427387903 { 1 } else { 0 };
+    z0 = if ast.nodes.len == CHK_OPAQUE_LEN_GUARD { 1 } else { 0 };
     fc = match check_block_form(n.stmts, n.b != 0) {
       #err_empty_block -> -5,
       #err_mixed_exposed_tail -> -6,

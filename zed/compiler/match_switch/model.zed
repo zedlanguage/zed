@@ -155,7 +155,7 @@ ms_gb(xs: [bool], idx: int, def: bool) -> bool = xs[idx] else #outOfBounds -> de
 
 /// Updates integer [idx] of [xs] to [val] in-place when Perceus-unique.
 ms_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Sentinel non-constant [`MsArmSpec`] returned on `#outOfBounds`.

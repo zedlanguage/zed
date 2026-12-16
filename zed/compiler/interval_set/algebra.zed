@@ -21,7 +21,7 @@ is_gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
 
 /// Updates integer [idx] of [xs] to [val] in-place when Perceus-unique.
 is_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Allocates an exact-size `[int]` of length [n] via single flat slice/concat when possible.

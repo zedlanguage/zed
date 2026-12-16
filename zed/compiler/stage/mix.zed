@@ -123,7 +123,8 @@ local mix_step_binop(st: MixState, i: int, op: int, l: int, r: int, b: int, limi
   } else if op == MIX_OP_MUL && (lc == 1 && lv == 0 || rc == 1 && rv == 0) && b < 2 {
     mix_fold(st, i, 1, 0, 0)
   } else if (op == MIX_OP_ADD && rc == 1 && rv == 0 || op == MIX_OP_MUL && rc == 1 && rv == 1) && b < 2 {
-    mix_fold(st, i, lc, lv, stg_get(st.res_id, l, 0))
+    rid = stg_get(st.res_id, l, 0);
+    mix_fold(st, i, lc, lv, rid)
   } else {
     lk = if lc == 1 { lv * 2 + 1 } else { stg_get(st.res_id, l, 0) * 2 };
     rk = if rc == 1 { rv * 2 + 1 } else { stg_get(st.res_id, r, 0) * 2 };

@@ -34,7 +34,6 @@ struct BlkSt {
   eff: bool,
 }
 
-/// Appends diagnostic `(code, pos)` to `(diags, dpos)`.
 local chk_add(ds: [int], ps: [int], c: int, p: int) -> m.DaDiagPair = m.DaDiagPair(
   diags: ds.push(c),
   pos: ps.push(p),
@@ -71,7 +70,6 @@ local bs_eq(a: lds.BitSet, b: lds.BitSet) -> bool {
   }.ok
 }
 
-/// Returns `true` iff bit [idx] is set in bitset [a].
 local bs_has(a: lds.BitSet, idx: int) -> bool = if idx < 0 { false } else {
   bitAnd(m.da_gi(a.words, idx div 60, 0), shl(1, idx mod 60)) != 0
 };
@@ -198,8 +196,7 @@ local chk_expr(ev: CEnv, nid: int, diags: [int], dpos: [int], bindable: bool) ->
   }
 }
 
-/// Joins two mutually exclusive branch shapes and exposed sets under Form-3 agreement rules, using
-/// accumulated diagnostics from [b].
+/// Joins two branch shapes and exposed sets under Form-3 agreement rules.
 local chk_join_two(a: ChkRes, b: ChkRes, pos: int, eff: bool) -> ChkRes = if a.shape
   == m.da_shape_diverges() {
   mk_chk(b.diags, b.diag_pos, b.shape, b.ty_mask, b.exposed, b.exp_cnt, eff)
@@ -243,7 +240,8 @@ local chk_if(ev: CEnv, u: int, diags: [int], dpos: [int], bindable: bool) -> Chk
     er = if sb == 1 { chk_emp(tr.diags, tr.diag_pos, m.da_shape_diverges(), m.da_ty_never(), false) } else {
       chk_expr(ev, en, tr.diags, tr.diag_pos, bindable)
     };
-    chk_join_two(tr, er, pos, cr.has_eff || tr.has_eff || er.has_eff)
+    eff = cr.has_eff || tr.has_eff || er.has_eff;
+    chk_join_two(tr, er, pos, eff)
   }
 }
 
@@ -258,7 +256,8 @@ local chk_match(ev: CEnv, u: int, diags: [int], dpos: [int], bindable: bool) -> 
     initial .acc = sr with { shape = m.da_shape_diverges(), ty_mask = m.da_ty_never() };
     while i < cnt;
     ar = chk_expr(ev, m.da_gi(ast.items, ist + i * 2 + 1, -1), acc.diags, acc.diag_pos, bindable);
-    acc' = chk_join_two(acc, ar, pos, acc.has_eff || ar.has_eff);
+    eff = acc.has_eff || ar.has_eff;
+    acc' = chk_join_two(acc, ar, pos, eff);
   }.acc
 }
 

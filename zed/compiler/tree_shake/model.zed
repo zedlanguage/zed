@@ -196,12 +196,12 @@ ts_gb(xs: [bool], idx: int, def: bool) -> bool = xs[idx] else #outOfBounds -> de
 /// Linear-ownership integer slice write; avoids referencing `xs` in `#outOfBounds` so `RC(xs) == 1` updates
 /// in place.
 ts_si(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> lds.fill_ints(0, 0)
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Linear-ownership boolean slice write preserving Perceus in-place mutation when `RC(xs) == 1`.
 ts_sb(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
-  xs.set(idx, val) else #outOfBounds -> lds.fill_bools(0, false)
+  xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
 /// Returns a sentinel empty `TsFunc` used as an out-of-bounds fallback.
