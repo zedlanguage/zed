@@ -218,7 +218,10 @@ VEX_BIT5 = 32;
 /// (`2`).
 VEX_X_SHIFT = 6;
 
-/// VEX/EVEX `B` / `LL` bit shift (`5`).
+/// VEX/EVEX `B` bit shift (`5`).
+VEX_B_SHIFT = 5;
+
+/// EVEX `LL` bit shift (`5`).
 EVEX_LL_SHIFT = 5;
 
 /// EVEX `P0` `R'` bit shift (`4`).

@@ -318,22 +318,23 @@ verify_x64_relaxed(buf: X64BranchBuf, res: X64RelaxResult) -> bool {
     if k == X64_ITEM_BYTES || k == X64_ITEM_NOPS {
       off' = off + a0;
     } else if k == X64_ITEM_LABEL {
-      ok' = gi(res.label_offs, a0, 0) == off;
+      ok' = gi(res.label_offs, a0, UNDEF_LABEL_OFF) == off;
     } else if k == X64_ITEM_JMP || k == X64_ITEM_JCC {
       lg = res.branch_is_long.len > 0 && gi(res.branch_is_long, i, 0) != 0;
-      tgt = gi(res.label_offs, a0, 0);
+      tgt = gi(res.label_offs, a0, UNDEF_LABEL_OFF);
       if !lg {
         want_op = if k == X64_ITEM_JMP then X64_OPC_JMP_REL8 else X64_OPC_JCC_REL8_BASE + a1;
         disp = sign_extend_8(gi(res.bytes, off + 1, 0));
-        ok' = gi(res.bytes, off, 0) == want_op && off + BRANCH_SHORT_LEN + disp == tgt;
+        ok' = tgt >= 0 && gi(res.bytes, off, 0) == want_op && off + BRANCH_SHORT_LEN + disp == tgt;
         off' = off + BRANCH_SHORT_LEN;
       } else if k == X64_ITEM_JMP {
         disp = read_i32_le(res.bytes, off + 1);
-        ok' = gi(res.bytes, off, 0) == X64_OPC_JMP_REL32 && off + JMP_LONG_LEN + disp == tgt;
+        ok' = tgt >= 0 && gi(res.bytes, off, 0) == X64_OPC_JMP_REL32 && off + JMP_LONG_LEN + disp == tgt;
         off' = off + JMP_LONG_LEN;
       } else {
         disp = read_i32_le(res.bytes, off + 2);
-        ok' = gi(res.bytes, off, 0) == ESC_0F
+        ok' = tgt >= 0
+          && gi(res.bytes, off, 0) == ESC_0F
           && gi(res.bytes, off + 1, 0) == X64_0F_JCC_REL32_BASE + a1
           && off + JCC_LONG_LEN + disp == tgt;
         off' = off + JCC_LONG_LEN;
@@ -418,5 +419,14 @@ test_x64_branch_relax_hot_loop_savings() -> bool {
       && r.short_count == 4
       && r.long_count == 0
       && r.bytes_saved == expected_saved,
+  }
+}
+
+/// Verifies `verify_x64_relaxed` fails closed when `label_offs` omits a label at offset `0`.
+test_x64_branch_relax_missing_label_fail_closed() -> bool {
+  b = x64_bbuf_jmp(x64_bbuf_label(x64_bbuf_new(1), 0), 0);
+  match x64_relax_and_emit(b) {
+    #invalidBranch -> false,
+    r -> verify_x64_relaxed(b, r) && !verify_x64_relaxed(b, r with { label_offs = [] }),
   }
 }

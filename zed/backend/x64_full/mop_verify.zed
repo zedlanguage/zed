@@ -62,18 +62,23 @@ import x64_abi_consts.{STACK_SLOT_ALIGN_MASK, STACK_SLOT_BYTES, SYSV_CALLER_SAVE
 import x64_enc_consts.{IMM32_BYTES};
 
 import mop_lower.{
-  MOP_FLAG_GPR_TO_XMM,
-  MOP_FLAG_VAR_SHIFT,
-  MOP_FLAG_XMM_TO_GPR,
-  MOP_SYS_JMP_REG,
   MOP_BRANCH,
   MOP_FLAGS,
+  MOP_FLAG_CONST,
+  MOP_FLAG_GPR_TO_XMM,
+  MOP_FLAG_SETCC,
+  MOP_FLAG_VAR_SHIFT,
+  MOP_FLAG_XMM_TO_GPR,
   MOP_ITE,
   MOP_LOAD,
   MOP_OPAQUE,
   MOP_SET_REG,
   MOP_STORE,
   MOP_SYS,
+  MOP_SYS_CALL_REG,
+  MOP_SYS_CALL_REL,
+  MOP_SYS_JMP_REG,
+  MOP_SYS_RET,
   MOp,
   isa_lower_x64_to_mops,
   mk_mop,
@@ -159,30 +164,25 @@ local step_ct_store(st: VerifySt, op: int, m: MOp) -> VerifySt {
     st with { slot_sec = st.slot_sec.set(m.disp, if vt then 1 else 0), any_slot_sec = st.any_slot_sec || vt }
   } else { st with { mem_sec = st.mem_sec || vt } };
   is_spill = is_slot && m.disp < 0;
-  if is_spill && m.flag == 1 {
-    was = st0.dirty_spills.get(m.disp) else #notFound -> 0;
-    st0 with {
-      ok_ct = st0.ok_ct && !bad_addr && !bad_stack,
-      dirty_spills = st0.dirty_spills.set(m.disp, 0),
-      dirty_count = st0.dirty_count - (if was != 0 then 1 else 0),
+  st1 = st0 with { ok_ct = st0.ok_ct && !bad_addr && !bad_stack };
+  if !is_spill { st1 } else {
+    was = st1.dirty_spills.get(m.disp) else #notFound -> 0;
+    is_wipe = m.flag == 1;
+    delta = if is_wipe then if was != 0 then -1 else 0 else if was == 0 then 1 else 0;
+    st1 with {
+      dirty_spills = st1.dirty_spills.set(m.disp, if is_wipe then 0 else 1),
+      dirty_count = st1.dirty_count + delta,
     }
-  } else if is_spill {
-    was = st0.dirty_spills.get(m.disp) else #notFound -> 0;
-    st0 with {
-      ok_ct = st0.ok_ct && !bad_addr && !bad_stack,
-      dirty_spills = st0.dirty_spills.set(m.disp, 1),
-      dirty_count = st0.dirty_count + (if was == 0 then 1 else 0),
-    }
-  } else { st0 with { ok_ct = st0.ok_ct && !bad_addr && !bad_stack } }
+  }
 }
 
 /// Updates register `#secret` taint and variable-shift public-count rules for one `MOP_SET_REG`.
 local step_ct_set_reg(st: VerifySt, m: MOp) -> VerifySt {
-  if m.flag == 1 {
+  if m.flag == MOP_FLAG_CONST {
     if m.is_xmm { st with { xmm_sec = bit_set(st.xmm_sec, m.dst, false) } } else {
       st with { gpr_sec = bit_set(st.gpr_sec, m.dst, false) }
     }
-  } else if m.flag == 2 {
+  } else if m.flag == MOP_FLAG_SETCC {
     st with {
       ok_ct = st.ok_ct && !st.flags_fp,
       gpr_sec = bit_set(st.gpr_sec, m.dst, st.flags_sec || bit_is_set(st.gpr_sec, m.src1)),
@@ -253,8 +253,8 @@ local step_ct_mop(
       t = st_r.flags_sec || bit_is_set(st_r.gpr_sec, m.dst) || bit_is_set(st_r.gpr_sec, m.src1);
       st_r with { ok_ct = st_r.ok_ct && !st_r.flags_fp, gpr_sec = bit_set(st_r.gpr_sec, m.dst, t) }
     } else if m.kind == MOP_SET_REG { step_ct_set_reg(st_r, m) } else if m.kind == MOP_SYS
-      && (m.flag == 0 || m.flag == 1) {
-      ok1 = st_r.ok_ct && (m.flag == 0 || !bit_is_set(st_r.gpr_sec, m.src1));
+      && (m.flag == MOP_SYS_CALL_REL || m.flag == MOP_SYS_CALL_REG) {
+      ok1 = st_r.ok_ct && (m.flag == MOP_SYS_CALL_REL || !bit_is_set(st_r.gpr_sec, m.src1));
       st_r with {
         ok_ct = ok1,
         gpr_sec = bitOr(st_r.gpr_sec, SYSV_CALLER_SAVED_GPR_MASK),
@@ -268,7 +268,7 @@ local step_ct_mop(
         || bit_is_set(st_r.gpr_sec, REG_RAX)
         || bit_is_set(st_r.gpr_sec, REG_R10);
       st_r with { ok_ct = st_r.ok_ct && !bad_t && st_r.dirty_count == 0 }
-    } else if m.kind == MOP_SYS && m.flag == 2 {
+    } else if m.kind == MOP_SYS && m.flag == MOP_SYS_RET {
       st_r with { ok_ct = st_r.ok_ct && st_r.dirty_count == 0 }
     } else { st_r }
   }

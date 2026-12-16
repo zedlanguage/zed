@@ -356,10 +356,8 @@ local all_doit_and_encodable(seq: [X64Inst]) -> bool = loop i {
   ok' = isa_inst_is_doit_safe(inst.op) && enc_ok;
 }.ok;
 
-/// Part C regression test: `OP_MOV_EAX_IMM32` rejects negative immediates (hardware zero-extends) and
-/// round-trips unsigned 32-bit values `[0, 2^32 - 1]` losslessly. Lowers Z3-proved single-unsigned-compare
-/// range check `(x >= lo && x <= hi)` into Intel DOIT-safe branchless
-/// `[MOV dst, x; SUB dst, lo; CMP dst, hi - lo; SETBE dst]` (`hi >= lo`, fits signed 32-bit).
+/// Lowers Z3-proved single-unsigned-compare range check `(x >= lo && x <= hi)` into Intel DOIT-safe
+/// branchless `[MOV dst, x; SUB dst, lo; CMP dst, hi - lo; SETBE dst]` (`hi >= lo`, fits signed 32-bit).
 ///
 /// ## Params
 /// - [dst]: Destination GPR (`0..=15`).
@@ -411,6 +409,7 @@ x64_lower_doit_avg_floor(dst: int, a: int, b: int, tmp: int) -> [X64Inst] = [
   inst_rr(OP_ADD_RR, dst, tmp),
 ];
 
+/// Part C regression test: `OP_MOV_EAX_IMM32` rejects negative immediates and round-trips `[0, 2^32 - 1]`.
 test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
   neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
   min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, I32_MIN)) { #invalidInst -> true, _ -> false };

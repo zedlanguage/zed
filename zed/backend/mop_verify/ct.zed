@@ -134,32 +134,34 @@ local ct_successors(m: MOp, pc: int) -> [int] = if m.kind == MOP_BRANCH {
 /// Candidate [CtHints] (re-validated by [ct_check]; back edges are rejected there).
 ct_infer_hints(prog: [MOp], entry_secret: int) -> CtHints {
   n = prog.len;
-  st = loop pc {
-    initial .sec: [int] = [entry_secret];
-    initial .dit: [int] = [CT_DIT_OFF];
-    initial acc_sec: Map(int, int) = Map();
-    initial acc_dit: Map(int, int) = Map();
-    while pc < n;
-    cur_s = if pc == 0 { entry_secret } else { acc_sec.get(pc) else #notFound -> 0 };
-    cur_d = if pc == 0 { CT_DIT_OFF } else { acc_dit.get(pc) else #notFound -> CT_DIT_ON };
-    m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
-    post = ct_step(m, cur_s, cur_d);
-    dp = dit_post(m, cur_d);
-    succ = ct_successors(m, pc);
-    upd = loop k {
-      initial .ms = acc_sec;
-      initial .md = acc_dit;
-      while k < succ.len;
-      s = succ[k] else #outOfBounds -> -1;
-      ms' = ms.set(s, bitOr(ms.get(s) else #notFound -> 0, if post < 0 then 0 else post));
-      md' = md.set(s, bitAnd(md.get(s) else #notFound -> CT_DIT_ON, dp));
+  if n == 0 { CtHints(sec_in: [], dit_in: []) } else {
+    st = loop pc {
+      initial .sec: [int] = [entry_secret];
+      initial .dit: [int] = [CT_DIT_OFF];
+      initial acc_sec: Map(int, int) = Map();
+      initial acc_dit: Map(int, int) = Map();
+      while pc < n;
+      cur_s = if pc == 0 { entry_secret } else { acc_sec.get(pc) else #notFound -> 0 };
+      cur_d = if pc == 0 { CT_DIT_OFF } else { acc_dit.get(pc) else #notFound -> CT_DIT_ON };
+      m = prog[pc] else #outOfBounds -> mk_mop(MOP_GUARD, MOP_NO_REG, MOP_NO_REG, MOP_NO_REG, 0, 0);
+      post = ct_step(m, cur_s, cur_d);
+      dp = dit_post(m, cur_d);
+      succ = ct_successors(m, pc);
+      upd = loop k {
+        initial .ms = acc_sec;
+        initial .md = acc_dit;
+        while k < succ.len;
+        s = succ[k] else #outOfBounds -> -1;
+        ms' = ms.set(s, bitOr(ms.get(s) else #notFound -> 0, if post < 0 then 0 else post));
+        md' = md.set(s, bitAnd(md.get(s) else #notFound -> CT_DIT_ON, dp));
+      };
+      sec' = if pc == 0 then sec else sec.push(cur_s);
+      dit' = if pc == 0 then dit else dit.push(cur_d);
+      acc_sec' = upd.ms;
+      acc_dit' = upd.md;
     };
-    sec' = if pc == 0 then sec else sec.push(cur_s);
-    dit' = if pc == 0 then dit else dit.push(cur_d);
-    acc_sec' = upd.ms;
-    acc_dit' = upd.md;
-  };
-  CtHints(sec_in: st.sec, dit_in: st.dit)
+    CtHints(sec_in: st.sec, dit_in: st.dit)
+  }
 }
 
 /// Certifies 1-bit `#secret` PC/address independence of [prog] under untrusted [hints].
@@ -277,4 +279,12 @@ mop_run(prog: [MOp], regs0: [int], mem0: [int], fuel: int) -> RunOut {
     steps' = steps + 1;
   };
   RunOut(trace: st.trace, regs: st.regs, trapped: st.trapped)
+}
+
+/// Verifies `ct_infer_hints` emits 0-length hints for an empty program and `ct_check` fails closed.
+test_ct_infer_hints_empty_prog() -> bool {
+  empty: [MOp] = [];
+  h = ct_infer_hints(empty, 1);
+  fail_closed = match ct_check(empty, h, 1) { #hintError -> true, _ -> false };
+  h.sec_in.len == 0 && h.dit_in.len == 0 && fail_closed
 }

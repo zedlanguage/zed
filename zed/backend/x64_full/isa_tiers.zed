@@ -1,3 +1,10 @@
+//! Lemire real-hardware x86-64 microarchitecture feature bitmasks, ISA tier selection, decoupled `AVX512VL`
+//! vs 512-bit ZMM gating, independent `SHA` gating, and Intel DOIT constant-time instruction whitelist
+//! (`docs/FUTURE_TODO.md §2.1`, `design/05-04 §5b & §6.3`).
+//!
+//! Feature bit positions mirror `crates/zed-zir/src/intrinsics.rs::cpu_feat` 1-to-1 so host CPUID masks pass
+//! verbatim without translation. Pure module (`PortCaps = []`).
+
 import bytes_util.{
   OP_BMI_ANDN,
   OP_BMI_BLSI,
@@ -7,13 +14,6 @@ import bytes_util.{
   OP_BMI_RORX,
   OP_LEA_SIB,
 };
-
-//! Lemire real-hardware x86-64 microarchitecture feature bitmasks, ISA tier selection, decoupled `AVX512VL`
-//! vs 512-bit ZMM gating, independent `SHA` gating, and Intel DOIT constant-time instruction whitelist
-//! (`docs/FUTURE_TODO.md §2.1`, `design/05-04 §5b & §6.3`).
-//!
-//! Feature bit positions mirror `crates/zed-zir/src/intrinsics.rs::cpu_feat` 1-to-1 so host CPUID masks pass
-//! verbatim without translation. Pure module (`PortCaps = []`).
 
 import inst.{
   OP_ADDSD,
@@ -389,10 +389,18 @@ isa_o1_tier_doit_probe(n: int) -> int {
 /// - [masked]: `true` when the instruction is opmask-predicated (`aaa != 0`).
 ///
 /// ## Returns
-/// Required capability bitmask, or `-1` (unsatisfiable) for reserved `LL = 3` / out-of-range values.
+/// Required capability bitmask, or `-1` (unsatisfiable) for reserved `LL = 3` / out-of-range values. EVEX
+/// `LL` lane-width codes (`0` = 128-bit, `1` = 256-bit, `2` = 512-bit).
+local EVEX_LL_128 = 0;
+
+local EVEX_LL_256 = 1;
+
+local EVEX_LL_512 = 2;
+
 isa_evex_req_features(ll: int, masked: bool) -> int {
   vl = bitOr(FEAT_AVX512F, FEAT_AVX512VL);
-  base = if ll == 0 || ll == 1 then vl else if ll == 2 then TIER_V4_PLUS_MASK else -1;
+  base = if ll == EVEX_LL_128 || ll == EVEX_LL_256 then vl else if ll
+    == EVEX_LL_512 then TIER_V4_PLUS_MASK else -1;
   if masked && base >= 0 then bitOr(base, FEAT_AVX512F) else base
 }
 
