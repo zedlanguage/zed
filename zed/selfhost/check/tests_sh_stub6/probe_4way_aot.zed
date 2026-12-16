@@ -1,0 +1,48 @@
+//! Lightweight 4-way differential parity & stripped AOT ELF (`< 1 MB`) probe for Wave SH-STUB-6
+//! (`block_check.types`, `effects.dead_types`, `taint.lattice`, `taint.sinks`, `layout.facet_check`).
+
+import check.block_check.types.{block_table_branch_form_in, block_table_new, dot_assign_active};
+
+import check.effects.dead_types.{dead_branch_table_new, dead_is_branch_dead, dead_record_branch};
+
+import check.layout.facet_check.{check_no_runtime_layout_branch};
+
+import check.taint.lattice.{taint_lattice_format_set};
+
+import check.taint.lattice_a.{taint_lattice_standard, taint_set_clean, taint_set_untrusted};
+
+import check.taint.sinks_a.{taint_config_find_sink, taint_config_standard};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
+
+import syntax.ast.expr.{ExprBlock};
+
+/// Entry point returning `0` when all lightweight Wave SH-STUB-6 4-way checks pass.
+main() -> int {
+  ar0 = arena_set_syntax_mode(arena_new(), #dotAssign);
+  (ar1, blk_id) = arena_alloc_expr(ar0, #block(ExprBlock(stmts: [], tail: #none)), span_synthetic());
+  tbl0 = block_table_new();
+  tbl1 = tbl0 with { block_forms = tbl0.block_forms.set(blk_id, #empty) };
+  form_ok = match block_table_branch_form_in(tbl1, ar1, blk_id) { #empty -> true, _ -> false };
+  d1 = dead_record_branch(dead_branch_table_new(), blk_id, #ifConditionPruned, #none);
+  dead_ok = dead_is_branch_dead(d1, blk_id);
+  lat = taint_lattice_standard();
+  clean_s = taint_lattice_format_set(lat, taint_set_clean());
+  untr_s = taint_lattice_format_set(lat, taint_set_untrusted());
+  cfg = taint_config_standard();
+  sql_found = match taint_config_find_sink(cfg, "sqlQuery", false) { #none -> false, _ -> true };
+  ok_layout = match check_no_runtime_layout_branch(false, span_synthetic()) { #ok -> true, _ -> false };
+  bad_layout = match check_no_runtime_layout_branch(true, span_synthetic()) { #err(_) -> true, _ -> false };
+  if !dot_assign_active(ar1)
+    || !form_ok
+    || !dead_ok
+    || clean_s != "#clean"
+    || untr_s != "#untrusted"
+    || !sql_found
+    || !ok_layout
+    || !bad_layout { 1 } else { 0 }
+}

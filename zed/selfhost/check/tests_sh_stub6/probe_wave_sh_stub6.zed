@@ -1,0 +1,168 @@
+//! Pure-Zed 4-way differential parity & functional probe for Wave SH-STUB-6 (`block_check` staged entry
+//! points, `taint.lattice`, `taint.sinks`, `layout.facet_check`, `theories.chain_step`).
+
+import check.block_check.{
+  block_check_facade_smoke,
+  block_table_branch_form,
+  effect_table_to_block_summary,
+  finalize_staged_if_uniform,
+  finalize_staged_if_uniform_with_dead,
+  finalize_staged_unit_uniform_blocks,
+  seed_staged_empty_callables,
+};
+
+import check.block_check.types.{block_table_new};
+
+import check.effects.dead_types.{dead_branch_table_new, dead_is_branch_dead};
+
+import check.effects.types.{ExternalEffects, effect_table_new};
+
+import check.layout.facet_check.{check_no_runtime_layout_branch};
+
+import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
+
+import check.taint.lattice.{taint_lattice_format_set};
+
+import check.taint.lattice_a.{taint_lattice_standard, taint_set_clean, taint_set_untrusted};
+
+import check.taint.sinks_a.{taint_config_find_sink, taint_config_standard};
+
+import check.theories.chain_step.{verify_single_link};
+
+import check.theories.chain_step_law.{ChainStep};
+
+import check.theories.expr.{theory_int_lit};
+
+import intern.interner.{SymId, interner_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
+
+import syntax.ast.expr.{ExprBlock, ExprIf};
+
+/// Verifies `block_check` staged entry points, dead-branch recording, and effect summary projection.
+local probe_block_check_staged() -> int {
+  sm = block_check_facade_smoke();
+  if !sm.dot_active || !sm.empty_form || sm.dead_diags != 1 || sm.code_count != 6 { 1 } else {
+    ar0 = arena_set_syntax_mode(arena_new(), #dotAssign);
+    (ar1, cond_id) = arena_alloc_expr(ar0, #bool(true), span_synthetic());
+    (ar2, then_id) = arena_alloc_expr(ar1, #int(SymId(raw: 1)), span_synthetic());
+    (ar3, else_id) = arena_alloc_expr(ar2, #block(ExprBlock(stmts: [], tail: #none)), span_synthetic());
+    (ar4, if_id) = arena_alloc_expr(
+      ar3,
+      #if(ExprIf(cond: cond_id, then_branch: then_id, else_branch: else_id)),
+      span_synthetic(),
+    );
+    (ar5, wrap_id) = arena_alloc_expr(ar4, #block(ExprBlock(stmts: [], tail: if_id)), span_synthetic());
+    inputs = CheckInputs(ast: ar5, resolved: resolved_view_empty(), interner: interner_new(), source: #none);
+    tbl0 = seed_staged_empty_callables(block_table_new(), inputs, []);
+    unrecorded_is_bare = match block_table_branch_form(tbl0, then_id) { #bareExpr -> true, _ -> false };
+    (_e1, tbl1, d1) = finalize_staged_if_uniform_with_dead(
+      check_env_new(),
+      tbl0,
+      dead_branch_table_new(),
+      inputs,
+      if_id,
+      then_id,
+      else_id,
+      [wrap_id],
+      true,
+    );
+    else_pruned = dead_is_branch_dead(d1, else_id) && !dead_is_branch_dead(d1, then_id);
+    (_e2, _tbl2, d2) = finalize_staged_if_uniform_with_dead(
+      check_env_new(),
+      tbl0,
+      dead_branch_table_new(),
+      inputs,
+      if_id,
+      then_id,
+      else_id,
+      [wrap_id],
+      false,
+    );
+    then_pruned = dead_is_branch_dead(d2, then_id) && !dead_is_branch_dead(d2, else_id);
+    (_e3, _tbl3) = finalize_staged_if_uniform(
+      check_env_new(),
+      tbl0,
+      inputs,
+      if_id,
+      then_id,
+      else_id,
+      [wrap_id],
+      #none,
+    );
+    wrap_propagated = match block_table_branch_form(tbl1, wrap_id) { #bareExpr -> true, _ -> false };
+    et0 = effect_table_new();
+    et1 = et0 with {
+      expr_effects = et0.expr_effects.set(
+        then_id,
+        ExternalEffects(reads_external: true, writes_external: true),
+      ),
+      dead_branches = d1,
+    };
+    bsum = effect_table_to_block_summary(et1);
+    proj_ok = bsum.expr_reads.contains(then_id)
+      && bsum.expr_writes.contains(then_id)
+      && bsum.dead_branches.contains(else_id);
+    (_e4, _t4) = finalize_staged_unit_uniform_blocks(check_env_new(), tbl1, et1, inputs, []);
+    if !unrecorded_is_bare || !else_pruned || !then_pruned || !wrap_propagated || !proj_ok { 2 } else { 0 }
+  }
+}
+
+/// Verifies `taint.lattice`, `taint.sinks`, `layout.facet_check`, and `theories.chain_step`.
+local probe_taint_layout_theories() -> int {
+  lat = taint_lattice_standard();
+  clean_s = taint_lattice_format_set(lat, taint_set_clean());
+  untr_s = taint_lattice_format_set(lat, taint_set_untrusted());
+  cfg = taint_config_standard();
+  sql_found = match taint_config_find_sink(cfg, "sqlQuery", false) { #none -> false, _ -> true };
+  ok_layout = match check_no_runtime_layout_branch(false, span_synthetic()) { #ok -> true, _ -> false };
+  bad_layout = match check_no_runtime_layout_branch(true, span_synthetic()) { #err(_) -> true, _ -> false };
+  step = ChainStep(relation: #eq, justification: #reflexivity, span: span_synthetic());
+  t_ok = match verify_single_link(
+    0,
+    step,
+    theory_int_lit(7),
+    theory_int_lit(7),
+    Map(),
+    Map(),
+    false,
+    interner_new(),
+    Map(),
+    [],
+  ) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  };
+  t_bad = match verify_single_link(
+    0,
+    step,
+    theory_int_lit(7),
+    theory_int_lit(8),
+    Map(),
+    Map(),
+    false,
+    interner_new(),
+    Map(),
+    [],
+  ) {
+    #ok(_) -> false,
+    #err(_) -> true,
+  };
+  if clean_s != "#clean"
+    || untr_s != "#untrusted"
+    || !sql_found
+    || !ok_layout
+    || !bad_layout
+    || !t_ok
+    || !t_bad { 3 } else { 0 }
+}
+
+/// Entry point returning `0` when all Wave SH-STUB-6 probes pass.
+main() -> int {
+  r1 = probe_block_check_staged();
+  if r1 != 0 { r1 } else { probe_taint_layout_theories() }
+}

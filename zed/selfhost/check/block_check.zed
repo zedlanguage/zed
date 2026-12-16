@@ -35,19 +35,122 @@ import check.block_check.types.{
 
 import check.block_check.unused_val.{check_unit_unused_values};
 
+import check.effects.dead_types.{DeadBranchTable, dead_branch_table_new, dead_record_branch};
+
+import check.effects.types.{EffectTable, effect_table_new};
+
 import check.s3_core.env.{CheckEnv, CheckInputs, check_env_new, resolved_view_empty};
 
 import intern.interner.{interner_new};
 
 import span.types.{span_synthetic};
 
-import syntax.ast.{arena_alloc_expr, arena_new};
+import syntax.ast.{AstArena, arena_alloc_expr, arena_expr, arena_new};
 
 import syntax.ast.dot_assign_arena.{arena_set_syntax_mode};
 
 import syntax.ast.expr.{ExprBlock};
 
-import syntax.ast.ids.{ExprId};
+import syntax.ast.ids.{DeclId, ExprId};
+
+/// Returns the branch-classification [BlockForm] of [expr] without AST unwrapping, defaulting to `#bareExpr`
+/// when [expr] is not recorded in `tbl.block_forms`.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [expr]: Expression handle.
+///
+/// ## Returns
+/// Recorded [BlockForm] or `#bareExpr`.
+block_table_branch_form(tbl: BlockTable, expr: ExprId) -> BlockForm = match tbl.block_forms.get(expr) {
+  #notFound -> #bareExpr,
+  form -> form,
+};
+
+/// Pre-registers Form 0 (effect-only) callables during staged header seeding.
+///
+/// ## Params
+/// - [tbl]: Active `BlockTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [top_decls]: Top-level unit declarations.
+///
+/// ## Returns
+/// Updated [BlockTable] with Form 0 callables pre-collected.
+seed_staged_empty_callables(
+  tbl: BlockTable,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> BlockTable = precollect_empty_callables(tbl, inputs.ast, top_decls, inputs.resolved, inputs.interner);
+
+/// Records any statically pruned `if` branch root into [dead] before branch validation.
+local record_pruned_if_branch(
+  dead: DeadBranchTable,
+  ast: AstArena,
+  if_expr: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  pruned: bool | #none,
+) -> DeadBranchTable {
+  cond: ExprId | #none = match arena_expr(ast, if_expr) { #if(ie) -> ie.cond, _ -> #none };
+  match pruned {
+    false -> dead_record_branch(dead, then_branch, #ifConditionPruned, cond),
+    true -> match else_branch { #none -> dead, eb -> dead_record_branch(dead, eb, #ifConditionPruned, cond) },
+    #none -> dead,
+  }
+}
+
+/// Validates uniform four-form branch rules on a DAG-split `#if` join node, records any statically pruned
+/// branch into [dead], and propagates its classified `BlockForm` and diverging status onto every enclosing
+/// trivial wrapper block.
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [dead]: Active `DeadBranchTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [if_expr]: `if` expression handle.
+/// - [then_branch]: `then` branch expression handle.
+/// - [else_branch]: Optional `else` branch expression handle.
+/// - [wrapper_blocks]: Enclosing trivial wrapper block handles.
+/// - [pruned]: `#none` if both reachable, `true` if `else` pruned, `false` if `then` pruned.
+///
+/// ## Returns
+/// Triple `(updated_env, updated_tbl, updated_dead)`.
+finalize_staged_if_uniform_with_dead(
+  env: CheckEnv,
+  tbl: BlockTable,
+  dead: DeadBranchTable,
+  inputs: CheckInputs,
+  if_expr: ExprId,
+  then_branch: ExprId,
+  else_branch: ExprId | #none,
+  wrapper_blocks: [ExprId],
+  pruned: bool | #none,
+) -> (CheckEnv, BlockTable, DeadBranchTable) {
+  d1 = record_pruned_if_branch(dead, inputs.ast, if_expr, then_branch, else_branch, pruned);
+  then_unreach = match pruned { false -> true, _ -> false };
+  else_unreach = match pruned { true -> true, _ -> false };
+  (e1, t1) = check_if_uniform_branches(
+    env,
+    tbl,
+    inputs,
+    if_expr,
+    then_branch,
+    else_branch,
+    then_unreach,
+    else_unreach,
+  );
+  form = block_table_branch_form_in(t1, inputs.ast, if_expr);
+  is_div = t1.diverging_exprs.contains(if_expr);
+  t2 = loop i {
+    initial .t = t1;
+    while i < wrapper_blocks.len;
+    blk = wrapper_blocks[i] else #outOfBounds -> -1;
+    t_a = t with { block_forms = t.block_forms.set(blk, form) };
+    t' = if is_div then t_a with { diverging_exprs = t_a.diverging_exprs.insert(blk) } else t_a;
+  }.t;
+  (e1, t2, d1)
+}
 
 /// Validates uniform four-form branch rules on a DAG-split `#if` join node and propagates its classified
 /// `BlockForm` and diverging status onto every enclosing trivial wrapper block.
@@ -74,28 +177,78 @@ finalize_staged_if_uniform(
   wrapper_blocks: [ExprId],
   pruned: bool | #none,
 ) -> (CheckEnv, BlockTable) {
-  then_unreach = match pruned { false -> true, _ -> false };
-  else_unreach = match pruned { true -> true, _ -> false };
-  (e1, t1) = check_if_uniform_branches(
+  (e1, t1, _d1) = finalize_staged_if_uniform_with_dead(
     env,
     tbl,
+    dead_branch_table_new(),
     inputs,
     if_expr,
     then_branch,
     else_branch,
-    then_unreach,
-    else_unreach,
+    wrapper_blocks,
+    pruned,
   );
-  form = block_table_branch_form_in(t1, inputs.ast, if_expr);
-  is_div = t1.diverging_exprs.contains(if_expr);
-  t2 = loop i {
-    initial .t = t1;
-    while i < wrapper_blocks.len;
-    blk = wrapper_blocks[i] else #outOfBounds -> -1;
-    t_a = t with { block_forms = t.block_forms.set(blk, form) };
-    t' = if is_div then t_a with { diverging_exprs = t_a.diverging_exprs.insert(blk) } else t_a;
-  }.t;
-  (e1, t2)
+  (e1, t1)
+}
+
+/// Projects an inferred `EffectTable` into the [BlockEffectSummary] consumed by post-effect Form 0 checks.
+///
+/// ## Params
+/// - [effects]: Inferred unit `EffectTable`.
+///
+/// ## Returns
+/// Projected [BlockEffectSummary].
+effect_table_to_block_summary(effects: EffectTable) -> BlockEffectSummary {
+  keys = effects.expr_effects.keys();
+  rw = loop i {
+    initial .rs: Set(int) = Set();
+    initial .ws: Set(int) = Set();
+    while i < keys.len;
+    eid = keys[i] else #outOfBounds -> -1;
+    (rs', ws') = match effects.expr_effects.get(eid) {
+      #notFound -> (rs, ws),
+      eff -> (
+        if eff.reads_external then rs.insert(eid) else rs,
+        if eff.writes_external then ws.insert(eid) else ws,
+      ),
+    };
+  };
+  dkeys = effects.dead_branches.entries.keys();
+  dead_all = loop i {
+    initial .ds = effects.dead_branches.dead_subtrees;
+    while i < dkeys.len;
+    eid = dkeys[i] else #outOfBounds -> -1;
+    ds' = ds.insert(eid);
+  }.ds;
+  BlockEffectSummary(
+    expr_reads: rw.rs,
+    expr_writes: rw.ws,
+    pruned_effectful: effects.dead_branches.pruned_effectful_exprs,
+    dead_branches: dead_all,
+  )
+}
+
+/// Runs post-effect Form 0 validation (`E_DEAD_EFFECTLESS_BLOCK`, `E_EMPTY_BLOCK_VALUE`, `main()` exit-0) for
+/// staged compilation passes using the inferred unit [effects].
+///
+/// ## Params
+/// - [env]: Active `CheckEnv`.
+/// - [tbl]: Active `BlockTable`.
+/// - [effects]: Inferred unit `EffectTable`.
+/// - [inputs]: Unit `CheckInputs`.
+/// - [top_decls]: Top-level unit declarations.
+///
+/// ## Returns
+/// Pair `(updated_env, updated_tbl)`.
+finalize_staged_unit_uniform_blocks(
+  env: CheckEnv,
+  tbl: BlockTable,
+  effects: EffectTable,
+  inputs: CheckInputs,
+  top_decls: [DeclId],
+) -> (CheckEnv, BlockTable) {
+  eff = effect_table_to_block_summary(effects);
+  verify_unit_uniform_blocks(env, tbl, eff, inputs, top_decls)
 }
 
 /// Smoke summary proving every submodule of `check.block_check` links and executes cleanly.
@@ -116,11 +269,11 @@ block_check_facade_smoke() -> BlockCheckFacadeSummary {
   (ar1, blk_id) = arena_alloc_expr(ar0, #block(ExprBlock(stmts: [], tail: #none)), span_synthetic());
   inputs = CheckInputs(ast: ar1, resolved: resolved_view_empty(), interner: interner_new(), source: #none);
   env0 = check_env_new();
-  tbl0 = precollect_empty_callables(block_table_new(), ar1, [], inputs.resolved, inputs.interner);
+  tbl0 = seed_staged_empty_callables(block_table_new(), inputs, []);
   out = finish_uniform_block(env0, tbl0, inputs, blk_id, false, #none);
-  empty_form = match out.tbl.block_forms.get(blk_id) { #empty -> true, _ -> false };
+  empty_form = match block_table_branch_form(out.tbl, blk_id) { #empty -> true, _ -> false };
+  (env1, tbl1) = finalize_staged_unit_uniform_blocks(out.env, out.tbl, effect_table_new(), inputs, []);
   eff: BlockEffectSummary = block_effect_summary_empty();
-  (env1, tbl1) = verify_unit_uniform_blocks(out.env, out.tbl, eff, inputs, []);
   env2 = check_unit_unused_values(env1, tbl1, eff, inputs, []);
   (_env3, _tbl3) = check_match_uniform_branches(env2, tbl1, inputs, blk_id, []);
   (_tbl4, _ft) = finish_for_uniform(_tbl3, blk_id, blk_id, env2.arena.unit, env2.arena.unit);
