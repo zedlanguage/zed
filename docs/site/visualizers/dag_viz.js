@@ -286,11 +286,14 @@ export function renderReactiveDagSvg(dagViz) {
   const padX = 16;
   const padY = 40;
   const nodeParts = [];
+  let maxCol = dagViz?.history ? 0 : 4;
 
   for (let i = 0; i < count; i += 1) {
     const nd = rawNodes[i];
     const stratum = clamp(nd.stratum ?? 0, 0, 4);
-    const column = nd.column ?? stratum;
+    const column = Math.max(0, Math.trunc(Number.isFinite(nd.column) ? nd.column : stratum));
+    while (colRows.length <= column) colRows.push(0);
+    if (column > maxCol) maxCol = column;
     const row = colRows[column];
     colRows[column] = row + 1;
     const x = padX + column * (colW + colGap);
@@ -316,8 +319,9 @@ export function renderReactiveDagSvg(dagViz) {
   }
 
   let maxRows = 1;
-  for (let c = 0; c < 5; c += 1) if (colRows[c] > maxRows) maxRows = colRows[c];
-  const width = padX * 2 + (dagViz.history ? Math.max(...rawNodes.map(n => n.column)) + 1 : 5) * (colW + colGap) - colGap;
+  for (let c = 0; c < colRows.length; c += 1) if (colRows[c] > maxRows) maxRows = colRows[c];
+  const colCount = Math.max(1, maxCol + 1);
+  const width = padX * 2 + colCount * (colW + colGap) - colGap;
   const height = padY + maxRows * (boxH + rowGap) + 28;
   const s = dagViz?.summary ?? {};
   const banner = `Live dependency graph · Update #${s.waveIndex ?? 0}`;

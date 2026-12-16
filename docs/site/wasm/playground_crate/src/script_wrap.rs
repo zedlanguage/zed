@@ -107,9 +107,9 @@ fn has_explicit_main(
                 return true;
             }
             Some(Decl::Bind { targets, .. })
-                if targets.iter().any(|t| {
-                    matches!(*t, BindTarget::Name(s) if interner.resolve_or_empty(s) == "main")
-                }) =>
+                if targets.iter().any(
+                    |t| matches!(*t, BindTarget::Name(s) if interner.resolve_or_empty(s) == "main"),
+                ) =>
             {
                 return true;
             }

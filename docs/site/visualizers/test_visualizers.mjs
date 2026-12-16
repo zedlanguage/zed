@@ -24,6 +24,7 @@ import {
   renderTensorLayoutSvg,
   renderTypeLatticeSvg,
   renderUnitsSvg,
+  renderWaveHistory,
   tensorOffset,
 } from './data_viz.js';
 
@@ -315,6 +316,27 @@ function testDagVisualizers() {
   assert.equal((rdag.match(/<line /g) || []).length, 2);
   assert.ok(rdag.includes('&lt;b&gt;') && !rdag.includes('><b><'));
   assert.ok(rdag.includes('data-eval-status="cutoff_hit"'));
+
+  // Regression: multi-column DAGs (column >= 5) and empty history DAGs must never emit NaN or -Infinity.
+  const wideDag = renderReactiveDagSvg({
+    nodes: [
+      { id: 0, name: 'x', stratum: 0, column: 7, value: 42, action: 'FoldStatic', evalStatus: 'evaluated' },
+    ],
+    edges: [],
+    history: [42],
+    summary: { profile: '#playground', waveIndex: 1 },
+  });
+  assertValidSvg(wideDag, 'reactive_dag');
+  assert.ok(!wideDag.includes('Infinity'));
+
+  const emptyHistDag = renderReactiveDagSvg({
+    nodes: [],
+    edges: [],
+    history: [1],
+    summary: { profile: '#playground', waveIndex: 0 },
+  });
+  assertValidSvg(emptyHistDag, 'reactive_dag');
+  assert.ok(!emptyHistDag.includes('Infinity'));
 }
 
 function testDataVisualizers() {
@@ -373,6 +395,12 @@ function testDataVisualizers() {
   assert.ok(uErr.includes('data-status="error"'));
   assert.ok(uVel.includes('data-status="valid"') && uVel.includes('L^1 T^-1'));
   assert.ok(uKe.includes('data-status="valid"') && uKe.includes('L^2 M^1 T^-2'));
+
+  // Regression: renderWaveHistory must skip non-numeric values and return '' when none are finite.
+  assert.equal(renderWaveHistory(['#ok', '{ a: 1 }', undefined]), '');
+  const mixedHist = renderWaveHistory([1, '#err', 3]);
+  assertValidSvg(mixedHist, 'wave_history');
+  assert.equal((mixedHist.match(/<circle /g) || []).length, 2);
 }
 
 testCurriculumAndStaticAssets();

@@ -293,7 +293,8 @@ export function renderUnitsSvg({ scenario = 'affine_ok' } = {}) {
 // Keep coordinates relative to the observed result range, including constant series.
 export function renderWaveHistory(history) {
   if (!history?.length) return '';
-  const values = history.map(sample => Number(sample));
+  const values = history.map((sample) => Number(sample)).filter((v) => Number.isFinite(v));
+  if (values.length === 0) return '';
   const low = Math.min(...values), high = Math.max(...values);
   const circles = values.map((value, i) => {
     const x = 10 + 280 * i / Math.max(1, values.length - 1);
