@@ -41,7 +41,7 @@
   ],
   "main": "./src/extension.js",
   "scripts": {
-    "test": "node test/smoke.test.js",
+    "test": "node test/smoke.test.js && node test/audit_regressions.test.js",
     "package": "vsce package --no-dependencies"
   },
   "contributes": {

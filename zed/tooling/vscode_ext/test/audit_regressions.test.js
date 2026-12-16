@@ -162,6 +162,48 @@ function createFakeProc() {
   ext.deactivate();
   assert.ok(diagCleared >= 1, "deactivate must clear diagnostic collection");
 
+  // 7. Pull diagnostics (textDocument/diagnostic) compatibility + push-only fallback (-32601)
+  const { pullDocumentDiagnostics } = require("../src/lspProviders");
+  const pulled = [];
+  const pullDiagCol = { set: (u, ds) => pulled.push({ u, ds }) };
+  const fakePullClient = {
+    async initialize() { return {}; },
+    ensureOpen() {},
+    async request(method, params) {
+      assert.strictEqual(method, "textDocument/diagnostic");
+      return {
+        kind: "full",
+        items: [{
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } },
+          severity: 1,
+          code: "E_TYPE_MISMATCH",
+          message: "pull diagnostic test",
+        }],
+      };
+    },
+  };
+  await pullDocumentDiagnostics(
+    mockVscode,
+    pullDiagCol,
+    fakePullClient,
+    { uri: { toString: () => "file:///ws-a/pull.zed" }, getText: () => "main() = 1;" }
+  );
+  assert.strictEqual(pulled.length, 1);
+  assert.strictEqual(pulled[0].ds[0].code, "E_TYPE_MISMATCH");
+
+  const fakePushOnlyClient = {
+    async initialize() { return {}; },
+    ensureOpen() {},
+    async request() { throw new Error("LSP error -32601: method not found"); },
+  };
+  const fallbackRes = await pullDocumentDiagnostics(
+    mockVscode,
+    pullDiagCol,
+    fakePushOnlyClient,
+    { uri: { toString: () => "file:///ws-a/push.zed" }, getText: () => "main() = 1;" }
+  );
+  assert.strictEqual(fallbackRes, null);
+
   console.log("audit_regressions.test.js: PASS");
 })().catch((err) => {
   console.error(err);

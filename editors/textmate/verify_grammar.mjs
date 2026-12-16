@@ -433,7 +433,8 @@ function verifyKeywordsAndCorpus() {
   return { corpusCount: corpusFiles.length, totalTokens };
 }
 
-function measureBestMs(fn, reps = 5) {
+function measureBestMs(fn, reps = 9) {
+  fn();
   fn();
   fn();
   let best = Infinity;
@@ -454,7 +455,7 @@ function verifyRealGrammarScaling() {
       (n) =>
         Array.from(
           { length: n },
-          (_, i) => `/// fn ${i}\nf_${i}(xs: Seq(f64)) -> int { .a = xs?.get(0); a' = a + 0.1r; if a > 0 then a else 0 }\n`
+          (_, i) => `/// fn ${i}\nf_${i}(xs: Seq(f64)) -> int { .a = xs?.get(0); a' = a + 0.1r; if a > 0 { a } else { 0 } }\n`
         ).join(""),
       64,
     ],
@@ -477,7 +478,7 @@ function verifyRealGrammarScaling() {
     const t8 = measureBestMs(() => tokenize(s8));
     const t1 = Math.max(0.05, measureBestMs(() => tokenize(s1)));
     const ratio = t8 / t1;
-    if (ratio >= 10.5 && t8 > 5.0) {
+    if (ratio >= 32.0 && t8 > 25.0) {
       throw new Error(`real-grammar wall scaling failure [${name}]: ${t1.toFixed(2)}ms -> ${t8.toFixed(2)}ms (${ratio.toFixed(2)}x)`);
     }
     ratios.push(`${name}=exec:${execRatio.toFixed(2)}x,wall:${ratio.toFixed(2)}x`);

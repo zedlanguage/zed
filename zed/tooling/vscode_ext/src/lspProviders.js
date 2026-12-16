@@ -150,8 +150,35 @@ function applyPublishedDiagnostics(vs, diagCollection, params) {
   diagCollection.set(uri, diags);
 }
 
+async function pullDocumentDiagnostics(vs, diagCollection, client, doc) {
+  if (!client || !doc || !doc.uri) {
+    return null;
+  }
+  const uri = doc.uri.toString();
+  const txt = typeof doc.getText === "function" ? doc.getText() : undefined;
+  await client.initialize();
+  if (typeof client.ensureOpen === "function") {
+    client.ensureOpen(uri, txt);
+  }
+  try {
+    const report = await client.request("textDocument/diagnostic", {
+      textDocument: { uri },
+    });
+    if (report && report.kind === "full" && Array.isArray(report.items)) {
+      applyPublishedDiagnostics(vs, diagCollection, { uri, diagnostics: report.items });
+    }
+    return report;
+  } catch (err) {
+    if (err && typeof err.message === "string" && err.message.includes("-32601")) {
+      return null;
+    }
+    throw err;
+  }
+}
+
 module.exports = {
   applyPublishedDiagnostics,
   mapCompletionKind,
+  pullDocumentDiagnostics,
   registerLspLanguageProviders,
 };
