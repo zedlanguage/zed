@@ -55,6 +55,9 @@ import verify.termination_zir_theta_types.{
 
 import verify.termination_zir_theta_branches.{GammaOutEntry, expand_theta_gamma};
 
+/// Visit and worklist cap for bounded theta continuation extraction.
+local THETA_WORKLIST_CAP = 256;
+
 /// Optional [GammaOutEntry] wrapper avoiding bare `#none` mixed with heap values.
 ///
 /// ## Fields
@@ -360,7 +363,7 @@ extract_theta_info(module: ZirModule, body: int) -> ZirThetaInfo {
       frame = work[work.len - 1] else #outOfBounds -> def_f;
       rest_work = pop_theta_frame(work);
       next_vis = visited + 1;
-      if next_vis > 256 || cont_paths.len + rest_work.len >= 256 {
+      if next_vis > THETA_WORKLIST_CAP || cont_paths.len + rest_work.len >= THETA_WORKLIST_CAP {
         path_overflow' = true;
         stopped' = true;
         visited' = next_vis;

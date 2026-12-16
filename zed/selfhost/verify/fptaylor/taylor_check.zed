@@ -61,6 +61,9 @@ import num.rat.{Rat, rat_is_negative, rat_is_positive, rat_zero};
 
 import verify.codec_int.{rat_cmp_int, safe_shl};
 
+/// Maximum unsigned 16-bit integer value.
+local U16_MAX = 0xFFFF;
+
 /// Verified symbolic Taylor error-bound report for one `FpTaylorDag`.
 ///
 /// Mirrors `crates/zed-verify/src/fptaylor/taylor.rs::FpTaylorReport` 1-to-1.
@@ -230,7 +233,7 @@ local check_single_node_range(
           if rat_cmp_int(pert.lo, rng.lo) < 0 || rat_cmp_int(pert.hi, rng.hi) > 0 {
             req_m = match required_int_bits(pert, fmt.frac_bits, fmt.signed) {
               #some(m) -> m,
-              #none -> 65535,
+              #none -> U16_MAX,
             };
             #err(
               #fixedOverflow(

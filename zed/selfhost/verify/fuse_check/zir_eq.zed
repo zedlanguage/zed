@@ -101,14 +101,20 @@ zir_else_arms_or_empty(m: ZirModule, span: IdSpan) -> [ElseArm] = match zir_else
 /// `true` iff `I64_MIN <= n <= I64_MAX`.
 int_fits_i64(n: int) -> bool = n >= I64_MIN && n <= I64_MAX;
 
+/// IEEE-754 binary64 bit pattern for `+1.0`.
+local F64_ONE_BITS = 0x3FF0_0000_0000_0000;
+
+/// IEEE-754 binary32 bit pattern for `+1.0`.
+local F32_ONE_BITS = 0x3F80_0000;
+
 /// Returns `true` iff [x] is canonical `+1.0f64` (`0x3ff0_0000_0000_0000`).
 ///
 /// ## Params
 /// - [x]: Canonical binary64 value.
 ///
 /// ## Returns
-/// `true` iff `canon_f64_to_bits(x) == 4607182418800017408`.
-canon_f64_is_one(x: CanonF64) -> bool = canon_f64_to_bits(x) == 4607182418800017408;
+/// `true` iff `canon_f64_to_bits(x) == F64_ONE_BITS`.
+canon_f64_is_one(x: CanonF64) -> bool = canon_f64_to_bits(x) == F64_ONE_BITS;
 
 /// Returns `true` iff [x] is canonical `+1.0f32` (`0x3f80_0000`).
 ///
@@ -116,8 +122,8 @@ canon_f64_is_one(x: CanonF64) -> bool = canon_f64_to_bits(x) == 4607182418800017
 /// - [x]: Canonical binary32 value.
 ///
 /// ## Returns
-/// `true` iff `canon_f32_to_bits(x) == 1065353216`.
-canon_f32_is_one(x: CanonF32) -> bool = canon_f32_to_bits(x) == 1065353216;
+/// `true` iff `canon_f32_to_bits(x) == F32_ONE_BITS`.
+canon_f32_is_one(x: CanonF32) -> bool = canon_f32_to_bits(x) == F32_ONE_BITS;
 
 /// Tests exact equality of two `OptInt` interval endpoints.
 ///

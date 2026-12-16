@@ -48,6 +48,12 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ops.{PrimOp};
 
+/// Packed `PrefixScan` fast-op field bit shift (`bits 5..=9`).
+local SCAN_FAST_OP_SHIFT = 5;
+
+/// Packed `PrefixScan` fast-op field mask (5 bits).
+local SCAN_FAST_OP_MASK = 0x1F;
+
 /// Extracts an exact `i64` constant from [vid], delegating to `guards_core.const_i64`.
 ///
 /// ## Params
@@ -271,7 +277,7 @@ classify_scan_monoid(m: ZirModule, idx: ReplayIndex, step_fn: int, flags: int, o
   | #none = match carrier_of(out_ty) {
   #none -> #none,
   #some(out_carrier) -> {
-    tag = bitAnd(shr(flags, 5), 31);
+    tag = bitAnd(shr(flags, SCAN_FAST_OP_SHIFT), SCAN_FAST_OP_MASK);
     resolved: #some((MonoidKind, Carrier)) | #none = if tag == 1 { #some((#add, #int)) } else if tag == 2 {
       #some((#mul, #int))
     } else if tag == 5 { #some((#bitAnd, #int)) } else if tag == 6 { #some((#bitOr, #int)) } else if tag

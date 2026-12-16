@@ -34,6 +34,9 @@ import verify.codec_int.{
   safe_shl,
 };
 
+/// Maximum unsigned 16-bit integer value.
+local U16_MAX = 0xFFFF;
+
 /// Maximum exact numerator bit-length before outward dyadic tightening fires (`64`).
 ///
 /// ## Returns
@@ -88,7 +91,7 @@ local round_down_dyadic(r: Rat) -> Rat {
   // Choose target exponent `exp` so `|r| * 2^-exp ~ 2^(TIGHTEN_PREC_BITS - 1)`.
   exp = mag_exp - tighten_prec_bits();
   if exp >= 0 {
-    shift = if exp > 65535 then 65535 else exp;
+    shift = if exp > U16_MAX then U16_MAX else exp;
     scale = safe_shl(1, shift);
     scaled_den = rd * scale;
     q = int_div_floor(rn, scaled_den) else #divByZero -> 0;

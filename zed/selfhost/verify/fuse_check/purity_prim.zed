@@ -30,6 +30,21 @@ import zir.facts.{edge_fact_unknown};
 
 import zir.ir.{ZirModule};
 
+/// Packed `Join3` 2-bit policy field mask.
+local JOIN3_POLICY_MASK = 0x3;
+
+/// Packed `Join3` both-policy bit shift (`bits 2..=3`).
+local JOIN3_BP_SHIFT = 2;
+
+/// Packed `Join3` right-policy bit shift (`bits 4..=5`).
+local JOIN3_RP_SHIFT = 4;
+
+/// Packed `Join3` policy code representing `#fail`.
+local JOIN3_POLICY_FAIL = 2;
+
+/// Packed `Join3` bit indicating attached failure handlers (`1 << 10`).
+local JOIN3_HAS_HANDLERS_BIT = 0x0400;
+
 import zir.ir_ops.{PrimOp};
 
 /// Returns `true` iff every region ID in [rids] has `table[r] == true`.
@@ -244,10 +259,13 @@ local prim_pure_total(
     #join3 -> if ins.len >= 3 {
       match const_i64_val_core(m, core, get_int(ins, 2, -1)) {
         #some(raw) -> {
-          lp = bitAnd(raw, 3);
-          bp = bitAnd(shr(raw, 2), 3);
-          rp = bitAnd(shr(raw, 4), 3);
-          lp != 2 && bp != 2 && rp != 2 && bitAnd(raw, 1024) == 0
+          lp = bitAnd(raw, JOIN3_POLICY_MASK);
+          bp = bitAnd(shr(raw, JOIN3_BP_SHIFT), JOIN3_POLICY_MASK);
+          rp = bitAnd(shr(raw, JOIN3_RP_SHIFT), JOIN3_POLICY_MASK);
+          lp != JOIN3_POLICY_FAIL
+            && bp != JOIN3_POLICY_FAIL
+            && rp != JOIN3_POLICY_FAIL
+            && bitAnd(raw, JOIN3_HAS_HANDLERS_BIT) == 0
         },
         #none -> false,
       }

@@ -28,6 +28,27 @@ import zir.facts.{ZirType, edge_fact_unknown};
 
 import zir.ir.{ZirModule};
 
+/// Packed `PrefixScan` direction field mask (bits `0..=1`).
+local PREFIX_SCAN_DIR_MASK = 0x3;
+
+/// Packed `PrefixScan` strategy field bit shift (`bits 2..=3`).
+local PREFIX_SCAN_STRATEGY_SHIFT = 2;
+
+/// Packed `PrefixScan` strategy field mask (2 bits).
+local PREFIX_SCAN_STRATEGY_MASK = 0x3;
+
+/// Packed `PrefixScan` bit indicating an explicit initial value (`1 << 4`).
+local PREFIX_SCAN_HAS_INIT_BIT = 0x10;
+
+/// Packed `PrefixScan` fast-op field bit shift (`bits 5..=9`).
+local PREFIX_SCAN_FAST_OP_SHIFT = 5;
+
+/// Packed `PrefixScan` fast-op field mask (5 bits).
+local PREFIX_SCAN_FAST_OP_MASK = 0x1F;
+
+/// Packed `PrefixScan` bit permitting atom accumulators (`1 << 10`).
+local PREFIX_SCAN_ALLOW_ATOM_ACC_BIT = 0x0400;
+
 import zir.ir_ops.{ConstVal, PrimOp};
 
 import zir.remap.{NodeRemapInfo, zir_cert_is_affine};
@@ -165,11 +186,11 @@ check_prefix_scan_sound(
     match const_i64_val(m, idx, get_int(ins, 1, -1)) {
       #none -> #err(#unsoundPrefixScan(scan_nid, "PrefixScan flags must be a constant Int")),
       #some(flags) -> {
-        dir = bitAnd(flags, 3);
-        strategy = bitAnd(shr(flags, 2), 3);
-        has_init = bitAnd(flags, 16) != 0;
-        fast_op = bitAnd(shr(flags, 5), 31);
-        allow_atom_acc = bitAnd(flags, 1024) != 0;
+        dir = bitAnd(flags, PREFIX_SCAN_DIR_MASK);
+        strategy = bitAnd(shr(flags, PREFIX_SCAN_STRATEGY_SHIFT), PREFIX_SCAN_STRATEGY_MASK);
+        has_init = bitAnd(flags, PREFIX_SCAN_HAS_INIT_BIT) != 0;
+        fast_op = bitAnd(shr(flags, PREFIX_SCAN_FAST_OP_SHIFT), PREFIX_SCAN_FAST_OP_MASK);
+        allow_atom_acc = bitAnd(flags, PREFIX_SCAN_ALLOW_ATOM_ACC_BIT) != 0;
         if dir > 1 || strategy > 2 || !has_init || fast_op != 0 || allow_atom_acc {
           #err(
             #unsoundPrefixScan(

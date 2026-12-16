@@ -18,11 +18,17 @@ import zir.facts.{ZirType};
 
 import zir.ir_ops.{ConstVal, PrimOp};
 
+/// IEEE-754 binary64 bit pattern for `+1.0`.
+local F64_ONE_BITS = 0x3FF0_0000_0000_0000;
+
+/// IEEE-754 binary32 bit pattern for `+1.0`.
+local F32_ONE_BITS = 0x3F80_0000;
+
 /// Returns `true` when canonical binary64 [x] equals `+1.0` (`0x3ff0_0000_0000_0000`).
-local canon_f64_is_one(x: CanonF64) -> bool = x.bits == 4607182418800017408;
+local canon_f64_is_one(x: CanonF64) -> bool = x.bits == F64_ONE_BITS;
 
 /// Returns `true` when canonical binary32 [x] equals `+1.0f32` (`0x3f80_0000`).
-local canon_f32_is_one(x: CanonF32) -> bool = x.bits == 1065353216;
+local canon_f32_is_one(x: CanonF32) -> bool = x.bits == F32_ONE_BITS;
 
 /// Algebraic monoid operator family mirroring `monoid::MonoidKind`.
 ///

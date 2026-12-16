@@ -1,6 +1,6 @@
 //! Node-kind and metadata remappers backing `verify.fuse_check.compact_emit`.
 //!
-//! Mirrors: crates/zed-verify/src/fuse_check/compact.rs, crates/zed-verify/src/compact_side_tables.rs
+//! Mirrors: crates/zed-verify/src/fuse_check/compact.rs Mirrors: crates/zed-verify/src/compact_side_tables.rs
 //!
 //! Submodule of `verify.fuse_check.compact` mirroring `remap_edge_fact`, `remap_node_kind`, and
 //! `remap_metadata` from `crates/zed-verify/src/fuse_check/compact.rs`.

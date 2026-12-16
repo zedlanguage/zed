@@ -16,6 +16,9 @@ import verify.termination.{AffineMeasure, AffineTerm, LinearObligationWitness};
 
 import verify.termination_error.{TerminationVerifyError};
 
+/// Maximum unsigned 32-bit integer value.
+local U32_MAX = 0xFFFF_FFFF;
+
 /// Unit verification outcome carrying `#ok` or a [TerminationVerifyError].
 type TermUnitRes = #ok | #err(TerminationVerifyError);
 
@@ -126,7 +129,7 @@ build_measure_decrease_goal_raw(
     while i < callee_m.terms.len && match err { #ok -> true, #err(_) -> false };
     t = callee_m.terms[i] else #outOfBounds -> AffineTerm(var: 0, coeff: 0);
     shifted = caller_params + t.var;
-    if shifted < 0 || shifted > 4294967295 {
+    if shifted < 0 || shifted > U32_MAX {
       err' = #err(#malformedAffineMeasure(callee_idx, "caller and callee parameter indices overflow u32"));
     } else {
       out' = out.push(LinearTerm(var: shifted, coeff: t.coeff));

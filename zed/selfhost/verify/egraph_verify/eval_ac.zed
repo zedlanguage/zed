@@ -200,16 +200,7 @@ ac_identity_reduction_ok(
   }
 }
 
-/// Checks whether [dst_leaves] is obtained from [src_leaves] by idempotent deduplication.
-///
-/// ## Params
-/// - [flags]: active law flags.
-/// - [op]: AC operator.
-/// - [src_leaves]: source flattened leaves.
-/// - [dst_leaves]: destination flattened leaves.
-///
-/// ## Returns
-/// `true` iff [op] is idempotent under [flags] and both leaf sets have identical unique sets.
+/// Filters [xs] to only those leaf term indices marked as secret-wiping in [ta].
 local filter_wipe_leaves(ta: TermAnalysis, xs: [int]) -> [int] = loop i {
   initial .out: [int] = [];
   while i < xs.len;
@@ -219,6 +210,17 @@ local filter_wipe_leaves(ta: TermAnalysis, xs: [int]) -> [int] = loop i {
   };
 }.out;
 
+/// Checks whether [dst_leaves] is obtained from [src_leaves] by idempotent deduplication.
+///
+/// ## Params
+/// - [ta]: term analysis table used to preserve secret-wiping leaves.
+/// - [flags]: active law flags.
+/// - [op]: AC operator.
+/// - [src_leaves]: source flattened leaves.
+/// - [dst_leaves]: destination flattened leaves.
+///
+/// ## Returns
+/// `true` iff [op] is idempotent under [flags] and both leaf sets have identical unique sets.
 ac_idempotent_reduction_ok(
   ta: TermAnalysis,
   flags: CertLawFlags,

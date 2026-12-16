@@ -9,6 +9,9 @@ import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64};
 
 import num.rat.{Rat, rat_zero};
 
+/// Maximum unsigned 32-bit integer value.
+local U32_MAX = 0xFFFF_FFFF;
+
 /// Optional exact rational value.
 ///
 /// ## Variants
@@ -331,7 +334,7 @@ fp_taylor_dag_new() -> FpTaylorDag = FpTaylorDag(nodes: []);
 /// [DagPushRes] pairing the updated DAG with the assigned node id.
 fp_taylor_dag_push(dag: FpTaylorDag, node: FpNode) -> DagPushRes {
   raw_id = dag.nodes.len;
-  id = if raw_id > 4294967295 then 4294967295 else raw_id;
+  id = if raw_id > U32_MAX then U32_MAX else raw_id;
   DagPushRes(dag: FpTaylorDag(nodes: dag.nodes.push(node)), id:)
 }
 

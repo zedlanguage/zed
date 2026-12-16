@@ -23,6 +23,12 @@ import verify.proof_kernel.expr.{ProofExpr};
 
 import verify.tactics.types.{omega_work_budget_default};
 
+/// Default maximum ground evaluation points in `DischargeConfig`.
+local DEFAULT_MAX_EVAL_POINTS = 4096;
+
+/// Default expansion work budget in `DischargeConfig`.
+local DEFAULT_EXPANSION_WORK_BOUND = 16384;
+
 /// Optional finite cardinality returned by [binder_domain_finite_cardinality].
 ///
 /// ## Variants
@@ -337,8 +343,8 @@ obligation_binder_with_bmc_bound(binder: ObligationBinder, lo: int, hi: int) -> 
 /// Default [DischargeConfig].
 discharge_config_default() -> DischargeConfig = DischargeConfig(
   omega_budget: omega_work_budget_default(),
-  max_eval_points: 4096,
-  expansion_work_bound: 16384,
+  max_eval_points: DEFAULT_MAX_EVAL_POINTS,
+  expansion_work_bound: DEFAULT_EXPANSION_WORK_BOUND,
   prop_test_cases: 32,
   max_rewrite_steps: 64,
   max_split_depth: 8,

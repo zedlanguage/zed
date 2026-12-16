@@ -41,6 +41,9 @@ import verify.stream_fuse_check_types.{
   max_stream_fuse_steps,
 };
 
+/// Maximum unsigned 16-bit integer value.
+local U16_MAX = 0xFFFF;
+
 /// Result of [decode_stream_fuse_cert].
 ///
 /// ## Variants
@@ -93,7 +96,7 @@ local read_share_arrangement(r: Reader) -> ReadStepKindRes = match reader_u32v(r
           scope_off = reader_offset(reg.reader);
           match reader_uvarint(reg.reader) {
             #err(e) -> #err(e),
-            #ok(sc) -> if sc.val > 65535 { #err(#varintOutOfRange(scope_off)) } else {
+            #ok(sc) -> if sc.val > U16_MAX { #err(#varintOutOfRange(scope_off)) } else {
               match read_stream_order_tag(sc.reader) {
                 #err(e) -> #err(e),
                 #ok(ord) -> #ok(

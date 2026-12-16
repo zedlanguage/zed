@@ -13,6 +13,9 @@ import zir.arr.{get_int};
 
 import zir.stream_ir.{StreamStage, StreamStageKind, stage_inputs};
 
+/// Maximum `u16` wave scope sentinel used when computing minimum SCC scope depth.
+local STREAM_SCOPE_SENTINEL = 0xFFFF;
+
 /// Forward CSR graph of a stream plan (`src -> dst` edges).
 ///
 /// ## Fields
@@ -163,7 +166,7 @@ local tarjan_pop_scc(
     }.hit;
   if popped.scc.len >= 2 || self_loop {
     best = loop i {
-      initial .min_d = 65535;
+      initial .min_d = STREAM_SCOPE_SENTINEL;
       initial .offender = r_stage.id;
       while i < popped.scc.len;
       u = get_int(popped.scc, i, 0);
@@ -349,7 +352,7 @@ check_stream_cycles_delta_positive(plan_index: int, stages: [StreamStage]) -> Tr
     nodes: [int] = wl[top] else #outOfBounds -> empty_ns;
     rest = wl.slice(0, top);
     min_d = loop i {
-      initial .md = 65535;
+      initial .md = STREAM_SCOPE_SENTINEL;
       while i < nodes.len;
       u = get_int(nodes, i, 0);
       d = (stages[u] else #outOfBounds -> def_s).scope;

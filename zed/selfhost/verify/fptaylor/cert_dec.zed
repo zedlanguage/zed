@@ -32,6 +32,9 @@ import num.rat.{Rat};
 
 import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
 
+/// Maximum unsigned 16-bit integer value.
+local U16_MAX = 0xFFFF;
+
 /// Decoded canonical `Rat` paired with the advanced [Reader].
 ///
 /// ## Fields
@@ -205,10 +208,10 @@ local read_interval(r: Reader) -> ReadIntervalRes {
 /// `#ok(ReadFormat)` or `#err(CertError)`.
 local read_fixed_format_payload(r: Reader, offset: int) -> ReadFormatRes = match reader_u32v(r) {
   #err(e) -> #err(e),
-  #ok(rm) -> if rm.val > 65535 { #err(#varintOutOfRange(offset)) } else {
+  #ok(rm) -> if rm.val > U16_MAX { #err(#varintOutOfRange(offset)) } else {
     match reader_u32v(rm.reader) {
       #err(e) -> #err(e),
-      #ok(rn) -> if rn.val > 65535 { #err(#varintOutOfRange(offset)) } else {
+      #ok(rn) -> if rn.val > U16_MAX { #err(#varintOutOfRange(offset)) } else {
         match reader_byte(rn.reader) {
           #err(e) -> #err(e),
           #ok(sb) -> if sb.val != 0 && sb.val != 1 { #err(#invalidTag(offset, sb.val)) } else {

@@ -9,7 +9,7 @@ import verify.trace_order_stream_peel.{check_stream_cycles_delta_positive, stage
 
 import zir.arr.{get_int};
 
-import zir.stream_ir.{OptTerminalFold, OrderTag, StreamPlan, StreamStage, stage_inputs};
+import zir.stream_ir.{OptTerminalFold, OrderTag, StreamPlan, StreamStage, StreamStageKind, stage_inputs};
 
 import zir.stream_ir_ops.{
   FusedChainStep,
@@ -19,6 +19,9 @@ import zir.stream_ir_ops.{
   stream_effect_is_impure,
   stream_effect_may_fail,
 };
+
+/// Maximum `u16` wave scope value.
+local STREAM_SCOPE_U16_MAX = 0xFFFF;
 
 /// Maximum permitted nested wave scope depth (`MAX_WAVE_SCOPE_DEPTH = 64`).
 local max_wave_scope_depth() -> int = 64;
@@ -93,7 +96,7 @@ local check_stage_scope(plan_index: int, stage: StreamStage, stages: [StreamStag
   match stage.kind {
     #enterScope(inp, inner_scope) -> {
       in_sc = (stages[inp] else #outOfBounds -> def_s).scope;
-      if in_sc + 1 != stage.scope || inner_scope != stage.scope || stage.scope > 65535 {
+      if in_sc + 1 != stage.scope || inner_scope != stage.scope || stage.scope > STREAM_SCOPE_U16_MAX {
         scope_err(plan_index, sid, "EnterScope must increment wave scope depth by exactly 1")
       } else { #ok }
     },
@@ -247,17 +250,26 @@ local check_stage_invariants(plan_index: int, stage: StreamStage, stages: [Strea
 /// Outcome of validating one stage input slot for bounds and back-edge legality.
 local struct BackEdgeCheck { has_back: bool, err: TraceCheckRes }
 
-/// Checks one stage input slot [inp] (`-1` means unused) against stage index [idx].
+/// Returns the number of active upstream input slots for [kind] (`0`, `1`, or `2`).
+local stage_input_arity(kind: StreamStageKind) -> int = match kind {
+  #source(_, _) -> 0,
+  #streamJoin(_) -> 2,
+  #streamSemijoin(_) -> 2,
+  _ -> 1,
+};
+
+/// Checks one stage input slot [inp] (when [active]) against stage index [idx].
 local check_stage_input_slot(
   plan_index: int,
   sid: int,
   idx: int,
   n: int,
   inp: int,
+  active: bool,
   has_del: bool,
   has_back: bool,
 ) -> BackEdgeCheck {
-  if inp < 0 { BackEdgeCheck(has_back:, err: #ok) } else if inp >= n {
+  if !active { BackEdgeCheck(has_back:, err: #ok) } else if inp < 0 || inp >= n {
     BackEdgeCheck(has_back:, err: scope_err(plan_index, sid, "stage input index out of bounds"))
   } else if inp >= idx {
     if !has_del {
@@ -275,20 +287,21 @@ local verify_single_stream_plan(plan_index: int, plan: StreamPlan) -> TraceCheck
     initial .err: TraceCheckRes = #ok;
     while idx < n && match err { #ok -> true, _ -> false };
     st = plan.stages[idx] else #outOfBounds -> def_s;
-    if st.scope > max_wave_scope_depth() {
+    if st.scope < 0 || st.scope > max_wave_scope_depth() {
       err' = scope_err(plan_index, st.id, "wave scope depth exceeds 64");
     } else if st.id != idx {
       err' = scope_err(plan_index, st.id, "stage id does not match dense index");
     } else {
       has_del = stage_positive_delay(st.kind).has;
+      arity = stage_input_arity(st.kind);
       (in0, in1) = stage_inputs(st.kind);
-      r0 = check_stage_input_slot(plan_index, st.id, idx, n, in0, has_del, has_back);
+      r0 = check_stage_input_slot(plan_index, st.id, idx, n, in0, arity >= 1, has_del, has_back);
       match r0.err {
         #err(e) -> {
           err' = #err(e);
         },
         #ok -> {
-          r1 = check_stage_input_slot(plan_index, st.id, idx, n, in1, has_del, r0.has_back);
+          r1 = check_stage_input_slot(plan_index, st.id, idx, n, in1, arity >= 2, has_del, r0.has_back);
           has_back' = r1.has_back;
           err' = r1.err;
         },

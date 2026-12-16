@@ -18,6 +18,9 @@ import num.rat.{Rat};
 
 import verify.codec_int.{rat_den_zed, rat_new_zed, rat_num_zed};
 
+/// Maximum unsigned 16-bit integer value.
+local U16_MAX = 0xFFFF;
+
 /// Decoded `u16` paired with the advanced [Reader].
 ///
 /// ## Fields
@@ -89,7 +92,7 @@ read_u16(r: Reader) -> ReadU16Res {
   off = reader_offset(r);
   match reader_uvarint(r) {
     #err(e) -> #err(e),
-    #ok(res) -> if res.val < 0 || res.val > 65535 { #err(#varintOutOfRange(off)) } else {
+    #ok(res) -> if res.val < 0 || res.val > U16_MAX { #err(#varintOutOfRange(off)) } else {
       #ok(ReadU16(val: res.val, reader: res.reader))
     },
   }

@@ -33,6 +33,9 @@ import zir.facts.{edge_fact_unknown};
 
 import zir.ir.{ZirModule};
 
+/// Maximum unsigned 32-bit integer value.
+local U32_MAX = 0xFFFF_FFFF;
+
 /// Result of [compute_typed_term_digests].
 ///
 /// ## Fields
@@ -187,9 +190,7 @@ reverify_cert_bound(
   root_sort: CertSort,
   is_cryptosafe: bool,
 ) -> VerifyEGraphRes {
-  cs_count = if is_cryptosafe { if param_sorts.len > 4294967295 then 4294967295 else param_sorts.len } else {
-    0
-  };
+  cs_count = if is_cryptosafe { if param_sorts.len > U32_MAX then U32_MAX else param_sorts.len } else { 0 };
   bound = BoundSorts(op_sigs:, root_sort: #some(root_sort), param_sorts:, cryptosafe_param_count: cs_count);
   verify_egraph_cert_bound(cert, policy, bound)
 }

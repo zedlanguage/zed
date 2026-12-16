@@ -36,6 +36,9 @@ import zir.ir.{ZirModule};
 
 import zir.theta.{ThetaRetentionSpec, ThetaStepCountSpec, theta_step_count_has_proven_upper_bound};
 
+/// Signed 128-bit magnitude bit width (`2^127`).
+local I128_MAGNITUDE_BITS = 127;
+
 /// Indexed map of validated [HyperplaneWitness] records keyed by `schedule_id`.
 struct HyperplaneIndex { id_to_idx: IntMap, witnesses: [HyperplaneWitness] }
 
@@ -49,10 +52,10 @@ struct WaveDelayIndex { val_to_idx: IntMap, witnesses: [WaveDelayWitness] }
 local struct ResolvedRetention { retention: ThetaRetentionSpec, step_count: ThetaStepCountSpec }
 
 /// Signed 128-bit minimum (`-2^127`).
-local i128_min() -> int = -safe_shl(1, 127);
+local i128_min() -> int = -safe_shl(1, I128_MAGNITUDE_BITS);
 
 /// Signed 128-bit maximum (`2^127 - 1`).
-local i128_max() -> int = safe_shl(1, 127) - 1;
+local i128_max() -> int = safe_shl(1, I128_MAGNITUDE_BITS) - 1;
 
 /// Validates one hyperplane dependence vector [dep] at index [di] against [normal] with exact `i128` checks.
 local check_hyperplane_dep(schedule_id: int, normal: [int], dep: [int], di: int) -> TraceCheckRes {

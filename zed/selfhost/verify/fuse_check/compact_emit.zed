@@ -193,9 +193,9 @@ local materialize_one_node(
   };
   out_len = vp_out.len - out_start;
   new_nid = rk.out.nodes.len;
-  sp = if old_nid < m.node_spans.len { m.node_spans[old_nid] else #outOfBounds -> empty_span() } else {
-    empty_span()
-  };
+  sp = if old_nid >= 0 && old_nid < m.node_spans.len {
+    m.node_spans[old_nid] else #outOfBounds -> empty_span()
+  } else { empty_span() };
   new_node = Node(
     region: new_rid,
     kind: rk.kind,

@@ -342,9 +342,9 @@ local emit_extracted_node(
     inputs: IdSpan(start: in_start, len: out_start - in_start),
     outputs: IdSpan(start: out_start, len: vp2.len - out_start),
   );
-  sp = if old_nid < m.node_spans.len { m.node_spans[old_nid] else #outOfBounds -> empty_span() } else {
-    empty_span()
-  };
+  sp = if old_nid >= 0 && old_nid < m.node_spans.len {
+    m.node_spans[old_nid] else #outOfBounds -> empty_span()
+  } else { empty_span() };
   // Carry replay remap provenance across, renumbered to the dense node ID.
   remaps1 = match replay_index_remap_of(idx, m, old_nid) {
     #some(info) -> rk.out.remaps.push(info with { node = new_nid }),

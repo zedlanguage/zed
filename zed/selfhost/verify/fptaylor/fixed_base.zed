@@ -11,6 +11,9 @@ import num.rat.{rat_is_negative, rat_mul, rat_neg, rat_sub, rat_zero};
 
 import verify.codec_int.{rat_ceil_zed, rat_floor_zed, safe_shl};
 
+/// Maximum total bit width supported for fixed-point containers.
+local FIXED_MAX_TOTAL_BITS = 128;
+
 /// Returns the exact representable rational range of [fmt]:
 /// - Signed `Fixed(m, n)`: $[-2^{m-1},\; 2^{m-1} - 2^{-n}]$
 /// - Unsigned `UFixed(m, n)`: $[0,\; 2^m - 2^{-n}]$
@@ -61,9 +64,9 @@ required_int_bits(iv: RatInterval, frac_bits: int, signed: bool) -> OptInt {
     st = loop {
       initial m = min_m;
       initial .found: OptInt = #none;
-      while m <= 128 && match found { #none -> true, #some(_) -> false };
+      while m <= FIXED_MAX_TOTAL_BITS && match found { #none -> true, #some(_) -> false };
       total = m + frac_bits;
-      if total >= 1 && total <= 128 {
+      if total >= 1 && total <= FIXED_MAX_TOTAL_BITS {
         min_q = if signed then -safe_shl(1, m - 1 + frac_bits) else 0;
         max_q = if signed then safe_shl(1, m - 1 + frac_bits) - 1 else safe_shl(1, m + frac_bits) - 1;
         if q_lo >= min_q && q_hi <= max_q {

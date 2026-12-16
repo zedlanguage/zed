@@ -1,8 +1,9 @@
 //! Independent tiny-TCB certificate verifier for RVSDG loop-invariant and `InitOnce` hoisting (`HoistCert`).
 //!
-//! Mirrors: crates/zed-verify/src/hoist_check.rs and crates/zed-verify/src/hoist_check_replay.rs 1-to-1 in
-//! pure `SyntaxMode::DotAssign` Zed. Depends only on Layer-0/1 primitives (`ds`, `hash`, `intern`, `zir`,
-//! `verify.grade`) and never on `opt` or `stage`.
+//! Mirrors: crates/zed-verify/src/hoist_check.rs Mirrors: crates/zed-verify/src/hoist_check_replay.rs
+//!
+//! Implements `HoistCert` verification 1-to-1 in pure `SyntaxMode::DotAssign` Zed. Depends only on Layer-0/1
+//! primitives (`ds`, `hash`, `intern`, `zir`, `verify.grade`) and never on `opt` or `stage`.
 
 import ds.id.{fill_bools, set_bool};
 

@@ -47,6 +47,9 @@ import num.rat.{Rat, rat_is_positive};
 
 import verify.codec_int.{int_max, rat_cmp_int};
 
+/// Maximum unsigned 16-bit integer value.
+local U16_MAX = 0xFFFF;
+
 /// Optional widened intermediate product [FixedFormat].
 ///
 /// ## Variants
@@ -204,7 +207,7 @@ collect_fixed_node_specs(
 ) -> FixedSpecsSummary {
   init_int = if fmt.signed then 1 else 0;
   init_accum = fixed_format_total_bits(fmt);
-  frac2 = if fmt.frac_bits * 2 > 65535 then 65535 else fmt.frac_bits * 2;
+  frac2 = if fmt.frac_bits * 2 > U16_MAX then U16_MAX else fmt.frac_bits * 2;
   st = loop idx {
     initial .specs: [FixedNodeSpec] = [];
     initial .peak_int_bits = init_int;
@@ -304,7 +307,7 @@ verify_fixed_dag(dag: FpTaylorDag, fmt: FixedFormat, abs_err: Rat) -> FixedVerif
           match container_for_bits(summary.peak_accum_bits) {
             #none -> {
               last_id = if fixed_dag.nodes.len > 0 then fixed_dag.nodes.len - 1 else 0;
-              frac2 = if fmt.frac_bits * 2 > 65535 then 65535 else fmt.frac_bits * 2;
+              frac2 = if fmt.frac_bits * 2 > U16_MAX then U16_MAX else fmt.frac_bits * 2;
               req_int = if summary.peak_accum_bits > frac2 { summary.peak_accum_bits - frac2 } else { 0 };
               #err(
                 #fixedOverflow(

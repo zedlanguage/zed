@@ -53,6 +53,9 @@ import zir.ir.{FuncDef, Region, ZirModule};
 
 import zir.ir_ids.{FuncId};
 
+/// Maximum unsigned 32-bit integer value.
+local U32_MAX = 0xFFFF_FFFF;
+
 /// Pair of raw and `O(N)` AC-flattened digests for one certificate endpoint.
 local struct DigestPair { raw: Digest, flat: Digest }
 
@@ -261,7 +264,7 @@ local lower_module_pair(before_module: ZirModule, after_module: ZirModule) -> #o
             },
             #some(adag) -> {
               tag = tag_apply_base() + fid;
-              if tag <= 4294967295 {
+              if tag <= U32_MAX {
                 op_sigs' = op_sigs.set(
                   tag,
                   BoundOpSig(tag:, arg_sorts: bdag.param_sorts, ret_sort: bdag.result_sort),

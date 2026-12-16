@@ -29,6 +29,15 @@ import zir.ir_ops.{PrimOp};
 
 import zir.validate_ports.type_check.{zir_type_eq};
 
+/// Packed `PrefixScan` direction field mask (bits `0..=1`).
+local SCAN_DIR_MASK = 0x3;
+
+/// Packed `PrefixScan` fast-op field bit shift (`bits 5..=9`).
+local SCAN_FAST_OP_SHIFT = 5;
+
+/// Packed `PrefixScan` fast-op field mask (5 bits).
+local SCAN_FAST_OP_MASK = 0x1F;
+
 /// `PrefixScan` flags value (low two bits) selecting an exclusive scan (the Rust `SCAN_FLAG_EXCLUSIVE`).
 ///
 /// ## Returns
@@ -149,9 +158,9 @@ singleton_step_fact(out_fact: EdgeFact, elem_fact: EdgeFact) -> #some(EdgeFact)
 /// ## Returns
 /// `#some(StepOut)` or `#none` when the step cannot be simplified.
 simplify_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: StepSimplify) -> #some(StepOut)
-  | #none = if bitAnd(shr(s.flags, 5), 31) != 0 { simplify_fast_step(st, idx, site, s) } else {
-  simplify_closure_step(st, idx, site, s)
-};
+  | #none = if bitAnd(shr(s.flags, SCAN_FAST_OP_SHIFT), SCAN_FAST_OP_MASK) != 0 {
+  simplify_fast_step(st, idx, site, s)
+} else { simplify_closure_step(st, idx, site, s) };
 
 /// Simplifies a step whose monoid is a builtin tag (`Add`, `Mul`, bit ops, Boolean ops, float `Add`/`Mul`).
 ///
@@ -166,7 +175,7 @@ simplify_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: StepSimplify
 /// ## Returns
 /// `#some(StepOut)` or `#none`.
 local simplify_fast_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s: StepSimplify) -> #some(StepOut)
-  | #none = match fast_scan_prim(bitAnd(shr(s.flags, 5), 31)) {
+  | #none = match fast_scan_prim(bitAnd(shr(s.flags, SCAN_FAST_OP_SHIFT), SCAN_FAST_OP_MASK)) {
   #none -> #none,
   #some(fast) -> {
     (prim_op, carrier_ty, is_exact) = fast;
@@ -218,7 +227,7 @@ local fast_step_with_init(
   is_exact: bool,
 ) -> #some(StepOut) | #none = if !zir_type_eq(fact_at(st.module, init_v).ty, carrier_ty) {
   #none
-} else if bitAnd(s.flags, 3) == scan_flag_exclusive() {
+} else if bitAnd(s.flags, SCAN_DIR_MASK) == scan_flag_exclusive() {
   // An exclusive scan of `[x]` yields only the init value.
   #some(StepOut(st:, vid: replay_batch_resolve(st.batch, init_v)))
 } else if is_exact && !s.forbid_float && init_is_identity_for(st.module, idx, s, init_v) {
@@ -300,7 +309,7 @@ local simplify_closure_step(st: BatchModOut, idx: ReplayIndex, site: EmitSite, s
   if !callable { #none } else {
     match s.init_opt {
       #none -> #some(StepOut(st:, vid: s.elem)),
-      #some(init_v) -> if bitAnd(s.flags, 3) == scan_flag_exclusive() {
+      #some(init_v) -> if bitAnd(s.flags, SCAN_DIR_MASK) == scan_flag_exclusive() {
         // Exclusive scan: the init value must be concrete and the step must not fail.
         init_ok = is_concrete_non_atom_type(fact_at(m, init_v).ty);
         body_no_fail = match lambda_body_of(m, idx, s.step_fn) {

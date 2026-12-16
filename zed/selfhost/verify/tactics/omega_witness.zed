@@ -15,6 +15,9 @@ import verify.tactics.omega_state.{SolverState, TrackedRow, tracked_row_empty};
 
 import zir.arr.{get_int};
 
+/// Hard cap on Gray-box sampling probes per witness search.
+local MAX_GRAY_BOX_PROBES = 128;
+
 /// Optional exact integer slot used during reverse-elimination assignment.
 ///
 /// ## Variants
@@ -251,7 +254,7 @@ bounded_gray_box_search(state: SolverState) -> #some([int]) | #none {
     b0 = bounds_for_var_tracked(state.rows, by_var, last_var, fill_ints(n, 0), fill_bools(n, false));
     p0 = pick_unboxed(b0);
     if !p0.has_val { #none } else {
-      max_probes = min(state.budget.max_box_samples, 128);
+      max_probes = min(state.budget.max_box_samples, MAX_GRAY_BOX_PROBES);
       probe_gray_slices(state, by_var, last_var, p0.val, b0, max_probes)
     }
   }

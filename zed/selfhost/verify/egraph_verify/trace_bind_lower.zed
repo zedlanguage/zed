@@ -27,6 +27,9 @@ import zir.ir.{Node, Region, ZirModule, zir_const_val, zir_node_inputs, zir_node
 
 import zir.ir_ops.{IdSpan, PrimOp};
 
+/// Maximum unsigned 32-bit integer value.
+local U32_MAX = 0xFFFF_FFFF;
+
 /// Direct-call custom operator tag base (`0x7000_0000`).
 tag_apply_base() -> int = 1879048192;
 
@@ -177,7 +180,7 @@ local lower_region_node(
             };
           };
           tag = tag_apply_base() + callee;
-          if !st.ok || callee < 0 || tag > 4294967295 { #none } else {
+          if !st.ok || callee < 0 || tag > U32_MAX { #none } else {
             #some(LoweredNode(raw_node: #cnOp(CertOpNode(tag:, args: st.ra)), const_int: #none))
           }
         },

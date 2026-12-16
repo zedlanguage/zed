@@ -15,6 +15,9 @@ import verify.termination_zir_theta_maps.{monotone_vals_get, slot_origin_get};
 
 import verify.termination_zir_theta_types.{BoolPred, FixStopPair, ThetaFrame, canonical_val, theta_slot_eq};
 
+/// Maximum unsigned 32-bit integer value.
+local U32_MAX = 0xFFFF_FFFF;
+
 /// Increments [v] with unsigned 32-bit saturation (`u32::MAX = 4294967295`).
 ///
 /// ## Params
@@ -22,7 +25,7 @@ import verify.termination_zir_theta_types.{BoolPred, FixStopPair, ThetaFrame, ca
 ///
 /// ## Returns
 /// `min(v + 1, 4294967295)`.
-sat_inc_u32(v: int) -> int = if v < 4294967295 then v + 1 else 4294967295;
+sat_inc_u32(v: int) -> int = if v < U32_MAX then v + 1 else U32_MAX;
 
 /// Returns the existing [ValModel] of [vid], or allocates a fresh linear variable and registers outer
 /// (non-local) values in `outer_inv_vars`.

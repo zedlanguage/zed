@@ -42,6 +42,9 @@ import verify.termination_lex.{verify_acyclic, verify_lexicographic_rank};
 
 import verify.termination_linear_goals.{TermUnitRes};
 
+/// Maximum unsigned 64-bit integer value.
+local U64_MAX = 0xFFFF_FFFF_FFFF_FFFF;
+
 /// Result of [verify_scc_obligations] and [verify_termination_cert].
 ///
 /// ## Variants
@@ -206,7 +209,7 @@ local scan_member_memory(scc: TerminationSccCert) = loop member_idx {
 /// ## Returns
 /// `#ok(outcome)` or the first failure.
 local verify_memory_obligation(scc: TerminationSccCert) -> MemoryRes {
-  u64_max = 18446744073709551615;
+  u64_max = U64_MAX;
   if !scc.claim_preallocated {
     if scc.claimed_static_bytes.has { #err(#unclaimedStaticBytes(scc.claimed_static_bytes.val)) } else {
       #ok(MemoryOutcome(preallocated: false, static_bytes: OptIntVal(has: false, val: 0)))

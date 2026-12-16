@@ -46,6 +46,9 @@ import verify.law_replay.monoid.{is_collection_type, static_empty_collection, st
 
 import zir.ir.{ZirModule};
 
+/// Packed `PrefixScan` direction field mask (bits `0..=1`).
+local SCAN_DIR_MASK = 0x3;
+
 import zir.ir_ops.{PrimOp};
 
 /// `PrefixScan` flags bit marking an explicit init operand (the Rust `SCAN_FLAG_HAS_INIT`).
@@ -238,7 +241,7 @@ local singleton_scan_checked(
   flags: int,
 ) -> BatchModOut {
   m = st.module;
-  exclusive = bitAnd(flags, 3) == scan_flag_exclusive();
+  exclusive = bitAnd(flags, SCAN_DIR_MASK) == scan_flag_exclusive();
   has_init = bitAnd(flags, scan_flag_has_init()) != 0;
   out0 = outputs[0] else #outOfBounds -> -1;
   out_fact = fact_at(m, out0);

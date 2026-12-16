@@ -245,6 +245,9 @@ local filter_static_seq(
   }
 }
 
+/// Domain separator word hashed between rational numerator and denominator.
+local CONST_HASH_RAT_SEP = 0xFF;
+
 /// Computes a 64-bit FxHash digest for a `ConstVal` mirroring `group_b1::ConstKey`'s `Hash` impl.
 local hash_const_val(cv: ConstVal) -> int {
   h0: FxHasher = fx_hasher_new();
@@ -255,7 +258,7 @@ local hash_const_val(cv: ConstVal) -> int {
     #rat(r) -> h0
       .add_word(3)
       .add_bytes(int_to_signed_bytes_be(int_to_zed(r.num)))
-      .add_word(0xFF)
+      .add_word(CONST_HASH_RAT_SEP)
       .add_bytes(int_to_signed_bytes_be(int_to_zed(r.den))),
     #f64(f) -> h0.add_word(4).add_word(f.bits),
     #f32(f) -> h0.add_word(5).add_word(f.bits),
