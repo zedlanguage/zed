@@ -15,8 +15,8 @@ TUPLE2_SLAB_SLOT_BYTES = 56;
 /// `RcHeader::flags` bit marking a `Tuple2Slab`-allocated 2-tuple (`0x8000`).
 TUPLE2_SLAB_FLAG = 32768;
 
-/// Nodes allocated per 24-byte `NichedPairNode` slab chunk (`4096 * 24 = 98304 B`).
-NICHED_CHUNK_NODES = 4096;
+/// Nodes allocated per 24-byte `NichedPairNode` slab chunk (`8192 * 24 = 196608 B`, O(1) bump cursor).
+NICHED_CHUNK_NODES = 8192;
 
 /// Slots allocated per 56-byte `Tuple2Slab` chunk (`2048 * 56 = 114688 B`).
 TUPLE2_CHUNK_SLOTS = 2048;

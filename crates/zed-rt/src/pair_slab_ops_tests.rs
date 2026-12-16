@@ -313,3 +313,107 @@ fn niched_pair_zero_rc_corrupt_child_oom_and_iterative_teardown_edges() {
     assert_eq!(heap.dec_rc_niched_pair(chain), Ok(()));
     assert_eq!(heap.live_objects(), 0);
 }
+
+#[test]
+fn o21_bump_chunk_rollover_lifo_reuse_and_batched_drop_accounting() {
+    use crate::heap::budget::SharedMemBudget;
+    use crate::pair_slab::{NICHED_CHUNK_CAP, NICHED_PAIR_NODE_BYTES};
+    use std::sync::Arc;
+
+    let budget = Arc::new(SharedMemBudget::new(1024 * 1024));
+    let mut heap = RtHeap::new();
+    heap.set_shared_budget(Arc::clone(&budget));
+    // Allocate > NICHED_CHUNK_CAP nodes to exercise bump cursor + second chunk growth.
+    let count = NICHED_CHUNK_CAP + 32;
+    let mut root = 0u64;
+    for _ in 0..count {
+        root = heap.alloc_niched_pair(root, 0).expect("bump alloc");
+    }
+    assert_eq!(heap.live_objects(), count as u64);
+    assert_eq!(
+        heap.stats().live_bytes,
+        (count * NICHED_PAIR_NODE_BYTES) as u64
+    );
+    heap.dec_rc_niched_pair(root).expect("batched spine drop");
+    assert_eq!(heap.live_objects(), 0);
+    assert_eq!(heap.stats().live_bytes, 0);
+    assert_eq!(budget.remaining(), 1024 * 1024);
+
+    // Build balanced depth-4 tree (both children live -> exercises worklist push + right-only).
+    let l1 = heap.alloc_niched_pair(0, 0).expect("l1");
+    let r1 = heap.alloc_niched_pair(0, 0).expect("r1");
+    let top = heap.alloc_niched_pair(l1, r1).expect("top");
+    let r_only = heap.alloc_niched_pair(0, top).expect("r_only");
+    heap.dec_rc_niched_pair(r_only).expect("drop balanced");
+    assert_eq!(heap.live_objects(), 0);
+
+    // Double-free error on child mid-subtree must still flush batch stats cleanly.
+    let child = heap.alloc_niched_pair(0, 0).expect("child");
+    let parent = heap.alloc_niched_pair(child, 0).expect("parent");
+    #[expect(
+        unsafe_code,
+        reason = "zeroing child refcount to test mid-subtree double-free flush"
+    )]
+    // SAFETY: `child` is a live NichedPairNode owned by `heap`; only `refcount` is mutated.
+    unsafe {
+        let cp = niched_ptr_of(child).expect("ptr");
+        cp.as_ref().refcount.store(0, Ordering::Relaxed);
+    }
+    assert!(heap.dec_rc_niched_pair(parent).is_err());
+    assert_eq!(heap.live_objects(), 1);
+    #[expect(unsafe_code, reason = "restoring child refcount for clean teardown")]
+    // SAFETY: `child` is still owned by `heap`; restoring `refcount = 1` enables clean drop.
+    unsafe {
+        let cp = niched_ptr_of(child).expect("ptr");
+        cp.as_ref().refcount.store(1, Ordering::Relaxed);
+    }
+    assert!(heap.dec_rc_niched_pair(child).is_ok());
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn o21_tuple2_slab_local_and_atomic_recycle_drain_and_drop() {
+    use crate::word::Word;
+
+    let mut heap = RtHeap::new();
+    let mut live = Vec::with_capacity(2048);
+    for i in 0..2048i64 {
+        let w = heap
+            .alloc_tuple_pair_owned_inner(Word::int(i), Word::int(i + 1))
+            .expect("tuple2 slab alloc");
+        live.push(w);
+    }
+    // Local recycle + immediate LIFO reuse (`recycle_tuple2_mut`, `pop_hdr_free`).
+    let last = live.pop().expect("non-empty");
+    heap.dec_rc_inner(last).expect("local tuple2 drop");
+    let reused = heap
+        .alloc_tuple_pair_owned_inner(Word::int(9), Word::int(10))
+        .expect("reused tuple2");
+    live.push(reused);
+
+    // Atomic recycle of 2 slots while `tuple2_free_head` is empty, then drain via `pop_tuple2`.
+    let a0 = live.pop().expect("a0");
+    let a1 = live.pop().expect("a1");
+    heap.promote_rc_atomic_inner(a0).expect("promote a0");
+    heap.promote_rc_atomic_inner(a1).expect("promote a1");
+    heap.dec_rc_atomic_inner(a0).expect("atomic drop a0");
+    heap.dec_rc_atomic_inner(a1).expect("atomic drop a1");
+    let drained = heap
+        .alloc_tuple_pair_owned_inner(Word::int(11), Word::int(12))
+        .expect("drained atomic tuple2");
+    live.push(drained);
+
+    // Non-slab object exercises fallback `dealloc_dead_node` on local + atomic paths.
+    let non_slab_a = heap.alloc_bytes(b"o21-non-slab-a").expect("bytes a");
+    let non_slab_b = heap.alloc_bytes(b"o21-non-slab-b").expect("bytes b");
+    heap.dec_rc_inner(non_slab_a).expect("local non-slab drop");
+    heap.promote_rc_atomic_inner(non_slab_b)
+        .expect("promote non-slab");
+    heap.dec_rc_atomic_inner(non_slab_b)
+        .expect("atomic non-slab drop");
+
+    for w in live {
+        heap.dec_rc_inner(w).expect("cleanup tuple2");
+    }
+    assert_eq!(heap.live_objects(), 0);
+}

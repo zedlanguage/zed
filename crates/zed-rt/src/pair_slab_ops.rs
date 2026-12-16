@@ -1,5 +1,5 @@
 //! Perceus RC allocation, reuse, projection, and iterative teardown for compact
-//! 24-byte [`crate::pair_slab::NichedPairNode`] trees.
+//! 24-byte [`crate::pair_slab::NichedPairNode`] trees (`Wave O3-A` / `Wave O21`).
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,17 +7,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::heap::{RtError, RtHeap};
 use crate::heap_atomic::{RC_COUNT_MASK, check_rc_live, rc_count_of, rc_is_atomic};
 use crate::pair_slab::{
-    NICHED_PAIR_NODE_BYTES, NichedPairNode, niched_ptr_of, niched_raw_from_ptr, pop_niched_free,
-    push_niched_free,
+    NICHED_PAIR_NODE_BYTES, NichedPairNode, niched_ptr_of, niched_raw_from_ptr,
+    niched_raw_is_sentinel, pop_niched_free, push_niched_free,
 };
 
 impl RtHeap {
-    /// Allocates a compact 24-byte [`NichedPairNode`] from the `O(1)` slab freelist, taking
-    /// ownership of niched children `(left, right)`.
-    pub fn alloc_niched_pair(&mut self, left: u64, right: u64) -> Result<u64, RtError> {
+    #[cold]
+    #[inline(never)]
+    fn alloc_niched_budget_slow(&mut self) -> Result<u64, RtError> {
         self.ensure_heap_id();
+        self.budget_check_with_retire_relief(NICHED_PAIR_NODE_BYTES)
+    }
+
+    /// Allocates a compact 24-byte [`NichedPairNode`] from the `O(1)` slab bump/freelist pool,
+    /// taking ownership of niched children `(left, right)`.
+    #[inline]
+    pub fn alloc_niched_pair(&mut self, left: u64, right: u64) -> Result<u64, RtError> {
         let size_u64 = NICHED_PAIR_NODE_BYTES as u64;
-        let cur_live = self.budget_check_with_retire_relief(NICHED_PAIR_NODE_BYTES)?;
+        let cur_live = if self.max_live_bytes.is_none() && self.shared_budget.is_none() {
+            let af = self.atomic_freed_bytes.load(Ordering::Relaxed);
+            self.stats.live_bytes.saturating_sub(af)
+        } else {
+            self.alloc_niched_budget_slow()?
+        };
         let ptr = self.ensure_pair_slab().pop_niched()?;
         #[expect(
             unsafe_code,
@@ -110,39 +122,84 @@ impl RtHeap {
         Ok(())
     }
 
-    /// Decrements a [`NichedPairNode`] with `O(1)`-stack iterative teardown, skipping sentinels
-    /// and recycling dead 24-byte slots straight onto `PairSlab`'s freelist.
+    /// Decrements a [`NichedPairNode`] with `O(1)`-stack register-stepped iterative teardown,
+    /// skipping sentinels, short-circuiting leaf pairs, and batching slab freelist/stat updates.
+    #[inline(always)]
     pub fn dec_rc_niched_pair(&mut self, raw: u64) -> Result<(), RtError> {
         let Some(first) = niched_ptr_of(raw) else {
             return Ok(());
         };
-        if !dec_niched_to_dead(first)? {
+        if !dec_niched_to_dead_fast(first)? {
             return Ok(());
         }
+        #[expect(
+            unsafe_code,
+            reason = "reading children of dead root NichedPairNode before recycle"
+        )]
+        // SAFETY: `first` reached `rc == 0` with exclusive ownership and is not yet recycled.
+        let (l0, r0) = unsafe { ((*first.as_ptr()).left, (*first.as_ptr()).right) };
+        if niched_raw_is_sentinel(l0) && niched_raw_is_sentinel(r0) {
+            self.ensure_pair_slab().push_niched(first);
+            self.record_slab_free_batch(1, NICHED_PAIR_NODE_BYTES as u64);
+            return Ok(());
+        }
+        self.drop_niched_subtree(first, l0, r0)
+    }
+
+    #[inline(never)]
+    fn drop_niched_subtree(
+        &mut self,
+        first: NonNull<NichedPairNode>,
+        l0: u64,
+        r0: u64,
+    ) -> Result<(), RtError> {
+        let mut slab_head = self.ensure_pair_slab().niched_free_head;
         let mut work: Option<NonNull<NichedPairNode>> = None;
-        push_niched_free(&mut work, first);
-        let bytes = NICHED_PAIR_NODE_BYTES as u64;
-        while let Some(dead) = pop_niched_free(&mut work) {
+        let mut freed: u64 = 1;
+        push_niched_free(&mut slab_head, first);
+        let mut cur_opt = next_dead_pair(l0, r0, &mut work);
+        let mut cur = match cur_opt {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                self.finish_niched_drop_batch(slab_head, freed);
+                return Ok(());
+            }
+            Err(e) => {
+                self.finish_niched_drop_batch(slab_head, freed);
+                return Err(e);
+            }
+        };
+        loop {
             #[expect(
                 unsafe_code,
                 reason = "reading children of dead NichedPairNode before recycle"
             )]
-            // SAFETY: `dead` reached `rc == 0` with exclusive ownership and is not yet recycled.
-            let (left, right) = unsafe { ((*dead.as_ptr()).left, (*dead.as_ptr()).right) };
-            self.ensure_pair_slab().push_niched(dead);
-            self.record_direct_free(bytes);
-            if let Some(lp) = niched_ptr_of(left)
-                && dec_niched_to_dead(lp)?
-            {
-                push_niched_free(&mut work, lp);
-            }
-            if let Some(rp) = niched_ptr_of(right)
-                && dec_niched_to_dead(rp)?
-            {
-                push_niched_free(&mut work, rp);
+            // SAFETY: `cur` reached `rc == 0` with exclusive ownership and is not yet recycled.
+            let (left, right) = unsafe { ((*cur.as_ptr()).left, (*cur.as_ptr()).right) };
+            push_niched_free(&mut slab_head, cur);
+            freed += 1;
+            cur_opt = next_dead_pair(left, right, &mut work);
+            match cur_opt {
+                Ok(Some(next)) => cur = next,
+                Ok(None) => match pop_niched_free(&mut work) {
+                    Some(next) => cur = next,
+                    None => {
+                        self.finish_niched_drop_batch(slab_head, freed);
+                        return Ok(());
+                    }
+                },
+                Err(e) => {
+                    self.finish_niched_drop_batch(slab_head, freed);
+                    return Err(e);
+                }
             }
         }
-        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish_niched_drop_batch(&mut self, slab_head: Option<NonNull<NichedPairNode>>, freed: u64) {
+        self.ensure_pair_slab().niched_free_head = slab_head;
+        self.record_slab_free_batch(freed, freed * (NICHED_PAIR_NODE_BYTES as u64));
     }
 
     /// Reads child `idx` (`0` = left, `1` = right) of a live [`NichedPairNode`] (unretained).
@@ -165,25 +222,62 @@ impl RtHeap {
     }
 }
 
-fn dec_niched_to_dead(ptr: NonNull<NichedPairNode>) -> Result<bool, RtError> {
+#[inline(always)]
+fn next_dead_pair(
+    left: u64,
+    right: u64,
+    work: &mut Option<NonNull<NichedPairNode>>,
+) -> Result<Option<NonNull<NichedPairNode>>, RtError> {
+    let l_dead = if let Some(lp) = niched_ptr_of(left)
+        && dec_niched_to_dead_fast(lp)?
+    {
+        Some(lp)
+    } else {
+        None
+    };
+    let r_dead = if let Some(rp) = niched_ptr_of(right)
+        && dec_niched_to_dead_fast(rp)?
+    {
+        Some(rp)
+    } else {
+        None
+    };
+    match (l_dead, r_dead) {
+        (Some(lp), Some(rp)) => {
+            push_niched_free(work, rp);
+            Ok(Some(lp))
+        }
+        (Some(lp), None) => Ok(Some(lp)),
+        (None, Some(rp)) => Ok(Some(rp)),
+        (None, None) => Ok(None),
+    }
+}
+
+#[inline(always)]
+fn dec_niched_to_dead_fast(ptr: NonNull<NichedPairNode>) -> Result<bool, RtError> {
     #[expect(unsafe_code, reason = "decrementing NichedPairNode refcount")]
     // SAFETY: `ptr` is a live `NichedPairNode`.
     let node = unsafe { ptr.as_ref() };
     let rc = node.refcount.load(Ordering::Relaxed);
-    check_rc_live(rc, "double free detected on niched pair")?;
-    if rc_is_atomic(rc) {
-        let prev = node.refcount.fetch_sub(1, Ordering::AcqRel);
-        if rc_count_of(prev) != 1 {
-            return Ok(false);
-        }
-        std::sync::atomic::fence(Ordering::Acquire);
-        node.refcount.store(0, Ordering::Relaxed);
+    if rc == 1 {
         return Ok(true);
     }
-    if rc > 1 {
+    if rc > 1 && !rc_is_atomic(rc) {
         node.refcount.store(rc - 1, Ordering::Relaxed);
         return Ok(false);
     }
+    dec_niched_to_dead_slow(node, rc)
+}
+
+#[cold]
+#[inline(never)]
+fn dec_niched_to_dead_slow(node: &NichedPairNode, rc: u64) -> Result<bool, RtError> {
+    check_rc_live(rc, "double free detected on niched pair")?;
+    let prev = node.refcount.fetch_sub(1, Ordering::AcqRel);
+    if rc_count_of(prev) != 1 {
+        return Ok(false);
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
     node.refcount.store(0, Ordering::Relaxed);
     Ok(true)
 }
@@ -204,7 +298,6 @@ mod tests {
         let ptr = niched_ptr_of(raw).expect("live niched pair");
         // SAFETY: `ptr` is a live NichedPairNode owned by `heap`.
         unsafe {
-            // 1. Atomic RC inc/dec (`rc: 1 -> 2 -> 1 -> 0`).
             ptr.as_ref()
                 .refcount
                 .store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
@@ -215,26 +308,22 @@ mod tests {
             );
             assert!(heap.dec_rc_niched_pair(raw).is_ok());
             assert_eq!(heap.live_objects(), 1);
-            // 2. Atomic RC overflow error branch must NOT mutate or wrap to zero (BUG-3).
             let at_limit = RC_ATOMIC_BIT | (RC_COUNT_MASK - 1);
             ptr.as_ref().refcount.store(at_limit, Ordering::Relaxed);
             assert!(heap.inc_rc_niched_pair(raw).is_err());
             assert_eq!(ptr.as_ref().refcount.load(Ordering::Relaxed), at_limit);
             assert!(heap.inc_rc_niched_pair(raw).is_err());
             assert_eq!(ptr.as_ref().refcount.load(Ordering::Relaxed), at_limit);
-            // 3. Non-atomic RC overflow error branch.
             ptr.as_ref()
                 .refcount
                 .store(RC_COUNT_MASK, Ordering::Relaxed);
             assert!(heap.inc_rc_niched_pair(raw).is_err());
-            // 4. Restore to atomic rc == 1 and drop cleanly to 0.
             ptr.as_ref()
                 .refcount
                 .store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
         }
         assert!(heap.dec_rc_niched_pair(raw).is_ok());
         assert_eq!(heap.live_objects(), 0);
-        // Exercise alloc, reuse (unique/shared/sentinel), get (0/1/oob/sentinel), and iterative teardown.
         assert!(heap.niched_pair_get(0, 0).is_err());
         assert!(heap.inc_rc_niched_pair(0).is_ok());
         assert!(heap.dec_rc_niched_pair(0).is_ok());
