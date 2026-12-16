@@ -2,6 +2,8 @@
 //!
 //! Mirrors: crates/zed-check/src/taint/eval.rs
 
+import check.shared_s1.typed_ctx.{resolved_expr_lookup};
+
 import check.taint.bind_helpers.{bind_for_gen_locals};
 
 import check.taint.bind_helpers_b.{BindLocalState, bind_match_arm_locals, bind_stmt_locals};
@@ -149,17 +151,27 @@ local finish_call_expr(
     expr_vals,
     violations,
   ),
-  #mutMethodCall(mc) -> finish_method_expr(
-    st,
-    eid,
-    mc.receiver,
-    mc.method,
-    mc.args,
-    in_cs,
-    summaries,
-    expr_vals,
-    violations,
-  ),
+  #mutMethodCall(mc) -> {
+    (st1, tv, vx) = finish_method_expr(
+      st,
+      eid,
+      mc.receiver,
+      mc.method,
+      mc.args,
+      in_cs,
+      summaries,
+      expr_vals,
+      violations,
+    );
+    st2 = match resolved_expr_lookup(st1.b.resolved, mc.receiver) {
+      #resSingle(def_id) -> {
+        prev = st1.locals.get(def_id.raw) else #notFound -> taint_val_clean();
+        st1 with { locals = st1.locals.set(def_id.raw, taint_val_join(prev, tv)) }
+      },
+      _ -> st1,
+    };
+    (st2, tv, vx)
+  },
   #infixCall(ic) -> {
     (b1, tv, ce1, vx) = eval_infix_taint(
       st.b,

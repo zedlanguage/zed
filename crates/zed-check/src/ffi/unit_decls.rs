@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
-use zed_syntax::ast::{Annot, Decl, DeclId, Param, StructField, Type as AstType};
+use zed_syntax::ast::{Annot, AstArena, Decl, DeclId, Expr, Param, StructField, Type as AstType};
 
 use super::model::FfiViolation;
 use super::represent::align_up_checked;
@@ -112,7 +112,11 @@ fn try_solve_plain_c_struct(
     Some((total, max_align))
 }
 
-fn is_effect_only_foreign_annot(annot: &Annot, interner: &zed_intern::Interner) -> bool {
+fn is_effect_only_foreign_annot(
+    annot: &Annot,
+    ast: &AstArena,
+    interner: &zed_intern::Interner,
+) -> bool {
     !annot.args.is_empty()
         && annot.args.iter().all(|arg| {
             matches!(
@@ -125,7 +129,9 @@ fn is_effect_only_foreign_annot(annot: &Annot, interner: &zed_intern::Interner) 
                         | "orderIndependent"
                         | "commutes"
                 )
-            )
+            ) && arg
+                .value
+                .is_none_or(|eid| matches!(ast.expr(eid), Some(Expr::Bool(_) | Expr::Atom(_))))
         })
 }
 
@@ -188,7 +194,7 @@ pub(super) fn audit_foreign_decl(
     let Some(Decl::Signature { name, ty, .. }) = st.ast.decl(inner_id) else {
         return;
     };
-    if is_effect_only_foreign_annot(annot, st.interner) {
+    if is_effect_only_foreign_annot(annot, st.ast, st.interner) {
         return;
     }
     let fn_name = st.interner.resolve(*name).unwrap_or("foreign_fn");

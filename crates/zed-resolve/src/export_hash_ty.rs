@@ -12,8 +12,7 @@ use zed_syntax::ast::{
     TypeParamDecl,
 };
 
-use crate::export_hash::{HashWork, LocalHashEnv};
-use crate::export_hash_expr::hash_local_ref;
+use crate::export_hash::{HashWork, LocalHashEnv, hash_type_path};
 use crate::export_hash_gen::{hash_arrow_type, hash_type_side_tables_prefix};
 
 /// `O(1)`-lookup alpha-renaming environment backed by per-symbol slot stacks
@@ -401,34 +400,6 @@ pub(crate) fn hash_call_args(
         } else if let Some(lbl) = arg.label {
             work.push(HashWork::NameRef(lbl));
         }
-    }
-}
-
-pub(crate) fn hash_sym_slice(syms: &[SymId], interner: &StringInterner, h: &mut Hasher) {
-    h.write_u64(u64::try_from(syms.len()).unwrap_or(u64::MAX));
-    for &s in syms {
-        h.write_str(interner.resolve_or_empty(s));
-    }
-}
-
-pub(crate) fn hash_type_path(
-    path: &[SymId],
-    interner: &StringInterner,
-    local_env: &LocalHashEnv<'_>,
-    ty_alpha: &AlphaScope,
-    h: &mut Hasher,
-) {
-    if let [sym] = path {
-        if let Some(slot) = ty_alpha.lookup(*sym) {
-            h.write_tag(0x69);
-            h.write_u32(slot);
-        } else {
-            h.write_tag(0x6A);
-            hash_local_ref(*sym, interner, local_env, h);
-        }
-    } else {
-        h.write_tag(0x6B);
-        hash_sym_slice(path, interner, h);
     }
 }
 

@@ -8,8 +8,8 @@ use zed_syntax::ast::{
 };
 
 use crate::export_hash::HashWork;
+use crate::export_hash::hash_sym_slice;
 use crate::export_hash_gen::{hash_step_expr_match_for, hash_with_facet_expr};
-use crate::export_hash_ty::hash_sym_slice;
 
 pub(super) fn hash_step_expr_data(
     arena: &AstArena,

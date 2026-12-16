@@ -11,12 +11,12 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use zed_ds::{DiGraph, DiGraphBuilder, NodeId, tarjan_scc};
-use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
+use zed_hash::{Digest, Domain, FastHashMap, Hasher};
 use zed_intern::{StringInterner, SymId};
-use zed_syntax::ast::{AstArena, Decl, DeclId, ImportKind};
+use zed_syntax::ast::{AstArena, Decl, DeclId};
 
-use crate::export_hash::{ExportSummary, compute_export_summaries};
-use crate::export_hash_local::{decl_bound_syms, is_local_decl, strip_annots};
+use crate::export_hash::{ExportSummary, collect_unit_hash_context, compute_export_summaries};
+use crate::export_hash_local::{decl_bound_syms, strip_annots};
 use crate::export_hash_refs::{RefCollectEnv, collect_decl_referenced_syms};
 use crate::model::Namespace;
 
@@ -386,7 +386,7 @@ fn unit_ref_graph(
     top_decls: &[DeclId],
     interner: &StringInterner,
 ) -> (FastHashMap<SymId, usize>, Vec<SymId>, DiGraph) {
-    let (unit_aliases, top_non_local) = collect_unit_hash_context(arena, top_decls);
+    let uctx = collect_unit_hash_context(arena, top_decls);
     let mut node_of: FastHashMap<SymId, usize> = FastHashMap::default();
     let mut names = Vec::new();
     for &raw in top_decls {
@@ -398,8 +398,8 @@ fn unit_ref_graph(
         }
     }
     let env = RefCollectEnv {
-        unit_aliases: &unit_aliases,
-        top_non_local: &top_non_local,
+        unit_aliases: &uctx.unit_aliases,
+        top_non_local: &uctx.top_non_local,
         local_syms: &node_of,
         utf8_string_sym: interner.get("Utf8String"),
     };
@@ -455,41 +455,10 @@ pub fn diff_export_summaries(old: &[ExportSummary], new: &[ExportSummary]) -> Ve
 
 fn group_summaries(items: &[ExportSummary]) -> BTreeMap<(&str, &str), Vec<Digest>> {
     let mut map: BTreeMap<(&str, &str), Vec<Digest>> = BTreeMap::new();
-    for item in items {
-        map.entry((item.name.as_str(), item.kind))
+    for it in items {
+        map.entry((it.name.as_str(), it.kind))
             .or_default()
-            .push(item.digest);
+            .push(it.digest);
     }
     map
-}
-
-/// Collects top-level whole-unit import aliases (`import pkg.a [as alias]`) and
-/// non-local top-level bound symbol names for unit-qualifier disambiguation.
-pub(crate) fn collect_unit_hash_context(
-    arena: &AstArena,
-    top_decls: &[DeclId],
-) -> (BTreeMap<SymId, Vec<SymId>>, FastHashSet<SymId>) {
-    let mut unit_aliases = BTreeMap::new();
-    let mut top_non_local = FastHashSet::default();
-    for &raw_id in top_decls {
-        let inner = strip_annots(arena, raw_id);
-        match arena.decl(inner) {
-            Some(Decl::Import {
-                path,
-                kind: ImportKind::Unit { alias },
-                ..
-            }) => {
-                if let Some(qual) = alias.or_else(|| path.last().copied()) {
-                    unit_aliases.insert(qual, path.clone());
-                }
-            }
-            Some(_) if !is_local_decl(arena, inner) => {
-                for (sym, _) in decl_bound_syms(arena, inner) {
-                    top_non_local.insert(sym);
-                }
-            }
-            _ => {}
-        }
-    }
-    (unit_aliases, top_non_local)
 }

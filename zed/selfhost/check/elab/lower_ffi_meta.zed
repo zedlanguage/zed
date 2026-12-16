@@ -74,12 +74,15 @@ local strip_quotes(s: Utf8String) -> Utf8String {
 extract_str_arg(ast: AstArena, args: [CallArg], idx: int, interner: StringInterner) -> Utf8String
   | #none = match args[idx] {
   #outOfBounds -> #none,
-  a -> match a.value {
-    #none -> #none,
-    ve -> match arena_expr(ast, ve) {
-      #string(sym) -> strip_quotes(interner_resolve_or_empty(interner, sym)),
-      _ -> #none,
+  a -> match a.label {
+    #none -> match a.value {
+      #none -> #none,
+      ve -> match arena_expr(ast, ve) {
+        #string(sym) -> strip_quotes(interner_resolve_or_empty(interner, sym)),
+        _ -> #none,
+      },
     },
+    _ -> #none,
   },
 };
 

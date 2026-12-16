@@ -19,7 +19,7 @@ use zed_hash::{Digest, Domain, FastHashMap, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, Decl, DeclId};
 
-use crate::export_hash::{LocalHashEnv, hash_decl_alpha};
+use crate::export_hash::{LocalHashEnv, UnitHashContext, hash_decl_alpha};
 use crate::export_hash_refs::{RefCollectEnv, collect_decl_referenced_syms};
 
 struct SccHashCtx<'a> {
@@ -28,8 +28,7 @@ struct SccHashCtx<'a> {
     sym_to_idx: &'a FastHashMap<SymId, usize>,
     arena: &'a AstArena,
     interner: &'a StringInterner,
-    unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
-    top_non_local: &'a FastHashSet<SymId>,
+    uctx: &'a UnitHashContext,
 }
 
 /// Computes alpha-normalized digests for all top-level `local` declarations in
@@ -38,8 +37,7 @@ pub(crate) fn compute_local_helper_hashes(
     arena: &AstArena,
     top_decls: &[DeclId],
     interner: &StringInterner,
-    unit_aliases: &BTreeMap<SymId, Vec<SymId>>,
-    top_non_local: &FastHashSet<SymId>,
+    uctx: &UnitHashContext,
 ) -> BTreeMap<SymId, Digest> {
     let mut sym_to_idx: FastHashMap<SymId, usize> = FastHashMap::default();
     let mut local_syms: Vec<SymId> = Vec::new();
@@ -68,8 +66,8 @@ pub(crate) fn compute_local_helper_hashes(
     }
 
     let ref_env = RefCollectEnv {
-        unit_aliases,
-        top_non_local,
+        unit_aliases: &uctx.unit_aliases,
+        top_non_local: &uctx.top_non_local,
         local_syms: &sym_to_idx,
         utf8_string_sym: interner.get("Utf8String"),
     };
@@ -99,8 +97,7 @@ pub(crate) fn compute_local_helper_hashes(
         sym_to_idx: &sym_to_idx,
         arena,
         interner,
-        unit_aliases,
-        top_non_local,
+        uctx,
     };
     let mut resolved: BTreeMap<SymId, Digest> = BTreeMap::new();
     for comp in &scc.components {
@@ -123,8 +120,9 @@ fn hash_local_scc(comp: &[NodeId], ctx: &SccHashCtx<'_>, resolved: &mut BTreeMap
             resolved,
             self_sym: Some(sym),
             scc_slots: &empty,
-            unit_aliases: ctx.unit_aliases,
-            top_non_local: ctx.top_non_local,
+            unit_aliases: &ctx.uctx.unit_aliases,
+            selective_imports: &ctx.uctx.selective_imports,
+            top_non_local: &ctx.uctx.top_non_local,
         };
         let digest = hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
         resolved.insert(sym, digest);
@@ -176,8 +174,9 @@ fn refine_scc_colors(
                     resolved,
                     self_sym: Some(ctx.local_syms[u]),
                     scc_slots: &slots,
-                    unit_aliases: ctx.unit_aliases,
-                    top_non_local: ctx.top_non_local,
+                    unit_aliases: &ctx.uctx.unit_aliases,
+                    selective_imports: &ctx.uctx.selective_imports,
+                    top_non_local: &ctx.uctx.top_non_local,
                 };
                 (
                     hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env),
@@ -220,8 +219,9 @@ fn finalize_unique_scc(
             resolved,
             self_sym: Some(sym),
             scc_slots: canonical_slots,
-            unit_aliases: ctx.unit_aliases,
-            top_non_local: ctx.top_non_local,
+            unit_aliases: &ctx.uctx.unit_aliases,
+            selective_imports: &ctx.uctx.selective_imports,
+            top_non_local: &ctx.uctx.top_non_local,
         };
         let member_digest =
             hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
@@ -266,8 +266,9 @@ fn finalize_rooted_scc(
                 resolved,
                 self_sym: Some(ctx.local_syms[u]),
                 scc_slots: &rooted_slots,
-                unit_aliases: ctx.unit_aliases,
-                top_non_local: ctx.top_non_local,
+                unit_aliases: &ctx.uctx.unit_aliases,
+                selective_imports: &ctx.uctx.selective_imports,
+                top_non_local: &ctx.uctx.top_non_local,
             };
             let d = hash_local_decl_group(ctx.arena, &ctx.local_decls[u], ctx.interner, &env);
             h.write_digest(d);
@@ -294,8 +295,8 @@ fn rooted_scc_order(
     queue.push_back(root_u);
 
     let ref_env = RefCollectEnv {
-        unit_aliases: ctx.unit_aliases,
-        top_non_local: ctx.top_non_local,
+        unit_aliases: &ctx.uctx.unit_aliases,
+        top_non_local: &ctx.uctx.top_non_local,
         local_syms: ctx.sym_to_idx,
         utf8_string_sym: ctx.interner.get("Utf8String"),
     };
@@ -312,8 +313,9 @@ fn rooted_scc_order(
                 resolved,
                 self_sym: Some(ctx.local_syms[u]),
                 scc_slots: wl_slots,
-                unit_aliases: ctx.unit_aliases,
-                top_non_local: ctx.top_non_local,
+                unit_aliases: &ctx.uctx.unit_aliases,
+                selective_imports: &ctx.uctx.selective_imports,
+                top_non_local: &ctx.uctx.top_non_local,
             };
             let mut ordered: Vec<(Digest, DeclId)> = decls
                 .iter()

@@ -38,7 +38,7 @@ import types.arena_node.{TypeArena, TypeId};
 
 import types.arena_ops.{ty_union};
 
-import types.atoms.{without_atoms};
+import types.atoms.{extract_atoms, without_atoms};
 
 import types.subtype.{is_subtype};
 
@@ -179,11 +179,32 @@ local check_static_serialize(
     arena.never,
   )
 } else {
-  ops1 = ops.set(
-    call_id,
-    GrammarOpCall(kind: #serialize, rule_idx: rule.rule_idx, is_static: true, is_field_prop: false),
-  );
-  (ops1, arena, diags, ret_ty)
+  arg_ty = arg_tys[0] else #outOfBounds -> arena.never;
+  wa = without_atoms(arena, arg_ty);
+  ar1 = wa.arena;
+  pure = wa.id;
+  if !sub_ok(ar1, pure, rule.value_ty) {
+    (
+      ops,
+      ar1,
+      diag_bag_push(
+        diags,
+        diag_error(E_USER_GRAMMAR_INVALID, span, "grammar serialize argument does not match rule value type"),
+      ),
+      ar1.never,
+    )
+  } else {
+    ops1 = ops.set(
+      call_id,
+      GrammarOpCall(kind: #serialize, rule_idx: rule.rule_idx, is_static: true, is_field_prop: false),
+    );
+    at = extract_atoms(ar1, arg_ty);
+    (ar_out, ty_out) = if at.id.raw == at.arena.never.raw { (at.arena, ret_ty) } else {
+      u = ty_union(at.arena, [ret_ty, at.id]);
+      (u.arena, u.id)
+    };
+    (ops1, ar_out, diags, ty_out)
+  }
 };
 
 /// Dispatches a verified rule static method name to its parse/serialize rule.
@@ -375,8 +396,13 @@ try_check_grammar_instance_serialize_origin(
             expr_id,
             GrammarOpCall(kind: #serialize, rule_idx: rule.rule_idx, is_static: false, is_field_prop:),
           );
-          ret = if want_mode is #text then ar1.str_ty else ar1.bytes_ty;
-          (ops1, ar1, ret)
+          base_ret = if want_mode is #text then ar1.str_ty else ar1.bytes_ty;
+          at = extract_atoms(ar1, recv_ty);
+          (ar_out, ty_out) = if at.id.raw == at.arena.never.raw { (at.arena, base_ret) } else {
+            u = ty_union(at.arena, [base_ret, at.id]);
+            (u.arena, u.id)
+          };
+          (ops1, ar_out, ty_out)
         },
       }
     },

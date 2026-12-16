@@ -412,7 +412,16 @@ impl Fmt<'_> {
                 }
             }
             self.push_str(" in ");
-            self.push_expr(g.iter, PREC_ELSE, ind, true);
+            let next_wild_arrow = gens.get(i + 1).is_some_and(|ng| {
+                ng.binders.len() >= 2 && matches!(ng.binders.first(), Some(BindTarget::Wild))
+            });
+            let iter_prec = if next_wild_arrow && super::prec::ends_with_else_of(self.arena, g.iter)
+            {
+                PREC_OR
+            } else {
+                PREC_ELSE
+            };
+            self.push_expr(g.iter, iter_prec, ind, true);
         }
         if let Some(gd) = guard {
             self.push_str(" where ");

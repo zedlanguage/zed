@@ -9,10 +9,10 @@ use zed_syntax::ast::{
     InitTarget, PushTarget, TypeId,
 };
 
-use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash::{HashWork, LocalHashEnv, hash_sym_slice};
 use crate::export_hash_expr::hash_ident_ref;
 use crate::export_hash_refs::{RefWork, push_unshadowed};
-use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_sym_slice};
+use crate::export_hash_ty::{AlphaScope, hash_call_args};
 
 /// Hashes an `IndexedDef` declaration or statement (self-referential when
 /// `bind_in_alpha` is set).

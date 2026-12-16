@@ -12,7 +12,7 @@ use zed_resolve::DefId;
 use zed_span::Span;
 use zed_syntax::ast::{Expr, ExprId};
 use zed_syntax::user_grammar::{GrammarMode, RuleKind};
-use zed_types::{TypeId, is_subtype, without_atoms};
+use zed_types::{TypeId, extract_atoms, is_subtype, without_atoms};
 
 use crate::calls::ResolvedCallArg;
 use crate::env::TypeEnv;
@@ -294,11 +294,15 @@ fn check_static_serialize(
     args: &[ResolvedCallArg],
     span: Span,
 ) -> TypeId {
-    if rule.mode != mode || args.len() != 1 {
+    let pure_arg = args.first().map(|a| without_atoms(&mut env.arena, a.ty));
+    if rule.mode != mode
+        || args.len() != 1
+        || !pure_arg.is_some_and(|p| is_subtype(&env.arena, p, rule.value_ty).unwrap_or(false))
+    {
         env.push_diag(DiagDoc::error(
             E_USER_GRAMMAR_INVALID,
             span,
-            "grammar serialize call mode or arity mismatch",
+            "grammar serialize call mode, arity, or argument type mismatch",
         ));
         return env.arena.never;
     }
@@ -311,7 +315,12 @@ fn check_static_serialize(
             is_field_prop: false,
         },
     );
-    ret_ty
+    let atoms = extract_atoms(&mut env.arena, args[0].ty);
+    if atoms == env.arena.never {
+        ret_ty
+    } else {
+        env.arena.union([ret_ty, atoms])
+    }
 }
 
 /// Convenience field-property entrypoint for `doc.serializeText` / `doc.serializeBytes`.
@@ -382,9 +391,15 @@ pub(crate) fn try_check_grammar_instance_serialize(
             is_field_prop,
         },
     );
-    Some(if want_mode == GrammarMode::Text {
+    let base_ret = if want_mode == GrammarMode::Text {
         env.arena.str_ty
     } else {
         env.arena.bytes_ty
+    };
+    let atoms = extract_atoms(&mut env.arena, recv_ty);
+    Some(if atoms == env.arena.never {
+        base_ret
+    } else {
+        env.arena.union([base_ret, atoms])
     })
 }

@@ -11,13 +11,11 @@ use zed_syntax::ast::{
     StructLaw, TypeParamDecl,
 };
 
-use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash::{HashWork, LocalHashEnv, hash_sym_slice};
 use crate::export_hash_expr::push_hash_law_body;
 use crate::export_hash_gen::{hash_push, push_ref_push};
 use crate::export_hash_refs::{RefWork, push_call_arg_refs};
-use crate::export_hash_ty::{
-    AlphaScope, hash_call_args, hash_sym_slice, hash_type_args, hash_type_params,
-};
+use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_type_args, hash_type_params};
 use crate::model::{DefKind, ScopeKind, Visibility};
 use crate::walk::{WalkCtx, Work};
 

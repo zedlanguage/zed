@@ -8,9 +8,9 @@ use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, BindTarget, CallArg, Decl, Expr, ExprId, Stmt, StmtId, TypeId};
 
 use self::data::{hash_dot_bind_meta, hash_step_expr_data};
-use crate::export_hash::{HashWork, LocalHashEnv};
+use crate::export_hash::{HashWork, LocalHashEnv, hash_local_ref, hash_sym_slice};
 use crate::export_hash_gen::{hash_indexed_def, hash_push, hash_stmt_initial};
-use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_lit, hash_sym_slice};
+use crate::export_hash_ty::{AlphaScope, hash_call_args, hash_lit};
 
 pub(crate) fn hash_ident_ref(
     sym: SymId,
@@ -27,30 +27,8 @@ pub(crate) fn hash_ident_ref(
     }
 }
 
-pub(crate) fn hash_local_ref(
-    sym: SymId,
-    interner: &StringInterner,
-    local_env: &LocalHashEnv<'_>,
-    h: &mut Hasher,
-) {
-    if local_env.self_sym == Some(sym) {
-        h.write_tag(0x49);
-    } else if let Some(&scc_slot) = local_env.scc_slots.get(&sym) {
-        h.write_tag(0x62);
-        h.write_u32(scc_slot);
-    } else if let Some(&local_digest) = local_env.resolved.get(&sym) {
-        h.write_tag(0x47);
-        h.write_digest(local_digest);
-    } else {
-        h.write_tag(0x48);
-        h.write_str(interner.resolve_or_empty(sym));
-    }
-}
-
-pub(crate) fn has_local_binding(sym: SymId, local_env: &LocalHashEnv<'_>) -> bool {
-    local_env.self_sym == Some(sym)
-        || local_env.scc_slots.contains_key(&sym)
-        || local_env.resolved.contains_key(&sym)
+pub(crate) fn has_local_binding(sym: SymId, e: &LocalHashEnv<'_>) -> bool {
+    e.self_sym == Some(sym) || e.scc_slots.contains_key(&sym) || e.resolved.contains_key(&sym)
 }
 
 fn receiver_unit_path<'a>(
@@ -62,13 +40,12 @@ fn receiver_unit_path<'a>(
     let Expr::Name(sym) = arena.expr(receiver)? else {
         return None;
     };
-    if alpha.lookup(*sym).is_some()
+    let shadowed = alpha.lookup(*sym).is_some()
         || has_local_binding(*sym, local_env)
-        || local_env.top_non_local.contains(sym)
-    {
-        return None;
-    }
-    local_env.unit_aliases.get(sym).map(Vec::as_slice)
+        || local_env.top_non_local.contains(sym);
+    (!shadowed)
+        .then(|| local_env.unit_aliases.get(sym).map(Vec::as_slice))
+        .flatten()
 }
 
 pub(crate) fn hash_step_stmt(

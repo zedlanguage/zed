@@ -16,6 +16,7 @@ import resolve.export_hash_core.{
   AlphaScope,
   HashWork,
   LocalHashEnv,
+  has_local_binding,
   alpha_bind,
   alpha_lookup,
   dummy_annot,
@@ -68,7 +69,15 @@ hash_local_ref(
   } else {
     match local_env.scc_slots.get(raw) {
       #notFound -> match local_env.resolved.get(raw) {
-        #notFound -> {
+        #notFound -> if !local_env.top_non_local.contains(raw) {
+          match local_env.selective_imports.get(raw) {
+            #notFound -> {
+              h1 = h.write_tag(TAG_IDENT_FREE);
+              h1.write_str(interner_resolve_or_empty(interner, sym))
+            },
+            imp -> hash_sym_slice(imp, interner, h.write_tag(0x4A)),
+          }
+        } else {
           // External, public, or prelude identifier hashed by spelling.
           h1 = h.write_tag(TAG_IDENT_FREE);
           h1.write_str(interner_resolve_or_empty(interner, sym))
@@ -197,9 +206,28 @@ hash_type_path(
     hash_local_ref(sym, interner, local_env, h1)
   }
 } else {
-  // Empty or qualified dotted path hashed verbatim by segments.
+  // Expand unshadowed whole-unit alias on qualified type paths.
   h1 = h.write_tag(TAG_LAW_BODY);
-  hash_sym_slice(path, interner, h1)
+  if path.len >= 2 {
+    hd = path[0] else #outOfBounds -> SymId(raw: -1);
+    shadowed = alpha_lookup(ty_alpha, hd) >= 0
+      || has_local_binding(hd, local_env)
+      || local_env.top_non_local.contains(hd.raw);
+    if !shadowed {
+      match local_env.unit_aliases.get(hd.raw) {
+        #notFound -> hash_sym_slice(path, interner, h1),
+        up -> {
+          full = loop pi {
+            initial .acc = up;
+            while pi + 1 < path.len;
+            seg = path[pi + 1] else #outOfBounds -> SymId(raw: 0);
+            acc' = acc.push(seg);
+          }.acc;
+          hash_sym_slice(full, interner, h1)
+        },
+      }
+    } else { hash_sym_slice(path, interner, h1) }
+  } else { hash_sym_slice(path, interner, h1) }
 };
 
 /// Frames call argument labels in forward order and schedules values onto [work] in reverse.

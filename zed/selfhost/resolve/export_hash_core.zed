@@ -40,6 +40,7 @@ struct LocalHashEnv {
   self_sym: int,
   scc_slots: Map(int, int),
   unit_aliases: Map(int, [SymId]),
+  selective_imports: Map(int, [SymId]) = Map(),
   top_non_local: Set(int),
 }
 

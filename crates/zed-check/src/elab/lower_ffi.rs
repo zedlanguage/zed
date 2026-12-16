@@ -447,7 +447,11 @@ fn extract_str_arg(
     idx: usize,
     interner: &Interner,
 ) -> Option<String> {
-    let val = args.get(idx)?.value?;
+    let arg = args.get(idx)?;
+    if arg.label.is_some() {
+        return None;
+    }
+    let val = arg.value?;
     let Some(Expr::String(sym)) = ast.expr(val) else {
         return None;
     };

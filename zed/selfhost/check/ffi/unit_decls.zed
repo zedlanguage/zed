@@ -25,7 +25,7 @@ import intern.interner.{StringInterner, SymId, interner_resolve};
 
 import span.types.{Span, span_synthetic};
 
-import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_ty, arena_type_span};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty, arena_type_span};
 
 import syntax.ast.decl_annot.{Annot};
 
@@ -33,7 +33,7 @@ import syntax.ast.decl_item.{StructField};
 
 import syntax.ast.ty_pat.{ArrowParam};
 
-import syntax.ast.ids.{DeclId};
+import syntax.ast.ids.{DeclId, ExprId};
 
 /// Solves C11 `(size, align)` of a plain (non-`@foreign`) struct for `@export("c")` parameter/return audit.
 local try_solve_plain_c_struct(
@@ -218,25 +218,28 @@ populate_export_plain_structs(
   }
 }
 
+/// Returns `true` when `@foreign` named flag [s] has a boolean/atom value and effect-metadata label.
+local is_effect_flag(ast: AstArena, it: StringInterner, s: SymId, val: ExprId | #none) -> bool {
+  ok_v = match val { #none -> true, e -> arena_expr(ast, e) is #bool(_) || arena_expr(ast, e) is #atom(_) };
+  k = interner_resolve(it, s) else #none -> "";
+  ok_v
+    && (k == "pure"
+      || k == "readOnly"
+      || k == "readsExternal"
+      || k == "writesExternal"
+      || k == "orderIndependent"
+      || k == "commutes")
+}
+
 /// Returns `true` when `@foreign(...)` carries exclusively effect-metadata named flags.
-local is_effect_only_foreign_annot(annot: Annot, it: StringInterner) -> bool = annot.args.len > 0
+local is_effect_only_foreign_annot(annot: Annot, ast: AstArena, it: StringInterner) -> bool = annot.args.len
+  > 0
   && loop i {
     initial .ok = true;
     while i < annot.args.len && ok;
     ok' = match annot.args[i] {
       #outOfBounds -> false,
-      arg -> match arg.label {
-        #none -> false,
-        s -> match interner_resolve(it, s) {
-          "pure" -> true,
-          "readOnly" -> true,
-          "readsExternal" -> true,
-          "writesExternal" -> true,
-          "orderIndependent" -> true,
-          "commutes" -> true,
-          _ -> false,
-        },
-      },
+      arg -> match arg.label { #none -> false, s -> is_effect_flag(ast, it, s, arg.value) },
     };
   }.ok;
 
@@ -352,7 +355,7 @@ audit_foreign_decl(
   inner_id: DeclId,
   is_cryptosafe: bool,
   is_declassified: bool,
-) -> UnitAuditState = if is_effect_only_foreign_annot(annot, it) { st } else {
+) -> UnitAuditState = if is_effect_only_foreign_annot(annot, ast, it) { st } else {
   match arena_decl(ast, inner_id) {
     #signature(sig) -> {
       fn_name = match interner_resolve(it, sig.name) { #none -> "foreign_fn", s -> s };

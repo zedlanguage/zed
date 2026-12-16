@@ -53,7 +53,7 @@ import syntax.format.options.{
   lookup_sort_dir,
 };
 
-import syntax.format.prec.{comma_item_min_prec_of};
+import syntax.format.prec.{ends_with_else_of, comma_item_min_prec_of};
 
 import syntax.format.prec_lead.{annot_operand_needs_parens};
 
@@ -322,7 +322,13 @@ canon_expand_for(c: CanonFmt, gens: [ForGen], guard: ExprId | #none, body: ExprI
             #wild -> canon_push_text(b1, "_"),
           };
         }.b;
-        cur' = canon_push_expr(canon_push_text(cb, " in "), g.iter, prec_else(), true);
+        next_wild_arrow = match gens[i + 1] else #outOfBounds -> #none {
+          #none -> false,
+          ng -> ng.binders.len >= 2
+            && match ng.binders[0] else #outOfBounds -> #wild { #wild -> true, #name(_) -> false },
+        };
+        ip = if next_wild_arrow && ends_with_else_of(cb.arena, g.iter) then prec_or() else prec_else();
+        cur' = canon_push_expr(canon_push_text(cb, " in "), g.iter, ip, true);
       },
     };
   }.cur;

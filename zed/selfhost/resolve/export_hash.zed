@@ -102,7 +102,15 @@ compute_export_summaries(arena: AstArena, top_decls: [int], interner: StringInte
   unit_aliases = ctx[0];
   top_non_local = ctx[1];
   local_hashes = compute_local_helper_hashes(arena, top_decls, interner, unit_aliases, top_non_local);
-  env = LocalHashEnv(resolved: local_hashes, self_sym: -1, scc_slots: Map(), unit_aliases:, top_non_local:);
+  selective_imports = collect_selective_imports(arena, top_decls);
+  env = LocalHashEnv(
+    resolved: local_hashes,
+    self_sym: -1,
+    scc_slots: Map(),
+    unit_aliases:,
+    selective_imports:,
+    top_non_local:,
+  );
   raw = loop i {
     initial .out: [ExportSummary] = [];
     while i < top_decls.len;
@@ -261,3 +269,30 @@ diff_export_summaries(old: [ExportSummary], new: [ExportSummary]) -> [Utf8String
     };
   }.diffs
 }
+
+/// Collects top-level selective imports (`import pkg.a.{x}`) as `SymId.raw -> full path`.
+///
+/// ## Params
+/// - [arena]: Source `AstArena`.
+/// - [top_decls]: Top-level declaration IDs.
+///
+/// ## Returns
+/// Map from imported local symbol ID to canonical `[path..., name]`.
+local collect_selective_imports(arena: AstArena, top_decls: [int]) -> Map(int, [SymId]) = loop i {
+  initial .sel: Map(int, [SymId]) = Map();
+  while i < top_decls.len;
+  raw_id = get_int(top_decls, i, -1);
+  inner = strip_annots(arena, raw_id);
+  sel' = match ast_decl(arena, inner) {
+    #declImport(imp) -> match imp.kind {
+      #importSelective(names) -> loop ni {
+        initial .m = sel;
+        while ni < names.len;
+        nm = names[ni] else #outOfBounds -> SymId(raw: -1);
+        m' = if nm.raw >= 0 then m.set(nm.raw, imp.path.push(nm)) else m;
+      }.m,
+      _ -> sel,
+    },
+    _ -> sel,
+  };
+}.sel;

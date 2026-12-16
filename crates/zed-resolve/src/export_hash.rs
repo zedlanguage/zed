@@ -12,12 +12,14 @@ use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::{StringInterner, SymId};
 use zed_syntax::ast::{AstArena, Decl, DeclId, ExprId, Param, PatId, StmtId, TypeId};
 
-pub(crate) use crate::export_hash_symbol::collect_unit_hash_context;
+pub(crate) use crate::export_hash_ctx::{
+    collect_unit_hash_context, hash_local_ref, hash_sym_slice, hash_type_path,
+};
 pub use crate::export_hash_symbol::diff_export_summaries;
 
 use crate::export_hash_expr::{
-    hash_decl_bind, hash_decl_dot_meta, hash_decl_indexed, hash_ident_ref, hash_local_ref,
-    hash_step_expr, hash_step_stmt,
+    hash_decl_bind, hash_decl_dot_meta, hash_decl_indexed, hash_ident_ref, hash_step_expr,
+    hash_step_stmt,
 };
 use crate::export_hash_gen::hash_push;
 use crate::export_hash_local::{
@@ -39,12 +41,20 @@ pub struct ExportSummary {
     pub digest: Digest,
 }
 
+/// Top-level import and binding context for canonical export hashing.
+pub(crate) struct UnitHashContext {
+    pub(crate) unit_aliases: BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) selective_imports: BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) top_non_local: FastHashSet<SymId>,
+}
+
 /// Resolution table for local top-level helpers, unit qualifiers, and active SCC slots.
 pub(crate) struct LocalHashEnv<'a> {
     pub(crate) resolved: &'a BTreeMap<SymId, Digest>,
     pub(crate) self_sym: Option<SymId>,
     pub(crate) scc_slots: &'a BTreeMap<SymId, u32>,
     pub(crate) unit_aliases: &'a BTreeMap<SymId, Vec<SymId>>,
+    pub(crate) selective_imports: &'a BTreeMap<SymId, Vec<SymId>>,
     pub(crate) top_non_local: &'a FastHashSet<SymId>,
 }
 
@@ -75,16 +85,16 @@ pub fn compute_export_summaries(
     top_decls: &[DeclId],
     interner: &StringInterner,
 ) -> Vec<ExportSummary> {
-    let (unit_aliases, top_non_local) = collect_unit_hash_context(arena, top_decls);
-    let local_hashes =
-        compute_local_helper_hashes(arena, top_decls, interner, &unit_aliases, &top_non_local);
+    let uctx = collect_unit_hash_context(arena, top_decls);
+    let local_hashes = compute_local_helper_hashes(arena, top_decls, interner, &uctx);
     let empty_scc = BTreeMap::new();
     let env = LocalHashEnv {
         resolved: &local_hashes,
         self_sym: None,
         scc_slots: &empty_scc,
-        unit_aliases: &unit_aliases,
-        top_non_local: &top_non_local,
+        unit_aliases: &uctx.unit_aliases,
+        selective_imports: &uctx.selective_imports,
+        top_non_local: &uctx.top_non_local,
     };
 
     let mut summaries = Vec::new();

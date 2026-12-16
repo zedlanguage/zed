@@ -221,7 +221,8 @@ fn propagate_one_call_site(
     let (recv_mask, arg_masks, arg_labels) =
         eval_call_arg_masks(ctx, scan, call_eid, call_expr, cs_mask, memo);
     let union_passed = arg_masks.iter().fold(recv_mask, |acc, &m| acc | m);
-    if union_passed == 0 {
+    let eff_cs = cs_mask | union_passed;
+    if eff_cs == 0 {
         return (false, false);
     }
     let has_recv = matches!(
@@ -236,7 +237,7 @@ fn propagate_one_call_site(
         let param_offset = usize::from(!info.is_method && has_recv);
         if has_recv {
             if info.is_method && recv_mask != 0 {
-                if mark_callee_body(ctx, dead, scan, info.body, union_passed, recv_mask) {
+                if mark_callee_body(ctx, dead, scan, info.body, eff_cs, recv_mask) {
                     cs_changed = true;
                 }
             } else if let Some((_, Some(pdef))) = info.params.first()
@@ -246,9 +247,9 @@ fn propagate_one_call_site(
                 sec_seeds.push((*pdef, recv_mask));
             }
         }
-        if (info.active_cs_mask | union_passed) != info.active_cs_mask {
-            set_target_active_mask(scan, tgt, info.active_cs_mask | union_passed);
-            if mark_callee_body(ctx, dead, scan, info.body, union_passed, 0) {
+        if (info.active_cs_mask | eff_cs) != info.active_cs_mask {
+            set_target_active_mask(scan, tgt, info.active_cs_mask | eff_cs);
+            if mark_callee_body(ctx, dead, scan, info.body, eff_cs, 0) {
                 cs_changed = true;
             }
         }

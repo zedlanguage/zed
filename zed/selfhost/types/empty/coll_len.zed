@@ -53,7 +53,7 @@ type LenScanStatus = #go | #empty | #refusal(TypeRefusal);
 /// - [len]: Narrowed positive length domain.
 /// - [inexact]: Functions whose parameter length was not classified exactly.
 /// - [status]: Scan progress.
-struct LenScan { len: IntDomain, inexact: [UnaryFnParts], status: LenScanStatus }
+struct LenScan { len: IntDomain, exact: [UnaryFnParts], inexact: [UnaryFnParts], status: LenScanStatus }
 
 /// Returns `true` while the length scan should continue.
 ///
@@ -93,26 +93,43 @@ schedule_array_conj(
   #none -> #ok(SchedOut(pool:, out:, ok: true)),
   #ok(len0) -> {
     ef: [UnaryFnParts] = [];
-    // Narrow the length by every exactly-classified positive function parameter.
-    st = loop i {
-      initial .sc = LenScan(len: len0, inexact: ef, status: #go);
-      while i < pos_fns.len && len_scan_live(sc);
-      pf = pos_fns[i] else #outOfBounds -> unary_fn_empty();
-      sc' = match classify_fn_param_len(arena, pf.param) {
-        #refusal(r) -> sc with { status = #refusal(r) },
-        #ok(#exactMinLen(min_len)) -> match clip_int_domain_ge(sc.len, min_len) {
-          #none -> sc with { status = #empty },
-          clipped -> sc with { len = clipped },
-        },
-        #ok(#impossible) -> sc with { status = #empty },
-        #ok(#inexact) -> sc with { inexact = sc.inexact.push(pf) },
-        #ok(#empty) -> sc,
+    // Any negative function with empty parameter vacuously covers every array.
+    neg_st = loop i {
+      initial .st: LenScanStatus = #go;
+      while i < neg_fns.len && match st { #go -> true, _ -> false };
+      nf = neg_fns[i] else #outOfBounds -> unary_fn_empty();
+      st' = match classify_fn_param_len(arena, nf.param) {
+        #refusal(r) -> #refusal(r),
+        #ok(#empty) -> #empty,
+        _ -> st,
       };
-    }.sc;
-    match st.status {
+    }.st;
+    match neg_st {
       #refusal(r) -> #refusal(r),
       #empty -> #ok(SchedOut(pool:, out:, ok: true)),
-      #go -> schedule_split(arena, pos_arrs, pos_fns, st.len, st.inexact, neg_arrs, neg_fns, pool, out),
+      #go -> {
+        // Narrow the length by every exactly-classified positive function parameter.
+        st = loop i {
+          initial .sc = LenScan(len: len0, exact: ef, inexact: ef, status: #go);
+          while i < pos_fns.len && len_scan_live(sc);
+          pf = pos_fns[i] else #outOfBounds -> unary_fn_empty();
+          sc' = match classify_fn_param_len(arena, pf.param) {
+            #refusal(r) -> sc with { status = #refusal(r) },
+            #ok(#exactMinLen(min_len)) -> match clip_int_domain_ge(sc.len, min_len) {
+              #none -> sc with { status = #empty },
+              clipped -> sc with { len = clipped, exact = sc.exact.push(pf) },
+            },
+            #ok(#impossible) -> sc with { status = #empty },
+            #ok(#inexact) -> sc with { inexact = sc.inexact.push(pf) },
+            #ok(#empty) -> sc,
+          };
+        }.sc;
+        match st.status {
+          #refusal(r) -> #refusal(r),
+          #empty -> #ok(SchedOut(pool:, out:, ok: true)),
+          #go -> schedule_split(arena, pos_arrs, st.exact, st.len, st.inexact, neg_arrs, neg_fns, pool, out),
+        }
+      },
     }
   },
 };
@@ -138,7 +155,7 @@ schedule_array_conj(
 local schedule_split(
   arena: TypeArena,
   pos_arrs: [ArrayParts],
-  pos_fns: [UnaryFnParts],
+  exact_pos_fns: [UnaryFnParts],
   pos_len: IntDomain,
   inexact: [UnaryFnParts],
   neg_arrs: [ArrayParts],
@@ -147,28 +164,27 @@ local schedule_split(
   out: [int],
 ) -> SchedRes {
   ei: [int] = [];
-  elems_a = loop i {
+  arr_elems = loop i {
     while i < pos_arrs.len;
     initial .acc = ei;
     acc' = acc.push((pos_arrs[i] else #outOfBounds -> array_parts_empty()).elem);
   }.acc;
-  all_pos = loop i {
-    while i < pos_fns.len;
-    initial .acc = elems_a;
-    acc' = acc.push((pos_fns[i] else #outOfBounds -> unary_fn_empty()).ret);
-  }.acc;
   s0 = if idom_contains(pos_len, 0) { push_len0_check(inexact, neg_arrs, neg_fns, pool, out) } else {
     SchedOut(pool:, out:, ok: true)
   };
-  has_never = arr_contains_int(all_pos, arena.never.raw);
   if !s0.ok { #ok(s0) } else {
-    s1 = if idom_contains(pos_len, 1) && !has_never {
-      push_len1_check(all_pos, inexact, neg_arrs, neg_fns, s0.pool, s0.out)
+    len1_elems = loop i {
+      while i < exact_pos_fns.len;
+      initial .acc = arr_elems;
+      acc' = acc.push((exact_pos_fns[i] else #outOfBounds -> unary_fn_empty()).ret);
+    }.acc;
+    s1 = if idom_contains(pos_len, 1) && !arr_contains_int(len1_elems, arena.never.raw) {
+      push_len1_check(len1_elems, inexact, neg_arrs, neg_fns, s0.pool, s0.out)
     } else { s0 };
     match clip_int_domain_ge(pos_len, 2) {
       #none -> #ok(s1),
-      ge2 -> if has_never { #ok(s1) } else {
-        push_len_ge2_check(arena, all_pos, ge2, inexact, neg_arrs, neg_fns, s1.pool, s1.out)
+      ge2 -> if arr_contains_int(arr_elems, arena.never.raw) { #ok(s1) } else {
+        push_len_ge2_check(arena, arr_elems, ge2, exact_pos_fns, inexact, neg_arrs, neg_fns, s1.pool, s1.out)
       },
     }
   }

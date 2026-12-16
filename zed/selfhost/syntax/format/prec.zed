@@ -456,7 +456,7 @@ local starts_with_paren_lambda_of(arena: AstArena, id: ExprId) -> bool = match a
 };
 
 /// True if formatting [id] ends with an unparenthesized `else` clause (directly or via lambdas).
-local ends_with_else_of(arena: AstArena, id: ExprId) -> bool = loop i {
+ends_with_else_of(arena: AstArena, id: ExprId) -> bool = loop i {
   initial .cur = id;
   initial .done = false;
   initial .hit = false;

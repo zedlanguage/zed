@@ -85,19 +85,15 @@ pub(crate) fn schedule_array_clause(
     out: &mut Vec<EmptyGoal>,
 ) -> Result<bool, TypeRefusal> {
     let is_universe = pos_conj.is_empty() && pos_disj.is_empty();
-    if !is_universe
-        && !pos_conj
-            .iter()
-            .chain(pos_disj.iter())
-            .any(|&p| matches!(arena.get(p), Some(TypeNode::Array { .. })))
-    {
+    let has_arr = |&p: &TypeId| matches!(arena.get(p), Some(TypeNode::Array { .. }));
+    if !is_universe && !pos_conj.iter().chain(pos_disj).any(has_arr) {
         return Ok(true);
     }
-    let neg_arrs: Vec<ArrayParts> = neg
+    let neg_arrs: Vec<_> = neg
         .iter()
         .filter_map(|&n| extract_array(arena, n))
         .collect();
-    let neg_fns: Vec<UnaryFnParts> = neg
+    let neg_fns: Vec<_> = neg
         .iter()
         .filter_map(|&n| extract_unary_fn(arena, n))
         .collect();
@@ -110,11 +106,11 @@ pub(crate) fn schedule_array_clause(
     }
     let neg_set: FastHashSet<TypeId> = neg.iter().copied().collect();
     if !pos_conj.is_empty() {
-        let pos_arrs: Vec<ArrayParts> = pos_conj
+        let pos_arrs: Vec<_> = pos_conj
             .iter()
             .filter_map(|&p| extract_array(arena, p))
             .collect();
-        let pos_fns: Vec<UnaryFnParts> = pos_conj
+        let pos_fns: Vec<_> = pos_conj
             .iter()
             .filter_map(|&p| extract_unary_fn(arena, p))
             .collect();
@@ -175,7 +171,12 @@ fn schedule_array_conj(
     let Some(mut pos_len) = meet_array_lens(pos_arrs)? else {
         return Ok(true);
     };
-    let mut inexact_pos_fns: Vec<UnaryFnParts> = Vec::new();
+    for nf in neg_fns {
+        if classify_fn_param_len(arena, nf.param)? == FnParamLen::Empty {
+            return Ok(true);
+        }
+    }
+    let (mut exact_pos_fns, mut inexact_pos_fns) = (Vec::new(), Vec::new());
     for pf in pos_fns {
         match classify_fn_param_len(arena, pf.param)? {
             FnParamLen::Empty => {}
@@ -184,34 +185,39 @@ fn schedule_array_conj(
                     return Ok(true);
                 };
                 pos_len = clipped;
+                exact_pos_fns.push(*pf);
             }
             FnParamLen::Impossible => return Ok(true),
             FnParamLen::Inexact => inexact_pos_fns.push(*pf),
         }
     }
-    let mut all_pos_elems: Vec<TypeId> = pos_arrs.iter().map(|a| a.elem).collect();
-    all_pos_elems.extend(pos_fns.iter().map(|f| f.ret));
-    let zero = Int::zero();
-    if pos_len.contains(&zero) && !push_len0_check(&inexact_pos_fns, neg_arrs, neg_fns, out) {
+    let arr_pos_elems: Vec<TypeId> = pos_arrs.iter().map(|a| a.elem).collect();
+    if pos_len.contains(&Int::zero()) && !push_len0_check(&inexact_pos_fns, neg_arrs, neg_fns, out)
+    {
         return Ok(false);
     }
-    let one = Int::one();
-    if pos_len.contains(&one) && !all_pos_elems.contains(&arena.never) {
-        push_len1_check(&all_pos_elems, &inexact_pos_fns, neg_arrs, neg_fns, out);
+    if pos_len.contains(&Int::one()) {
+        let len1: Vec<_> = arr_pos_elems
+            .iter()
+            .copied()
+            .chain(exact_pos_fns.iter().map(|f| f.ret))
+            .collect();
+        if !len1.contains(&arena.never) {
+            push_len1_check(&len1, &inexact_pos_fns, neg_arrs, neg_fns, out);
+        }
     }
     let Some(pos_len_ge2) = clip_int_domain_ge(&pos_len, Int::from(2i64)) else {
         return Ok(true);
     };
-    if all_pos_elems.contains(&arena.never) {
+    if arr_pos_elems.contains(&arena.never) {
         return Ok(true);
     }
     push_len_ge2_check(
         arena,
-        &all_pos_elems,
+        &arr_pos_elems,
         pos_len_ge2,
-        &inexact_pos_fns,
-        neg_arrs,
-        neg_fns,
+        (&exact_pos_fns, &inexact_pos_fns),
+        (neg_arrs, neg_fns),
         out,
     )?;
     Ok(true)
@@ -223,8 +229,7 @@ fn push_len0_check(
     neg_fns: &[UnaryFnParts],
     out: &mut Vec<EmptyGoal>,
 ) -> bool {
-    let zero = Int::zero();
-    if neg_arrs.iter().any(|n| n.len.contains(&zero)) {
+    if neg_arrs.iter().any(|n| n.len.contains(&Int::zero())) {
         return true;
     }
     let mut or_goals: Vec<EmptyGoal> = Vec::with_capacity(pos_fns.len() + neg_fns.len());
@@ -237,11 +242,7 @@ fn push_len0_check(
     if or_goals.is_empty() {
         return false;
     }
-    or_goals.reverse();
-    out.push(EmptyGoal::Any {
-        pending: or_goals,
-        memo: None,
-    });
+    push_any_rev(or_goals, out);
     true
 }
 
@@ -253,7 +254,7 @@ fn push_len1_check(
     out: &mut Vec<EmptyGoal>,
 ) {
     let one = Int::one();
-    let len1_neg_elems: Vec<TypeId> = neg_arrs
+    let len1_neg_elems: Vec<_> = neg_arrs
         .iter()
         .filter(|n| n.len.contains(&one))
         .map(|n| n.elem)
@@ -298,20 +299,15 @@ fn push_len1_check(
             "multi-negative length-1 array callable cover",
         ));
     }
-    or_goals.reverse();
-    out.push(EmptyGoal::Any {
-        pending: or_goals,
-        memo: None,
-    });
+    push_any_rev(or_goals, out);
 }
 
 fn push_len_ge2_check(
     arena: &TypeArena,
     all_pos_elems: &[TypeId],
     pos_len_ge2: IntDomain,
-    inexact_pos_fns: &[UnaryFnParts],
-    neg_arrs: &[ArrayParts],
-    neg_fns: &[UnaryFnParts],
+    (exact_pos_fns, inexact_pos_fns): (&[UnaryFnParts], &[UnaryFnParts]),
+    (neg_arrs, neg_fns): (&[ArrayParts], &[UnaryFnParts]),
     out: &mut Vec<EmptyGoal>,
 ) -> Result<(), TypeRefusal> {
     let mut or_goals: Vec<EmptyGoal> = Vec::new();
@@ -323,6 +319,13 @@ fn push_len_ge2_check(
             neg: Vec::new(),
         }
     });
+    for pf in exact_pos_fns {
+        let pos = all_pos_elems.iter().copied().chain([pf.ret]).collect();
+        or_goals.push(EmptyGoal::ConjDiff {
+            pos,
+            neg: Vec::new(),
+        });
+    }
     let max_idx = match pos_len_ge2.interval().hi() {
         Some(Bound::Finite(hi)) => Some(hi.sub(&Int::one())),
         _ => None,
@@ -367,11 +370,7 @@ fn push_len_ge2_check(
             "multi-negative array disjunction cover",
         ));
     }
-    or_goals.reverse();
-    out.push(EmptyGoal::Any {
-        pending: or_goals,
-        memo: None,
-    });
+    push_any_rev(or_goals, out);
     Ok(())
 }
 
@@ -401,10 +400,6 @@ fn collect_len_ge2_negs(
     let two = Int::from(2i64);
     for nf in neg_fns {
         match classify_fn_param_len(arena, nf.param)? {
-            FnParamLen::Empty => {
-                or_goals.push(elem_covered_goal(all_pos_elems, nf.ret));
-                base_partial += 1;
-            }
             FnParamLen::ExactMinLen(min_req) => {
                 let eff_min = if min_req < two { two.clone() } else { min_req };
                 let nf_len = clip_int_domain_ge(&nonneg_int_domain(), eff_min)
@@ -416,7 +411,7 @@ fn collect_len_ge2_negs(
                     part_cands.push((nf.ret, nf_len));
                 }
             }
-            FnParamLen::Impossible => {}
+            FnParamLen::Empty | FnParamLen::Impossible => {}
             FnParamLen::Inexact => {
                 or_goals.push(EmptyGoal::All {
                     pending: vec![
@@ -491,4 +486,12 @@ pub(crate) fn coll_covered_goal(pos_elems: &[TypeId], neg_elems: &[TypeId]) -> E
         pending,
         memo: None,
     }
+}
+
+fn push_any_rev(mut pending: Vec<EmptyGoal>, out: &mut Vec<EmptyGoal>) {
+    pending.reverse();
+    out.push(EmptyGoal::Any {
+        pending,
+        memo: None,
+    });
 }

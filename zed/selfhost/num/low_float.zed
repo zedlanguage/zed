@@ -35,7 +35,7 @@ import num.consts.{
 
 import num.bfloat16.{canon_bf16_from_f64, canon_bf16_to_f64};
 
-import num.convert_cast.{int_to_f64_round, rat_to_f64_round};
+import num.error.{Ord, ord_is_lt};
 
 import num.float.{
   F64_ABS_MASK,
@@ -50,9 +50,27 @@ import num.float.{
 
 import num.float16.{canon_f16_from_f64, canon_f16_to_f64};
 
-import num.int.{Int};
+import num.int.{
+  Int,
+  int_abs,
+  int_add,
+  int_bit_len,
+  int_cmp,
+  int_from_zed,
+  int_is_negative,
+  int_is_zero,
+  int_mul,
+  int_neg,
+  int_one,
+  int_sub,
+  int_to_zed,
+};
+
+import num.int.ops.{int_shl, int_shr_mag};
 
 import num.rat.{Rat};
+
+import num.rat.float_conv.{rat_to_f64_rne};
 
 /// Overflow rounding disposition when encoding values exceeding `max_finite`.
 type OverflowMode = #nonSaturate | #saturate;
@@ -168,7 +186,7 @@ float_format_spec(fmt: FloatFormat) -> FloatFormatSpec = match fmt {
   #f128 -> mk_spec(15, 112, 16383, -16382, 16383, true, true, true, 1.7976931348623157e308),
   #f64 -> mk_spec(11, 52, 1023, -1022, 1023, true, true, true, 1.7976931348623157e308),
   #f32 -> mk_spec(8, 23, 127, -126, 127, true, true, true, 3.4028234663852886e38),
-  #tf32 -> mk_spec(8, 10, 127, -126, 127, true, true, true, 3.401160568173294e38),
+  #tf32 -> mk_spec(8, 10, 127, -126, 127, true, true, true, 3.4011621342146535e38),
   #f16 -> mk_spec(5, 10, 15, -14, 15, true, true, true, 65504.0),
   #bf16 -> mk_spec(8, 7, 127, -126, 127, true, true, true, 3.3895313892515355e38),
   #f8e4m3 -> mk_spec(4, 3, 7, -6, 7, true, true, true, 240.0),
@@ -229,7 +247,9 @@ local round_sub_f64_general(bits: int, neg: bool, spec: FloatFormatSpec, overflo
 /// Rounds `value` to OCP MX `e8m0` unsigned pure-exponent block scale (`2^e`, `e in [-127, 127]`).
 local round_e8m0(bits: int, neg: bool, overflow: OverflowMode) -> f64 {
   abs_bits = bitAnd(bits, F64_ABS_MASK);
-  if neg || abs_bits > F64_POS_INF_BITS || abs_bits == 0 { 0.0 / 0.0 } else if abs_bits == F64_POS_INF_BITS {
+  if abs_bits == 0 {
+    match overflow { #saturate -> pow2_f64(-F32_EXP_BIAS), #nonSaturate -> 0.0 / 0.0 }
+  } else if neg || abs_bits > F64_POS_INF_BITS { 0.0 / 0.0 } else if abs_bits == F64_POS_INF_BITS {
     match overflow { #saturate -> pow2_f64(F32_EMAX), #nonSaturate -> 0.0 / 0.0 }
   } else {
     exp_raw = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_MASK);
@@ -237,10 +257,8 @@ local round_e8m0(bits: int, neg: bool, overflow: OverflowMode) -> f64 {
     e0 = exp_raw - F64_EXP_BIAS;
     // RNE on pure power-of-two scale: midpoint between 2^e and 2^(e+1) is 1.5 * 2^e.
     mid = shl(1, F64_HALF_FRAC_SHIFT);
-    e1 = if frac > mid || frac == mid && bitAnd(e0, 1) != 0 then e0 + 1 else e0;
-    if e1 < -F32_EXP_BIAS {
-      match overflow { #saturate -> pow2_f64(-F32_EXP_BIAS), #nonSaturate -> 0.0 / 0.0 }
-    } else if e1 > F32_EMAX {
+    e1 = if frac > mid || frac == mid && bitAnd(e0 + F32_EXP_BIAS, 1) != 0 then e0 + 1 else e0;
+    if e1 < -F32_EXP_BIAS { pow2_f64(-F32_EXP_BIAS) } else if e1 > F32_EMAX {
       match overflow { #saturate -> pow2_f64(F32_EMAX), #nonSaturate -> 0.0 / 0.0 }
     } else { pow2_f64(e1) }
   }
@@ -261,7 +279,7 @@ round_f64_by_format(value: f64, fmt: FloatFormat, overflow: OverflowMode) -> f64
   neg = shr(bits, I64_SIGN_SHIFT) != 0;
   spec = float_format_spec(fmt);
   if fmt == #e8m0 { round_e8m0(bits, neg, overflow) } else if abs_bits > F64_POS_INF_BITS {
-    if spec.has_nan then 0.0 / 0.0 else signed_max(neg, spec.max_finite)
+    0.0 / 0.0
   } else if abs_bits == F64_POS_INF_BITS { overflow_value(neg, spec, overflow) } else if abs_bits == 0 {
     signed_zero(neg, spec.has_signed_zero)
   } else {
@@ -289,14 +307,105 @@ round_f64_by_format_tag(value: f64, tag: int) -> f64 | #none = match decode_form
   (fmt, ov) -> round_f64_by_format(value, fmt, ov),
 };
 
+/// Compares positive `num` against `den * 2^e` exactly using bit shifts.
+local lf_cmp_shifted(num: Int, den: Int, e: int) -> Ord = if e >= 0 then int_cmp(
+  num,
+  int_shl(den, e),
+) else int_cmp(int_shl(num, -e), den);
+
+/// Computes exact `(q, rem, denom)` for `num / (den * 2^shift)` with `0 <= q < 2^54`.
+local lf_div_rem_shifted(num: Int, den: Int, shift: int) -> { q: int, rem: Int, denom: Int } {
+  pair = if shift >= 0 {
+    .n = num;
+    .d = int_shl(den, shift);
+  } else {
+    .n = int_shl(num, -shift);
+    .d = den;
+  };
+  s = max(int_bit_len(pair.d) - I64_SIGN_SHIFT, 0);
+  d_hi = max(int_to_zed(int_shr_mag(pair.d, s)), 1);
+  n_hi = int_to_zed(int_shr_mag(pair.n, s));
+  q0 = n_hi div d_hi;
+  prod0 = int_mul(pair.d, int_from_zed(q0));
+  fixed = if ord_is_lt(int_cmp(pair.n, prod0)) {
+    .q = q0 - 1;
+    .prod = int_sub(prod0, pair.d);
+  } else {
+    .q = q0;
+    .prod = prod0;
+  };
+  .q = fixed.q;
+  .rem = int_sub(pair.n, fixed.prod);
+  .denom = pair.d;
+}
+
+/// Exact single-step RNE rounding of `(-1)^neg * (num / den)` to OCP MX `e8m0`.
+local round_ratio_e8m0(num: Int, den: Int, neg: bool, overflow: OverflowMode) -> f64 {
+  if int_is_zero(num) {
+    match overflow { #saturate -> pow2_f64(-F32_EXP_BIAS), #nonSaturate -> 0.0 / 0.0 }
+  } else if neg { 0.0 / 0.0 } else {
+    diff = int_bit_len(num) - int_bit_len(den);
+    if diff < -F32_EXP_BIAS - 1 { pow2_f64(-F32_EXP_BIAS) } else if diff > F32_EMAX + 1 {
+      match overflow { #saturate -> pow2_f64(F32_EMAX), #nonSaturate -> 0.0 / 0.0 }
+    } else {
+      e0 = if ord_is_lt(lf_cmp_shifted(num, den, diff)) then diff - 1 else diff;
+      three_den = int_mul(den, int_from_zed(3));
+      e1 = match lf_cmp_shifted(num, three_den, e0 - 1) {
+        #gt -> e0 + 1,
+        #eq -> if bitAnd(e0 + F32_EXP_BIAS, 1) != 0 then e0 + 1 else e0,
+        #lt -> e0,
+      };
+      if e1 < -F32_EXP_BIAS { pow2_f64(-F32_EXP_BIAS) } else if e1 > F32_EMAX {
+        match overflow { #saturate -> pow2_f64(F32_EMAX), #nonSaturate -> 0.0 / 0.0 }
+      } else { pow2_f64(e1) }
+    }
+  }
+}
+
+/// Exact single-step RNE rounding of `(-1)^neg * (num / den)` directly into [fmt] without double rounding.
+local round_ratio_by_format(num: Int, den: Int, neg: bool, fmt: FloatFormat, overflow: OverflowMode) -> f64 {
+  if fmt == #e8m0 { round_ratio_e8m0(num, den, neg, overflow) } else {
+    spec = float_format_spec(fmt);
+    if int_is_zero(num) { signed_zero(neg, spec.has_signed_zero) } else if fmt == #f128 || fmt == #f64 {
+      signed_n = if neg then int_neg(num) else num;
+      rat_to_f64_rne(Rat(num: signed_n, den:))
+    } else {
+      prec = spec.mant_bits + 1;
+      diff = int_bit_len(num) - int_bit_len(den);
+      if diff > spec.emax + 1 { overflow_value(neg, spec, overflow) } else if diff < spec.emin - prec {
+        signed_zero(neg, spec.has_signed_zero)
+      } else {
+        e = if ord_is_lt(lf_cmp_shifted(num, den, diff)) then diff - 1 else diff;
+        if e > spec.emax { overflow_value(neg, spec, overflow) } else if e < spec.emin - prec {
+          signed_zero(neg, spec.has_signed_zero)
+        } else {
+          target_lsb = if e < spec.emin then spec.emin - spec.mant_bits else e - spec.mant_bits;
+          dr = lf_div_rem_shifted(num, den, target_lsb);
+          two_rem = int_add(dr.rem, dr.rem);
+          round_up = match int_cmp(two_rem, dr.denom) {
+            #gt -> true,
+            #eq -> bitAnd(dr.q, 1) == 1,
+            #lt -> false,
+          };
+          q_rounded = if round_up then dr.q + 1 else dr.q;
+          if q_rounded == 0 { signed_zero(neg, spec.has_signed_zero) } else {
+            mag = f64(q_rounded) * pow2_f64(target_lsb);
+            if mag > spec.max_finite { overflow_value(neg, spec, overflow) } else if neg { -mag } else { mag }
+          }
+        }
+      }
+    }
+  }
+}
+
 /// Rounds exact arbitrary-precision `Int` [n] according to packed `u8` format+overflow [tag].
 round_int_by_format_tag(n: Int, tag: int) -> f64 | #none = match decode_format_tag(tag) {
   #none -> #none,
-  (fmt, ov) -> round_f64_by_format(int_to_f64_round(n), fmt, ov),
+  (fmt, ov) -> round_ratio_by_format(int_abs(n), int_one(), int_is_negative(n), fmt, ov),
 };
 
 /// Rounds exact arbitrary-precision `Rat` [r] according to packed `u8` format+overflow [tag].
 round_rat_by_format_tag(r: Rat, tag: int) -> f64 | #none = match decode_format_tag(tag) {
   #none -> #none,
-  (fmt, ov) -> round_f64_by_format(rat_to_f64_round(r), fmt, ov),
+  (fmt, ov) -> round_ratio_by_format(int_abs(r.num), r.den, int_is_negative(r.num), fmt, ov),
 };

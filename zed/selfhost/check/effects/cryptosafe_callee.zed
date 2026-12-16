@@ -409,7 +409,8 @@ local propagate_one_call_site(
       while i < arg_masks.len;
       u' = bitOr(u, arg_masks[i] else #outOfBounds -> 0);
     }.u;
-    if union_passed == 0 { (scan, false, false, mm1) } else {
+    eff_cs = bitOr(cs_mask, union_passed);
+    if eff_cs == 0 { (scan, false, false, mm1) } else {
       tstep = loop ti {
         initial .sc = scan;
         initial .cs_chg = false;
@@ -423,7 +424,7 @@ local propagate_one_call_site(
           tgt,
           has_recv,
           recv_mask,
-          union_passed,
+          eff_cs,
           arg_masks,
           arg_labels,
           seeds,

@@ -4,7 +4,7 @@
 
 use zed_ds::DenseMap;
 use zed_hash::FastHashMap;
-use zed_resolve::DefId;
+use zed_resolve::{DefId, Resolution};
 use zed_span::Span;
 use zed_syntax::ast::{BindTarget, DisplayExpr, Expr, ExprId, PatId, StmtId, StringPart};
 
@@ -111,6 +111,13 @@ impl<'a> TaintBuilder<'a> {
                         &mut call_chains,
                         violations.as_deref_mut(),
                     );
+                    if let Some(Expr::MutMethodCall { receiver, .. }) = self.ast.expr(eid)
+                        && let Some(Resolution::Single(rdef)) =
+                            self.resolved.expr_resolution(*receiver)
+                    {
+                        let slot = locals.entry(*rdef).or_insert(TaintVal::CLEAN);
+                        *slot = slot.join(&tv);
+                    }
                     let _ = expr_vals.insert(eid.0, tv);
                 }
             }
