@@ -42,6 +42,10 @@ import span.types.{u32_max};
 /// Magic bytes identifying a canonical `ReuseLoopPlan` binary payload (`b"ZRLP"`).
 REUSE_LOOP_CODEC_MAGIC: [int] = [0x5A, 0x52, 0x4C, 0x50];
 
+local CODEC_U32_MASK = 0xFFFF_FFFF;
+
+local CODEC_U32_SHIFT = 32;
+
 /// Current binary schema version for `ReuseLoopPlan`.
 REUSE_LOOP_CODEC_VERSION = 1;
 
@@ -213,8 +217,11 @@ local hash_trmc_and_escapes(
     initial .c2: [int] = [];
     while i < func_escapes.len;
     e = func_escapes[i] else #outOfBounds -> no_escape();
-    c1' = c1.push(shl(e.param_count, 32) + bitAnd(shr(e.nonescaping_fn_params, 32), 0xFFFF_FFFF));
-    c2' = c2.push(bitAnd(e.nonescaping_fn_params, 0xFFFF_FFFF));
+    c1' = c1.push(
+      shl(e.param_count, CODEC_U32_SHIFT)
+        + bitAnd(shr(e.nonescaping_fn_params, CODEC_U32_SHIFT), CODEC_U32_MASK),
+    );
+    c2' = c2.push(bitAnd(e.nonescaping_fn_params, CODEC_U32_MASK));
   };
   esc_ord = lex_sort_order(func_escapes.len, [ek.c1, ek.c2]);
   h2 = loop i {

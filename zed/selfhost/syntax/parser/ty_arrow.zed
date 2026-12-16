@@ -182,7 +182,7 @@ parse_arrow_param_name(p: Parser) -> (Parser, SymId | #none, bool) {
 /// The parser and the parameters, unnamed when they were mixed.
 drop_half_names(p: Parser, params: [ArrowParam], open_span: Span) -> (Parser, [ArrowParam]) {
   named = loop i {
-    initial .n: int = 0;
+    initial .n = 0;
     while i < params.len;
     n' = n
       + match params[i] else #outOfBounds -> #none {

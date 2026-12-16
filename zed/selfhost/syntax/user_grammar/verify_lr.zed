@@ -24,19 +24,7 @@ import syntax.user_grammar.verify_rule_index.{
   tarjan_sccs_from_adj,
 };
 
-/// Verifies all left-recursive cycles are guarded (productive and consuming).
-///
-/// Mirrors `verify_left_recursion`.
-///
-/// ## Params
-/// - [spec]: Grammar specification.
-/// - [ix]: Rule index.
-/// - [graph]: Rule dependency graph.
-/// - [expr_null]: Per-expression nullability flags.
-///
-/// ## Returns
-/// `(lr_scc_of_rule, left_recursive_sccs)` or `#unguardedLeftRecursion`. Returns `true` iff any SCC in
-/// [graph] is cyclic (size > 1 or self-loop).
+/// Returns `true` iff any SCC in [graph] is cyclic (size > 1 or self-loop).
 ///
 /// ## Params
 /// - [graph]: Precomputed rule-dependency graph.
@@ -49,7 +37,18 @@ local graph_has_cycle(graph: RuleGraph) -> bool = loop i {
   cyc' = graph.scc_cyclic[i] else #outOfBounds -> false;
 }.cyc;
 
-/// Verifies left-recursion productivity and cycle classification for all rules in [spec].
+/// Verifies all left-recursive cycles are guarded (productive and consuming).
+///
+/// Mirrors `verify_left_recursion`.
+///
+/// ## Params
+/// - [spec]: Grammar specification.
+/// - [ix]: Rule index.
+/// - [graph]: Rule dependency graph.
+/// - [expr_null]: Per-expression nullability flags.
+///
+/// ## Returns
+/// `(lr_scc_of_rule, left_recursive_sccs)` or `#unguardedLeftRecursion`.
 verify_left_recursion(spec: UserGrammarSpec, ix: RuleIndex, graph: RuleGraph, expr_null: [bool]) -> (
   [int | #none],
   [[Utf8String]],

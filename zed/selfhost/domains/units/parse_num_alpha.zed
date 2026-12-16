@@ -283,6 +283,14 @@ local NLA_PACKED: [int] = [
   0x1F170 * 2097152 + 0x1F189,
 ];
 
+local NLA_MIN_CP = 0x0345;
+
+local NLA_MAX_CP = 0x1F189;
+
+local NLA_CP_MASK = 0x1F_FFFF;
+
+local NLA_LO_SHIFT = 21;
+
 /// Returns `true` iff [cp] lies inside `NON_LETTER_ALPHABETIC` (`Nl` letter numbers and `Other_Alphabetic`
 /// marks/symbols) via $O(\log K)$ binary search.
 ///
@@ -291,14 +299,14 @@ local NLA_PACKED: [int] = [
 ///
 /// ## Returns
 /// `true` when [cp] must be excluded from `UnitName` `alpha`.
-is_non_letter_alphabetic(cp: int) -> bool = if cp < 0x0345 || cp > 0x1F189 { false } else {
+is_non_letter_alphabetic(cp: int) -> bool = if cp < NLA_MIN_CP || cp > NLA_MAX_CP { false } else {
   idx = loop {
     initial lo = 0;
     initial hi = NLA_PACKED.len();
     while lo < hi;
     mid = lo + shr(hi - lo, 1);
     packed = NLA_PACKED[mid] else #outOfBounds -> 0;
-    if bitAnd(packed, 0x1FFFFF) < cp {
+    if bitAnd(packed, NLA_CP_MASK) < cp {
       lo' = mid + 1;
     } else {
       hi' = mid;
@@ -307,6 +315,6 @@ is_non_letter_alphabetic(cp: int) -> bool = if cp < 0x0345 || cp > 0x1F189 { fal
   };
   if idx >= NLA_PACKED.len() { false } else {
     packed = NLA_PACKED[idx] else #outOfBounds -> 0;
-    cp >= shr(packed, 21)
+    cp >= shr(packed, NLA_LO_SHIFT)
   }
 };

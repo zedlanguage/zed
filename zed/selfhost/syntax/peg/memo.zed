@@ -40,7 +40,13 @@ struct SparseMemo {
 ///
 /// ## Returns
 /// `u64::MAX`.
-local empty_memo_key() -> int = 0xFFFF_FFFF_FFFF_FFFF;
+local EMPTY_MEMO_KEY = 0xFFFF_FFFF_FFFF_FFFF;
+
+local U64_MASK = 0xFFFF_FFFF_FFFF_FFFF;
+
+local SPLITMIX_MUL1 = 0xBF58_476D_1CE4_E5B9;
+
+local SPLITMIX_MUL2 = 0x94D0_49BB_1331_11EB;
 
 /// Returns an empty memo with 64 entry slots and no version slots.
 ///
@@ -49,7 +55,7 @@ local empty_memo_key() -> int = 0xFFFF_FFFF_FFFF_FFFF;
 /// ## Returns
 /// The empty memo.
 memo_new() -> SparseMemo = SparseMemo(
-  keys: fill_ints(64, empty_memo_key()),
+  keys: fill_ints(64, EMPTY_MEMO_KEY),
   entries: fill_entries(64),
   len: 0,
   ver_keys: [],
@@ -82,8 +88,8 @@ local fill_entries(n: int) -> [MemoEntry] = loop i {
 /// ## Returns
 /// The stored entry, or `#none` when the key was never inserted.
 memo_get(m: SparseMemo, pos: int, rule: RuleId) -> MemoEntry | #none {
-  idx = probe(m.keys, pack_key(pos, rule), empty_memo_key());
-  if (m.keys[idx] else #outOfBounds -> empty_memo_key()) == empty_memo_key() { #none } else {
+  idx = probe(m.keys, pack_key(pos, rule), EMPTY_MEMO_KEY);
+  if (m.keys[idx] else #outOfBounds -> EMPTY_MEMO_KEY) == EMPTY_MEMO_KEY { #none } else {
     m.entries[idx] else #outOfBounds -> memo_entry_default()
   }
 }
@@ -102,7 +108,7 @@ memo_get(m: SparseMemo, pos: int, rule: RuleId) -> MemoEntry | #none {
 memo_entry_mut(m: SparseMemo, pos: int, rule: RuleId) -> (SparseMemo, int) {
   m1 = if (m.len + 1) * 10 >= m.keys.len * 7 then grow_slots(m) else m;
   key = pack_key(pos, rule);
-  idx = probe(m1.keys, key, empty_memo_key());
+  idx = probe(m1.keys, key, EMPTY_MEMO_KEY);
   // An empty slot becomes a new default entry for the key.
   if (m1.keys[idx] else #outOfBounds -> key) == key { (m1, idx) } else {
     (
@@ -224,12 +230,12 @@ local probe(keys: [int], key: int, empty: int) -> int {
 local grow_slots(m: SparseMemo) -> SparseMemo {
   cap = m.keys.len * 2;
   r = loop i {
-    initial .keys = fill_ints(cap, empty_memo_key());
+    initial .keys = fill_ints(cap, EMPTY_MEMO_KEY);
     initial .entries = fill_entries(cap);
     while i < m.keys.len;
-    k = m.keys[i] else #outOfBounds -> empty_memo_key();
-    if k != empty_memo_key() {
-      at = probe(keys, k, empty_memo_key());
+    k = m.keys[i] else #outOfBounds -> EMPTY_MEMO_KEY;
+    if k != EMPTY_MEMO_KEY {
+      at = probe(keys, k, EMPTY_MEMO_KEY);
       keys' = set_int(keys, at, k);
       entries' = entries.set(at, m.entries[i] else #outOfBounds -> memo_entry_default())
         else #outOfBounds -> [];
@@ -285,8 +291,8 @@ local pack_key(pos: int, rule: RuleId) -> int = bitOr(shl(pos, 32), rule);
 /// ## Returns
 /// The mixed value in `[0, 2^64)`.
 local mix64(z0: int) -> int {
-  m64 = 0xFFFF_FFFF_FFFF_FFFF;
-  z1 = bitAnd(bitXor(z0, shr(z0, 30)) * 0xBF58_476D_1CE4_E5B9, m64);
-  z2 = bitAnd(bitXor(z1, shr(z1, 27)) * 0x94D0_49BB_1331_11EB, m64);
+  m64 = U64_MASK;
+  z1 = bitAnd(bitXor(z0, shr(z0, 30)) * SPLITMIX_MUL1, m64);
+  z2 = bitAnd(bitXor(z1, shr(z1, 27)) * SPLITMIX_MUL2, m64);
   bitXor(z2, shr(z2, 31))
 }

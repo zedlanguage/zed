@@ -9,6 +9,8 @@ import syntax.lexer.scanner.{bytes_text};
 
 import syntax.user_grammar.error.{GrammarSyntaxError};
 
+local I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;
+
 /// Compact handle into `ParsedDocument.nodes`.
 ///
 /// Mirrors `zed_syntax::user_grammar::ParsedValueId`.
@@ -37,7 +39,7 @@ type ScalarValue = #int(int) | #uInt(int) | #bool(bool) | #f64Bits(int) | #f32Bi
 /// Signed integer value, or `#none` when non-integer or out of `i64` range.
 scalar_as_i64(sv: ScalarValue) -> int | #none = match sv {
   #int(n) -> n,
-  #uInt(n) -> if n >= 0 && n <= 0x7FFF_FFFF_FFFF_FFFF then n else #none,
+  #uInt(n) -> if n >= 0 && n <= I64_MAX then n else #none,
   _ -> #none,
 };
 

@@ -26,6 +26,8 @@ import syntax.user_grammar.ir.{
   spec_item_facets,
 };
 
+local U64_MAX = 0xFFFF_FFFF_FFFF_FFFF;
+
 /// Collected facet flags for one binary item.
 ///
 /// Mirrors `ItemFacetFlags`.
@@ -117,7 +119,7 @@ advance_alignment(bit_mod8: int | #none, static_bits: int, delta_bits: int | #no
   #none -> (#none, static_bits),
   cur -> match delta_bits {
     #none -> (#none, static_bits),
-    bits -> ((cur + bits) mod 8, min(static_bits + bits, 0xFFFF_FFFF_FFFF_FFFF)),
+    bits -> ((cur + bits) mod 8, min(static_bits + bits, U64_MAX)),
   },
 };
 

@@ -26,6 +26,10 @@ import resolve.export_hash_core.{
 
 import resolve.export_hash_expr_data.{hash_step_expr_data};
 
+local TAG_STR_PART_LIT = 0x01;
+
+local TAG_STR_PART_HOLE = 0x02;
+
 local TAG_EXPR_INT = 0x40;
 
 local TAG_EXPR_RAT = 0x41;
@@ -364,8 +368,8 @@ local hash_string_interp(
     while i < parts.len;
     pt: AstStringPart = parts[i] else #outOfBounds -> #strLit(SymId(raw: 0));
     ch' = match pt {
-      #strLit(s) -> ch.write_tag(0x01).write_str(interner_resolve_or_empty(interner, s)),
-      #strHole(_) -> ch.write_tag(0x02),
+      #strLit(s) -> ch.write_tag(TAG_STR_PART_LIT).write_str(interner_resolve_or_empty(interner, s)),
+      #strHole(_) -> ch.write_tag(TAG_STR_PART_HOLE),
     };
   }.ch;
   (h2, w1)

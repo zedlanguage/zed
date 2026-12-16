@@ -11,6 +11,14 @@ import ds.bit_ops.{bs_word_popcount};
 
 import syntax.user_grammar.ir.{CharClass, ScalarType};
 
+local CS_ALPHA_WORD = 0x07FF_FFFE;
+
+local CS_DIGIT_WORD = 0x03FF_0000;
+
+local CS_SPACE_CTRL_WORD = 0x2600;
+
+local CS_ALL_BITS_WORD = 0xFFFF_FFFF;
+
 /// Exact 256-bit ASCII/byte bitmap plus non-ASCII flag for `O(1)` set operations.
 ///
 /// Mirrors `zed_syntax::user_grammar::CharSet256`.
@@ -274,8 +282,8 @@ charset_from_char_class(cc: CharClass) -> CharSet256 = match cc {
   #alpha -> CharSet256(
     w0: 0,
     w1: 0,
-    w2: 0x07FF_FFFE,
-    w3: 0x07FF_FFFE,
+    w2: CS_ALPHA_WORD,
+    w3: CS_ALPHA_WORD,
     w4: 0,
     w5: 0,
     w6: 0,
@@ -283,12 +291,12 @@ charset_from_char_class(cc: CharClass) -> CharSet256 = match cc {
     non_ascii: false,
   ),
   // '0'..='9' (48..=57) are bits 16..=25 of lane 1 (32..63).
-  #digit -> CharSet256(w0: 0, w1: 0x03FF_0000, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, non_ascii: false),
+  #digit -> CharSet256(w0: 0, w1: CS_DIGIT_WORD, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, non_ascii: false),
   #alnum -> CharSet256(
     w0: 0,
-    w1: 0x03FF_0000,
-    w2: 0x07FF_FFFE,
-    w3: 0x07FF_FFFE,
+    w1: CS_DIGIT_WORD,
+    w2: CS_ALPHA_WORD,
+    w3: CS_ALPHA_WORD,
     w4: 0,
     w5: 0,
     w6: 0,
@@ -296,16 +304,26 @@ charset_from_char_class(cc: CharClass) -> CharSet256 = match cc {
     non_ascii: false,
   ),
   // '\t'(9), '\n'(10), '\r'(13) in lane 0; ' '(32) is bit 0 of lane 1.
-  #space -> CharSet256(w0: 0x2600, w1: 1, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, non_ascii: false),
+  #space -> CharSet256(
+    w0: CS_SPACE_CTRL_WORD,
+    w1: 1,
+    w2: 0,
+    w3: 0,
+    w4: 0,
+    w5: 0,
+    w6: 0,
+    w7: 0,
+    non_ascii: false,
+  ),
   #any -> CharSet256(
-    w0: 0xFFFF_FFFF,
-    w1: 0xFFFF_FFFF,
-    w2: 0xFFFF_FFFF,
-    w3: 0xFFFF_FFFF,
-    w4: 0xFFFF_FFFF,
-    w5: 0xFFFF_FFFF,
-    w6: 0xFFFF_FFFF,
-    w7: 0xFFFF_FFFF,
+    w0: CS_ALL_BITS_WORD,
+    w1: CS_ALL_BITS_WORD,
+    w2: CS_ALL_BITS_WORD,
+    w3: CS_ALL_BITS_WORD,
+    w4: CS_ALL_BITS_WORD,
+    w5: CS_ALL_BITS_WORD,
+    w6: CS_ALL_BITS_WORD,
+    w7: CS_ALL_BITS_WORD,
     non_ascii: true,
   ),
 };

@@ -9,6 +9,14 @@ import syntax.error.{SyntaxError};
 
 import syntax.user_grammar.ir.{GrammarMode, grammar_mode_as_str};
 
+local UTF8_CONT_MASK = 0xC0;
+
+local UTF8_CONT_TAG = 0x80;
+
+local UTF8_LEAD2_MAX = 0xE0;
+
+local UTF8_LEAD3_MAX = 0xF0;
+
 /// Payload of `GrammarParseError::UnexpectedToken`.
 ///
 /// ## Fields
@@ -342,9 +350,9 @@ format_debug_str(s: Utf8String) -> Utf8String {
       // Preserve valid non-ASCII UTF-8 bytes as a slice; handled below in byte order.
       ""
     };
-    if bitAnd(b, 0xC0) != 0x80 {
+    if bitAnd(b, UTF8_CONT_MASK) != UTF8_CONT_TAG {
       if b >= 128 {
-        w = if b < 0xE0 then 2 else if b < 0xF0 then 3 else 4;
+        w = if b < UTF8_LEAD2_MAX then 2 else if b < UTF8_LEAD3_MAX then 3 else 4;
         seg = str_from_bytes(bs.slice(i, min(i + w, bs.len))) else #badEncoding -> "";
         out' = out ++ seg;
       } else {

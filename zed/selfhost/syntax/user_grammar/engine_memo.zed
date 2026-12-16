@@ -40,6 +40,8 @@ import syntax.user_grammar.memo.{
 
 import syntax.user_grammar.value.{ParsedValueId};
 
+local I32_MAX = 0x7FFF_FFFF;
+
 /// Attempts a Packrat memo lookup or Squirrel-LR cycle close for `(rule_id, pos)`.
 ///
 /// Mirrors `TextVm::try_memo_hit`.
@@ -238,7 +240,7 @@ local extract_memo_outcome(
 ) -> (TextVm, int, ParsedValueId) = match res {
   #none -> (vm_truncate_events(vm0, event_base), match_mismatch(), value_uncaptured()),
   end_pos -> {
-    len = min(max(0, end_pos - start_pos), 0x7FFF_FFFF);
+    len = min(max(0, end_pos - start_pos), I32_MAX);
     if prev_capturing {
       (vm1, v_opt) = vm_build_rule_value(vm0, rule, start_pos, end_pos, event_base);
       vm2 = vm_truncate_events(vm1, event_base);

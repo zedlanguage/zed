@@ -366,7 +366,7 @@ strip_leading_zeros(body: Utf8String) -> Utf8String {
   bs = body.bytes();
   n = bs.len;
   split = loop {
-    initial .i: int = 0;
+    initial .i = 0;
     while i < n && !is_dot_or_exp(bs[i] else #outOfBounds -> -1);
     i' = i + 1;
   }.i;

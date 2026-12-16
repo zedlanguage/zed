@@ -211,7 +211,7 @@ all_space_or_tab(bs: Bytes, a: int, b: int) -> bool {
 range_starts_with(bs: Bytes, a: int, b: int, prefix: Bytes) -> bool {
   m = prefix.len;
   r = loop {
-    initial .k: int = 0;
+    initial .k = 0;
     while k < m && (bs[a + k] else #outOfBounds -> -1) == (prefix[k] else #outOfBounds -> -2);
     k' = k + 1;
   };
@@ -235,7 +235,7 @@ range_starts_with(bs: Bytes, a: int, b: int, prefix: Bytes) -> bool {
 dedent_chunk(chunk: Bytes, prefix: Bytes, at_line_start: bool, followed_by_hole: bool) -> (Utf8String, bool) {
   n = chunk.len;
   r = loop {
-    initial .pos: int = 0;
+    initial .pos = 0;
     initial .out = "";
     initial .at_start = at_line_start;
     while pos < n;
@@ -351,8 +351,8 @@ hex_digit_value(b: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 the
 decode_unicode_escape(bs: Bytes, j: int) -> (Utf8String, int) {
   // Read at most six hex digits after the `{`.
   r = loop {
-    initial .digits: int = 0;
-    initial .code: int = 0;
+    initial .digits = 0;
+    initial .code = 0;
     while (bs[j] else #outOfBounds -> -1) == ASCII_LBRACE
       && digits < UNICODE_ESCAPE_MAX_HEX
       && is_ascii_hex(bs[j + 1 + digits] else #outOfBounds -> -1);

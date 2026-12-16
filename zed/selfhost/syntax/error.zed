@@ -47,6 +47,70 @@ import syntax.error_payload.{
   SyntaxErrorChainedElse,
 };
 
+local CTRL_C0_MAX = 0x1F;
+
+local CTRL_C1_MIN = 0x7F;
+
+local CTRL_C1_MAX = 0x9F;
+
+local CP_SOFT_HYPHEN = 0x00AD;
+
+local CP_CGJ = 0x034F;
+
+local CP_ALM = 0x061C;
+
+local CP_HANGUL_FILLER_LO = 0x115F;
+
+local CP_HANGUL_FILLER_HI = 0x1160;
+
+local CP_KHMER_AQ = 0x17B4;
+
+local CP_KHMER_AA = 0x17B5;
+
+local CP_MONGOLIAN_FVS_LO = 0x180B;
+
+local CP_MONGOLIAN_FVS_HI = 0x180F;
+
+local CP_ZW_FORMAT_LO = 0x200B;
+
+local CP_ZW_FORMAT_HI = 0x200F;
+
+local CP_BIDI_SEP_LO = 0x2028;
+
+local CP_BIDI_SEP_HI = 0x202F;
+
+local CP_WORD_JOINER_LO = 0x2060;
+
+local CP_WORD_JOINER_HI = 0x206F;
+
+local CP_HANGUL_FILLER = 0x3164;
+
+local CP_VS_LO = 0xFE00;
+
+local CP_VS_HI = 0xFE0F;
+
+local CP_BOM = 0xFEFF;
+
+local CP_HALFWIDTH_FILLER = 0xFFA0;
+
+local CP_SPECIALS_LO = 0xFFF0;
+
+local CP_SPECIALS_HI = 0xFFFF;
+
+local CP_NONCHAR_LO = 0xFDD0;
+
+local CP_NONCHAR_HI = 0xFDEF;
+
+local CP_PLANE_MASK = 0xFFFF;
+
+local CP_PLANE_NONCHAR_LO = 0xFFFE;
+
+local CP_SURROGATE_LO_END = 0xD7FF;
+
+local CP_SURROGATE_HI_START = 0xE000;
+
+local CP_UNICODE_MAX = 0x10FFFF;
+
 /// Lexical or syntactic error with an exact source span.
 ///
 /// Mirrors `zed_syntax::SyntaxError`. Each atom carries the payload record named `SyntaxError<Variant>`.
@@ -272,24 +336,24 @@ error_hex_upper4(n: int) -> Utf8String {
 ///
 /// ## Returns
 /// `true` iff the scalar is escaped.
-error_diag_must_escape(cp: int) -> bool = cp <= 0x1F
-  || cp >= 0x7F && cp <= 0x9F
-  || cp == 0x00AD
-  || cp == 0x034F
-  || cp == 0x061C
-  || cp >= 0x115F && cp <= 0x1160
-  || cp >= 0x17B4 && cp <= 0x17B5
-  || cp >= 0x180B && cp <= 0x180F
-  || cp >= 0x200B && cp <= 0x200F
-  || cp >= 0x2028 && cp <= 0x202F
-  || cp >= 0x2060 && cp <= 0x206F
-  || cp == 0x3164
-  || cp >= 0xFE00 && cp <= 0xFE0F
-  || cp == 0xFEFF
-  || cp == 0xFFA0
-  || cp >= 0xFFF0 && cp <= 0xFFFF
-  || cp >= 0xFDD0 && cp <= 0xFDEF
-  || bitAnd(cp, 0xFFFF) >= 0xFFFE;
+error_diag_must_escape(cp: int) -> bool = cp <= CTRL_C0_MAX
+  || cp >= CTRL_C1_MIN && cp <= CTRL_C1_MAX
+  || cp == CP_SOFT_HYPHEN
+  || cp == CP_CGJ
+  || cp == CP_ALM
+  || cp >= CP_HANGUL_FILLER_LO && cp <= CP_HANGUL_FILLER_HI
+  || cp >= CP_KHMER_AQ && cp <= CP_KHMER_AA
+  || cp >= CP_MONGOLIAN_FVS_LO && cp <= CP_MONGOLIAN_FVS_HI
+  || cp >= CP_ZW_FORMAT_LO && cp <= CP_ZW_FORMAT_HI
+  || cp >= CP_BIDI_SEP_LO && cp <= CP_BIDI_SEP_HI
+  || cp >= CP_WORD_JOINER_LO && cp <= CP_WORD_JOINER_HI
+  || cp == CP_HANGUL_FILLER
+  || cp >= CP_VS_LO && cp <= CP_VS_HI
+  || cp == CP_BOM
+  || cp == CP_HALFWIDTH_FILLER
+  || cp >= CP_SPECIALS_LO && cp <= CP_SPECIALS_HI
+  || cp >= CP_NONCHAR_LO && cp <= CP_NONCHAR_HI
+  || bitAnd(cp, CP_PLANE_MASK) >= CP_PLANE_NONCHAR_LO;
 
 /// Formats a character for display inside a diagnostic message.
 ///
@@ -305,6 +369,6 @@ error_diag_must_escape(cp: int) -> bool = cp <= 0x1F
 /// cannot hold) is rendered as `U+HHHH`.
 format_diag_char(ch: int) -> Utf8String = if error_diag_must_escape(ch) {
   "U+" ++ error_hex_upper4(ch)
-} else if ch >= 0 && ch <= 0xD7FF || ch >= 0xE000 && ch <= 0x10FFFF { from_codepoint(ch) } else {
-  "U+" ++ error_hex_upper4(ch)
-};
+} else if ch >= 0 && ch <= CP_SURROGATE_LO_END || ch >= CP_SURROGATE_HI_START && ch <= CP_UNICODE_MAX {
+  from_codepoint(ch)
+} else { "U+" ++ error_hex_upper4(ch) };

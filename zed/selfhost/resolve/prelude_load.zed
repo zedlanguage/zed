@@ -34,7 +34,7 @@ import resolve.prelude_load_core.{
 import span.types.{FileId};
 
 /// Largest `u32` value; Rust `saturating_add` on `FileId` clamps here.
-local u32_max() -> int = 0xFFFF_FFFF;
+local PRELUDE_U32_MAX = 0xFFFF_FFFF;
 
 /// One embedded standard prelude unit descriptor.
 ///
@@ -141,7 +141,7 @@ load_prelude_units(
     while i < specs.len;
     spec = specs[i] else #outOfBounds -> ([], "", "");
     // Rust `u32::saturating_add`: the file ID never exceeds `u32::MAX`.
-    raw_file = if base_file_id + i > u32_max() then u32_max() else base_file_id + i;
+    raw_file = if base_file_id + i > PRELUDE_U32_MAX then PRELUDE_U32_MAX else base_file_id + i;
     loaded = load_prelude_unit(spec, FileId(raw: raw_file), it);
     unit = loaded[1];
     it' = loaded[0];

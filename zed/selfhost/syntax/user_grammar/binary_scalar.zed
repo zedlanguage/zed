@@ -9,6 +9,8 @@ import syntax.user_grammar.ir.{ScalarType};
 
 import syntax.user_grammar.value.{ScalarValue};
 
+local I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;
+
 /// Decodes unsigned [bits]-bit integer [raw] into typed [ScalarValue].
 ///
 /// Mirrors `decode_scalar_value`.
@@ -97,7 +99,7 @@ local encode_unsigned_bits(v: int, bits: int) -> int | #none = if v < 0 || bits 
 /// Unsigned [bits]-bit two's-complement pattern or `#none`.
 local encode_signed_sv(sv: ScalarValue, bits: int) -> int | #none = match sv {
   #int(v) -> encode_signed_bits(v, bits),
-  #uInt(v) -> if v >= 0 && v <= 0x7FFF_FFFF_FFFF_FFFF then encode_signed_bits(v, bits) else #none,
+  #uInt(v) -> if v >= 0 && v <= I64_MAX then encode_signed_bits(v, bits) else #none,
   _ -> #none,
 };
 

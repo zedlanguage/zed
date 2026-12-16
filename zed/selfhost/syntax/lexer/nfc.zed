@@ -22,6 +22,8 @@ import syntax.lexer.nfc_lookup.{
   hex_u32,
 };
 
+local NFC_ASCII_LIMIT = 0x80;
+
 /// First precomposed Hangul syllable.
 local HANGUL_S_BASE = 0xAC00;
 
@@ -70,9 +72,9 @@ local HANGUL_N_COUNT = 588;
 /// - [has_qc_no]: Whether a character with `NFC_Quick_Check == No` was seen.
 struct NfcSegment { chars: [int], start: int, end: int, needs_check: bool, has_qc_no: bool }
 
-/// Returns the offset of the first byte `>= 0x80` in [bs], or `-1`.
+/// Returns the offset of the first byte `>= NFC_ASCII_LIMIT` in [bs], or `-1`.
 ///
-/// Mirrors `src.bytes().position(|b| b >= 0x80)`.
+/// Mirrors `src.bytes().position(|b| b >= NFC_ASCII_LIMIT)`.
 ///
 /// ## Params
 /// - [bs]: Source bytes.
@@ -81,8 +83,8 @@ struct NfcSegment { chars: [int], start: int, end: int, needs_check: bool, has_q
 /// The offset, or `-1` for pure ASCII.
 first_non_ascii(bs: Bytes) -> int {
   r = loop {
-    initial .i: int = 0;
-    while i < bs.len && (bs[i] else #outOfBounds -> 0) < 0x80;
+    initial .i = 0;
+    while i < bs.len && (bs[i] else #outOfBounds -> 0) < NFC_ASCII_LIMIT;
     i' = i + 1;
   };
   if r.i < bs.len then r.i else -1
@@ -115,8 +117,8 @@ find_non_nfc_spans(bs: Bytes, base_offset: int) -> [(int, int)] {
       (cp, len) = cp_len;
       end = i + max(len, 1);
       // ASCII and boundary characters close the current segment and start a new one.
-      boundary = cp < 0x80 || combining_class(t, cp) == 0 && !is_non_boundary_ccc0(t, cp);
-      qc_no = cp >= 0x80 && is_qc_no(t, cp);
+      boundary = cp < NFC_ASCII_LIMIT || combining_class(t, cp) == 0 && !is_non_boundary_ccc0(t, cp);
+      qc_no = cp >= NFC_ASCII_LIMIT && is_qc_no(t, cp);
       if boundary {
         bad' = nfc_segment_flush_into(seg, t, base_offset, bad);
         seg' = NfcSegment(chars: [cp], start: i, end:, needs_check: false, has_qc_no: qc_no);
@@ -308,8 +310,8 @@ canonical_compose(t: NfcTables, ordered: [int]) -> [int] {
   empty_out: [int] = [];
   r = loop k {
     initial .out: [int] = [];
-    initial .starter_pos: int = -1;
-    initial .last_ccc: int = 0;
+    initial .starter_pos = -1;
+    initial .last_ccc = 0;
     while k < ordered.len;
     cp = ordered[k] else #outOfBounds -> 0;
     ccc = combining_class(t, cp);
@@ -433,7 +435,7 @@ is_non_boundary_ccc0(t: NfcTables, cp: int) -> bool {
 /// `true` iff [cp] is listed.
 non_boundary_lookup(t: NfcTables, cp: int) -> bool {
   r = loop {
-    initial .lo: int = 0;
+    initial .lo = 0;
     initial .hi: int = t.non_boundary.len div 6;
     initial .found = false;
     while lo < hi && !found;

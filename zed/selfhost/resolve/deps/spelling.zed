@@ -156,20 +156,6 @@ spelling_index_new() -> SpellingIndex = SpellingIndex(
   indexed: Set(),
 );
 
-/// Inserts [raw] into ordered bucket map [m] under [key] in `O(log |m| + log |bucket|)` time.
-///
-/// ## Params
-/// - [m]: Bucket map from string key to ordered raw symbol ID sets.
-/// - [key]: Bucket key string.
-/// - [raw]: Raw symbol ID to insert.
-///
-/// ## Returns
-/// Updated bucket map.
-local bucket_push(m: StrBucketMap, key: Utf8String, raw: int) -> StrBucketMap = str_bucket_push(m, key, raw);
-
-/// Returns the raw symbol IDs stored under [key] in [m], or `[]` when absent.
-local bucket_syms(m: StrBucketMap, key: Utf8String) -> [int] = str_bucket_syms(m, key);
-
 /// Indexes [sym] (resolved through [it]) into [idx] in `O(L)` time.
 ///
 /// ## Params
@@ -190,15 +176,15 @@ spelling_index_insert(
   ind0 = idx.indexed;
   text = interner_resolve_or_empty(it, sym);
   n = text.len;
-  ex1 = bucket_push(ex0, text, sym.raw);
+  ex1 = str_bucket_push(ex0, text, sym.raw);
   del1 = loop i {
     initial .dm = del0;
     while i < n;
     deleted = text.slice(0, i) ++ text.slice(i + 1, n);
-    dm' = bucket_push(dm, deleted, sym.raw);
+    dm' = str_bucket_push(dm, deleted, sym.raw);
   }.dm;
   folded = fold_ident_key(text);
-  fold1 = if folded.byte_len > 0 { bucket_push(fold0, folded, sym.raw) } else { fold0 };
+  fold1 = if folded.byte_len > 0 { str_bucket_push(fold0, folded, sym.raw) } else { fold0 };
   SpellingIndex(exact_buckets: ex1, del_buckets: del1, fold_buckets: fold1, indexed: ind0.insert(sym.raw))
 };
 
@@ -265,7 +251,7 @@ local insert_top_suggestion(
 ///
 /// ## Returns
 /// Pair `(updated_seen, updated_top)`.
-local probe_bucket_syms(
+local probe_str_bucket_syms(
   it: StringInterner,
   query: Utf8String,
   raws: [int],
@@ -345,10 +331,10 @@ local probe_edits_and_swaps(
     initial .top = top0;
     while i < n;
     qdel = query.slice(0, i) ++ query.slice(i + 1, n);
-    p_ex = probe_bucket_syms(
+    p_ex = probe_str_bucket_syms(
       it,
       query,
-      bucket_syms(idx.exact_buckets, qdel),
+      str_bucket_syms(idx.exact_buckets, qdel),
       include_exact,
       has_vis,
       vis,
@@ -356,10 +342,10 @@ local probe_edits_and_swaps(
       top,
       max_results,
     );
-    p_dl = probe_bucket_syms(
+    p_dl = probe_str_bucket_syms(
       it,
       query,
-      bucket_syms(idx.del_buckets, qdel),
+      str_bucket_syms(idx.del_buckets, qdel),
       include_exact,
       has_vis,
       vis,
@@ -379,10 +365,10 @@ local probe_edits_and_swaps(
     c1 = query.char_at(i + 1) else #outOfBounds -> "";
     if c0 != c1 {
       swapped = query.slice(0, i) ++ c1 ++ c0 ++ query.slice(i + 2, n);
-      p_sw = probe_bucket_syms(
+      p_sw = probe_str_bucket_syms(
         it,
         query,
-        bucket_syms(idx.exact_buckets, swapped),
+        str_bucket_syms(idx.exact_buckets, swapped),
         include_exact,
         has_vis,
         vis,
@@ -419,10 +405,10 @@ spelling_query(
   has_vis: bool,
   vis: SymSet,
 ) -> [SpellingSuggestion] = if max_results <= 0 { [] } else {
-  r0 = probe_bucket_syms(
+  r0 = probe_str_bucket_syms(
     it,
     query,
-    bucket_syms(idx.exact_buckets, query),
+    str_bucket_syms(idx.exact_buckets, query),
     include_exact,
     has_vis,
     vis,
@@ -430,10 +416,10 @@ spelling_query(
     [],
     max_results,
   );
-  r1 = probe_bucket_syms(
+  r1 = probe_str_bucket_syms(
     it,
     query,
-    bucket_syms(idx.del_buckets, query),
+    str_bucket_syms(idx.del_buckets, query),
     include_exact,
     has_vis,
     vis,
@@ -444,10 +430,10 @@ spelling_query(
   r2 = probe_edits_and_swaps(idx, it, query, include_exact, has_vis, vis, r1[0], r1[1], max_results);
   folded = fold_ident_key(query);
   if folded.byte_len > 0 {
-    probe_bucket_syms(
+    probe_str_bucket_syms(
       it,
       query,
-      bucket_syms(idx.fold_buckets, folded),
+      str_bucket_syms(idx.fold_buckets, folded),
       include_exact,
       has_vis,
       vis,

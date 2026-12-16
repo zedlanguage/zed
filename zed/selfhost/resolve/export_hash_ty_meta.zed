@@ -24,6 +24,16 @@ import resolve.export_hash_core.{HashWork, push_hw};
 
 import span.types.{span_synthetic};
 
+local TAG_BR_CMP = 0x01;
+
+local TAG_BR_FLOAT_CLASS = 0x02;
+
+local TAG_BR_MEASURE = 0x03;
+
+local TAG_MC_RANGE = 0x01;
+
+local TAG_MC_CMP = 0x02;
+
 local TAG_BR_RANGE = 0x04;
 
 local TAG_BR_UNKNOWN_WORD = 0x05;
@@ -51,22 +61,22 @@ local hash_bracket_item(item: AstBracketRefineItem, h: FramedHasher, work: [Hash
 ) = match item {
   #brCmp(c) -> {
     has_b = match c.binder { #none -> false, _ -> true };
-    h1 = h.write_tag(0x01).write_bool(has_b).write_u8(refine_cmp_op_tag(c.op));
+    h1 = h.write_tag(TAG_BR_CMP).write_bool(has_b).write_u8(refine_cmp_op_tag(c.op));
     (h1, push_hw(work, #hwExpr(c.rhs)))
   },
-  #brFloatClass(fc) -> (h.write_tag(0x02).write_u8(float_class_tag(fc)), work),
+  #brFloatClass(fc) -> (h.write_tag(TAG_BR_FLOAT_CLASS).write_u8(float_class_tag(fc)), work),
   #brMeasure(m) -> {
-    h0 = h.write_tag(0x03).write_u8(refine_measure_tag(m.measure));
+    h0 = h.write_tag(TAG_BR_MEASURE).write_u8(refine_measure_tag(m.measure));
     match m.constraint {
       #mcRange(r) -> {
-        h1 = h0.write_tag(0x01).write_u8(range_kind_tag(r.kind));
+        h1 = h0.write_tag(TAG_MC_RANGE).write_u8(range_kind_tag(r.kind));
         h2 = h1.write_bool(r.low >= 0).write_bool(r.high >= 0);
         w1: [HashWork] = if r.high >= 0 then push_hw(work, #hwExpr(r.high)) else work;
         w2: [HashWork] = if r.low >= 0 then push_hw(w1, #hwExpr(r.low)) else w1;
         (h2, w2)
       },
       #mcCmp(c) -> {
-        h1 = h0.write_tag(0x02).write_u8(refine_cmp_op_tag(c.op));
+        h1 = h0.write_tag(TAG_MC_CMP).write_u8(refine_cmp_op_tag(c.op));
         (h1, push_hw(work, #hwExpr(c.rhs)))
       },
     }

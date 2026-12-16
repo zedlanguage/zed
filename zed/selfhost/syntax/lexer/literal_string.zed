@@ -385,7 +385,7 @@ scan_unicode_escape(s: Scanner, esc_start: int) -> Scanner {
   // Read every hex digit, then the value of the run (used only when the run has at most six digits).
   r = loop {
     initial .cur: Scanner = s;
-    initial .code: int = 0;
+    initial .code = 0;
     while is_ascii_hex(scanner_peek(cur, 0));
     d = scanner_peek(cur, 0);
     digit = if d <= ASCII_DIGIT_9 then d - ASCII_DIGIT_0 else if d <= ASCII_UPPER_F then d

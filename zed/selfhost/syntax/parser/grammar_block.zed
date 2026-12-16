@@ -179,7 +179,7 @@ parse_grammar_seq(p: Parser, buf: [Utf8String]) -> (Parser, [Utf8String]) {
   r = loop {
     initial .q: Parser = p;
     initial .b: [Utf8String] = buf;
-    initial .count: int = 0;
+    initial .count = 0;
     while at_grammar_item_start(q);
     spaced = if count > 0 then b.push(" ") else b;
     // Bind the tuple first: a destructuring call in a loop body runs once per binder.

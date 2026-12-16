@@ -18,6 +18,8 @@ import syntax.user_grammar.ir.{
 
 import syntax.user_grammar.verify_rule_index.{RuleIndex, rule_index_lookup};
 
+local U64_MAX = 0xFFFF_FFFF_FFFF_FFFF;
+
 /// Computes static fixed bit widths for every rule in strictly `O(V + E)` time via bottom-up Kahn topological
 /// propagation (cyclic rules remain `#none`).
 ///
@@ -238,7 +240,7 @@ fixed_expr_bit_width(
 /// Updated value stack with sum pushed.
 local combine_seq_widths(vs: [int | #none], count: int) -> [int | #none] {
   start = max(0, vs.len - count);
-  u64_max = 0xFFFF_FFFF_FFFF_FFFF;
+  u64_max = U64_MAX;
   sum = loop i {
     initial .acc: int | #none = 0;
     while i < count;

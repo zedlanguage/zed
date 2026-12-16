@@ -18,6 +18,12 @@ import resolve.export_hash_core.{AlphaScope, HashWork, alpha_push_scope, push_hw
 
 import span.types.{span_synthetic};
 
+local TAG_IFACE_FIELD = 0x01;
+
+local TAG_IFACE_IMPORT = 0x02;
+
+local TAG_IFACE_LAW = 0x03;
+
 local TAG_DECL_SPEC = 0x0C;
 
 local TAG_SPEC_LAW = 0x0D;
@@ -62,17 +68,17 @@ local hash_interface_decl(
       else #outOfBounds -> #ifField(AstIfaceField(name: SymId(raw: 0), ty: -1, span: span_synthetic()));
     match m {
       #ifField(f) -> {
-        ch' = ch.write_tag(0x01).write_str(interner_resolve_or_empty(interner, f.name));
+        ch' = ch.write_tag(TAG_IFACE_FIELD).write_str(interner_resolve_or_empty(interner, f.name));
         cw' = push_hw(cw, #hwType(f.ty));
       },
       #ifImport(imp) -> {
-        ch0 = hash_sym_slice(imp.path, interner, ch.write_tag(0x02));
+        ch0 = hash_sym_slice(imp.path, interner, ch.write_tag(TAG_IFACE_IMPORT));
         r = hash_type_args(imp.args, interner, ch0, cw);
         ch' = r[0];
         cw' = r[1];
       },
       #ifLaw(lw) -> {
-        ch1 = ch.write_tag(0x03).write_str(interner_resolve_or_empty(interner, lw.name));
+        ch1 = ch.write_tag(TAG_IFACE_LAW).write_str(interner_resolve_or_empty(interner, lw.name));
         r = push_hash_law_body(arena, lw.params, lw.body, -1, ch1, cw);
         ch' = r[0];
         cw' = r[1];

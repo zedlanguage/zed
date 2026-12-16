@@ -46,6 +46,12 @@ import resolve.export_hash_stmt.{hash_step_stmt};
 
 import resolve.export_hash_ty.{hash_step_type, hash_struct_decl};
 
+local TAG_DECL_ANNOTATED = 0x01;
+
+local TAG_DECL_FUNCTION = 0x02;
+
+local TAG_DECL_METHOD = 0x03;
+
 local TAG_DECL_TYPE = 0x05;
 
 local TAG_DECL_FN = 0x07;
@@ -165,7 +171,7 @@ local hash_callable_decl(
   proofs = arena.decl_proofs_map.get(id) else #notFound -> [];
   match decl {
     #declFunction(d) -> {
-      h0 = h.write_tag(0x02);
+      h0 = h.write_tag(TAG_DECL_FUNCTION);
       ah = if include_name {
         (alpha, h0.write_str(interner_resolve_or_empty(interner, d.name)))
       } else if bind_in_alpha {
@@ -175,7 +181,7 @@ local hash_callable_decl(
       schedule_callable_hash(arena, d.params, d.ret_ty, d.body, proofs, include_name, ah[1], ah[0], work)
     },
     #declMethod(d) -> {
-      h0 = hash_local_ref(d.receiver, interner, local_env, h.write_tag(0x03));
+      h0 = hash_local_ref(d.receiver, interner, local_env, h.write_tag(TAG_DECL_METHOD));
       h1 = if include_name { h0.write_str(interner_resolve_or_empty(interner, d.name)) } else { h0 };
       schedule_callable_hash(arena, d.params, d.ret_ty, d.body, proofs, include_name, h1, alpha, work)
     },
@@ -299,7 +305,7 @@ local hash_step_decl(
     (h0, has_dm) = hash_decl_dot_meta(arena, id, decl, interner, h);
     match decl {
       #declAnnotated(ad) -> {
-        res = hash_annots(ad.annots, interner, h0.write_tag(0x01), work);
+        res = hash_annots(ad.annots, interner, h0.write_tag(TAG_DECL_ANNOTATED), work);
         (res[0], alpha, ty_alpha, push_hw(res[1], #hwDecl(ad.decl)))
       },
       (#declFunction(_) | #declMethod(_)) -> {

@@ -12,6 +12,10 @@ import syntax.user_grammar.compile_types.{UserRuleId};
 
 import syntax.user_grammar.value.{ParsedValueId};
 
+local MEMO_MASK_31 = 0x7FFF_FFFF;
+
+local MEMO_HASH_MUL = 0x045D_9F3B;
+
 /// Sentinel `match_len` indicating an empty / unset memo slot.
 ///
 /// Mirrors `MATCH_UNSET`.
@@ -344,7 +348,7 @@ local probe_keys(keys: [int], key: int) -> int {
 ///
 /// ## Returns
 /// Packed non-negative integer key.
-local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(shl(max(0, pos), 31), bitAnd(rule, 0x7FFF_FFFF));
+local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(shl(max(0, pos), 31), bitAnd(rule, MEMO_MASK_31));
 
 /// Inline 31-bit Murmur3-style key mixer avoiding `BigInt` promotion (`max product < 2^60`).
 ///
@@ -354,8 +358,8 @@ local pack_key(pos: int, rule: UserRuleId) -> int = bitOr(shl(max(0, pos), 31), 
 /// ## Returns
 /// Mixed non-negative hash index.
 local mix_key(k: int) -> int {
-  h0 = bitAnd(bitXor(k, shr(k, 31)), 0x7FFF_FFFF);
-  h1 = bitAnd(bitXor(h0, shr(h0, 16)) * 0x045D_9F3B, 0x7FFF_FFFF);
-  h2 = bitAnd(bitXor(h1, shr(h1, 16)) * 0x045D_9F3B, 0x7FFF_FFFF);
+  h0 = bitAnd(bitXor(k, shr(k, 31)), MEMO_MASK_31);
+  h1 = bitAnd(bitXor(h0, shr(h0, 16)) * MEMO_HASH_MUL, MEMO_MASK_31);
+  h2 = bitAnd(bitXor(h1, shr(h1, 16)) * MEMO_HASH_MUL, MEMO_MASK_31);
   bitXor(h2, shr(h2, 16))
 }

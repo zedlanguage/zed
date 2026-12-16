@@ -24,6 +24,8 @@ import syntax.user_grammar.ir.{
   scalar_type_is_binary_only,
 };
 
+local I64_MAX = 0x7FFF_FFFF_FFFF_FFFF;
+
 /// Mutable state of the iterative grammar specification parser.
 ///
 /// Mirrors `SpecParser` in `parse_spec.rs`.
@@ -261,7 +263,7 @@ sp_parse_signed_int(p: SpecParser) -> (SpecParser, int) | GrammarParseError {
 /// - [end]: Exclusive end byte offset.
 ///
 /// ## Returns
-/// Parsed value in `0..=0x7FFF_FFFF_FFFF_FFFF`, or `#none` on overflow or invalid digits.
+/// Parsed value in `0..=I64_MAX`, or `#none` on overflow or invalid digits.
 local parse_i64_lexeme(bs: Bytes, start: int, end: int) -> int | #none {
   b0 = bs[start] else #outOfBounds -> 0;
   b1 = bs[start + 1] else #outOfBounds -> 0;
@@ -270,7 +272,7 @@ local parse_i64_lexeme(bs: Bytes, start: int, end: int) -> int | #none {
     <= end
     && b0 == 48
     && (b1 == 98 || b1 == 66) { (2, start + 2) } else { (10, start) };
-  i64_max = 0x7FFF_FFFF_FFFF_FFFF;
+  i64_max = I64_MAX;
   r = loop {
     initial i = p0;
     initial .acc = 0;

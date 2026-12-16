@@ -10,6 +10,10 @@
 
 import span.types.{Span, span_int_to_dec, span_synthetic};
 
+local UTF8_CONT_MASK = 0xC0;
+
+local UTF8_CONT_TAG = 0x80;
+
 /// Severity of a structured syntax diagnostic.
 ///
 /// Mirrors `zed_syntax::SyntaxSeverity`.
@@ -286,7 +290,7 @@ diag_stable_order(n: int, cmp: (int, int) -> int) -> [int] {
 /// ## Returns
 /// `true` iff [at] is the length or the byte there is not a continuation byte `10xxxxxx`.
 local is_char_boundary(bs: Bytes, at: int) -> bool = at == bs.len
-  || bitAnd(bs[at] else #outOfBounds -> 0, 0xC0) != 0x80;
+  || bitAnd(bs[at] else #outOfBounds -> 0, UTF8_CONT_MASK) != UTF8_CONT_TAG;
 
 /// Concatenates [parts] by pairwise rounds, so each byte is copied `O(log k)` times for `k` parts.
 ///

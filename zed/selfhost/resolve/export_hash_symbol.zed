@@ -261,7 +261,62 @@ local unit_ref_graph(arena: AstArena, top_decls: [int], interner: StringInterner
 /// - [interner]: String interner.
 ///
 /// ## Returns
-/// Reference-closed `[ExportSummary]` array.
+/// Reference-closed `[ExportSummary]` array. Computes the canonical digest for one reference-graph SCC [ci]
+/// from its members and already-hashed successor component digests [cds].
+local hash_scc_component(
+  ci: int,
+  comp: [int],
+  names: [SymId],
+  own: Map(Utf8String, [ExportSummary]),
+  offsets: [int],
+  targets: [int],
+  component_of: [int],
+  cds: [Digest],
+  interner: StringInterner,
+) -> Digest {
+  empty_es: [ExportSummary] = [];
+  acc = loop ui {
+    initial .mems: [ExportSummary] = [];
+    initial .succs: [Digest] = [];
+    while ui < comp.len;
+    u = get_int(comp, ui, -1);
+    nm = match names[u] { #outOfBounds -> "", s -> interner_resolve_or_empty(interner, s) };
+    parts = own.get(nm) else #notFound -> empty_es;
+    mems' = loop pi {
+      initial .ms = mems;
+      while pi < parts.len;
+      ms' = match parts[pi] { #outOfBounds -> ms, it -> ms.push(it) };
+    }.ms;
+    lo = get_int(offsets, u, 0);
+    hi = get_int(offsets, u + 1, lo);
+    succs' = loop ei {
+      initial .ss = succs;
+      while lo + ei < hi;
+      v = get_int(targets, lo + ei, -1);
+      cv = get_int(component_of, v, -1);
+      ss' = if cv >= 0 && cv != ci { match cds[cv] { #outOfBounds -> ss, d -> ss.push(d) } } else { ss };
+    }.ss;
+  };
+  sorted_mems = sort_export_summaries(acc.mems);
+  sorted_succs = sort_digests(acc.succs);
+  h_mem = loop mi {
+    initial .h = hasher_new(#module).write_tag(TAG_SYM_SCC_MEMBERS);
+    while mi < sorted_mems.len;
+    h' = match sorted_mems[mi] {
+      #outOfBounds -> h,
+      it -> h.write_str(it.name).write_str(it.kind).write_digest(it.digest),
+    };
+  }.h;
+  h_fin = loop si {
+    initial .h = h_mem.write_tag(TAG_SYM_SCC_EDGES);
+    while si < sorted_succs.len;
+    d = sorted_succs[si] else #outOfBounds -> digest_zero();
+    dup = si > 0 && digest_eq(d, sorted_succs[si - 1] else #outOfBounds -> digest_zero());
+    h' = if dup then h else h.write_digest(d);
+  }.h;
+  h_fin.finish
+}
+
 compute_closed_export_summaries(
   arena: AstArena,
   top_decls: [int],
@@ -287,46 +342,9 @@ compute_closed_export_summaries(
     initial .cds: [Digest] = [];
     while ci < scc.components.len;
     comp: [int] = scc.components[ci] else #outOfBounds -> [];
-    acc = loop ui {
-      initial .mems: [ExportSummary] = [];
-      initial .succs: [Digest] = [];
-      while ui < comp.len;
-      u = get_int(comp, ui, -1);
-      nm = match names[u] { #outOfBounds -> "", s -> interner_resolve_or_empty(interner, s) };
-      parts = own.get(nm) else #notFound -> empty_es;
-      mems' = loop pi {
-        initial .ms = mems;
-        while pi < parts.len;
-        ms' = match parts[pi] { #outOfBounds -> ms, it -> ms.push(it) };
-      }.ms;
-      lo = get_int(graph.offsets, u, 0);
-      hi = get_int(graph.offsets, u + 1, lo);
-      succs' = loop ei {
-        initial .ss = succs;
-        while lo + ei < hi;
-        v = get_int(graph.targets, lo + ei, -1);
-        cv = get_int(scc.component_of, v, -1);
-        ss' = if cv >= 0 && cv != ci { match cds[cv] { #outOfBounds -> ss, d -> ss.push(d) } } else { ss };
-      }.ss;
-    };
-    sorted_mems = sort_export_summaries(acc.mems);
-    sorted_succs = sort_digests(acc.succs);
-    h_mem = loop mi {
-      initial .h = hasher_new(#module).write_tag(TAG_SYM_SCC_MEMBERS);
-      while mi < sorted_mems.len;
-      h' = match sorted_mems[mi] {
-        #outOfBounds -> h,
-        it -> h.write_str(it.name).write_str(it.kind).write_digest(it.digest),
-      };
-    }.h;
-    h_fin = loop si {
-      initial .h = h_mem.write_tag(TAG_SYM_SCC_EDGES);
-      while si < sorted_succs.len;
-      d = sorted_succs[si] else #outOfBounds -> digest_zero();
-      dup = si > 0 && digest_eq(d, sorted_succs[si - 1] else #outOfBounds -> digest_zero());
-      h' = if dup then h else h.write_digest(d);
-    }.h;
-    cds' = cds.push(h_fin.finish);
+    cds' = cds.push(
+      hash_scc_component(ci, comp, names, own, graph.offsets, graph.targets, scc.component_of, cds, interner),
+    );
   }.cds;
   loop i {
     initial .out: [ExportSummary] = [];

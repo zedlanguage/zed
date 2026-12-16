@@ -5,6 +5,32 @@
 
 import syntax.lexer.scanner.{bytes_text, utf8_char_at};
 
+local CP_NEL = 0x85;
+
+local CP_NBSP = 0xA0;
+
+local CP_OGHAM_SPACE = 0x1680;
+
+local CP_EN_QUAD = 0x2000;
+
+local CP_HAIR_SPACE = 0x200A;
+
+local CP_LINE_SEP = 0x2028;
+
+local CP_PARA_SEP = 0x2029;
+
+local CP_NNBSP = 0x202F;
+
+local CP_MMSP = 0x205F;
+
+local CP_IDEOGRAPHIC_SPACE = 0x3000;
+
+local CP_BMP_MAX = 0xFFFF;
+
+local CP_ASCII_CTRL_MAX = 0x1F;
+
+local CP_ASCII_DEL = 0x7F;
+
 /// Concatenates [parts] by pairwise rounds in `O(n log k)` byte copies.
 ///
 /// ## Params
@@ -175,15 +201,15 @@ is_ascii_ws_byte(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 12 || b 
 /// `true` iff [cp] is Unicode whitespace.
 is_unicode_ws(cp: int) -> bool = cp == 32
   || cp >= 9 && cp <= 13
-  || cp == 0x85
-  || cp == 0xA0
-  || cp == 0x1680
-  || cp >= 0x2000 && cp <= 0x200A
-  || cp == 0x2028
-  || cp == 0x2029
-  || cp == 0x202F
-  || cp == 0x205F
-  || cp == 0x3000;
+  || cp == CP_NEL
+  || cp == CP_NBSP
+  || cp == CP_OGHAM_SPACE
+  || cp >= CP_EN_QUAD && cp <= CP_HAIR_SPACE
+  || cp == CP_LINE_SEP
+  || cp == CP_PARA_SEP
+  || cp == CP_NNBSP
+  || cp == CP_MMSP
+  || cp == CP_IDEOGRAPHIC_SPACE;
 
 /// Trims leading Unicode whitespace from [s].
 ///
@@ -358,7 +384,7 @@ local hex_upper_digit(nib: int) -> Utf8String {
 /// ## Returns
 /// Escape text such as `\u{00E9}` or `\u{1F600}`.
 local unicode_escape_text(cp: int) -> Utf8String {
-  digits = if cp > 0xFFFF then 6 else 4;
+  digits = if cp > CP_BMP_MAX then 6 else 4;
   body = loop {
     initial shift = digits - 1;
     initial started = false;
@@ -436,6 +462,6 @@ local interp_char_escape(
   "\\t"
 } else if cp == 0 { "\\0" } else if cp == 92 { "\\\\" } else if cp == 34 { "\\\"" } else if cp == 36
   && (pos + step < n && (bs[pos + step] else #outOfBounds -> -1) == 123
-    || pos + step >= n && followed_by_hole) { "\\$" } else if cp <= 0x1F || cp >= 0x7F {
+    || pos + step >= n && followed_by_hole) { "\\$" } else if cp <= CP_ASCII_CTRL_MAX || cp >= CP_ASCII_DEL {
   unicode_escape_text(cp)
 } else { #none };

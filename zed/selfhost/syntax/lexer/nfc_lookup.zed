@@ -54,9 +54,9 @@ nfc_tables_load() -> NfcTables = NfcTables(
 /// The composed scalar, or `-1` when the pair is absent.
 comp_lookup(t: NfcTables, a: int, b: int) -> int {
   r = loop {
-    initial .lo: int = 0;
+    initial .lo = 0;
     initial .hi: int = t.comp.len div 18;
-    initial .found: int = -1;
+    initial .found = -1;
     while lo < hi && found < 0;
     mid = lo + (hi - lo) div 2;
     ka = hex_u32(t.comp, mid * 18, 6);
@@ -86,9 +86,9 @@ comp_lookup(t: NfcTables, a: int, b: int) -> int {
 /// `(first, second)`, or `#none` when [cp] has no canonical decomposition pair.
 lookup_decomp(t: NfcTables, cp: int) -> (int, int) | #none {
   r = loop {
-    initial .lo: int = 0;
+    initial .lo = 0;
     initial .hi: int = t.decomp_idx.len div 4;
-    initial .found: int = -1;
+    initial .found = -1;
     while lo < hi && found < 0;
     mid = lo + (hi - lo) div 2;
     rec = hex_u32(t.decomp_idx, mid * 4, 4) * 18;
@@ -145,9 +145,9 @@ combining_class(t: NfcTables, cp: int) -> int {
 /// The byte offset of the record whose range holds [cp], or `-1`.
 range_lookup(table: Bytes, width: int, cp: int) -> int {
   r = loop {
-    initial .lo: int = 0;
+    initial .lo = 0;
     initial .hi: int = table.len div width else #divByZero -> 0;
-    initial .found: int = -1;
+    initial .found = -1;
     while lo < hi && found < 0;
     mid = lo + (hi - lo) div 2;
     start = hex_u32(table, mid * width, 6);
@@ -175,7 +175,7 @@ range_lookup(table: Bytes, width: int, cp: int) -> int {
 /// ## Returns
 /// The parsed value.
 hex_u32(bs: Bytes, at: int, len: int) -> int = loop k {
-  initial .acc: int = 0;
+  initial .acc = 0;
   while k < len;
   b = bs[at + k] else #outOfBounds -> 48;
   // Digits are `0-9` or uppercase `A-F`.
