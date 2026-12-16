@@ -193,6 +193,29 @@ check_strict_residual(
   }
 }
 
+/// Checks one uncovered sub-span against `cong`, negative literals, and overlapping negative congruences.
+local check_residual_sub_span(
+  sub_sp: IntSpan,
+  cong: Congruence,
+  neg_finite: FiniteSet,
+  neg_index: NegCongIndex,
+  hits: [int],
+  has_coarser: bool,
+) -> IntDiffRes {
+  red = dp_reduce(int_span_to_interval(sub_sp), cong);
+  if iv_is_empty(red.interval) { #ok(true) } else {
+    match iv_as_singleton(red.interval) {
+      #none -> {
+        active_hits = if has_coarser {
+          span_cong_tree_query_overlapping(neg_index.bounded_tree, sub_sp)
+        } else { hits };
+        check_strict_residual(red.interval, red.congruence, neg_finite, neg_index, active_hits)
+      },
+      v -> #ok(fs_contains(neg_finite, v) || neg_cong_index_contains_elem(neg_index, v)),
+    }
+  }
+}
+
 /// Checks whether residual progression `(iv, cong)` is covered after subtracting any coarser negative
 /// congruences whose spans overlap `iv`.
 /// ## Params
@@ -238,6 +261,7 @@ residual_progression_covered(
           subtract_spans(base_span, merge_int_spans(coarser))
         };
         def_sp = IntSpan(lo: #negInf, hi: #negInf);
+        has_coarser = coarser.len > 0;
         // Check each uncovered sub-span; stop at the first one that is inhabited or refused.
         loop {
           initial i = 0;
@@ -245,35 +269,15 @@ residual_progression_covered(
           initial .done = false;
           while i < sub_spans.len && !done;
           sub_sp = sub_spans[i] else #outOfBounds -> def_sp;
-          red = dp_reduce(int_span_to_interval(sub_sp), cong);
-          // Reducing the sub-span against `cong` left no members, so nothing to cover.
-          if iv_is_empty(red.interval) {
-            i' = i + 1;
-          } else {
-            match iv_as_singleton(red.interval) {
-              #none -> {
-                // Several members remain: run the strict residual check against the overlapping entries.
-                sr = check_strict_residual(red.interval, red.congruence, neg_finite, neg_index, hits);
-                match sr {
-                  #ok(true) -> {
-                    i' = i + 1;
-                  },
-                  other -> {
-                    res' = other;
-                    done' = true;
-                    i' = i + 1;
-                  },
-                };
-              },
-              // One member `v` remains: it must be a negative literal or lie in a negative congruence.
-              v -> if fs_contains(neg_finite, v) || neg_cong_index_contains_elem(neg_index, v) {
-                i' = i + 1;
-              } else {
-                res' = #ok(false);
-                done' = true;
-                i' = i + 1;
-              },
-            };
+          match check_residual_sub_span(sub_sp, cong, neg_finite, neg_index, hits, has_coarser) {
+            #ok(true) -> {
+              i' = i + 1;
+            },
+            other -> {
+              res' = other;
+              done' = true;
+              i' = i + 1;
+            },
           };
         }.res
       }

@@ -8,6 +8,8 @@ import domains.congruence.{Congruence, cong_is_top};
 
 import domains.finite_set.{fs_from_vec};
 
+import domains.injective.types_ops.{sort_dedup_ints};
+
 import types.arena_ctors.{arena_float, arena_int_interval, arena_int_set};
 
 import types.arena_node.{TypeArena, TypeId, TypeNode, arena_get, record_type_is_any_struct, type_id_eq};
@@ -69,32 +71,43 @@ local emit_int_union(arena: TypeArena, spans: [IntSpan], finite_elems: [int], ou
     base = merge_int_spans(spans);
     base_len = base.len;
     def_s = IntSpan(lo: #negInf, hi: #negInf);
-    // Classify each finite literal: absorbed, touching an adjacent span, or isolated.
+    sorted_fin = sort_dedup_ints(finite_elems);
+    // Partition sorted finite literals into maximal contiguous runs `[r_lo..=r_hi]` and absorb any run that
+    // overlaps or touches a span in `base` (matching `arena_ops.rs:110-169`).
     part = loop {
       initial i = 0;
       initial .all_spans = base;
       initial .rem: [int] = [];
-      while i < finite_elems.len;
-      x = finite_elems[i] else #outOfBounds -> 0;
-      idx = spans_partition_hi_lt(base, #finite(x));
-      inside = if idx < base_len { int_span_contains(base[idx] else #outOfBounds -> def_s, x) } else {
-        false
+      while i < sorted_fin.len;
+      r_lo = sorted_fin[i] else #outOfBounds -> 0;
+      run_end = loop {
+        initial .j = i + 1;
+        initial .r_hi = r_lo;
+        while j < sorted_fin.len && (sorted_fin[j] else #outOfBounds -> r_hi) == r_hi + 1;
+        r_hi' = r_hi + 1;
+        j' = j + 1;
       };
-      i' = i + 1;
-      if !inside {
-        touches_right = if idx < base_len {
-          sp = base[idx] else #outOfBounds -> def_s;
-          match sp.lo { #finite(lo) -> x + 1 == lo, _ -> false }
-        } else { false };
-        touches_left = if idx > 0 {
-          sp = base[idx - 1] else #outOfBounds -> def_s;
-          match sp.hi { #finite(hi) -> hi + 1 == x, _ -> false }
-        } else { false };
-        if touches_left || touches_right {
-          all_spans' = all_spans.push(IntSpan(lo: #finite(x), hi: #finite(x)));
-        } else {
-          rem' = rem.push(x);
-        };
+      r_hi = run_end.r_hi;
+      idx = spans_partition_hi_lt(base, #finite(r_lo));
+      touches_right = if idx < base_len {
+        sp = base[idx] else #outOfBounds -> def_s;
+        match sp.lo { #negInf -> true, #finite(lo) -> r_hi + 1 >= lo, #posInf -> false }
+      } else { false };
+      touches_left = if idx > 0 {
+        sp = base[idx - 1] else #outOfBounds -> def_s;
+        match sp.hi { #posInf -> true, #finite(hi) -> hi + 1 >= r_lo, #negInf -> false }
+      } else { false };
+      i' = run_end.j;
+      if touches_left || touches_right {
+        all_spans' = all_spans.push(IntSpan(lo: #finite(r_lo), hi: #finite(r_hi)));
+      } else {
+        rem' = loop {
+          initial k = i;
+          initial .out_r = rem;
+          while k < run_end.j;
+          out_r' = out_r.push(sorted_fin[k] else #outOfBounds -> 0);
+          k' = k + 1;
+        }.out_r;
       };
     };
     merged = merge_int_spans(part.all_spans);

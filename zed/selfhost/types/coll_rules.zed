@@ -105,20 +105,6 @@ is_provably_infinite_domain(arena: TypeArena, ty: int) -> bool {
   }.inf
 }
 
-/// Returns `true` iff [xs] contains element [target].
-///
-/// ## Params
-/// - [xs]: Integer slice.
-/// - [target]: Target value.
-///
-/// ## Returns
-/// `true` if found.
-local slice_contains_id(xs: [int], target: int) -> bool = loop i {
-  while i < xs.len;
-  initial .found = false;
-  found' = found || (xs[i] else #outOfBounds -> -1) == target;
-}.found;
-
 /// Checks one [CompoundDnf] carrier for finite collection membership inside [is_dnf_finite_collection].
 ///
 /// ## Params
@@ -138,6 +124,7 @@ local check_cdnf_finite_coll(
   shallow: bool,
   fin_memo: Map(int, bool),
   coll_memo: Map(int, bool),
+  active: Map(int, bool),
 ) -> GfpMemoOut = match cdnf {
   #empty -> GfpMemoOut(ans: true, fin_memo:, coll_memo:),
   #universeMinus(_) -> GfpMemoOut(ans: false, fin_memo:, coll_memo:),
@@ -152,10 +139,15 @@ local check_cdnf_finite_coll(
         if cl.pos_conj.len == 0 && cl.pos_disj.len == 0 {
           ok' = false;
         } else {
+          neg_set = loop j {
+            while j < cl.neg.len;
+            initial .ns: Map(int, bool) = {};
+            ns' = ns.set(cl.neg[j] else #outOfBounds -> -1, true);
+          }.ns;
           contradicted = loop j {
             while j < cl.pos_conj.len;
             initial .hit = false;
-            hit' = hit || slice_contains_id(cl.neg, cl.pos_conj[j] else #outOfBounds -> -1);
+            hit' = hit || neg_set.contains(cl.pos_conj[j] else #outOfBounds -> -1);
           }.hit;
           if !contradicted {
             sub = if cl.pos_conj.len > 0 {
@@ -167,7 +159,7 @@ local check_cdnf_finite_coll(
                 if !any_ok {
                   p = cl.pos_conj[j] else #outOfBounds -> -1;
                   if !(allow_fn_bridge && is_fn_node(arena, p)) {
-                    r = is_finite_coll_memo(arena, p, shallow, sfm, scm);
+                    r = is_finite_coll_memo(arena, p, shallow, sfm, scm, active);
                     any_ok' = r.ans;
                     sfm' = r.fin_memo;
                     scm' = r.coll_memo;
@@ -182,8 +174,8 @@ local check_cdnf_finite_coll(
                 initial .scm = cm;
                 if any_ok {
                   p = cl.pos_disj[j] else #outOfBounds -> -1;
-                  if !slice_contains_id(cl.neg, p) {
-                    r = is_finite_coll_memo(arena, p, shallow, sfm, scm);
+                  if !neg_set.contains(p) {
+                    r = is_finite_coll_memo(arena, p, shallow, sfm, scm, active);
                     any_ok' = r.ans;
                     sfm' = r.fin_memo;
                     scm' = r.coll_memo;
@@ -219,6 +211,7 @@ local is_dnf_finite_collection(
   shallow: bool,
   fin_memo: Map(int, bool),
   coll_memo: Map(int, bool),
+  active: Map(int, bool),
 ) -> GfpMemoOut {
   ei: [int] = [];
   pp = push_dnf_atom_payloads(dnf, ei);
@@ -229,24 +222,24 @@ local is_dnf_finite_collection(
       initial .fm = fin_memo;
       initial .cm = coll_memo;
       if ok {
-        r = is_finite_coll_memo(arena, pp.out[i] else #outOfBounds -> 0, shallow, fm, cm);
+        r = is_finite_coll_memo(arena, pp.out[i] else #outOfBounds -> 0, shallow, fm, cm, active);
         ok' = r.ans;
         fm' = r.fin_memo;
         cm' = r.coll_memo;
       };
     };
     if !p_res.ok { GfpMemoOut(ans: false, fin_memo: p_res.fm, coll_memo: p_res.cm) } else {
-      c1 = check_cdnf_finite_coll(arena, dnf.tuples, false, shallow, p_res.fm, p_res.cm);
+      c1 = check_cdnf_finite_coll(arena, dnf.tuples, false, shallow, p_res.fm, p_res.cm, active);
       if !c1.ans { c1 } else {
-        c2 = check_cdnf_finite_coll(arena, dnf.structs, false, shallow, c1.fin_memo, c1.coll_memo);
+        c2 = check_cdnf_finite_coll(arena, dnf.structs, false, shallow, c1.fin_memo, c1.coll_memo, active);
         if !c2.ans { c2 } else {
-          c3 = check_cdnf_finite_coll(arena, dnf.arrays, true, shallow, c2.fin_memo, c2.coll_memo);
+          c3 = check_cdnf_finite_coll(arena, dnf.arrays, true, shallow, c2.fin_memo, c2.coll_memo, active);
           if !c3.ans { c3 } else {
-            c4 = check_cdnf_finite_coll(arena, dnf.sets, true, shallow, c3.fin_memo, c3.coll_memo);
+            c4 = check_cdnf_finite_coll(arena, dnf.sets, true, shallow, c3.fin_memo, c3.coll_memo, active);
             if !c4.ans { c4 } else {
-              c5 = check_cdnf_finite_coll(arena, dnf.maps, true, shallow, c4.fin_memo, c4.coll_memo);
+              c5 = check_cdnf_finite_coll(arena, dnf.maps, true, shallow, c4.fin_memo, c4.coll_memo, active);
               if !c5.ans { c5 } else {
-                check_cdnf_finite_coll(arena, dnf.ranges, false, shallow, c5.fin_memo, c5.coll_memo)
+                check_cdnf_finite_coll(arena, dnf.ranges, false, shallow, c5.fin_memo, c5.coll_memo, active)
               }
             }
           }
@@ -273,19 +266,32 @@ local is_finite_coll_memo(
   shallow: bool,
   fin_memo: Map(int, bool),
   coll_memo: Map(int, bool),
+  active: Map(int, bool),
 ) -> GfpMemoOut {
-  r0 = eval_gfp_bool(arena, ty, #finiteColl(shallow), fin_memo, coll_memo);
-  if r0.ans { r0 } else {
-    is_bool_node = match arena.nodes[ty] {
-      #inter(_) -> true,
-      #diff(_, _) -> true,
-      #neg(_) -> true,
-      _ -> false,
-    };
-    if !is_bool_node { r0 } else {
-      match normalize_dnf(arena, ty) {
-        #refusal(_) -> r0,
-        #ok(dnf) -> is_dnf_finite_collection(arena, dnf, shallow, r0.fin_memo, r0.coll_memo),
+  if active.contains(ty) { GfpMemoOut(ans: true, fin_memo:, coll_memo:) } else {
+    r0 = eval_gfp_bool(arena, ty, #finiteColl(shallow), fin_memo, coll_memo);
+    if r0.ans { r0 } else {
+      is_bool_node = match arena.nodes[ty] {
+        #inter(_) -> true,
+        #diff(_, _) -> true,
+        #neg(_) -> true,
+        _ -> false,
+      };
+      if !is_bool_node { r0 } else {
+        match normalize_dnf(arena, ty) {
+          #refusal(_) -> r0,
+          #ok(dnf) -> {
+            res = is_dnf_finite_collection(
+              arena,
+              dnf,
+              shallow,
+              r0.fin_memo,
+              r0.coll_memo,
+              active.set(ty, true),
+            );
+            res with { coll_memo = res.coll_memo.set(ty, res.ans) }
+          },
+        }
       }
     }
   }
@@ -301,7 +307,7 @@ local is_finite_coll_memo(
 /// `true` iff [ty] satisfies deep structural finiteness.
 is_finite_collection(arena: TypeArena, ty: int) -> bool {
   em: Map(int, bool) = {};
-  is_finite_coll_memo(arena, ty, false, em, em).ans
+  is_finite_coll_memo(arena, ty, false, em, em, em).ans
 }
 
 /// Checks container-level finiteness for iteration (`.len`, `.keys`, `.values`, folds).
@@ -314,5 +320,5 @@ is_finite_collection(arena: TypeArena, ty: int) -> bool {
 /// `true` iff [ty] is statically iterable with finite cardinality.
 is_finite_iterable(arena: TypeArena, ty: int) -> bool {
   em: Map(int, bool) = {};
-  is_finite_coll_memo(arena, ty, true, em, em).ans
+  is_finite_coll_memo(arena, ty, true, em, em, em).ans
 }

@@ -231,9 +231,13 @@ divisor_chain_residual_covered(
                   initial .hit = false;
                   while j < dc_res.mods.len && !hit;
                   m = dc_res.mods[j] else #outOfBounds -> 1;
-                  r = rem_positive(x, m) else #nonPositiveModulus -> -1;
                   j' = j + 1;
-                  hit' = (dc_res.by_mod.get(m) else #notFound -> Map()).contains(r);
+                  hit' = if m == 0 { (dc_res.by_mod.get(0) else #notFound -> Map()).contains(x) } else {
+                    match rem_positive(x, m) {
+                      #nonPositiveModulus -> false,
+                      r -> (dc_res.by_mod.get(m) else #notFound -> Map()).contains(r),
+                    }
+                  };
                 }.hit;
               i' = i + 1;
               cnt' = if escaped { cnt + 1 } else { cnt };

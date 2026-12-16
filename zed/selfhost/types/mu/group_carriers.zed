@@ -41,7 +41,7 @@ struct ResolvedVarMasks { has: bool, carriers: int, full: int }
 /// - [#inter]: Pop and intersect `n` `(carriers, full)` pairs.
 /// - [#neg]: Complement top `(carriers, full)` pair.
 /// - [#diff]: Subtract top `(rc, rf)` from `(lc, lf)`.
-type GroupSpineStep = #enter((int, int)) | #union(int) | #inter(int) | #neg | #diff;
+type GroupSpineStep = #enter((int, int)) | #union(int) | #inter(int) | #neg | #diff | #saveMemo((int, int));
 
 /// Pushes all immediate child `(TypeId, depth)` pairs of [node] onto [stack].
 ///
@@ -277,47 +277,60 @@ compute_mu_carriers_with_vars(arena: TypeArena, body: int, resolved_vars: [Resol
   out = loop {
     initial work: [GroupSpineStep] = [#enter((body, 0))];
     initial .vals = empty_vals;
+    initial memo: Map((int, int), (int, int)) = {};
     while work.len > 0;
     (rest, step) = work.pop() else #empty -> (empty_work, #neg);
-    next = match step {
-      #enter(pair) -> {
-        (id, depth) = pair;
-        enter_carrier_node(arena, id, depth, resolved_vars, rest, vals)
+    match step {
+      #saveMemo(pair) -> {
+        top = if vals.len > 0 { vals[vals.len - 1] else #outOfBounds -> (0, 0) } else { (0, 0) };
+        memo' = memo.set(pair, top);
+        work' = rest;
       },
-      #union(n) -> (rest, fold_carrier_pair(vals, n, true)),
-      #inter(n) -> (rest, fold_carrier_pair(vals, n, false)),
-      #neg -> {
-        (vrest, top) = vals.pop() else #empty -> (empty_vals, (0, 0));
-        (vc, vf) = top;
-        (
-          rest,
-          vrest.push(
+      _ -> {
+        next = match step {
+          #enter(pair) -> match memo.get(pair) {
+            #notFound -> {
+              (id, depth) = pair;
+              enter_carrier_node(arena, id, depth, resolved_vars, rest.push(#saveMemo(pair)), vals)
+            },
+            cached -> (rest, vals.push(cached)),
+          },
+          #union(n) -> (rest, fold_carrier_pair(vals, n, true)),
+          #inter(n) -> (rest, fold_carrier_pair(vals, n, false)),
+          #neg -> {
+            (vrest, top) = vals.pop() else #empty -> (empty_vals, (0, 0));
+            (vc, vf) = top;
             (
-              carrier_mask_diff(carrier_mask_all(), CarrierMask(bits: vf)).bits,
-              carrier_mask_complement(CarrierMask(bits: vc)).bits,
-            ),
-          ),
-        )
-      },
-      #diff -> {
-        (v1, rp) = vals.pop() else #empty -> (empty_vals, (0, 0));
-        (v2, lp) = v1.pop() else #empty -> (empty_vals, (0, 0));
-        (rc, rf) = rp;
-        (lc, lf) = lp;
-        (
-          rest,
-          v2.push(
+              rest,
+              vrest.push(
+                (
+                  carrier_mask_diff(carrier_mask_all(), CarrierMask(bits: vf)).bits,
+                  carrier_mask_complement(CarrierMask(bits: vc)).bits,
+                ),
+              ),
+            )
+          },
+          #diff -> {
+            (v1, rp) = vals.pop() else #empty -> (empty_vals, (0, 0));
+            (v2, lp) = v1.pop() else #empty -> (empty_vals, (0, 0));
+            (rc, rf) = rp;
+            (lc, lf) = lp;
             (
-              carrier_mask_diff(CarrierMask(bits: lc), CarrierMask(bits: rf)).bits,
-              carrier_mask_diff(CarrierMask(bits: lf), CarrierMask(bits: rc)).bits,
-            ),
-          ),
-        )
+              rest,
+              v2.push(
+                (
+                  carrier_mask_diff(CarrierMask(bits: lc), CarrierMask(bits: rf)).bits,
+                  carrier_mask_diff(CarrierMask(bits: lf), CarrierMask(bits: rc)).bits,
+                ),
+              ),
+            )
+          },
+        };
+        (nw, nv) = next;
+        work' = nw;
+        vals' = nv;
       },
     };
-    (nw, nv) = next;
-    work' = nw;
-    vals' = nv;
   };
   (_, ans) = out.vals.pop()
     else #empty -> (empty_vals, (carrier_mask_empty().bits, carrier_mask_empty().bits));

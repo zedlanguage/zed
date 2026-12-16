@@ -22,7 +22,7 @@ struct RecordTypeOut { arena: TypeArena, ty: TypeId | #none }
 /// - [#enter]: inspect `TypeId` and schedule sub-branches.
 /// - [#finishUnion]: combine `n` union arm results (failing if any arm is `#none`).
 /// - [#finishInter]: combine `n` intersection arm results (keeping present arms).
-type RecStep = #enter(TypeId) | #finishUnion(int) | #finishInter(int);
+type RecStep = #enter(TypeId) | #finishUnion(int) | #finishInter(int) | #saveMemo(TypeId);
 
 /// Value stack item representing an optional `TypeId`.
 ///
@@ -160,6 +160,31 @@ pop_opt_tys(vals: [OptTy], count: int) -> ([OptTy], [OptTy]) {
   (rev_st.v, ordered)
 }
 
+/// Expands one uncached `TypeId` node onto the [record_field_type] work/value stacks.
+local enter_field_node(ar: TypeArena, id: TypeId, field: int, w_m: [RecStep], vals: [OptTy]) -> (
+  [RecStep],
+  [OptTy],
+) = match arena_get(ar, id) {
+  #none -> (w_m, vals.push(#none)),
+  #record(rec) -> {
+    v: OptTy = match record_type_field(rec, field) { #none -> #none, t -> #some(t) };
+    (w_m, vals.push(v))
+  },
+  #union(arms) -> {
+    live = live_arms(ar, arms);
+    if live.len == 0 { (w_m, vals.push(#none)) } else {
+      (push_rec_enter_rev(w_m.push(#finishUnion(live.len)), live), vals)
+    }
+  },
+  #inter(arms) -> (push_rec_enter_rev(w_m.push(#finishInter(arms.len)), arms), vals),
+  #diff(lhs, _) -> (w_m.push(#enter(lhs)), vals),
+  #mu(_, _) -> match arena_unfolded_mu(ar, id) {
+    #none -> (w_m, vals.push(#none)),
+    unfolded -> (w_m.push(#enter(unfolded)), vals),
+  },
+  _ -> (w_m, vals.push(#none)),
+};
+
 /// Iteratively projects the semantic type of [field] from [root].
 ///
 /// Returns `#none` when [field] is not guaranteed present on every non-empty branch. Mirrors
@@ -181,51 +206,26 @@ record_field_type(arena: TypeArena, root: TypeId, field: int) -> RecordTypeOut {
     initial .ar = arena;
     initial work: [RecStep] = [#enter(root)];
     initial .vals: [OptTy] = [];
+    initial memo: Map(int, OptTy) = Map();
     while work.len > 0;
     // Pop the top of the stack in O(1); `rem_w` is the stack without it.
     (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
     match step {
+      #saveMemo(id) -> {
+        top = if vals.len > 0 { vals[vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+        memo' = memo.set(id.raw, top);
+        work' = rem_w;
+      },
       // Leaf and structural nodes either answer directly or push their operands.
-      #enter(id) -> match arena_get(ar, id) {
-        #none -> {
+      #enter(id) -> match memo.get(id.raw) {
+        #notFound -> {
+          (w2, v2) = enter_field_node(ar, id, field, rem_w.push(#saveMemo(id)), vals);
+          work' = w2;
+          vals' = v2;
+        },
+        cached -> {
           work' = rem_w;
-          vals' = vals.push(#none);
-        },
-        #record(rec) -> {
-          v: OptTy = match record_type_field(rec, field) { #none -> #none, t -> #some(t) };
-          work' = rem_w;
-          vals' = vals.push(v);
-        },
-        #union(arms) -> {
-          // Every union arm must have the field; with no live arms there is none.
-          live = live_arms(ar, arms);
-          if live.len == 0 {
-            work' = rem_w;
-            vals' = vals.push(#none);
-          } else {
-            work' = push_rec_enter_rev(rem_w.push(#finishUnion(live.len)), live);
-          };
-        },
-        #inter(arms) -> {
-          work' = push_rec_enter_rev(rem_w.push(#finishInter(arms.len)), arms);
-        },
-        // Only the left operand of a difference can supply the field.
-        #diff(lhs, _) -> {
-          work' = rem_w.push(#enter(lhs));
-        },
-        // Look through a `mu` via its cached unfolding; without one the field is unknown.
-        #mu(_, _) -> match arena_unfolded_mu(ar, id) {
-          #none -> {
-            work' = rem_w;
-            vals' = vals.push(#none);
-          },
-          unfolded -> {
-            work' = rem_w.push(#enter(unfolded));
-          },
-        },
-        _ -> {
-          work' = rem_w;
-          vals' = vals.push(#none);
+          vals' = vals.push(cached);
         },
       },
       #finishUnion(n) -> {

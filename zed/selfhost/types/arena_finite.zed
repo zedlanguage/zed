@@ -7,6 +7,9 @@ import domains.product.{IntDomain};
 
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
+/// Iterative worklist frame for greatest-fixpoint finiteness evaluation.
+local type FinStep = #enter(TypeId) | #finishAll(int) | #finishAny(int);
+
 /// Returns `true` iff [dom] is guaranteed to have a finite number of integer elements.
 ///
 /// ## Params
@@ -21,30 +24,70 @@ local is_bounded_int(dom: IntDomain) -> bool {
   }
 }
 
-/// Pushes all handles from [items] onto [stack].
-///
-/// ## Params
-/// - [stack]: target stack.
-/// - [items]: type handles to append.
-///
-/// ## Returns
-/// Extended stack.
-local push_tids(stack: [TypeId], items: [TypeId]) -> [TypeId] {
+/// Pushes `#enter(id)` for every item in [items] onto [stack].
+local push_enter_tids(stack: [FinStep], items: [TypeId]) -> [FinStep] {
   def_id = TypeId(raw: 0);
-  // Append the items in order.
   loop {
     initial i = 0;
     initial .out = stack;
     while i < items.len;
     cid = items[i] else #outOfBounds -> def_id;
     i' = i + 1;
-    out' = out.push(cid);
+    out' = out.push(#enter(cid));
   }.out
+}
+
+/// Pops [count] booleans from [vals], returning `(remaining, reduced)` under `all` (`is_all = true`) or `any`
+/// (`is_all = false`) semantics.
+local pop_fin_bools(vals: [bool], count: int, is_all: bool) -> ([bool], bool) {
+  no_bs: [bool] = [];
+  st = loop {
+    initial i = 0;
+    initial .vs = vals;
+    initial .acc = is_all;
+    while i < count;
+    (rest, v) = match vs.pop() { #empty -> (no_bs, false), p -> p };
+    vs' = rest;
+    acc' = if is_all { acc && v } else { acc || v };
+    i' = i + 1;
+  };
+  (st.vs, st.acc)
+}
+
+/// Expands a single `#enter(cur)` node onto `(work, vals)`.
+local step_finite_enter(arena: TypeArena, cur: TypeId, st0: [FinStep], vals: [bool]) -> ([FinStep], [bool]) {
+  def_id = TypeId(raw: 0);
+  match arena_get(arena, cur) {
+    #never -> (st0, vals.push(true)),
+    #unit -> (st0, vals.push(true)),
+    #bool -> (st0, vals.push(true)),
+    #boolLit(_) -> (st0, vals.push(true)),
+    #atom(_) -> (st0, vals.push(true)),
+    #int(dom) -> (st0, vals.push(is_bounded_int(dom))),
+    #atomPayload(_, p) -> (st0.push(#enter(p)), vals),
+    #tuple(items) -> (push_enter_tids(st0.push(#finishAll(items.len)), items), vals),
+    #union(items) -> (push_enter_tids(st0.push(#finishAll(items.len)), items), vals),
+    #inter(items) -> (push_enter_tids(st0.push(#finishAny(items.len)), items), vals),
+    #record(rec) -> if rec.open { (st0, vals.push(false)) } else {
+      w = loop {
+        initial i = 0;
+        initial .acc = st0.push(#finishAll(rec.fields.len));
+        while i < rec.fields.len;
+        f_ty = match rec.fields[i] { #outOfBounds -> def_id, f -> f.ty };
+        i' = i + 1;
+        acc' = acc.push(#enter(f_ty));
+      }.acc;
+      (w, vals)
+    },
+    #diff(lhs, _) -> (st0.push(#enter(lhs)), vals),
+    _ -> (st0, vals.push(false)),
+  }
 }
 
 /// Conservative greatest-fixpoint check returning `true` when [ty] is statically finite.
 ///
-/// Mirrors `crate::coll_rules::is_finite_type` for `TypeArena::range` canonicalization.
+/// Mirrors `crate::coll_rules::is_finite_type` (including `#inter` `Any`-finite semantics) for
+/// `TypeArena::range` canonicalization.
 ///
 /// ## Params
 /// - [arena]: type arena.
@@ -53,76 +96,35 @@ local push_tids(stack: [TypeId], items: [TypeId]) -> [TypeId] {
 /// ## Returns
 /// `true` iff every inhabitant domain of [ty] is provably finite.
 is_finite_type(arena: TypeArena, ty: TypeId) -> bool {
-  def_id = TypeId(raw: 0);
-  no_ids: [TypeId] = [];
-  // Depth-first walk; `ok` turns false at the first node with infinitely many values.
-  loop {
-    initial stack: [TypeId] = [ty];
+  def_step: FinStep = #enter(TypeId(raw: 0));
+  no_steps: [FinStep] = [];
+  st = loop {
+    initial stack: [FinStep] = [#enter(ty)];
     initial seen: Map(int, bool) = Map();
-    initial .ok = true;
-    while stack.len > 0 && ok;
-    // Pop the top of the stack in O(1); `st0` is the stack without its last element.
-    (st0, cur) = match stack.pop() { #empty -> (no_ids, def_id), p -> p };
-    // A node already visited adds nothing new (this also stops cycles through `mu`).
-    if seen.get(cur.raw) else #notFound -> false {
-      stack' = st0;
-    } else {
-      seen' = seen.set(cur.raw, true);
-      match arena_get(arena, cur) {
-        #never -> {
-          stack' = st0;
-        },
-        #unit -> {
-          stack' = st0;
-        },
-        #bool -> {
-          stack' = st0;
-        },
-        #boolLit(_) -> {
-          stack' = st0;
-        },
-        #atom(_) -> {
-          stack' = st0;
-        },
-        // An integer domain is finite when it lists literals or both interval bounds are finite.
-        #int(dom) -> if is_bounded_int(dom) {
-          stack' = st0;
-        } else {
-          ok' = false;
-          stack' = st0;
-        },
-        #atomPayload(_, p) -> {
-          stack' = st0.push(p);
-        },
-        #tuple(items) -> {
-          stack' = push_tids(st0, items);
-        },
-        #union(items) -> {
-          stack' = push_tids(st0, items);
-        },
-        // An open record admits arbitrary extra fields, so it has infinitely many values.
-        #record(rec) -> if rec.open {
-          ok' = false;
-          stack' = st0;
-        } else {
-          // Closed record is finite iff every field type is finite.
-          stack' = loop {
-            initial i = 0;
-            initial .w = st0;
-            while i < rec.fields.len;
-            f_ty = match rec.fields[i] { #outOfBounds -> def_id, f -> f.ty };
-            i' = i + 1;
-            w' = w.push(f_ty);
-          }.w;
-        },
-        #diff(lhs, _) -> {
-          stack' = st0.push(lhs);
-        },
-        _ -> {
-          ok' = false;
-          stack' = st0;
-        },
-      };
+    initial .vals: [bool] = [];
+    while stack.len > 0;
+    (st0, step) = match stack.pop() { #empty -> (no_steps, def_step), p -> p };
+    match step {
+      #enter(cur) -> if seen.get(cur.raw) else #notFound -> false {
+        stack' = st0;
+        vals' = vals.push(true);
+      } else {
+        seen' = seen.set(cur.raw, true);
+        (nw, nv) = step_finite_enter(arena, cur, st0, vals);
+        stack' = nw;
+        vals' = nv;
+      },
+      #finishAll(n) -> {
+        (rest, ok) = pop_fin_bools(vals, n, true);
+        stack' = st0;
+        vals' = rest.push(ok);
+      },
+      #finishAny(n) -> {
+        (rest, ok) = pop_fin_bools(vals, n, false);
+        stack' = st0;
+        vals' = rest.push(ok);
+      },
     };
-  }.ok
+  };
+  if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> false } else { false }
 }

@@ -7,6 +7,8 @@ import types.arena_node.{RecordField, RecordType, TypeArena, TypeId, arena_get, 
 
 import types.arena_ops_inter.{arena_closed_record, arena_record, intersect_records};
 
+import types.record_ops_fields.{record_fields};
+
 import types.record_ops.{
   OptTy,
   RecStep,
@@ -127,12 +129,15 @@ local update_single_record_batch(arena: TypeArena, rec: RecordType, sorted_updat
       updated' = updated.push(RecordField(name: rf.name, ty: uf.ty));
       i' = i + 1;
       j' = j + 1;
+    } else if rec.open {
+      // Open record arm may omit a field guaranteed by another intersection arm (`record_ops.rs:262-272`).
+      j' = j + 1;
     } else {
-      // Update mentions a field missing from this record.
+      // Update mentions a field missing from this closed record.
       ok' = false;
     };
   };
-  if !st.ok || st.j < sorted_updates.len { (arena, #none) } else {
+  if !st.ok || !rec.open && st.j < sorted_updates.len { (arena, #none) } else {
     tail = if st.i < rec.fields.len { rec.fields.slice(st.i, rec.fields.len) } else { empty_fs };
     full = st.updated ++ tail;
     r = if rec.open { arena_record(arena, full) } else { arena_closed_record(arena, full) };
@@ -280,6 +285,27 @@ record_with_field(arena: TypeArena, root: TypeId, field: int, new_ty: TypeId) ->
   record_with_fields(arena, root, [RecordField(name: field, ty: new_ty)])
 }
 
+/// Returns `true` iff every field name in sorted [updates] exists in sorted [guaranteed].
+local guaranteed_has_all(guaranteed: [RecordField], updates: [RecordField]) -> bool {
+  def_f = RecordField(name: 0, ty: TypeId(raw: 0));
+  st = loop {
+    initial .i = 0;
+    initial .j = 0;
+    while i < guaranteed.len && j < updates.len;
+    gn = (guaranteed[i] else #outOfBounds -> def_f).name;
+    un = (updates[j] else #outOfBounds -> def_f).name;
+    if gn < un {
+      i' = i + 1;
+    } else if gn == un {
+      i' = i + 1;
+      j' = j + 1;
+    } else {
+      i' = guaranteed.len;
+    };
+  };
+  st.j == updates.len
+}
+
 /// Iteratively applies a batch of functional record updates `root with { f1 = t1, ... }`.
 ///
 /// Runs in $O((|F| + k) \log k)$ time over open/closed records, unions, diffs, and narrowed intersections.
@@ -295,45 +321,61 @@ record_with_field(arena: TypeArena, root: TypeId, field: int, new_ty: TypeId) ->
 record_with_fields(arena: TypeArena, root: TypeId, updates: [RecordField]) -> RecordTypeOut {
   if updates.len == 0 { RecordTypeOut(arena:, ty: root) } else {
     sorted = sort_dedup_updates(updates);
-    def_step: RecStep = #enter(TypeId(raw: 0));
-    no_steps: [RecStep] = [];
-    def_opt: OptTy = #none;
-    // Post-order walk with an explicit stack: `work` holds pending steps, `vals` finished results.
-    st = loop {
-      initial .ar = arena;
-      initial work: [RecStep] = [#enter(root)];
-      initial .vals: [OptTy] = [];
-      while work.len > 0;
-      // Pop the top of the stack in O(1); `rem_w` is the stack without it.
-      (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
-      match step {
-        #enter(id) -> {
-          ent = enter_with_node(ar, id, sorted, rem_w, vals);
-          ar' = ent.arena;
-          work' = ent.work;
-          vals' = ent.vals;
-        },
-        #finishUnion(n) -> {
-          // Combine the last `n` results into one, replacing them on the value stack in `RC=1` order.
-          (v_rest, kids) = pop_opt_tys(vals, n);
-          (next_ar, res) = finish_opt_union(ar, kids);
-          ar' = next_ar;
-          work' = rem_w;
-          vals' = v_rest.push(res);
-        },
-        #finishInter(n) -> {
-          (v_rest, kids) = pop_opt_tys(vals, n);
-          (next_ar, res) = finish_opt_inter(ar, kids);
-          ar' = next_ar;
-          work' = rem_w;
-          vals' = v_rest.push(res);
-        },
+    rf_out = record_fields(arena, root);
+    has_all = match rf_out.fields { #none -> false, gfs -> guaranteed_has_all(gfs, sorted) };
+    if !has_all { RecordTypeOut(arena: rf_out.arena, ty: #none) } else {
+      def_step: RecStep = #enter(TypeId(raw: 0));
+      no_steps: [RecStep] = [];
+      def_opt: OptTy = #none;
+      // Post-order walk with an explicit stack + DAG memoization (`work`, `vals`, `memo`).
+      st = loop {
+        initial .ar = rf_out.arena;
+        initial work: [RecStep] = [#enter(root)];
+        initial .vals: [OptTy] = [];
+        initial memo: Map(int, OptTy) = Map();
+        while work.len > 0;
+        // Pop the top of the stack in O(1); `rem_w` is the stack without it.
+        (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
+        match step {
+          #saveMemo(id) -> {
+            top = if vals.len > 0 { vals[vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+            memo' = memo.set(id.raw, top);
+            work' = rem_w;
+          },
+          #enter(id) -> match memo.get(id.raw) {
+            #notFound -> {
+              ent = enter_with_node(ar, id, sorted, rem_w.push(#saveMemo(id)), vals);
+              ar' = ent.arena;
+              work' = ent.work;
+              vals' = ent.vals;
+            },
+            cached -> {
+              work' = rem_w;
+              vals' = vals.push(cached);
+            },
+          },
+          #finishUnion(n) -> {
+            // Combine the last `n` results into one, replacing them on the value stack in `RC=1` order.
+            (v_rest, kids) = pop_opt_tys(vals, n);
+            (next_ar, res) = finish_opt_union(ar, kids);
+            ar' = next_ar;
+            work' = rem_w;
+            vals' = v_rest.push(res);
+          },
+          #finishInter(n) -> {
+            (v_rest, kids) = pop_opt_tys(vals, n);
+            (next_ar, res) = finish_opt_inter(ar, kids);
+            ar' = next_ar;
+            work' = rem_w;
+            vals' = v_rest.push(res);
+          },
+        };
       };
-    };
-    top = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> def_opt } else { #none };
-    match top {
-      #none -> RecordTypeOut(arena: st.ar, ty: #none),
-      #some(t) -> RecordTypeOut(arena: st.ar, ty: t),
+      top = if st.vals.len > 0 { st.vals[st.vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+      match top {
+        #none -> RecordTypeOut(arena: st.ar, ty: #none),
+        #some(t) -> RecordTypeOut(arena: st.ar, ty: t),
+      }
     }
   }
 }

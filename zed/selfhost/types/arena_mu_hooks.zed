@@ -45,7 +45,12 @@ struct CarrierPair { carriers: CarrierMask, full: CarrierMask }
 /// - [#inter]: fold top `n` carrier pairs via intersection.
 /// - [#neg]: complement top carrier pair.
 /// - [#diff]: subtract RHS carrier pair from LHS carrier pair.
-local type SpineStep = #enter(TypeId, int) | #union(int) | #inter(int) | #neg | #diff;
+local type SpineStep = #enter(TypeId, int)
+  | #union(int)
+  | #inter(int)
+  | #neg
+  | #diff
+  | #saveMemo(TypeId, int);
 
 /// Pair `(id, depth)` queued during iterative contractiveness traversal.
 ///
@@ -220,6 +225,28 @@ local diff_carrier_pair(l: CarrierPair, r: CarrierPair) -> CarrierPair {
   CarrierPair(carriers: carrier_mask_diff(l.carriers, r.full), full: carrier_mask_diff(l.full, r.carriers))
 }
 
+/// Expands an open `#enter(id, depth)` node for [compute_mu_carriers_and_full].
+local expand_carrier_node(
+  arena: TypeArena,
+  id: TypeId,
+  depth: int,
+  w_m: [SpineStep],
+  vals: [CarrierPair],
+  empty_p: CarrierPair,
+) -> ([SpineStep], [CarrierPair]) = match arena_get(arena, id) {
+  #none -> (w_m, vals.push(empty_p)),
+  #muVar(idx) -> {
+    c = if idx <= depth { carrier_mask_empty() } else { carrier_mask_all() };
+    (w_m, vals.push(CarrierPair(carriers: c, full: carrier_mask_empty())))
+  },
+  #mu(_, inner) -> (w_m.push(#enter(inner, depth + 1)), vals),
+  #union(items) -> (push_rev_enters(w_m.push(#union(items.len)), items, depth), vals),
+  #inter(items) -> (push_rev_enters(w_m.push(#inter(items.len)), items, depth), vals),
+  #neg(inner) -> (w_m.push(#neg).push(#enter(inner, depth)), vals),
+  #diff(lhs, rhs) -> (w_m.push(#diff).push(#enter(rhs, depth)).push(#enter(lhs, depth)), vals),
+  _ -> (w_m, vals.push(cached_carrier_pair(arena, id))),
+};
+
 /// Computes exact `(carriers, full_carriers)` for `#mu(_, body)` iteratively.
 ///
 /// Mirrors `crate::mu::compute_mu_carriers_and_full` along `body`'s top-level unguarded Boolean/`Mu` spine.
@@ -234,50 +261,34 @@ compute_mu_carriers_and_full(arena: TypeArena, body: TypeId) -> CarrierPair {
   empty_p = CarrierPair(carriers: carrier_mask_empty(), full: carrier_mask_empty());
   no_cp: [CarrierPair] = [];
   no_step: [SpineStep] = [];
-  // Explicit post-order walk: `work` is the pending step stack, `vals` the results of finished nodes.
+  // Explicit post-order walk with DAG memoization over `(id.raw, depth)`.
   st = loop {
     initial work: [SpineStep] = [#enter(body, 0)];
     initial .vals: [CarrierPair] = [];
+    initial memo: Map((int, int), CarrierPair) = {};
     while work.len > 0;
     // Pop the next step in O(1); `w0` is the work stack without it.
     (w0, step) = match work.pop() { #empty -> (no_step, #neg), p -> p };
     match step {
+      #saveMemo(id, depth) -> {
+        top = if vals.len > 0 { vals[vals.len - 1] else #outOfBounds -> empty_p } else { empty_p };
+        memo' = memo.set((id.raw, depth), top);
+        work' = w0;
+      },
       // A closed subterm has no free mu variables, so its cached carrier pair is exact.
       #enter(id, depth) -> if arena_mu_free_depth(arena, id) == 0 {
         work' = w0;
         vals' = vals.push(cached_carrier_pair(arena, id));
       } else {
-        match arena_get(arena, id) {
-          #none -> {
+        match memo.get((id.raw, depth)) {
+          #notFound -> {
+            (nw, nv) = expand_carrier_node(arena, id, depth, w0.push(#saveMemo(id, depth)), vals, empty_p);
+            work' = nw;
+            vals' = nv;
+          },
+          cached -> {
             work' = w0;
-            vals' = vals.push(empty_p);
-          },
-          #muVar(idx) -> {
-            // A variable bound inside the walked body is empty; one bound outside it may be anything.
-            c = if idx <= depth { carrier_mask_empty() } else { carrier_mask_all() };
-            work' = w0;
-            vals' = vals.push(CarrierPair(carriers: c, full: carrier_mask_empty()));
-          },
-          // Entering a binder shifts every variable index by one.
-          #mu(_, inner) -> {
-            work' = w0.push(#enter(inner, depth + 1));
-          },
-          // Push the combine step first so it runs after all of its children.
-          #union(items) -> {
-            work' = push_rev_enters(w0.push(#union(items.len)), items, depth);
-          },
-          #inter(items) -> {
-            work' = push_rev_enters(w0.push(#inter(items.len)), items, depth);
-          },
-          #neg(inner) -> {
-            work' = w0.push(#neg).push(#enter(inner, depth));
-          },
-          #diff(lhs, rhs) -> {
-            work' = w0.push(#diff).push(#enter(rhs, depth)).push(#enter(lhs, depth));
-          },
-          _ -> {
-            work' = w0;
-            vals' = vals.push(cached_carrier_pair(arena, id));
+            vals' = vals.push(cached);
           },
         };
       },

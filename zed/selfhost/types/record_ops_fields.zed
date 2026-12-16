@@ -30,7 +30,7 @@ local struct MergedFields { arena: TypeArena, fields: [RecordField] }
 /// - [#enter]: inspect `TypeId` and schedule its sub-branches.
 /// - [#finishUnion]: intersect guaranteed field sets across `n` union arms.
 /// - [#finishInter]: union guaranteed field sets across `n` intersection arms.
-local type FieldsStep = #enter(TypeId) | #finishUnion(int) | #finishInter(int);
+local type FieldsStep = #enter(TypeId) | #finishUnion(int) | #finishInter(int) | #saveMemo(TypeId);
 
 /// Value stack entry holding either a guaranteed field list or `#none`.
 ///
@@ -267,6 +267,28 @@ local pop_opt_fields(vals: [OptFields], count: int) -> ([OptFields], [OptFields]
   (rev_st.v, ordered)
 }
 
+/// Expands one uncached `TypeId` node onto the [record_fields] work/value stacks.
+local enter_fields_node(ar: TypeArena, id: TypeId, w_m: [FieldsStep], vals: [OptFields]) -> (
+  [FieldsStep],
+  [OptFields],
+) = match arena_get(ar, id) {
+  #none -> (w_m, vals.push(#none)),
+  #record(rec) -> (w_m, vals.push(#some(rec.fields))),
+  #union(arms) -> {
+    live = live_union_arms(ar, arms);
+    if live.len == 0 { (w_m, vals.push(#none)) } else {
+      (push_fields_enter_rev(w_m.push(#finishUnion(live.len)), live), vals)
+    }
+  },
+  #inter(arms) -> (push_fields_enter_rev(w_m.push(#finishInter(arms.len)), arms), vals),
+  #diff(lhs, _) -> (w_m.push(#enter(lhs)), vals),
+  #mu(_, _) -> match arena_unfolded_mu(ar, id) {
+    #none -> (w_m, vals.push(#none)),
+    unfolded -> (w_m.push(#enter(unfolded)), vals),
+  },
+  _ -> (w_m, vals.push(#none)),
+};
+
 /// Iteratively collects the sorted list of fields guaranteed on [root].
 ///
 /// Returns `#none` if [root] is not a record (or union/intersection/diff of records). Mirrors
@@ -287,46 +309,25 @@ record_fields(arena: TypeArena, root: TypeId) -> RecordFieldsOut {
     initial .ar = arena;
     initial work: [FieldsStep] = [#enter(root)];
     initial .vals: [OptFields] = [];
+    initial memo: Map(int, OptFields) = Map();
     while work.len > 0;
     // Pop the top of the stack in O(1); `rem_w` is the stack without it.
     (rem_w, step) = match work.pop() { #empty -> (no_steps, def_step), p -> p };
     match step {
-      #enter(id) -> match arena_get(ar, id) {
-        #none -> {
+      #saveMemo(id) -> {
+        top = if vals.len > 0 { vals[vals.len - 1] else #outOfBounds -> def_opt } else { #none };
+        memo' = memo.set(id.raw, top);
+        work' = rem_w;
+      },
+      #enter(id) -> match memo.get(id.raw) {
+        #notFound -> {
+          (w2, v2) = enter_fields_node(ar, id, rem_w.push(#saveMemo(id)), vals);
+          work' = w2;
+          vals' = v2;
+        },
+        cached -> {
           work' = rem_w;
-          vals' = vals.push(#none);
-        },
-        #record(rec) -> {
-          work' = rem_w;
-          vals' = vals.push(#some(rec.fields));
-        },
-        #union(arms) -> {
-          live = live_union_arms(ar, arms);
-          if live.len == 0 {
-            work' = rem_w;
-            vals' = vals.push(#none);
-          } else {
-            work' = push_fields_enter_rev(rem_w.push(#finishUnion(live.len)), live);
-          };
-        },
-        #inter(arms) -> {
-          work' = push_fields_enter_rev(rem_w.push(#finishInter(arms.len)), arms);
-        },
-        #diff(lhs, _) -> {
-          work' = rem_w.push(#enter(lhs));
-        },
-        #mu(_, _) -> match arena_unfolded_mu(ar, id) {
-          #none -> {
-            work' = rem_w;
-            vals' = vals.push(#none);
-          },
-          unfolded -> {
-            work' = rem_w.push(#enter(unfolded));
-          },
-        },
-        _ -> {
-          work' = rem_w;
-          vals' = vals.push(#none);
+          vals' = vals.push(cached);
         },
       },
       #finishUnion(n) -> {

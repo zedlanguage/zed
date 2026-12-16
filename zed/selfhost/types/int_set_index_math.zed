@@ -77,16 +77,19 @@ is_divisor_chain_impl(congs: [Congruence]) -> bool {
     acc' = acc.push((congs[i] else #outOfBounds -> dc).modulus);
   }.acc;
   mods = sort_dedup_ints(raw_mods);
-  // In the sorted, distinct moduli, each one must be a multiple of the one before it.
-  loop {
-    initial i = 1;
-    initial .ok = true;
-    while i < mods.len && ok;
-    prev = mods[i - 1] else #outOfBounds -> 0;
-    cur = mods[i] else #outOfBounds -> 0;
-    i' = i + 1;
-    ok' = (rem_positive(cur, prev) else #nonPositiveModulus -> 1) == 0;
-  }.ok
+  // Reject singleton congruences (modulus == 0) up front, matching `int_set_index.rs`.
+  if mods.len > 0 && (mods[0] else #outOfBounds -> 0) == 0 { false } else {
+    // In the sorted, distinct moduli, each one must be a multiple of the one before it.
+    loop {
+      initial i = 1;
+      initial .ok = true;
+      while i < mods.len && ok;
+      prev = mods[i - 1] else #outOfBounds -> 0;
+      cur = mods[i] else #outOfBounds -> 0;
+      i' = i + 1;
+      ok' = (rem_positive(cur, prev) else #nonPositiveModulus -> 1) == 0;
+    }.ok
+  }
 }
 
 /// Partitions a divisor-chain family [effective] relative to [base] into pairwise-disjoint fresh classes and

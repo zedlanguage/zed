@@ -80,7 +80,7 @@ local classify_record_lookup(arena: TypeArena, rec: RecordType, key_ty: int) -> 
     initial .acc = ei;
     f = rec.fields[i] else #outOfBounds -> dummy;
     l_ty = lbls.tys[i] else #outOfBounds -> ar1.never.raw;
-    if !bool_res_or(is_disjoint(ar1, key_ty, l_ty), true) {
+    if !bool_res_or(is_disjoint(ar1, key_ty, l_ty), false) {
       acc' = acc.push(f.ty.raw);
     };
   }.acc;
@@ -104,7 +104,11 @@ local classify_record_lookup(arena: TypeArena, rec: RecordType, key_ty: int) -> 
 /// - [#emit]: Push an already-classified [LookupOutcome] onto the result stack.
 /// - [#finishUnion]: Combine `arms.len` union arm outcomes from the result stack.
 /// - [#finishInter]: Combine `count` positive intersection arm outcomes from the result stack.
-local type LookupStep = #enter(int) | #emit(LookupOutcome) | #finishUnion([int]) | #finishInter(int);
+local type LookupStep = #enter(int)
+  | #emit(LookupOutcome)
+  | #finishUnion([int])
+  | #finishInter(int)
+  | #saveMemo(int);
 
 /// Threaded iterative worklist state for [classify_lookup].
 ///
@@ -439,21 +443,38 @@ classify_lookup(arena: TypeArena, recv_ty: int, key_ty: int) -> LookupOut {
   er: [LookupOutcome] = [];
   fin = loop {
     initial .st = LookupState(arena:, work: [#enter(recv_ty)], results: er);
+    initial .memo: Map(int, LookupOutcome) = Map();
     while st.work.len > 0;
     (w_rest, step) = st.work.pop() else #empty -> (es, #emit(#invalidReceiver));
     base = st with { work = w_rest };
-    st' = match step {
-      #emit(outcome) -> base with { results = base.results.push(outcome) },
-      #enter(id) -> step_enter_lookup(base, id, key_ty),
+    match step {
+      #emit(outcome) -> {
+        st' = base with { results = base.results.push(outcome) };
+      },
+      #enter(id) -> match memo.get(id) {
+        #notFound -> {
+          st' = step_enter_lookup(base with { work = base.work.push(#saveMemo(id)) }, id, key_ty);
+        },
+        cached -> {
+          st' = base with { results = base.results.push(cached) };
+        },
+      },
+      #saveMemo(id) -> {
+        top = if base.results.len > 0 {
+          base.results[base.results.len - 1] else #outOfBounds -> #invalidReceiver
+        } else { #invalidReceiver };
+        memo' = memo.set(id, top);
+        st' = base;
+      },
       #finishUnion(arms) -> {
         (kept, sub) = pop_lookup_outcomes(base.results, arms.len);
         r = combine_union_outcomes(base.arena, arms, sub);
-        base with { arena = r.arena, results = kept.push(r.outcome) }
+        st' = base with { arena = r.arena, results = kept.push(r.outcome) };
       },
       #finishInter(count) -> {
         (kept, sub) = pop_lookup_outcomes(base.results, count);
         r = combine_inter_outcomes(base.arena, sub);
-        base with { arena = r.arena, results = kept.push(r.outcome) }
+        st' = base with { arena = r.arena, results = kept.push(r.outcome) };
       },
     };
   }.st;

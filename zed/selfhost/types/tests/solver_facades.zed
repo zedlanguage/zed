@@ -1,6 +1,60 @@
 //! Differential fixtures for the collection, recursive-type, subtype and document interfaces.
 //!
 //! Mirrors `crates/zed-types/src/mu.rs` and the public collection and printer queries.
+import domains.congruence.{Congruence};
+
+import domains.finite_set.{fs_from_vec};
+
+import domains.interval.{iv_at_least, iv_from_i64};
+
+import domains.product.{IntDomain};
+
+import types.arena_ctors.{
+  arena_array,
+  arena_atom,
+  arena_func,
+  arena_int_interval,
+  arena_int_set,
+  arena_int_singleton,
+  arena_map,
+};
+
+import types.arena_finite.{is_finite_type};
+
+import types.arena_intern.{arena_neg};
+
+import types.arena_node.{RecordField, arena_get, type_id_eq};
+
+import types.arena_ops_inter.{arena_closed_record, arena_inter, arena_record};
+
+import types.arena_ops_union.{arena_diff, arena_union};
+
+import types.carrier.{carrier_bit_index, carrier_bits_ctz, carrier_count, carrier_rank};
+
+import types.coll_lookup.{classify_lookup};
+
+import types.empty.{is_empty};
+
+import types.float_domain.{float_domain_top};
+
+import types.float_domain_ops.{float_diff_is_empty};
+
+import types.int_set_cong.{congruence_int_diff_is_empty};
+
+import types.int_set_cong_seg.{divisor_chain_residual_covered};
+
+import types.int_set_index_math.{is_divisor_chain_impl};
+
+import types.record_ops.{record_field_type};
+
+import types.record_ops_fields.{record_fields};
+
+import types.record_ops_with.{record_with_fields};
+
+import types.subtype.{arena_is_subtype, is_equiv, is_subtype};
+
+import types.union_project.{project_record_field, project_tuple_elem};
+
 import intern.interner.{StringInterner};
 
 import types.arena_ctors.{arena_tuple};
@@ -308,3 +362,139 @@ solver_helpers(a: TypeArena, id: int) -> Utf8String {
     ++ "|"
     ++ descriptor
 }
+
+/// Unwraps a `BoolRes` for parity assertions.
+local bool_ok(res: BoolRes) -> bool = match res { #ok(b) -> b, #refusal(_) -> false };
+
+/// Regression for contiguous finite-run folding, `#inter` Any-finite, `record_with_fields`, and
+/// `classify_lookup`.
+test_audit_union_finite_record_lookup() -> bool {
+  ar0 = arena_new();
+  r1 = arena_int_singleton(ar0, 1);
+  r2 = arena_int_singleton(r1.arena, 2);
+  r3 = arena_int_singleton(r2.arena, 3);
+  u = arena_union(r3.arena, [r1.id, r2.id, r3.id]);
+  iv = arena_int_interval(u.arena, iv_from_i64(1, 3));
+  r4 = arena_int_singleton(iv.arena, 4);
+  ug = arena_union(r4.arena, [r1.id, r2.id, r4.id]);
+  fs = arena_int_set(ug.arena, fs_from_vec([1, 2, 4]));
+  rs = arena_int_set(fs.arena, fs_from_vec([10, 20]));
+  rp = arena_int_interval(rs.arena, iv_at_least(0));
+  rif = arena_inter(rp.arena, [rp.id, rs.id]);
+  rii = arena_inter(rif.arena, [rp.id, rif.arena.int_ty]);
+  rc = arena_closed_record(rii.arena, [RecordField(name: 101, ty: rii.arena.int_ty)]);
+  um = record_with_fields(rc.arena, rc.id, [RecordField(name: 102, ty: rc.arena.bool_ty)]);
+  ro = arena_record(um.arena, [RecordField(name: 101, ty: um.arena.int_ty)]);
+  uo = record_with_fields(ro.arena, ro.id, [RecordField(name: 101, ty: ro.arena.bool_ty)]);
+  rec_ok = match um.ty { #none -> true, _ -> false }
+    && match uo.ty {
+      #none -> false,
+      tid -> {
+        pr = record_field_type(uo.arena, tid, 101);
+        fso = record_fields(pr.arena, tid);
+        match pr.ty { #none -> false, ft -> type_id_eq(ft, pr.arena.bool_ty) }
+          && match fso.fields { #none -> false, xs -> xs.len == 1 }
+      },
+    };
+  rm = arena_map(uo.arena, uo.arena.int_ty, uo.arena.bool_ty);
+  ra = arena_array(rm.arena, rm.arena.str_ty);
+  ru = arena_union(ra.arena, [rm.id, ra.id]);
+  lu = classify_lookup(ru.arena, ru.id.raw, ru.arena.int_ty.raw);
+  bool_ok(is_equiv(iv.arena, u.id.raw, iv.id.raw))
+    && match arena_get(u.arena, u.id) { #int(_) -> true, _ -> false }
+    && bool_ok(is_equiv(fs.arena, ug.id.raw, fs.id.raw))
+    && !arena_is_subtype(fs.arena, r3.id.raw, ug.id.raw)
+    && is_finite_type(rii.arena, rif.id)
+    && !is_finite_type(rii.arena, rii.id)
+    && rec_ok
+    && match lu.outcome { #fallible(vt, _) -> vt != lu.arena.never.raw, _ -> false }
+}
+
+/// Regression for mixed-precision `float_diff_is_empty`, zero-modulus guards, congruence splits, and lattice
+/// laws.
+test_audit_float_cong_coll_and_lattice() -> bool {
+  f32t = float_domain_top(#f32);
+  f64t = float_domain_top(#f64);
+  cz = Congruence(modulus: 0, residue: 5);
+  c2 = Congruence(modulus: 2, residue: 0);
+  iv = iv_from_i64(0, 10);
+  d0 = IntDomain(interval: iv, congruence: c2, finite: #none);
+  d6 = IntDomain(interval: iv_from_i64(6, 10), congruence: c2, finite: #none);
+  nf = [IntDomain(interval: iv_from_i64(0, 4), congruence: c2, finite: #none), d6];
+  nh = [IntDomain(interval: iv_from_i64(0, 2), congruence: c2, finite: #none), d6];
+  ar0 = arena_new();
+  ra = arena_array(ar0, ar0.int_ty);
+  rf = arena_func(ra.arena, [ra.arena.int_ty], ra.arena.int_ty);
+  ru = arena_union(rf.arena, [ra.id, rf.id]);
+  ri = arena_inter(ru.arena, [ru.id, ra.id]);
+  a1 = arena_atom(ri.arena, 301);
+  a2 = arena_atom(a1.arena, 302);
+  u12 = arena_union(a2.arena, [a1.id, a2.id]);
+  nu = arena_neg(u12.arena, u12.id);
+  n1 = arena_neg(nu.arena, a1.id);
+  n2 = arena_neg(n1.arena, a2.id);
+  in_n = arena_inter(n2.arena, [n1.id, n2.id]);
+  ds = arena_diff(in_n.arena, a1.id, a1.id);
+  r1 = arena_closed_record(ds.arena, [RecordField(name: 201, ty: ds.arena.int_ty)]);
+  r2 = arena_closed_record(r1.arena, [RecordField(name: 201, ty: r1.arena.str_ty)]);
+  rru = arena_union(r2.arena, [r1.id, r2.id]);
+  px = project_record_field(rru.arena, rru.id.raw, 201);
+  t1 = arena_tuple(px.arena, [px.arena.int_ty, px.arena.bool_ty]);
+  tp = project_tuple_elem(t1.arena, t1.id.raw, 2, 0);
+  uis = arena_union(tp.arena, [tp.arena.int_ty, tp.arena.str_ty]);
+  fsb = arena_func(uis.arena, [uis.id], uis.arena.int_ty);
+  fsp = arena_func(fsb.arena, [fsb.arena.int_ty], uis.id);
+  !float_diff_is_empty([f32t], [f64t])
+    && !float_diff_is_empty([float_domain_top(#f16)], [float_domain_top(#bf16)])
+    && float_diff_is_empty([f32t, f64t], [f32t, f64t])
+    && !is_divisor_chain_impl([cz])
+    && is_divisor_chain_impl([c2, Congruence(modulus: 4, residue: 0)])
+    && divisor_chain_residual_covered(iv, cz, [], fs_from_vec([5]))
+    && !divisor_chain_residual_covered(iv, cz, [], fs_from_vec([4, 6]))
+    && match congruence_int_diff_is_empty([d0], nf) { #ok(b) -> b, _ -> false }
+    && match congruence_int_diff_is_empty([d0], nh) { #ok(b) -> !b, _ -> false }
+    && is_finite_collection(ri.arena, ra.id.raw)
+    && is_finite_iterable(ri.arena, ra.id.raw)
+    && !is_finite_collection(ri.arena, rf.id.raw)
+    && is_finite_collection(ri.arena, ri.id.raw)
+    && bool_ok(is_equiv(in_n.arena, nu.id.raw, in_n.id.raw))
+    && bool_ok(is_empty(ds.arena, ds.id.raw))
+    && bool_ok(is_equiv(uis.arena, px.id, uis.id.raw))
+    && bool_ok(is_equiv(tp.arena, tp.id, tp.arena.int_ty.raw))
+    && bool_ok(is_subtype(fsp.arena, fsb.id.raw, fsp.id.raw))
+    && !bool_ok(is_subtype(fsp.arena, fsp.id.raw, fsb.id.raw))
+}
+
+/// Benchmarks `O(n)` arena interning and union/intersection normalization across `n` integer singletons.
+bench_alloc_types_intern_union(n: int[0..]) -> int = loop i {
+  initial .ar = arena_new();
+  initial .acc = 0;
+  while i < n;
+  r1 = arena_int_singleton(ar, i * 7);
+  r2 = arena_int_singleton(r1.arena, i * 7 + 1);
+  u = arena_union(r2.arena, [r1.id, r2.id]);
+  inter = arena_inter(u.arena, [u.id, r1.id]);
+  ar' = inter.arena;
+  acc' = acc + inter.id.raw;
+}.acc;
+
+/// Benchmarks `O(n)` mixed-precision `float_diff_is_empty` and zero-modulus congruence guards.
+bench_alloc_types_float_int_diff(n: int[0..]) -> int {
+  f32t = float_domain_top(#f32);
+  f64t = float_domain_top(#f64);
+  cz = Congruence(modulus: 0, residue: 5);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    ok = !float_diff_is_empty([f32t], [f64t])
+      && !is_divisor_chain_impl([cz])
+      && divisor_chain_residual_covered(iv_from_i64(0, 10), cz, [], fs_from_vec([5]));
+    acc' = acc + (if ok then 1 else 0);
+  }.acc
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) carrier bit/rank scalar lookups.
+bench_o1_types_carrier_mask(n: int[0..]) -> int = carrier_bit_index(#int)
+  + carrier_rank(#f64)
+  + carrier_bits_ctz(n + 1)
+  + carrier_count();

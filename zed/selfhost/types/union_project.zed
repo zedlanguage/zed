@@ -40,7 +40,7 @@ type ProjKind = #tuple((int, int)) | #atomPayload(int) | #recordField(int);
 /// - [#enter]: Inspect `TypeId`.
 /// - [#finishUnion]: Pop and union `n` projected `TypeId`s.
 /// - [#finishInter]: Pop and intersect `n` projected `TypeId`s.
-type ProjStep = #enter(int) | #finishUnion(int) | #finishInter(int);
+type ProjStep = #enter(int) | #finishUnion(int) | #finishInter(int) | #saveMemo(int);
 
 /// Returns the carrier bit index corresponding to projection [kind].
 ///
@@ -104,6 +104,40 @@ local push_proj_enter_rev(items: [int], work: [ProjStep]) -> [ProjStep] = loop i
   acc' = acc.push(#enter(items[items.len - 1 - i] else #outOfBounds -> 0));
 }.acc;
 
+/// Expands one uncached `TypeId` node onto the [project_iter] work/value stacks.
+local enter_proj_node(ar: TypeArena, id: int, kind: ProjKind, w_m: [ProjStep], vals: [int]) -> (
+  [ProjStep],
+  [int],
+) = match ar.nodes[id] {
+  #outOfBounds -> (w_m, vals.push(ar.never.raw)),
+  #union(arms_ids) -> {
+    arms = raw_ids(arms_ids);
+    (push_proj_enter_rev(arms, w_m.push(#finishUnion(arms.len))), vals)
+  },
+  #inter(arms_ids) -> {
+    pos = positive_arms(ar, arms_ids);
+    if pos.len == 0 {
+      v = if carrier_mask_contains(arena_carriers(ar, TypeId(raw: id)), carrier_at(kind_carrier(kind))) {
+        ar.any.raw
+      } else { ar.never.raw };
+      (w_m, vals.push(v))
+    } else { (push_proj_enter_rev(pos, w_m.push(#finishInter(pos.len))), vals) }
+  },
+  #diff({ raw: lhs }, _) -> (w_m.push(#enter(lhs)), vals),
+  #mu(_, _) -> match unfolded_index(ar, id) {
+    #notFound -> (w_m, vals.push(ar.never.raw)),
+    unf -> (w_m.push(#enter(unf)), vals),
+  },
+  #neg(_) -> {
+    v = if carrier_mask_contains(arena_carriers(ar, TypeId(raw: id)), carrier_at(kind_carrier(kind))) {
+      ar.any.raw
+    } else { ar.never.raw };
+    (w_m, vals.push(v))
+  },
+  #any -> (w_m, vals.push(ar.any.raw)),
+  other -> (w_m, vals.push(project_leaf(ar, other, kind))),
+};
+
 /// Runs iterative component projection [kind] from [root] over [arena].
 ///
 /// ## Params
@@ -120,57 +154,24 @@ local project_iter(arena: TypeArena, root: int, kind: ProjKind) -> ArenaTy {
     initial .ar = arena;
     initial work: [ProjStep] = [#enter(root)];
     initial .vals = ei;
+    initial memo: Map(int, int) = Map();
     while work.len > 0;
     (wrest, step) = work.pop() else #empty -> (ew, #enter(0));
     match step {
-      #enter(id) -> match ar.nodes[id] {
-        #outOfBounds -> {
+      #saveMemo(id) -> {
+        top = if vals.len > 0 { vals[vals.len - 1] else #outOfBounds -> ar.never.raw } else { ar.never.raw };
+        memo' = memo.set(id, top);
+        work' = wrest;
+      },
+      #enter(id) -> match memo.get(id) {
+        #notFound -> {
+          (w2, v2) = enter_proj_node(ar, id, kind, wrest.push(#saveMemo(id)), vals);
+          work' = w2;
+          vals' = v2;
+        },
+        cached -> {
           work' = wrest;
-          vals' = vals.push(ar.never.raw);
-        },
-        #union(arms_ids) -> {
-          arms = raw_ids(arms_ids);
-          work' = push_proj_enter_rev(arms, wrest.push(#finishUnion(arms.len)));
-        },
-        #inter(arms_ids) -> {
-          pos = positive_arms(ar, arms_ids);
-          if pos.len == 0 {
-            v = if carrier_mask_contains(
-              arena_carriers(ar, TypeId(raw: id)),
-              carrier_at(kind_carrier(kind)),
-            ) { ar.any.raw } else { ar.never.raw };
-            work' = wrest;
-            vals' = vals.push(v);
-          } else {
-            work' = push_proj_enter_rev(pos, wrest.push(#finishInter(pos.len)));
-          };
-        },
-        #diff({ raw: lhs }, _) -> {
-          work' = wrest.push(#enter(lhs));
-        },
-        #mu(_, _) -> match unfolded_index(ar, id) {
-          #notFound -> {
-            work' = wrest;
-            vals' = vals.push(ar.never.raw);
-          },
-          unf -> {
-            work' = wrest.push(#enter(unf));
-          },
-        },
-        #neg(_) -> {
-          v = if carrier_mask_contains(arena_carriers(ar, TypeId(raw: id)), carrier_at(kind_carrier(kind))) {
-            ar.any.raw
-          } else { ar.never.raw };
-          work' = wrest;
-          vals' = vals.push(v);
-        },
-        #any -> {
-          work' = wrest;
-          vals' = vals.push(ar.any.raw);
-        },
-        other -> {
-          work' = wrest;
-          vals' = vals.push(project_leaf(ar, other, kind));
+          vals' = vals.push(cached);
         },
       },
       #finishUnion(n) -> {
