@@ -434,26 +434,22 @@ run_vector_par_passes(m: ZirModule, interner: StringInterner, report: MiddleEndR
   cfg = vector_par_config_default();
   match promote_admitted_par_forks(m, cfg.fork_config) {
     #err(e) -> #err(e),
-    #ok((m1, promoted)) -> {
-      had_ddg = m1.ddg_ranks.len > 0;
-      match maybe_emit_ddg_cert(m1, interner) {
+    #ok((m1, promoted)) -> match maybe_emit_ddg_cert(m1, interner) {
+      #err(e) -> #err(e),
+      #ok((m_ddg, cert)) -> match analyze_with_populated_ddg(m_ddg, cert, interner, cfg) {
         #err(e) -> #err(e),
-        #ok((m_ddg, cert)) -> match analyze_with_populated_ddg(m_ddg, cert, interner, cfg) {
-          #err(e) -> #err(e),
-          #ok(bundle) -> {
-            m_final = if !had_ddg then m_ddg with { ddg_ranks = [] } else m_ddg;
-            rep2 = report with {
-              vectorized_loops = bundle.stats.vectorized_loops,
-              tier_vector_plans = bundle.stats.tier_vector_plans,
-              intrinsic_vec_rewrites = bundle.stats.intrinsic_vec_rewrites,
-              bilinear_lowerings = bundle.stats.bilinear_lowerings,
-              par_fork_chunks = bundle.stats.par_fork_chunks,
-              placement_decisions = bundle.stats.placement_decisions,
-            };
-            #ok((m_final, promoted > 0, rep2))
-          },
+        #ok(bundle) -> {
+          rep2 = report with {
+            vectorized_loops = bundle.stats.vectorized_loops,
+            tier_vector_plans = bundle.stats.tier_vector_plans,
+            intrinsic_vec_rewrites = bundle.stats.intrinsic_vec_rewrites,
+            bilinear_lowerings = bundle.stats.bilinear_lowerings,
+            par_fork_chunks = bundle.stats.par_fork_chunks,
+            placement_decisions = bundle.stats.placement_decisions,
+          };
+          #ok((m1, promoted > 0, rep2))
         },
-      }
+      },
     },
   }
 }
