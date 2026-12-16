@@ -25,7 +25,6 @@ use crate::residual::{StageSideTable, StageTag};
 use crate::residual_topo::{ModuleTopoDeps, find_region_return_span};
 use crate::spec::SpecArg;
 use crate::spec_dedup::CanonicalSpecHash;
-use std::collections::HashMap;
 
 /// Estimated arena byte footprint charged per emitted ZIR node for `M` metering.
 pub(crate) const NODE_ARENA_BYTES: usize = 64;
@@ -168,7 +167,7 @@ pub(crate) struct MixEngine<'a> {
     pub(crate) val_map: Vec<Option<ValueId>>,
     pub(crate) val_consts: Vec<Option<ConstVal>>,
     pub(crate) const_map_pool: Vec<StaticConstMap>,
-    pub(crate) val_const_maps: HashMap<ValueId, u32>,
+    pub(crate) val_const_maps: FastHashMap<ValueId, u32>,
     pub(crate) const_map_undo: Vec<(usize, ValueId, Option<u32>)>,
     pub(crate) undo_log: Vec<UndoEntry>,
     pub(crate) stack: Vec<MixWorkItem>,
@@ -260,7 +259,7 @@ impl<'a> MixEngine<'a> {
             val_map: vec![None; v_count],
             val_consts: vec![None; v_count],
             const_map_pool: Vec::new(),
-            val_const_maps: HashMap::new(),
+            val_const_maps: FastHashMap::default(),
             const_map_undo: Vec::new(),
             undo_log: Vec::new(),
             stack: Vec::new(),

@@ -182,7 +182,9 @@ impl MixEngine<'_> {
         let br_ids = self.src.gamma_branches(branches).unwrap_or(&[]).to_vec();
         let old_pred = old_ins[0];
         let old_fwd = &old_ins[1..];
-        let isolated = self.is_node_security_isolated(nid, old_ins);
+        let isolated = self.is_node_security_isolated(nid, old_ins)
+            || self.seeds.cryptosafe_funcs.contains(&rw.func_id)
+            || self.src.cryptosafe_funcs.contains(&rw.func_id);
 
         if !isolated
             && let Some(sel) = self.get_const(old_pred).cloned()

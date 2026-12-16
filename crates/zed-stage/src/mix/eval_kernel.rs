@@ -98,7 +98,9 @@ fn try_eval_non_kernel_scalar_prim(
     if let Some(res) = super::eval_cast_const::try_eval_cast_or_str_ext(op, args, remaining_mem) {
         return Some(res);
     }
-    if args.iter().any(|a| matches!(a, ConstVal::F32(_))) {
+    if !matches!(op, PrimOp::IsAnyAtom | PrimOp::AtomIs(_))
+        && args.iter().any(|a| matches!(a, ConstVal::F32(_)))
+    {
         return Some(eval_f32_prim(op, args, remaining_mem));
     }
     match (op, args) {
@@ -237,15 +239,16 @@ mod tests {
 
         let mut bp = ModuleBuilder::new();
         let r0 = bp.begin_function(fn_n, &[], true, sp);
-        let (pf, pr, _) = r0.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let r1 = bp.emit_const(pr, ConstVal::Int(Int::from(2)), int_f.clone(), sp);
-        let r2 = bp.emit_const(pr, ConstVal::Int(Int::from(50_000)), int_f.clone(), sp);
-        assert!(r1.is_ok() && r2.is_ok());
-        let (_, base) = r1.unwrap_or((NodeId(0), ValueId(0)));
-        let (_, exp) = r2.unwrap_or((NodeId(0), ValueId(0)));
-        let r3 = bp.emit_prim(pr, PrimOp::Pow, &[base, exp], int_f.clone(), sp);
-        assert!(r3.is_ok());
-        let (_, pw) = r3.unwrap_or((NodeId(0), ValueId(0)));
+        let (pf, pr, _) = r0.expect("pf");
+        let (_, base) = bp
+            .emit_const(pr, ConstVal::Int(Int::from(2)), int_f.clone(), sp)
+            .expect("b");
+        let (_, exp) = bp
+            .emit_const(pr, ConstVal::Int(Int::from(50_000)), int_f.clone(), sp)
+            .expect("e");
+        let (_, pw) = bp
+            .emit_prim(pr, PrimOp::Pow, &[base, exp], int_f.clone(), sp)
+            .expect("p");
         assert!(bp.set_region_results(pr, &[pw]).is_ok());
         let mp = bp.finish();
         assert_eq!(
@@ -270,12 +273,10 @@ mod tests {
         );
 
         let mut bm = ModuleBuilder::new();
-        let rm = bm.begin_function(fn_n, &[], true, sp);
-        assert!(rm.is_ok());
-        let (mf, mr, _) = rm.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
-        let ra = bm.emit_apply(mr, ApplyTarget::Direct(FuncId(99)), &[], &[int_f], sp);
-        assert!(ra.is_ok());
-        let (_, ao) = ra.unwrap_or((NodeId(0), Vec::new()));
+        let (mf, mr, _) = bm.begin_function(fn_n, &[], true, sp).expect("mf");
+        let (_, ao) = bm
+            .emit_apply(mr, ApplyTarget::Direct(FuncId(99)), &[], &[int_f], sp)
+            .expect("ao");
         assert!(bm.set_region_results(mr, &ao).is_ok());
         let mm = bm.finish();
         assert_eq!(
@@ -306,9 +307,7 @@ mod tests {
             (ConstVal::Unit, EdgeFact::typed(ZirType::Unit)),
         ] {
             let mut bg = ModuleBuilder::new();
-            let r = bg.begin_function(fn_n, &[], true, sp);
-            assert!(r.is_ok());
-            let (gf, gr, _) = r.unwrap_or((FuncId(0), RegionId(0), Vec::new()));
+            let (gf, gr, _) = bg.begin_function(fn_n, &[], true, sp).expect("gf");
             let rsc = bg.emit_const(gr, bad_scrut, sf, sp);
             let rbr = bg.create_region(RegionKind::GammaBranch, &[]);
             assert!(rsc.is_ok() && rbr.is_ok());

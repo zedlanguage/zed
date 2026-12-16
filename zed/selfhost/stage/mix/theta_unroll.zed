@@ -78,6 +78,8 @@ eng_step_theta(
   can_unroll = eng.config.enable_theta_unroll
     && !eng.budget.limit_hit
     && !eng_is_node_security_isolated(eng, nid, old_carried)
+    && !eng.seeds.cryptosafe_funcs.contains(rw.func_id)
+    && !has_cryptosafe_func(eng.src.cryptosafe_funcs, rw.func_id)
     && is_pure
     && any_const
     && shape_ok;
@@ -418,3 +420,12 @@ eng_push_residual_theta(
       .push(#regionItem(mix_region_work_normal(body, new_body, func_id, nodes))),
   }
 }
+
+/// Internal helper.
+local has_cryptosafe_func(xs: [FuncId], target: FuncId) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  if (xs[i] else #outOfBounds -> -1) == target {
+    hit' = true;
+  };
+}.hit;
