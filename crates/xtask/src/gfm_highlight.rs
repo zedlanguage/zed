@@ -174,12 +174,21 @@ fn scan_block_comment(bytes: &[u8], start: usize) -> usize {
     if depth > 0 { bytes.len() } else { i }
 }
 
-fn scan_string_lit(bytes: &[u8], start: usize) -> usize {
+fn skip_escaped_utf8(source: &str, backslash_idx: usize) -> usize {
+    let next = backslash_idx + 1;
+    match source.get(next..).and_then(|rest| rest.chars().next()) {
+        Some(ch) => next + ch.len_utf8(),
+        None => source.len(),
+    }
+}
+
+fn scan_string_lit(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
     if bytes[start..].starts_with(b"\"\"\"") {
         let mut i = start + 3;
         while i + 2 < bytes.len() {
             if bytes[i] == b'\\' {
-                i += 2;
+                i = skip_escaped_utf8(source, i);
             } else if bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
                 return i + 3;
             } else {
@@ -191,7 +200,7 @@ fn scan_string_lit(bytes: &[u8], start: usize) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
-            b'\\' => i += 2,
+            b'\\' => i = skip_escaped_utf8(source, i),
             b'"' => return i + 1,
             _ => i += 1,
         }
@@ -231,7 +240,7 @@ pub(crate) fn highlight_zed_gfm_inner(source: &str) -> String {
             push_wrapped(&mut out, "<i>", &source[i..end], "</i>");
             i = end;
         } else if b == b'"' {
-            let end = scan_string_lit(bytes, i);
+            let end = scan_string_lit(source, i);
             push_escaped(&mut out, &source[i..end]);
             i = end;
         } else if b == b'@' && bytes.get(i + 1).is_some_and(|&c| is_ident_start(c)) {

@@ -18,7 +18,9 @@ use crate::hygiene::find_forbidden_interior_mutability;
 use crate::hygiene_docs::is_banned_model_token;
 use crate::hygiene_prose::find_banned_prose;
 use crate::lean_gate::compute_lean_baseline;
-use crate::mathjax::validate_markdown_mathjax;
+use crate::lean_gate_lex::strip_lean_comments_and_strings;
+use crate::lean_gate_sha256::sha256_hex;
+use crate::mathjax::{validate_markdown_mathjax, validate_tex_expr};
 
 #[global_allocator]
 static TEST_ALLOC: CountingAllocator = CountingAllocator;
@@ -212,6 +214,41 @@ fn xtask_pmu_scaling_linear_and_o1_scanners() {
     )
     .unwrap();
     assert_linear(&rep_prose, BytesExpectation::ExpectZero);
+
+    let rep_lex = check_scaling("xtask_lean_gate_lex_linear", 64, 512, gen_lean_doc, |src| {
+        let stripped = strip_lean_comments_and_strings(black_box(src)).unwrap();
+        keep(&stripped);
+        stripped.len()
+    })
+    .unwrap();
+    assert_linear(&rep_lex, BytesExpectation::MustAllocate);
+
+    let rep_sha = check_scaling(
+        "xtask_lean_gate_sha256_linear",
+        1024,
+        8192,
+        |n| vec![0x5Au8; n],
+        |buf| {
+            let hex = sha256_hex(black_box(buf.as_slice()));
+            keep(&hex);
+            hex.len()
+        },
+    )
+    .unwrap();
+    assert_linear(&rep_sha, BytesExpectation::MustAllocate);
+
+    let rep_nested_tex = check_scaling(
+        "xtask_mathjax_nested_text_linear",
+        64,
+        512,
+        |n| format!("{}x{}", "\\text{".repeat(n), "}".repeat(n)),
+        |expr| {
+            validate_tex_expr("nested.md", 1, black_box(expr.as_str())).unwrap();
+            black_box(expr.len())
+        },
+    )
+    .unwrap();
+    assert_linear(&rep_nested_tex, BytesExpectation::ExpectZero);
 }
 
 #[test]

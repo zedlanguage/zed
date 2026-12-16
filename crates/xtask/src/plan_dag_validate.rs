@@ -122,12 +122,14 @@ pub(crate) fn validate_plan_rows(rows: &[PlanRow]) -> Result<()> {
 
     for id in order {
         let row = by_id[id];
-        let expected_level = row
-            .needs
-            .iter()
-            .map(|n| by_id[n.as_str()].level + 1)
-            .max()
-            .unwrap_or(0);
+        let mut expected_level = 0i32;
+        for n in &row.needs {
+            let next = by_id[n.as_str()]
+                .level
+                .checked_add(1)
+                .with_context(|| format!("plan_dag row `{}` level overflow from `{n}`", row.id))?;
+            expected_level = expected_level.max(next);
+        }
         if row.level != expected_level {
             bail!(
                 "plan_dag row `{}` has level {}, expected {} from its needs",

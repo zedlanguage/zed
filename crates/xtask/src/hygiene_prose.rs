@@ -62,13 +62,14 @@ fn collect_crate_rs_files(crate_dir: &Path) -> Result<Vec<PathBuf>> {
         let mut entries = Vec::new();
         for e in rd {
             let e = e?;
-            entries.push((e.path(), e.file_type()?.is_dir()));
+            let ft = e.file_type()?;
+            entries.push((e.path(), ft.is_dir(), ft.is_file()));
         }
         entries.sort();
-        for (path, is_dir) in entries {
+        for (path, is_dir, is_file) in entries {
             if is_dir {
                 stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            } else if is_file && path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 out.push(path);
             }
         }

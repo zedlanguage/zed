@@ -179,7 +179,10 @@ fn collect_src_prod_files(root: &Path, src_dir: PathBuf, files: &mut Vec<PathBuf
             let path = entry.path();
             if ft.is_dir() {
                 stack.push(path);
-            } else if path.extension().is_some_and(|e| e == "rs") && !is_test_only_source(&path) {
+            } else if ft.is_file()
+                && path.extension().is_some_and(|e| e == "rs")
+                && !is_test_only_source(&path)
+            {
                 let text =
                     std::fs::read_to_string(&path).context("failed to read crate source file")?;
                 if source_has_prod_fn(&text) {
@@ -239,7 +242,9 @@ pub(crate) fn enforce_coverage_report(
     let mut by_rel: BTreeMap<PathBuf, &FileCoverage> = BTreeMap::new();
     for entry in observed {
         let rel = normalize_rel_path(root, Path::new(&entry.filename));
-        by_rel.insert(rel, entry);
+        if by_rel.insert(rel.clone(), entry).is_some() {
+            bail!("duplicate llvm-cov export entry for {}", rel.display());
+        }
     }
 
     let mut failures = Vec::new();

@@ -49,13 +49,13 @@ fn collect_prod_rs_files(src_dir: &Path) -> Result<Vec<PathBuf>> {
             let ft = entry
                 .file_type()
                 .context("failed to stat directory entry")?;
-            entries.push((entry.path(), ft.is_dir()));
+            entries.push((entry.path(), ft.is_dir(), ft.is_file()));
         }
         entries.sort();
-        for (path, is_dir) in entries {
+        for (path, is_dir, is_file) in entries {
             if is_dir {
                 stack.push(path);
-            } else if is_prod_rs_file(&path) {
+            } else if is_file && is_prod_rs_file(&path) {
                 out.push(path);
             }
         }

@@ -43,6 +43,8 @@ pub(crate) fn visible_gfm_html_width(s: &str) -> usize {
             .strip_prefix("&lt;")
             .or_else(|| rest.strip_prefix("&gt;"))
             .or_else(|| rest.strip_prefix("&quot;"))
+            .or_else(|| rest.strip_prefix("&#39;"))
+            .or_else(|| rest.strip_prefix("&apos;"))
             .or_else(|| rest.strip_prefix("&amp;"))
         {
             width += 1;

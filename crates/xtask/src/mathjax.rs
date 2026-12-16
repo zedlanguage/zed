@@ -37,39 +37,19 @@ fn collect_md_rec(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if ft.is_dir() && !matches!(name, ".git" | "build" | "target" | "node_modules") {
             collect_md_rec(&path, out)?;
-        } else if !ft.is_dir() && path.extension().and_then(|s| s.to_str()) == Some("md") {
+        } else if ft.is_file() && path.extension().and_then(|s| s.to_str()) == Some("md") {
             out.push(path);
         }
     }
     Ok(())
 }
 
-fn check_text_cmd_arg(label: &str, line: usize, src: &str, pos: usize) -> Result<usize, String> {
-    let bytes = src.as_bytes();
-    if bytes.get(pos) != Some(&b'{') {
-        return Ok(pos);
-    }
-    let (mut i, mut depth) = (pos + 1, 1i32);
-    while i < bytes.len() && depth > 0 {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b'_' => {
-                return Err(format!(
-                    "{label}:{line}: unescaped `_` inside `\\text{{...}}` (use `\\_`)"
-                ));
-            }
-            _ => i += 1,
-        }
-    }
-    Ok(pos)
+#[derive(Default)]
+struct TexScanState<'a> {
+    brace_depth: i32,
+    left_depth: i32,
+    text_outer_depth: Option<i32>,
+    env_stack: Vec<&'a str>,
 }
 
 fn handle_tex_command<'a>(
@@ -78,33 +58,37 @@ fn handle_tex_command<'a>(
     trimmed: &'a str,
     cmd: &str,
     pos: usize,
-    left_depth: &mut i32,
-    env_stack: &mut Vec<&'a str>,
+    st: &mut TexScanState<'a>,
 ) -> Result<usize, String> {
     match cmd {
         "textunderscore" => Err(format!(
             "{label}:{line}: `\\textunderscore` fails in MathJax text mode (use `\\_`)"
         )),
-        "text" | "texttt" | "textrm" | "textbf" => check_text_cmd_arg(label, line, trimmed, pos),
+        "text" | "texttt" | "textrm" | "textbf" => {
+            if trimmed.as_bytes().get(pos) == Some(&b'{') && st.text_outer_depth.is_none() {
+                st.text_outer_depth = Some(st.brace_depth);
+            }
+            Ok(pos)
+        }
         "left" => {
-            *left_depth += 1;
+            st.left_depth += 1;
             Ok(pos)
         }
         "right" => {
-            *left_depth -= 1;
-            if *left_depth < 0 {
+            st.left_depth -= 1;
+            if st.left_depth < 0 {
                 return Err(format!("{label}:{line}: unmatched `\\right`"));
             }
             Ok(pos)
         }
         "begin" => {
             let (env, next_i) = parse_env_arg(label, line, trimmed, pos)?;
-            env_stack.push(env);
+            st.env_stack.push(env);
             Ok(next_i)
         }
         "end" => {
             let (env, next_i) = parse_env_arg(label, line, trimmed, pos)?;
-            match env_stack.pop() {
+            match st.env_stack.pop() {
                 Some(open) if open == env => Ok(next_i),
                 Some(o) => Err(format!(
                     "{label}:{line}: mismatched `\\end{{{env}}}` for `\\begin{{{o}}}`"
@@ -126,8 +110,7 @@ pub(crate) fn validate_tex_expr(label: &str, line: usize, expr: &str) -> Result<
         return Err(format!("{label}:{line}: raw non-ASCII `{ch}` in TeX math"));
     }
     let bytes = trimmed.as_bytes();
-    let (mut i, mut brace_depth, mut left_depth) = (0usize, 0i32, 0i32);
-    let mut env_stack: Vec<&str> = Vec::new();
+    let (mut i, mut st) = (0usize, TexScanState::default());
     while i < bytes.len() {
         match bytes[i] {
             b'\\' => {
@@ -143,38 +126,37 @@ pub(crate) fn validate_tex_expr(label: &str, line: usize, expr: &str) -> Result<
                 while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
                     i += 1;
                 }
-                let cmd = &trimmed[start..i];
-                i = handle_tex_command(
-                    label,
-                    line,
-                    trimmed,
-                    cmd,
-                    i,
-                    &mut left_depth,
-                    &mut env_stack,
-                )?;
+                i = handle_tex_command(label, line, trimmed, &trimmed[start..i], i, &mut st)?;
             }
             b'{' => {
-                brace_depth += 1;
+                st.brace_depth += 1;
                 i += 1;
             }
             b'}' => {
-                brace_depth -= 1;
-                if brace_depth < 0 {
+                st.brace_depth -= 1;
+                if st.brace_depth < 0 {
                     return Err(format!("{label}:{line}: unmatched `}}` in TeX math"));
                 }
+                if st.text_outer_depth == Some(st.brace_depth) {
+                    st.text_outer_depth = None;
+                }
                 i += 1;
+            }
+            b'_' if st.text_outer_depth.is_some() => {
+                return Err(format!(
+                    "{label}:{line}: unescaped `_` inside `\\text{{...}}` (use `\\_`)"
+                ));
             }
             _ => i += 1,
         }
     }
-    if brace_depth != 0 {
+    if st.brace_depth != 0 {
         return Err(format!("{label}:{line}: unclosed `{{` in TeX math"));
     }
-    if left_depth != 0 {
+    if st.left_depth != 0 {
         return Err(format!("{label}:{line}: unclosed `\\left` in TeX math"));
     }
-    if let Some(open) = env_stack.pop() {
+    if let Some(open) = st.env_stack.pop() {
         return Err(format!("{label}:{line}: unclosed `\\begin{{{open}}}`"));
     }
     Ok(())
@@ -413,7 +395,7 @@ fn scan_line_math(
                 *code_line = ln;
                 i += run;
             }
-            b'\\' => i += 2,
+            b'\\' => i = skip_escaped_char(line, i),
             b'$' if bytes.get(i + 1) == Some(&b'`') => {
                 let start = i + 2;
                 let rel = line[start..]
@@ -430,7 +412,7 @@ fn scan_line_math(
                 let is_double = bytes.get(i + 1) == Some(&b'$');
                 let delim_len = if is_double { 2 } else { 1 };
                 let start = i + delim_len;
-                let end = find_closing_dollar(bytes, start, is_double)
+                let end = find_closing_dollar(line, start, is_double)
                     .ok_or_else(|| format!("{label}:{ln}: unclosed math delimiter"))?;
                 let expr = &line[start..end];
                 if is_double {
@@ -448,11 +430,20 @@ fn scan_line_math(
     Ok(count)
 }
 
-fn find_closing_dollar(bytes: &[u8], start: usize, is_double: bool) -> Option<usize> {
+fn skip_escaped_char(s: &str, backslash_idx: usize) -> usize {
+    let next = backslash_idx + 1;
+    match s.get(next..).and_then(|rest| rest.chars().next()) {
+        Some(ch) => next + ch.len_utf8(),
+        None => s.len(),
+    }
+}
+
+fn find_closing_dollar(line: &str, start: usize, is_double: bool) -> Option<usize> {
+    let bytes = line.as_bytes();
     let mut i = start;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i = skip_escaped_char(line, i);
             continue;
         }
         if bytes[i] == b'$' {

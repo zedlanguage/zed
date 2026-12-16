@@ -163,6 +163,12 @@ impl<'a> JsonParser<'a> {
                 .with_context(|| format!("invalid JSON u64 `{slice}`"))?;
             Ok(JsonVal::Int(n))
         } else {
+            let parsed = slice
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .with_context(|| format!("invalid JSON number `{slice}`"))?;
+            let _ = parsed;
             Ok(JsonVal::OtherNum)
         }
     }
@@ -242,10 +248,12 @@ fn extract_metric(summary: &BTreeMap<String, JsonVal>, metric: &str) -> Result<M
         .get(metric)
         .with_context(|| format!("missing `{metric}` section in llvm-cov summary"))?;
     let obj = expect_obj(section, metric)?;
-    Ok(MetricCounts {
-        count: expect_u64(obj, "count")?,
-        covered: expect_u64(obj, "covered")?,
-    })
+    let count = expect_u64(obj, "count")?;
+    let covered = expect_u64(obj, "covered")?;
+    if covered > count {
+        bail!("invalid `{metric}` counts: covered ({covered}) exceeds count ({count})");
+    }
+    Ok(MetricCounts { count, covered })
 }
 
 /// Parses `llvm-cov export --summary-only` JSON into exact unrounded per-file
