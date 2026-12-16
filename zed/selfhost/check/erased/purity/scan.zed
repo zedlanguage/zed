@@ -196,6 +196,14 @@ push_stmt_body_exprs(ast: AstArena, sid: StmtId, out: [ExprId]) -> [ExprId] = ma
   #push(p) -> out.push(p.value) ++ p.target.keys,
   #emit(se) -> out.push(se.value),
   #expr(e) -> out.push(e),
+  #decl(did) -> match arena_decl(ast, peel_decl_annots_list(ast, did)[1]) {
+    #expr(e) -> out.push(e),
+    #bind(b) -> out.push(b.value),
+    #function(f) -> out.push(f.body),
+    #method(m) -> out.push(m.body),
+    #indexedDef(ix) -> out.push(ix.value),
+    _ -> out,
+  },
   _ -> out,
 };
 

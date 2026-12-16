@@ -7,6 +7,8 @@
 
 import opt.rec_dp_affine.{AffineWavefrontShape, solve_affine_wavefront};
 
+import opt.rec_dp_dom.{max_path_self_calls};
+
 import zir.error.{ZirError};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
@@ -278,9 +280,9 @@ local scan_self_calls(m: ZirModule, fid: FuncId, body: RegionId) -> #ok([NodeId]
     calls' = ns_c;
     ok' = ns_ok;
   };
-  if !st.ok { #err(#shape) } else if st.calls.len < 2 { #err(#notRecursive) } else if st.calls.len > 64 {
-    #err(#deps)
-  } else { #ok(st.calls) }
+  if !st.ok { #err(#shape) } else if max_path_self_calls(m, fid, body) < 2 {
+    #err(#notRecursive)
+  } else if st.calls.len > 64 { #err(#deps) } else { #ok(st.calls) }
 }
 
 /// Extracts a small integer constant produced by `Const` node `v` (`|c| <= 2^40`).

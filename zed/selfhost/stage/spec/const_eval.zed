@@ -17,7 +17,9 @@ import syntax.ast.ids.{ExprId};
 
 import zir.ir_ops.{ConstVal};
 
-import stage.eval_ops.{apply_binary, apply_unary, const_val_mem_bytes, parse_int_const};
+import stage.eval_ops.{const_val_mem_bytes, parse_int_const};
+
+import stage.eval_r1_kernel.{eval_binary_metered, eval_unary_metered, synthetic_builtin_atoms};
 
 import stage.eval_r1_table.{PureFnTable};
 
@@ -43,10 +45,23 @@ spec_budget_tick(b: SpecBudget, steps: int) -> #ok(SpecBudget) | #err(SpecFallba
   if nw > b.limits.work_limit then #err(#workLimitExceeded) else #ok(b with { work_used = nw })
 }
 
+/// Minimum kernel memory headroom (bytes) passed to metered R1 evaluators.
+local MIN_KERNEL_MEM_BYTES = 64;
+
 /// Charges [bytes] against `b.limits.mem_limit_bytes`.
 spec_budget_charge_bytes(b: SpecBudget, bytes: int) -> #ok(SpecBudget) | #err(SpecFallbackReason) {
   nm = b.mem_used + bytes;
   if nm > b.limits.mem_limit_bytes then #err(#memoryLimitExceeded) else #ok(b with { mem_used = nm })
+}
+
+/// Computes remaining `StageLimits` headroom for metered kernel evaluation.
+spec_budget_remaining_kernel_limits(b: SpecBudget) -> StageLimits {
+  rem_w = b.limits.work_limit - b.work_used;
+  rem_m = b.limits.mem_limit_bytes - b.mem_used;
+  StageLimits(
+    work_limit: if rem_w > 1 then rem_w else 1,
+    mem_limit_bytes: if rem_m > MIN_KERNEL_MEM_BYTES then rem_m else MIN_KERNEL_MEM_BYTES,
+  )
 }
 
 /// Outcome of partially evaluating an expression under specialized bindings.
@@ -203,21 +218,27 @@ local apply_val_step(
   match vals.pop() {
     #empty -> #halt(#dynamic, b),
     (v_rest, top) -> match step {
-      #unary(op) -> match apply_unary(op, top) {
-        #err(_) -> #halt(#dynamic, b),
-        #ok(out) -> match spec_budget_charge_bytes(b, const_val_mem_bytes(out)) {
-          #err(r) -> #halt(#limitExceeded(r), b),
-          #ok(b1) -> #cont(work, v_rest.push(out), overlay, b1),
-        },
-      },
-      #binary(op) -> match v_rest.pop() {
-        #empty -> #halt(#dynamic, b),
-        (v_rest2, lhs) -> match apply_binary(op, lhs, top, DEFAULT_POW_MAX_BITS) {
+      #unary(op) -> {
+        lim = spec_budget_remaining_kernel_limits(b);
+        match eval_unary_metered(op, top, synthetic_builtin_atoms(), lim) {
           #err(_) -> #halt(#dynamic, b),
           #ok(out) -> match spec_budget_charge_bytes(b, const_val_mem_bytes(out)) {
             #err(r) -> #halt(#limitExceeded(r), b),
-            #ok(b1) -> #cont(work, v_rest2.push(out), overlay, b1),
+            #ok(b1) -> #cont(work, v_rest.push(out), overlay, b1),
           },
+        }
+      },
+      #binary(op) -> match v_rest.pop() {
+        #empty -> #halt(#dynamic, b),
+        (v_rest2, lhs) -> {
+          lim = spec_budget_remaining_kernel_limits(b);
+          match eval_binary_metered(op, lhs, top, synthetic_builtin_atoms(), lim, DEFAULT_POW_MAX_BITS) {
+            #err(_) -> #halt(#dynamic, b),
+            #ok(out) -> match spec_budget_charge_bytes(b, const_val_mem_bytes(out)) {
+              #err(r) -> #halt(#limitExceeded(r), b),
+              #ok(b1) -> #cont(work, v_rest2.push(out), overlay, b1),
+            },
+          }
         },
       },
       #shortLhs(op, rhs) -> match top {
