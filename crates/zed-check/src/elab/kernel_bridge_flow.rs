@@ -52,7 +52,7 @@ pub(crate) fn enter_klambda(
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
-    enter_klambda_impl(ctx, Some(lambda_id), params, body, None, span, work)
+    enter_klambda_impl(ctx, Some(lambda_id), params, body, None, false, span, work)
 }
 
 pub(crate) fn enter_kblock(

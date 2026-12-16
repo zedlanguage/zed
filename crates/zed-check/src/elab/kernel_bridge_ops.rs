@@ -96,7 +96,6 @@ pub(crate) fn lower_compound_kexpr(
         _ => lower_kctrl_expr(ctx, eid, expr, span, work),
     }
 }
-
 fn lower_kseq_expr(
     is_array: bool,
     items: Vec<ExprId>,
@@ -119,7 +118,6 @@ fn lower_kseq_expr(
     work.push(KStep::PushNonTail);
     Ok(())
 }
-
 fn lower_krange_expr(
     start: ExprId,
     kind: RangeKind,
@@ -141,7 +139,6 @@ fn lower_krange_expr(
     work.extend([KStep::EnterExpr(start), KStep::PushNonTail]);
     Ok(())
 }
-
 fn lower_kctrl_expr(
     ctx: &mut KernelLowerer<'_>,
     eid: ExprId,
@@ -214,7 +211,6 @@ fn lower_kctrl_expr(
         }),
     }
 }
-
 fn enter_kinfix_call(
     ctx: &mut KernelLowerer<'_>,
     eid: ExprId,
@@ -237,7 +233,6 @@ fn enter_kinfix_call(
     ];
     enter_kselected_call(ctx, eid, None, &args, span, work)
 }
-
 fn enter_kis(
     ctx: &KernelLowerer<'_>,
     eid: ExprId,
@@ -266,7 +261,6 @@ fn enter_kis(
     ]);
     Ok(())
 }
-
 fn lower_kelse(
     base: ExprId,
     arms: &[zed_syntax::ast::ElseArm],
@@ -292,7 +286,6 @@ fn lower_kelse(
     ]);
     Ok(())
 }
-
 fn lower_kmatch(
     ctx: &KernelLowerer<'_>,
     scrutinee: ExprId,
@@ -346,8 +339,18 @@ pub(crate) fn run_k_ctrl_step(
             params,
             body,
             self_rec_sym,
+            is_method,
             span,
-        } => enter_klambda_impl(ctx, None, &params, body, self_rec_sym, span, work),
+        } => enter_klambda_impl(
+            ctx,
+            None,
+            &params,
+            body,
+            self_rec_sym,
+            is_method,
+            span,
+            work,
+        ),
         KStep::FinishCall {
             call_id,
             kind,
@@ -378,7 +381,6 @@ pub(crate) fn run_k_ctrl_step(
         other => finish_kterm_step(ctx, other, vals),
     }
 }
-
 fn bind_k_stmt(
     ctx: &mut KernelLowerer<'_>,
     targets: &[BindTarget],

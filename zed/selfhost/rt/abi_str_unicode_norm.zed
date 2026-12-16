@@ -1,0 +1,14 @@
+//! Zero-dependency Unicode UAX #15 normalization mirror for `zed-rt`.
+//!
+//! Mirrors: crates/zed-rt/src/abi_str/unicode_norm.rs
+
+/// Unicode UAX #15 normalization form selector.
+type RtUnicodeNormForm = #nfc | #nfd | #nfkc | #nfkd;
+
+/// Normalizes [text] into Unicode UAX #15 [form].
+rt_normalize_str(text: Utf8String, form: RtUnicodeNormForm) -> Utf8String = match form {
+  #nfc -> text::nfc,
+  #nfd -> text::nfd,
+  #nfkc -> text::nfkc,
+  #nfkd -> text::nfkd,
+};

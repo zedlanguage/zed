@@ -149,6 +149,14 @@ pub enum Prim {
     StrUpper,
     /// Unicode whitespace trim `s.trim() -> Utf8String`.
     StrTrim,
+    /// Unicode UAX #15 NFC normalization `s::nfc -> Utf8String`.
+    StrNfc,
+    /// Unicode UAX #15 NFD normalization `s::nfd -> Utf8String`.
+    StrNfd,
+    /// Unicode UAX #15 NFKC normalization `s::nfkc -> Utf8String`.
+    StrNfkc,
+    /// Unicode UAX #15 NFKD normalization `s::nfkd -> Utf8String`.
+    StrNfkd,
     /// Family lookup `f[k]` (`#outOfBounds` on interval domains, `#notFound` otherwise).
     At,
     /// Family membership test `k in f`.
@@ -401,6 +409,10 @@ impl Prim {
                 | Self::StrLower
                 | Self::StrUpper
                 | Self::StrTrim
+                | Self::StrNfc
+                | Self::StrNfd
+                | Self::StrNfkc
+                | Self::StrNfkd
                 | Self::KeypathShow
                 | Self::KeypathOrigin
                 | Self::KeypathOriginShow

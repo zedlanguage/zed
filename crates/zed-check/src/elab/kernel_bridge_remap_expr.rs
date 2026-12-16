@@ -32,6 +32,7 @@ pub(crate) struct RemapExprKernelStep {
     pub(crate) val_sym: SymId,
     pub(crate) key_syms: Vec<SymId>,
     pub(crate) out_key_count: usize,
+    pub(crate) has_custom_reducer: bool,
     pub(crate) span: Span,
 }
 
@@ -62,6 +63,9 @@ pub(crate) fn enter_kremap_expr(
         .collect();
 
     let out_key_count = r.out_keys.len();
+    let custom_red = matches!(plan.reducer, Some(RemapReducerKind::CustomFn))
+        .then_some(r.reducer)
+        .flatten();
     work.push(KStep::Remap(Box::new(KRemapStep::RemapExpr(
         RemapExprKernelStep {
             eid,
@@ -70,10 +74,14 @@ pub(crate) fn enter_kremap_expr(
             val_sym,
             key_syms,
             out_key_count,
+            has_custom_reducer: custom_red.is_some(),
             span,
         },
     ))));
     work.push(KStep::PopNonTail);
+    if let Some(red_eid) = custom_red {
+        work.push(KStep::EnterExpr(red_eid));
+    }
     work.push(KStep::EnterExpr(r.out_val));
     for lv in r.out_keys.iter().rev() {
         work.push(KStep::EnterExpr(lv.expr));
@@ -90,12 +98,19 @@ pub(crate) fn run_kremap_expr_step(
     step: RemapExprKernelStep,
     vals: &mut Vec<TermId>,
 ) -> Result<(), ElabError> {
-    let mut terms = drain_terms(vals, 1 + step.out_key_count + 1).into_iter();
+    let mut terms = drain_terms(
+        vals,
+        1 + step.out_key_count + 1 + usize::from(step.has_custom_reducer),
+    )
+    .into_iter();
     let raw_src = terms.next().unwrap_or(TermId(0));
     let out_key_terms: Vec<TermId> = (0..step.out_key_count)
         .map(|_| terms.next().unwrap_or(TermId(0)))
         .collect();
     let out_val_term = terms.next().unwrap_or(TermId(0));
+    let custom_red = step
+        .has_custom_reducer
+        .then(|| terms.next().unwrap_or(TermId(0)));
     let Some(Expr::Remap(r)) = ctx.ast.expr(step.eid).cloned() else {
         return Err(ElabError::MissingAstNode {
             kind: "remap",
@@ -118,7 +133,8 @@ pub(crate) fn run_kremap_expr_step(
     };
     let (new_key, new_val) =
         build_kremap_lambdas(ctx, &r, &step, &out_key_terms, out_val_term, span);
-    let body = emit_kremap_reindex_and_folds(ctx, &r, &step, source, new_key, new_val, span);
+    let body =
+        emit_kremap_reindex_and_folds(ctx, &r, &step, source, new_key, new_val, custom_red, span);
     vals.push(body);
     Ok(())
 }
@@ -143,7 +159,12 @@ fn build_kremap_lambdas(
     let new_key = if r.key_binders.len() >= 2 && !plan.input_is_flat_tuple {
         build_nested_kremap_key(ctx, r, step, &all_key_terms, is_flat_tuple_out, span)
     } else {
-        let inner = assemble_kernel_key_slice(ctx, &all_key_terms, is_flat_tuple_out, span);
+        let inner = super::lower_as_into_fold_custom::assemble_kernel_key_slice(
+            ctx,
+            &all_key_terms,
+            is_flat_tuple_out,
+            span,
+        );
         wrap_key_binder_lets(
             ctx,
             step.kp_sym,
@@ -194,14 +215,24 @@ fn build_nested_kremap_key(
             .iter()
             .map(|&idx| (Some(idx), false)),
     );
-    let full_key = assemble_kernel_key_slice(ctx, all_key_terms, is_flat_tuple_out, span);
+    let full_key = super::lower_as_into_fold_custom::assemble_kernel_key_slice(
+        ctx,
+        all_key_terms,
+        is_flat_tuple_out,
+        span,
+    );
     let mut branch = wrap_key_binder_lets(ctx, step.kp_sym, &step.key_syms, false, full_key, span);
     for d in (1..in_depth).rev() {
         let keep = prefix_len_for_depth(&deps, d);
         let short_arm = if keep == 0 || keep >= out_depth || is_flat_tuple_out {
             ctx.arena.alloc_spanned(Term::Lit(Value::UnboundKey), span)
         } else {
-            let short_key = assemble_kernel_key_slice(ctx, &all_key_terms[..keep], false, span);
+            let short_key = super::lower_as_into_fold_custom::assemble_kernel_key_slice(
+                ctx,
+                &all_key_terms[..keep],
+                false,
+                span,
+            );
             wrap_key_binder_lets(
                 ctx,
                 step.kp_sym,
@@ -211,7 +242,13 @@ fn build_nested_kremap_key(
                 span,
             )
         };
-        let probe = alloc_indexed_get(ctx, Prim::PathGet, step.kp_sym, d, span);
+        let probe = super::lower_as_into_fold_custom::alloc_indexed_get(
+            ctx,
+            Prim::PathGet,
+            step.kp_sym,
+            d,
+            span,
+        );
         branch = ctx.arena.alloc_spanned(
             Term::Match {
                 scrutinee: probe,
@@ -232,6 +269,10 @@ fn build_nested_kremap_key(
     branch
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kernel remap emission threads lowerer, clause, step, source, key/val terms, optional custom reducer, and span"
+)]
 fn emit_kremap_reindex_and_folds(
     ctx: &mut KernelLowerer<'_>,
     r: &RemapClause,
@@ -239,6 +280,7 @@ fn emit_kremap_reindex_and_folds(
     source: TermId,
     new_key: TermId,
     new_val: TermId,
+    custom_red: Option<TermId>,
     span: Span,
 ) -> TermId {
     let plan = &step.plan;
@@ -272,51 +314,23 @@ fn emit_kremap_reindex_and_folds(
             span,
         );
     }
-    if let Some(RemapReducerKind::Monoid(op)) = plan.reducer {
-        let out_n = r.out_keys.len();
-        let total = out_n + plan.residue_in_indices.len();
-        let leaf_zir = lower_type_to_edge_fact(&ctx.typed.arena, plan.out_val_ty).ty;
-        body = wrap_monoid_folds(ctx, body, op, &leaf_zir, out_n, total, span);
+    let out_n = r.out_keys.len();
+    let total = out_n + plan.residue_in_indices.len();
+    match plan.reducer {
+        Some(RemapReducerKind::Monoid(op)) => {
+            let leaf_zir = lower_type_to_edge_fact(&ctx.typed.arena, plan.out_val_ty).ty;
+            body = wrap_monoid_folds(ctx, body, op, &leaf_zir, out_n, total, span);
+        }
+        Some(RemapReducerKind::CustomFn) => {
+            if let Some(func) = custom_red {
+                body = super::lower_as_into_fold_custom::wrap_custom_kernel_folds(
+                    ctx, body, func, out_n, total, span,
+                );
+            }
+        }
+        None => {}
     }
     body
-}
-
-fn assemble_kernel_key_slice(
-    ctx: &mut KernelLowerer<'_>,
-    parts: &[TermId],
-    is_flat_tuple_out: bool,
-    span: Span,
-) -> TermId {
-    if let [only] = parts {
-        return *only;
-    }
-    if is_flat_tuple_out {
-        return ctx.arena.alloc_spanned(Term::Tuple(parts.to_vec()), span);
-    }
-    ctx.arena.alloc_spanned(Term::KeyPath(parts.to_vec()), span)
-}
-
-fn alloc_indexed_get(
-    ctx: &mut KernelLowerer<'_>,
-    prim: Prim,
-    sym: SymId,
-    idx: usize,
-    span: Span,
-) -> TermId {
-    let target = ctx.arena.alloc_spanned(Term::Var(sym), span);
-    let idx_lit = ctx.arena.alloc_spanned(
-        Term::Lit(Value::Int(Int::from(
-            i64::try_from(idx).unwrap_or(i64::MAX),
-        ))),
-        span,
-    );
-    ctx.arena.alloc_spanned(
-        Term::Prim {
-            prim,
-            args: vec![target, idx_lit],
-        },
-        span,
-    )
 }
 
 fn wrap_key_binder_lets(
@@ -344,7 +358,8 @@ fn wrap_key_binder_lets(
         Prim::PathGet
     };
     for (idx, &ks) in key_syms.iter().enumerate().rev() {
-        let extracted = alloc_indexed_get(ctx, prim, kp_sym, idx, span);
+        let extracted =
+            super::lower_as_into_fold_custom::alloc_indexed_get(ctx, prim, kp_sym, idx, span);
         body = ctx.arena.alloc_spanned(
             Term::Let {
                 name: ks,

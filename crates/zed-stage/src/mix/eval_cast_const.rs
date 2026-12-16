@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use zed_kernel::unicode_norm::{NormForm, normalize_str};
 use zed_num::{
     CanonF32, CanonF64, f64_to_int_trunc, format_f32_canonical, format_f64_canonical,
     int_to_f32_round, int_to_f64_round, parse_f64_str, parse_int_str, rat_to_f32_round,
@@ -29,6 +30,10 @@ pub(crate) const fn is_pure_non_trapping_cast_or_str_op(op: PrimOp) -> bool {
             | PrimOp::StrLower
             | PrimOp::StrUpper
             | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd
     )
 }
 
@@ -105,6 +110,22 @@ pub(crate) fn try_eval_cast_or_str_ext(
         },
         PrimOp::StrTrim => match arg {
             ConstVal::Str(s) => Some(ConstVal::Str(s.trim().to_owned())),
+            _ => None,
+        },
+        PrimOp::StrNfc => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(normalize_str(s, NormForm::Nfc).into_owned())),
+            _ => None,
+        },
+        PrimOp::StrNfd => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(normalize_str(s, NormForm::Nfd).into_owned())),
+            _ => None,
+        },
+        PrimOp::StrNfkc => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(normalize_str(s, NormForm::Nfkc).into_owned())),
+            _ => None,
+        },
+        PrimOp::StrNfkd => match arg {
+            ConstVal::Str(s) => Some(ConstVal::Str(normalize_str(s, NormForm::Nfkd).into_owned())),
             _ => None,
         },
         _ => return None,
@@ -270,6 +291,10 @@ mod tests {
             PrimOp::StrLower,
             PrimOp::StrUpper,
             PrimOp::StrTrim,
+            PrimOp::StrNfc,
+            PrimOp::StrNfd,
+            PrimOp::StrNfkc,
+            PrimOp::StrNfkd,
         ] {
             assert_eq!(
                 ev(bad_op, ConstVal::Unit),
@@ -296,6 +321,24 @@ mod tests {
         assert_eq!(try_eval_cast_or_str_ext(PrimOp::CastToInt, &[], 1024), None);
         assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::CastToF64));
         assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::StrTrim));
+        assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::StrNfc));
+        assert!(is_pure_non_trapping_cast_or_str_op(PrimOp::StrNfkd));
+        assert!(matches!(
+            ev(PrimOp::StrNfc, ConstVal::Str("cafe\u{0301}".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "caf\u{00E9}"
+        ));
+        assert!(matches!(
+            ev(PrimOp::StrNfd, ConstVal::Str("caf\u{00E9}".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "cafe\u{0301}"
+        ));
+        assert!(matches!(
+            ev(PrimOp::StrNfkc, ConstVal::Str("\u{FB01}le".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "file"
+        ));
+        assert!(matches!(
+            ev(PrimOp::StrNfkd, ConstVal::Str("\u{FB01}\u{00E9}".to_owned())),
+            Some(KernelPrimOutcome::Evaluated { value: ConstVal::Str(s), .. }) if s == "fie\u{0301}"
+        ));
         assert!(!is_pure_non_trapping_cast_or_str_op(PrimOp::CastToInt));
     }
 

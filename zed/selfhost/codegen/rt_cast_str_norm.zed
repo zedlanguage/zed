@@ -1,0 +1,23 @@
+//! Cranelift JIT/AOT C-ABI runtime shim specification for Unicode UAX #15 string normalization facets
+//! (`StrNfc`, `StrNfd`, `StrNfkc`, `StrNfkd`).
+//!
+//! Mirrors: crates/zed-codegen/src/rt_cast_str_norm.rs
+
+/// Unicode UAX #15 normalization form tag for codegen C-ABI dispatch.
+type NormShimForm = #nfc | #nfd | #nfkc | #nfkd;
+
+/// Returns the exported C-ABI symbol name for [form].
+norm_shim_symbol_name(form: NormShimForm) -> Utf8String = match form {
+  #nfc -> "zed_jit_str_nfc_owned",
+  #nfd -> "zed_jit_str_nfd_owned",
+  #nfkc -> "zed_jit_str_nfkc_owned",
+  #nfkd -> "zed_jit_str_nfkd_owned",
+};
+
+/// Applies the corresponding runtime Unicode normalization facet to [text].
+norm_shim_apply(text: Utf8String, form: NormShimForm) -> Utf8String = match form {
+  #nfc -> text::nfc,
+  #nfd -> text::nfd,
+  #nfkc -> text::nfkc,
+  #nfkd -> text::nfkd,
+};

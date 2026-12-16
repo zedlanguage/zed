@@ -235,6 +235,10 @@ type CollectionOp = #arrayGet
   | #strLower
   | #strUpper
   | #strTrim
+  | #strNfc
+  | #strNfd
+  | #strNfkc
+  | #strNfkd
   | #rangeGet
   | #rangeLen
   | #rangeContains

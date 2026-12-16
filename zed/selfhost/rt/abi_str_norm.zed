@@ -1,0 +1,17 @@
+//! C-ABI UTF-8 Unicode UAX #15 normalization entry points mirror for `zed-rt`.
+//!
+//! Mirrors: crates/zed-rt/src/abi_str/norm.rs
+
+/// Unicode UAX #15 normalization form selector for runtime ABI shims.
+type RtNormForm = #nfc | #nfd | #nfkc | #nfkd;
+
+/// Returns the exported C-ABI symbol name in `zed-rt` for [form].
+rt_norm_abi_symbol(form: RtNormForm) -> Utf8String = match form {
+  #nfc -> "zed_rt_str_nfc",
+  #nfd -> "zed_rt_str_nfd",
+  #nfkc -> "zed_rt_str_nfkc",
+  #nfkd -> "zed_rt_str_nfkd",
+};
+
+/// Returns `true` when [text] satisfies the `O(1)` zero-copy ASCII fast-path invariant.
+rt_norm_is_zero_copy_ascii(text: Utf8String) -> bool = text.byte_len == text.len;

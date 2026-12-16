@@ -180,6 +180,10 @@ pub(in crate::descent) const fn is_heap_allocating_coll_op(op: CollectionOp) -> 
             | CollectionOp::StrLower
             | CollectionOp::StrUpper
             | CollectionOp::StrTrim
+            | CollectionOp::StrNfc
+            | CollectionOp::StrNfd
+            | CollectionOp::StrNfkc
+            | CollectionOp::StrNfkd
             | CollectionOp::RangeSlice
             | CollectionOp::SeqMake
             | CollectionOp::SeqConcat

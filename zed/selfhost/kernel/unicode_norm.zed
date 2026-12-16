@@ -1,0 +1,17 @@
+//! Unicode UAX #15 normalization (`NFC`, `NFD`, `NFKC`, `NFKD`) mirror for `zed-kernel`.
+//!
+//! Mirrors: crates/zed-kernel/src/unicode_norm.rs
+
+/// Unicode UAX #15 normalization form selector.
+type NormForm = #nfc | #nfd | #nfkc | #nfkd;
+
+/// Returns `true` when [text] is pure ASCII (`byte_len == len`), qualifying for the `O(1)` fast path.
+is_ascii_fast_path(text: Utf8String) -> bool = text.byte_len == text.len;
+
+/// Normalizes [text] into Unicode UAX #15 [form].
+normalize_str(text: Utf8String, form: NormForm) -> Utf8String = match form {
+  #nfc -> text::nfc,
+  #nfd -> text::nfd,
+  #nfkc -> text::nfkc,
+  #nfkd -> text::nfkd,
+};

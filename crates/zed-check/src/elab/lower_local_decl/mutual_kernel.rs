@@ -60,6 +60,7 @@ pub(super) fn enter_kernel_local_fn(
             params,
             body,
             self_rec_sym: self_rec.then_some((name, fn_sym)),
+            is_method: false,
             span,
         },
         KStep::PushNonTail,

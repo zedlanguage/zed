@@ -237,6 +237,14 @@ pub enum PrimOp {
     StrUpper,
     /// Unicode whitespace trim `s.trim() -> Utf8String`.
     StrTrim,
+    /// Unicode UAX #15 NFC normalization `s::nfc -> Utf8String`.
+    StrNfc,
+    /// Unicode UAX #15 NFD normalization `s::nfd -> Utf8String`.
+    StrNfd,
+    /// Unicode UAX #15 NFKC normalization `s::nfkc -> Utf8String`.
+    StrNfkc,
+    /// Unicode UAX #15 NFKD normalization `s::nfkd -> Utf8String`.
+    StrNfkd,
     /// Apply a signed codec layer instruction to a configured operand.
     CodecApply,
     /// Bit-identical parallel canonical-tree / compensated / exact reduction
@@ -305,6 +313,10 @@ impl PrimOp {
             | Self::StrLower
             | Self::StrUpper
             | Self::StrTrim
+            | Self::StrNfc
+            | Self::StrNfd
+            | Self::StrNfkc
+            | Self::StrNfkd
             | Self::RangeMakeOpen
             | Self::RangeLen
             | Self::AtomTag

@@ -208,12 +208,17 @@ pub(crate) fn emit_kernel_char32(
 
 /// Enters a lambda (or block-local function with optional self-recursion) in
 /// [`KernelLowerer`], allocating synthetic parameter slots for `TupleParam` patterns.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "kernel lambda lowering threads lowerer, optional lambda id, params, body, self-rec, method flag, span, and work stack"
+)]
 pub(crate) fn enter_klambda_impl(
     ctx: &mut KernelLowerer<'_>,
     lambda_id: Option<ExprId>,
     params: &[Param],
     body: ExprId,
     self_rec_sym: Option<(SymId, SymId)>,
+    is_method: bool,
     span: Span,
     work: &mut Vec<KStep>,
 ) -> Result<(), ElabError> {
@@ -222,7 +227,10 @@ pub(crate) fn enter_klambda_impl(
     if let Some((surface, synth)) = self_rec_sym {
         ctx.bind_scope(surface, synth);
     }
-    let mut psyms = Vec::with_capacity(params.len());
+    let mut psyms = Vec::with_capacity(params.len() + usize::from(is_method));
+    if is_method {
+        psyms.push(crate::elab::kernel_bridge::THIS_SYM);
+    }
     let mut pat_slots = Vec::new();
     for (i, p) in params.iter().enumerate() {
         let pidx = u32::try_from(i).unwrap_or(u32::MAX);

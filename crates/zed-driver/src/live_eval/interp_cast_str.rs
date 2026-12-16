@@ -44,6 +44,10 @@ const fn map_str_ext_prim(op: PrimOp) -> Option<Prim> {
         PrimOp::StrLower => Some(Prim::StrLower),
         PrimOp::StrUpper => Some(Prim::StrUpper),
         PrimOp::StrTrim => Some(Prim::StrTrim),
+        PrimOp::StrNfc => Some(Prim::StrNfc),
+        PrimOp::StrNfd => Some(Prim::StrNfd),
+        PrimOp::StrNfkc => Some(Prim::StrNfkc),
+        PrimOp::StrNfkd => Some(Prim::StrNfkd),
         _ => None,
     }
 }
@@ -88,7 +92,16 @@ fn estimate_str_ext_bytes(op: PrimOp, args: &[Value]) -> usize {
                 s.len().saturating_add(32)
             }
         }
-        (PrimOp::StrLower | PrimOp::StrUpper | PrimOp::StrTrim, [Value::Str(s)]) => s.len(),
+        (
+            PrimOp::StrLower
+            | PrimOp::StrUpper
+            | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd,
+            [Value::Str(s)],
+        ) => s.len(),
         _ => 0,
     }
 }

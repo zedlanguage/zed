@@ -258,7 +258,7 @@ fn schedule_local_callable(
     work: &mut Vec<Step>,
 ) {
     let ret_hole_ast = crate::typed_holes::ast_type_hole_id(inputs.ast, inp.ret_ty_ast);
-    let (_, mut param_tys, raw_ret) =
+    let (param_sigs, mut param_tys, raw_ret) =
         lower_local_callable_sig(env, inputs, inp.params, inp.ret_ty_ast, inp.decl_span);
     let declared_ret = if ret_hole_ast.is_some() {
         None
@@ -275,11 +275,36 @@ fn schedule_local_callable(
         }
         crate::where_refine::record_callable_refinements(env, d, inp.params, off, inp.ret_ty_ast);
         crate::arrow_names::sites::record_callable_shapes(env, d, inp.params, off, inp.ret_ty_ast);
-        if !env.def_types.contains_key(d) {
-            let fn_ty = env.arena.func(
-                param_tys.clone(),
-                declared_ret.map_or(env.arena.any, |(t, _)| t),
+        let ret_ty = declared_ret.map_or(env.arena.any, |(t, _)| t);
+        if inp.is_method && !env.fn_sigs.contains_key(&d) {
+            let mut full_sigs = Vec::with_capacity(param_sigs.len() + 1);
+            if let Some(rt) = inp.this_ty {
+                full_sigs.push(crate::env::ParamSig {
+                    name: inp.name,
+                    ty: rt,
+                    has_default: false,
+                    span: inp.decl_span,
+                });
+            }
+            full_sigs.extend(param_sigs);
+            let full_tys: Vec<TypeId> = full_sigs.iter().map(|p| p.ty).collect();
+            let fn_ty = env.arena.func(full_tys, ret_ty);
+            env.set_def_type(d, fn_ty);
+            env.fn_sigs.insert(
+                d,
+                crate::env::FnSig {
+                    def_id: d,
+                    name: inp.name,
+                    params: full_sigs,
+                    ret_ty,
+                    is_method: true,
+                    is_prelude: false,
+                    span: inp.decl_span,
+                    ret_span: declared_ret.map(|(_, s)| s),
+                },
             );
+        } else if !env.def_types.contains_key(d) {
+            let fn_ty = env.arena.func(param_tys.clone(), ret_ty);
             env.set_def_type(d, fn_ty);
         }
         if !inp.is_method {

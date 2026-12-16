@@ -127,6 +127,7 @@ fn emit_kmutual_fn_scc(
             params: params.clone(),
             body,
             self_rec_sym: None,
+            is_method: false,
             span,
         });
     }

@@ -69,6 +69,9 @@ pub(crate) fn enter_zir_remap_expr(
         });
     };
     let source = r.source;
+    let custom_red = matches!(plan.reducer, Some(RemapReducerKind::CustomFn))
+        .then_some(r.reducer)
+        .flatten();
     work.push(LowerStep::Remap(Box::new(RemapStep::RemapExpr(
         RemapExprZirStep {
             eid,
@@ -77,6 +80,11 @@ pub(crate) fn enter_zir_remap_expr(
             span,
         },
     ))));
+    if let Some(red_eid) = custom_red {
+        work.push(LowerStep::PopNonTail);
+        ctx.non_tail_depth += 1;
+        work.push(LowerStep::EnterExpr(red_eid));
+    }
     work.push(LowerStep::PopNonTail);
     ctx.non_tail_depth += 1;
     work.push(LowerStep::EnterExpr(source));
@@ -90,6 +98,8 @@ pub(crate) fn run_zir_remap_expr_step(
     step: RemapExprZirStep,
     vals: &mut Vec<ValueId>,
 ) -> Result<(), ElabError> {
+    let custom_red_val =
+        matches!(step.plan.reducer, Some(RemapReducerKind::CustomFn)).then(|| pop_val(vals));
     let src_val = pop_val(vals);
     let Some(Expr::Remap(r)) = ctx.ast.expr(step.eid).cloned() else {
         return Err(ElabError::MissingAstNode {
@@ -150,7 +160,15 @@ pub(crate) fn run_zir_remap_expr_step(
         span,
     );
     let reindexed = ctx.try_zir(reindex_res, (NodeId(0), ValueId(0))).1;
-    let out_val = finish_zir_remap_reducer(ctx, &r, &step, reindexed, &level_key_tys, &leaf_fact)?;
+    let out_val = finish_zir_remap_reducer(
+        ctx,
+        &r,
+        &step,
+        reindexed,
+        custom_red_val,
+        &level_key_tys,
+        &leaf_fact,
+    )?;
     vals.push(out_val);
     Ok(())
 }
@@ -160,6 +178,7 @@ fn finish_zir_remap_reducer(
     r: &RemapClause,
     step: &RemapExprZirStep,
     reindexed: ValueId,
+    custom_red_val: Option<ValueId>,
     level_key_tys: &[ZirType],
     leaf_fact: &EdgeFact,
 ) -> Result<ValueId, ElabError> {
@@ -175,10 +194,22 @@ fn finish_zir_remap_reducer(
             op,
             step.span,
         )),
-        Some(RemapReducerKind::CustomFn) => Err(ElabError::UnsupportedExpr {
-            kind: "custom non-monoid `><` reducer on `as`/`into`",
-            span: step.span,
-        }),
+        Some(RemapReducerKind::CustomFn) => {
+            let red_val = custom_red_val.unwrap_or(ValueId(0));
+            Ok(
+                crate::elab::lower_as_into_fold_custom::emit_guarded_custom_folds(
+                    ctx,
+                    step.eid,
+                    reindexed,
+                    red_val,
+                    level_key_tys,
+                    r.out_keys.len(),
+                    leaf_fact,
+                    &step.fact,
+                    step.span,
+                ),
+            )
+        }
         None => Ok(reindexed),
     }
 }

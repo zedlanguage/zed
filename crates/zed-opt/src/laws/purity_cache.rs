@@ -282,6 +282,7 @@ fn prim_pure_total_with_table(
         P::KeypathShow | P::KeypathOrigin | P::KeypathOriginShow | P::KeypathShard => true,
         P::StrLen | P::StrByteLen | P::StrBytes | P::StrSlice | P::StrCodepoints => true,
         P::StrSplit | P::StrLower | P::StrUpper | P::StrTrim => true,
+        P::StrNfc | P::StrNfd | P::StrNfkc | P::StrNfkd => true,
         P::CastToF64 | P::CastToF32 | P::CastFloatFormat | P::CastToStr | P::CastF32ToStr => true,
         P::TargetHasIntrinsic(_) => true,
         P::Div

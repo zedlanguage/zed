@@ -116,8 +116,8 @@ pub use crate::abi_rpc_split::{zed_rt_rpc_call, zed_rt_rpc_frame_decode, zed_rt_
 pub use crate::abi_rt_compile::zed_rt_compile_bind;
 pub use crate::abi_str::{
     zed_rt_str_char_at, zed_rt_str_codepoints, zed_rt_str_from_bytes, zed_rt_str_from_codepoint,
-    zed_rt_str_lower, zed_rt_str_slice, zed_rt_str_split_sep, zed_rt_str_to_bytes, zed_rt_str_trim,
-    zed_rt_str_upper,
+    zed_rt_str_lower, zed_rt_str_nfc, zed_rt_str_nfd, zed_rt_str_nfkc, zed_rt_str_nfkd,
+    zed_rt_str_slice, zed_rt_str_split_sep, zed_rt_str_to_bytes, zed_rt_str_trim, zed_rt_str_upper,
 };
 pub use crate::abi_tls::{
     zed_rt_tls_match_hostname, zed_rt_tls_seal_record, zed_rt_tls_verify_chain,

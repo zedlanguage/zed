@@ -35,6 +35,7 @@ mod lower_ad;
 mod lower_ad_fin;
 mod lower_as_into;
 pub(crate) mod lower_as_into_fold;
+mod lower_as_into_fold_custom;
 mod lower_as_into_kernel;
 mod lower_call_args;
 mod lower_cast;
@@ -105,7 +106,6 @@ pub mod verify;
 pub mod zir_to_kernel;
 mod zir_to_kernel_coll;
 mod zir_to_kernel_ops;
-
 use std::collections::BTreeMap;
 
 use thiserror::Error;

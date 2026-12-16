@@ -1,0 +1,12 @@
+//! Block-local `Decl::Method` lowering for both ZIR and kernel-oracle bridges.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_local_decl/local_method.rs
+
+/// Arity summary for a lowered block-local method declaration.
+type LocalMethodArity = { explicit_params: int, capture_count: int };
+
+/// Total callable parameter count including the leading `this` receiver parameter.
+local_method_total_params(info: LocalMethodArity) -> int = info.explicit_params + 1;
+
+/// Returns `true` when the block-local method closes over outer lexical bindings.
+local_method_is_closure(info: LocalMethodArity) -> bool = info.capture_count > 0;

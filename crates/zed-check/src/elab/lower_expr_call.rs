@@ -106,8 +106,10 @@ pub(crate) fn enter_selected_call_with_recv(
     if let Some(&callee_val) = ctx.def_values.get(&def_id) {
         if let Some(params) = ctx.local_fn_params.get(&def_id).cloned() {
             let k = CallFinishKind::LocalClosure(callee_val, false);
+            let is_method = ctx.local_method_defs.contains(&def_id);
             enter_zir_two_phase_call(
-                ctx, call_id, k, params, false, arg_offset, receiver, args, ret_fact, span, work,
+                ctx, call_id, k, params, is_method, arg_offset, receiver, args, ret_fact, span,
+                work,
             );
         } else {
             let k = CallFinishKind::LocalClosure(callee_val, true);

@@ -36,6 +36,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_remap_nested",
     "rt_str",
     "rt_cast_str",
+    "rt_cast_str_norm",
     "rt_low_float",
     "rt_par_fold",
     "rt_type_test_ops",
@@ -226,6 +227,10 @@ export_shim!(zed_jit_str_split_owned => rt_cast_str::zed_jit_str_split_owned : (
 export_shim!(zed_jit_str_lower_owned => rt_cast_str::zed_jit_str_lower_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_upper_owned => rt_cast_str::zed_jit_str_upper_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_trim_owned => rt_cast_str::zed_jit_str_trim_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_nfc_owned => rt_cast_str_norm::zed_jit_str_nfc_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_nfd_owned => rt_cast_str_norm::zed_jit_str_nfd_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_nfkc_owned => rt_cast_str_norm::zed_jit_str_nfkc_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
+export_shim!(zed_jit_str_nfkd_owned => rt_cast_str_norm::zed_jit_str_nfkd_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_par_fold_bigint_fallback => rt_par_fold::zed_jit_par_fold_bigint_fallback : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, op: u8, ea: u8) -> Word);
 export_shim!(zed_jit_fold_bigint_fallback_serial => rt_par_fold::zed_jit_fold_bigint_fallback_serial : (c: *mut RtContext, a: *const AtomTable, ct: u64, cp: u64, op: u8, ea: u8) -> Word);
 export_shim!(zed_jit_type_test => rt_type_test::zed_jit_type_test : (c: *const RtContext, p: *const u8, l: usize, wt: u64, wp: u64) -> u8);

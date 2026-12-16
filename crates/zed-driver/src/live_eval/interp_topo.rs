@@ -66,6 +66,10 @@ pub(crate) const fn prim_supported_in_m3(op: PrimOp) -> bool {
             | PrimOp::StrLower
             | PrimOp::StrUpper
             | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd
             | PrimOp::CastToInt
             | PrimOp::CastToF64
             | PrimOp::CastToF32

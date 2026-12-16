@@ -11,6 +11,12 @@ use crate::heap::{RtError, RtHeap};
 use crate::stack::RtContext;
 use crate::word::{Word, builtin_atom};
 
+pub mod norm;
+pub mod unicode_norm;
+mod unicode_norm_tables;
+
+pub use norm::{zed_rt_str_nfc, zed_rt_str_nfd, zed_rt_str_nfkc, zed_rt_str_nfkd};
+
 impl RtHeap {
     /// Materializes Unicode scalar codepoints of `word` into a persistent `PVec`.
     ///

@@ -9,6 +9,7 @@ use crate::coll_prims::{propagate_args, take_n};
 use crate::error::{BuiltinAtoms, KernelError};
 use crate::family::FamilyArena;
 use crate::term::Prim;
+use crate::unicode_norm::{NormForm, normalize_str};
 use crate::value::Value;
 
 /// Evaluates a standalone extended string primitive (`StrCodepoints`, `StrSplit`,
@@ -48,6 +49,18 @@ pub(crate) fn eval_str_ext_prim(
         Prim::StrLower => eval_str_unary_map(args, Prim::StrLower, str::to_lowercase),
         Prim::StrUpper => eval_str_unary_map(args, Prim::StrUpper, str::to_uppercase),
         Prim::StrTrim => eval_str_unary_map(args, Prim::StrTrim, |s| s.trim().to_owned()),
+        Prim::StrNfc => eval_str_unary_map(args, Prim::StrNfc, |s| {
+            normalize_str(s, NormForm::Nfc).into_owned()
+        }),
+        Prim::StrNfd => eval_str_unary_map(args, Prim::StrNfd, |s| {
+            normalize_str(s, NormForm::Nfd).into_owned()
+        }),
+        Prim::StrNfkc => eval_str_unary_map(args, Prim::StrNfkc, |s| {
+            normalize_str(s, NormForm::Nfkc).into_owned()
+        }),
+        Prim::StrNfkd => eval_str_unary_map(args, Prim::StrNfkd, |s| {
+            normalize_str(s, NormForm::Nfkd).into_owned()
+        }),
         _ => Err(KernelError::TypeMismatch { prim }),
     }
 }
@@ -185,6 +198,27 @@ mod tests {
             ),
             Ok(Value::Str("hi".to_owned()))
         );
+        let src = Value::Str("cafe\u{0301} \u{FB01}le \u{D55C}".to_owned());
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrNfc, std::slice::from_ref(&src), atoms),
+            Ok(Value::Str("caf\u{00E9} \u{FB01}le \u{D55C}".to_owned()))
+        );
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrNfd, std::slice::from_ref(&src), atoms),
+            Ok(Value::Str(
+                "cafe\u{0301} \u{FB01}le \u{1112}\u{1161}\u{11AB}".to_owned()
+            ))
+        );
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrNfkc, std::slice::from_ref(&src), atoms),
+            Ok(Value::Str("caf\u{00E9} file \u{D55C}".to_owned()))
+        );
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrNfkd, std::slice::from_ref(&src), atoms),
+            Ok(Value::Str(
+                "cafe\u{0301} file \u{1112}\u{1161}\u{11AB}".to_owned()
+            ))
+        );
 
         assert_eq!(
             eval_prim_str_ext(Prim::StrSplit, &[s.clone(), err_a.clone()], atoms),
@@ -199,6 +233,10 @@ mod tests {
             Prim::StrLower,
             Prim::StrUpper,
             Prim::StrTrim,
+            Prim::StrNfc,
+            Prim::StrNfd,
+            Prim::StrNfkc,
+            Prim::StrNfkd,
         ] {
             assert_eq!(
                 eval_prim_str_ext(prim, std::slice::from_ref(&err_a), atoms),

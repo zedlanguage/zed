@@ -12,6 +12,7 @@ mod indexed_dense_scalar;
 mod indexed_dense_scalar_lower;
 mod indexed_dense_scan;
 mod indexed_kernel;
+mod local_method;
 mod mutual_kernel;
 mod mutual_zir;
 pub(crate) use self::indexed::{exec_zir_loop_indexed_def, push_indexed_stmt_exprs};
@@ -110,10 +111,9 @@ pub(crate) fn exec_zir_local_decl(
             push_zir_push_stmt(ctx, Some(&target), ack, e, dspan, work, vals);
             Ok(())
         }
-        Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
-            kind: "block-local method declaration",
-            span: dspan,
-        }),
+        Decl::Method {
+            name, params, body, ..
+        } => local_method::enter_zir_local_method(ctx, decl_id, name, params, body, dspan, work),
         Decl::IndexedDef {
             name,
             keys,
@@ -317,10 +317,18 @@ pub(crate) fn enter_kernel_local_decl(
             );
             Ok(())
         }
-        Decl::Method { .. } => Err(ElabError::UnsupportedExpr {
-            kind: "block-local method declaration",
-            span: dspan,
-        }),
+        Decl::Method {
+            name, params, body, ..
+        } => local_method::enter_kernel_local_method(
+            ctx,
+            decl_id,
+            name,
+            params,
+            body,
+            dspan,
+            items,
+            stmt_chunks,
+        ),
         Decl::IndexedDef {
             name,
             keys,

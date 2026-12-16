@@ -11,6 +11,7 @@ use zed_zir::{PrimOp, ValueId};
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr, make_sig, unbox_from_word};
 use crate::rt_cast_str;
+use crate::rt_cast_str_norm;
 use crate::rt_low_float;
 use crate::rt_str;
 use crate::rt_type_test;
@@ -55,6 +56,14 @@ pub struct StrRtSymbols {
     pub upper: ClifFuncId,
     /// `zed_jit_str_trim_owned(ctx, atoms, s) -> Word`
     pub trim: ClifFuncId,
+    /// `zed_jit_str_nfc_owned(ctx, atoms, s) -> Word`
+    pub nfc: ClifFuncId,
+    /// `zed_jit_str_nfd_owned(ctx, atoms, s) -> Word`
+    pub nfd: ClifFuncId,
+    /// `zed_jit_str_nfkc_owned(ctx, atoms, s) -> Word`
+    pub nfkc: ClifFuncId,
+    /// `zed_jit_str_nfkd_owned(ctx, atoms, s) -> Word`
+    pub nfkd: ClifFuncId,
     /// `zed_jit_type_test(ctx, spec_ptr, spec_len, w) -> u8`
     pub type_test: ClifFuncId,
 }
@@ -86,6 +95,10 @@ const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_str_lower_owned", W1, WORD),
     ("zed_jit_str_upper_owned", W1, WORD),
     ("zed_jit_str_trim_owned", W1, WORD),
+    ("zed_jit_str_nfc_owned", W1, WORD),
+    ("zed_jit_str_nfd_owned", W1, WORD),
+    ("zed_jit_str_nfkc_owned", W1, WORD),
+    ("zed_jit_str_nfkd_owned", W1, WORD),
     ("zed_jit_type_test", TY_TEST, &[types::I8]),
 ];
 
@@ -162,6 +175,22 @@ pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
             rt_cast_str::zed_jit_str_trim_owned as *const u8,
         ),
         (
+            "zed_jit_str_nfc_owned",
+            rt_cast_str_norm::zed_jit_str_nfc_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_nfd_owned",
+            rt_cast_str_norm::zed_jit_str_nfd_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_nfkc_owned",
+            rt_cast_str_norm::zed_jit_str_nfkc_owned as *const u8,
+        ),
+        (
+            "zed_jit_str_nfkd_owned",
+            rt_cast_str_norm::zed_jit_str_nfkd_owned as *const u8,
+        ),
+        (
             "zed_jit_type_test",
             rt_type_test::zed_jit_type_test as *const u8,
         ),
@@ -199,7 +228,11 @@ pub(crate) fn declare_str_rt_symbols<M: Module>(
         lower: ids[15],
         upper: ids[16],
         trim: ids[17],
-        type_test: ids[18],
+        nfc: ids[18],
+        nfd: ids[19],
+        nfkc: ids[20],
+        nfkd: ids[21],
+        type_test: ids[22],
     })
 }
 
@@ -237,6 +270,10 @@ pub(crate) fn try_emit_str_prim<M: Module>(
         PrimOp::StrLower => emit_w1(fl, s.lower, inputs, out_repr),
         PrimOp::StrUpper => emit_w1(fl, s.upper, inputs, out_repr),
         PrimOp::StrTrim => emit_w1(fl, s.trim, inputs, out_repr),
+        PrimOp::StrNfc => emit_w1(fl, s.nfc, inputs, out_repr),
+        PrimOp::StrNfd => emit_w1(fl, s.nfd, inputs, out_repr),
+        PrimOp::StrNfkc => emit_w1(fl, s.nfkc, inputs, out_repr),
+        PrimOp::StrNfkd => emit_w1(fl, s.nfkd, inputs, out_repr),
         _ => return None,
     };
     Some(out)

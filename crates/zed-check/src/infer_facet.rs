@@ -167,7 +167,10 @@ fn try_check_str_read_facet(
     facet: Option<SymId>,
 ) -> Option<TypeId> {
     let fname = facet.and_then(|s| interner.resolve(s))?;
-    if !matches!(fname, "u8" | "codepoints") {
+    if !matches!(
+        fname,
+        "u8" | "codepoints" | "chars" | "nfc" | "nfd" | "nfkc" | "nfkd"
+    ) {
         return None;
     }
     let atoms = extract_atoms(&mut env.arena, recv_ty);
@@ -175,15 +178,21 @@ fn try_check_str_read_facet(
     if pure == env.arena.never || !is_subtype(&env.arena, pure, env.arena.str_ty).unwrap_or(false) {
         return None;
     }
-    let (cop, out_ty) = if fname == "u8" {
-        (CollectionOp::StrBytes, env.arena.bytes_ty)
-    } else {
-        let low = env.arena.int_interval(Interval::from_i64(0, 0xD7FF));
-        let high = env
-            .arena
-            .int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
-        let cp_ty = env.arena.union([low, high]);
-        (CollectionOp::StrCodepoints, env.arena.array(cp_ty))
+    let (cop, out_ty) = match fname {
+        "u8" => (CollectionOp::StrBytes, env.arena.bytes_ty),
+        "codepoints" | "chars" => {
+            let low = env.arena.int_interval(Interval::from_i64(0, 0xD7FF));
+            let high = env
+                .arena
+                .int_interval(Interval::from_i64(0xE000, 0x10_FFFF));
+            let cp_ty = env.arena.union([low, high]);
+            (CollectionOp::StrCodepoints, env.arena.array(cp_ty))
+        }
+        "nfc" => (CollectionOp::StrNfc, env.arena.str_ty),
+        "nfd" => (CollectionOp::StrNfd, env.arena.str_ty),
+        "nfkc" => (CollectionOp::StrNfkc, env.arena.str_ty),
+        "nfkd" => (CollectionOp::StrNfkd, env.arena.str_ty),
+        _ => return None,
     };
     env.coll_ops.insert(id, cop);
     Some(if atoms == env.arena.never {

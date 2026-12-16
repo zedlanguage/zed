@@ -309,6 +309,10 @@ pub(crate) fn prim_allocates_heap(op: PrimOp, arity: usize) -> bool {
         | PrimOp::StrLower
         | PrimOp::StrUpper
         | PrimOp::StrTrim
+        | PrimOp::StrNfc
+        | PrimOp::StrNfd
+        | PrimOp::StrNfkc
+        | PrimOp::StrNfkd
         | PrimOp::RangeMake { .. }
         | PrimOp::RangeMakeOpen
         | PrimOp::RangeSlice

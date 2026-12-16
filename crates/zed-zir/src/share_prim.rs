@@ -128,6 +128,10 @@ const fn prim_is_non_aliasing_scalar(op: PrimOp) -> bool {
             | PrimOp::StrLower
             | PrimOp::StrUpper
             | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd
             | PrimOp::RangeMake { .. }
             | PrimOp::RangeMakeOpen
             | PrimOp::RangeLen

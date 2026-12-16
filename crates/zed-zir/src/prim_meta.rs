@@ -295,6 +295,10 @@ pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
         | PrimOp::StrLower
         | PrimOp::StrUpper
         | PrimOp::StrTrim
+        | PrimOp::StrNfc
+        | PrimOp::StrNfd
+        | PrimOp::StrNfkc
+        | PrimOp::StrNfkd
         | PrimOp::RangeLen
         | PrimOp::MapContains
         | PrimOp::SetContains

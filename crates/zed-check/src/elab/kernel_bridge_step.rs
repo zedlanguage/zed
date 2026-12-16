@@ -84,6 +84,7 @@ pub(crate) enum KStep {
         params: Vec<Param>,
         body: ExprId,
         self_rec_sym: Option<(SymId, SymId)>,
+        is_method: bool,
         span: Span,
     },
     BindElseArm(Option<PatId>),

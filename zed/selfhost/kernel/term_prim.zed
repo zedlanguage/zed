@@ -71,6 +71,10 @@ type Prim = #add
   | #strLower
   | #strUpper
   | #strTrim
+  | #strNfc
+  | #strNfd
+  | #strNfkc
+  | #strNfkd
   | #at
   | #containsKey
   | #count
@@ -215,6 +219,10 @@ prim_debug_name_scalar(prim: Prim) -> Utf8String = match prim {
   #strLower -> "StrLower",
   #strUpper -> "StrUpper",
   #strTrim -> "StrTrim",
+  #strNfc -> "StrNfc",
+  #strNfd -> "StrNfd",
+  #strNfkc -> "StrNfkc",
+  #strNfkd -> "StrNfkd",
   #at -> "At",
   #containsKey -> "ContainsKey",
   #count -> "Count",
@@ -379,6 +387,10 @@ prim_is_coll_prim(prim: Prim) -> bool = match prim {
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,
+  #strNfc -> true,
+  #strNfd -> true,
+  #strNfkc -> true,
+  #strNfkd -> true,
   #keypathShow -> true,
   #keypathOrigin -> true,
   #keypathOriginShow -> true,

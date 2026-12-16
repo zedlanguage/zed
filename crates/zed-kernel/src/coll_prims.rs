@@ -97,7 +97,11 @@ impl EvalSession<'_, '_> {
             | Prim::StrSplit
             | Prim::StrLower
             | Prim::StrUpper
-            | Prim::StrTrim => {
+            | Prim::StrTrim
+            | Prim::StrNfc
+            | Prim::StrNfd
+            | Prim::StrNfkc
+            | Prim::StrNfkd => {
                 crate::prim_str_ext::eval_str_ext_prim(&mut self.families, prim, args, self.atoms)
             }
             _ => return self.eval_map_set_prim(prim, args),

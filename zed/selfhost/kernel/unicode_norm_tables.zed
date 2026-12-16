@@ -1,0 +1,21 @@
+//! Unicode 14.0.0 UAX #15 normalization table constants mirror for `zed-kernel`.
+//!
+//! Mirrors: crates/zed-kernel/src/unicode_norm_tables.rs
+
+/// First Hangul precomposed syllable scalar (`U+AC00`).
+HANGUL_S_BASE = 44032;
+
+/// First Hangul leading Jamo scalar (`U+1100`).
+HANGUL_L_BASE = 4352;
+
+/// First Hangul vowel Jamo scalar (`U+1161`).
+HANGUL_V_BASE = 4449;
+
+/// First Hangul trailing Jamo scalar (`U+11A7`).
+HANGUL_T_BASE = 4519;
+
+/// Number of Hangul precomposed syllables (`11172`).
+HANGUL_S_COUNT = 11172;
+
+/// Returns `true` when [cp] is a Hangul precomposed syllable in `U+AC00..=U+D7A3`.
+is_hangul_syllable(cp: int) -> bool = cp >= HANGUL_S_BASE && cp < HANGUL_S_BASE + HANGUL_S_COUNT;

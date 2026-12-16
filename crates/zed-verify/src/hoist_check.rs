@@ -375,6 +375,10 @@ const fn is_total_coll_or_str_prim(op: PrimOp) -> bool {
             | P::StrLower
             | P::StrUpper
             | P::StrTrim
+            | P::StrNfc
+            | P::StrNfd
+            | P::StrNfkc
+            | P::StrNfkd
     )
 }
 

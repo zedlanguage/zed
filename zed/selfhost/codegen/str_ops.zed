@@ -153,6 +153,10 @@ str_prim_symbol(op: PrimOp) -> #none | #some(Utf8String) = match op {
   #strLower -> #some("zed_jit_str_lower_owned"),
   #strUpper -> #some("zed_jit_str_upper_owned"),
   #strTrim -> #some("zed_jit_str_trim_owned"),
+  #strNfc -> #some("zed_jit_str_nfc_owned"),
+  #strNfd -> #some("zed_jit_str_nfd_owned"),
+  #strNfkc -> #some("zed_jit_str_nfkc_owned"),
+  #strNfkd -> #some("zed_jit_str_nfkd_owned"),
   _ -> #none,
 };
 

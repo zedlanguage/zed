@@ -104,6 +104,10 @@ try_eval_cast_or_str_ext(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, remainin
   #strLower -> #some(eval_str_lower(args, remaining_mem)),
   #strUpper -> #some(eval_str_upper(args, remaining_mem)),
   #strTrim -> #some(eval_str_trim(args, remaining_mem)),
+  #strNfc -> #some(eval_str_norm(args, remaining_mem, 0)),
+  #strNfd -> #some(eval_str_norm(args, remaining_mem, 1)),
+  #strNfkc -> #some(eval_str_norm(args, remaining_mem, 2)),
+  #strNfkd -> #some(eval_str_norm(args, remaining_mem, 3)),
   _ -> #none,
 };
 
@@ -320,6 +324,21 @@ local eval_str_upper(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err
         #ok -> #ok(#vStr(str_to_upper_ascii(s))),
       },
       _ -> #err(#runtimeError("StrUpper expects Utf8String")),
+    }
+  }
+}
+
+/// Evaluates `StrNfc`, `StrNfd`, `StrNfkc`, or `StrNfkd`.
+local eval_str_norm(args: [LiveVal], remaining_mem: int, form: int) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != 1 { #err(#runtimeError("StrNorm expects 1 argument")) } else {
+    v = args[0] else #outOfBounds -> #vUnit;
+    match v {
+      #vAtom(_) -> #ok(v),
+      #vStr(s) -> match check_budget(s.byte_len, remaining_mem) {
+        #err(e) -> #err(e),
+        #ok -> #ok(#vStr(match form { 0 -> s::nfc, 1 -> s::nfd, 2 -> s::nfkc, _ -> s::nfkd })),
+      },
+      _ -> #err(#runtimeError("StrNorm expects Utf8String")),
     }
   }
 }

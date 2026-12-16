@@ -130,29 +130,39 @@ local build_precision_union_ty(env: TypeEnv, interner: StringInterner) -> (TypeE
   } else { (env with { arena = st.ar }, st.ar.any_atom) }
 }
 
-/// Handles `s::u8` (`Bytes`) and `s::codepoints` (`[Scalar]`) string read facets.
+/// Handles `s::u8`, `s::chars`, `s::codepoints`, and `s::nfc`..`s::nfkd` string read facets.
 local try_check_str_read_facet(env: TypeEnv, id: ExprId, recv_ty: TypeId, fname: Utf8String) -> (
   TypeEnv,
   TypeId | #none,
-) = if fname != "u8" && fname != "codepoints" { (env, #none) } else {
-  ea = extract_atoms(env.arena, recv_ty);
-  pu = without_atoms(ea.arena, recv_ty);
-  if type_id_eq(pu.id, pu.arena.never) || !arena_is_subtype(pu.arena, pu.id.raw, pu.arena.str_ty.raw) {
-    (env with { arena = pu.arena }, #none)
-  } else {
-    (ar1, cop, out_ty) = if fname == "u8" { (pu.arena, #strBytes, pu.arena.bytes_ty) } else {
-      lo = arena_int_interval(pu.arena, iv_from_i64(0, 55295));
-      hi = arena_int_interval(lo.arena, iv_from_i64(57344, 1114111));
-      u = ty_union(hi.arena, [lo.id, hi.id]);
-      ar = arena_array(u.arena, u.id);
-      (ar.arena, #strCodepoints, ar.id)
-    };
-    (ar_f, final_ty) = if type_id_eq(ea.id, ar1.never) { (ar1, out_ty) } else {
-      u = ty_union(ar1, [out_ty, ea.id]);
-      (u.arena, u.id)
-    };
-    (env with { arena = ar_f, coll_ops = env.coll_ops.set(id, cop) }, final_ty)
-  }
+) = match fname {
+  ("u8" | "codepoints" | "chars" | "nfc" | "nfd" | "nfkc" | "nfkd") -> {
+    ea = extract_atoms(env.arena, recv_ty);
+    pu = without_atoms(ea.arena, recv_ty);
+    if type_id_eq(pu.id, pu.arena.never) || !arena_is_subtype(pu.arena, pu.id.raw, pu.arena.str_ty.raw) {
+      (env with { arena = pu.arena }, #none)
+    } else {
+      (ar1, cop, out_ty) = match fname {
+        "u8" -> (pu.arena, #strBytes, pu.arena.bytes_ty),
+        ("codepoints" | "chars") -> {
+          lo = arena_int_interval(pu.arena, iv_from_i64(0, 55295));
+          hi = arena_int_interval(lo.arena, iv_from_i64(57344, 1114111));
+          u = ty_union(hi.arena, [lo.id, hi.id]);
+          ar = arena_array(u.arena, u.id);
+          (ar.arena, #strCodepoints, ar.id)
+        },
+        "nfc" -> (pu.arena, #strNfc, pu.arena.str_ty),
+        "nfd" -> (pu.arena, #strNfd, pu.arena.str_ty),
+        "nfkc" -> (pu.arena, #strNfkc, pu.arena.str_ty),
+        _ -> (pu.arena, #strNfkd, pu.arena.str_ty),
+      };
+      (ar_f, final_ty) = if type_id_eq(ea.id, ar1.never) { (ar1, out_ty) } else {
+        u = ty_union(ar1, [out_ty, ea.id]);
+        (u.arena, u.id)
+      };
+      (env with { arena = ar_f, coll_ops = env.coll_ops.set(id, cop) }, final_ty)
+    }
+  },
+  _ -> (env, #none),
 };
 
 /// Types an empty display `{}` as `Set(never)` when checked against a `Set` expectation, else

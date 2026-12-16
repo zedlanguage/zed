@@ -184,7 +184,15 @@ eval_str_unary_transform(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
     if val_is_atom(va, s_val) { #ok(va, s_val) } else {
       match val_get(va, s_val) {
         #str(s) -> {
-          out_s = match prim { #strLower -> s.lower(), #strUpper -> s.upper(), _ -> s.trim() };
+          out_s = match prim {
+            #strLower -> s.lower(),
+            #strUpper -> s.upper(),
+            #strNfc -> s::nfc,
+            #strNfd -> s::nfd,
+            #strNfkc -> s::nfkc,
+            #strNfkd -> s::nfkd,
+            _ -> s.trim(),
+          };
           (va1, v) = val_str(va, out_s);
           #ok(va1, v)
         },
@@ -215,6 +223,10 @@ eval_str_ext_prim_store(
   #strLower -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
   #strUpper -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
   #strTrim -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  #strNfc -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  #strNfd -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  #strNfkc -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
+  #strNfkd -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
   _ -> #err(#typeMismatch(prim)),
 };
 

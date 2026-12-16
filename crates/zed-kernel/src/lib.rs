@@ -76,6 +76,8 @@ mod term_hash_nodes;
 mod term_prim;
 pub mod type_test;
 mod type_test_dec;
+pub mod unicode_norm;
+mod unicode_norm_tables;
 pub mod value;
 mod value_debug;
 mod value_into;

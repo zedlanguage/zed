@@ -191,7 +191,17 @@ impl MixEngine<'_> {
         let res = self
             .builder
             .emit_prim(rw.dst_region, op, &new_ins, out_facts[0].clone(), span);
-        let (_, new_out) = self.latch_zir(res, (NodeId(0), ValueId(0)));
+        let (new_nid, new_out) = self.latch_zir(res, (NodeId(0), ValueId(0)));
+        if matches!(
+            op,
+            PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes
+        ) && let Some(info) = self.src.remaps.iter().find(|r| r.node == nid)
+        {
+            let mut cloned = info.clone();
+            cloned.node = new_nid;
+            let r = self.builder.attach_remap(cloned);
+            self.latch_zir(r, ());
+        }
         if let Some(key) = cse_key {
             rw.pure_cse.insert(key, new_out);
         }

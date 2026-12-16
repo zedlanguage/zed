@@ -267,6 +267,10 @@ type PrimOp = #add
   | #strLower
   | #strUpper
   | #strTrim
+  | #strNfc
+  | #strNfd
+  | #strNfkc
+  | #strNfkd
   | #codecApply
   | #parFold
   | #dbspApply
@@ -365,6 +369,10 @@ prim_op_arity(op: PrimOp) -> PrimArity {
     #strLower -> #exact(1),
     #strUpper -> #exact(1),
     #strTrim -> #exact(1),
+    #strNfc -> #exact(1),
+    #strNfd -> #exact(1),
+    #strNfkc -> #exact(1),
+    #strNfkd -> #exact(1),
     #rangeMakeOpen -> #exact(1),
     #rangeLen -> #exact(1),
     #atomTag -> #exact(1),

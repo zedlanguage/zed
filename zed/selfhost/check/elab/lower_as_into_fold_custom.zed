@@ -1,0 +1,14 @@
+//! Custom non-monoid `><` reducer lowering for `as`/`into` keyspace remaps.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_as_into_fold_custom.rs
+
+/// Describes whether a remap reducer folds via a custom 2-argument callable.
+type CustomRemapFoldPlan = { out_key_count: int, total_key_count: int, flat_tuple_out: bool };
+
+/// Returns the number of nested custom reduction folds required for [plan].
+custom_fold_depth_count(plan: CustomRemapFoldPlan) -> int = if plan.total_key_count > plan.out_key_count {
+  plan.total_key_count - plan.out_key_count
+} else { 0 };
+
+/// Returns `true` when [plan] reduces at least one residue dimension with a custom reducer.
+custom_fold_is_active(plan: CustomRemapFoldPlan) -> bool = custom_fold_depth_count(plan) > 0;

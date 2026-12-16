@@ -1,0 +1,12 @@
+//! Unicode 14.0.0 UAX #15 normalization table constants mirror for `zed-rt`.
+//!
+//! Mirrors: crates/zed-rt/src/abi_str/unicode_norm_tables.rs
+
+/// First Hangul precomposed syllable scalar (`U+AC00`).
+RT_HANGUL_S_BASE = 44032;
+
+/// Number of Hangul precomposed syllables (`11172`).
+RT_HANGUL_S_COUNT = 11172;
+
+/// Returns `true` when [cp] is a Hangul precomposed syllable in `U+AC00..=U+D7A3`.
+rt_is_hangul_syllable(cp: int) -> bool = cp >= RT_HANGUL_S_BASE && cp < RT_HANGUL_S_BASE + RT_HANGUL_S_COUNT;

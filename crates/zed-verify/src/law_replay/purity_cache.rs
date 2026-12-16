@@ -262,6 +262,10 @@ fn prim_pure_total_with_table(
         | P::StrLower
         | P::StrUpper
         | P::StrTrim
+        | P::StrNfc
+        | P::StrNfd
+        | P::StrNfkc
+        | P::StrNfkd
         | P::CastToF64
         | P::CastToF32
         | P::CastFloatFormat

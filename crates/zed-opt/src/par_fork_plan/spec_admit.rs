@@ -304,6 +304,10 @@ const fn is_pure_total_spec_prim(op: PrimOp) -> bool {
             | PrimOp::StrLower
             | PrimOp::StrUpper
             | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd
             | PrimOp::RangeMake { .. }
             | PrimOp::RangeMakeOpen
             | PrimOp::RangeLen
