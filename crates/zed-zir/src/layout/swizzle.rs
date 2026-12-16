@@ -76,12 +76,21 @@ impl SwizzleSpec {
     /// Builds exact GF(2) column basis masks for `self`.
     #[must_use]
     pub fn basis_masks(self) -> Vec<u64> {
-        let wmask = width_mask(self.width_bits);
-        let field_mask = (width_mask(self.bits) << self.base) & wmask;
-        let mut out = Vec::with_capacity(usize::from(self.width_bits));
-        for j in 0..usize::from(self.width_bits) {
+        let width = self.width_bits.min(MAX_LAYOUT_SWIZZLE_BITS);
+        let wmask = width_mask(width);
+        let field_mask = if self.base < MAX_LAYOUT_SWIZZLE_BITS {
+            (width_mask(self.bits) << self.base) & wmask
+        } else {
+            0
+        };
+        let mut out = Vec::with_capacity(usize::from(width));
+        for j in 0..usize::from(width) {
             let x = 1u64 << j;
-            let shifted = if self.shift < 64 { x >> self.shift } else { 0 };
+            let shifted = if self.shift < MAX_LAYOUT_SWIZZLE_BITS {
+                x >> self.shift
+            } else {
+                0
+            };
             out.push((x ^ (shifted & field_mask)) & wmask);
         }
         out
