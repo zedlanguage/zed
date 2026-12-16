@@ -9,7 +9,7 @@ use zed_kernel::Value;
 use crate::live_eval::{ExecutionTier, compile_source_to_zir_named};
 
 use super::LspWorkspaceSession;
-use super::types::{LiveFunctionPatchReport, LspSessionError};
+use super::types::{EditCutoffKind, LiveFunctionPatchReport, LspEditReport, LspSessionError};
 use super::unit_image::{PatchableUnitImage, UnitPatchResult};
 
 pub(super) enum SlotImageUpdate {
@@ -194,6 +194,34 @@ impl LspWorkspaceSession {
             }
         }
         Ok(recompiled_uris)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared LspEditReport constructor"
+    )]
+    pub(super) fn build_edit_report(
+        &self,
+        uri: &str,
+        cutoff: EditCutoffKind,
+        units_recompiled: usize,
+        downstream_recompiled: Vec<String>,
+        diags: (usize, usize),
+        unit_patch: Option<UnitPatchResult>,
+        interface_fingerprint: String,
+    ) -> LspEditReport {
+        LspEditReport {
+            uri: uri.to_owned(),
+            epoch: self.epoch,
+            cutoff,
+            units_recompiled,
+            downstream_recompiled,
+            error_count: diags.0,
+            warning_count: diags.1,
+            unit_patch,
+            lld_invocations: 0,
+            interface_fingerprint,
+        }
     }
 
     /// Returns recorded diagnostics for an open workspace unit `uri`, if present.

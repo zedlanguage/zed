@@ -194,7 +194,10 @@ pub(super) fn should_try_cross_file(
         return true;
     }
     let off = (byte_off as usize).min(source.len());
-    let line_start = source[..off].rfind('\n').map_or(0, |i| i + 1);
+    let line_start = source.as_bytes()[..off]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
     source[line_start..].trim_start().starts_with("import ")
 }
 

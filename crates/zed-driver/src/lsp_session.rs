@@ -192,18 +192,15 @@ impl LspWorkspaceSession {
             closed: false,
         });
         self.by_uri.insert(uri.to_owned(), slot_idx);
-        Ok(LspEditReport {
-            uri: uri.to_owned(),
-            epoch: self.epoch,
-            cutoff: EditCutoffKind::InitialOpen,
-            units_recompiled: 1,
-            downstream_recompiled: Vec::new(),
-            error_count,
-            warning_count,
-            unit_patch: None,
-            lld_invocations: 0,
-            interface_fingerprint: iface,
-        })
+        Ok(self.build_edit_report(
+            uri,
+            EditCutoffKind::InitialOpen,
+            1,
+            Vec::new(),
+            (error_count, warning_count),
+            None,
+            iface,
+        ))
     }
 
     /// Applies an incremental edit to `uri` with BLAKE3 source & interface early cutoff
@@ -220,31 +217,31 @@ impl LspWorkspaceSession {
         let new_hash = hash_source(new_source);
         if new_hash == self.units[idx].source_hash {
             let slot = &self.units[idx];
-            return Ok(LspEditReport {
-                uri: uri.to_owned(),
-                epoch: self.epoch,
-                cutoff: EditCutoffKind::SourceIdentical,
-                units_recompiled: 0,
-                downstream_recompiled: Vec::new(),
-                error_count: slot.compiled.diagnostics.error_count(),
-                warning_count: slot.compiled.diagnostics.warning_count(),
-                unit_patch: None,
-                lld_invocations: 0,
-                interface_fingerprint: slot.interface_fingerprint.clone(),
-            });
+            return Ok(self.build_edit_report(
+                uri,
+                EditCutoffKind::SourceIdentical,
+                0,
+                Vec::new(),
+                (
+                    slot.compiled.diagnostics.error_count(),
+                    slot.compiled.diagnostics.warning_count(),
+                ),
+                None,
+                slot.interface_fingerprint.clone(),
+            ));
         }
-
         let (compiled, decls, new_iface, span_index, cross_def_uris, new_image) =
             self.compile_unit_state(uri, new_source)?;
-        let error_count = compiled.diagnostics.error_count();
-        let warning_count = compiled.diagnostics.warning_count();
+        let diags = (
+            compiled.diagnostics.error_count(),
+            compiled.diagnostics.warning_count(),
+        );
         let old_iface = self.units[idx].interface_fingerprint.clone();
         let (unit_patch, replace_image) = match self.try_hot_patch_slot_image(idx, &new_image) {
             live_ops::SlotImageUpdate::Unchanged => (None, false),
             live_ops::SlotImageUpdate::Patched(res) => (Some(res), false),
             live_ops::SlotImageUpdate::ReplaceImage => (None, true),
         };
-
         self.epoch = self.epoch.saturating_add(1);
         let slot = &mut self.units[idx];
         slot.source.clear();
@@ -260,35 +257,23 @@ impl LspWorkspaceSession {
             slot.unit_image = new_image;
         }
         slot.watch_cache.clear();
-
-        if new_iface == old_iface {
-            return Ok(LspEditReport {
-                uri: uri.to_owned(),
-                epoch: self.epoch,
-                cutoff: EditCutoffKind::InterfaceEarlyCutoff,
-                units_recompiled: 1,
-                downstream_recompiled: Vec::new(),
-                error_count,
-                warning_count,
-                unit_patch,
-                lld_invocations: 0,
-                interface_fingerprint: new_iface,
-            });
-        }
-
-        let downstream_recompiled = self.propagate_dirty_cone(idx)?;
-        Ok(LspEditReport {
-            uri: uri.to_owned(),
-            epoch: self.epoch,
-            cutoff: EditCutoffKind::DirtyConePropagated,
-            units_recompiled: 1 + downstream_recompiled.len(),
-            downstream_recompiled,
-            error_count,
-            warning_count,
+        let (cutoff, downstream) = if new_iface == old_iface {
+            (EditCutoffKind::InterfaceEarlyCutoff, Vec::new())
+        } else {
+            (
+                EditCutoffKind::DirtyConePropagated,
+                self.propagate_dirty_cone(idx)?,
+            )
+        };
+        Ok(self.build_edit_report(
+            uri,
+            cutoff,
+            1 + downstream.len(),
+            downstream,
+            diags,
             unit_patch,
-            lld_invocations: 0,
-            interface_fingerprint: new_iface,
-        })
+            new_iface,
+        ))
     }
 
     /// Links `uri`'s [`PatchableUnitImage`] against [`PrelinkedHostImage`] with `0` LLD calls.
