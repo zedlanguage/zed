@@ -32,6 +32,7 @@ struct CloneCtx<'a> {
     cloned_nodes: Vec<(NodeId, NodeId)>,
     region_map: FastHashMap<RegionId, RegionId>,
     cbools: FastHashMap<ValueId, bool>,
+    inline_params: Vec<Vec<ValueId>>,
     stats: CloneSpecStats,
     first_err: Option<ZirError>,
 }
@@ -51,6 +52,7 @@ impl<'a> CloneCtx<'a> {
             cloned_nodes: Vec::new(),
             region_map: FastHashMap::default(),
             cbools: FastHashMap::default(),
+            inline_params: Vec::new(),
             stats: CloneSpecStats::default(),
             first_err: None,
         }
@@ -72,24 +74,23 @@ impl<'a> CloneCtx<'a> {
         self.val_map.get(&v).copied().unwrap_or(v)
     }
 
-    fn alloc_val(
-        &mut self,
-        region: RegionId,
-        origin: ValueOrigin,
-        name: Option<SymId>,
-        fact: EdgeFact,
-    ) -> ValueId {
-        let res = push_cap(
-            &mut self.module.values,
-            ValueDef {
-                region,
-                origin,
-                name,
-            },
-            "values",
-        );
+    fn clone_val(&mut self, orig: ValueId, region: RegionId, origin: ValueOrigin) -> ValueId {
+        let name = self.module.values.get(orig).and_then(|vd| vd.name);
+        let fact = self
+            .module
+            .edge_fact(orig)
+            .cloned()
+            .unwrap_or_else(EdgeFact::unknown);
+        let def = ValueDef {
+            region,
+            origin,
+            name,
+        };
+        let res = push_cap(&mut self.module.values, def, "values");
         let vid = self.latch(res, ValueId(0));
         self.module.edge_facts.push(fact);
+        self.val_map.insert(orig, vid);
+        self.cloned_vals.push((orig, vid));
         vid
     }
 
@@ -109,34 +110,23 @@ impl<'a> CloneCtx<'a> {
         let out_start = self.latch(cap_u32(self.module.value_pool.len(), "value_pool"), 0);
         let next_nid = NodeId(self.latch(cap_u32(self.module.nodes.len(), "nodes"), 0));
         for (i, &orig_out) in orig_outs.iter().enumerate() {
-            let name = self.module.values.get(orig_out).and_then(|v| v.name);
-            let fact = self
-                .module
-                .edge_fact(orig_out)
-                .cloned()
-                .unwrap_or_else(EdgeFact::unknown);
-            let idx = self.latch(cap_u32(i, "values"), 0);
+            let index = self.latch(cap_u32(i, "values"), 0);
             let origin = ValueOrigin::NodeOutput {
                 node: next_nid,
-                index: idx,
+                index,
             };
-            let new_out = self.alloc_val(dst_rid, origin, name, fact);
+            let new_out = self.clone_val(orig_out, dst_rid, origin);
             self.module.value_pool.push(new_out);
-            self.val_map.insert(orig_out, new_out);
-            self.cloned_vals.push((orig_out, new_out));
         }
         let out_len = self.latch(cap_u32(orig_outs.len(), "value_pool"), 0);
         let out_span = IdSpan::new(out_start, out_len);
-        let res = push_cap(
-            &mut self.module.nodes,
-            Node {
-                region: dst_rid,
-                kind,
-                inputs: in_span,
-                outputs: out_span,
-            },
-            "nodes",
-        );
+        let node = Node {
+            region: dst_rid,
+            kind,
+            inputs: in_span,
+            outputs: out_span,
+        };
+        let res = push_cap(&mut self.module.nodes, node, "nodes");
         let nid = self.latch(res, NodeId(0));
         self.module.node_spans.push(span);
         if let Some(reg) = self.module.regions.get_mut(dst_rid) {
@@ -175,6 +165,7 @@ enum CloneFrame {
         dst_rid: RegionId,
         nodes: Vec<NodeId>,
         idx: usize,
+        inline_params: Option<usize>,
         inline_outs: Option<Vec<ValueId>>,
     },
     FinishCompound {
@@ -195,35 +186,23 @@ fn spawn_region(ctx: &mut CloneCtx<'_>, src_rid: RegionId) -> (RegionId, CloneFr
         nodes: Vec::new(),
         results: Vec::new(),
     });
-    let res = push_cap(
-        &mut ctx.module.regions,
-        Region {
-            kind: src_reg.kind,
-            params: Vec::with_capacity(src_reg.params.len()),
-            nodes: Vec::with_capacity(src_reg.nodes.len()),
-            results: Vec::new(),
-        },
-        "regions",
-    );
+    let blank = Region {
+        kind: src_reg.kind,
+        params: Vec::with_capacity(src_reg.params.len()),
+        nodes: Vec::with_capacity(src_reg.nodes.len()),
+        results: Vec::new(),
+    };
+    let res = push_cap(&mut ctx.module.regions, blank, "regions");
     let dst_rid = ctx.latch(res, RegionId(0));
     ctx.region_map.insert(src_rid, dst_rid);
     let mut new_params = Vec::with_capacity(src_reg.params.len());
     for (i, &orig_p) in src_reg.params.iter().enumerate() {
-        let name = ctx.module.values.get(orig_p).and_then(|v| v.name);
-        let fact = ctx
-            .module
-            .edge_fact(orig_p)
-            .cloned()
-            .unwrap_or_else(EdgeFact::unknown);
-        let idx = ctx.latch(cap_u32(i, "values"), 0);
+        let index = ctx.latch(cap_u32(i, "values"), 0);
         let origin = ValueOrigin::RegionParam {
             region: dst_rid,
-            index: idx,
+            index,
         };
-        let np = ctx.alloc_val(dst_rid, origin, name, fact);
-        ctx.val_map.insert(orig_p, np);
-        ctx.cloned_vals.push((orig_p, np));
-        new_params.push(np);
+        new_params.push(ctx.clone_val(orig_p, dst_rid, origin));
     }
     if let Some(reg) = ctx.module.regions.get_mut(dst_rid) {
         reg.params = new_params;
@@ -233,6 +212,7 @@ fn spawn_region(ctx: &mut CloneCtx<'_>, src_rid: RegionId) -> (RegionId, CloneFr
         dst_rid,
         nodes: src_reg.nodes,
         idx: 0,
+        inline_params: None,
         inline_outs: None,
     };
     (dst_rid, fr)
@@ -261,23 +241,43 @@ fn try_prune_const_gamma(
         ctx.val_map.insert(orig_p, arg_v);
     }
     ctx.stats.pruned_gammas += 1;
+    let p_idx = ctx.inline_params.len();
+    ctx.inline_params.push(mapped_ins[1..].to_vec());
     stack.push(CloneFrame::Step {
         src_rid: live_rid,
         dst_rid,
         nodes: live_reg.nodes,
         idx: 0,
+        inline_params: Some(p_idx),
         inline_outs: Some(orig_outs),
     });
     true
 }
 
-fn step_node(ctx: &mut CloneCtx<'_>, dst_rid: RegionId, nid: NodeId, stack: &mut Vec<CloneFrame>) {
+fn step_node(
+    ctx: &mut CloneCtx<'_>,
+    dst_rid: RegionId,
+    nid: NodeId,
+    inline_params: Option<usize>,
+    stack: &mut Vec<CloneFrame>,
+) {
     let Some(node) = ctx.module.nodes.get(nid).copied() else {
         return;
     };
     let span = ctx.module.node_span(nid).unwrap_or_else(Span::synthetic);
     let orig_ins = ctx.module.node_inputs(nid).unwrap_or(&[]).to_vec();
     let orig_outs = ctx.module.node_outputs(nid).unwrap_or(&[]).to_vec();
+    if let (Some(p_idx), NodeKind::LoadParam { index }) = (inline_params, node.kind)
+        && let Some(&orig_out) = orig_outs.first()
+        && let Some(&mapped) = ctx
+            .inline_params
+            .get(p_idx)
+            .and_then(|p| p.get(index as usize))
+    {
+        ctx.val_map.insert(orig_out, mapped);
+        ctx.cloned_vals.push((orig_out, mapped));
+        return;
+    }
     let mapped_ins: Vec<ValueId> = orig_ins.iter().map(|&v| ctx.map_val(v)).collect();
 
     if let NodeKind::Prim(PrimOp::TargetHasIntrinsic(id)) = node.kind {
@@ -343,6 +343,7 @@ fn clone_region_tree(ctx: &mut CloneCtx<'_>, src_root: RegionId) -> RegionId {
                 dst_rid,
                 nodes,
                 idx,
+                inline_params: _,
                 inline_outs,
             } if idx >= nodes.len() => {
                 let src_res = ctx
@@ -368,6 +369,7 @@ fn clone_region_tree(ctx: &mut CloneCtx<'_>, src_root: RegionId) -> RegionId {
                 dst_rid,
                 nodes,
                 idx,
+                inline_params,
                 inline_outs,
             } => {
                 let nid = nodes[idx];
@@ -376,9 +378,10 @@ fn clone_region_tree(ctx: &mut CloneCtx<'_>, src_root: RegionId) -> RegionId {
                     dst_rid,
                     nodes,
                     idx: idx + 1,
+                    inline_params,
                     inline_outs,
                 });
-                step_node(ctx, dst_rid, nid, &mut stack);
+                step_node(ctx, dst_rid, nid, inline_params, &mut stack);
             }
             CloneFrame::FinishCompound {
                 orig_nid,
@@ -469,9 +472,11 @@ mod tests {
 
     #[test]
     fn clone_ctx_latches_first_error_and_handles_oob_gracefully() {
-        let mut m = zed_zir::ModuleBuilder::new().finish();
+        let (mut m, tier) = (
+            zed_zir::ModuleBuilder::new().finish(),
+            CpuTierSpec::baseline(zed_zir::TargetArch::X86_64),
+        );
         let mut sidx = SideTableIndex::build(&m);
-        let tier = CpuTierSpec::baseline(zed_zir::TargetArch::X86_64);
         let mut ctx = CloneCtx::new(&mut m, &mut sidx, &tier);
         assert_eq!(ctx.latch(Ok(7usize), 0), 7);
         let _ = ctx.latch(Err(ZirError::CapacityOverflow { what: "a" }), 9usize);
@@ -481,7 +486,7 @@ mod tests {
             Some(ZirError::CapacityOverflow { what: "a" })
         ));
         let mut st = Vec::new();
-        step_node(&mut ctx, RegionId(0), NodeId(99), &mut st);
+        step_node(&mut ctx, RegionId(0), NodeId(99), None, &mut st);
         assert!(!try_prune_const_gamma(
             &mut ctx,
             RegionId(0),

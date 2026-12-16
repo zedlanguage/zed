@@ -69,7 +69,7 @@ impl MixEngine<'_> {
         span: Span,
         trick: FiniteDomainTrick,
     ) {
-        if !self.admit_trick_budget(&trick) {
+        if !self.admit_trick_budget(rw.func_id, &trick) {
             let br_ids = self.src.gamma_branches(branches).unwrap_or(&[]).to_vec();
             self.emit_residual_gamma(
                 rw,
@@ -117,7 +117,7 @@ impl MixEngine<'_> {
         span: Span,
         trick: FiniteDomainTrick,
     ) -> bool {
-        if !self.admit_trick_budget(&trick) {
+        if self.is_func_cryptosafe(callee) || !self.admit_trick_budget(rw.func_id, &trick) {
             return false;
         }
         let dst_region = rw.dst_region;
@@ -157,7 +157,7 @@ impl MixEngine<'_> {
         span: Span,
         trick: FiniteDomainTrick,
     ) -> bool {
-        if !self.admit_trick_budget(&trick) {
+        if !self.admit_trick_budget(rw.func_id, &trick) {
             return false;
         }
         let dst_region = rw.dst_region;
@@ -181,8 +181,15 @@ impl MixEngine<'_> {
         true
     }
 
-    fn admit_trick_budget(&mut self, trick: &FiniteDomainTrick) -> bool {
-        if trick.domain_values.is_empty() || self.is_security_isolated(trick.value) {
+    fn is_func_cryptosafe(&self, fid: FuncId) -> bool {
+        self.seeds.cryptosafe_funcs.contains(&fid) || self.src.is_cryptosafe_func(fid)
+    }
+
+    fn admit_trick_budget(&mut self, func_id: FuncId, trick: &FiniteDomainTrick) -> bool {
+        if trick.domain_values.is_empty()
+            || self.is_func_cryptosafe(func_id)
+            || self.is_security_isolated(trick.value)
+        {
             return false;
         }
         if !self.budget.charge_work(trick.estimated_work) {

@@ -63,7 +63,7 @@ local struct CloneCtx {
 }
 
 /// Iterative cloning worklist frame.
-local type CloneFrame = #step(RegionId, RegionId, [NodeId], int, bool, [ValueId])
+local type CloneFrame = #step(RegionId, RegionId, [NodeId], int, bool, [ValueId], [ValueId])
   | #finishCompound(NodeId, RegionId, NodeKind, [RegionId], [ValueId], [ValueId], Span);
 
 /// Latches the first `ZirError` on [ctx].
@@ -205,14 +205,18 @@ local spawn_region(ctx0: CloneCtx, src_rid: RegionId) -> (CloneCtx, RegionId, Cl
     cloned_vals = p_built.cv,
     region_map = ctx0.region_map.set(src_rid, dst_rid),
   };
-  (ctx1, dst_rid, #step(src_rid, dst_rid, src_reg.nodes, 0, false, []))
+  (ctx1, dst_rid, #step(src_rid, dst_rid, src_reg.nodes, 0, false, [], []))
 }
 
 /// Steps one node [nid] during iterative tier cloning, folding `TargetHasIntrinsic` and constant `Gamma`.
-local step_clone_node(ctx0: CloneCtx, dst_rid: RegionId, nid: NodeId, stack0: [CloneFrame]) -> (
-  CloneCtx,
-  [CloneFrame],
-) {
+local step_clone_node(
+  ctx0: CloneCtx,
+  dst_rid: RegionId,
+  nid: NodeId,
+  is_inline: bool,
+  inline_params: [ValueId],
+  stack0: [CloneFrame],
+) -> (CloneCtx, [CloneFrame]) {
   match ctx0.module.nodes[nid] {
     #outOfBounds -> (ctx0, stack0),
     nd -> {
@@ -225,6 +229,17 @@ local step_clone_node(ctx0: CloneCtx, dst_rid: RegionId, nid: NodeId, stack0: [C
         out' = out.push(ctx_map_val(ctx0, get_int(orig_ins, i, -1)));
       }.out;
       match nd.kind {
+        #loadParam(index) -> if is_inline && orig_outs.len > 0 && index >= 0 && index < inline_params.len {
+          orig_out = get_int(orig_outs, 0, -1);
+          mapped = get_int(inline_params, index, 0);
+          (
+            ctx0 with {
+              val_map = ctx0.val_map.set(orig_out, mapped),
+              cloned_vals = ctx0.cloned_vals.push((orig_out, mapped)),
+            },
+            stack0,
+          )
+        } else { (ctx_emit_node(ctx0, nid, dst_rid, nd.kind, mapped_ins, orig_outs, sp), stack0) },
         #prim(#targetHasIntrinsic(id)) -> {
           b = cpu_tier_supports_intrinsic(ctx0.tier, id);
           ctx1 = ctx_emit_const_bool(ctx0, dst_rid, b, orig_outs, sp);
@@ -250,11 +265,21 @@ local step_clone_node(ctx0: CloneCtx, dst_rid: RegionId, nid: NodeId, stack0: [C
                       while i < live_reg.params.len && i + 1 < mapped_ins.len;
                       vm' = vm.set(get_int(live_reg.params, i, -1), get_int(mapped_ins, i + 1, 0));
                     }.vm;
+                    fwd_ins = loop i {
+                      initial .out: [ValueId] = [];
+                      while i + 1 < mapped_ins.len;
+                      out' = out.push(get_int(mapped_ins, i + 1, 0));
+                    }.out;
                     c1 = ctx0 with {
                       val_map = vm1,
                       stats = ctx0.stats with { pruned_gammas = ctx0.stats.pruned_gammas + 1 },
                     };
-                    #some((c1, stack0.push(#step(live_rid, dst_rid, live_reg.nodes, 0, true, orig_outs))))
+                    #some(
+                      (
+                        c1,
+                        stack0.push(#step(live_rid, dst_rid, live_reg.nodes, 0, true, orig_outs, fwd_ins)),
+                      ),
+                    )
                   },
                 }
               },
@@ -382,13 +407,13 @@ local clone_func_body(
         break;
       },
       (rest, fr) -> match fr {
-        #step(src_rid, dst_rid, nodes, idx, is_inline, g_outs) -> if idx >= nodes.len {
+        #step(src_rid, dst_rid, nodes, idx, is_inline, g_outs, in_params) -> if idx >= nodes.len {
           ctx' = finish_cloned_region(ctx, src_rid, dst_rid, is_inline, g_outs);
           stk' = rest;
         } else {
           nid = get_int(nodes, idx, -1);
-          s_next = rest.push(#step(src_rid, dst_rid, nodes, idx + 1, is_inline, g_outs));
-          (ctx1, stk1) = step_clone_node(ctx, dst_rid, nid, s_next);
+          s_next = rest.push(#step(src_rid, dst_rid, nodes, idx + 1, is_inline, g_outs, in_params));
+          (ctx1, stk1) = step_clone_node(ctx, dst_rid, nid, is_inline, in_params, s_next);
           ctx' = ctx1;
           stk' = stk1;
         },

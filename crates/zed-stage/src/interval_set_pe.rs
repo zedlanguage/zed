@@ -99,6 +99,10 @@ pub fn fold_static_interval_sets(mut module: ZirModule) -> Result<(ZirModule, us
     let has_meta = !module.keypaths.is_empty()
         || !module.remaps.is_empty()
         || !module.ddg_ranks.is_empty()
+        || !module.linalg_tags.is_empty()
+        || !module.ad_sites.is_empty()
+        || !module.cpu_tiers.is_empty()
+        || !module.tier_variants.is_empty()
         || module.has_attached_plans();
     if has_meta {
         let rewrites = st.rewrites;

@@ -40,13 +40,21 @@ import zir.builder_emit.{builder_emit_const, builder_emit_gamma, builder_emit_pr
 
 import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
+import zir.ir.{zir_is_cryptosafe_func};
+
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ConstVal, IdSpan, PrimOp};
 
+/// Returns `true` when [fid] is marked `@cryptosafe` in BTA seeds or source ZIR.
+local eng_is_func_cryptosafe(eng: MixEngine, fid: FuncId) -> bool = eng.seeds.cryptosafe_funcs.contains(fid)
+  || zir_is_cryptosafe_func(eng.src, fid);
+
 /// Attempts to admit [trick] under `(W, M)` and security isolation, returning `(eng, admitted)`.
-eng_admit_trick_budget(eng: MixEngine, trick: FiniteDomainTrick) -> (MixEngine, bool) {
-  if trick.domain_values.len == 0 || eng_is_security_isolated(eng, trick.value) { (eng, false) } else {
+eng_admit_trick_budget(eng: MixEngine, func_id: FuncId, trick: FiniteDomainTrick) -> (MixEngine, bool) {
+  if trick.domain_values.len == 0
+    || eng_is_func_cryptosafe(eng, func_id)
+    || eng_is_security_isolated(eng, trick.value) { (eng, false) } else {
     (b1, w_ok) = mix_budget_charge_work(eng.budget, trick.estimated_work);
     if !w_ok { (eng with { budget = b1 }, false) } else {
       (b2, m_ok) = mix_budget_charge_mem(b1, trick.estimated_bytes);
@@ -71,7 +79,7 @@ eng_start_gamma_trick(
   span: Span,
   trick: FiniteDomainTrick,
 ) -> (MixEngine, bool) {
-  (e1, ok) = eng_admit_trick_budget(eng0, trick);
+  (e1, ok) = eng_admit_trick_budget(eng0, rw.func_id, trick);
   if !ok { (e1, false) } else {
     e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
     tgt: TrickTarget = #trickGamma(branches, old_ins, old_outs, out_facts);
@@ -91,11 +99,13 @@ eng_start_apply_trick(
   span: Span,
   trick: FiniteDomainTrick,
 ) -> (MixEngine, bool) {
-  (e1, ok) = eng_admit_trick_budget(eng0, trick);
-  if !ok { (e1, false) } else {
-    e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
-    tgt: TrickTarget = #trickApply(old_nid, callee, old_ins, old_outs, out_facts);
-    (emit_trick_dispatch(e2, rw.dst_region, rw.func_id, trick, old_outs, out_facts, span, tgt), true)
+  if eng_is_func_cryptosafe(eng0, callee) { (eng0, false) } else {
+    (e1, ok) = eng_admit_trick_budget(eng0, rw.func_id, trick);
+    if !ok { (e1, false) } else {
+      e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
+      tgt: TrickTarget = #trickApply(old_nid, callee, old_ins, old_outs, out_facts);
+      (emit_trick_dispatch(e2, rw.dst_region, rw.func_id, trick, old_outs, out_facts, span, tgt), true)
+    }
   }
 }
 
@@ -110,7 +120,7 @@ eng_start_prim_trick(
   span: Span,
   trick: FiniteDomainTrick,
 ) -> (MixEngine, bool) {
-  (e1, ok) = eng_admit_trick_budget(eng0, trick);
+  (e1, ok) = eng_admit_trick_budget(eng0, rw.func_id, trick);
   if !ok { (e1, false) } else {
     e2 = e1 with { stack = e1.stack.push(#regionItem(rw)) };
     tgt: TrickTarget = #trickPrim(op, old_ins, old_outs, out_facts);

@@ -283,7 +283,7 @@ cf_step_else_handle(
   span: Span,
 ) -> CandidateFolder {
   old_arms = match zir_else_arms(f0.src, arms) { #none -> [], #some(xs) -> xs };
-  spliced = if old_outs.len == 1 {
+  spliced = if !f0.cur_func_cryptosafe && old_outs.len == 1 {
     match eval_pure_else_region(f0.src, body, old_fwd, f0.lazy_consts) {
       #none -> #none,
       cv -> match classify_pure_else_splice(cv, old_arms, def_arm) {

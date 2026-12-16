@@ -89,7 +89,7 @@ impl CandidateFolder<'_> {
         old_outs: &[ValueId],
         span: Span,
     ) -> bool {
-        if old_outs.len() != 1 {
+        if self.cur_func_cryptosafe || old_outs.len() != 1 {
             return false;
         }
         let Some(cval) = self.eval_pure_else_body_const(body, old_fwd) else {

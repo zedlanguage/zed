@@ -67,7 +67,14 @@ fold_static_interval_sets(m: ZirModule) -> #ok((ZirModule, int)) | #err(ZirError
   if st2.rewrites.len == 0 { #ok((m, 0)) } else {
     count = st2.rewrites.len;
     live = compute_live_after_rewrites(m, st2.eliminable, st2.rewrites);
-    has_meta = m.keypaths.len > 0 || m.remaps.len > 0 || m.ddg_ranks.len > 0 || zir_has_attached_plans(m);
+    has_meta = m.keypaths.len > 0
+      || m.remaps.len > 0
+      || m.ddg_ranks.len > 0
+      || m.linalg_tags.len > 0
+      || m.ad_sites.len > 0
+      || m.cpu_tiers.len > 0
+      || m.tier_variants.len > 0
+      || zir_has_attached_plans(m);
     if has_meta { #ok((apply_rewrites_in_place(m, live, st2.rewrites), count)) } else {
       match rebuild_live_module_with_rewrites(m, live, st2.rewrites) {
         #err(e) -> #err(e),
