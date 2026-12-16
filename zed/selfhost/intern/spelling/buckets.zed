@@ -59,6 +59,7 @@ local SPELLING_KEY_TAG_DEL_AT = 2;
 /// Bucket key kind tag for case-folded identifier keys (`3`).
 local SPELLING_KEY_TAG_FOLDED = 3;
 
+/// Constructs a single-character deletion [SpellingKey] at position [pos].
 spelling_key_del_at(len: int, pos: int, hash: int) -> SpellingKey = (SPELLING_KEY_TAG_DEL_AT, len, pos, hash);
 
 /// Constructs a case-and-underscore `Folded` [SpellingKey].

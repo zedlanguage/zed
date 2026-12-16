@@ -106,6 +106,7 @@ local B3_ROT_3 = 8;
 /// Fourth quarter-round right rotation (`7` bits).
 local B3_ROT_4 = 7;
 
+/// Returns the eight canonical BLAKE3-256 initialization vector words.
 b3_iv() -> [int] = [B3_IV_0, B3_IV_1, B3_IV_2, B3_IV_3, B3_IV_4, B3_IV_5, B3_IV_6, B3_IV_7];
 
 /// Byte size of one BLAKE3 compression input block (`64`).

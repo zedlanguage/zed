@@ -19,6 +19,14 @@ import gguf_wire.{
 
 import num.{get_int};
 
+/// Auto-total map of GGUF v3 header size and 64-bit FNV-1a checksum constants.
+local GGUF_C = {
+  #hdrBytes -> 24,
+  #fnvOffset -> 0xcbf2_9ce4_8422_2325,
+  #fnvPrime -> 0x0000_0100_0000_01b3,
+  #u64Mask -> 0xFFFF_FFFF_FFFF_FFFF,
+};
+
 /// Parsed and validated GGUF v3 container with aligned [tensor_data] slice and 64-bit FNV-1a [checksum].
 struct GgufFile {
   version: int,
@@ -45,10 +53,10 @@ gguf_fnv1a_64(raw: Bytes, lo: int, hi: int) -> int {
   end = if hi > raw.len then raw.len else hi;
   start = if lo < 0 then 0 else lo;
   loop i {
-    initial .h = 0xcbf2_9ce4_8422_2325;
+    initial .h = GGUF_C[#fnvOffset];
     while start + i < end;
     b = raw[start + i] else #outOfBounds -> 0;
-    h' = bitAnd(bitXor(h, b) * 0x0000_0100_0000_01b3, 0xFFFF_FFFF_FFFF_FFFF);
+    h' = bitAnd(bitXor(h, b) * GGUF_C[#fnvPrime], GGUF_C[#u64Mask]);
   }.h
 }
 
@@ -104,7 +112,7 @@ gguf_serialize(
   }
 }
 
-/// Parses KV entries, tensor descriptors, alignment, and payload slice after [hdr] validation.
+/// Returns `true` iff GGUF value type tag [vt] is an integer scalar type.
 local gguf_is_int_vtype(vt: int) -> bool = vt == 0
   || vt == 1
   || vt == 2
@@ -114,12 +122,13 @@ local gguf_is_int_vtype(vt: int) -> bool = vt == 0
   || vt == 10
   || vt == 11;
 
+/// Parses KV entries, tensor descriptors, alignment, and payload slice after [hdr] validation.
 local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
   if hdr.kv_count < 0 || hdr.tensor_count < 0 || hdr.kv_count > raw.len || hdr.tensor_count > raw.len {
     #ggufTruncated
   } else {
     kv_lp = loop i {
-      initial .cur = 24;
+      initial .cur = GGUF_C[#hdrBytes];
       initial .kvs: [GgufKv] = [];
       initial .err: int[0..=9] = 0;
       initial .align: int = GGUF_DEFAULT_ALIGNMENT;
@@ -186,8 +195,8 @@ local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {
 
 /// Parses and validates a complete GGUF v3 binary buffer [raw], returning [GgufFile] or a fail-closed
 /// `GgufError`.
-gguf_parse(raw: Bytes) -> GgufFile | GgufError = if raw.len < 24 { #ggufTruncated } else {
-  match GgufHeader.parseBytes(raw.slice(0, 24)) {
+gguf_parse(raw: Bytes) -> GgufFile | GgufError = if raw.len < GGUF_C[#hdrBytes] { #ggufTruncated } else {
+  match GgufHeader.parseBytes(raw.slice(0, GGUF_C[#hdrBytes])) {
     #syntaxError(pos:, expected:) -> {
       _ = (pos, expected);
       #ggufTruncated

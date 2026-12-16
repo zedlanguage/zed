@@ -22,6 +22,7 @@ import intern.interner.{SymId};
 ///   (`60`).
 local SYM_SET_WORD_BITS = 60;
 
+/// Dense 60-bit word-backed set of interned [SymId]s.
 struct SymSet { words: [int], len: int }
 
 /// Ascending [SymId] iterator over a [SymSet].

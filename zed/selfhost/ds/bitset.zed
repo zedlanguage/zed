@@ -20,6 +20,7 @@ local BS_WORD_WIDTH = 60;
 /// Maximum bit offset inside a 60-bit word (`59`).
 local BS_WORD_LAST_BIT = 59;
 
+/// Dense bit set backed by contiguous 60-bit words (`words[k]` covers bits `60*k..60*(k+1)`).
 struct BitSet { words: [int] }
 
 /// Deterministic ascending iterator over set bit indices of a [BitSet].

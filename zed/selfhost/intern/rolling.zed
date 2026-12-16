@@ -21,6 +21,7 @@ local ROLLING_BASE = 1029098259041555;
 /// Distinct out-of-bounds sentinel for right-hand sequence comparison (`-2`).
 local ROLLING_OOB_RHS = -2;
 
+/// Returns the prime modulus for polynomial rolling hashes.
 rolling_mod() -> int = ROLLING_MOD;
 
 /// Fixed polynomial hash base `0x0003_a7f5_9c2b_4d13` (`1029098259041555`).

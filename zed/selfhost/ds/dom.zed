@@ -81,6 +81,7 @@ local FP_EDGE_ROT = 23;
 /// First non-root DFS preorder index in Lengauer-Tarjan (`2`).
 local LT_FIRST_NON_ROOT = 2;
 
+/// Mixes [val] into 64-bit dominator fingerprint [h] with wrapping multiply and left rotation [rot].
 local fp_mix(h: int, val: int, rot: int[1..=63]) -> int {
   // Multiply mod 2^64 to match wrapping u64 arithmetic, then rotate left by `rot` within 64 bits.
   p = bitXor(h, val) * FP_K mod FP_U64_MOD;

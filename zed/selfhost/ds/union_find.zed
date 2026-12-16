@@ -36,6 +36,7 @@ checked_uf_next_id(len: int) -> int | DsError = if len < 0
 ///   union-by-rank value (`u8::MAX`, `255`).
 local UF_MAX_RANK = 255;
 
+/// Disjoint-set union-find forest over dense element IDs `0..len`.
 struct UnionFind { parent: [int], rank: [int] }
 
 /// Creates an empty [UnionFind] forest.

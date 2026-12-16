@@ -281,35 +281,35 @@ carrier_mask_empty() -> CarrierMask {
 /// ## Returns
 /// `CarrierMask(bits: CARRIER_MASK_ALL_BITS)`.
 carrier_mask_all() -> CarrierMask {
-  CarrierMask(bits: 262143)
+  CarrierMask(bits: CARRIER_MASK_ALL_BITS)
 }
 
 /// Mask of all four IEEE float carriers (`f16 | bf16 | f32 | f64`, `240`).
 /// ## Returns
 /// `CarrierMask(bits: CARRIER_MASK_FLOATS_BITS)`.
 carrier_mask_floats() -> CarrierMask {
-  CarrierMask(bits: 240)
+  CarrierMask(bits: CARRIER_MASK_FLOATS_BITS)
 }
 
 /// Mask of all numeric carriers (`int | rat | f16 | bf16 | f32 | f64`, `252`).
 /// ## Returns
 /// `CarrierMask(bits: CARRIER_MASK_NUMERIC_BITS)`.
 carrier_mask_numeric() -> CarrierMask {
-  CarrierMask(bits: 252)
+  CarrierMask(bits: CARRIER_MASK_NUMERIC_BITS)
 }
 
 /// Mask of all unconditionally unboxed scalar carriers (`243`).
 /// ## Returns
 /// `CarrierMask(bits: CARRIER_MASK_UNBOXED_BITS)`.
 carrier_mask_always_unboxed() -> CarrierMask {
-  CarrierMask(bits: 243)
+  CarrierMask(bits: CARRIER_MASK_UNBOXED_BITS)
 }
 
 /// Mask of all unconditionally heap RC carriers (`196360`).
 /// ## Returns
 /// `CarrierMask(bits: CARRIER_MASK_HEAP_RC_BITS)`.
 carrier_mask_always_heap_rc() -> CarrierMask {
-  CarrierMask(bits: 196360)
+  CarrierMask(bits: CARRIER_MASK_HEAP_RC_BITS)
 }
 
 /// Constructs a singleton [CarrierMask] containing only [c].
@@ -388,7 +388,7 @@ carrier_mask_eq(a: CarrierMask, b: CarrierMask) -> bool {
 carrier_mask_count(m: CarrierMask) -> int {
   // Kernighan bit-clearing loop runs at most 18 iterations.
   loop {
-    initial cur = bitAnd(m.bits, 262143);
+    initial cur = bitAnd(m.bits, CARRIER_MASK_ALL_BITS);
     initial .cnt = 0;
     while cur != 0;
     cur' = bitAnd(cur, cur - 1);
@@ -422,7 +422,7 @@ carrier_bits_ctz(v: int) -> int {
 /// ## Returns
 /// Sole [Carrier] or `#none`.
 carrier_mask_single(m: CarrierMask) -> Carrier | #none {
-  b = bitAnd(m.bits, 262143);
+  b = bitAnd(m.bits, CARRIER_MASK_ALL_BITS);
   if b != 0 && bitAnd(b, b - 1) == 0 { carrier_from_bit(carrier_bits_ctz(b)) } else { #none }
 }
 
@@ -459,7 +459,7 @@ carrier_mask_inter(a: CarrierMask, b: CarrierMask) -> CarrierMask {
 /// ## Returns
 /// Carriers in [a] not in [b].
 carrier_mask_diff(a: CarrierMask, b: CarrierMask) -> CarrierMask {
-  CarrierMask(bits: bitAnd(a.bits, bitXor(262143, bitAnd(b.bits, 262143))))
+  CarrierMask(bits: bitAnd(a.bits, bitXor(CARRIER_MASK_ALL_BITS, bitAnd(b.bits, CARRIER_MASK_ALL_BITS))))
 }
 
 /// Complement $\text{ALL} \setminus m$ within all 18 carriers.
@@ -470,7 +470,7 @@ carrier_mask_diff(a: CarrierMask, b: CarrierMask) -> CarrierMask {
 /// ## Returns
 /// Complemented [CarrierMask].
 carrier_mask_complement(m: CarrierMask) -> CarrierMask {
-  CarrierMask(bits: bitXor(262143, bitAnd(m.bits, 262143)))
+  CarrierMask(bits: bitXor(CARRIER_MASK_ALL_BITS, bitAnd(m.bits, CARRIER_MASK_ALL_BITS)))
 }
 
 /// Returns the coarse [ValueRepr] across all carriers present in [m].

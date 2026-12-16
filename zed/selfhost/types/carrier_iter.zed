@@ -3,7 +3,14 @@
 //! Mirrors `CarrierIter`, `CarrierMask::iter`, and the `Iterator`/`ExactSizeIterator` impls of
 //! `crates/zed-types/src/carrier.rs`.
 
-import types.carrier.{Carrier, CarrierMask, carrier_bits_ctz, carrier_from_bit, carrier_mask_count};
+import types.carrier.{
+  CARRIER_MASK_ALL_BITS,
+  Carrier,
+  CarrierMask,
+  carrier_bits_ctz,
+  carrier_from_bit,
+  carrier_mask_count,
+};
 
 /// Deterministic ascending iterator over carriers set in a `CarrierMask`.
 ///
@@ -26,7 +33,7 @@ type CarrierStep = #done | #next(Carrier, CarrierIter);
 /// ## Returns
 /// Initialized [CarrierIter].
 carrier_mask_iter(m: CarrierMask) -> CarrierIter {
-  CarrierIter(remaining: bitAnd(m.bits, 262143))
+  CarrierIter(remaining: bitAnd(m.bits, CARRIER_MASK_ALL_BITS))
 }
 
 /// Advances [it] by one carrier in ascending bit order.

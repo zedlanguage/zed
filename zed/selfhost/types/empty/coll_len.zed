@@ -139,7 +139,7 @@ schedule_array_conj(
 /// ## Params
 /// - [arena]: Type arena.
 /// - [pos_arrs]: Positive arrays.
-/// - [pos_fns]: Positive unary functions.
+/// - [exact_pos_fns]: Positive unary functions with exact minimum length.
 /// - [pos_len]: Narrowed positive length domain.
 /// - [inexact]: Positive functions whose parameter length could not be classified exactly.
 /// - [neg_arrs]: Negative arrays.

@@ -114,7 +114,7 @@ local der_tree(b: [int]) -> bool {
     closing = pos == bound;
     v = der_read(b, pos, bound);
     tag = v.tag;
-    constructed = tag >= 0 && bitAnd(tag, 32) != 0;
+    constructed = tag >= 0 && bitAnd(tag, DER_C[#constr]) != 0;
     valid = if constructed { tag is int[48..=49, 160..=255] } else { tag > 0 && der_primitive(b, v) };
     pos' = if closing { pos } else if !valid { -1 } else if constructed { v.start } else { v.end };
     ends' = if closing { match ends.pop() { #empty -> ends, popped -> popped[0] } } else if constructed {
@@ -304,8 +304,8 @@ local der_certificate_dns(b: [int], spki: DerItem, tbs: DerItem, version: int) -
 local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
   cert = der_read(
     b,
-    DerItem(tag: 48, start: 0, end: b.len()).start,
-    DerItem(tag: 48, start: 0, end: b.len()).end,
+    DerItem(tag: DER_TAG[#seq], start: 0, end: b.len()).start,
+    DerItem(tag: DER_TAG[#seq], start: 0, end: b.len()).end,
   );
   tbs = der_read(b, cert.start, cert.end);
   algo = der_read(b, tbs.end, cert.end);
@@ -327,16 +327,20 @@ local der_certificate_body(b: [int]) -> TlsCertificate | #tlsBadCertificate {
   after = der_time(b, z);
   cn = der_name(b, subject);
   ver = if first.tag == DER_TAG[#ver] { der_at(b, version.start) } else { 0 };
-  if cert.tag != 48
+  if cert.tag != DER_TAG[#seq]
     || cert.end != b.len()
     || tbs.tag != DER_TAG[#seq]
     || der_algorithm(b, algo).tag < 0
     || !der_bits(b, signature)
     || signature.end != cert.end
-    || sig.tag != 48
+    || sig.tag != DER_TAG[#seq]
     || b.slice(sig.start, sig.end) != b.slice(algo.start, algo.end)
-    || first.tag == 160
-      && (version.tag != 2 || version.end != first.end || der_size(version) != 1 || ver < 1 || ver > 2)
+    || first.tag == DER_TAG[#ver]
+      && (version.tag != DER_TAG[#int]
+        || version.end != first.end
+        || der_size(version) != 1
+        || ver < 1
+        || ver > 2)
     || !der_serial(b, serial)
     || der_name(b, issuer).tag < 0
     || validity.tag != DER_TAG[#seq]

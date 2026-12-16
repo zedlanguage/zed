@@ -33,6 +33,7 @@ local HASH_ASCII_ZERO = 48;
 /// Unsigned 8-bit byte mask (`0xFF`).
 local HASH_BYTE_MASK = 0xFF;
 
+/// Formats signed integer [n] as canonical base-10 decimal text.
 hash_int_to_dec(n: int) -> Utf8String {
   if n == 0 { "0" } else if n < 0 { "-" ++ hash_int_to_dec(0 - n) } else {
     // Extract decimal digits least-significant first.

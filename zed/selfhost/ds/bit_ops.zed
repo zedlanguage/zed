@@ -70,6 +70,7 @@ local CTZ_MASK_2 = 3;
 /// Shift for 2-bit CTZ step (`2`).
 local CTZ_SHIFT_2 = 2;
 
+/// Returns the packed bitset word width (`60` bits).
 bs_word_bits() -> int = BS_WORD_BITS;
 
 /// Full 60-bit mask `$2^{60} - 1$` (`0x0FFF_FFFF_FFFF_FFFF`).

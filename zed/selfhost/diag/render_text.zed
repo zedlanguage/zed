@@ -228,6 +228,7 @@ local join_chunks_balanced(parts: [Utf8String], sep: Utf8String) -> Utf8String =
     else #outOfBounds -> ""
 };
 
+/// Renders a batch of diagnostics [diags] against [sources] using explicit [style].
 local render_batch_with_style(diags: [DiagDoc], sources: SourceMap, style: RenderStyle) -> Utf8String {
   p = palette_for_style(style);
   chunks = loop i {

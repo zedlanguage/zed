@@ -69,6 +69,7 @@ import intern.sym_set.{
 ///   interned symbol for initial bucket reservation (`8`).
 local SPELLING_AVG_CHARS_PER_SYM = 8;
 
+/// Edit-distance spelling suggestion index over interned symbols.
 struct SpellingIndex { buckets: OrderedBuckets, indexed: SymSet }
 
 /// Creates an empty [SpellingIndex].

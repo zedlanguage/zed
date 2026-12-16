@@ -11,6 +11,30 @@
 // 4=NEG, 5..15=BINOP(add,sub,mul,div,mod,eq,neq,lt,le,gt,ge), 16=SELECT(if), 17=CALL, 18=RET, 19=COPY,
 // 20=BR_FALSE, 21=JMP.
 
+/// Auto-total map of Stage-1 ELF64 layout, artifact framing, and arithmetic constants.
+local S1_BE = {
+  #u8Mask -> 255,
+  #byteShift -> 8,
+  #emX86_64 -> 62,
+  #errCodegen -> 7,
+  #errSymLeak -> 10,
+  #errSizeCap -> 11,
+  #elfMaxBytes -> 1000000,
+  #instBytes -> 16,
+  #ehdrPhdr -> 160,
+  #roSize -> 256,
+  #relaEnt -> 24,
+  #noteSize -> 32,
+  #shdrTotal -> 320,
+  #maxDepth -> 32,
+};
+
+/// Canonical `"S1AR"` Stage-1 artifact domain magic bytes.
+local S1_AR_MAGIC = [83, 49, 65, 82];
+
+/// Signed 64-bit minimum value (`INT64_MIN`) used for division/negation overflow guards.
+local S1_BE_I64_MIN = -9223372036854775807 - 1;
+
 /// Single flat SSA ZIR instruction node inside [S1ZirModule].
 struct S1ZirNode { func_id: int, op: int, ty: int, imm: int, in0: int, in1: int, in2: int }
 
@@ -250,13 +274,16 @@ s1_validate_zir(m: S1ZirModule) -> int = s1_check_zir_all(m)[0];
 
 /// Folds arithmetic/comparison [op] on [a] and [b]; refuses `div`/`mod` by 0 or `INT64_MIN / -1`.
 local s1_fold_binop(op: int, a: int, b: int) -> (bool, int, int) {
-  i64_min = -9223372036854775807 - 1;
   match op {
     5 -> (true, 1, a + b),
     6 -> (true, 1, a - b),
     7 -> (true, 1, a * b),
-    8 -> if b == 0 || a == i64_min && b == -1 then (false, 1, 0) else (true, 1, a div b),
-    9 -> if b == 0 || a == i64_min && b == -1 then (false, 1, 0) else (true, 1, a mod b else #divByZero -> 0),
+    8 -> if b == 0 || a == S1_BE_I64_MIN && b == -1 then (false, 1, 0) else (true, 1, a div b),
+    9 -> if b == 0 || a == S1_BE_I64_MIN && b == -1 then (false, 1, 0) else (
+      true,
+      1,
+      a mod b else #divByZero -> 0,
+    ),
     10 -> (true, 2, if a == b then 1 else 0),
     11 -> (true, 2, if a != b then 1 else 0),
     12 -> (true, 2, if a < b then 1 else 0),
@@ -269,7 +296,6 @@ local s1_fold_binop(op: int, a: int, b: int) -> (bool, int, int) {
 
 /// Single-pass `O(N)` trap-safe algebraic simplifier and constant folder over [m] preserving SSA and CFG.
 s1_opt_zir(m: S1ZirModule) -> S1ZirModule {
-  i64_min = -9223372036854775807 - 1;
   sim = loop i {
     while i < m.nodes.len;
     initial .out: [S1ZirNode] = [];
@@ -282,11 +308,9 @@ s1_opt_zir(m: S1ZirModule) -> S1ZirModule {
     p2 = if nd.in2 >= 0 then bp(pure, nd.in2) else false;
     c0 = nd.in0 >= 0 && (n0.op == 1 || n0.op == 2);
     c1 = nd.in1 >= 0 && (n1.op == 1 || n1.op == 2);
-    rw = if nd.op == 4 && c0 && n0.op == 1 && n0.imm != i64_min { (true, 1, 1, -n0.imm, -1) } else if nd.op
-      >= 5
-      && nd.op <= 15
-      && c0
-      && c1 {
+    rw = if nd.op == 4 && c0 && n0.op == 1 && n0.imm != S1_BE_I64_MIN {
+      (true, 1, 1, -n0.imm, -1)
+    } else if nd.op >= 5 && nd.op <= 15 && c0 && c1 {
       fl = s1_fold_binop(nd.op, n0.imm, n1.imm);
       (fl[0], fl[1], fl[1], fl[2], -1)
     } else if (nd.op == 5 || nd.op == 6) && c1 && n1.imm == 0 || nd.op == 7 && c1 && n1.imm == 1 {
@@ -355,27 +379,29 @@ local s1_zir_to_clif_code(op: int) -> int = match op {
   _ -> 0,
 };
 
+/// Constructs a failed [S1CodegenOut] carrying [code].
+local s1_cg_err(code: int) -> S1CodegenOut = S1CodegenOut(
+  ok: false,
+  error_code: code,
+  clif_inst_count: 0,
+  elf_planned_bytes: 0,
+  artifact_bytes: [],
+);
+
 /// Lowers [m] to framed `"S1AR"` CLIF bytes and aligned stripped ELF64 layout (`< 1 MB`, `0` leaks).
 s1_codegen_clif_and_elf(
   m: S1ZirModule,
   compiler_sym_leaks: int,
   extra_code_bytes: int,
-) -> S1CodegenOut = if compiler_sym_leaks != 0 {
-  S1CodegenOut(ok: false, error_code: 10, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
-} else if extra_code_bytes < 0 {
-  S1CodegenOut(ok: false, error_code: 7, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
-} else {
-  // Domain tag "S1AR" = [83, 49, 65, 82] || func_count || node_count || CLIF stream...
-  hdr = [
-    83,
-    49,
-    65,
-    82,
-    bitAnd(m.funcs.len, 255),
-    bitAnd(m.nodes.len, 255),
-    bitAnd(shr(m.nodes.len, 8), 255),
-    62,
-  ];
+) -> S1CodegenOut = if compiler_sym_leaks != 0 { s1_cg_err(S1_BE[#errSymLeak]) } else if extra_code_bytes
+  < 0 { s1_cg_err(S1_BE[#errCodegen]) } else {
+  hdr = S1_AR_MAGIC
+    ++ [
+      bitAnd(m.funcs.len, S1_BE[#u8Mask]),
+      bitAnd(m.nodes.len, S1_BE[#u8Mask]),
+      bitAnd(shr(m.nodes.len, S1_BE[#byteShift]), S1_BE[#u8Mask]),
+      S1_BE[#emX86_64],
+    ];
   low = loop i {
     while i < m.nodes.len;
     initial .buf = hdr;
@@ -385,23 +411,21 @@ s1_codegen_clif_and_elf(
     valid = cc > 0;
     bad' = bad || !valid;
     buf' = if valid then buf
-      .push(cc div 8)
-      .push(cc mod 8)
-      .push(bitAnd(nd.imm, 255))
-      .push(bitAnd(nd.in0 + 1, 255)) else buf;
+      .push(cc div S1_BE[#byteShift])
+      .push(cc mod S1_BE[#byteShift])
+      .push(bitAnd(nd.imm, S1_BE[#u8Mask]))
+      .push(bitAnd(nd.in0 + 1, S1_BE[#u8Mask])) else buf;
   };
-  if low.bad {
-    S1CodegenOut(ok: false, error_code: 7, clif_inst_count: 0, elf_planned_bytes: 0, artifact_bytes: [])
-  } else {
-    code_sz = m.nodes.len * 16 + extra_code_bytes;
-    ro_off = (160 + code_sz + 15) div 16 * 16;
-    rela_off = (ro_off + 256 + 7) div 8 * 8;
-    note_off = (rela_off + m.funcs.len * 24 + 3) div 4 * 4;
-    shdr_off = (note_off + 32 + 7) div 8 * 8;
-    total = shdr_off + 320;
-    if total >= 1000000 then S1CodegenOut(
+  if low.bad { s1_cg_err(S1_BE[#errCodegen]) } else {
+    code_sz = m.nodes.len * S1_BE[#instBytes] + extra_code_bytes;
+    ro_off = (S1_BE[#ehdrPhdr] + code_sz + 15) div 16 * 16;
+    rela_off = (ro_off + S1_BE[#roSize] + 7) div 8 * 8;
+    note_off = (rela_off + m.funcs.len * S1_BE[#relaEnt] + 3) div 4 * 4;
+    shdr_off = (note_off + S1_BE[#noteSize] + 7) div 8 * 8;
+    total = shdr_off + S1_BE[#shdrTotal];
+    if total >= S1_BE[#elfMaxBytes] then S1CodegenOut(
       ok: false,
-      error_code: 11,
+      error_code: S1_BE[#errSizeCap],
       clif_inst_count: m.nodes.len,
       elf_planned_bytes: total,
       artifact_bytes: [],
@@ -423,8 +447,7 @@ local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) {
   arg0 = bg(frame, 1);
   arg1 = bg(frame, 2);
   depth = bg(frame, 3);
-  if depth > 32 || fid < 0 || fid >= m.funcs.len { (false, 0) } else {
-    i64_min = -9223372036854775807 - 1;
+  if depth > S1_BE[#maxDepth] || fid < 0 || fid >= m.funcs.len { (false, 0) } else {
     f = bf(m.funcs, fid);
     sim = loop {
       initial pc = f.start;
@@ -440,7 +463,7 @@ local s1_eval_fn_bounded(m: S1ZirModule, frame: [int]) -> (bool, int) {
       step = match nd.op {
         (1 | 2) -> (true, nd.imm),
         3 -> (true, if nd.imm == 0 then arg0 else arg1),
-        4 -> if !r0[0] || r0[1] == i64_min then (false, 0) else (true, -r0[1]),
+        4 -> if !r0[0] || r0[1] == S1_BE_I64_MIN then (false, 0) else (true, -r0[1]),
         16 -> if !r0[0] then (false, 0) else if r0[1] != 0 then r1 else r2,
         17 -> {
           ar = nd.imm mod 4;

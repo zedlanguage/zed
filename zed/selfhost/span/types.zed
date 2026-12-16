@@ -21,6 +21,7 @@ local SPAN_NIBBLE_MASK = 15;
 /// ASCII `'0'` codepoint (`48`).
 local SPAN_ASCII_ZERO = 48;
 
+/// Returns the maximum unsigned 32-bit span offset (`2^32 - 1`).
 u32_max() -> int = SPAN_U32_MAX;
 
 /// Formats an arbitrary-precision signed integer as canonical base-10 decimal text.

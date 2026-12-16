@@ -20,6 +20,7 @@ local DS_DEC_MAX_DIGIT = 9;
 /// ASCII `'0'` codepoint (`48`).
 local DS_ASCII_ZERO = 48;
 
+/// Returns the maximum unsigned 32-bit identifier sentinel (`2^32 - 1`).
 u32_max() -> int = DS_U32_MAX;
 
 /// Constructs a raw `u32`-backed identifier handle from its zero-based integer.

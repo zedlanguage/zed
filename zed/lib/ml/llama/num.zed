@@ -302,6 +302,37 @@ softmax_f64(xs: [f64]) -> [f64] {
 
 // --- 3. IEEE-754 `f16` / `f32` & OCP MX `E8M0` / `F4E2M1` Bit Codecs ---
 
+/// Auto-total map of IEEE-754 binary16 (`f16`) bitfield shifts, masks, and special patterns.
+local F16 = {
+  #signBit -> 15,
+  #expShift -> 10,
+  #expMask -> 31,
+  #mantMask -> 1023,
+  #sign -> 0x8000,
+  #inf -> 0x7C00,
+  #qnan -> 0x7E00,
+  #max -> 0x7BFF,
+};
+
+/// Auto-total map of IEEE-754 binary32 (`f32`) bitfield masks and special patterns.
+local F32 = {
+  #u32 -> 0xFFFFFFFF,
+  #mant -> 0x7FFFFF,
+  #sign -> 0x80000000,
+  #inf -> 0x7F800000,
+  #qnan -> 0x7FC00000,
+  #max -> 0x7F7FFFFF,
+};
+
+/// Auto-total map of IEEE-754 binary64 (`f64`) bitfield masks and special patterns.
+local F64 = {
+  #u64 -> 0xFFFF_FFFF_FFFF_FFFF,
+  #mant -> 0x000F_FFFF_FFFF_FFFF,
+  #sign -> 0x8000_0000_0000_0000,
+  #inf -> 0x7FF0_0000_0000_0000,
+  #qnan -> 0x7FF8_0000_0000_0000,
+};
+
 /// Normalizes positive finite [mag] into `(mantissa in [1, 2), exponent)` via binary scaling.
 local norm_pos_f64(mag: f64) -> (f64, int) {
   hi = loop {
@@ -323,21 +354,23 @@ local norm_pos_f64(mag: f64) -> (f64, int) {
 
 /// Decodes IEEE-754 binary16 bit pattern [bits] (`0..=65535`) to `f64`.
 f16_bits_to_f64(bits: int[0..=65535]) -> f64 {
-  sign = if bitAnd(shr(bits, 15), 1) == 1 then -1.0 else 1.0;
-  exp = bitAnd(shr(bits, 10), 31);
-  mant = bitAnd(bits, 1023);
-  if exp == 0 { if mant == 0 then 0.0 * sign else sign * f64(mant) * pow2_f64(-24) } else if exp == 31 {
-    if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0
-  } else { sign * (1.0 + f64(mant) / 1024.0) * pow2_f64(exp - 15) }
+  sign = if bitAnd(shr(bits, F16[#signBit]), 1) == 1 then -1.0 else 1.0;
+  exp = bitAnd(shr(bits, F16[#expShift]), F16[#expMask]);
+  mant = bitAnd(bits, F16[#mantMask]);
+  if exp == 0 { if mant == 0 then 0.0 * sign else sign * f64(mant) * pow2_f64(-24) } else if exp
+    == F16[#expMask] { if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0 } else {
+    sign * (1.0 + f64(mant) / 1024.0) * pow2_f64(exp - 15)
+  }
 }
 
 /// Encodes finite `f64` [x] into IEEE-754 binary16 bit pattern (`0..=65535`).
 f64_to_f16_bits(x: f64) -> int[0..=65535] {
-  raw = if !(x == x) { 0x7E00 } else if x == 0.0 { if 1.0 / x < 0.0 then 0x8000 else 0 } else {
-    sign = if x < 0.0 then 0x8000 else 0;
+  raw = if !(x == x) { F16[#qnan] } else if x == 0.0 { if 1.0 / x < 0.0 then F16[#sign] else 0 } else {
+    sign = if x < 0.0 then F16[#sign] else 0;
     mag = fabs(x);
-    if !is_finite_f64(mag) { bitOr(sign, 0x7C00) } else if mag >= 65504.0 { bitOr(sign, 0x7BFF) } else if mag
-      < pow2_f64(-14) {
+    if !is_finite_f64(mag) { bitOr(sign, F16[#inf]) } else if mag >= 65504.0 {
+      bitOr(sign, F16[#max])
+    } else if mag < pow2_f64(-14) {
       sub = round_clamp_int(mag * pow2_f64(24), 0, 1024);
       if sub == 1024 then bitOr(sign, 0x0400) else bitOr(sign, sub)
     } else {
@@ -345,7 +378,7 @@ f64_to_f16_bits(x: f64) -> int[0..=65535] {
       frac = round_clamp_int((m - 1.0) * 1024.0, 0, 1024);
       e2 = if frac == 1024 then e + 1 else e;
       f2 = if frac == 1024 then 0 else frac;
-      if e2 > 15 { bitOr(sign, 0x7BFF) } else { bitOr(sign, bitOr(shl(e2 + 15, 10), f2)) }
+      if e2 > 15 { bitOr(sign, F16[#max]) } else { bitOr(sign, bitOr(shl(e2 + 15, 10), f2)) }
     }
   };
   if raw < 0 then 0 else if raw > 65535 then 65535 else raw
@@ -353,10 +386,10 @@ f64_to_f16_bits(x: f64) -> int[0..=65535] {
 
 /// Decodes IEEE-754 binary32 bit pattern [bits] (`0..=0xFFFFFFFF`) to `f64`.
 f32_bits_to_f64(bits: int) -> f64 {
-  u = bitAnd(bits, 0xFFFFFFFF);
+  u = bitAnd(bits, F32[#u32]);
   sign = if bitAnd(shr(u, 31), 1) == 1 then -1.0 else 1.0;
   exp = bitAnd(shr(u, 23), 255);
-  mant = bitAnd(u, 0x7FFFFF);
+  mant = bitAnd(u, F32[#mant]);
   if exp == 0 { if mant == 0 then 0.0 * sign else sign * f64(mant) * pow2_f64(-149) } else if exp == 255 {
     if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0
   } else { sign * (1.0 + f64(mant) / 8388608.0) * pow2_f64(exp - 127) }
@@ -364,11 +397,11 @@ f32_bits_to_f64(bits: int) -> f64 {
 
 /// Encodes finite `f64` [x] into IEEE-754 binary32 bit pattern (`0..=0xFFFFFFFF`).
 f64_to_f32_bits(x: f64) -> int {
-  if !(x == x) { 0x7FC00000 } else if x == 0.0 { if 1.0 / x < 0.0 then 0x80000000 else 0 } else {
-    sign = if x < 0.0 then 0x80000000 else 0;
+  if !(x == x) { F32[#qnan] } else if x == 0.0 { if 1.0 / x < 0.0 then F32[#sign] else 0 } else {
+    sign = if x < 0.0 then F32[#sign] else 0;
     mag = fabs(x);
-    if !is_finite_f64(mag) { bitOr(sign, 0x7F800000) } else if mag >= 3.4028234663852886e38 {
-      bitOr(sign, 0x7F7FFFFF)
+    if !is_finite_f64(mag) { bitOr(sign, F32[#inf]) } else if mag >= 3.4028234663852886e38 {
+      bitOr(sign, F32[#max])
     } else if mag < pow2_f64(-126) {
       sub = round_clamp_int(mag * pow2_f64(149), 0, 0x800000);
       if sub == 0x800000 then bitOr(sign, 0x00800000) else bitOr(sign, sub)
@@ -377,7 +410,7 @@ f64_to_f32_bits(x: f64) -> int {
       frac = round_clamp_int((m - 1.0) * 8388608.0, 0, 8388608);
       e2 = if frac == 8388608 then e + 1 else e;
       f2 = if frac == 8388608 then 0 else frac;
-      if e2 > 127 { bitOr(sign, 0x7F7FFFFF) } else { bitOr(sign, bitOr(shl(e2 + 127, 23), f2)) }
+      if e2 > 127 { bitOr(sign, F32[#max]) } else { bitOr(sign, bitOr(shl(e2 + 127, 23), f2)) }
     }
   }
 }
@@ -387,10 +420,10 @@ e8m0_to_f64(e8m0: Byte) -> f64 = if e8m0 == 255 then 0.0 / 0.0 else pow2_f64(e8m
 
 /// Decodes IEEE-754 binary64 bit pattern [bits] (`0..=0xFFFFFFFFFFFFFFFF`) to `f64`.
 f64_bits_to_f64(bits: int) -> f64 {
-  u = bitAnd(bits, 0xFFFF_FFFF_FFFF_FFFF);
+  u = bitAnd(bits, F64[#u64]);
   sign = if bitAnd(shr(u, 63), 1) == 1 then -1.0 else 1.0;
   exp = bitAnd(shr(u, 52), 2047);
-  mant = bitAnd(u, 0x000F_FFFF_FFFF_FFFF);
+  mant = bitAnd(u, F64[#mant]);
   if exp == 0 { if mant == 0 then 0.0 * sign else sign * f64(mant) * pow2_f64(-1074) } else if exp == 2047 {
     if mant == 0 then sign * (1.0 / 0.0) else 0.0 / 0.0
   } else { sign * (1.0 + f64(mant) / 4503599627370496.0) * pow2_f64(exp - 1023) }
@@ -398,12 +431,10 @@ f64_bits_to_f64(bits: int) -> f64 {
 
 /// Encodes `f64` [x] into IEEE-754 binary64 bit pattern (`0..=0xFFFFFFFFFFFFFFFF`).
 f64_to_f64_bits(x: f64) -> int {
-  if !(x == x) { 0x7FF8_0000_0000_0000 } else if x == 0.0 {
-    if 1.0 / x < 0.0 then 0x8000_0000_0000_0000 else 0
-  } else {
-    sign = if x < 0.0 then 0x8000_0000_0000_0000 else 0;
+  if !(x == x) { F64[#qnan] } else if x == 0.0 { if 1.0 / x < 0.0 then F64[#sign] else 0 } else {
+    sign = if x < 0.0 then F64[#sign] else 0;
     mag = fabs(x);
-    if !is_finite_f64(mag) { bitOr(sign, 0x7FF0_0000_0000_0000) } else if mag < pow2_f64(-1022) {
+    if !is_finite_f64(mag) { bitOr(sign, F64[#inf]) } else if mag < pow2_f64(-1022) {
       sub = round_clamp_int(mag * pow2_f64(537) * pow2_f64(537), 0, 0x0010_0000_0000_0000);
       bitOr(sign, sub)
     } else {
@@ -411,7 +442,7 @@ f64_to_f64_bits(x: f64) -> int {
       frac = round_clamp_int((m - 1.0) * 4503599627370496.0, 0, 0x0010_0000_0000_0000);
       e2 = if frac == 0x0010_0000_0000_0000 then e + 1 else e;
       f2 = if frac == 0x0010_0000_0000_0000 then 0 else frac;
-      if e2 > 1023 { bitOr(sign, 0x7FF0_0000_0000_0000) } else { bitOr(sign, bitOr(shl(e2 + 1023, 52), f2)) }
+      if e2 > 1023 { bitOr(sign, F64[#inf]) } else { bitOr(sign, bitOr(shl(e2 + 1023, 52), f2)) }
     }
   }
 }

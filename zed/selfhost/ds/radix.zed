@@ -30,6 +30,7 @@ local RADIX_U32_PASSES = 4;
 /// Number of 8-bit LSD passes for 64-bit unsigned keys (`8`).
 local RADIX_U64_PASSES = 8;
 
+/// Extracts the 8-bit unsigned radix digit of [k] at bit offset [shift].
 local radix_byte_at(k: int, shift: int) -> int {
   s = if shift < 0 then 0 else shift;
   // Masking with 255 keeps only the selected byte, so high bits of the shifted value do not matter.

@@ -28,6 +28,7 @@ local UTF8_ASCII_CR = 13;
 /// Byte length of a `\r\n` newline sequence (`2`).
 local UTF8_CRLF_LEN = 2;
 
+/// Returns the maximum supported UTF-8 source byte length.
 max_source_len() -> int = UTF8_MAX_SOURCE_LEN;
 
 /// Returns `true` when [len] satisfies the non-aliasing `u32` source length contract.

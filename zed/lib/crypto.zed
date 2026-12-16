@@ -3,6 +3,20 @@
 
 // --- 1. `@cryptosafe` Constant-Time Primitives & Wipe Helpers ---
 
+/// Auto-total map of SHA-256, HMAC-SHA256, HKDF-SHA256, and 32-bit word arithmetic constants.
+local CRYPTO_C = {
+  #u32Mask -> 0xFFFF_FFFF,
+  #u32Mod -> 0x1_0000_0000,
+  #u32Bits -> 32,
+  #byteMask -> 0xFF,
+  #shaPadByte -> 0x80,
+  #shaBlockLen -> 64,
+  #shaDigestLen -> 32,
+  #hmacIpad -> 0x36,
+  #hmacOpad -> 0x5c,
+  #hkdfMaxLen -> 8160,
+};
+
 /// Branchless bit-to-mask conversion (`0 -> 0`, `1 -> -1`; zero secret branches).
 @cryptosafe
 ct_mask_from_bit(b: int with taint(#secret)) -> int = 0 - bitAnd(b, 1);
@@ -21,14 +35,14 @@ ct_select_i64(
 /// Branchless constant-time zero check on unsigned 32-bit values (`1` iff zero, else `0`).
 @cryptosafe
 ct_is_zero_u32(x: int with taint(#secret)) -> int {
-  v = bitAnd(x, 0xFFFF_FFFF);
-  bitAnd(shr(0x1_0000_0000 - v, 32), 1)
+  v = bitAnd(x, CRYPTO_C[#u32Mask]);
+  bitAnd(shr(CRYPTO_C[#u32Mod] - v, 32), 1)
 }
 
 /// Branchless constant-time 32-bit equality (`1` iff `a == b` mod 2^32, else `0`).
 @cryptosafe
 ct_eq_u32(a: int with taint(#secret), b: int with taint(#secret)) -> int = ct_is_zero_u32(
-  bitXor(bitAnd(a, 0xFFFF_FFFF), bitAnd(b, 0xFFFF_FFFF)),
+  bitXor(bitAnd(a, CRYPTO_C[#u32Mask]), bitAnd(b, CRYPTO_C[#u32Mask])),
 );
 
 /// Constant-time byte-slice equality over public-length buffers (`1` iff equal, else `0`). Never exits early
@@ -41,8 +55,8 @@ ct_eq_bytes(a: [int], b: [int]) -> int {
       while i < a.len();
       av = a[i] else #outOfBounds -> 0;
       bv = b[i] else #outOfBounds -> 0;
-      lo = bitXor(bitAnd(av, 0xFFFF_FFFF), bitAnd(bv, 0xFFFF_FFFF));
-      hi = bitXor(bitAnd(shr(av, 32), 0xFFFF_FFFF), bitAnd(shr(bv, 32), 0xFFFF_FFFF));
+      lo = bitXor(bitAnd(av, CRYPTO_C[#u32Mask]), bitAnd(bv, CRYPTO_C[#u32Mask]));
+      hi = bitXor(bitAnd(shr(av, 32), CRYPTO_C[#u32Mask]), bitAnd(shr(bv, 32), CRYPTO_C[#u32Mask]));
       diff' = bitOr(diff, bitOr(lo, hi));
     };
     ct_is_zero_u32(lp.diff)
@@ -64,8 +78,8 @@ wipe_verify_zero(buf: [int]) -> int {
     initial .acc = 0;
     while i < buf.len();
     v = buf[i] else #outOfBounds -> 1;
-    lo = bitAnd(v, 0xFFFF_FFFF);
-    hi = bitAnd(shr(v, 32), 0xFFFF_FFFF);
+    lo = bitAnd(v, CRYPTO_C[#u32Mask]);
+    hi = bitAnd(shr(v, 32), CRYPTO_C[#u32Mask]);
     acc' = bitOr(acc, bitOr(lo, hi));
   };
   ct_is_zero_u32(lp.acc)
@@ -75,15 +89,15 @@ wipe_verify_zero(buf: [int]) -> int {
 
 /// Adds two SHA-256 words modulo 2^32.
 @cryptosafe
-u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
+u32_add(a: int, b: int) -> int = bitAnd(a + b, CRYPTO_C[#u32Mask]);
 
 /// Rotates a SHA-256 word right.
 @cryptosafe
 u32_rotr(x: int, r: int) -> int {
-  v = bitAnd(x, 0xFFFF_FFFF);
+  v = bitAnd(x, CRYPTO_C[#u32Mask]);
   s = if r < 0 { 0 } else if r > 31 { 31 } else { r };
   l = 32 - s;
-  bitAnd(bitOr(shr(v, s), shl(v, l)), 0xFFFF_FFFF)
+  bitAnd(bitOr(shr(v, s), shl(v, l)), CRYPTO_C[#u32Mask])
 }
 
 /// Returns the 64 SHA-256 round constants.
@@ -125,12 +139,13 @@ sha256_pad(msg: [int]) -> [int] {
   zpad = if rem <= 56 { 56 - rem } else { 120 - rem };
   total = mlen + 1 + zpad + 8;
   for i in 0..<total {
-    if i < mlen { bitAnd(msg[i] else #outOfBounds -> 0, 0xFF) } else if i == mlen { 0x80 } else if i
-      < mlen + 1 + zpad { 0 } else {
+    if i < mlen { bitAnd(msg[i] else #outOfBounds -> 0, CRYPTO_C[#byteMask]) } else if i == mlen {
+      CRYPTO_C[#shaPadByte]
+    } else if i < mlen + 1 + zpad { 0 } else {
       b_idx = i - (mlen + 1 + zpad);
       shift = (7 - b_idx) * 8;
       s = if shift < 0 { 0 } else { shift };
-      bitAnd(shr(bit_len, s), 0xFF)
+      bitAnd(shr(bit_len, s), CRYPTO_C[#byteMask])
     }
   }
 }
@@ -140,10 +155,10 @@ sha256_pad(msg: [int]) -> [int] {
 sha256_schedule(padded: [int], base: int) -> [int] {
   w16 = for i in 0..<16 {
     p = base + i * 4;
-    b0 = bitAnd(padded[p] else #outOfBounds -> 0, 0xFF);
-    b1 = bitAnd(padded[p + 1] else #outOfBounds -> 0, 0xFF);
-    b2 = bitAnd(padded[p + 2] else #outOfBounds -> 0, 0xFF);
-    b3 = bitAnd(padded[p + 3] else #outOfBounds -> 0, 0xFF);
+    b0 = bitAnd(padded[p] else #outOfBounds -> 0, CRYPTO_C[#byteMask]);
+    b1 = bitAnd(padded[p + 1] else #outOfBounds -> 0, CRYPTO_C[#byteMask]);
+    b2 = bitAnd(padded[p + 2] else #outOfBounds -> 0, CRYPTO_C[#byteMask]);
+    b3 = bitAnd(padded[p + 3] else #outOfBounds -> 0, CRYPTO_C[#byteMask]);
     bitOr(bitOr(shl(b0, 24), shl(b1, 16)), bitOr(shl(b2, 8), b3))
   };
   lp = loop t {
@@ -185,7 +200,7 @@ sha256_compress(st: [int], padded: [int], ktbl: [int], base: int) -> [int] {
     initial .h = h7;
     while t < 64;
     s1 = bitXor(bitXor(u32_rotr(e, 6), u32_rotr(e, 11)), u32_rotr(e, 25));
-    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, 0xFFFF_FFFF), g));
+    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, CRYPTO_C[#u32Mask]), g));
     kt = ktbl[t] else #outOfBounds -> 0;
     wt = w[t] else #outOfBounds -> 0;
     tmp1 = u32_add(u32_add(u32_add(h, s1), ch), u32_add(kt, wt));
@@ -228,7 +243,7 @@ sha256_bytes(msg: [int]) -> [int] {
     word = lp.st[i div 4] else #outOfBounds -> 0;
     shift = (3 - i mod 4) * 8;
     s = if shift < 0 { 0 } else { shift };
-    bitAnd(shr(word, s), 0xFF)
+    bitAnd(shr(word, s), CRYPTO_C[#byteMask])
   }
 }
 
@@ -240,8 +255,8 @@ concat_bytes(a: [int], b: [int]) -> [int] {
   al = a.len();
   total = al + b.len();
   for i in 0..<total {
-    if i < al { bitAnd(a[i] else #outOfBounds -> 0, 0xFF) } else {
-      bitAnd(b[i - al] else #outOfBounds -> 0, 0xFF)
+    if i < al { bitAnd(a[i] else #outOfBounds -> 0, CRYPTO_C[#byteMask]) } else {
+      bitAnd(b[i - al] else #outOfBounds -> 0, CRYPTO_C[#byteMask])
     }
   }
 }
@@ -249,15 +264,15 @@ concat_bytes(a: [int], b: [int]) -> [int] {
 /// XORs the padded normalized key with one HMAC domain byte.
 @cryptosafe
 local hmac_pad(key: [int], pad: int) -> [int] = for i in 0..<64 {
-  bitXor(bitAnd(key[i] else #outOfBounds -> 0, 255), pad)
+  bitXor(bitAnd(key[i] else #outOfBounds -> 0, CRYPTO_C[#byteMask]), pad)
 };
 
 /// Computes the 32-byte RFC 4231 HMAC-SHA256 tag (pre-hashes keys longer than 64 bytes).
 @cryptosafe
 hmac_sha256(key: [int], msg: [int]) -> [int] {
   k_norm = if key.len() > 64 { sha256_bytes(key) } else { key };
-  i_pad = hmac_pad(k_norm, 0x36);
-  o_pad = hmac_pad(k_norm, 0x5c);
+  i_pad = hmac_pad(k_norm, CRYPTO_C[#hmacIpad]);
+  o_pad = hmac_pad(k_norm, CRYPTO_C[#hmacOpad]);
   inner = sha256_bytes(concat_bytes(i_pad, msg));
   sha256_bytes(concat_bytes(o_pad, inner))
 }
@@ -273,7 +288,8 @@ hkdf_extract(salt: [int], ikm: [int]) -> [int] {
 /// if `out_len` is out of range or `prk.len() < 32`.
 @cryptosafe
 hkdf_expand(prk: [int], info: [int], out_len: int) -> [int] | #invalidLength {
-  if out_len < 0 || out_len > 8160 || prk.len() < 32 { #invalidLength } else if out_len == 0 { [] } else {
+  if out_len < 0 || out_len > CRYPTO_C[#hkdfMaxLen] || prk.len() < 32 { #invalidLength } else if out_len
+    == 0 { [] } else {
     n_blocks = (out_len + 31) div 32;
     lp = loop step {
       initial prev: [int] = [];

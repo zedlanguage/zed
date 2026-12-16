@@ -17,41 +17,58 @@ GGUF_DEFAULT_ALIGNMENT = 32;
 /// GGUF metadata value type tags (`0..=12`).
 GGUF_TYPE_UINT8 = 0;
 
+/// GGUF metadata value type tag for `int8` (`1`).
 GGUF_TYPE_INT8 = 1;
 
+/// GGUF metadata value type tag for `uint16` (`2`).
 GGUF_TYPE_UINT16 = 2;
 
+/// GGUF metadata value type tag for `int16` (`3`).
 GGUF_TYPE_INT16 = 3;
 
+/// GGUF metadata value type tag for `uint32` (`4`).
 GGUF_TYPE_UINT32 = 4;
 
+/// GGUF metadata value type tag for `int32` (`5`).
 GGUF_TYPE_INT32 = 5;
 
+/// GGUF metadata value type tag for `float32` (`6`).
 GGUF_TYPE_FLOAT32 = 6;
 
+/// GGUF metadata value type tag for `bool` (`7`).
 GGUF_TYPE_BOOL = 7;
 
+/// GGUF metadata value type tag for `string` (`8`).
 GGUF_TYPE_STRING = 8;
 
+/// GGUF metadata value type tag for `array` (`9`).
 GGUF_TYPE_ARRAY = 9;
 
+/// GGUF metadata value type tag for `uint64` (`10`).
 GGUF_TYPE_UINT64 = 10;
 
+/// GGUF metadata value type tag for `int64` (`11`).
 GGUF_TYPE_INT64 = 11;
 
+/// GGUF metadata value type tag for `float64` (`12`).
 GGUF_TYPE_FLOAT64 = 12;
 
 /// GGML tensor quantization / numeric type identifiers.
 GGML_TYPE_F32 = 0;
 
+/// GGML tensor type identifier for IEEE-754 `f16` (`1`).
 GGML_TYPE_F16 = 1;
 
+/// GGML tensor type identifier for `Q4_0` quantization (`2`).
 GGML_TYPE_Q4_0 = 2;
 
+/// GGML tensor type identifier for `Q8_0` quantization (`8`).
 GGML_TYPE_Q8_0 = 8;
 
+/// GGML tensor type identifier for `Q4_K` quantization (`12`).
 GGML_TYPE_Q4_K = 12;
 
+/// GGML tensor type identifier for OCP MX `FP4` (`39`).
 GGML_TYPE_MXFP4 = 39;
 
 /// Closed union of fail-closed GGUF v3 codec errors.
@@ -97,11 +114,14 @@ struct GgufTensorInfo { name: Utf8String, dims: [int], ggml_type: int[0..=63], o
 
 // --- 4. Wire Primitives, Error Codes, & Entry Codecs ---
 
+/// Auto-total map of GGUF wire integer bitmasks and shift widths.
+local WIRE_C = { #u64Mask -> 0xFFFF_FFFF_FFFF_FFFF, #u32Mask -> 0xFFFF_FFFF, #u32Bits -> 32, #byteBits -> 8 };
+
 /// Encodes integer [v] to exact [nbytes] (`1..=8`) little-endian wire bytes via [LeU64].
 gguf_le_bytes(v: int, nbytes: int[1..=8]) -> Bytes {
-  u = bitAnd(v, 0xFFFF_FFFF_FFFF_FFFF);
-  lo = LeU64(v: bitAnd(u, 0xFFFF_FFFF)).serializeBytes.slice(0, 4);
-  hi = LeU64(v: bitAnd(shr(u, 32), 0xFFFF_FFFF)).serializeBytes.slice(0, 4);
+  u = bitAnd(v, WIRE_C[#u64Mask]);
+  lo = LeU64(v: bitAnd(u, WIRE_C[#u32Mask])).serializeBytes.slice(0, 4);
+  hi = LeU64(v: bitAnd(shr(u, WIRE_C[#u32Bits]), WIRE_C[#u32Mask])).serializeBytes.slice(0, 4);
   (lo ++ hi).slice(0, nbytes)
 }
 
@@ -112,7 +132,7 @@ gguf_read_le(raw: Bytes, pos: int, nbytes: int[1..=8]) -> (int, int) | #ggufTrun
     initial .acc = 0;
     while i < nbytes;
     b = raw[pos + i] else #outOfBounds -> 0;
-    acc' = bitOr(acc, shl(b, i * 8));
+    acc' = bitOr(acc, shl(b, i * WIRE_C[#byteBits]));
   }.acc;
   (val, pos + nbytes)
 };

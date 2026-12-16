@@ -1,32 +1,50 @@
 //! Self-hosted Stage-1 [Stage1BuildManifest], TCB `scope`/`premises` report, contract verifier, and strict
 //! RFC-8259 JSON serializer (`zed/bootstrap/stage1/report.zed`, `PortCaps = []`).
 
+/// Auto-total map of ASCII hex, JSON escape, nibble, and Stage-1 manifest contract constants.
+local S1_RPT = {
+  #decBase -> 10,
+  #asciiZero -> 48,
+  #asciiHexOffset -> 87,
+  #nibbleMask -> 15,
+  #nibbleShift -> 4,
+  #asciiQuote -> 34,
+  #asciiBackslash -> 92,
+  #asciiBs -> 8,
+  #asciiFf -> 12,
+  #asciiLf -> 10,
+  #asciiCr -> 13,
+  #asciiTab -> 9,
+  #minUnits -> 25,
+  #minLibzed -> 14,
+  #hexDigestLen -> 64,
+  #elfMaxBytes -> 1000000,
+};
+
+/// Signed 64-bit minimum value (`INT64_MIN`) for overflow-safe decimal formatting.
+local S1_RPT_I64_MIN = -9223372036854775807 - 1;
+
 /// Maps nibble [n] (`0..=15`) to its lowercase hexadecimal digit string.
-local s1_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+local s1_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
+  if n < S1_RPT[#decBase] then S1_RPT[#asciiZero] + n else S1_RPT[#asciiHexOffset] + n,
+);
 
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
 s1_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
-  == -9223372036854775807 - 1 then "-9223372036854775808" else if n < 0 then "-"
-  ++ s1_int_to_dec(-n) else if n < 10 then s1_hex_nibble(n mod 10) else s1_int_to_dec(n div 10)
-  ++ s1_hex_nibble(n mod 10);
+  == S1_RPT_I64_MIN then "-9223372036854775808" else if n < 0 then "-" ++ s1_int_to_dec(-n) else if n
+  < 10 then s1_hex_nibble(n mod 10) else s1_int_to_dec(n div 10) ++ s1_hex_nibble(n mod 10);
 
 /// Strict RFC-8259 JSON string escaper over raw [s] (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX`).
 s1_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
   initial .out = "";
   b = s[i] else #outOfBounds -> 0;
-  seg = match b {
-    34 -> "\\\"",
-    92 -> "\\\\",
-    8 -> "\\b",
-    12 -> "\\f",
-    10 -> "\\n",
-    13 -> "\\r",
-    9 -> "\\t",
-    _ -> if b is int[48..=57, 97..=102] then from_codepoint(b) else "\\u00"
-      ++ s1_hex_nibble(bitAnd(shr(b, 4), 15))
-      ++ s1_hex_nibble(bitAnd(b, 15)),
-  };
+  seg = if b == S1_RPT[#asciiQuote] then "\\\"" else if b == S1_RPT[#asciiBackslash] then "\\\\" else if b
+    == S1_RPT[#asciiBs] then "\\b" else if b == S1_RPT[#asciiFf] then "\\f" else if b
+    == S1_RPT[#asciiLf] then "\\n" else if b == S1_RPT[#asciiCr] then "\\r" else if b
+    == S1_RPT[#asciiTab] then "\\t" else if b is int[48..=57, 97..=102] then from_codepoint(b) else "\\u00"
+    ++ s1_hex_nibble(bitAnd(shr(b, S1_RPT[#nibbleShift]), S1_RPT[#nibbleMask]))
+    ++ s1_hex_nibble(bitAnd(b, S1_RPT[#nibbleMask]));
   out' = out ++ seg;
 }.out;
 
@@ -54,14 +72,14 @@ struct Stage1BuildManifest {
 /// Fail-closed contract verifier for an emitted [Stage1BuildManifest] [m].
 s1_verify_manifest_contract(m: Stage1BuildManifest) -> bool = m.ok
   && m.error_code == 0
-  && m.unit_count >= 25
-  && m.libzed_core_count >= 14
-  && m.manifest_digest_hex.len == 64
-  && m.artifact_digest_hex.len == 64
+  && m.unit_count >= S1_RPT[#minUnits]
+  && m.libzed_core_count >= S1_RPT[#minLibzed]
+  && m.manifest_digest_hex.len == S1_RPT[#hexDigestLen]
+  && m.artifact_digest_hex.len == S1_RPT[#hexDigestLen]
   && m.zir_node_count > 0
   && m.clif_inst_count > 0
   && m.elf_planned_bytes > 0
-  && m.elf_planned_bytes < 1000000
+  && m.elf_planned_bytes < S1_RPT[#elfMaxBytes]
   && m.compiler_sym_leaks == 0
   && m.tcb_verified_obligations > 0
   && m.tcb_premises_count >= 0;

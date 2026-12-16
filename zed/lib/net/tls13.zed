@@ -3,6 +3,21 @@ import crypto.aead.{AeadSealed, aead_chacha20_poly1305_seal, aead_chacha20_poly1
 
 import crypto.{sha256_bytes, hmac_sha256, hkdf_extract, hkdf_expand, ct_eq_bytes, valid_octets};
 
+/// RFC 8446 application-data content type (`23`; unboxed scalar for zero-alloc header checks).
+local TLS_CT_APP = 23;
+
+/// TLS record header length (`5` bytes; unboxed scalar for zero-alloc header checks).
+local TLS_HDR_LEN = 5;
+
+/// RFC 8446 maximum ciphertext record length (`16640` bytes; unboxed scalar for zero-alloc header checks).
+local TLS_MAX_CT = 16640;
+
+/// Auto-total map of RFC 8446 handshake tag, legacy versions, and octet mask.
+local TLS_V = { #hs -> 22, #v10 -> 0x0301, #v12 -> 0x0303, #u8 -> 0xFF };
+
+/// Auto-total map of RFC 8446 plaintext, tag, key, and IV byte lengths.
+local TLS_L = { #pt -> 16384, #tag -> 16, #key -> 32, #iv -> 12 };
+
 /// Directional transport authority.
 struct TlsNetCap { can_send: bool = false, can_recv: bool = false, peer_bound: bool = false }
 
@@ -36,7 +51,8 @@ struct TlsOpened { session: TlsSession, plaintext: [int] }
 tls_valid_content_type(ct: int) -> bool = ct is int[20..=23];
 
 /// Checks the legacy record version.
-tls_valid_legacy_version(ct: int, ver: int) -> bool = ver == 0x0303 || ct == 22 && ver == 0x0301;
+tls_valid_legacy_version(ct: int, ver: int) -> bool = ver == TLS_V[#v12]
+  || ct == TLS_V[#hs] && ver == TLS_V[#v10];
 
 /// Initializes explicit transcript and counter state.
 tls_make_session(
@@ -62,9 +78,9 @@ tls_make_session(
 /// Computes the RFC 8446 per-record nonce and rejects the terminal uint64 value ([#tlsSeqOverflow]).
 @cryptosafe
 tls_record_nonce(iv12: [int], seq: int) -> [int] | #tlsSeqOverflow {
-  if iv12.len() != 12 || seq < 0 || seq >= 18446744073709551615 { #tlsSeqOverflow } else {
+  if iv12.len() != TLS_L[#iv] || seq < 0 || seq >= 18446744073709551615 { #tlsSeqOverflow } else {
     for i in 0..<12 {
-      bitXor(iv12[i] else #outOfBounds -> 0, if i < 4 then 0 else bitAnd(shr(seq, (11 - i) * 8), 255))
+      bitXor(iv12[i] else #outOfBounds -> 0, if i < 4 then 0 else bitAnd(shr(seq, (11 - i) * 8), TLS_V[#u8]))
     }
   }
 }
@@ -81,22 +97,22 @@ tls_seal_padded(
   pad: int,
 ) -> TlsSealed | #capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow {
   if !cap.can_send || !cap.peer_bound { #capabilityDenied } else if !(k is int[21..=23])
-    || k != 23 && pt.len() == 0
+    || k != TLS_CT_APP && pt.len() == 0
     || pad < 0
-    || pt.len() > 16384
+    || pt.len() > TLS_L[#pt]
     || pt.len() + pad + 1 > 16385
-    || key.len() != 32
+    || key.len() != TLS_L[#key]
     || !valid_octets(key)
     || !valid_octets(iv)
     || !valid_octets(pt) { #tlsRecordOverflow } else {
     nonce = tls_record_nonce(iv, st.send_seq) else #tlsSeqOverflow -> [];
     if nonce.len() == 0 { #tlsSeqOverflow } else {
       inner = pt.push(k).concat(for _i in 0..<pad { 0 });
-      n16 = inner.len() + 16;
-      hdr = [23, 3, 3, shr(n16, 8), bitAnd(n16, 255)];
+      n16 = inner.len() + TLS_L[#tag];
+      hdr = [TLS_CT_APP, 3, 3, shr(n16, 8), bitAnd(n16, TLS_V[#u8])];
       enc = aead_chacha20_poly1305_seal(key, nonce, hdr, inner)
         else (#invalidKey | #counterOverflow) -> AeadSealed();
-      if enc.tag.len() != 16 { #tlsRecordOverflow } else {
+      if enc.tag.len() != TLS_L[#tag] { #tlsRecordOverflow } else {
         {
           session: st with { send_seq = st.send_seq + 1 },
           record: hdr.concat(enc.ciphertext).concat(enc.tag),
@@ -143,12 +159,12 @@ tls_check_header(cr: bool, pb: bool, total: int, k: int, maj: int, min: int, hi:
   | #tlsInvalidVersion
   | #tlsRecordOverflow
   | #tlsBadRecordMac {
-  if !cr || !pb { #capabilityDenied } else if total < 5 { #tlsTruncated } else if k != 23 {
+  if !cr || !pb { #capabilityDenied } else if total < TLS_HDR_LEN { #tlsTruncated } else if k != TLS_CT_APP {
     #tlsInvalidContentType
   } else if maj != 3 || min != 3 { #tlsInvalidVersion } else {
     n = hi * 256 + lo;
-    if !(hi is int[0..=255]) || !(lo is int[0..=255]) || n > 16640 { #tlsRecordOverflow } else if n
-      != total - 5 { #tlsTruncated } else if n < 17 || n > 16401 { #tlsBadRecordMac } else { n }
+    if !(hi is int[0..=255]) || !(lo is int[0..=255]) || n > TLS_MAX_CT { #tlsRecordOverflow } else if n
+      != total - TLS_HDR_LEN { #tlsTruncated } else if n < 17 || n > 16401 { #tlsBadRecordMac } else { n }
   }
 }
 
@@ -163,7 +179,7 @@ local record_unpack(inner: [int], kind: int, st: TlsSession) -> TlsOpened
   }.p;
   if p < 0 || !(kind is int[21..=23]) || (inner[p] else #outOfBounds -> -1) != kind {
     #tlsBadRecordMac
-  } else if p == 0 && kind != 23 { #tlsEmptyRecord } else {
+  } else if p == 0 && kind != TLS_CT_APP { #tlsEmptyRecord } else {
     { session: st with { recv_seq = st.recv_seq + 1 }, plaintext: inner.slice(0, p) }
   }
 }
@@ -219,7 +235,7 @@ tls_encode_record(cap: TlsNetCap, content_type: int, legacy_version: int, payloa
   } else if !tls_valid_legacy_version(content_type, legacy_version) {
     #tlsInvalidVersion
   } else if content_type is int[21..=22] && payload.len() == 0 { #tlsEmptyRecord } else if payload.len()
-    > 16640
+    > TLS_MAX_CT
     || !valid_octets(payload) { #tlsRecordOverflow } else {
     pl = payload.len();
     [
@@ -240,7 +256,9 @@ tls_decode_record(cap: TlsNetCap, frame: [int]) -> TlsRecord
   | #tlsInvalidVersion
   | #tlsRecordOverflow
   | #tlsEmptyRecord {
-  if !cap.can_recv || !cap.peer_bound { #capabilityDenied } else if frame.len() < 5 { #tlsTruncated } else {
+  if !cap.can_recv || !cap.peer_bound { #capabilityDenied } else if frame.len() < TLS_HDR_LEN {
+    #tlsTruncated
+  } else {
     ct = frame[0] else #outOfBounds -> -1;
     vhi = frame[1] else #outOfBounds -> -1;
     vlo = frame[2] else #outOfBounds -> -1;
@@ -252,10 +270,10 @@ tls_decode_record(cap: TlsNetCap, frame: [int]) -> TlsRecord
       || !(vlo is int[0..=255])
       || !tls_valid_legacy_version(ct, ver) { #tlsInvalidVersion } else if !(phi is int[0..=255])
       || !(plo is int[0..=255])
-      || plen > 16640
+      || plen > TLS_MAX_CT
       || !valid_octets(frame) { #tlsRecordOverflow } else if ct is int[21..=22] && plen == 0 {
       #tlsEmptyRecord
-    } else if frame.len() != 5 + plen { #tlsTruncated } else {
+    } else if frame.len() != TLS_HDR_LEN + plen { #tlsTruncated } else {
       {
         content_type: ct,
         legacy_version: ver,

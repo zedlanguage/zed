@@ -63,6 +63,7 @@ local DET_MIX_SHIFT_3 = 31;
 /// String terminator sentinel byte (`0xFF`).
 local DET_STR_TERM_BYTE = 0xFF;
 
+/// Returns the default deterministic 64-bit hash seed.
 default_seed() -> int = DET_DEFAULT_SEED;
 
 /// Computes modular 64-bit unsigned multiplication $(a \cdot b) \bmod 2^{64}$.

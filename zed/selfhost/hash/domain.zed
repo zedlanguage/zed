@@ -59,6 +59,7 @@ local DOMAIN_TAG_MODULE = 7;
 /// Domain wire tag for `#cert` (`8`).
 local DOMAIN_TAG_CERT = 8;
 
+/// Returns the canonical wire domain tag byte for [d].
 domain_tag(d: Domain) -> int = match d {
   #source -> DOMAIN_TAG_SOURCE,
   #ast -> DOMAIN_TAG_AST,

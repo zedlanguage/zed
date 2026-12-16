@@ -8,6 +8,22 @@
 
 // --- 1. Official Single-Chunk & Multi-Chunk Merkle-Tree BLAKE3-256 ---
 
+/// Auto-total map of BLAKE3-256 bitmasks, shifts, block/chunk sizes, and domain flags.
+local B3_C = {
+  #u32Mask -> 4294967295,
+  #u8Mask -> 255,
+  #i32Max -> 2147483647,
+  #nibbleMask -> 15,
+  #blockLen -> 64,
+  #chunkLen -> 1024,
+  #flagStart -> 1,
+  #flagEnd -> 2,
+  #flagParent -> 4,
+  #flagRoot -> 8,
+  #flagParentRoot -> 12,
+  #knuthMult -> 2654435761,
+};
+
 /// Safe integer array lookup returning `0` on `#outOfBounds`.
 local mg(a: [int], i: int) -> int = a[i] else #outOfBounds -> 0;
 
@@ -39,7 +55,7 @@ local s1_b3_g(
   mx: int,
   my: int,
 ) -> [int] {
-  m = 4294967295;
+  m = B3_C[#u32Mask];
   va1 = bitAnd(mg(st, a) + mg(st, b) + mx, m);
   xd1 = bitAnd(bitXor(mg(st, d), va1), m);
   vd1 = bitAnd(bitOr(shr(xd1, 16), shl(xd1, 16)), m);
@@ -57,21 +73,13 @@ local s1_b3_g(
 
 /// 7-round BLAKE3 compression (`pw` packs the 16-nibble message-word permutation table).
 local s1_b3_compress(cv: [int], bw: [int], params: [int]) -> [int] {
-  m32 = 4294967295;
+  m32 = B3_C[#u32Mask];
   counter = params[0] else #outOfBounds -> 0;
   blen = params[1] else #outOfBounds -> 64;
   flags = params[2] else #outOfBounds -> 0;
   st0 = cv
-    ++ [
-      1779033703,
-      3144134277,
-      1013904242,
-      2773480762,
-      bitAnd(counter, m32),
-      bitAnd(shr(counter, 32), m32),
-      bitAnd(blen, m32),
-      bitAnd(flags, m32),
-    ];
+    ++ s1_b3_iv().slice(0, 4)
+    ++ [bitAnd(counter, m32), bitAnd(shr(counter, 32), m32), bitAnd(blen, m32), bitAnd(flags, m32)];
   rounds = loop r {
     while r < 7;
     initial .st = st0;
@@ -89,7 +97,7 @@ local s1_b3_compress(cv: [int], bw: [int], params: [int]) -> [int] {
       while i < 16;
       initial .out: [int] = [];
       pw = if i < 8 then 3557270370 else 2414435505;
-      out' = out.push(mg(m, bitAnd(shr(pw, i mod 8 * 4), 15)));
+      out' = out.push(mg(m, bitAnd(shr(pw, i mod 8 * 4), B3_C[#nibbleMask])));
     }.out else m;
     st' = rd.s;
     m' = pm;
@@ -114,15 +122,15 @@ local s1_b3_chunk_cv(data: [int], offset: int, chunk_len: int, counter: int, is_
       while w < 16;
       initial .out: [int] = [];
       off = w * 4;
-      b0 = if off < blen then bitAnd(mg(data, base + off), 255) else 0;
-      b1 = if off + 1 < blen then bitAnd(mg(data, base + off + 1), 255) else 0;
-      b2 = if off + 2 < blen then bitAnd(mg(data, base + off + 2), 255) else 0;
-      b3 = if off + 3 < blen then bitAnd(mg(data, base + off + 3), 255) else 0;
+      b0 = if off < blen then bitAnd(mg(data, base + off), B3_C[#u8Mask]) else 0;
+      b1 = if off + 1 < blen then bitAnd(mg(data, base + off + 1), B3_C[#u8Mask]) else 0;
+      b2 = if off + 2 < blen then bitAnd(mg(data, base + off + 2), B3_C[#u8Mask]) else 0;
+      b3 = if off + 3 < blen then bitAnd(mg(data, base + off + 3), B3_C[#u8Mask]) else 0;
       out' = out.push(bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))));
     };
-    f0 = if bi == 0 then 1 else 0;
-    f1 = if bi == nblocks - 1 then bitOr(f0, 2) else f0;
-    flags = if is_root && bi == nblocks - 1 then bitOr(f1, 8) else f1;
+    f0 = if bi == 0 then B3_C[#flagStart] else 0;
+    f1 = if bi == nblocks - 1 then bitOr(f0, B3_C[#flagEnd]) else f0;
+    flags = if is_root && bi == nblocks - 1 then bitOr(f1, B3_C[#flagRoot]) else f1;
     cv' = s1_b3_compress(cv, pk.out, [counter, blen, flags]);
   }.cv
 }
@@ -144,7 +152,7 @@ s1_b3_hash_bytes(data: [int]) -> [int] {
       initial .stk = stack;
       while !is_last && bitAnd(tc, 1) == 0 && stk.len > 0;
       popped = stk.pop() else #empty -> (stk, cur);
-      cur' = s1_b3_compress(s1_b3_iv(), popped[1] ++ cur, [0, 64, 4]);
+      cur' = s1_b3_compress(s1_b3_iv(), popped[1] ++ cur, [0, B3_C[#blockLen], B3_C[#flagParent]]);
       stk' = popped[0];
       tc' = shr(tc, 1);
     };
@@ -157,7 +165,11 @@ s1_b3_hash_bytes(data: [int]) -> [int] {
     while stk.len > 0;
     popped = stk.pop() else #empty -> (stk, cur);
     rem_stk = popped[0];
-    cur' = s1_b3_compress(s1_b3_iv(), popped[1] ++ cur, [0, 64, if rem_stk.len == 0 then 12 else 4]);
+    cur' = s1_b3_compress(
+      s1_b3_iv(),
+      popped[1] ++ cur,
+      [0, B3_C[#blockLen], if rem_stk.len == 0 then B3_C[#flagParentRoot] else B3_C[#flagParent]],
+    );
     stk' = rem_stk;
   }.cur
 }
@@ -339,10 +351,10 @@ type S1ManifestHashRes = #s1ManifestOk(Bytes) | #s1ManifestTampered(int);
 
 /// Appends [v] as 4 little-endian bytes onto [acc].
 local s1_push_le4(acc: [int], v: int) -> [int] = acc
-  .push(bitAnd(v, 255))
-  .push(bitAnd(shr(v, 8), 255))
-  .push(bitAnd(shr(v, 16), 255))
-  .push(bitAnd(shr(v, 24), 255));
+  .push(bitAnd(v, B3_C[#u8Mask]))
+  .push(bitAnd(shr(v, 8), B3_C[#u8Mask]))
+  .push(bitAnd(shr(v, 16), B3_C[#u8Mask]))
+  .push(bitAnd(shr(v, 24), B3_C[#u8Mask]));
 
 /// Appends all bytes of [bs] onto integer byte buffer [acc0].
 local s1_push_bytes(acc0: [int], bs: Bytes) -> [int] = loop i {
@@ -473,7 +485,7 @@ s1_build_digest_table(n: int) -> Stage1DigestTable {
     initial .mt: [int] = [];
     initial .dg: [int] = [];
     mt' = mt.push(i mod 7 * 1000 + 120 + i mod 350);
-    dg' = dg.push(bitAnd((i + 1) * 2654435761, 4294967295));
+    dg' = dg.push(bitAnd((i + 1) * B3_C[#knuthMult], B3_C[#u32Mask]));
   };
   Stage1DigestTable(unit_count: n, meta: sim.mt, digest: sim.dg)
 }
@@ -484,5 +496,5 @@ s1_o1_lookup_unit_digest(tbl: Stage1DigestTable, uid: int) -> int = if uid < 0 |
 } else {
   mt = mg(tbl.meta, uid);
   dg = mg(tbl.digest, uid);
-  bitAnd(bitXor(dg + mt mod 1000 * 17, mt div 1000 * 31), 2147483647) + 1
+  bitAnd(bitXor(dg + mt mod 1000 * 17, mt div 1000 * 31), B3_C[#i32Max]) + 1
 };

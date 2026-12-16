@@ -56,6 +56,7 @@ local ASCII_UPPER_HEX_OFFSET = 55;
 /// Distinct out-of-bounds sentinel for right-hand digest byte comparison (`-2`).
 local DIGEST_OOB_RHS = -2;
 
+/// Returns the fixed byte length of a BLAKE3-256 [Digest] (`32`).
 digest_len() -> int = DIGEST_BYTE_LEN;
 
 /// Hexadecimal character length of a formatted [Digest] (`64`).
