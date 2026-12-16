@@ -86,8 +86,8 @@ local peel_goal_implications(premises: [ProofExpr], goal: ProofExpr) -> Peeled {
     initial stk = seed;
     initial .out: [ProofExpr] = [];
     while stk.len > 0;
-    p = stk[stk.len - 1] else #outOfBounds -> goal;
-    rest = stk.slice(0, stk.len - 1);
+    empty_stk: [ProofExpr] = [];
+    (rest, p) = stk.pop() else #empty -> (empty_stk, goal);
     conj = match p { #binary(b) -> match b.op { #and -> true, _ -> false }, _ -> false };
     if conj {
       // Push the right conjunct first so the left one is emitted first.

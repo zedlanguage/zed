@@ -326,17 +326,17 @@ is_verified_euler_exit(module: ZirModule, fid: int, known_user_funcs: [int]) -> 
   if fid < 0 || fid >= module.funcs.len || contains_int(known_user_funcs, fid) { false } else {
     func = module.funcs[fid] else #outOfBounds -> def_func;
     if func.exported { false } else {
+      empty_stk: [int] = [];
       loop {
         initial stk = [func.body];
-        initial visited: [int] = [];
+        initial visited: Map(int, bool) = {};
         initial .ok = true;
         while stk.len > 0 && ok;
-        rid = get_int(stk, stk.len - 1, -1);
-        rest = slice_ints(stk, 0, stk.len - 1);
-        if contains_int(visited, rid) {
+        (rest, rid) = stk.pop() else #empty -> (empty_stk, -1);
+        if visited.get(rid) else #notFound -> false {
           ok' = false;
         } else {
-          visited' = visited.push(rid);
+          visited' = visited.set(rid, true);
           if rid >= 0 && rid < module.regions.len {
             reg = module.regions[rid] else #outOfBounds -> def_reg;
             ns = scan_euler_exit_region(module, reg, rest);

@@ -199,8 +199,9 @@ verdict_policy_action(
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_dom_hash(stk: [BinderDomain]) -> [BinderDomain] = if stk.len <= 1 { [] } else {
-  stk.slice(0, stk.len - 1)
+local pop_dom_hash(stk: [BinderDomain]) -> [BinderDomain] = match stk.pop() {
+  #empty -> [],
+  (rest, _) -> rest,
 };
 
 /// Feeds a single [BinderDomain] tree into [h] strictly iteratively, matching `verdict.rs::hash_domain`

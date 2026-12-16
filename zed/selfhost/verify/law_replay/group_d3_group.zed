@@ -174,7 +174,8 @@ local emit_lookup_group_rewrite(
 ) -> BatchModOut {
   disc_fact = group_bucket_fact(out_fact, src_bucket_ty);
   site = emit_site_before(rid, nid, node_span(st.module, nid));
-  pred_lam = emit_group_eq_pred(st, site, g1, key_v, node_span(st.module, grp_nid));
+  grp_span = node_span(st.module, grp_nid);
+  pred_lam = emit_group_eq_pred(st, site, g1, key_v, grp_span);
   d_em = replay_batch_emit_prim(
     pred_lam.batch,
     pred_lam.module,

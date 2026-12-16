@@ -280,7 +280,7 @@ local top_term(terms: [int]) -> int = terms[terms.len - 1] else #outOfBounds -> 
 ///
 /// ## Returns
 /// [terms] without its last entry.
-local drop_term(terms: [int]) -> [int] = if terms.len == 0 then terms else terms.slice(0, terms.len - 1);
+local drop_term(terms: [int]) -> [int] = match terms.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Saturating power `base^exp` for $base \ge 2$ and $0 \le exp \le 64$.
 ///

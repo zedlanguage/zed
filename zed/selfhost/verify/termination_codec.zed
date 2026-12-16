@@ -356,18 +356,7 @@ local type ProofWork = #wProof(TerminationProofWitness) | #wLoops([LoopWitnessKi
 ///
 /// ## Returns
 /// Prefix array without its final element.
-local pop_proof_work(xs: [ProofWork]) -> [ProofWork] {
-  n = xs.len;
-  if n <= 1 { [] } else {
-    def_w: ProofWork = #wLoops([]);
-    loop i {
-      initial .out: [ProofWork] = [];
-      while i < n - 1;
-      item: ProofWork = xs[i] else #outOfBounds -> def_w;
-      out' = out.push(item);
-    }.out
-  }
-}
+local pop_proof_work(xs: [ProofWork]) -> [ProofWork] = match xs.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Writes a [TerminationProofWitness] onto [w] iteratively with `O(1)` call stack.
 ///

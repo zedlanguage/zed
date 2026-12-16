@@ -362,6 +362,61 @@ local verify_one_group(
   }
 };
 
+/// Verifies all non-empty contification [groups] and checks module preservation.
+local verify_contify_groups(before: ZirModule, after: ZirModule, groups: [ContifySccGroupCert]) -> #ok(
+  ContifySccAuditReport,
+)
+  | #err(ContifySccCheckError) {
+  res = loop i {
+    initial .seen: [FuncId] = [];
+    initial .sfused: [FuncId] = [];
+    initial .funcs = 0;
+    initial .chains = 0;
+    initial .sms = 0;
+    initial .err: #none | #some(ContifySccCheckError) = #none;
+    while i < groups.len && match err { #none -> true, #some(_) -> false };
+    (seen', sfused', funcs', chains', sms', err') = match groups[i] {
+      #outOfBounds -> (seen, sfused, funcs, chains, sms, #some(#certMismatch("group oob"))),
+      g -> match verify_one_group(before, after, g, seen, sfused) {
+        #err(e) -> (seen, sfused, funcs, chains, sms, #some(e)),
+        #ok(next_seen) -> match g.kind {
+          #deterministicChain -> (
+            next_seen,
+            sfused.push(g.fused_func),
+            funcs + g.members.len,
+            chains + 1,
+            sms,
+            #none,
+          ),
+          #stateMachine -> (
+            next_seen,
+            sfused.push(g.fused_func),
+            funcs + g.members.len,
+            chains,
+            sms + 1,
+            #none,
+          ),
+        },
+      },
+    };
+  };
+  match res.err {
+    #some(e) -> #err(e),
+    #none -> match verify_module_preservation(before, after, res.seen) {
+      #err(e) -> #err(e),
+      #ok -> #ok(
+        ContifySccAuditReport(
+          groups_verified: groups.len,
+          funcs_fused: res.funcs,
+          chain_cycles_verified: res.chains,
+          state_machines_verified: res.sms,
+          grade: #proved,
+        ),
+      ),
+    },
+  }
+}
+
 /// Independently verifies [cert] against `(before -> after)` using Layer-0/1 primitives.
 verify_contify_scc_cert(
   before: ZirModule,
@@ -399,56 +454,7 @@ verify_contify_scc_cert(
                   ),
                 )
               }
-            } else {
-              res = loop i {
-                initial .seen: [FuncId] = [];
-                initial .sfused: [FuncId] = [];
-                initial .funcs = 0;
-                initial .chains = 0;
-                initial .sms = 0;
-                initial .err: #none | #some(ContifySccCheckError) = #none;
-                while i < cert.groups.len && match err { #none -> true, #some(_) -> false };
-                (seen', sfused', funcs', chains', sms', err') = match cert.groups[i] {
-                  #outOfBounds -> (seen, sfused, funcs, chains, sms, #some(#certMismatch("group oob"))),
-                  g -> match verify_one_group(before, after, g, seen, sfused) {
-                    #err(e) -> (seen, sfused, funcs, chains, sms, #some(e)),
-                    #ok(next_seen) -> match g.kind {
-                      #deterministicChain -> (
-                        next_seen,
-                        sfused.push(g.fused_func),
-                        funcs + g.members.len,
-                        chains + 1,
-                        sms,
-                        #none,
-                      ),
-                      #stateMachine -> (
-                        next_seen,
-                        sfused.push(g.fused_func),
-                        funcs + g.members.len,
-                        chains,
-                        sms + 1,
-                        #none,
-                      ),
-                    },
-                  },
-                };
-              };
-              match res.err {
-                #some(e) -> #err(e),
-                #none -> match verify_module_preservation(before, after, res.seen) {
-                  #err(e) -> #err(e),
-                  #ok -> #ok(
-                    ContifySccAuditReport(
-                      groups_verified: cert.groups.len,
-                      funcs_fused: res.funcs,
-                      chain_cycles_verified: res.chains,
-                      state_machines_verified: res.sms,
-                      grade: #proved,
-                    ),
-                  ),
-                },
-              }
-            }
+            } else { verify_contify_groups(before, after, cert.groups) }
           },
         }
       },

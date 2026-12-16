@@ -144,9 +144,7 @@ val_in_domain(val: ProofVal, dom: BinderDomain) -> bool {
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_dv_step(stk: [DefValStep]) -> [DefValStep] = if stk.len <= 1 { [] } else {
-  stk.slice(0, stk.len - 1)
-};
+local pop_dv_step(stk: [DefValStep]) -> [DefValStep] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Emits one default ground value (or tuple expansion) for [d] onto `st`.
 ///

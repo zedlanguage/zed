@@ -54,7 +54,7 @@ local struct AcState { stk: [AcStep], out: [ProofExpr] }
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///
@@ -87,7 +87,7 @@ local split_expr_tail(stk: [ProofExpr], count: int) {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_ac_step(stk: [AcStep]) -> [AcStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_ac_step(stk: [AcStep]) -> [AcStep] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Expands one `#acVisit(node)` onto [rest] and [out].
 ///

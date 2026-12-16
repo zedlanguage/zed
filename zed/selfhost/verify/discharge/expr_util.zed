@@ -120,9 +120,7 @@ combine_premises_goal(premises: [ProofExpr], goal: ProofExpr) -> ProofExpr {
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_subst_task(stk: [SubstTask]) -> [SubstTask] = if stk.len <= 1 { [] } else {
-  stk.slice(0, stk.len - 1)
-};
+local pop_subst_task(stk: [SubstTask]) -> [SubstTask] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Pops the final [ProofExpr] from [stk], returning the prefix array.
 ///
@@ -131,9 +129,7 @@ local pop_subst_task(stk: [SubstTask]) -> [SubstTask] = if stk.len <= 1 { [] } e
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_expr_arr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 { [] } else {
-  stk.slice(0, stk.len - 1)
-};
+local pop_expr_arr(stk: [ProofExpr]) -> [ProofExpr] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///

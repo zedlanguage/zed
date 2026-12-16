@@ -232,7 +232,7 @@ apply_anf_bin(op: BinOp, a: AnfPoly, b: AnfPoly) -> OptAnf = match op {
 ///
 /// ## Returns
 /// Prefix slice of length `max(0, stk.len - 1)`.
-local pop_anf_step(stk: [AnfStep]) -> [AnfStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_anf_step(stk: [AnfStep]) -> [AnfStep] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Pops the top [AnfPoly] from [stk], returning the remaining prefix.
 ///

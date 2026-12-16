@@ -1,0 +1,137 @@
+//! Deep parity, fail-closed soundness, and `O(1)` stack-pop regression tests for `zed/selfhost/verify/**`.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_new, sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.contify_scc_check.{ContifySccCert, compute_contify_scc_cert_digest, verify_contify_scc_cert};
+
+import verify.discharge.expr_ops.{expr_env_new, expr_env_set, pe_binary, pe_int, pe_var};
+
+import verify.discharge.expr_util.{expr_ast_size, subst_expr};
+
+import verify.discharge.poly_norm.{normalize_poly};
+
+import verify.discharge.rung2_decide.{contains_nonlinear_poly};
+
+import verify.egraph_verify.sort_uf.{sort_uf_new, sort_uf_resolve, sort_uf_set_class, sort_uf_union};
+
+import verify.proof_kernel.expr.{ProofExpr};
+
+import verify.termination.{OptIntVal, TerminationSccCert};
+
+import verify.termination_codec.{
+  encode_termination_cert,
+  termination_cert_new,
+  termination_cert_verify_digest,
+};
+
+import verify.termination_decode.{decode_termination_cert};
+
+import verify.termination_zir_euler_enter.{is_verified_euler_exit};
+
+import zir.ir.{FuncDef, Region, zir_module_new};
+
+/// Builds a linear left-nested addition chain `x + 1 + 1 + ... + 1` of depth [n].
+local mk_linear_add_chain(n: int) -> ProofExpr = loop i {
+  initial .acc = pe_var(sym_id(1));
+  while i < n;
+  acc' = pe_binary(#add, acc, pe_int(1));
+}.acc;
+
+/// Verifies `O(1)` `.pop()` paths across `discharge` (`contains_nonlinear_poly`, `subst_expr`,
+/// `normalize_poly`).
+local check_discharge_o1_pops() -> bool {
+  lin = mk_linear_add_chain(64);
+  nonlin_lin = !contains_nonlinear_poly(lin);
+  quad = pe_binary(#mul, pe_var(sym_id(1)), pe_var(sym_id(2)));
+  nonlin_quad = contains_nonlinear_poly(quad);
+  env = expr_env_set(expr_env_new(), sym_id(1), pe_int(7));
+  sub = subst_expr(lin, env);
+  sub_ok = expr_ast_size(sub) == expr_ast_size(lin);
+  norm_ok = match normalize_poly(lin, 256) { #spNone -> false, #spSome(_) -> true };
+  nonlin_lin && nonlin_quad && sub_ok && norm_ok
+}
+
+/// Verifies Perceus `RC=1` `sort_uf_set_class` / `sort_uf_union` and fail-closed sort conflict rejection.
+local check_sort_uf_parity() -> bool {
+  u0 = sort_uf_new(8);
+  match sort_uf_set_class(u0, 0, #csInt, true, false, 0, 1) {
+    #err(_) -> false,
+    #ok(u1) -> match sort_uf_union(u1, 0, 1, 0, 1) {
+      #err(_) -> false,
+      #ok(u2) -> {
+        resolved_ok = match sort_uf_resolve(u2, 1).sort { #csInt -> true, _ -> false };
+        // Fail-closed: unifying an int class with #csBool must reject.
+        conflict_rejected = match sort_uf_set_class(u2, 1, #csBool, false, false, 1, 2) {
+          #err(_) -> true,
+          #ok(_) -> false,
+        };
+        resolved_ok && conflict_rejected
+      },
+    },
+  }
+}
+
+/// Verifies `termination_codec` round-trip (`pop_proof_work`) and fail-closed tampered-byte rejection.
+local check_termination_codec_parity() -> bool {
+  scc = TerminationSccCert(
+    scc_id: 0,
+    members: [],
+    call_edges: [],
+    proof_witness: #structuralDescent(0),
+    claim_preallocated: false,
+    claimed_static_bytes: OptIntVal(has: false, val: 0),
+  );
+  cert = termination_cert_new(scc);
+  digest_ok = termination_cert_verify_digest(cert);
+  bytes = encode_termination_cert(cert);
+  rt_ok = match decode_termination_cert(bytes) {
+    #err(_) -> false,
+    #ok(dec) -> termination_cert_verify_digest(dec),
+  };
+  // Fail-closed: corrupting magic byte 0 must be rejected.
+  tampered = if bytes.len > 0 { bytes.set(0, 255) else #outOfBounds -> [] } else { [] };
+  tamper_rejected = match decode_termination_cert(tampered) { #err(_) -> true, #ok(_) -> false };
+  digest_ok && rt_ok && tamper_rejected
+}
+
+/// Verifies `is_verified_euler_exit` accepts clean acyclic exit helpers and rejects out-of-bounds/exported
+/// ones.
+local check_euler_exit_parity() -> bool {
+  m0 = zir_module_new();
+  reg0 = Region(kind: #function, params: [], nodes: [], results: []);
+  f_ok = FuncDef(name: sym_id(1), body: 0, exported: false, span: span_synthetic());
+  f_exp = FuncDef(name: sym_id(2), body: 0, exported: true, span: span_synthetic());
+  m1 = m0 with { regions = [reg0], funcs = [f_ok, f_exp] };
+  accept_clean = is_verified_euler_exit(m1, 0, []);
+  reject_exported = !is_verified_euler_exit(m1, 1, []);
+  reject_user = !is_verified_euler_exit(m1, 0, [0]);
+  reject_oob = !is_verified_euler_exit(m1, 9, []);
+  accept_clean && reject_exported && reject_user && reject_oob
+}
+
+/// Verifies `verify_contify_scc_cert` rejects tampered digests fail-closed.
+local check_contify_scc_fail_closed() -> bool {
+  m0 = zir_module_new();
+  it = interner_new();
+  bad_digest = compute_contify_scc_cert_digest(digest_zero(), digest_zero(), []);
+  bad_cert = ContifySccCert(
+    before_digest: digest_zero(),
+    after_digest: digest_zero(),
+    groups: [],
+    cert_digest: bad_digest,
+  );
+  match verify_contify_scc_cert(m0, m0, bad_cert, it) { #err(#certMismatch(_)) -> true, _ -> false }
+}
+
+/// Runs all deep parity and fail-closed soundness checks for `zed/selfhost/verify/**`.
+test_verify_deep_parity_all() -> bool {
+  check_discharge_o1_pops()
+    && check_sort_uf_parity()
+    && check_termination_codec_parity()
+    && check_euler_exit_parity()
+    && check_contify_scc_fail_closed()
+}

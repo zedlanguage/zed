@@ -220,8 +220,8 @@ contains_nonlinear_poly(root: ProofExpr) -> bool = loop {
   initial stk: [ProofExpr] = [root];
   initial .found = false;
   while !found && stk.len > 0;
-  node = stk[stk.len - 1] else #outOfBounds -> root;
-  rest = stk.slice(0, stk.len - 1);
+  empty_stk: [ProofExpr] = [];
+  (rest, node) = stk.pop() else #empty -> (empty_stk, root);
   match node {
     #binary(b) -> {
       // A product is nonlinear when both factors mention a variable.

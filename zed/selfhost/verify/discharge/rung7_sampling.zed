@@ -150,8 +150,8 @@ local sample_deterministic_val(
     initial .out: [ProofVal] = [];
     initial .ok = true;
     while ok && stack.len > 0;
-    step: SampleStep = stack[stack.len - 1] else #outOfBounds -> def_s;
-    rest = stack.slice(0, stack.len - 1);
+    empty_stk: [SampleStep] = [];
+    (rest, step) = stack.pop() else #empty -> (empty_stk, def_s);
     match step {
       #ssBuild(n) -> {
         start = if out.len > n then out.len - n else 0;

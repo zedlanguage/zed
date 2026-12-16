@@ -382,39 +382,43 @@ verify_member_ext_callees(
     #ok -> if !callees.has {
       #ok(VerifyExtCalleesOut(euler_calls: st.euler_calls, used_bounds: false))
     } else {
-      def_s = zir_ext_call_site_default();
-      bst = loop i {
-        initial .used_b = false;
-        initial .err: #ok | #err(TerminationVerifyError) = #ok;
-        while i < f.ext_calls.len && match err { #ok -> true, _ -> false };
-        site = f.ext_calls[i] else #outOfBounds -> def_s;
-        oname = ext_name_lookup(st.ext_names, site.callee);
-        if oname.has {
-          reqs = verified_callee_ctx_lookup_bounds_scoped(
-            callees.val,
-            site.callee,
-            oname.val,
-            {
-              ns_c = name_slot_lookup(by_name, oname.val);
-              oname.has && ns_c.has && match ns_c.val { #nsUnique(_, _) -> true, _ -> false }
-            },
-          );
-          chk = check_ext_call_bounds(u, site, reqs, bounds);
-          if !chk.satisfied {
-            err' = #err(
-              #zirBindingMismatch("external call argument does not satisfy callee's proved parameter bounds"),
-            );
-          } else if chk.used_caller_bounds {
-            used_b' = true;
-          };
-        };
-      };
-      match bst.err {
-        #err(e) -> #err(e),
-        #ok -> #ok(VerifyExtCalleesOut(euler_calls: st.euler_calls, used_bounds: bst.used_b)),
-      }
+      check_ext_call_sites(by_name, u, f.ext_calls, st.ext_names, st.euler_calls, bounds, callees.val)
     },
   }
+}
+
+/// Checks parameter bounds on all external call sites [ext_calls] of member [u].
+local check_ext_call_sites(
+  by_name: [NameSlotEntry],
+  u: int,
+  ext_calls: [ZirExtCallSite],
+  ext_names: [ExtFidName],
+  euler_calls: int,
+  bounds: ResolvedSccBounds,
+  ctx: VerifiedCalleeContext,
+) -> VerifyExtCalleesRes {
+  def_s = zir_ext_call_site_default();
+  bst = loop i {
+    initial .used_b = false;
+    initial .err: #ok | #err(TerminationVerifyError) = #ok;
+    while i < ext_calls.len && match err { #ok -> true, _ -> false };
+    site = ext_calls[i] else #outOfBounds -> def_s;
+    oname = ext_name_lookup(ext_names, site.callee);
+    if oname.has {
+      ns_c = name_slot_lookup(by_name, oname.val);
+      is_uniq = ns_c.has && match ns_c.val { #nsUnique(_, _) -> true, _ -> false };
+      reqs = verified_callee_ctx_lookup_bounds_scoped(ctx, site.callee, oname.val, is_uniq);
+      chk = check_ext_call_bounds(u, site, reqs, bounds);
+      if !chk.satisfied {
+        err' = #err(
+          #zirBindingMismatch("external call argument does not satisfy callee's proved parameter bounds"),
+        );
+      } else if chk.used_caller_bounds {
+        used_b' = true;
+      };
+    };
+  };
+  match bst.err { #err(e) -> #err(e), #ok -> #ok(VerifyExtCalleesOut(euler_calls:, used_bounds: bst.used_b)) }
 }
 
 /// Inserts or merges a lower/upper bound for [param] into sorted [reqs] ascending by `param`.

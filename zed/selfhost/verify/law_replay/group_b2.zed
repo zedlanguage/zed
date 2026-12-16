@@ -163,7 +163,9 @@ local emit_replacement(
   src = args[0] else #outOfBounds -> -1;
   mapper = args[2] else #outOfBounds -> -1;
   step = inputs[2] else #outOfBounds -> -1;
-  closure = emit_fused_step_lambda(st, site, mapper, step, node_span(st.module, r));
+  r_span = node_span(st.module, r);
+  out_fact = fact_at(st.module, out);
+  closure = emit_fused_step_lambda(st, site, mapper, step, r_span);
   // Clear only the five-bit fast-operation field. The fused closure computes the value operation.
   raw = bitAnd(flags, SCAN_CLEAR_FAST_OP_MASK);
   f = replay_batch_emit_const(closure.batch, closure.module, site, #int(raw), edge_fact_typed(#int));
@@ -172,7 +174,7 @@ local emit_replacement(
     #outOfBounds -> operands,
     init -> operands.push(replay_batch_resolve(f.batch, init)),
   };
-  e = replay_batch_emit_prim(f.batch, f.module, site, #prefixScan, extended, fact_at(st.module, out));
+  e = replay_batch_emit_prim(f.batch, f.module, site, #prefixScan, extended, out_fact);
   dead = replay_batch_mark_dead(replay_batch_substitute(e.batch, out, e.vid), nid);
   scan_src = inputs[0] else #outOfBounds -> -1;
   // Retain the old reindex when another consumer still needs its output.

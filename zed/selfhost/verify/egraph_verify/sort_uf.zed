@@ -185,7 +185,8 @@ sort_uf_set_class(
   u1 = fr.suf;
   n2 = get_bool(u1.must_be_numeric, r, false) || num;
   f2 = get_bool(u1.must_be_float, r, false) || flt;
-  sort_uf_apply_root(u1, r, unify_sorts(get_sort(u1.sort, r), req), n2, f2, lhs, rhs)
+  merged = unify_sorts(get_sort(u1.sort, r), req);
+  sort_uf_apply_root(u1, r, merged, n2, f2, lhs, rhs)
 }
 
 /// Constrains slot [x] to exact sort [req].

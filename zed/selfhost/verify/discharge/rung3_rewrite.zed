@@ -87,7 +87,7 @@ local struct MatchState { stk: [PatPair], env: ExprEnv, ok: bool }
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///
@@ -217,7 +217,7 @@ match_pattern(pat: ProofExpr, target: ProofExpr, binders: [SymId]) -> OptExprEnv
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_rw_step(stk: [RwStep]) -> [RwStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_rw_step(stk: [RwStep]) -> [RwStep] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Attempts all [rules] at [node], returning `#peSome(next)` on the first effective rewrite.
 ///

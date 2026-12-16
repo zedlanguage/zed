@@ -48,7 +48,7 @@ local struct NormState { stk: [PolyStep], vals: [SparsePoly], ok: bool }
 ///
 /// ## Returns
 /// Remaining stack prefix.
-local pop_poly_step(stk: [PolyStep]) -> [PolyStep] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_poly_step(stk: [PolyStep]) -> [PolyStep] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Pops the top [SparsePoly] from [stk], returning the prefix array.
 ///

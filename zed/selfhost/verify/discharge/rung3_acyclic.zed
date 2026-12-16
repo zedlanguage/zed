@@ -96,7 +96,7 @@ local head_of(expr: ProofExpr) -> int = match expr {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Pushes child subexpressions of [node] onto traversal stack [rest].
 ///
@@ -130,8 +130,9 @@ local push_children(node: ProofExpr, rest: [ProofExpr]) -> [ProofExpr] = match n
 local type VarMultFrame = #vmEnter(ProofExpr) | #vmShadow(int) | #vmUnshadow(int);
 
 /// Pops the top [VarMultFrame] from [stk] in `O(1)` amortized time.
-local pop_vm_frame(stk: [VarMultFrame]) -> [VarMultFrame] = if stk.len <= 1 { [] } else {
-  stk.slice(0, stk.len - 1)
+local pop_vm_frame(stk: [VarMultFrame]) -> [VarMultFrame] = match stk.pop() {
+  #empty -> [],
+  (rest, _) -> rest,
 };
 
 /// Pushes child subexpressions and `let`-shadow delimiters of [node] onto [rest].

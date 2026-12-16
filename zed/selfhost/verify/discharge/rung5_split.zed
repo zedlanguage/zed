@@ -66,7 +66,7 @@ local struct SplitState {
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else stk.slice(0, stk.len - 1);
+local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Pops the final [SplitStep] from [stk], returning the prefix slice.
 ///
@@ -75,9 +75,7 @@ local pop_expr(stk: [ProofExpr]) -> [ProofExpr] = if stk.len <= 1 then [] else s
 ///
 /// ## Returns
 /// Remaining prefix slice.
-local pop_split_step(stk: [SplitStep]) -> [SplitStep] = if stk.len <= 1 { [] } else {
-  stk.slice(0, stk.len - 1)
-};
+local pop_split_step(stk: [SplitStep]) -> [SplitStep] = match stk.pop() { #empty -> [], (rest, _) -> rest };
 
 /// Splits the trailing [count] expressions off [stk] into `.prefix` and `.tail`.
 ///
