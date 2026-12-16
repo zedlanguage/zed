@@ -203,6 +203,7 @@ local is_total_scalar_prim(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
+/// Returns `true` iff collection/string primitive [op] is total and trap-free.
 local is_total_coll_prim(op: PrimOp) -> bool = match op {
   #mapMake -> true,
   #mapSet -> true,
@@ -240,6 +241,7 @@ local is_total_coll_prim(op: PrimOp) -> bool = match op {
   _ -> false,
 };
 
+/// Returns `true` iff scalar or collection primitive [op] is total and trap-free.
 local is_total_prim(op: PrimOp) -> bool = is_total_scalar_prim(op) || is_total_coll_prim(op);
 
 /// Returns `true` iff [kind] may trap or emit a failure atom when speculated.

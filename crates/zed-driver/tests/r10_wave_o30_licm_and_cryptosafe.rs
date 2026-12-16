@@ -4,6 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+#[expect(dead_code, reason = "shared test helper module")]
+#[path = "r8_selfhost_port_opt/helpers.rs"]
+mod opt_helpers;
+
 use std::error::Error;
 
 use zed_driver::{
@@ -378,5 +382,18 @@ fn wave_o30_fix_fusion_skips_cryptosafe_fuses_public_and_compacts_6_tables() -> 
     assert_eq!(out.module.cpu_tiers, m.cpu_tiers);
     assert_eq!(out.module.tier_variants, m.tier_variants);
     assert_eq!(out.module.ddg_ranks.len(), m.ddg_ranks.len());
+    Ok(())
+}
+
+#[test]
+fn selfhost_hoist_check_runtime_parity() -> TestRes {
+    let glue = r#"
+import verify.hoist_check.{hoist_cert_hash_tag};
+main() -> int = hoist_cert_hash_tag().byteLen;
+"#;
+    assert_eq!(
+        opt_helpers::run_staged_jit("hoist_check_selfhost", glue)?,
+        "23"
+    );
     Ok(())
 }
