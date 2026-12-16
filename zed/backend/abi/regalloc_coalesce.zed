@@ -116,9 +116,13 @@ local propagate_hints(prog: RaProgram, hints: RaMoveHints) -> ([int], [int]) {
     while i < m;
     d = gi(hints.copy_dst, i, NO_REG);
     s = gi(hints.copy_src, i, NO_REG);
-    if d >= 0 && d < n && s >= 0 && s < n && gi(ps, d, NO_REG) < 0 {
-      if gi(prog.is_vec, d, 0) == gi(prog.is_vec, s, 0) {
-        ps' = si(ps, d, s);
+    if d >= 0 && d < n && s >= 0 && s < n && d != s && gi(prog.is_vec, d, 0) == gi(prog.is_vec, s, 0) {
+      sd = gi(prog.start_pos, d, 0);
+      ss = gi(prog.start_pos, s, 0);
+      earlier = if ss <= sd then s else d;
+      later = if ss <= sd then d else s;
+      if gi(ps, later, NO_REG) < 0 {
+        ps' = si(ps, later, earlier);
       };
     };
   }.ps;

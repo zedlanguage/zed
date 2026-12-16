@@ -71,16 +71,34 @@ wavefront_dispatch_policy_for_target(
 wavefront_policy_allows_parallel(policy: WavefrontDispatchPolicy) -> bool = !policy.no_threads
   && scheduler_allows_cpu_threads(target_profile(policy.target).scheduler);
 
+/// Sequence element representation consumed by compiled 2D tiled wavefront kernels.
+///
+/// ## Variants
+/// - [#bytesU8]: Packed `u8` byte sequences (`1` byte per element).
+/// - [#denseI64]: Dense unboxed `FlatI64` sequences (`8` bytes per element).
+type WavefrontElemKind = #bytesU8 | #denseI64;
+
+/// Returns the byte stride for [kind] (`1` for `#bytesU8`, `8` for `#denseI64`).
+///
+/// ## Params
+/// - [kind]: Element representation kind.
+///
+/// ## Returns
+/// Element byte size (`1` or `8`).
+wavefront_elem_byte_size(kind: WavefrontElemKind) -> int = match kind { #bytesU8 -> 1, #denseI64 -> 8 };
+
 /// Explicit reason why a 2D wavefront fell back to inline serial ring-2 execution.
 ///
 /// ## Variants
 /// - [#targetNoThreads]: Target lacks host CPU thread pool (`Wasm`, `MCU`, `HDL`, `GPU`).
 /// - [#noThreadsFlag]: Explicit `--no-threads` flag disabled parallelism.
+/// - [#cryptosafeBarrier]: Function is marked `@cryptosafe`, forbidding parallel thread-pool dispatch.
 /// - [#nonUnitAntiDiagNormal]: Normal is not certified 2D `(1, 1)` with `min_wave_step >= 1`.
 /// - [#subQuantumDomain]: Grid cells `m * n < min_work_quantum`.
 /// - [#invalidTileSpec]: Tile row or column dimension was `<= 0`.
 type SerialFallbackReason = #targetNoThreads
   | #noThreadsFlag
+  | #cryptosafeBarrier
   | #nonUnitAntiDiagNormal
   | #subQuantumDomain
   | #invalidTileSpec;
@@ -123,6 +141,29 @@ decide_wavefront_2d_dispatch(
       #inlineSerialRing2(#subQuantumDomain)
     } else { #parallelTiledAntiDiag(policy.tile_r, policy.tile_c) },
   }
+};
+
+/// Decides tiled parallel vs inline serial dispatch while enforcing `@cryptosafe` isolation.
+///
+/// ## Params
+/// - [normal]: Certified hyperplane normal vector.
+/// - [min_wave_step]: Minimum positive step `n . d_k`.
+/// - [m]: Grid rows.
+/// - [n]: Grid columns.
+/// - [policy]: Target and threading policy.
+/// - [cryptosafe]: Whether `@cryptosafe` isolation forbids parallel threads.
+///
+/// ## Returns
+/// Canonical [WavefrontDispatchDecision].
+decide_wavefront_2d_dispatch_guarded(
+  normal: [int],
+  min_wave_step: int,
+  m: int,
+  n: int,
+  policy: WavefrontDispatchPolicy,
+  cryptosafe: bool,
+) -> WavefrontDispatchDecision = if cryptosafe { #inlineSerialRing2(#cryptosafeBarrier) } else {
+  decide_wavefront_2d_dispatch(normal, min_wave_step, m, n, policy)
 };
 
 /// Decides tiled parallel vs inline serial dispatch for a 2D [SkewSchedule2D].
@@ -324,3 +365,20 @@ wavefront_tile_region_is_interior(r0: int, c0: int) -> bool = match classify_til
   #interior -> true,
   #border -> false,
 };
+
+/// Returns `true` iff [plan] emits parallel dispatch under `@cryptosafe` guard [cryptosafe].
+///
+/// ## Params
+/// - [plan]: Lowering plan descriptor.
+/// - [cryptosafe]: Whether `@cryptosafe` isolation is active.
+///
+/// ## Returns
+/// `true` when multi-core tiled dispatch is permitted and above the work quantum.
+wavefront_plan_should_emit_parallel_guarded(plan: WavefrontTiled2DPlan, cryptosafe: bool) -> bool {
+  m = if plan.static_m >= 0 then plan.static_m else plan.policy.min_work_quantum;
+  n = if plan.static_n >= 0 then plan.static_n else plan.policy.min_work_quantum;
+  match decide_wavefront_2d_dispatch_guarded(plan.normal, plan.min_wave_step, m, n, plan.policy, cryptosafe) {
+    #parallelTiledAntiDiag(_, _) -> true,
+    #inlineSerialRing2(_) -> false,
+  }
+}
