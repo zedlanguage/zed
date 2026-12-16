@@ -6,7 +6,7 @@
 
 import bytes_util.{gi};
 
-import inst.{CC_E, CC_NE};
+import inst.{CC_E, CC_LE, CC_NE};
 
 import intern.interner.{interner_resolve_or_empty};
 
@@ -37,6 +37,7 @@ import stage1_driver.lower_pat.{
   bind_pat_vars_deep,
   check_match_exhaustive,
   emit_euc_div,
+  emit_euc_mod,
   strip_all_atoms_from_type,
   strip_atom_from_type,
 };
@@ -279,7 +280,11 @@ local step_else_fb_done(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine | Com
         step_else_arm_start(ro, m with { st = st_next, vals = vs }, ef_nxt)
       } else {
         (st_ok0, ok_lv) = if ef.is_div_case {
-          (bd, q) = emit_euc_div(st_next.b, ef.div_lhs, ef.div_rhs);
+          (bd, q) = if ef.is_mod_case then emit_euc_mod(st_next.b, ef.div_lhs, ef.div_rhs) else emit_euc_div(
+            st_next.b,
+            ef.div_lhs,
+            ef.div_rhs,
+          );
           (st_next with { b = bd }, #val(q, #int))
         } else {
           match ef.cur_scrut {
@@ -317,25 +322,26 @@ local step_else_fb_done(ro: LowerRo, m: Machine, ef: ElseFrame) -> Machine | Com
 
 /// Steps `#elseDivRhs`, `#elseDivDone`, `#elseEval`, and `#elseFbDone` frames.
 local step_else_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-  #elseDivRhs(rhs_e, fb_e, in_tail) -> match pop_val(m) {
+  #elseDivRhs(rhs_e, fb_e, is_mod, in_tail) -> match pop_val(m) {
     #err(e) -> #err(e),
     (vs, lv) -> match expect_int_vreg(lv, "div lhs") {
       #err(e) -> #err(e),
       vl -> m with {
         vals = vs,
-        frames = m.frames.push(#elseDivDone(vl, fb_e, in_tail)).push(#eval(rhs_e, false)),
+        frames = m.frames.push(#elseDivDone(vl, fb_e, is_mod, in_tail)).push(#eval(rhs_e, false)),
       },
     },
   },
-  #elseDivDone(vl, fb_e, in_tail) -> match pop_val(m) {
+  #elseDivDone(vl, fb_e, is_mod, in_tail) -> match pop_val(m) {
     #err(e) -> #err(e),
     (vs, rv) -> match expect_int_vreg(rv, "div rhs") {
       #err(e) -> #err(e),
       vr -> {
         (b0, z) = irb_const_i64(m.st.b, 0);
-        (b1, is_z) = irb_emit(b0, IR_CMP, TY_I64, vr, z, CC_E, 0, 0);
+        cc_bad = if is_mod then CC_LE else CC_E;
+        (b1, is_bad) = irb_emit(b0, IR_CMP, TY_I64, vr, z, cc_bad, 0, 0);
         fb_blk = b1.block_start.len;
-        (b2, br_idx) = irb_emit_br_placeholder(b1, is_z, fb_blk);
+        (b2, br_idx) = irb_emit_br_placeholder(b1, is_bad, fb_blk);
         (b3, _fb) = irb_open_block(b2);
         ef = ElseFrame(
           arms: [],
@@ -350,6 +356,7 @@ local step_else_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | 
           arm_primeds: [],
           all_written: m.st.primed_written,
           is_div_case: true,
+          is_mod_case: is_mod,
           div_lhs: vl,
           div_rhs: vr,
           in_tail:,
@@ -379,6 +386,7 @@ local step_else_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | 
           arm_primeds: [],
           all_written: m.st.primed_written,
           is_div_case: false,
+          is_mod_case: false,
           div_lhs: 0,
           div_rhs: 1,
           in_tail:,

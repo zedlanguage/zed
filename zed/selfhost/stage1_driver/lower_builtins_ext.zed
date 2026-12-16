@@ -1,7 +1,7 @@
 //! Extended full-surface builtin calls, `#any`-receiver method/field dispatch, and prelude/AD/PMU/codec
 //! lowering helpers (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
 
-import ir.{IR_AND, IR_OR, IR_SHL, IR_SHR, IR_XOR, TY_I64};
+import ir.{IR_AND, IR_OR, IR_SAR, IR_SHL, IR_SHR, IR_XOR, TY_I64};
 
 import intern.interner.{interner_resolve_or_empty};
 
@@ -418,7 +418,8 @@ emit_pure_bitwise(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerV
     match (avs[0] else #outOfBounds -> #void, avs[1] else #outOfBounds -> #void) {
       (#val(v0, _), #val(v1, _)) -> {
         op = if cname == "bitAnd" then IR_AND else if cname == "bitOr" then IR_OR else if cname
-          == "bitXor" then IR_XOR else if cname == "shl" then IR_SHL else IR_SHR;
+          == "bitXor" then IR_XOR else if cname == "shl" then IR_SHL else if cname
+          == "shr" then IR_SAR else IR_SHR;
         (b1, out) = irb_emit(em.b, op, TY_I64, v0, v1, 0, 0, 0);
         (Emit(b: b1, exts: em.exts), #val(out, #int))
       },

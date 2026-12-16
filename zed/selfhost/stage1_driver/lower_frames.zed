@@ -265,6 +265,7 @@ struct ElseFrame {
   arm_primeds: [Map(Utf8String, LowerVal)],
   all_written: Set(Utf8String),
   is_div_case: bool,
+  is_mod_case: bool,
   div_lhs: int,
   div_rhs: int,
   in_tail: bool,
@@ -420,8 +421,8 @@ type LowerFrame = #eval(ExprId, bool)
   | #matchGuard(MatchFrame, PatId, ExprId)
   | #matchArmDone(MatchFrame)
   | #elseEval([ElseArm], bool)
-  | #elseDivRhs(ExprId, ExprId, bool)
-  | #elseDivDone(int, ExprId, bool)
+  | #elseDivRhs(ExprId, ExprId, bool, bool)
+  | #elseDivDone(int, ExprId, bool, bool)
   | #elseFbDone(ElseFrame)
   | #blockStep(BlockStepFrame)
   | #afterBind(AfterBindFrame)

@@ -118,7 +118,7 @@ step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine
   _ -> err_lower("loop body must be a block"),
 };
 
-/// Schedules `#else` lowering, intercepting `a div b else #divByZero -> fb` before `IR_DIV` traps.
+/// Schedules `#else` lowering, intercepting `a div b` / `a mod b` `else #divByZero -> fb` before trapping.
 step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine {
   is_div_zero = ee.arms.len == 1
     && match ee.arms[0] {
@@ -127,6 +127,7 @@ step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine 
         #none -> false,
         pid -> match arena_pat(ro.arena, pid) {
           #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name) == "divByZero",
+          #wild -> true,
           _ -> false,
         },
       },
@@ -134,9 +135,15 @@ step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine 
   if is_div_zero {
     fb_e = match ee.arms[0] { #outOfBounds -> -1, a0 -> a0.body };
     match arena_expr(ro.arena, ee.expr) {
-      #binary(bin) -> if match bin.op { #intDiv -> true, _ -> false } {
-        m with { frames = m.frames.push(#elseDivRhs(bin.rhs, fb_e, in_tail)).push(#eval(bin.lhs, false)) }
-      } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } },
+      #binary(bin) -> match bin.op {
+        #intDiv -> m with {
+          frames = m.frames.push(#elseDivRhs(bin.rhs, fb_e, false, in_tail)).push(#eval(bin.lhs, false)),
+        },
+        #mod -> m with {
+          frames = m.frames.push(#elseDivRhs(bin.rhs, fb_e, true, in_tail)).push(#eval(bin.lhs, false)),
+        },
+        _ -> m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) },
+      },
       _ -> m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) },
     }
   } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } }
