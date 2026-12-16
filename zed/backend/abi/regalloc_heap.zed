@@ -13,6 +13,8 @@ import util.{align_up, fill_i, gi, si};
 
 local PAR_COPY_MISSING_VAL = -999999;
 
+local PAR_COPY_OOB_SENTINEL = -2;
+
 // --- 1. `O(log N)` Single-Array `RC=1` Binary Min-Heap ---
 
 /// Sifts element at [start] downward within `[0..nlen)` of uniquely owned [data] in `O(log N)` (`RC=1`).
@@ -99,6 +101,27 @@ range_hits_sorted(positions: [int], start_p: int, end_p: int) -> bool {
       };
     }.l;
     lo < positions.len && gi(positions, lo, end_p + 1) <= end_p
+  }
+}
+
+/// Returns the earliest sorted position strictly inside `(start_p, end_p)`, or [NO_REG] (`O(log C)`).
+first_call_in_range(positions: [int], start_p: int, end_p: int) -> int {
+  if positions.len == 0 || end_p <= start_p + 1 { NO_REG } else {
+    lo = loop {
+      initial .l = 0;
+      initial r = positions.len;
+      while l < r;
+      mid = shr(l + r, 1);
+      if gi(positions, mid, NO_REG) <= start_p {
+        l' = mid + 1;
+      } else {
+        r' = mid;
+      };
+    }.l;
+    if lo < positions.len {
+      p = gi(positions, lo, end_p);
+      if p > start_p && p < end_p then p else NO_REG
+    } else { NO_REG }
   }
 }
 
@@ -371,7 +394,7 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
     while i < dsts.len && ok;
     d = gi(dsts, i, NO_REG);
     s = gi(srcs, i, NO_REG);
-    if gi(after, d, NO_REG) != gi(init_vals, s, -2) {
+    if gi(after, d, NO_REG) != gi(init_vals, s, PAR_COPY_OOB_SENTINEL) {
       ok' = false;
     };
   }.ok;
@@ -381,7 +404,7 @@ verify_par_copy_semantics(dsts: [int], srcs: [int], plan: ParCopyPlan, init_vals
     if gi(is_dst, loc, 0) == 0
       && loc != plan.scratch_reg
       && loc != plan.scratch_mem_reg
-      && gi(after, loc, NO_REG) != gi(init_vals, loc, -2) {
+      && gi(after, loc, NO_REG) != gi(init_vals, loc, PAR_COPY_OOB_SENTINEL) {
       ok' = false;
     };
   }.ok
