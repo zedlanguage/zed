@@ -1,6 +1,8 @@
 //! Standalone AOT/JIT `AotCliSpec`, grant-table decoder, `MainArgs` marshaling, and exit protocol.
 //!
 //! Mirrors: crates/zed-codegen/src/rt_cli.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_cli_pure.rs
 
 import codegen.rt_atoms.{rt_record_make, user_atom_id_of};
 
