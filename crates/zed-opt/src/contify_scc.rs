@@ -100,57 +100,74 @@ pub fn contify_scc_module(
     cfg: &ContifySccConfig,
 ) -> Result<ContifySccResult, ContifySccError> {
     validate_module(module)?;
-    let before_digest = alpha_hash_module(module, interner)?;
-    let plans = analyze_contify_sccs(module, cfg);
-
-    if plans.is_empty() {
-        let cert_digest = compute_contify_scc_cert_digest(before_digest, before_digest, &[]);
-        return Ok(ContifySccResult {
-            module: module.clone(),
-            stats: ContifySccStats::default(),
-            cert: ContifySccCert {
-                before_digest,
-                after_digest: before_digest,
-                groups: Vec::new(),
-                cert_digest,
-            },
-        });
-    }
-
-    let (out_mod, groups) = lower_contify_sccs(module, &plans)?;
-    validate_module(&out_mod)?;
-    let after_digest = alpha_hash_module(&out_mod, interner)?;
-    let cert_digest = compute_contify_scc_cert_digest(before_digest, after_digest, &groups);
-    let cert = ContifySccCert {
-        before_digest,
-        after_digest,
-        groups,
-        cert_digest,
-    };
-
-    if cfg.verify_after {
-        verify_contify_scc_cert(module, &out_mod, &cert, interner)?;
-    }
-
-    let mut stats = ContifySccStats {
-        sccs_contified: cert.groups.len(),
-        funcs_fused: 0,
-        chain_cycles_fused: 0,
-        state_machines_fused: 0,
-    };
-    for g in &cert.groups {
-        stats.funcs_fused += g.members.len();
-        match g.kind {
-            ContifySccKind::DeterministicChain => stats.chain_cycles_fused += 1,
-            ContifySccKind::StateMachine => stats.state_machines_fused += 1,
-        }
-    }
-
-    Ok(ContifySccResult {
-        module: out_mod,
-        stats,
-        cert,
-    })
+    alpha_hash_module(module, interner)
+        .map_err(ContifySccError::from)
+        .and_then(|before_digest| {
+            let plans = analyze_contify_sccs(module, cfg);
+            if plans.is_empty() {
+                let cert_digest =
+                    compute_contify_scc_cert_digest(before_digest, before_digest, &[]);
+                return Ok(ContifySccResult {
+                    module: module.clone(),
+                    stats: ContifySccStats::default(),
+                    cert: ContifySccCert {
+                        before_digest,
+                        after_digest: before_digest,
+                        groups: Vec::new(),
+                        cert_digest,
+                    },
+                });
+            }
+            lower_contify_sccs(module, &plans)
+                .and_then(|(out_mod, groups)| {
+                    validate_module(&out_mod)
+                        .and_then(|()| alpha_hash_module(&out_mod, interner))
+                        .map(|after_digest| {
+                            let cert_digest = compute_contify_scc_cert_digest(
+                                before_digest,
+                                after_digest,
+                                &groups,
+                            );
+                            let cert = ContifySccCert {
+                                before_digest,
+                                after_digest,
+                                groups,
+                                cert_digest,
+                            };
+                            (out_mod, cert)
+                        })
+                })
+                .map_err(ContifySccError::from)
+                .and_then(|(out_mod, cert)| {
+                    if cfg.verify_after {
+                        verify_contify_scc_cert(module, &out_mod, &cert, interner)
+                            .map_err(ContifySccError::from)
+                            .map(|_| (out_mod, cert))
+                    } else {
+                        Ok((out_mod, cert))
+                    }
+                })
+                .map(|(out_mod, cert)| {
+                    let mut stats = ContifySccStats {
+                        sccs_contified: cert.groups.len(),
+                        funcs_fused: 0,
+                        chain_cycles_fused: 0,
+                        state_machines_fused: 0,
+                    };
+                    for g in &cert.groups {
+                        stats.funcs_fused += g.members.len();
+                        match g.kind {
+                            ContifySccKind::DeterministicChain => stats.chain_cycles_fused += 1,
+                            ContifySccKind::StateMachine => stats.state_machines_fused += 1,
+                        }
+                    }
+                    ContifySccResult {
+                        module: out_mod,
+                        stats,
+                        cert,
+                    }
+                })
+        })
 }
 
 #[cfg(test)]
