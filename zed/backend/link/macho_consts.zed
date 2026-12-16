@@ -90,6 +90,9 @@ LC_SEGMENT_64 = 0x19;
 /// 64-bit module initialization routine load command (`LC_ROUTINES_64`).
 LC_ROUTINES_64 = 0x1A;
 
+/// Byte size of `routines_command_64`.
+LC_ROUTINES_64_SIZE = 72;
+
 /// UUID load command (`LC_UUID`).
 LC_UUID = 0x1B;
 

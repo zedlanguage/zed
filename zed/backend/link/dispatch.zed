@@ -53,6 +53,7 @@ import unit_image.{
   ui_add_root,
   ui_add_unwind,
   ui_set_entry,
+  ui_validate,
   unit_image_new,
 };
 
@@ -99,8 +100,13 @@ link_for_target_icf(target: TargetTriple, img: UnitImage, addr_taken: [int], ide
   IcfResult,
 )
   | #linkError {
-  icf = ui_safe_icf(img, addr_taken);
-  match link_for_target(target, icf.image, ident) { #linkError -> #linkError, bytes -> (bytes, icf) }
+  match ui_validate(img) {
+    #invalidImage -> #linkError,
+    #ok -> {
+      icf = ui_safe_icf(img, addr_taken);
+      match link_for_target(target, icf.image, ident) { #linkError -> #linkError, bytes -> (bytes, icf) }
+    },
+  }
 }
 
 /// Returns the canonical demonstration `UnitImage` for [target].

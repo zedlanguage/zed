@@ -276,12 +276,21 @@
     else local.get $hi local.get $lo i64.sub end
   end)
 (func $range_len (param $r i64) (result i64)
-  (local $fl i64)
+  (local $lo i64) (local $hi i64) (local $fl i64) (local $d i64)
   local.get $r i32.const 2 call $slot i64.load call $integer local.tee $fl
   i64.const 2 i64.eq if global.get $bounds return end
-  local.get $r i32.const 0 call $slot i64.load call $integer
-  local.get $r i32.const 1 call $slot i64.load call $integer
-  local.get $fl call $range_span call $int)
+  local.get $r i32.const 0 call $slot i64.load call $integer local.set $lo
+  local.get $r i32.const 1 call $slot i64.load call $integer local.set $hi
+  local.get $fl i64.const 1 i64.eq if
+    local.get $hi local.get $lo i64.lt_s if i64.const 0 call $int return end
+    local.get $hi local.get $lo i64.sub local.tee $d
+    i64.const 9223372036854775807 i64.ge_u if global.get $bounds return end
+    local.get $d i64.const 1 i64.add call $int return
+  end
+  local.get $hi local.get $lo i64.le_s if i64.const 0 call $int return end
+  local.get $hi local.get $lo i64.sub local.tee $d
+  i64.const 0 i64.lt_s if global.get $bounds return end
+  local.get $d call $int)
 (func $range_get (param $r i64) (param $idx i64) (result i64)
   (local $lo i64) (local $hi i64) (local $fl i64)
   local.get $idx i64.const 0 i64.lt_s if global.get $bounds return end
@@ -289,8 +298,15 @@
   local.get $r i32.const 1 call $slot i64.load call $integer local.set $hi
   local.get $r i32.const 2 call $slot i64.load call $integer local.tee $fl
   i64.const 2 i64.ne if
-    local.get $idx local.get $lo local.get $hi local.get $fl call $range_span i64.ge_s
-    if global.get $bounds return end
+    local.get $fl i64.const 1 i64.eq if
+      local.get $hi local.get $lo i64.lt_s
+      local.get $idx local.get $hi local.get $lo i64.sub i64.gt_u i32.or
+      if global.get $bounds return end
+    else
+      local.get $hi local.get $lo i64.le_s
+      local.get $idx local.get $hi local.get $lo i64.sub i64.ge_u i32.or
+      if global.get $bounds return end
+    end
   end
   local.get $lo local.get $idx call $add call $int)
 (func $range_contains (param $r i64) (param $v i64) (result i64)
@@ -313,8 +329,25 @@
   local.get $r i32.const 1 call $slot i64.load call $integer local.set $rhi
   local.get $r i32.const 2 call $slot i64.load call $integer local.tee $fl
   i64.const 2 i64.ne if
-    local.get $rlo local.get $rhi local.get $fl call $range_span local.set $len
-    local.get $lo local.get $len i64.gt_s if local.get $len local.set $lo end
-    local.get $hi local.get $len i64.gt_s if local.get $len local.set $hi end
+    local.get $fl i64.const 1 i64.eq if
+      local.get $rhi local.get $rlo i64.lt_s if
+        i64.const 0 local.set $lo i64.const 0 local.set $hi
+      else
+        local.get $rhi local.get $rlo i64.sub local.tee $len
+        i64.const 9223372036854775807 i64.lt_u if
+          local.get $len i64.const 1 i64.add local.set $len
+          local.get $lo local.get $len i64.gt_u if local.get $len local.set $lo end
+          local.get $hi local.get $len i64.gt_u if local.get $len local.set $hi end
+        end
+      end
+    else
+      local.get $rhi local.get $rlo i64.le_s if
+        i64.const 0 local.set $lo i64.const 0 local.set $hi
+      else
+        local.get $rhi local.get $rlo i64.sub local.set $len
+        local.get $lo local.get $len i64.gt_u if local.get $len local.set $lo end
+        local.get $hi local.get $len i64.gt_u if local.get $len local.set $hi end
+      end
+    end
   end
   local.get $rlo local.get $lo call $add local.get $rlo local.get $hi call $add i64.const 0 call $range_make)

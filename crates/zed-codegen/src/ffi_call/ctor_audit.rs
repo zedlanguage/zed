@@ -362,7 +362,7 @@ fn scan_elf64(
     let e_shentsize = u16_at(bytes, 58, le) as usize;
     let e_shnum = u16_at(bytes, 60, le) as usize;
     let e_shstrndx = u16_at(bytes, 62, le) as usize;
-    let mut scanned_dyn = false;
+    let mut scanned_dyn: Vec<(usize, usize)> = Vec::new();
     if e_shoff != 0 && e_shnum > 0 {
         if e_shentsize < 64 {
             return Err(FfiCallError::StaticCtorAuditError(
@@ -396,12 +396,13 @@ fn scan_elf64(
                 });
             }
             if sh_type == 6 && sh_size > 0 {
-                scan_elf64_dynamic(bytes, sh_offset, sh_size as usize, le, member, out)?;
-                scanned_dyn = true;
+                let sz = sh_size as usize;
+                scan_elf64_dynamic(bytes, sh_offset, sz, le, member, out)?;
+                scanned_dyn.push((sh_offset, sz));
             }
         }
     }
-    if !scanned_dyn && e_phoff != 0 && e_phnum > 0 && e_phentsize >= 56 {
+    if e_phoff != 0 && e_phnum > 0 && e_phentsize >= 56 {
         for idx in 0..e_phnum {
             let ph = slice_at(
                 bytes,
@@ -412,7 +413,9 @@ fn scan_elf64(
             if u32_at(ph, 0, le) == 2 {
                 let p_off = u64_at(ph, 8, le) as usize;
                 let p_filesz = u64_at(ph, 32, le) as usize;
-                scan_elf64_dynamic(bytes, p_off, p_filesz, le, member, out)?;
+                if !scanned_dyn.contains(&(p_off, p_filesz)) {
+                    scan_elf64_dynamic(bytes, p_off, p_filesz, le, member, out)?;
+                }
             }
         }
     }

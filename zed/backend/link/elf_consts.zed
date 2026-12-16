@@ -48,8 +48,17 @@ ELF64_SHDR_SIZE = 64;
 /// Size of one `Elf64_Dyn` entry in bytes.
 ELF64_DYN_SIZE = 16;
 
+/// Byte offset of `e_phoff` inside `Elf64_Ehdr`.
+ELF64_EHDR_PHOFF_OFF = 32;
+
 /// Byte offset of `e_shoff` inside `Elf64_Ehdr`.
 ELF64_EHDR_SHOFF_OFF = 40;
+
+/// Byte offset of `e_phentsize` inside `Elf64_Ehdr`.
+ELF64_EHDR_PHENTSIZE_OFF = 54;
+
+/// Byte offset of `e_phnum` inside `Elf64_Ehdr`.
+ELF64_EHDR_PHNUM_OFF = 56;
 
 /// Byte offset of `e_shentsize` inside `Elf64_Ehdr`.
 ELF64_EHDR_SHENTSIZE_OFF = 58;
@@ -59,6 +68,12 @@ ELF64_EHDR_SHNUM_OFF = 60;
 
 /// Byte offset of `e_shstrndx` inside `Elf64_Ehdr`.
 ELF64_EHDR_SHSTRNDX_OFF = 62;
+
+/// Byte offset of `p_offset` inside `Elf64_Phdr`.
+ELF64_PHDR_OFFSET_OFF = 8;
+
+/// Byte offset of `p_filesz` inside `Elf64_Phdr`.
+ELF64_PHDR_FILESZ_OFF = 32;
 
 /// Byte offset of `sh_type` inside `Elf64_Shdr`.
 ELF64_SHDR_TYPE_OFF = 4;
@@ -83,6 +98,9 @@ EM_AARCH64 = 183;
 
 /// Loadable program segment (`PT_LOAD`).
 PT_LOAD = 1;
+
+/// Dynamic linking tables segment (`PT_DYNAMIC`).
+PT_DYNAMIC = 2;
 
 /// GNU stack permissions segment (`PT_GNU_STACK = 0x6474E551`).
 PT_GNU_STACK = 0x6474E551;

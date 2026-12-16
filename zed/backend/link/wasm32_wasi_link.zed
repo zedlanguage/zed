@@ -78,6 +78,7 @@ import wasm_link_consts.{
   WASM_SIG_PROC_EXIT,
   WASM_TYPE_FUNC,
   WASM_VAL_I32,
+  WASM_VAL_I64,
   WASM_VERSION_1,
 };
 
@@ -332,10 +333,14 @@ local wasm_emit(img: UnitImage, p: WasmPlan) -> [int] {
     initial .b = push_uleb([], p.type_keys.len);
     while i < p.type_keys.len;
     k = gb(p.type_keys, i);
-    np = k div 4;
-    nr = k mod 4;
-    b1 = append(push_uleb(b.push(WASM_TYPE_FUNC), np), fill(np, WASM_VAL_I32));
-    b' = append(push_uleb(b1, nr), fill(nr, WASM_VAL_I32));
+    if k == WASM_SIG_CLOCK_TIME_GET {
+      b' = append(b, [WASM_TYPE_FUNC, 3, WASM_VAL_I32, WASM_VAL_I64, WASM_VAL_I32, 1, WASM_VAL_I32]);
+    } else {
+      np = k div 4;
+      nr = k mod 4;
+      b1 = append(push_uleb(b.push(WASM_TYPE_FUNC), np), fill(np, WASM_VAL_I32));
+      b' = append(push_uleb(b1, nr), fill(nr, WASM_VAL_I32));
+    };
   }.b;
   h1 = push_wasm_sec(h0, WASM_SEC_TYPE, tsec);
   h2 = if p.imp_ids.len == 0 { h1 } else {

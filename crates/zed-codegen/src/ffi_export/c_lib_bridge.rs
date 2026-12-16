@@ -133,7 +133,7 @@ fn emit_single_bridge_fn(
     let pfx = &manifest.prefix;
     let sym = &plan.spec.c_symbol;
     let res_ty = &plan.result_struct_name;
-    let impl_sym = format!("{pfx}__impl_{}", plan.spec.zed_name);
+    let impl_sym = format!("{pfx}__impl_{}", plan.spec.c_symbol);
     let entry_sym = format!("zed_entry_{}", fid.0);
     let param_decls = format_bridge_params(arena, manifest, plan);
     let owned_mask = owned_param_mask(rc_plan, fid);

@@ -363,6 +363,7 @@ local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
   || nm == "s1_arr_scan1"
   || nm == "s1_arr_sort"
   || nm == "s1_arr_sort_by"
+  || nm == "s1_arr_sort_by_rc"
   || nm == "s1_arr_group"
   || nm == "s1_arr_take"
   || nm == "s1_arr_drop"
@@ -375,7 +376,6 @@ local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
   || nm == "s1_map_to_vals_arr"
   || nm == "s1_argv_get"
   || nm == "s1_stdin_lines"
-  || nm == "s1_clock_now"
   || nm == "s1_op_closure";
 
 /// Returns the exact [RtRcSig] (return RC mode + owned-argument bitmask) for `rt_shim.c` symbol [nm].
@@ -391,6 +391,7 @@ rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
     || nm == "s1_fs_read_bytes"
     || nm == "s1_fs_read_dir"
     || nm == "s1_arr_set_checked"
+    || nm == "s1_arr_set_checked_rc"
     || nm == "s1_arr_pop_checked" { RT_RET_TAG_ZERO } else if nm == "s1_arr_get_unchecked"
     || nm == "s1_arr_get_checked"
     || nm == "s1_map_get"
@@ -399,8 +400,8 @@ rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
     || nm == "zed_s1_arr_push"
     || nm == "s1_box_pair"
     || nm == "s1_box_pair_rc"
-    || nm == "s1_box_pair_taglist" { OWN_ARG0_1 } else if nm == "s1_arr_set_checked" { OWN_ARG0_2 } else if nm
-    == "s1_arr_pop_checked"
+    || nm == "s1_box_pair_taglist" { OWN_ARG0_1 } else if nm == "s1_arr_set_checked"
+    || nm == "s1_arr_set_checked_rc" { OWN_ARG0_2 } else if nm == "s1_arr_pop_checked"
     || nm == "s1_map_remove"
     || nm == "s1_arr_from_words_rc"
     || nm == "s1_arr_from_words" { OWN_ARG0 } else if nm == "s1_map_set_rc" || nm == "s1_map_set" {
