@@ -48,7 +48,7 @@ pub(super) fn collect_lt_bound_from_cond(
     sel: ValueId,
     want_true: bool,
     bound_pv: ValueId,
-    out: &mut Vec<ValueId>,
+    out: &mut Vec<(ValueId, i64)>,
     depth: u8,
 ) {
     if depth >= MAX_COND_DEPTH {
@@ -61,7 +61,19 @@ pub(super) fn collect_lt_bound_from_cond(
     let ins = zir.node_inputs(node).unwrap_or(&[]);
     let mut push_if_lt = |cand: ValueId, hi: ValueId, strict_ok: bool| {
         if is_nonneg(zir, cand, nonneg) && (in_b.contains(&hi) || (strict_ok && hi == bound_pv)) {
-            out.push(cand);
+            out.push((cand, 0));
+            if let Some(ValueOrigin::NodeOutput { node: cn, .. }) =
+                zir.values.get(cand).map(|v| v.origin)
+                && zir.nodes.get(cn).map(|n| n.kind) == Some(NodeKind::Prim(PrimOp::Add))
+                && let &[cl, cr] = zir.node_inputs(cn).unwrap_or(&[])
+            {
+                let base = resolve_root(aliases, cl);
+                if is_nonneg(zir, base, nonneg)
+                    && let Some(k) = const_i64(zir, cr).filter(|&k| k >= 1)
+                {
+                    out.push((base, k));
+                }
+            }
         }
     };
     match (zir.nodes.get(node).map(|n| n.kind), ins) {

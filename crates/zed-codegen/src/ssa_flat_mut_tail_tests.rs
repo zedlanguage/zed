@@ -215,7 +215,11 @@ fn cond_helpers_cover_all_comparisons_and_short_circuit_gamma() -> TestRes {
     ] {
         let mut out = Vec::new();
         collect_lt_bound_from_cond(&zir, &aliases, &nn, &ib, sel, wt, bound, &mut out, 0);
-        assert_eq!(out.contains(&x), expect, "sel={sel:?} wt={wt}");
+        assert_eq!(
+            out.iter().any(|&(v, _)| v == x),
+            expect,
+            "sel={sel:?} wt={wt}"
+        );
     }
     let mut cap_out = Vec::new();
     collect_lt_bound_from_cond(&zir, &aliases, &nn, &ib, c_lt, true, bound, &mut cap_out, 6);

@@ -16,7 +16,9 @@ use crate::abi_map::{SsaVal, ValRepr, box_to_word, convert_repr};
 use crate::proof_opts::NodeOptInfo;
 use crate::scalar_ret_lower as sr;
 use crate::ssa_ctrl_branch::{find_gamma_node, lower_gamma_selector};
+use crate::ssa_flat_else::try_emit_fused_else_flat_op;
 use crate::ssa_flat_header_licm::hoist_theta_flat_headers;
+use crate::ssa_flat_mut_licm::FusedElse;
 use crate::ssa_lower::{FuncLowerCtx, lower_region, lower_region_outcome};
 use crate::ssa_lower_ext::{
     emit_direct_call_or_fueled, emit_theta_branch_with_fuel, ssa_theta_pingpong as pp,
@@ -242,7 +244,7 @@ pub fn emit_else_handle<M: Module>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "ElseHandle outcome lowering threads enclosing region, body, arms, default, inputs, outputs, and tail flag"
+    reason = "ElseHandle outcome lowering threads body, arms, inputs, outputs, and tail flag"
 )]
 pub(crate) fn emit_else_handle_outcome<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -258,33 +260,30 @@ pub(crate) fn emit_else_handle_outcome<M: Module>(
     let out_reprs: Vec<ValRepr> = outputs.iter().map(|&v| fl.mctx.opt.repr(v)).collect();
     let arm_list = fl.mctx.zir.else_arms(arms).unwrap_or(&[]).to_vec();
 
-    let (merge_blk, bt, bp, body_res, fused_cold) = if let Some((mb, sbt, sbp)) =
-        crate::ssa_flat_else::try_emit_fused_else_flat_op(fl, body, &fwd_vals, outputs, &out_reprs)?
-    {
-        (mb, sbt, sbp, vec![SsaVal::Word(sbt, sbp)], true)
-    } else {
-        bind_region_params(fl, body, &fwd_vals);
-        let res = lower_region(fl, body)?;
-        let first_val = res.first().copied().unwrap_or(SsaVal::Unit);
-        if matches!(
-            first_val.repr(),
-            ValRepr::UnboxedUnit
-                | ValRepr::UnboxedBool
-                | ValRepr::UnboxedI64
-                | ValRepr::UnboxedF32
-                | ValRepr::UnboxedF64
-        ) {
-            return Ok(RegionOutcome::Value(
-                res.into_iter()
+    let fused = try_emit_fused_else_flat_op(fl, body, &fwd_vals, outputs, &out_reprs)?;
+    let (merge_blk, bt, bp, body_res, fused_cold) = match fused {
+        Some(FusedElse::Direct(v)) => return Ok(RegionOutcome::Value(vec![v])),
+        Some(FusedElse::Guarded(m, t, p)) => (m, t, p, vec![SsaVal::Word(t, p)], true),
+        None => {
+            bind_region_params(fl, body, &fwd_vals);
+            let res = lower_region(fl, body)?;
+            let first_val = res.first().copied().unwrap_or(SsaVal::Unit);
+            if !matches!(
+                first_val.repr(),
+                ValRepr::BoxedWord | ValRepr::UnboxedAtom | ValRepr::NichedPtr(_)
+            ) {
+                let vals = res
+                    .into_iter()
                     .zip(out_reprs)
                     .map(|(v, r)| convert_repr(&mut fl.builder, v, r))
-                    .collect(),
-            ));
+                    .collect();
+                return Ok(RegionOutcome::Value(vals));
+            }
+            let (t, p) = box_to_word(&mut fl.builder, first_val);
+            let mb = fl.builder.create_block();
+            append_merge_params(&mut fl.builder, mb, &out_reprs);
+            (mb, t, p, res, false)
         }
-        let (t, p) = box_to_word(&mut fl.builder, first_val);
-        let mb = fl.builder.create_block();
-        append_merge_params(&mut fl.builder, mb, &out_reprs);
-        (mb, t, p, res, false)
     };
 
     let dispatch_blk = fl.builder.create_block();

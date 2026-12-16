@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value};
+use cranelift_codegen::ir::{InstBuilder, MachMemFlags, Value};
 use cranelift_module::Module;
 use zed_zir::{ModuleRcPlan, NodeId, NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
@@ -13,6 +13,7 @@ use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_bytes_fast::emit_fused_bytes_get;
 use crate::ssa_coll::emit_array_get_slow;
 use crate::ssa_flat_header_licm::{flat_len_val, flat_tag_val};
+use crate::ssa_flat_mut_licm::{FusedElse, try_unswitched_get, try_unswitched_set};
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FlatElemSsa, call_array_set_slow_word, emit_flat_elem_store, emit_flat_get_load,
     emit_flat_get_tag_ok, guard_heap_pre, guard_step, guard_uniq_and_tag, jump_ssa,
@@ -216,7 +217,7 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     fwd_vals: &[SsaVal],
     outputs: &[ValueId],
     out_reprs: &[ValRepr],
-) -> Result<Option<(Block, Value, Value)>, CodegenError> {
+) -> Result<Option<FusedElse>, CodegenError> {
     if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
         return Ok(None);
     }
@@ -251,8 +252,13 @@ pub(crate) fn try_emit_fused_else_flat_op<M: Module>(
     Ok(Some(match kind {
         FusedKind::Get => emit_fused_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
         FusedKind::Set => emit_fused_set(fl, nid, &inputs, out_repr, out_reprs, elide_bounds),
-        FusedKind::BytesGet => emit_fused_bytes_get(fl, &inputs, out_repr, out_reprs, elide_bounds),
-        FusedKind::StrByteAt => emit_fused_str_byte_at(fl, &inputs, out_repr, out_reprs),
+        FusedKind::BytesGet => {
+            let r = emit_fused_bytes_get(fl, &inputs, out_repr, out_reprs, elide_bounds);
+            FusedElse::guarded(r)
+        }
+        FusedKind::StrByteAt => {
+            FusedElse::guarded(emit_fused_str_byte_at(fl, &inputs, out_repr, out_reprs))
+        }
     }))
 }
 
@@ -262,10 +268,13 @@ fn emit_fused_get<M: Module>(
     out_repr: ValRepr,
     out_reprs: &[ValRepr],
     elide_bounds: bool,
-) -> (Block, Value, Value) {
+) -> FusedElse {
     let coll_v = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let idx_v = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
     let (idx_ok, idx_reg, elide) = extract_fused_index(&mut fl.builder, idx_v, elide_bounds);
+    if let Some(v) = try_unswitched_get(fl, inputs, idx_ok, idx_reg, out_repr, elide) {
+        return FusedElse::Direct(v);
+    }
     let (ct, cp) = box_to_word(&mut fl.builder, coll_v);
     let merge_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, merge_blk, out_reprs);
@@ -281,12 +290,8 @@ fn emit_fused_get<M: Module>(
         .first()
         .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
     {
-        let el = elide
-            || fl
-                .mctx
-                .ext
-                .hoisted_mut_flat_vecs
-                .proves_idx(inputs.get(1).copied(), mh);
+        let tbl = &fl.mctx.ext.hoisted_mut_flat_vecs;
+        let el = elide || tbl.proves_idx(inputs.get(1).copied(), mh);
         crate::ssa_flat_mut_licm::guard_mut_flat_get(
             fl, cp, mh, idx_ok, idx_reg, out_repr, el, slow_blk,
         );
@@ -314,7 +319,7 @@ fn emit_fused_get<M: Module>(
     fl.builder.seal_block(slow_blk);
     let slow_w = emit_array_get_slow(fl, ct, cp, idx_v, ValRepr::BoxedWord, elide);
     let (bt, bp) = box_to_word(&mut fl.builder, slow_w);
-    (merge_blk, bt, bp)
+    FusedElse::Guarded(merge_blk, bt, bp)
 }
 
 fn emit_fused_set<M: Module>(
@@ -324,22 +329,23 @@ fn emit_fused_set<M: Module>(
     out_repr: ValRepr,
     out_reprs: &[ValRepr],
     elide_bounds: bool,
-) -> (Block, Value, Value) {
-    let (arr_v, idx_v, val_v) = (
-        inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v)),
-        inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v)),
-        inputs.get(2).map_or(SsaVal::Unit, |&v| fl.val(v)),
-    );
+) -> FusedElse {
+    let inp = |i| inputs.get(i).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (arr_v, idx_v, val_v) = (inp(0), inp(1), inp(2));
     let (idx_ok, idx_reg, elide) = extract_fused_index(&mut fl.builder, idx_v, elide_bounds);
     let elem = extract_fused_elem(&mut fl.builder, val_v);
-    let mask = compute_call_restitute_mask(fl, nid);
     let (at, ap) = box_to_word(&mut fl.builder, arr_v);
+    if let Some(v) = try_unswitched_set(fl, inputs, at, idx_ok, idx_reg, elem, out_repr, elide) {
+        return FusedElse::Direct(v);
+    }
+    let mask = compute_call_restitute_mask(fl, nid);
     let merge_blk = fl.builder.create_block();
     append_merge_params(&mut fl.builder, merge_blk, out_reprs);
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
 
-    let mut_h = matches!(elem, FlatElemSsa::I64(_) | FlatElemSsa::F64(_))
+    let is_flat = matches!(elem, FlatElemSsa::I64(_) | FlatElemSsa::F64(_));
+    let mut_h = is_flat
         .then(|| {
             inputs
                 .first()
@@ -376,7 +382,7 @@ fn emit_fused_set<M: Module>(
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
     let (bt, bp) = call_array_set_slow_word(fl, mask, at, ap, idx_v, val_v);
-    (merge_blk, bt, bp)
+    FusedElse::Guarded(merge_blk, bt, bp)
 }
 
 fn trivial_select_branch_result(ctx: AnalysisCtx<'_>, rid: RegionId) -> Option<ValueId> {
@@ -452,16 +458,18 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     if out_repr == ValRepr::UnboxedUnit {
         return Ok(None);
     }
+    let m = &fl.mctx;
     let actx = AnalysisCtx {
-        zir: fl.mctx.zir,
-        rc: fl.mctx.rc,
-        opt: fl.mctx.opt,
-        share: &fl.mctx.share,
+        zir: m.zir,
+        rc: m.rc,
+        opt: m.opt,
+        share: &m.share,
     };
-    let (Some(res_f), Some(res_t)) = (
+    let (rf_opt, rt_opt) = (
         trivial_select_branch_result(actx, *br_false),
         trivial_select_branch_result(actx, *br_true),
-    ) else {
+    );
+    let (Some(res_f), Some(res_t)) = (rf_opt, rt_opt) else {
         return crate::ssa_range_opt::try_emit_nested_select_gamma(
             fl, cond, *br_false, *br_true, fwd_vals, out_repr,
         );

@@ -13,7 +13,9 @@
 mod plan;
 mod schedule;
 
-use cranelift_codegen::ir::{ConstantData, InstBuilder, Type, Value, types};
+use cranelift_codegen::ir::{
+    ConstantData, ExternalName, GlobalValueData, InstBuilder, Type, Value, types,
+};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{ConstVal, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
@@ -438,7 +440,27 @@ impl<M: Module> FuncLowerCtx<'_, '_, M> {
     /// Emits the `AtomTable` pointer (`symbol_value` in AOT, `iconst` in JIT).
     pub fn atoms_ptr_val(&mut self) -> Value {
         if let Some(did) = self.mctx.atoms_data {
-            let gv = self.mctx.clif.declare_data_in_func(did, self.builder.func);
+            let func = &self.builder.func;
+            let existing = func.global_values.iter().find_map(|(gv, data)| {
+                if let GlobalValueData::Symbol {
+                    name: ExternalName::User(uref),
+                    offset,
+                    ..
+                } = data
+                    && *offset == 0.into()
+                    && func
+                        .params
+                        .user_named_funcs()
+                        .get(*uref)
+                        .is_some_and(|u| u.namespace == 1 && u.index == did.as_u32())
+                {
+                    Some(gv)
+                } else {
+                    None
+                }
+            });
+            let gv = existing
+                .unwrap_or_else(|| self.mctx.clif.declare_data_in_func(did, self.builder.func));
             self.builder.ins().symbol_value(types::I64, gv)
         } else {
             self.builder.ins().iconst(types::I64, self.mctx.atoms_ptr)

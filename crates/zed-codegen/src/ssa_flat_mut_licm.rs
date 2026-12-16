@@ -41,9 +41,14 @@ mod ssa_flat_mut_tail;
 mod ssa_flat_mut_tail_bce;
 #[path = "ssa_flat_mut_tail_cond.rs"]
 mod ssa_flat_mut_tail_cond;
+#[path = "ssa_flat_mut_unswitch.rs"]
+mod ssa_flat_mut_unswitch;
 pub(crate) use ssa_flat_mut_bce::{HoistedMutFlatTable, ThetaMutLicmState};
 pub(crate) use ssa_flat_mut_tail::hoist_tail;
 use ssa_flat_mut_tail::{emit_preheader_mut_flat_guard, known_flat_elem_tag};
+pub(crate) use ssa_flat_mut_unswitch::{
+    FusedElse, lower_top_func_tail_body, try_unswitched_get, try_unswitched_set,
+};
 
 pub(super) fn resolve_root(aliases: &FastHashMap<ValueId, ValueId>, mut v: ValueId) -> ValueId {
     for _ in 0..32 {
@@ -463,3 +468,10 @@ pub(crate) fn guard_mut_flat_set<M: Module>(
     });
     guard_mut_flat_common(fl, ap, mh, idx_ok, tag_ok, idx_reg, elide, slow_blk);
 }
+
+#[cfg(test)]
+#[path = "wave_o34_cov_tests.rs"]
+mod wave_o34_cov_tests;
+#[cfg(test)]
+#[path = "wave_o34_cov_tests_b.rs"]
+mod wave_o34_cov_tests_b;

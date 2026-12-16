@@ -421,7 +421,7 @@ fn ssa_prim_covers_aggregates_and_remaining_scalars() -> TestRes {
         b.emit_prim(
             r,
             PrimOp::RecordMake,
-            &[i],
+            &[c0, i],
             EdgeFact::typed(rec_ty.clone()),
             sp(),
         )?

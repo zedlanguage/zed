@@ -60,6 +60,7 @@ impl WalkCtx<'_> {
         rid: RegionId,
         mut nonneg: FastHashSet<ValueId>,
         in_b: &mut FastHashSet<ValueId>,
+        slack: &mut FastHashMap<ValueId, i64>,
         gt_zero: FastHashSet<ValueId>,
     ) {
         let Some(reg) = self.zir.regions.get(rid) else {
@@ -77,16 +78,25 @@ impl WalkCtx<'_> {
             }
             match node.kind {
                 NodeKind::Gamma { branches } => {
-                    self.visit_gamma(branches, ins, outs, &mut nonneg, in_b, &gt_zero);
+                    self.visit_gamma(branches, ins, outs, &mut nonneg, in_b, slack, &gt_zero);
                 }
                 NodeKind::ElseHandle {
                     body,
                     arms,
                     default_arm,
                 } => {
-                    self.visit_else(body, arms, default_arm, ins, &nonneg, in_b, &gt_zero);
+                    self.visit_else(body, arms, default_arm, ins, &nonneg, in_b, slack, &gt_zero);
                 }
-                _ => self.visit_prim(reg, node.kind, ins, outs, &mut nonneg, in_b, &gt_zero),
+                _ => self.visit_prim(
+                    reg,
+                    node.kind,
+                    ins,
+                    outs,
+                    &mut nonneg,
+                    in_b,
+                    slack,
+                    &gt_zero,
+                ),
             }
         }
     }
@@ -107,6 +117,7 @@ impl WalkCtx<'_> {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "arithmetic BCE transfer")]
     fn visit_arith(
         &self,
         op: PrimOp,
@@ -114,6 +125,7 @@ impl WalkCtx<'_> {
         outs: &[ValueId],
         nonneg: &mut FastHashSet<ValueId>,
         in_b: &mut FastHashSet<ValueId>,
+        slack: &mut FastHashMap<ValueId, i64>,
         gt_zero: &FastHashSet<ValueId>,
     ) {
         let (Some(&ov), &[lhs, rhs]) = (outs.first(), ins) else {
@@ -127,6 +139,13 @@ impl WalkCtx<'_> {
                         .is_some_and(|c| (0..=MAX_SAFE_NONNEG_MUL).contains(&c)) =>
             {
                 nonneg.insert(ov);
+                if let Some(c) = const_i64(self.zir, rhs)
+                    && let Some(&s) = slack.get(&a)
+                    && s >= c
+                {
+                    in_b.insert(ov);
+                    insert_slack(slack, ov, s - c);
+                }
             }
             PrimOp::Mul | PrimOp::Shl => {
                 let lim = if op == PrimOp::Shl {
@@ -166,6 +185,7 @@ impl WalkCtx<'_> {
         outs: &[ValueId],
         nonneg: &mut FastHashSet<ValueId>,
         in_b: &mut FastHashSet<ValueId>,
+        slack: &mut FastHashMap<ValueId, i64>,
         gt_zero: &FastHashSet<ValueId>,
     ) {
         let is_decr = matches!(self.mode, BceMode::Decr { .. });
@@ -183,7 +203,7 @@ impl WalkCtx<'_> {
                 | PrimOp::Div
                 | PrimOp::Shr),
             ) => {
-                self.visit_arith(op, ins, outs, nonneg, in_b, gt_zero);
+                self.visit_arith(op, ins, outs, nonneg, in_b, slack, gt_zero);
             }
             NodeKind::Prim(PrimOp::ArrayGet) if ins.len() >= 2 => {
                 let ri = resolve_root(&self.aliases, ins[1]);
@@ -202,6 +222,7 @@ impl WalkCtx<'_> {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "Gamma BCE propagation")]
     fn visit_gamma(
         &mut self,
         branches: zed_zir::IdSpan,
@@ -209,6 +230,7 @@ impl WalkCtx<'_> {
         outs: &[ValueId],
         nonneg: &mut FastHashSet<ValueId>,
         in_b: &mut FastHashSet<ValueId>,
+        slack: &FastHashMap<ValueId, i64>,
         gt_zero: &FastHashSet<ValueId>,
     ) {
         let fwd = ins.get(1..).unwrap_or(&[]);
@@ -217,6 +239,7 @@ impl WalkCtx<'_> {
         for (bi, &br) in brs.iter().enumerate() {
             alias_reg_params(self.zir, br, 0, fwd, &mut self.aliases);
             let mut b_in = in_b.clone();
+            let mut b_slack = slack.clone();
             let mut b_gt = gt_zero.clone();
             if brs.len() == 2
                 && let Some(&sel) = ins.first()
@@ -235,7 +258,10 @@ impl WalkCtx<'_> {
                             &mut extra,
                             0,
                         );
-                        b_in.extend(extra);
+                        for (v, sk) in extra {
+                            b_in.insert(v);
+                            insert_slack(&mut b_slack, v, sk);
+                        }
                     }
                     BceMode::Decr { idx_slot } => {
                         let idx_pv = self.param_vids[idx_slot];
@@ -247,7 +273,7 @@ impl WalkCtx<'_> {
             }
             let mut b_nn = nonneg.clone();
             b_nn.extend(b_in.iter().copied());
-            self.walk(br, b_nn, &mut b_in, b_gt);
+            self.walk(br, b_nn, &mut b_in, &mut b_slack, b_gt);
             let flags = self
                 .zir
                 .regions
@@ -280,6 +306,7 @@ impl WalkCtx<'_> {
         ins: &[ValueId],
         nonneg: &FastHashSet<ValueId>,
         in_b: &FastHashSet<ValueId>,
+        slack: &FastHashMap<ValueId, i64>,
         gt_zero: &FastHashSet<ValueId>,
     ) {
         let handlers = self
@@ -294,8 +321,24 @@ impl WalkCtx<'_> {
         {
             alias_reg_params(self.zir, r, skip, ins, &mut self.aliases);
             let mut sub_in = in_b.clone();
-            self.walk(r, nonneg.clone(), &mut sub_in, gt_zero.clone());
+            let mut sub_slack = slack.clone();
+            self.walk(
+                r,
+                nonneg.clone(),
+                &mut sub_in,
+                &mut sub_slack,
+                gt_zero.clone(),
+            );
         }
+    }
+}
+
+fn insert_slack(slack: &mut FastHashMap<ValueId, i64>, vid: ValueId, k: i64) {
+    if k > 0 {
+        slack
+            .entry(vid)
+            .and_modify(|s| *s = (*s).max(k))
+            .or_insert(k);
     }
 }
 
@@ -352,7 +395,13 @@ fn select_best_tail_bce(
             let mut ib = FastHashSet::default();
             nn.insert(param_vids[idx_slot]);
             ib.insert(param_vids[idx_slot]);
-            w.walk(body, nn, &mut ib, FastHashSet::default());
+            w.walk(
+                body,
+                nn,
+                &mut ib,
+                &mut FastHashMap::default(),
+                FastHashSet::default(),
+            );
             if w.tail_idx_ok
                 && !w.proven_access_idxs.is_empty()
                 && best

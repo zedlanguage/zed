@@ -12,10 +12,8 @@ use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirMo
 pub(crate) mod ssa_theta_pingpong;
 
 use crate::scalar_ret_lower as sr;
-use crate::ssa_entry::{
-    FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue, finish_top_func_body,
-};
-use crate::ssa_flat_mut_licm::hoist_tail as ht;
+use crate::ssa_entry::{FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue};
+use crate::ssa_flat_mut_licm::lower_top_func_tail_body;
 use crate::ssa_lower::{FuncLowerCtx, LowerModuleCtx};
 use crate::ssa_lower_frame::{
     FrameLowerIndex, FuncFrameSlots, declare_fueled_rest_workers, drop_frame_scope_slots,
@@ -25,13 +23,12 @@ use crate::ssa_lower_fuel::{
     ActiveFuelCtx, FuelLimits, FuelSccPlan, declare_fueled_workers, define_fuel_trampoline_sig,
     emit_fuel_return_check, emit_fuel_tail_jump_check, emit_fueled_self_apply,
     emit_post_external_direct_fuel_check, emit_theta_fuel_backedge, fueled_worker_sig,
-    ledger::FuelRcLedger,
 };
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::tail_call::FuncTailPlan;
 use crate::tail_call::tail_borrow::TailBorrowPlan;
 use crate::tail_lower::tail_return_call::func_tail_sig;
-use crate::tail_lower::{BorrowedLoopSlot, append_merge_params, enter_tail_loop_header};
+use crate::tail_lower::{BorrowedLoopSlot, append_merge_params};
 use crate::{
     CodegenError,
     abi_map::{SsaVal, ValRepr},
@@ -359,7 +356,7 @@ pub(crate) fn build_top_func_ir<M: Module>(
     builder.seal_block(entry);
     let raw_params = builder.block_params(entry).to_vec();
     let ctx_val = raw_params[0];
-    let (mut val_map, tail_borrow_mask, pos) =
+    let (val_map, tail_borrow_mask, pos) =
         unpack_top_params(mctx, meta.zir_id, param_vids, &raw_params)?;
     init_top_func_ext(
         mctx,
@@ -395,33 +392,20 @@ pub(crate) fn build_top_func_ir<M: Module>(
     }
     let borrowed_meta = mctx.ext.tail_borrow.borrowed_of(meta.zir_id).to_vec();
     mctx.ext.o15b.init_borrowed(mctx.zir, meta.body, mctx.rc);
-    ht(&mut builder, mctx, meta.body, &val_map, &tail_plan);
-    let tail_loop = enter_tail_loop_header(
-        &mut builder,
-        mctx.zir,
-        mctx.opt,
-        meta.body,
+    lower_top_func_tail_body(
+        builder,
+        mctx,
+        meta,
+        ctx_val,
         param_vids,
-        &mut val_map,
+        val_map,
+        result_reprs,
         tail_plan,
         &borrowed_meta,
         tail_borrow_mask,
         needs_stack_guard,
-        &mut mctx.ext.active_frame_slots.flat_licm,
-    )?;
-    let slots = &mut mctx.ext.active_frame_slots;
-    slots.init_scope_slots(&mut builder, meta.body);
-    let rc_ledger = FuelRcLedger::new(mctx.ext.active_fuel.is_some());
-    let fl = FuncLowerCtx {
-        mctx,
-        builder,
-        ctx_val,
-        val_map,
-        tail_loop,
-        restitute_mask: None,
-        rc_ledger,
-    };
-    finish_top_func_body(fl, meta.body, result_reprs, needs_stack_guard, target_cfg)
+        target_cfg,
+    )
 }
 
 pub(crate) fn finish_top_func_define<M: Module>(

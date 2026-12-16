@@ -32,6 +32,7 @@ const MAX_AFFINE_OFFSET: i64 = 1 << 20;
 pub(crate) struct HoistedMutFlatTable {
     entries: FastHashMap<ValueId, HoistedMutFlat>,
     bce: FastHashSet<(ValueId, Value)>,
+    unswitched: bool,
 }
 
 impl HoistedMutFlatTable {
@@ -51,6 +52,28 @@ impl HoistedMutFlatTable {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.bce.clear();
+        self.unswitched = false;
+    }
+
+    #[must_use]
+    pub(crate) fn is_unswitched(&self) -> bool {
+        self.unswitched
+    }
+
+    pub(crate) fn set_unswitched(&mut self, v: bool) {
+        self.unswitched = v;
+    }
+
+    #[must_use]
+    pub(crate) fn invariant_ok_values(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .entries
+            .values()
+            .filter_map(|h| h.invariant_ok)
+            .collect();
+        out.sort_by_key(|v| v.as_u32());
+        out.dedup();
+        out
     }
 
     pub(crate) fn restore(&mut self, undo: Vec<(ValueId, Option<HoistedMutFlat>)>) {
