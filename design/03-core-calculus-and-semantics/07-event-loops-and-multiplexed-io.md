@@ -14,7 +14,7 @@ This chapter specifies Zed's first-class **Event Loop** (`EventLoop`) and **Mult
 
 1. **Ports and Streams share one unified ingestion model:** Any port (TCP/TLS/Unix socket, listener, UDP/QUIC endpoint, file/directory watcher, child process pipe, OS signal stream, `@foreign` handle) or derived Zed `Stream(T)` (including `p::bytes.via(codec)` and DBSP incremental delta outputs) attaches to an `EventLoop` as a typed `SourceSpec`.
 2. **Pure transition function + explicit effect commands:** Each chronologically sequenced event is delivered to a handler returning declarative `LoopAction` values (state transitions, outbound port pushes, dynamic `#attach` / `#detach` commands, or `#stop`), preserving Zed's structural purity, exhaustive `#atom` error handling, and `ZEDRLOG3` replay fidelity.
-3. **Compile-time static safety (`O(V + E)`):** Wait-mode compatibility (`@nonblocking` vs `#blocking`/`#poll`), keep-alive probe idempotency (`idempotentWrite`), concurrent handler data-race freedom (`readsExternal`/`writesExternal`/`commutes`), non-pausing source overflow policies, and backoff/water-mark domain invariants (`0 <= lowWater < highWater`, `initial > 0 s`, `factor >= 1.0`) are all verified at compile time with zero NP-complete search.
+3. **Compile-time static safety (`O(V + E)`):** Wait-mode compatibility (`@nonblocking` vs `#blocking`/`#poll`), keep-alive probe idempotency (`idempotentWrite`), concurrent handler data-race freedom (`readsExternal`/`writesExternal`/`commutes`), non-pausing source overflow policies, and backoff/water-mark domain invariants (`0 <= lowWater < highWater`, `initialDelay > 0`, `factor >= 1.0`) are all verified at compile time with zero NP-complete search.
 4. **Universal Partial Evaluation (`S0 mix` + `TargetSpec`):**
    - Static source topologies specialize into flat monomorphic jump tables with zero heap allocation per event.
    - Under `#serial` dispatch (or `--no-threads` / `wasm32`), `S0` strips the work-stealing `HeartbeatPool` to **`0 B`** (`SchedulerModel::SerialCooperative`).
@@ -69,14 +69,15 @@ Wait, keep-alive, supervision, and queue bounds may be attached either as `with 
 
 ```zed
 // Facet syntax (statically specialized by S0 mix)
-cfg_watch = watchFile("config/routes.toml")
-  with wait(#registered(trigger: #level))
-  with liveness(#all)
-  with onClose(#reopen(ReopenPolicy.exponential(initial: 100 ms, maxDelay: 10 s)));
+cfg_watch = watchFile("config/routes.toml") with wait(#registered(trigger: #level)) with liveness(
+  #all,
+) with onClose(
+  #reopen(ReopenPolicy.exponential(initialDelay: 100 with units("ms"), maxDelay: 10 with units("s"))),
+);
 
-legacy_dev = openSerial("/dev/ttyUSB0")
-  with wait(#blocking(workers: 1, readTimeout: 5 s))
-  with queue(highWater: 256, lowWater: 128, maxBytes: 1 MiB, overflow: #block);
+legacy_dev = openSerial("/dev/ttyUSB0") with wait(
+  #blocking(workers: 1, readTimeout: 5 with units("s")),
+) with queue(highWater: 256, lowWater: 128, maxBytes: 1 with units("MiB"), overflow: #block);
 ```
 
 ---
@@ -180,8 +181,8 @@ type CloseReason = #eof
 type JitterKind = #none | #full | #equal | #decorrelated;
 
 type BackoffPolicy = #fixed(delay: Duration)
-  | #linear(initial: Duration, step: Duration, maxDelay: Duration)
-  | #exponential(initial: Duration, factor: f64, maxDelay: Duration, jitter: JitterKind);
+  | #linear(initialDelay: Duration, step: Duration, maxDelay: Duration)
+  | #exponential(initialDelay: Duration, factor: f64, maxDelay: Duration, jitter: JitterKind);
 
 struct ReopenFrequencyCap {
   maxReopens: int[1..],
@@ -222,7 +223,7 @@ type ClosePolicy(P) = #terminateLoop(exit: int) | #removePort | #reopen(policy: 
    - The reopen timer is scheduled on the reactor's non-blocking `CLOCK_MONOTONIC` timer wheel (never blocking the reactor thread!). When `opener()` succeeds, the port re-registers with its original `SourceId`, `WaitMode`, `KeepAlivePolicy`, and `QueueBounds`, and if it remains `#open` continuously for `resetAfter`, `attempt` resets to `0`.
    - If `frequencyCap` is exceeded, the port either waits until the oldest timestamp in the sliding window expires (under `#forever`) or escalates to `onExhausted` when `maxAttempts` is finite, preventing infinite tight crash-loops.
 3. **Compile-time policy validation (`O(1)`):** The checker statically verifies:
-   - `delay > 0 s`, `initial > 0 s`, `maxDelay >= initial`, `step >= 0 s`, `window > 0 s`, `resetAfter > 0 s`,
+   - `delay > 0 s`, `initialDelay > 0`, `maxDelay >= initialDelay`, `step >= 0 s`, `window > 0 s`, `resetAfter > 0 s`,
    - `factor >= 1.0` and finite (non-`NaN`, non-`Inf`),
    - `opener` satisfies the unit's capability grants (`port(Socket)`, `port(Files)`, etc.).
    Violations fail closed at compile time (`E_EVENT_LOOP_INVALID_REOPEN_POLICY`).
