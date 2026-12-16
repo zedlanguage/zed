@@ -57,14 +57,18 @@ pub(crate) fn run_io(
 ) -> Result<String> {
     let mut session =
         session::Session::new(crate::syntax_mode_flag(args.dot_assign), args.stack_limit);
+    const MAX_REPL_LINE_BYTES: usize = 4 * 1024 * 1024;
     let mut multi = crate::repl_cmd::MultiLineBuffer::new();
-    let mut lines = reader.lines();
+    let mut raw_buf = Vec::new();
     loop {
         if prompt {
             write!(err, "{}", if multi.is_pending() { "... " } else { "zed> " })?;
             err.flush()?;
         }
-        let next_chunk = match lines.next().transpose()? {
+        let next_line =
+            crate::lsp_workspace::read_bounded_line(reader, &mut raw_buf, MAX_REPL_LINE_BYTES)?
+                .map(|s| s.trim_end_matches(['\r', '\n']).to_owned());
+        let next_chunk = match next_line {
             Some(raw) => match multi.push_line(&raw) {
                 crate::repl_cmd::MultiLineStatus::Incomplete => continue,
                 crate::repl_cmd::MultiLineStatus::Complete(s) => s,

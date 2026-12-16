@@ -307,18 +307,29 @@ fn enqueue_manifest_prelude(
     let Some(prelude_segs) = manifest.and_then(|m| m.prelude.as_ref()) else {
         return Ok(0);
     };
-    let p_file = resolve_unit_file(&root, prelude_segs);
     let p_dotted = prelude_segs.join(".");
-    if !p_file.is_file() {
+    let valid_segs = !prelude_segs.is_empty()
+        && prelude_segs
+            .iter()
+            .all(|s| zed_resolve::is_valid_zed_name(s));
+    let p_file = if valid_segs {
+        fs::canonicalize(&root).ok().and_then(|canon_root| {
+            let canon = fs::canonicalize(resolve_unit_file(&canon_root, prelude_segs)).ok()?;
+            (canon.is_file() && canon.starts_with(&canon_root)).then_some(canon)
+        })
+    } else {
+        None
+    };
+    let Some(p_file) = p_file else {
         let span = manifest
             .and_then(|m| m.key_spans.get("prelude").copied())
             .unwrap_or_else(Span::synthetic);
         let avail = discover_all_zed_units(&root);
-        let p_disp = p_file.display().to_string();
+        let p_disp = resolve_unit_file(&root, prelude_segs).display().to_string();
         st.diagnostics
             .push(missing_unit_file_doc(&p_dotted, &p_disp, span, &avail));
         return Ok(1);
-    }
+    };
     if !st.loaded_by_dotted.contains_key(&p_dotted)
         && register_and_load_unit(prelude_segs, &p_file, true, st)?.is_some()
     {

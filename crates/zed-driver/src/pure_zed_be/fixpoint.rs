@@ -92,7 +92,7 @@ pub fn fixpoint_sidecar_path(stage2_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Formats and writes the canonical fixpoint attestation sidecar next to `stage2_path`.
+/// Formats and atomically writes the canonical `0600` fixpoint attestation sidecar next to `stage2_path`.
 pub fn write_fixpoint_attestation_sidecar(
     stage2_path: &Path,
     att: &BootstrapFixpointAttestation,
@@ -102,38 +102,61 @@ pub fn write_fixpoint_attestation_sidecar(
         "stage2_blake3={}\nstage3_blake3={}\nstage2_bytes={}\nstage3_bytes={}\nfixpoint=verified\n",
         att.stage2_blake3, att.stage3_blake3, att.stage2_bytes, att.stage3_bytes
     );
-    fs::write(&sidecar, body).map_err(be_io)?;
+    let mut tmp_os = sidecar.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_os);
+    fs::write(&tmp_path, body).map_err(be_io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(be_io)?;
+    }
+    if let Err(err) = fs::rename(&tmp_path, &sidecar) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(be_io(err));
+    }
     Ok(sidecar)
 }
 
-/// Verifies an existing `stage2` binary against its `.fixpoint.blake3` sidecar.
+/// Verifies an existing `stage2` binary against its private `.fixpoint.blake3` sidecar.
 pub fn verify_fixpoint_sidecar(
     stage2_path: &Path,
 ) -> Result<BootstrapFixpointAttestation, PureZedBeError> {
     let sidecar = fixpoint_sidecar_path(stage2_path);
+    super::private_dir::verify_private_regular_file(&sidecar, false).map_err(be_io)?;
     let text = fs::read_to_string(&sidecar).map_err(be_io)?;
     let bytes = fs::read(stage2_path).map_err(be_io)?;
+    if bytes.is_empty() {
+        return Err(PureZedBeError::ElfAuditFailed(
+            "fixpoint attestation rejected empty stage2 binary".to_owned(),
+        ));
+    }
     let actual_hash = blake3_hex(&bytes);
-    let mut s2_hash = None;
-    let mut s3_hash = None;
+    let (mut s2_hash, mut s3_hash) = (None, None);
+    let (mut s2_len, mut s3_len) = (None, None);
     let mut verified_flag = false;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("stage2_blake3=") {
             s2_hash = Some(v.trim().to_owned());
         } else if let Some(v) = line.strip_prefix("stage3_blake3=") {
             s3_hash = Some(v.trim().to_owned());
+        } else if let Some(v) = line.strip_prefix("stage2_bytes=") {
+            s2_len = v.trim().parse::<usize>().ok();
+        } else if let Some(v) = line.strip_prefix("stage3_bytes=") {
+            s3_len = v.trim().parse::<usize>().ok();
         } else if line.trim() == "fixpoint=verified" {
             verified_flag = true;
         }
     }
-    let (Some(h2), Some(h3)) = (s2_hash, s3_hash) else {
+    let (Some(h2), Some(h3), Some(l2), Some(l3)) = (s2_hash, s3_hash, s2_len, s3_len) else {
         return Err(PureZedBeError::ElfAuditFailed(
             "malformed fixpoint attestation sidecar".to_owned(),
         ));
     };
-    if !verified_flag || h2 != h3 || h2 != actual_hash {
+    if !verified_flag || h2 != h3 || h2 != actual_hash || l2 != bytes.len() || l3 != bytes.len() {
         return Err(PureZedBeError::ElfAuditFailed(format!(
-            "fixpoint attestation sidecar mismatch: expected {h2}, actual {actual_hash}"
+            "fixpoint attestation sidecar mismatch: expected {h2} ({l2} B), actual {actual_hash} ({} B)",
+            bytes.len()
         )));
     }
     Ok(BootstrapFixpointAttestation {

@@ -81,6 +81,9 @@ pub(crate) fn serve_mcp_io(
 }
 
 /// Deterministic stdio JSON-RPC 2.0 MCP loop with optional canonical `--root` confinement.
+const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const JSONRPC_PARSE_ERROR: i64 = -32700;
+
 pub(crate) fn serve_mcp_io_with_root(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
@@ -88,17 +91,14 @@ pub(crate) fn serve_mcp_io_with_root(
     root: Option<&Path>,
 ) -> Result<usize> {
     let mut handled = 0usize;
-    let mut line = String::new();
+    let mut raw_buf = Vec::new();
     let mut patch_session = match root {
         Some(r) => McpPatchSession::with_root(r)?,
         None => McpPatchSession::new(),
     };
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+    while let Some(line) =
+        crate::lsp_workspace::read_bounded_line(reader, &mut raw_buf, MAX_RPC_LINE_BYTES)?
+    {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -128,8 +128,26 @@ fn write_rpc_id(w: &mut JsonWriter, id: &JsonRpcId) {
 }
 
 fn handle_mcp_request(req: &str, patch_session: &mut McpPatchSession) -> String {
-    let id = extract_json_id(req);
-    let method = extract_json_str(req, "method").unwrap_or_default();
+    let Ok(parsed) = crate::lsp_json::parse_json(req) else {
+        return json_rpc_error(
+            &JsonRpcId::Num("null".to_owned()),
+            JSONRPC_PARSE_ERROR,
+            "parse error",
+        );
+    };
+    if parsed.as_obj().is_none() {
+        return json_rpc_error(
+            &JsonRpcId::Num("null".to_owned()),
+            JSONRPC_PARSE_ERROR,
+            "parse error",
+        );
+    }
+    let id = extract_json_id_from_val(&parsed);
+    let method = parsed
+        .get("method")
+        .and_then(crate::lsp_json::JsonVal::as_str)
+        .unwrap_or_default()
+        .to_owned();
     match method.as_str() {
         "initialize" => {
             let mut w = JsonWriter::with_capacity(256);
@@ -255,13 +273,10 @@ pub(crate) fn serve_kernel_io(
 ) -> Result<usize> {
     let mut handled = 0usize;
     let mut exec_count = 0u64;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+    let mut raw_buf = Vec::new();
+    while let Some(line) =
+        crate::lsp_workspace::read_bounded_line(reader, &mut raw_buf, MAX_RPC_LINE_BYTES)?
+    {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -378,54 +393,39 @@ fn inspect_kernel_cell(code: &str) -> String {
     w.finish()
 }
 
-/// Extracts a JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
-pub(crate) fn extract_json_id(json: &str) -> JsonRpcId {
-    if let Some(s) = extract_json_str(json, "id") {
-        return JsonRpcId::Str(s);
-    }
-    if let Some(start) = json.find("\"id\"")
-        && let Some(rest) = json[start + 4..].trim_start().strip_prefix(':')
-    {
-        let trimmed = rest.trim_start();
-        let end = trimmed
-            .bytes()
-            .enumerate()
-            .take_while(|&(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
-            .map(|(i, _)| i + 1)
-            .last()
-            .unwrap_or(0);
-        if end > 0 {
-            let num = &trimmed[..end];
-            if num != "-" {
-                return JsonRpcId::Num(num.to_owned());
-            }
+fn extract_json_id_from_val(val: &crate::lsp_json::JsonVal) -> JsonRpcId {
+    match val.get("id") {
+        Some(crate::lsp_json::JsonVal::Str(s)) => JsonRpcId::Str(s.clone()),
+        Some(crate::lsp_json::JsonVal::Num(n)) if n.parse::<i64>().is_ok() => {
+            JsonRpcId::Num(n.clone())
         }
+        _ => JsonRpcId::Str("0".to_owned()),
     }
-    JsonRpcId::Str("0".to_owned())
 }
 
-/// Minimal zero-dependency RFC 8259 string-field extractor (`"key": "value"`).
+/// Extracts a top-level JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
+#[cfg(test)]
+pub(crate) fn extract_json_id(json: &str) -> JsonRpcId {
+    crate::lsp_json::parse_json(json).ok().map_or_else(
+        || JsonRpcId::Str("0".to_owned()),
+        |v| extract_json_id_from_val(&v),
+    )
+}
+
+/// Structured RFC-8259 string-field extractor immune to substring spoofing inside string values.
 pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = json.find(&needle)?;
-    let rest = json[start + needle.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
+    let val = crate::lsp_json::parse_json(json).ok()?;
+    let direct = val.get(key).and_then(crate::lsp_json::JsonVal::as_str);
+    let in_params = val
+        .get("params")
+        .and_then(|p| {
+            p.get(key)
+                .or_else(|| p.get("arguments").and_then(|a| a.get(key)))
+        })
+        .and_then(crate::lsp_json::JsonVal::as_str);
+    let in_content = val
+        .get("content")
+        .and_then(|c| c.get(key))
+        .and_then(crate::lsp_json::JsonVal::as_str);
+    direct.or(in_params).or(in_content).map(str::to_owned)
 }

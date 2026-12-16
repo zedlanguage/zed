@@ -31,6 +31,7 @@ mod info_and_test;
 mod inspect_commands;
 mod live_debug_commands;
 mod lsp_commands;
+mod lsp_framing;
 mod lsp_json;
 mod lsp_session_rpc;
 mod lsp_workspace;
@@ -440,3 +441,6 @@ pub use port_cli::{
 };
 #[doc(hidden)]
 pub use repl::bench_repl_session;
+
+#[cfg(test)]
+mod security_audit_tests;

@@ -494,3 +494,6 @@ mod cov_tests_final3;
 #[cfg(test)]
 #[path = "lib_smoke_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod security_audit_tests;

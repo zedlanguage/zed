@@ -2,6 +2,8 @@
 //! `zedc lsp`.
 //!
 //! Mirrors: crates/zedc/src/lsp_workspace.rs 1-to-1 in pure `SyntaxMode::DotAssign` with `PortCaps = []`.
+//!
+//! Mirrors: crates/zedc/src/lsp_framing.rs
 
 import zedc.core.text.{path_parent, str_slice_bytes_safe, text_starts_with};
 
@@ -147,7 +149,18 @@ file_uri_to_path(uri: Utf8String) -> Utf8String | #none = if !text_starts_with(u
   raw = if text_starts_with(rest, "localhost") {
     str_slice_bytes_safe(rest, LOCALHOST_PREFIX_LEN, rest.byte_len)
   } else { rest };
-  if raw.byte_len == 0 then #none else percent_decode(raw)
+  bs = raw.bytes();
+  has_nul = loop i {
+    initial .found = false;
+    while i < bs.len && !found;
+    b = bs[i] else #outOfBounds -> 0;
+    is_nul_pct = b == ASCII_PCT
+      && i + 2 < bs.len
+      && hex_val(bs[i + 1] else #outOfBounds -> 0) == 0
+      && hex_val(bs[i + 2] else #outOfBounds -> 0) == 0;
+    found' = b == 0 || is_nul_pct;
+  }.found;
+  if raw.byte_len == 0 || has_nul then #none else percent_decode(raw)
 };
 
 /// Converts a local filesystem path string into a canonical `file://` URI string.

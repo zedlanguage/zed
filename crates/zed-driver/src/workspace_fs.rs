@@ -153,6 +153,27 @@ pub fn resolve_unit_file(root: &Path, segs: &[String]) -> PathBuf {
 
 pub(crate) type LoadedManifest = (Option<PackageManifest>, Option<FileId>, Option<String>);
 
+/// Reads `pkg_root/<filename>` only if its canonical path stays within `pkg_root`.
+pub(crate) fn read_confined_pkg_file(
+    pkg_root: &Path,
+    filename: &str,
+) -> Result<(PathBuf, String), DriverError> {
+    let path = pkg_root.join(filename);
+    let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
+    let canon_file = fs::canonicalize(&path).map_err(io_err)?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(io_err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked `{filename}` escaping package root: {}",
+                path.display()
+            ),
+        )));
+    }
+    let text = fs::read_to_string(&canon_file).map_err(io_err)?;
+    Ok((path, text))
+}
+
 pub(crate) fn load_root_manifest(
     package_root: Option<&Path>,
     sources: &mut SourceMap,
@@ -161,8 +182,7 @@ pub(crate) fn load_root_manifest(
     let Some(root) = package_root else {
         return Ok((None, None, None));
     };
-    let manifest_path = root.join("zed.manifest");
-    let text = fs::read_to_string(&manifest_path).map_err(io_err)?;
+    let (manifest_path, text) = read_confined_pkg_file(root, "zed.manifest")?;
     let fid = sources
         .add_file_raw(manifest_path.display().to_string(), &text)
         .map_err(io_err)?;
@@ -238,8 +258,7 @@ pub(crate) fn record_dependency_package_with_ext(
         }
     }
     if !dep_manifests.contains_key(unit_pkg_root) {
-        let dep_mpath = unit_pkg_root.join("zed.manifest");
-        let dsrc = fs::read_to_string(&dep_mpath).map_err(io_err)?;
+        let (dep_mpath, dsrc) = read_confined_pkg_file(unit_pkg_root, "zed.manifest")?;
         let dfid = sources
             .add_file_raw(dep_mpath.display().to_string(), &dsrc)
             .map_err(io_err)?;

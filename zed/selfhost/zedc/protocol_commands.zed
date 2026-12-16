@@ -5,10 +5,6 @@
 
 import diag.text_util.{diag_int_dec};
 
-import syntax.format.text_util.{join_balanced, str_strip_prefix, trim_start_ws};
-
-import syntax.lexer.scanner.{bytes_text};
-
 import zedc.agent_commands.{render_dev_snapshot_pure, render_skills_list_pure};
 
 import zedc.commands.{zedc_version};
@@ -29,7 +25,11 @@ import zedc.core.json_writer.{
   jw_str_val,
 };
 
-import zedc.core.text.{str_contains, str_find, str_slice_bytes_safe};
+import zedc.core.text.{str_contains};
+
+import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get, json_is_obj, json_node};
+
+import zedc.lsp_json_parse.{parse_json};
 
 import zedc.inspect_commands.{ExplainArgs, cmd_explain_pure};
 
@@ -78,7 +78,47 @@ type JsonRpcId = #idStr(Utf8String) | #idNum(Utf8String);
 /// - [exec_count]: Updated execution counter.
 struct KernelStepReply { payload: Utf8String, should_exit: bool, exec_count: int }
 
-/// Minimal zero-dependency RFC-8259 string-field extractor (`"key": "value"`).
+/// JSON-RPC 2.0 parse error code.
+local JSONRPC_PARSE_ERROR = -32700;
+
+/// ASCII minus sign (`-`) byte value.
+local ASCII_MINUS = 45;
+
+/// ASCII digit `'0'` byte value.
+local ASCII_ZERO = 48;
+
+/// ASCII digit `'9'` byte value.
+local ASCII_NINE = 57;
+
+/// Checks whether [s] is a valid JSON signed integer lexeme.
+local is_json_int_lexeme(s: Utf8String) -> bool {
+  bs = s.bytes();
+  if bs.len == 0 { false } else {
+    start = if (bs[0] else #outOfBounds -> 0) == ASCII_MINUS then 1 else 0;
+    if start >= bs.len { false } else {
+      loop {
+        initial i = start;
+        initial .ok = true;
+        while i < bs.len && ok;
+        b = bs[i] else #outOfBounds -> 0;
+        ok' = b >= ASCII_ZERO && b <= ASCII_NINE;
+        i' = i + 1;
+      }.ok
+    }
+  }
+}
+
+/// Looks up string field [key] on object [obj_id] inside [doc].
+local doc_get_str(doc: JsonDoc, obj_id: int, key: Utf8String) -> Utf8String | #none = match json_get(
+  doc,
+  obj_id,
+  key,
+) {
+  #none -> #none,
+  cid -> json_as_str(doc, cid),
+};
+
+/// Structured RFC-8259 string-field extractor immune to substring spoofing inside string values.
 ///
 /// Mirrors `extract_json_str` byte-for-byte.
 ///
@@ -88,58 +128,21 @@ struct KernelStepReply { payload: Utf8String, should_exit: bool, exec_count: int
 ///
 /// ## Returns
 /// Decoded string value, or `#none` when absent/malformed.
-extract_json_str(json: Utf8String, key: Utf8String) -> Utf8String | #none {
-  needle = "\"" ++ key ++ "\"";
-  start = str_find(json, needle);
-  if start < 0 { #none } else {
-    r0 = trim_start_ws(str_slice_bytes_safe(json, start + needle.byte_len, json.byte_len));
-    match str_strip_prefix(r0, ":") {
-      #none -> #none,
-      r1 -> match str_strip_prefix(trim_start_ws(r1), "\"") {
-        #none -> #none,
-        r2 -> {
-          bs = r2.bytes();
-          n = bs.len;
-          st = loop {
-            initial pos = 0;
-            initial .parts: [Utf8String] = [];
-            initial .closed = false;
-            initial .bad = false;
-            while pos < n && !closed && !bad;
-            b = bs[pos] else #outOfBounds -> 0;
-            if b == 34 {
-              closed' = true;
-            } else if b == 92 {
-              if pos + 1 >= n {
-                bad' = true;
-              } else {
-                esc = bs[pos + 1] else #outOfBounds -> 0;
-                ch = if esc == 110 { "\n" } else if esc == 114 { "\r" } else if esc == 116 {
-                  "\t"
-                } else if esc == 34 { "\"" } else if esc == 92 { "\\" } else if esc < 128 {
-                  from_codepoint(esc)
-                } else { bytes_text(bs, pos + 1, pos + 2) };
-                parts' = parts.push(ch);
-                pos' = pos + 2;
-              };
-            } else {
-              run_end = loop {
-                initial .q = pos + 1;
-                while q < n && (bs[q] else #outOfBounds -> 0) != 34 && (bs[q] else #outOfBounds -> 0) != 92;
-                q' = q + 1;
-              }.q;
-              parts' = parts.push(bytes_text(bs, pos, run_end));
-              pos' = run_end;
-            };
-          };
-          if st.closed && !st.bad then join_balanced(st.parts) else #none
-        },
+extract_json_str(json: Utf8String, key: Utf8String) -> Utf8String | #none = match parse_json(json) {
+  #err(_) -> #none,
+  #ok(doc) -> match doc_get_str(doc, doc.root, key) {
+    #none -> match json_get(doc, doc.root, "params") {
+      #none -> match json_get(doc, doc.root, "content") { #none -> #none, cid -> doc_get_str(doc, cid, key) },
+      pid -> match doc_get_str(doc, pid, key) {
+        #none -> match json_get(doc, pid, "arguments") { #none -> #none, aid -> doc_get_str(doc, aid, key) },
+        v -> v,
       },
-    }
-  }
-}
+    },
+    v -> v,
+  },
+};
 
-/// Extracts a JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
+/// Extracts a top-level JSON-RPC 2.0 `"id"` supporting both quoted strings and raw integers.
 ///
 /// Mirrors `extract_json_id` byte-for-byte.
 ///
@@ -148,40 +151,17 @@ extract_json_str(json: Utf8String, key: Utf8String) -> Utf8String | #none {
 ///
 /// ## Returns
 /// Extracted [JsonRpcId] (defaults to `#idStr("0")`).
-extract_json_id(json: Utf8String) -> JsonRpcId {
-  match extract_json_str(json, "id") {
-    #none -> {
-      start = str_find(json, "\"id\"");
-      if start < 0 { #idStr("0") } else {
-        r0 = trim_start_ws(str_slice_bytes_safe(json, start + 4, json.byte_len));
-        match str_strip_prefix(r0, ":") {
-          #none -> #idStr("0"),
-          r1 -> {
-            trimmed = trim_start_ws(r1);
-            bs = trimmed.bytes();
-            end = loop i {
-              initial .e = 0;
-              initial stop = false;
-              while i < bs.len && !stop;
-              b = bs[i] else #outOfBounds -> 0;
-              ok = b >= 48 && b <= 57 || i == 0 && b == 45;
-              if ok {
-                e' = i + 1;
-              } else {
-                stop' = true;
-              };
-            }.e;
-            if end > 0 {
-              num = bytes_text(bs, 0, end);
-              if num != "-" then #idNum(num) else #idStr("0")
-            } else { #idStr("0") }
-          },
-        }
-      }
+extract_json_id(json: Utf8String) -> JsonRpcId = match parse_json(json) {
+  #err(_) -> #idStr("0"),
+  #ok(doc) -> match json_get(doc, doc.root, "id") {
+    #none -> #idStr("0"),
+    iid -> match json_node(doc, iid) {
+      #jStr(s) -> #idStr(s),
+      #jNum(n) -> if is_json_int_lexeme(n) then #idNum(n) else #idStr("0"),
+      _ -> #idStr("0"),
     },
-    s -> #idStr(s),
-  }
-}
+  },
+};
 
 /// Writes [id] onto JSON writer [w].
 local write_rpc_id(w: JsonWriter, id: JsonRpcId) -> JsonWriter = match id {
@@ -267,25 +247,30 @@ handle_mcp_request_stateful(
   patch_session: McpPatchSession,
   files: Map(Utf8String, Utf8String),
 ) -> (McpPatchSession, Utf8String, Map(Utf8String, Utf8String)) {
-  id = extract_json_id(req);
-  method = match extract_json_str(req, "method") { #none -> "", s -> s };
-  if method == "initialize" {
-    w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
-    w1 = jw_field_str(jw_begin_field_obj(w0, "result"), "server", "zedc-mcp");
-    w2 = jw_field_str(jw_field_str(w1, "version", zedc_version()), "protocolVersion", "2024-11-05");
-    (patch_session, jw_finish(jw_end_obj(jw_end_obj(w2))), files)
-  } else if method == "tools/list" {
-    w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
-    w1 = jw_begin_field_arr(jw_begin_field_obj(w0, "result"), "tools");
-    tools = ["dev", "explain", "skills", "ports", "cover", "patch_apply"];
-    w2 = loop i {
-      initial .w = w1;
-      while i < tools.len;
-      w' = jw_str_val(w, tools[i] else #outOfBounds -> "");
-    }.w;
-    (patch_session, jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w2)))), files)
-  } else if method == "tools/call" { dispatch_mcp_tool(id, req, patch_session, files) } else {
-    (patch_session, mcp_rpc_error(id, -32601, "method not found"), files)
+  valid_obj = match parse_json(req) { #ok(doc) -> json_is_obj(doc, doc.root), #err(_) -> false };
+  if !valid_obj {
+    (patch_session, mcp_rpc_error(#idNum("null"), JSONRPC_PARSE_ERROR, "parse error"), files)
+  } else {
+    id = extract_json_id(req);
+    method = match extract_json_str(req, "method") { #none -> "", s -> s };
+    if method == "initialize" {
+      w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+      w1 = jw_field_str(jw_begin_field_obj(w0, "result"), "server", "zedc-mcp");
+      w2 = jw_field_str(jw_field_str(w1, "version", zedc_version()), "protocolVersion", "2024-11-05");
+      (patch_session, jw_finish(jw_end_obj(jw_end_obj(w2))), files)
+    } else if method == "tools/list" {
+      w0 = write_rpc_id(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), id);
+      w1 = jw_begin_field_arr(jw_begin_field_obj(w0, "result"), "tools");
+      tools = ["dev", "explain", "skills", "ports", "cover", "patch_apply"];
+      w2 = loop i {
+        initial .w = w1;
+        while i < tools.len;
+        w' = jw_str_val(w, tools[i] else #outOfBounds -> "");
+      }.w;
+      (patch_session, jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w2)))), files)
+    } else if method == "tools/call" { dispatch_mcp_tool(id, req, patch_session, files) } else {
+      (patch_session, mcp_rpc_error(id, -32601, "method not found"), files)
+    }
   }
 }
 

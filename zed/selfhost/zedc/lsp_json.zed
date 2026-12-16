@@ -116,6 +116,15 @@ write_lsp_frame_str(body: Utf8String) -> Utf8String {
   "Content-Length: " ++ diag_int_dec(body.byte_len) ++ "\r\n\r\n" ++ body
 }
 
+/// Maximum allowed byte length of a single LSP header line.
+local MAX_LSP_HEADER_LINE_BYTES = 16384;
+
+/// Maximum allowed number of LSP header lines per frame.
+local MAX_LSP_HEADER_LINES = 64;
+
+/// ASCII line-feed (`\n`) byte value.
+local ASCII_LF = 10;
+
 /// Reads a single LSP `Content-Length` framed UTF-8 JSON message starting at byte [offset] in [stream].
 ///
 /// Mirrors `read_lsp_frame`.
@@ -132,6 +141,7 @@ read_lsp_frame_at(stream: Utf8String, offset: int) -> #eof | #ok((Utf8String, in
   st = loop {
     initial .pos = offset;
     initial .saw_any = false;
+    initial .lines_seen = 0;
     initial .content_len: int | #none = #none;
     initial .done = false;
     initial .eof = false;
@@ -147,29 +157,42 @@ read_lsp_frame_at(stream: Utf8String, offset: int) -> #eof | #ok((Utf8String, in
     } else {
       nl = loop {
         initial .q = pos;
-        while q < n && (bs[q] else #outOfBounds -> 0) != 10;
+        while q < n && (bs[q] else #outOfBounds -> 0) != ASCII_LF;
         q' = q + 1;
       }.q;
       line_end = if nl < n then nl + 1 else n;
-      trimmed = str_trim_end_crlf(bytes_text(bs, pos, line_end));
-      pos' = line_end;
-      if trimmed == "" {
-        if saw_any {
-          done' = true;
-        };
+      next_lines = lines_seen + 1;
+      lines_seen' = next_lines;
+      if line_end - pos > MAX_LSP_HEADER_LINE_BYTES {
+        err' = "lsp header line exceeds maximum size";
+        done' = true;
+      } else if next_lines > MAX_LSP_HEADER_LINES {
+        err' = "too many lsp header lines";
+        done' = true;
       } else {
-        saw_any' = true;
-        (content_len', done', err') = match str_split_once(trimmed, ":") {
-          #none -> (content_len, done, err),
-          pair -> {
-            (hname, hval) = pair;
-            if eq_ascii_ci(str_trim(hname), "Content-Length") {
-              match parse_uint_dec(str_trim(hval)) {
-                #none -> (content_len, true, "invalid Content-Length"),
-                v -> (v, done, err),
-              }
-            } else { (content_len, done, err) }
-          },
+        trimmed = str_trim_end_crlf(bytes_text(bs, pos, line_end));
+        pos' = line_end;
+        if trimmed == "" {
+          if saw_any {
+            done' = true;
+          };
+        } else {
+          saw_any' = true;
+          (content_len', done', err') = match str_split_once(trimmed, ":") {
+            #none -> (content_len, done, err),
+            pair -> {
+              (hname, hval) = pair;
+              if eq_ascii_ci(str_trim(hname), "Content-Length") {
+                match content_len {
+                  #none -> match parse_uint_dec(str_trim(hval)) {
+                    #none -> (content_len, true, "invalid Content-Length"),
+                    v -> (v, done, err),
+                  },
+                  _ -> (content_len, true, "duplicate Content-Length header"),
+                }
+              } else { (content_len, done, err) }
+            },
+          };
         };
       };
     };

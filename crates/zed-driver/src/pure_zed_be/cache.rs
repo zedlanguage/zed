@@ -77,22 +77,14 @@ pub(crate) fn discover_pure_zed_root_ordered(
             cand.display()
         )));
     }
+    let seeds = trusted_seeds.iter().map(PathBuf::as_path);
     let ordered: Vec<&Path> = if prefer_cwd_opt_in {
-        cwd_fallback
-            .into_iter()
-            .chain(trusted_seeds.iter().map(PathBuf::as_path))
-            .collect()
+        cwd_fallback.into_iter().chain(seeds).collect()
     } else {
-        trusted_seeds
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(cwd_fallback)
-            .collect()
+        seeds.chain(cwd_fallback).collect()
     };
-    for seed in ordered {
-        if let Some(found) = find_root_in_ancestors(seed) {
-            return Ok(found);
-        }
+    if let Some(found) = ordered.into_iter().find_map(find_root_in_ancestors) {
+        return Ok(found);
     }
     Err(PureZedBeError::CompilerNotFound(
         "could not locate `zed/selfhost/stage1_driver` root; set ZED_PURE_ZED_ROOT or ZED_PURE_ZED_BACKEND_BIN"
@@ -130,6 +122,8 @@ pub fn compute_pure_zed_compiler_fingerprint(root: &Path) -> Result<String, Pure
     collect_relevant_files(&root.join("zed/backend/x64_full"), &mut files)?;
     files.sort();
     let mut hasher = Hasher::with_domain("zed.pure_zed_be.compiler.v1");
+    hasher.write_str(std::env::consts::OS);
+    hasher.write_str(std::env::consts::ARCH);
     hasher.write_u64(files.len() as u64);
     for path in &files {
         let rel = path.strip_prefix(root).unwrap_or(path);
@@ -141,16 +135,17 @@ pub fn compute_pure_zed_compiler_fingerprint(root: &Path) -> Result<String, Pure
 }
 
 fn collect_relevant_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), PureZedBeError> {
-    let mut visited = BTreeSet::new();
-    visited.insert(fs::canonicalize(dir).map_err(be_io)?);
+    let canon_root = fs::canonicalize(dir).map_err(be_io)?;
+    let mut visited = BTreeSet::from([canon_root.clone()]);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         for entry in fs::read_dir(&cur).map_err(be_io)? {
             let entry = entry.map_err(be_io)?;
             let path = entry.path();
-            if is_traversable_dir(&entry, &path, &mut visited).map_err(be_io)? {
+            if is_traversable_dir(&entry, &path, &canon_root, &mut visited).map_err(be_io)? {
                 stack.push(path);
             } else if is_compiler_source_file(&path) && path.is_file() {
+                ensure_contained_path(&path, &canon_root).map_err(be_io)?;
                 out.push(path);
             }
         }
@@ -158,17 +153,32 @@ fn collect_relevant_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Pure
     Ok(())
 }
 
+fn ensure_contained_path(path: &Path, canon_root: &Path) -> std::io::Result<PathBuf> {
+    let canon = fs::canonicalize(path)?;
+    if !canon.starts_with(canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "symlink escape outside `{}` at `{}`",
+                canon_root.display(),
+                path.display()
+            ),
+        ));
+    }
+    Ok(canon)
+}
+
 fn is_traversable_dir(
     entry: &fs::DirEntry,
     path: &Path,
+    canon_root: &Path,
     visited: &mut BTreeSet<PathBuf>,
 ) -> std::io::Result<bool> {
     let ft = entry.file_type()?;
-    let is_dir = ft.is_dir() || (ft.is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir()));
-    if !is_dir {
+    if !(ft.is_dir() || (ft.is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir()))) {
         return Ok(false);
     }
-    let canon = fs::canonicalize(path)?;
+    let canon = ensure_contained_path(path, canon_root)?;
     if !visited.insert(canon) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -216,6 +226,9 @@ pub(crate) fn discover_or_build_compiler_at_root(
         rt_shim_path: rt_shim_path.clone(),
     };
     if require_verified_or_absent(&stage2_bin)? {
+        if config.verify_stage3_fixpoint {
+            super::fixpoint::verify_fixpoint_sidecar(&stage2_bin)?;
+        }
         return Ok(mk_info(stage2_bin, PureZedCompilerOrigin::CachedStage2));
     }
     let stage1_cached = require_verified_or_absent(&stage1_bin)?;
@@ -283,8 +296,7 @@ pub(crate) fn resolve_explicit_override_with(
 }
 
 pub(crate) fn nonempty_path_from_os(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let v = v?;
-    (!v.is_empty()).then(|| PathBuf::from(v))
+    v.filter(|s| !s.is_empty()).map(PathBuf::from)
 }
 
 fn env_nonempty_path(name: &str) -> Option<PathBuf> {
@@ -347,8 +359,8 @@ fn stage_workspace_files(root: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn copy_tree_io(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let mut visited = BTreeSet::new();
-    visited.insert(fs::canonicalize(src)?);
+    let canon_root = fs::canonicalize(src)?;
+    let mut visited = BTreeSet::from([canon_root.clone()]);
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_src, cur_dst)) = stack.pop() {
         fs::create_dir_all(&cur_dst)?;
@@ -356,9 +368,10 @@ pub(crate) fn copy_tree_io(src: &Path, dst: &Path) -> std::io::Result<()> {
             let entry = entry?;
             let p = entry.path();
             let target = cur_dst.join(entry.file_name());
-            if is_traversable_dir(&entry, &p, &mut visited)? {
+            if is_traversable_dir(&entry, &p, &canon_root, &mut visited)? {
                 stack.push((p, target));
             } else {
+                ensure_contained_path(&p, &canon_root)?;
                 fs::copy(&p, &target)?;
             }
         }
@@ -470,16 +483,15 @@ pub(crate) fn bootstrap_and_install_stage2(
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        meta.is_file()
-    }
+    fs::metadata(path).is_ok_and(|meta| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+        }
+        #[cfg(not(unix))]
+        {
+            meta.is_file()
+        }
+    })
 }

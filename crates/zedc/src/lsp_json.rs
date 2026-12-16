@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 use zed_hash::FastHashMap;
 
@@ -20,23 +20,32 @@ pub(crate) enum JsonVal {
 
 impl JsonVal {
     pub(crate) fn as_obj(&self) -> Option<&FastHashMap<String, JsonVal>> {
-        let Self::Obj(m) = self else { return None };
-        Some(m)
+        if let Self::Obj(m) = self {
+            Some(m)
+        } else {
+            None
+        }
     }
-
     pub(crate) fn as_arr(&self) -> Option<&[JsonVal]> {
-        let Self::Arr(v) = self else { return None };
-        Some(v)
+        if let Self::Arr(v) = self {
+            Some(v)
+        } else {
+            None
+        }
     }
-
     pub(crate) fn as_str(&self) -> Option<&str> {
-        let Self::Str(s) = self else { return None };
-        Some(s.as_str())
+        if let Self::Str(s) = self {
+            Some(s.as_str())
+        } else {
+            None
+        }
     }
-
     pub(crate) fn as_usize(&self) -> Option<usize> {
-        let Self::Num(s) = self else { return None };
-        s.parse::<usize>().ok()
+        if let Self::Num(s) = self {
+            s.parse::<usize>().ok()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&JsonVal> {
@@ -61,13 +70,12 @@ impl JsonVal {
 
 impl Drop for JsonVal {
     fn drop(&mut self) {
-        if !self.has_children() {
-            return;
-        }
-        let mut stack = Vec::new();
-        self.drain_nested(&mut stack);
-        while let Some(mut node) = stack.pop() {
-            node.drain_nested(&mut stack);
+        if self.has_children() {
+            let mut stack = Vec::new();
+            self.drain_nested(&mut stack);
+            while let Some(mut node) = stack.pop() {
+                node.drain_nested(&mut stack);
+            }
         }
     }
 }
@@ -249,6 +257,7 @@ impl<'a> JsonReader<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonVal, String> {
+        const MAX_JSON_DEPTH: usize = 65_536;
         let mut stack: Vec<ParseFrame> = Vec::new();
         loop {
             self.skip_ws();
@@ -260,6 +269,8 @@ impl<'a> JsonReader<'a> {
                     if self.bytes.get(self.pos) == Some(&b'}') {
                         self.pos += 1;
                         JsonVal::Obj(FastHashMap::default())
+                    } else if stack.len() >= MAX_JSON_DEPTH {
+                        return Err("json nesting depth exceeded".to_owned());
                     } else {
                         let key = self.parse_obj_key()?;
                         stack.push(ParseFrame::Obj(FastHashMap::default(), key));
@@ -272,6 +283,8 @@ impl<'a> JsonReader<'a> {
                     if self.bytes.get(self.pos) == Some(&b']') {
                         self.pos += 1;
                         JsonVal::Arr(Vec::new())
+                    } else if stack.len() >= MAX_JSON_DEPTH {
+                        return Err("json nesting depth exceeded".to_owned());
                     } else {
                         stack.push(ParseFrame::Arr(Vec::new()));
                         continue;
@@ -350,57 +363,7 @@ pub(crate) fn parse_json(src: &str) -> Result<JsonVal, String> {
     Ok(val)
 }
 
-fn invalid_frame(msg: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
-}
-
-/// Reads a single LSP `Content-Length` framed UTF-8 JSON message from `reader`.
-/// Returns `Ok(None)` on clean EOF before any header bytes.
-pub(crate) fn read_lsp_frame(reader: &mut dyn BufRead) -> std::io::Result<Option<String>> {
-    let mut content_length: Option<usize> = None;
-    let mut saw_any = false;
-    let mut header = String::new();
-    loop {
-        header.clear();
-        let n = reader.read_line(&mut header)?;
-        if n == 0 {
-            return if saw_any {
-                Err(invalid_frame("unexpected eof in lsp headers"))
-            } else {
-                Ok(None)
-            };
-        }
-        let trimmed = header.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            if !saw_any {
-                continue;
-            }
-            break;
-        }
-        saw_any = true;
-        if let Some((name, val)) = trimmed.split_once(':')
-            && name.trim().eq_ignore_ascii_case("Content-Length")
-        {
-            let Ok(parsed) = val.trim().parse::<usize>() else {
-                return Err(invalid_frame("invalid Content-Length"));
-            };
-            content_length = Some(parsed);
-        }
-    }
-    const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
-    let len = content_length.ok_or_else(|| invalid_frame("missing Content-Length header"))?;
-    if len > MAX_LSP_FRAME_BYTES {
-        return Err(invalid_frame("Content-Length exceeds maximum frame size"));
-    }
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len)
-        .map_err(|_| invalid_frame("Content-Length exceeds available memory"))?;
-    buf.resize(len, 0u8);
-    reader.read_exact(&mut buf)?;
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| invalid_frame("non-utf8 lsp body"))
-}
+pub(crate) use crate::lsp_workspace::read_lsp_frame;
 
 /// Writes a single LSP `Content-Length` framed UTF-8 JSON message and flushes.
 pub(crate) fn write_lsp_frame(writer: &mut dyn Write, body: &str) -> std::io::Result<()> {

@@ -305,14 +305,14 @@ pub(crate) fn preload_root_pins(
         });
     };
     let pins_path = root.join("zed.pins");
-    if !pins_path.is_file() {
+    if fs::symlink_metadata(&pins_path).is_err() {
         return Ok(PreloadedPins {
             has_package_root: true,
             file_present: false,
             parsed: None,
         });
     }
-    let text = fs::read_to_string(&pins_path).map_err(io_err)?;
+    let (pins_path, text) = crate::workspace_fs::read_confined_pkg_file(root, "zed.pins")?;
     let pins_fid = sources
         .add_file_raw(pins_path.display().to_string(), &text)
         .map_err(io_err)?;
@@ -345,6 +345,9 @@ pub(crate) fn precheck_dep_bytes_before_lex(
     halt_on_tampered: bool,
     dep_byte_hashes: &mut BTreeMap<String, Digest>,
 ) -> Result<bool, DriverError> {
+    if preloaded.file_present && preloaded.parsed.is_none() && halt_on_tampered {
+        return Ok(true);
+    }
     if preloaded.parsed.is_none() && !verify_pins {
         return Ok(false);
     }
