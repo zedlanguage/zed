@@ -49,7 +49,9 @@ pub(crate) unsafe extern "C" fn zed_jit_niched_pair_alloc(
     left: u64,
     right: u64,
 ) -> u64 {
-    // SAFETY: JIT caller provides valid `ctx` and owned niched children `(left, right)`.
+    // SAFETY: JIT caller provides a valid `ctx` and owned `(left, right)` that are each either
+    // a sentinel (`0` or `(v & 7) == 1`) or a live `NichedPairNode` allocated on `ctx.heap`,
+    // satisfying `RtHeap::dec_rc_niched_pair` on the OOM rollback path.
     unsafe {
         let Some(c) = ctx_mut(ctx) else {
             return 0;
@@ -76,7 +78,9 @@ pub(crate) unsafe extern "C" fn zed_jit_niched_pair_reuse(
     left: u64,
     right: u64,
 ) -> u64 {
-    // SAFETY: JIT caller provides valid `ctx`, owned `old`, and owned `(left, right)`.
+    // SAFETY: JIT caller provides a valid `ctx` and owned `old`, `left`, `right` that are each
+    // either a sentinel (`0` or `(v & 7) == 1`) or a live `NichedPairNode` allocated on
+    // `ctx.heap`, satisfying `reuse_niched_pair` and error-path `dec_rc_niched_pair`.
     unsafe {
         let Some(c) = ctx_mut(ctx) else {
             return 0;
@@ -99,7 +103,8 @@ pub(crate) unsafe extern "C" fn zed_jit_niched_pair_reuse(
     reason = "C-ABI JIT shim for 24-byte NichedPairNode teardown"
 )]
 pub(crate) unsafe extern "C" fn zed_jit_niched_pair_drop(ctx: *mut RtContext, raw: u64) {
-    // SAFETY: JIT caller provides valid `ctx` and owned `raw` niched pointer or sentinel.
+    // SAFETY: JIT caller provides a valid `ctx` and an owned `raw` that is either a sentinel
+    // (`0` or `(raw & 7) == 1`) or a live `NichedPairNode` tree allocated on `ctx.heap`.
     unsafe {
         if let Some(c) = ctx_mut(ctx) {
             let _ = c.heap.dec_rc_niched_pair(raw);
@@ -118,7 +123,8 @@ pub(crate) unsafe extern "C" fn zed_jit_niched_pair_to_word(
     raw: u64,
     sentinel_atom_id: u32,
 ) -> Word {
-    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and live `raw`.
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and a live `raw` sentinel or
+    // `NichedPairNode` tree allocated on `ctx.heap`, satisfying `niched_pair_to_word`.
     unsafe {
         let at = atoms_ref(atoms);
         let Some(c) = ctx_mut(ctx) else {
@@ -143,7 +149,8 @@ pub(crate) unsafe extern "C" fn zed_jit_word_to_niched_pair(
     w_payload: u64,
     sentinel_atom_id: u32,
 ) -> u64 {
-    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and live `Word`.
+    // SAFETY: JIT caller provides valid `ctx`, `atoms`, and a live `Word` tree whose heap
+    // pointers belong to `ctx.heap`, satisfying `word_to_niched_pair`.
     unsafe {
         let _ = atoms_ref(atoms);
         let Some(c) = ctx_mut(ctx) else {

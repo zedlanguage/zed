@@ -31,7 +31,8 @@ fn pair_slab_retire_queue_atomic_fallback_debug_and_oom() -> Result<(), RtError>
         Err(RtError::OutOfMemory { .. })
     ));
     assert!(matches!(
-        oom.reuse_niched_pair(0, 0, 0),
+        // SAFETY: `0` is the sentinel niched pair.
+        unsafe { oom.reuse_niched_pair(0, 0, 0) },
         Err(RtError::OutOfMemory { .. })
     ));
 
@@ -76,13 +77,16 @@ fn pair_slab_retire_queue_atomic_fallback_debug_and_oom() -> Result<(), RtError>
     // Tight budget allowing 1 niched node (24 B) then failing `reuse_niched_pair` on shared node.
     let mut tight = RtHeap::with_memory_limit(TUPLE2_SLOT_BYTES as u64 - 24);
     let n = tight.alloc_niched_pair(0, 0)?;
-    tight.inc_rc_niched_pair(n)?;
-    assert!(matches!(
-        tight.reuse_niched_pair(n, 0, 0),
-        Err(RtError::OutOfMemory { .. })
-    ));
-    tight.dec_rc_niched_pair(n)?;
-    tight.dec_rc_niched_pair(n)?;
+    // SAFETY: `n` is a live `NichedPairNode` owned by `tight`.
+    unsafe {
+        tight.inc_rc_niched_pair(n)?;
+        assert!(matches!(
+            tight.reuse_niched_pair(n, 0, 0),
+            Err(RtError::OutOfMemory { .. })
+        ));
+        tight.dec_rc_niched_pair(n)?;
+        tight.dec_rc_niched_pair(n)?;
+    }
     assert_eq!(tight.live_objects(), 0);
     Ok(())
 }
@@ -175,20 +179,20 @@ fn niched_pair_ops_atomic_overflow_double_free_and_shared_children() -> Result<(
 
         // Restore to atomic rc == 1 and drop cleanly (`Acquire` fence + free path).
         (*ptr).refcount.store(ATOMIC_BIT | 1, Ordering::Relaxed);
-    }
-    heap.dec_rc_niched_pair(raw)?;
-    assert_eq!(heap.live_objects(), 0);
+        heap.dec_rc_niched_pair(raw)?;
+        assert_eq!(heap.live_objects(), 0);
 
-    // 3. Iterative teardown when both `left` and `right` children remain live (`rc == 2 -> 1`).
-    let l = heap.alloc_niched_pair(0, 0)?;
-    let r = heap.alloc_niched_pair(0, 0)?;
-    heap.inc_rc_niched_pair(l)?;
-    heap.inc_rc_niched_pair(r)?;
-    let parent = heap.alloc_niched_pair(l, r)?;
-    heap.dec_rc_niched_pair(parent)?;
-    assert_eq!(heap.live_objects(), 2);
-    heap.dec_rc_niched_pair(l)?;
-    heap.dec_rc_niched_pair(r)?;
+        // 3. Iterative teardown when both `left` and `right` children remain live (`rc == 2 -> 1`).
+        let l = heap.alloc_niched_pair(0, 0)?;
+        let r = heap.alloc_niched_pair(0, 0)?;
+        heap.inc_rc_niched_pair(l)?;
+        heap.inc_rc_niched_pair(r)?;
+        let parent = heap.alloc_niched_pair(l, r)?;
+        heap.dec_rc_niched_pair(parent)?;
+        assert_eq!(heap.live_objects(), 2);
+        heap.dec_rc_niched_pair(l)?;
+        heap.dec_rc_niched_pair(r)?;
+    }
     assert_eq!(heap.live_objects(), 0);
     Ok(())
 }

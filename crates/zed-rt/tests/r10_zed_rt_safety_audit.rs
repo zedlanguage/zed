@@ -91,8 +91,8 @@ fn p1_3_dec_rc_niched_pair_preserves_frame_immortal() {
         assert_eq!((*rc_ptr).load(Ordering::Relaxed), RC_FRAME_IMMORTAL);
         // Negative control: restore to 1 and verify normal free decrements `live_objects` to 0.
         (*rc_ptr).store(1, Ordering::Relaxed);
+        assert_eq!(heap.dec_rc_niched_pair(raw), Ok(()));
     }
-    assert_eq!(heap.dec_rc_niched_pair(raw), Ok(()));
     assert_eq!(heap.live_objects(), 0);
 }
 
@@ -121,16 +121,13 @@ fn p1_4_pair_slab_codec_error_paths_zero_leak() {
         .alloc_niched_pair(left_np, bad_right_np)
         .expect("bad np root");
     let right_rc = bad_right_np as *const std::sync::atomic::AtomicU64;
-    // SAFETY: `bad_right_np` is a live `NichedPairNode` (`#[repr(C)]` with `refcount: AtomicU64` first).
+    // SAFETY: `bad_np_root` and `bad_right_np` are live `NichedPairNode`s owned by `heap`.
     unsafe {
         (*right_rc).store(0, Ordering::Relaxed);
-    }
-    assert!(heap.niched_pair_to_word(bad_np_root, 0).is_err());
-    // SAFETY: `bad_right_np` is still live and owned by `heap`.
-    unsafe {
+        assert!(heap.niched_pair_to_word(bad_np_root, 0).is_err());
         (*right_rc).store(1, Ordering::Relaxed);
+        assert_eq!(heap.dec_rc_niched_pair(bad_np_root), Ok(()));
     }
-    assert_eq!(heap.dec_rc_niched_pair(bad_np_root), Ok(()));
     assert_eq!(heap.live_objects(), 0);
 }
 
@@ -140,20 +137,17 @@ fn p1_7_reuse_niched_pair_releases_fresh_on_old_dec_error() {
     let mut heap = RtHeap::new();
     let old = heap.alloc_niched_pair(0, 0).expect("old");
     let rc_ptr = old as *const std::sync::atomic::AtomicU64;
-    // SAFETY: `old` is a live `NichedPairNode` with `refcount: AtomicU64` at offset 0.
+    // SAFETY: `old` is a live `NichedPairNode` owned by `heap` (`refcount` at offset 0).
     unsafe {
         (*rc_ptr).store(0, Ordering::Relaxed);
-    }
-    assert!(matches!(
-        heap.reuse_niched_pair(old, 0, 0),
-        Err(RtError::RefCount { .. })
-    ));
-    assert_eq!(heap.live_objects(), 1);
-    // SAFETY: Restore valid rc=1 so `old` can be freed cleanly.
-    unsafe {
+        assert!(matches!(
+            heap.reuse_niched_pair(old, 0, 0),
+            Err(RtError::RefCount { .. })
+        ));
+        assert_eq!(heap.live_objects(), 1);
         (*rc_ptr).store(1, Ordering::Relaxed);
+        assert_eq!(heap.dec_rc_niched_pair(old), Ok(()));
     }
-    assert_eq!(heap.dec_rc_niched_pair(old), Ok(()));
     assert_eq!(heap.live_objects(), 0);
 }
 

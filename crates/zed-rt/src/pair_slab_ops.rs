@@ -59,19 +59,28 @@ impl RtHeap {
 
     /// Perceus in-place reuse for a 24-byte [`NichedPairNode`]: overwrites `(left, right)` in
     /// place when `old` is non-sentinel and uniquely owned (`rc == 1`), dropping old children.
-    pub fn reuse_niched_pair(&mut self, old: u64, left: u64, right: u64) -> Result<u64, RtError> {
+    ///
+    /// # Safety
+    /// - `old` must be either a sentinel (`0` or `(old & 7) == 1`) or a valid, aligned, live
+    ///   [`NichedPairNode`] pointer previously allocated on `self`, whose transitively reachable
+    ///   non-sentinel children are also live [`NichedPairNode`]s on `self`.
+    /// - The caller transfers ownership of one reference to `old` (plus `left` and `right`) and
+    ///   must not access `old` again unless it is returned as the `Ok` result.
+    /// - No other thread may concurrently free or non-atomically mutate `old` or its children.
+    #[expect(
+        unsafe_code,
+        reason = "dereferences caller-supplied raw NichedPairNode pointer for Perceus reuse"
+    )]
+    pub unsafe fn reuse_niched_pair(
+        &mut self,
+        old: u64,
+        left: u64,
+        right: u64,
+    ) -> Result<u64, RtError> {
         if let Some(ptr) = niched_ptr_of(old) {
-            #[expect(
-                unsafe_code,
-                reason = "inspecting NichedPairNode refcount for Perceus reuse"
-            )]
             // SAFETY: `ptr` is a live `NichedPairNode` owned by `&mut self`.
             let rc = unsafe { ptr.as_ref().refcount.load(Ordering::Relaxed) };
             if rc == 1 {
-                #[expect(
-                    unsafe_code,
-                    reason = "overwriting unique NichedPairNode children in place"
-                )]
                 // SAFETY: `rc == 1` and `&mut self` guarantee exclusive ownership.
                 let (old_l, old_r) = unsafe {
                     let n = ptr.as_ptr();
@@ -81,28 +90,43 @@ impl RtHeap {
                     prev
                 };
                 self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
-                self.dec_rc_niched_pair(old_l)?;
-                self.dec_rc_niched_pair(old_r)?;
+                // SAFETY: Caller guarantees `old` and its children `(old_l, old_r)` are valid
+                // sentinels or live `NichedPairNode` pointers owned by `self`.
+                unsafe {
+                    self.dec_rc_niched_pair(old_l)?;
+                    self.dec_rc_niched_pair(old_r)?;
+                }
                 return Ok(old);
             }
         }
         let fresh = self.alloc_niched_pair(left, right)?;
-        if let Err(err) = self.dec_rc_niched_pair(old) {
-            let _ = self.dec_rc_niched_pair(fresh);
+        // SAFETY: Caller guarantees `old` is a sentinel or live `NichedPairNode` on `self`;
+        // `fresh` was just allocated on `self` with `rc == 1`.
+        let dec_res = unsafe { self.dec_rc_niched_pair(old) };
+        if let Err(err) = dec_res {
+            // SAFETY: `fresh` was just allocated on `self` with `rc == 1` and valid children.
+            unsafe {
+                let _ = self.dec_rc_niched_pair(fresh);
+            }
             return Err(err);
         }
         Ok(fresh)
     }
 
     /// Increments the refcount of a [`NichedPairNode`], skipping sentinels (`0` or low-bit tag).
-    pub fn inc_rc_niched_pair(&mut self, raw: u64) -> Result<(), RtError> {
+    ///
+    /// # Safety
+    /// - `raw` must be either a sentinel (`0` or `(raw & 7) == 1`) or a valid, aligned, live
+    ///   [`NichedPairNode`] pointer previously allocated on `self`.
+    /// - No other thread may concurrently free or non-atomically mutate `raw`.
+    #[expect(
+        unsafe_code,
+        reason = "dereferences caller-supplied raw NichedPairNode pointer to increment RC"
+    )]
+    pub unsafe fn inc_rc_niched_pair(&mut self, raw: u64) -> Result<(), RtError> {
         let Some(ptr) = niched_ptr_of(raw) else {
             return Ok(());
         };
-        #[expect(
-            unsafe_code,
-            reason = "incrementing live NichedPairNode refcount under &mut self"
-        )]
         // SAFETY: `ptr` is a live `NichedPairNode` belonging to `self`.
         let node = unsafe { ptr.as_ref() };
         let rc = node.refcount.load(Ordering::Relaxed);
@@ -137,18 +161,26 @@ impl RtHeap {
 
     /// Decrements a [`NichedPairNode`] with `O(1)`-stack register-stepped iterative teardown,
     /// skipping sentinels, short-circuiting leaf pairs, and batching slab freelist/stat updates.
+    ///
+    /// # Safety
+    /// - `raw` must be either a sentinel (`0` or `(raw & 7) == 1`) or a valid, aligned, live
+    ///   [`NichedPairNode`] pointer previously allocated on `self` whose transitively reachable
+    ///   non-sentinel children are also live [`NichedPairNode`]s on `self`.
+    /// - The caller transfers ownership of one reference to `raw` and must not dereference it
+    ///   afterwards if its refcount reaches zero.
+    /// - No other thread may concurrently free or non-atomically mutate nodes reachable from `raw`.
     #[inline(always)]
-    pub fn dec_rc_niched_pair(&mut self, raw: u64) -> Result<(), RtError> {
+    #[expect(
+        unsafe_code,
+        reason = "dereferences caller-supplied raw NichedPairNode pointer for iterative drop"
+    )]
+    pub unsafe fn dec_rc_niched_pair(&mut self, raw: u64) -> Result<(), RtError> {
         let Some(first) = niched_ptr_of(raw) else {
             return Ok(());
         };
         if !dec_niched_to_dead_fast(first)? {
             return Ok(());
         }
-        #[expect(
-            unsafe_code,
-            reason = "reading children of dead root NichedPairNode before recycle"
-        )]
         // SAFETY: `first` reached `rc == 0` with exclusive ownership and is not yet recycled.
         let (l0, r0) = unsafe { ((*first.as_ptr()).left, (*first.as_ptr()).right) };
         if niched_raw_is_sentinel(l0) && niched_raw_is_sentinel(r0) {
@@ -216,11 +248,19 @@ impl RtHeap {
     }
 
     /// Reads child `idx` (`0` = left, `1` = right) of a live [`NichedPairNode`] (unretained).
-    pub fn niched_pair_get(&self, raw: u64, idx: usize) -> Result<u64, RtError> {
+    ///
+    /// # Safety
+    /// - `raw` must be either a sentinel (`0` or `(raw & 7) == 1`) or a valid, aligned, live
+    ///   [`NichedPairNode`] pointer previously allocated on `self`.
+    /// - No other thread may concurrently free or non-atomically mutate `raw`.
+    #[expect(
+        unsafe_code,
+        reason = "dereferences caller-supplied raw NichedPairNode pointer to read child"
+    )]
+    pub unsafe fn niched_pair_get(&self, raw: u64, idx: usize) -> Result<u64, RtError> {
         let Some(ptr) = niched_ptr_of(raw) else {
             return Err(RtError::NotHeapPtr { tag: 0 });
         };
-        #[expect(unsafe_code, reason = "reading child field of live NichedPairNode")]
         // SAFETY: `ptr` is a live `NichedPairNode`.
         let node = unsafe { ptr.as_ref() };
         check_rc_live(
@@ -337,27 +377,27 @@ mod tests {
             ptr.as_ref()
                 .refcount
                 .store(RC_ATOMIC_BIT | 1, Ordering::Relaxed);
+            assert!(heap.dec_rc_niched_pair(raw).is_ok());
+            assert_eq!(heap.live_objects(), 0);
+            assert!(heap.niched_pair_get(0, 0).is_err());
+            assert!(heap.inc_rc_niched_pair(0).is_ok());
+            assert!(heap.dec_rc_niched_pair(0).is_ok());
+            let l = heap.alloc_niched_pair(0, 0).expect("l");
+            let r = heap.alloc_niched_pair(0, 0).expect("r");
+            let root = heap.alloc_niched_pair(l, r).expect("root");
+            assert_eq!(heap.niched_pair_get(root, 0).expect("g0"), l);
+            assert_eq!(heap.niched_pair_get(root, 1).expect("g1"), r);
+            assert!(heap.niched_pair_get(root, 2).is_err());
+            let reused = heap.reuse_niched_pair(root, 0, 0).expect("reuse uniq");
+            assert_eq!(reused, root);
+            heap.inc_rc_niched_pair(reused).expect("inc");
+            let fresh = heap.reuse_niched_pair(reused, 0, 0).expect("reuse shared");
+            assert_ne!(fresh, reused);
+            let from_sent = heap.reuse_niched_pair(0, 0, 0).expect("reuse sentinel");
+            heap.dec_rc_niched_pair(reused).expect("dec reused");
+            heap.dec_rc_niched_pair(fresh).expect("dec fresh");
+            heap.dec_rc_niched_pair(from_sent).expect("dec sent");
         }
-        assert!(heap.dec_rc_niched_pair(raw).is_ok());
-        assert_eq!(heap.live_objects(), 0);
-        assert!(heap.niched_pair_get(0, 0).is_err());
-        assert!(heap.inc_rc_niched_pair(0).is_ok());
-        assert!(heap.dec_rc_niched_pair(0).is_ok());
-        let l = heap.alloc_niched_pair(0, 0).expect("l");
-        let r = heap.alloc_niched_pair(0, 0).expect("r");
-        let root = heap.alloc_niched_pair(l, r).expect("root");
-        assert_eq!(heap.niched_pair_get(root, 0).expect("g0"), l);
-        assert_eq!(heap.niched_pair_get(root, 1).expect("g1"), r);
-        assert!(heap.niched_pair_get(root, 2).is_err());
-        let reused = heap.reuse_niched_pair(root, 0, 0).expect("reuse uniq");
-        assert_eq!(reused, root);
-        heap.inc_rc_niched_pair(reused).expect("inc");
-        let fresh = heap.reuse_niched_pair(reused, 0, 0).expect("reuse shared");
-        assert_ne!(fresh, reused);
-        let from_sent = heap.reuse_niched_pair(0, 0, 0).expect("reuse sentinel");
-        heap.dec_rc_niched_pair(reused).expect("dec reused");
-        heap.dec_rc_niched_pair(fresh).expect("dec fresh");
-        heap.dec_rc_niched_pair(from_sent).expect("dec sent");
         assert_eq!(heap.live_objects(), 0);
     }
 }

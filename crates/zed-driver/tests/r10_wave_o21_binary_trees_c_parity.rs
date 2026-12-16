@@ -20,6 +20,7 @@ use zed_driver::{
     compile_source_with_mode, run_jit, verify_differential_with_mode,
 };
 use zed_rt::RtHeap;
+use zed_rt::pair_slab_codec::OwnedNichedPair;
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -95,13 +96,14 @@ fn assert_scaling(
     Ok(())
 }
 
-fn build_niched_tree(heap: &mut RtHeap, depth: usize) -> u64 {
+fn build_niched_tree(heap: &mut RtHeap, depth: usize) -> OwnedNichedPair {
     if depth == 0 {
-        return 0;
+        return OwnedNichedPair::leaf();
     }
     let l = build_niched_tree(heap, depth - 1);
     let r = build_niched_tree(heap, depth - 1);
-    heap.alloc_niched_pair(l, r).unwrap_or(0)
+    heap.alloc_niched_pair_owned(l, r)
+        .unwrap_or_else(|_| OwnedNichedPair::leaf())
 }
 
 #[test]
@@ -162,7 +164,7 @@ fn o21_benchkit_slab_reuse_zero_alloc_and_fresh_linear_scaling() -> TestRes {
     // 1. Pre-warmed PairSlab recycling repeated depth-7 trees (127 nodes/tree) -> ExpectZero OS bytes.
     let mut warm_heap = RtHeap::new();
     let warm = build_niched_tree(&mut warm_heap, 7);
-    warm_heap.dec_rc_niched_pair(warm)?;
+    warm_heap.release_niched_pair(warm)?;
     assert_eq!(warm_heap.live_objects(), 0);
 
     let rep_zero = check_scaling(
@@ -174,8 +176,8 @@ fn o21_benchkit_slab_reuse_zero_alloc_and_fresh_linear_scaling() -> TestRes {
             let mut acc = 0u64;
             for _ in 0..iters {
                 let root = build_niched_tree(&mut warm_heap, 7);
-                acc ^= root;
-                let _ = warm_heap.dec_rc_niched_pair(root);
+                acc ^= root.raw();
+                let _ = warm_heap.release_niched_pair(root);
             }
             black_box(acc)
         },
@@ -197,12 +199,14 @@ fn o21_benchkit_slab_reuse_zero_alloc_and_fresh_linear_scaling() -> TestRes {
         |n| n,
         |&nodes| {
             let mut heap = RtHeap::new();
-            let mut root = 0u64;
+            let mut root = OwnedNichedPair::leaf();
             for _ in 0..nodes {
-                root = heap.alloc_niched_pair(root, 0).unwrap_or(0);
+                root = heap
+                    .alloc_niched_pair_owned(root, OwnedNichedPair::leaf())
+                    .unwrap_or_else(|_| OwnedNichedPair::leaf());
             }
             keep(&root);
-            let _ = heap.dec_rc_niched_pair(root);
+            let _ = heap.release_niched_pair(root);
             black_box(heap.live_objects())
         },
     )?;
