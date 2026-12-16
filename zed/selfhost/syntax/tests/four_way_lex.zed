@@ -15,6 +15,8 @@ import syntax.lexer.string_decode.{decode_string_literal};
 
 import syntax.token.{Token};
 
+import syntax.token_eq.{float_suffix_is_valid, tok_kind_eq};
+
 /// Folds `v` into `acc` modulo `1_000_000_007`.
 ///
 /// ## Params
@@ -50,4 +52,48 @@ four_way_lex_checksum(src: Utf8String, lit: Utf8String) -> int {
   }.a;
   dec_len = match decode_string_literal(lit) { #none -> 0, s -> s.byte_len + 1 };
   fold(fold(fold(fold(tok_acc, lexed.tokens.len), lexed.errors.len), interner_len(it)), dec_len)
+}
+
+/// Verifies `float_suffix_is_valid` against all 17 canonical suffixes and invalid negative controls, plus
+/// `tok_kind_eq` reflexivity on lexed tokens.
+///
+/// ## Returns
+/// `200` if all checks pass, or a negative error code indicating the first failing check.
+four_way_float_suffix_parity() -> int {
+  valid = [
+    "f16",
+    "bf16",
+    "f32",
+    "f64",
+    "f128",
+    "tf32",
+    "f8e4m3",
+    "f8e4m3fn",
+    "f8e4m3fnuz",
+    "f8e5m2",
+    "bf8",
+    "f8e5m2fnuz",
+    "f6e2m3",
+    "f6e3m2",
+    "f4e2m1",
+    "f8e8m0",
+    "e8m0",
+  ];
+  bad = ["", "f8", "f24", "bf32", "f256", "F32", "i32"];
+  ok_v = loop i {
+    initial .ok = true;
+    while i < valid.len;
+    ok' = ok && float_suffix_is_valid(valid[i] else #outOfBounds -> "");
+  }.ok;
+  ok_b = loop i {
+    initial .ok = true;
+    while i < bad.len;
+    ok' = ok && !float_suffix_is_valid(bad[i] else #outOfBounds -> "f32");
+  }.ok;
+  (_it, lexed) = lex_recovering(file_id_new(0), "f(x) = x + 1;", interner_new());
+  ok_eq = match lexed.tokens[0] else #outOfBounds -> #none {
+    #none -> false,
+    tok -> tok_kind_eq(tok.kind, tok.kind),
+  };
+  if !ok_v { -1 } else if !ok_b { -2 } else if !ok_eq { -3 } else { 200 }
 }

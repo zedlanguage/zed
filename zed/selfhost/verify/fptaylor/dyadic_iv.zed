@@ -175,20 +175,21 @@ dyadic_iv_min_abs(iv: DyadicInterval) -> Dyadic {
   }
 }
 
-/// Outwardly widens [iv] by non-negative radius [rad] (`[lo - rad, hi + rad]`).
+/// Outwardly widens [iv] by the absolute magnitude of [rad] (`[lo - |rad|, hi + |rad|]`).
 ///
-/// Mirrors `DyadicInterval::inflate`.
+/// Taking `dyadic_abs(rad)` preserves the enclosure invariant `iv ⊆ dyadic_iv_inflate(iv, rad)` even if a
+/// caller passes a negative dyadic radius. Mirrors `DyadicInterval::inflate`.
 ///
 /// ## Params
 /// - [iv]: base dyadic interval.
-/// - [rad]: non-negative radius.
+/// - [rad]: inflation radius (magnitude is used).
 ///
 /// ## Returns
 /// Widened [DyadicInterval].
-dyadic_iv_inflate(iv: DyadicInterval, rad: Dyadic) -> DyadicInterval = DyadicInterval(
-  lo: dyadic_sub_lo(iv.lo, rad),
-  hi: dyadic_add_hi(iv.hi, rad),
-);
+dyadic_iv_inflate(iv: DyadicInterval, rad: Dyadic) -> DyadicInterval {
+  r = dyadic_abs(rad);
+  DyadicInterval(lo: dyadic_sub_lo(iv.lo, r), hi: dyadic_add_hi(iv.hi, r))
+}
 
 /// Negates [iv] to `[-hi, -lo]`.
 ///

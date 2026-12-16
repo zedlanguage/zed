@@ -244,20 +244,21 @@ rat_iv_min_abs(iv: RatInterval) -> Rat {
 /// Exact midpoint rational.
 rat_iv_midpoint(iv: RatInterval) -> Rat = rat_mul(rat_add(iv.lo, iv.hi), rat_inv_pow2(1));
 
-/// Widens [iv] outward by non-negative radius [rad] to `[lo - rad, hi + rad]`.
+/// Widens [iv] outward by the absolute magnitude of [rad] to `[lo - |rad|, hi + |rad|]`.
 ///
-/// Mirrors `RatInterval::inflate`.
+/// Taking `rat_abs(rad)` preserves the enclosure invariant `iv ⊆ rat_iv_inflate(iv, rad)` even if a caller
+/// passes a negative radius. Mirrors `RatInterval::inflate`.
 ///
 /// ## Params
 /// - [iv]: base interval.
-/// - [rad]: non-negative radius.
+/// - [rad]: inflation radius (magnitude is used).
 ///
 /// ## Returns
 /// Outward-tightened widened interval.
-rat_iv_inflate(iv: RatInterval, rad: Rat) -> RatInterval = RatInterval(
-  lo: round_down_if_wide(rat_sub(iv.lo, rad)),
-  hi: round_up_if_wide(rat_add(iv.hi, rad)),
-);
+rat_iv_inflate(iv: RatInterval, rad: Rat) -> RatInterval {
+  r = rat_abs(rad);
+  RatInterval(lo: round_down_if_wide(rat_sub(iv.lo, r)), hi: round_up_if_wide(rat_add(iv.hi, r)))
+}
 
 /// Negates [iv] to `[-hi, -lo]`.
 ///

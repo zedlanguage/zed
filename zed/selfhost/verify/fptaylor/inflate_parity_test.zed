@@ -1,0 +1,90 @@
+//! Pure-Zed unit and 4-way parity tests for `rat_iv_inflate` and `dyadic_iv_inflate` negative-radius
+//! enclosure invariants (`zed/selfhost/verify/fptaylor/inflate_parity_test.zed`).
+//!
+//! Mirrors: crates/zed-verify/src/fptaylor/interval.rs
+
+import num.rat.{Rat, rat_eq, rat_neg, rat_zero};
+
+import verify.codec_int.{rat_cmp_int, rat_from_zed, rat_new_zed, safe_shl};
+
+import verify.fptaylor.dyadic_base.{
+  dyadic_cmp,
+  dyadic_norm_lo,
+  dyadic_neg,
+  dyadic_overflow,
+  dyadic_pow2,
+  dyadic_zero,
+};
+
+import verify.fptaylor.dyadic_iv.{DyadicInterval, dyadic_iv_inflate, dyadic_iv_is_overflow};
+
+import verify.fptaylor.interval_base.{RatInterval, rat_iv_from_i64_range, rat_iv_inflate, rat_iv_new};
+
+/// Named constant `PASS_SCORE` returned by [main] when every enclosure invariant holds.
+local PASS_SCORE = 100;
+
+/// Named constant `WIDE_SHIFT_BITS` used to construct a denominator exceeding the 64-bit tightening cap.
+local WIDE_SHIFT_BITS = 120;
+
+/// Verifies `rat_iv_inflate` preserves `[lo, hi]` enclosure across negative, zero, positive, and wide radii.
+///
+/// ## Returns
+/// `true` iff every rational interval inflation check passes.
+check_rat_iv_inflate() -> bool {
+  iv = match rat_iv_from_i64_range(2, 5) {
+    #some(v) -> v,
+    #none -> RatInterval(lo: rat_zero(), hi: rat_zero()),
+  };
+  neg_rad = rat_from_zed(-10);
+  widened = rat_iv_inflate(iv, neg_rad);
+  ok_neg = rat_cmp_int(widened.lo, widened.hi) <= 0
+    && rat_cmp_int(widened.lo, iv.lo) <= 0
+    && rat_cmp_int(widened.hi, iv.hi) >= 0
+    && rat_eq(widened.lo, rat_from_zed(-8))
+    && rat_eq(widened.hi, rat_from_zed(15));
+  z_iv = rat_iv_inflate(iv, rat_zero());
+  ok_zero = rat_eq(z_iv.lo, iv.lo) && rat_eq(z_iv.hi, iv.hi);
+  pos_rad = rat_new_zed(1, 3) else #divByZero -> rat_zero();
+  pos_iv = rat_iv_inflate(iv, pos_rad);
+  ok_pos = rat_cmp_int(pos_iv.lo, iv.lo) < 0 && rat_cmp_int(pos_iv.hi, iv.hi) > 0;
+  lo = rat_new_zed(1, 7) else #divByZero -> rat_zero();
+  hi = rat_new_zed(2, 7) else #divByZero -> rat_zero();
+  w_base = match rat_iv_new(lo, hi) { #some(v) -> v, #none -> RatInterval(lo: rat_zero(), hi: rat_zero()) };
+  big_den = safe_shl(1, WIDE_SHIFT_BITS) + 3;
+  wide_r = rat_new_zed(1, big_den) else #divByZero -> rat_zero();
+  wide_neg = rat_neg(wide_r);
+  w_out = rat_iv_inflate(w_base, wide_neg);
+  ok_wide = rat_cmp_int(w_out.lo, lo) <= 0
+    && rat_cmp_int(w_out.hi, hi) >= 0
+    && rat_cmp_int(w_out.lo, w_out.hi) <= 0;
+  ok_neg && ok_zero && ok_pos && ok_wide
+}
+
+/// Verifies `dyadic_iv_inflate` preserves `[lo, hi]` enclosure across negative, zero, positive, and overflow
+/// radii.
+///
+/// ## Returns
+/// `true` iff every dyadic interval inflation check passes.
+check_dyadic_iv_inflate() -> bool {
+  iv = DyadicInterval(lo: dyadic_norm_lo(2, 0), hi: dyadic_norm_lo(5, 0));
+  neg_rad = dyadic_neg(dyadic_norm_lo(10, 0));
+  widened = dyadic_iv_inflate(iv, neg_rad);
+  ok_neg = dyadic_cmp(widened.lo, widened.hi) <= 0
+    && dyadic_cmp(widened.lo, iv.lo) <= 0
+    && dyadic_cmp(widened.hi, iv.hi) >= 0
+    && dyadic_cmp(widened.lo, dyadic_norm_lo(-8, 0)) == 0
+    && dyadic_cmp(widened.hi, dyadic_norm_lo(15, 0)) == 0;
+  z_iv = dyadic_iv_inflate(iv, dyadic_zero());
+  ok_zero = dyadic_cmp(z_iv.lo, iv.lo) == 0 && dyadic_cmp(z_iv.hi, iv.hi) == 0;
+  pos_iv = dyadic_iv_inflate(iv, dyadic_pow2(-2));
+  ok_pos = dyadic_cmp(pos_iv.lo, iv.lo) < 0 && dyadic_cmp(pos_iv.hi, iv.hi) > 0;
+  ovf_iv = dyadic_iv_inflate(iv, dyadic_overflow());
+  ok_ovf = dyadic_iv_is_overflow(ovf_iv);
+  ok_neg && ok_zero && ok_pos && ok_ovf
+}
+
+/// 4-way differential parity entrypoint returning [PASS_SCORE] when all inflation invariants hold.
+///
+/// ## Returns
+/// `100` on pass, `0` on failure.
+main() -> int = if check_rat_iv_inflate() && check_dyadic_iv_inflate() then PASS_SCORE else 0;

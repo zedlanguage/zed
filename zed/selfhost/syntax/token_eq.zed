@@ -96,3 +96,33 @@ tok_kind_eq(a: TokenKind, b: TokenKind) -> bool = match (a, b) {
   // Any other pair is equal exactly when both are the same payload-free variant.
   _other -> tok_kind_tag(a) == tok_kind_tag(b),
 };
+
+/// Returns `true` iff [suffix] is a valid Zed floating-point literal width suffix.
+///
+/// Mirrors `FloatSuffix::is_valid_suffix` in `crates/zed-syntax/src/token.rs` 1-to-1.
+///
+/// ## Params
+/// - [suffix]: Candidate floating-point width suffix text.
+///
+/// ## Returns
+/// `true` for all 17 canonical floating-point literal suffixes, `false` otherwise.
+float_suffix_is_valid(suffix: Utf8String) -> bool = match suffix {
+  "f16" -> true,
+  "bf16" -> true,
+  "f32" -> true,
+  "f64" -> true,
+  "f128" -> true,
+  "tf32" -> true,
+  "f8e4m3" -> true,
+  "f8e4m3fn" -> true,
+  "f8e4m3fnuz" -> true,
+  "f8e5m2" -> true,
+  "bf8" -> true,
+  "f8e5m2fnuz" -> true,
+  "f6e2m3" -> true,
+  "f6e3m2" -> true,
+  "f4e2m1" -> true,
+  "f8e8m0" -> true,
+  "e8m0" -> true,
+  _ -> false,
+};
