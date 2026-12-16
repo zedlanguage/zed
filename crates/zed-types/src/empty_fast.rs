@@ -27,7 +27,7 @@ pub(crate) fn int_set_is_empty(set: &IntSet) -> Result<bool, TypeRefusal> {
     }
 }
 
-pub(crate) fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
+fn quick_empty_leaf(arena: &TypeArena, ty: TypeId) -> Option<bool> {
     match arena.get(ty)? {
         TypeNode::Never => Some(true),
         TypeNode::Any
@@ -48,6 +48,16 @@ pub(crate) fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
         TypeNode::Record(rec) if rec.fields.is_empty() => Some(false),
         _ => None,
     }
+}
+
+pub(crate) fn quick_empty_check(arena: &TypeArena, ty: TypeId) -> Option<bool> {
+    if let Some(TypeNode::Union(members)) = arena.get(ty) {
+        return members
+            .first()
+            .and_then(|&m| quick_empty_leaf(arena, m))
+            .filter(|&is_emp| !is_emp);
+    }
+    quick_empty_leaf(arena, ty)
 }
 
 pub(crate) fn quick_subtype_pair(arena: &TypeArena, sub: TypeId, sup: TypeId) -> Option<bool> {

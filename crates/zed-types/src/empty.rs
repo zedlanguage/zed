@@ -21,6 +21,7 @@ use crate::empty_record::schedule_record_clause;
 use crate::empty_set::{schedule_range_clause, schedule_set_clause};
 use crate::empty_tuple::{TupleWorkState, schedule_tuple_clause, step_tuple_work};
 use crate::error::TypeRefusal;
+use crate::subtype::{try_zero_alloc_empty, try_zero_alloc_subtype};
 
 /// Memoization key for completed emptiness and subtyping queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,43 +33,36 @@ pub(crate) enum MemoKey {
 /// Explicit iterative worklist goal evaluated by [`EmptyEngine`].
 #[derive(Clone, Debug)]
 pub(crate) enum EmptyGoal {
-    /// Decide `is_empty(ty)`.
     EmptyType(TypeId),
-    /// Decide `is_subtype(sub, sup)` (`is_empty(sub \ sup)`).
     Subtype(TypeId, TypeId),
-    /// Decide `is_empty((⋂ pos) \ (⋃ neg))`.
-    ConjDiff { pos: Vec<TypeId>, neg: Vec<TypeId> },
-    /// Decide `ty <: int[0..=hi]` (when `hi = Some(max)`) or `ty <: int[0..<k]`
-    /// for some finite `k` (when `hi = None`).
-    IntSubBound { ty: TypeId, hi: Option<Int> },
-    /// Decide `is_empty(dnf)`.
+    ConjDiff {
+        pos: Vec<TypeId>,
+        neg: Vec<TypeId>,
+    },
+    /// Decide `ty <: int[0..=hi]` (or `int[0..<k]` for finite `k` when `hi = None`).
+    IntSubBound {
+        ty: TypeId,
+        hi: Option<Int>,
+    },
     Dnf(Box<Dnf>),
-    /// Decide `is_empty(payload_expr)`.
     Payload(PayloadExpr),
-    /// Evaluate `TupleWorkState` step.
     TupleWork(Box<TupleWorkState>),
-    /// Evaluate `FnWorkState` step.
     FnWork(Box<FnWorkState>),
     /// Evaluate `FnDisjState` step (`O(N + M)` shared-negative arrow union check).
     FnDisj(Box<FnDisjState>),
-    /// Evaluate filtered array length-partition cover across `neg_arrs` + `neg_fns`.
     ArrayPartition(Box<ArrayPartitionState>),
-    /// Evaluate ALL goals in `pending` (short-circuiting on `false`).
     All {
         pending: Vec<Self>,
         memo: Option<MemoKey>,
     },
-    /// Continuation for `All` expecting the latest child's boolean result.
     AllCont {
         pending: Vec<Self>,
         memo: Option<MemoKey>,
     },
-    /// Evaluate ANY goal in `pending` (short-circuiting on `true`).
     Any {
         pending: Vec<Self>,
         memo: Option<MemoKey>,
     },
-    /// Continuation for `Any` expecting the latest child's boolean result.
     AnyCont {
         pending: Vec<Self>,
         memo: Option<MemoKey>,
@@ -77,10 +71,7 @@ pub(crate) enum EmptyGoal {
     Negate(Box<Self>),
     /// Post-step flipping the top result on the value stack.
     FlipTop,
-    /// Conservative unproven-cover fallback: returns `Ok(false)` at top-level
-    /// positive polarity (`neg_depth == 0`) without memoizing `false`, and
-    /// refuses with [`TypeRefusal`] under `Negate` (`neg_depth > 0`) so an
-    /// unproven disjunction cover is never flipped into unsound emptiness.
+    /// Conservative unproven-cover fallback (`Ok(false)` at `neg_depth == 0`, refusal under `Negate`).
     ConservativeFalse(&'static str),
     /// Record top result under `MemoKey` without consuming it.
     RecordMemo(MemoKey),
@@ -125,11 +116,19 @@ impl<'a> EmptyEngine<'a> {
 
     /// Decides whether `ty` denotes the empty set (`∅`).
     pub fn is_empty(&mut self, ty: TypeId) -> Result<bool, TypeRefusal> {
+        self.arena.check_capacity()?;
+        if let Some(fast) = try_zero_alloc_empty(self.arena, ty) {
+            return Ok(fast);
+        }
         self.run_goal(EmptyGoal::EmptyType(ty))
     }
 
     /// Decides whether `sub <: sup` (`sub \ sup == ∅`).
     pub fn is_subtype(&mut self, sub: TypeId, sup: TypeId) -> Result<bool, TypeRefusal> {
+        self.arena.check_capacity()?;
+        if let Some(fast) = try_zero_alloc_subtype(self.arena, sub, sup) {
+            return Ok(fast);
+        }
         self.run_goal(EmptyGoal::Subtype(sub, sup))
     }
 

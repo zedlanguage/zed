@@ -2,7 +2,9 @@
 //! disjointness session APIs built on [`EmptyEngine`].
 
 use crate::arena::{TypeArena, TypeId};
+use crate::carrier::CarrierMask;
 use crate::empty::EmptyEngine;
+use crate::empty_fast::{quick_empty_check, quick_subtype_pair};
 use crate::error::TypeRefusal;
 
 /// Reusable memoized semantic subtyping checker borrowing a [`TypeArena`].
@@ -125,6 +127,34 @@ impl TypeArena {
     pub fn is_subtype(&self, sub: TypeId, sup: TypeId) -> bool {
         self.try_is_subtype(sub, sup).unwrap_or(false)
     }
+}
+
+pub(crate) fn try_zero_alloc_empty(arena: &TypeArena, ty: TypeId) -> Option<bool> {
+    if arena.has_invalid_mu(ty) {
+        return None;
+    }
+    quick_empty_check(arena, ty)
+}
+
+pub(crate) fn try_zero_alloc_subtype(arena: &TypeArena, sub: TypeId, sup: TypeId) -> Option<bool> {
+    if arena.has_invalid_mu(sub) || arena.has_invalid_mu(sup) {
+        return None;
+    }
+    if sub == sup || sub == arena.never || sup == arena.any {
+        return Some(true);
+    }
+    if arena.get(sub).is_none() || arena.get(sup).is_none() {
+        return Some(false);
+    }
+    if arena.carriers(sub).diff(arena.full_carriers(sup)) == CarrierMask::EMPTY {
+        return Some(true);
+    }
+    if !arena.carriers(sub).intersects(arena.carriers(sup))
+        && quick_empty_check(arena, sub) == Some(false)
+    {
+        return Some(false);
+    }
+    quick_subtype_pair(arena, sub, sup)
 }
 
 #[cfg(test)]
