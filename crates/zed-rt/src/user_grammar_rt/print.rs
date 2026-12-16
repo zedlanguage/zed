@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::{RtGExpr, RtGrammarOutcome, RtGrammarProgram, RtGrammarVal, RtRepeatKind, RtRuleKind};
+use super::{
+    RtCharClass, RtGExpr, RtGrammarOutcome, RtGrammarProgram, RtGrammarVal, RtRepeatKind,
+    RtRuleKind,
+};
 
 enum PrintTask<'a> {
     Rule {
@@ -144,7 +147,7 @@ fn push_expr_print<'a>(
         }
         RtGExpr::Choice { start, len } => {
             let slice = &prog.children[*start as usize..*start as usize + usize::from(*len)];
-            let Some(alt) = pick_choice_alt(prog, slice, val) else {
+            let Some(alt) = pick_choice_alt(prog, slice, val, phrase) else {
                 return false;
             };
             stack.push(PrintTask::Expr {
@@ -306,21 +309,155 @@ fn collect_union_refs(prog: &RtGrammarProgram, root: u32, out: &mut Vec<u32>) {
     }
 }
 
-fn pick_choice_alt(prog: &RtGrammarProgram, alts: &[u32], val: &RtGrammarVal) -> Option<u32> {
-    let RtGrammarVal::Record(fields) = val else {
-        return alts.first().copied();
-    };
-    let mut alt_syms = Vec::new();
-    for &alt in alts {
-        alt_syms.clear();
-        collect_expr_captures(prog, alt, &mut alt_syms);
-        alt_syms.sort_unstable();
-        alt_syms.dedup();
-        if fields_match_syms(fields, &alt_syms) {
-            return Some(alt);
+fn pick_choice_alt(
+    prog: &RtGrammarProgram,
+    alts: &[u32],
+    val: &RtGrammarVal,
+    phrase: bool,
+) -> Option<u32> {
+    match val {
+        RtGrammarVal::Record(fields) => {
+            let mut alt_syms = Vec::new();
+            alts.iter()
+                .copied()
+                .find(|&alt| alt_matches_record(prog, alt, fields, &mut alt_syms))
+        }
+        RtGrammarVal::Str(s) => alts
+            .iter()
+            .copied()
+            .find(|&alt| alt_matches_str(prog, alt, s, phrase)),
+        _ => None,
+    }
+}
+
+fn alt_matches_record(
+    prog: &RtGrammarProgram,
+    root: u32,
+    fields: &[(u32, RtGrammarVal)],
+    alt_syms: &mut Vec<u32>,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        match prog.exprs[eid as usize] {
+            RtGExpr::Choice { start, len } => {
+                let slice = &prog.children[start as usize..start as usize + usize::from(len)];
+                stack.extend(slice.iter().rev().copied());
+            }
+            RtGExpr::Item {
+                capture_sym: None,
+                primary,
+                repeat: RtRepeatKind::Once,
+                ..
+            } => stack.push(primary),
+            RtGExpr::RuleRef(ri) => {
+                if let Some(rule) = prog.rules.get(ri as usize) {
+                    let matched = match rule.kind {
+                        RtRuleKind::StructPhrase => fields_match_syms(fields, &rule.field_syms),
+                        RtRuleKind::Union => resolve_union_record_rule(prog, ri, fields).is_some(),
+                        RtRuleKind::Token | RtRuleKind::StructBinary => false,
+                    };
+                    if matched {
+                        return true;
+                    }
+                }
+            }
+            _ => {
+                alt_syms.clear();
+                collect_expr_captures(prog, eid, alt_syms);
+                alt_syms.sort_unstable();
+                alt_syms.dedup();
+                if fields_match_syms(fields, alt_syms) {
+                    return true;
+                }
+            }
         }
     }
-    alts.first().copied()
+    false
+}
+
+fn alt_matches_str(prog: &RtGrammarProgram, root: u32, s: &str, phrase: bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(eid) = stack.pop() {
+        match &prog.exprs[eid as usize] {
+            RtGExpr::Literal(lit) => {
+                if s == lit {
+                    return true;
+                }
+            }
+            RtGExpr::CharClass(cc) => {
+                let mut chars = s.chars();
+                if chars.next().is_some_and(|c| char_matches_class(c, *cc))
+                    && chars.next().is_none()
+                {
+                    return true;
+                }
+            }
+            RtGExpr::RuleRef(ri) => {
+                let text_rule = prog
+                    .rules
+                    .get(*ri as usize)
+                    .is_some_and(|r| matches!(r.kind, RtRuleKind::Token | RtRuleKind::Union));
+                if text_rule
+                    && matches!(
+                        super::parse_text(prog, *ri, s),
+                        RtGrammarOutcome::Ok(RtGrammarVal::Str(_))
+                    )
+                {
+                    return true;
+                }
+            }
+            RtGExpr::Choice { start, len } => {
+                let slice = &prog.children[*start as usize..*start as usize + usize::from(*len)];
+                stack.extend(slice.iter().rev().copied());
+            }
+            RtGExpr::Item {
+                capture_sym: None,
+                primary,
+                repeat: RtRepeatKind::Once,
+                ..
+            } => stack.push(*primary),
+            RtGExpr::Seq { start, len } => {
+                let slice = &prog.children[*start as usize..*start as usize + usize::from(*len)];
+                if seq_matches_literal_str(prog, slice, s, phrase) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn seq_matches_literal_str(prog: &RtGrammarProgram, slice: &[u32], s: &str, phrase: bool) -> bool {
+    let mut buf = String::new();
+    let mut stack: Vec<u32> = slice.iter().rev().copied().collect();
+    while let Some(eid) = stack.pop() {
+        match &prog.exprs[eid as usize] {
+            RtGExpr::Literal(lit) => push_text_token(&mut buf, lit, phrase),
+            RtGExpr::Seq { start, len } => {
+                let kids = &prog.children[*start as usize..*start as usize + usize::from(*len)];
+                stack.extend(kids.iter().rev().copied());
+            }
+            RtGExpr::Item {
+                capture_sym: None,
+                primary,
+                repeat: RtRepeatKind::Once,
+                ..
+            } => stack.push(*primary),
+            _ => return false,
+        }
+    }
+    buf == s
+}
+
+const fn char_matches_class(ch: char, cc: RtCharClass) -> bool {
+    match cc {
+        RtCharClass::Alpha => ch.is_ascii_alphabetic(),
+        RtCharClass::Digit => ch.is_ascii_digit(),
+        RtCharClass::Alnum => ch.is_ascii_alphanumeric(),
+        RtCharClass::Space => matches!(ch, ' ' | '\t' | '\r' | '\n'),
+        RtCharClass::Any => true,
+    }
 }
 
 fn collect_expr_captures(prog: &RtGrammarProgram, root: u32, out: &mut Vec<u32>) {

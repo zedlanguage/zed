@@ -1,7 +1,7 @@
-//! 128-bit integer magnitude bound lattice and bitwise/arithmetic transfer functions backing
+//! Signed 64-bit inline integer interval bound lattice and bitwise/arithmetic transfer functions backing
 //! `effects.cryptosafe_width` (`design/04-04 §7.3`).
 //!
-//! Mirrors: crates/zed-check/src/effects/cryptosafe_width.rs
+//! Mirrors: crates/zed-check/src/effects/cryptosafe_width_bounds.rs
 
 import check.s3_core.env.{CheckEnv, check_env_def_ty};
 
@@ -19,15 +19,21 @@ import syntax.ast.ids.{ExprId};
 
 import types.arena_node.{TypeId, arena_get};
 
-/// Maximum unsigned 128-bit integer magnitude (`2^128 - 1`).
-U128_MAX = 340282366920938463463374607431768211455;
+/// Minimum signed 64-bit inline integer (`-2^63`).
+I64_MIN = -9223372036854775808;
 
-/// Abstract integer magnitude bound within 128 bits.
+/// Maximum signed 64-bit inline integer (`2^63 - 1`).
+I64_MAX = 9223372036854775807;
+
+/// Half of `I64_MAX` (`2^62 - 1`), threshold for tight two's-complement bit cover.
+local I64_HALF_MAX = 4611686018427387903;
+
+/// Abstract signed 64-bit integer interval bound.
 ///
 /// ## Variants
-/// - [#fin]: Proved `|v| <= mag` (`0 <= mag <= 2^128 - 1`) and `v >= 0` when `nonneg` is true.
-/// - [#top]: Magnitude not statically proved `< 2^128`.
-type IntBound = #fin(int, bool) | #top;
+/// - [#fin]: Proved `lo <= v <= hi` within inline signed 64-bit `i64` (`[I64_MIN, I64_MAX]`).
+/// - [#top]: Range not statically proved to fit within inline signed 64-bit `i64`.
+type IntBound = #fin(int, int) | #top;
 
 /// Lattice join on [IntBound].
 ///
@@ -38,7 +44,10 @@ type IntBound = #fin(int, bool) | #top;
 /// ## Returns
 /// Joined [IntBound].
 ib_join(a: IntBound, b: IntBound) -> IntBound = match a {
-  #fin(ma, na) -> match b { #fin(mb, nb) -> #fin(if ma >= mb then ma else mb, na && nb), #top -> #top },
+  #fin(a0, a1) -> match b {
+    #fin(b0, b1) -> #fin(if a0 <= b0 then a0 else b0, if a1 >= b1 then a1 else b1),
+    #top -> #top,
+  },
   #top -> #top,
 };
 
@@ -51,14 +60,18 @@ ib_join(a: IntBound, b: IntBound) -> IntBound = match a {
 /// ## Returns
 /// Tightest [IntBound].
 ib_meet(a: IntBound, b: IntBound) -> IntBound = match a {
-  #fin(ma, na) -> match b {
-    #fin(mb, nb) -> #fin(if ma <= mb then ma else mb, na || nb),
-    #top -> #fin(ma, na),
+  #fin(a0, a1) -> match b {
+    #fin(b0, b1) -> {
+      lo = if a0 >= b0 then a0 else b0;
+      hi = if a1 <= b1 then a1 else b1;
+      if lo <= hi then #fin(lo, hi) else #fin(0, 0)
+    },
+    #top -> #fin(a0, a1),
   },
   #top -> b,
 };
 
-/// Returns smallest `2^k - 1 >= m` for `0 <= m <= U128_MAX`.
+/// Returns smallest `2^k - 1 >= m` for `0 <= m <= I64_MAX`.
 local bit_mask_cover(m: int) -> int = if m <= 0 { 0 } else {
   p = loop {
     initial .acc = 1;
@@ -68,20 +81,37 @@ local bit_mask_cover(m: int) -> int = if m <= 0 { 0 } else {
   p - 1
 };
 
-/// Signed cover `bit_mask_cover(m) + 1` clamped to `U128_MAX`.
-local signed_bit_cover(m: int) -> IntBound {
-  v = bit_mask_cover(m) + 1;
-  if v <= U128_MAX then #fin(v, false) else #top
+/// Tight two's-complement bit cover for signed bitwise operands within `i64`.
+local signed_bit_cover(a0: int, a1: int, b0: int, b1: int) -> IntBound {
+  m0 = if a0 < 0 then 0 - a0 else a0;
+  m1 = if a1 < 0 then 0 - a1 else a1;
+  m2 = if b0 < 0 then 0 - b0 else b0;
+  m3 = if b1 < 0 then 0 - b1 else b1;
+  ma = if m0 >= m1 then m0 else m1;
+  mb = if m2 >= m3 then m2 else m3;
+  m = if ma >= mb then ma else mb;
+  if m == 0 { #fin(0, 0) } else if m > I64_HALF_MAX { #fin(I64_MIN, I64_MAX) } else {
+    c = bit_mask_cover(m);
+    #fin(0 - c - 1, c)
+  }
 }
 
-/// Computes `2^k` for `0 <= k < 128`.
+/// Computes `2^k` for `0 <= k < 64`.
 local pow2_small(k: int) -> int = loop i {
   initial .p = 1;
   while i < k;
   p' = p * 2;
 }.p;
 
-/// Extracts a 128-bit magnitude bound from semantic `TypeId` [root] in [env].
+/// Arithmetic right shift matching Rust `i64 >> k` for `0 <= k <= 63`.
+local arith_shr_i64(v: int, k: int) -> int = if k >= 63 { if v < 0 then -1 else 0 } else if k <= 0 {
+  v
+} else {
+  d = pow2_small(k);
+  if v >= 0 { v div d else #divByZero -> 0 } else { 0 - ((0 - v + d - 1) div d else #divByZero -> 0) }
+};
+
+/// Extracts a signed 64-bit interval bound from semantic `TypeId` [root] in [env].
 ///
 /// ## Params
 /// - [env]: Active `CheckEnv`.
@@ -99,15 +129,10 @@ type_bound(env: CheckEnv, root: TypeId) -> IntBound {
     match arena_get(env.arena, tid) {
       #int(dom) -> {
         b: IntBound = match dom.interval {
-          #empty -> #fin(0, true),
+          #empty -> #fin(0, 0),
           #range(lo, hi) -> match lo {
             #finite(lv) -> match hi {
-              #finite(hv) -> {
-                la = if lv < 0 then 0 - lv else lv;
-                ha = if hv < 0 then 0 - hv else hv;
-                mx = if la >= ha then la else ha;
-                if mx <= U128_MAX then #fin(mx, lv >= 0) else #top
-              },
+              #finite(hv) -> if lv >= I64_MIN && hv <= I64_MAX && lv <= hv then #fin(lv, hv) else #top,
               _ -> #top,
             },
             _ -> #top,
@@ -138,7 +163,7 @@ type_bound(env: CheckEnv, root: TypeId) -> IntBound {
   match st.acc { #none -> #top, b -> b }
 }
 
-/// Extracts a 128-bit bound from a definition's recorded semantic type.
+/// Extracts a signed 64-bit bound from a definition's recorded semantic type.
 ///
 /// ## Params
 /// - [env]: Active `CheckEnv`.
@@ -162,30 +187,41 @@ def_type_bound(env: CheckEnv, def_id: DefId) -> IntBound = match check_env_def_t
 /// Resulting [IntBound].
 eval_bin_bound(op_tag: int, lhs: IntBound, rhs: IntBound) -> IntBound = match lhs {
   #top -> #top,
-  #fin(a, na) -> match rhs {
+  #fin(a0, a1) -> match rhs {
     #top -> #top,
-    #fin(b, nb) -> if op_tag == 1 {
-      s = a + b;
-      if s <= U128_MAX then #fin(s, na && nb) else #top
+    #fin(b0, b1) -> if op_tag == 1 {
+      lo = a0 + b0;
+      hi = a1 + b1;
+      if lo >= I64_MIN && hi <= I64_MAX then #fin(lo, hi) else #top
     } else if op_tag == 2 {
-      s = a + b;
-      if s <= U128_MAX then #fin(s, false) else #top
+      lo = a0 - b1;
+      hi = a1 - b0;
+      if lo >= I64_MIN && hi <= I64_MAX then #fin(lo, hi) else #top
     } else if op_tag == 3 {
-      p = a * b;
-      if p <= U128_MAX then #fin(p, na && nb || p == 0) else #top
+      p0 = a0 * b0;
+      p1 = a0 * b1;
+      p2 = a1 * b0;
+      p3 = a1 * b1;
+      lo0 = if p0 <= p1 then p0 else p1;
+      lo1 = if p2 <= p3 then p2 else p3;
+      lo = if lo0 <= lo1 then lo0 else lo1;
+      hi0 = if p0 >= p1 then p0 else p1;
+      hi1 = if p2 >= p3 then p2 else p3;
+      hi = if hi0 >= hi1 then hi0 else hi1;
+      if lo >= I64_MIN && hi <= I64_MAX then #fin(lo, hi) else #top
     } else { #top },
   },
 };
 
 /// Evaluates `bitAnd` bound.
 local eval_bit_and_bound(b0: IntBound, b1: IntBound) -> IntBound = match b0 {
-  #fin(m0, nn0) -> match b1 {
-    #fin(m1, nn1) -> if nn0 && nn1 { #fin(if m0 <= m1 then m0 else m1, true) } else if nn0 {
-      #fin(m0, true)
-    } else if nn1 { #fin(m1, true) } else { signed_bit_cover(if m0 >= m1 then m0 else m1) },
-    #top -> if nn0 then #fin(m0, true) else #top,
+  #fin(a0, a1) -> match b1 {
+    #fin(c0, c1) -> if a0 >= 0 && c0 >= 0 { #fin(0, if a1 <= c1 then a1 else c1) } else if a0 >= 0 {
+      #fin(0, a1)
+    } else if c0 >= 0 { #fin(0, c1) } else { signed_bit_cover(a0, a1, c0, c1) },
+    #top -> if a0 >= 0 then #fin(0, a1) else #top,
   },
-  #top -> match b1 { #fin(m1, nn1) -> if nn1 then #fin(m1, true) else #top, #top -> #top },
+  #top -> match b1 { #fin(c0, c1) -> if c0 >= 0 then #fin(0, c1) else #top, #top -> #top },
 };
 
 /// Evaluates `shl` bound.
@@ -197,17 +233,25 @@ local eval_shl_bound(
   a1: ExprId,
 ) -> IntBound = match b0 {
   #top -> #top,
-  #fin(mag, nn) -> {
-    k_opt: int | #none = match eval_const_int(ast, interner, a1) {
-      #none -> match b1 { #fin(s, nb1) -> if nb1 then s else #none, #top -> #none },
-      v -> v,
+  #fin(lo, hi) -> {
+    range_opt: (int, int) | #none = match eval_const_int(ast, interner, a1) {
+      #none -> match b1 { #fin(k0, k1) -> if k0 >= 0 then (k0, k1) else #none, #top -> #none },
+      v -> if v >= 0 then (v, v) else #none,
     };
-    match k_opt {
+    match range_opt {
       #none -> #top,
-      k -> if k >= 0 && k < 128 {
-        shifted = mag * pow2_small(k);
-        if shifted <= U128_MAX then #fin(shifted, nn || mag == 0) else #top
-      } else { #top },
+      rng -> {
+        (klo, khi) = rng;
+        if lo == 0 && hi == 0 { #fin(0, 0) } else if khi >= 64 { #top } else {
+          l0 = lo * pow2_small(klo);
+          l1 = lo * pow2_small(khi);
+          h0 = hi * pow2_small(klo);
+          h1 = hi * pow2_small(khi);
+          s_lo = if l0 <= l1 then l0 else l1;
+          s_hi = if h0 >= h1 then h0 else h1;
+          if s_lo >= I64_MIN && s_hi <= I64_MAX then #fin(s_lo, s_hi) else #top
+        }
+      },
     }
   },
 };
@@ -248,11 +292,10 @@ eval_call_bound(
           b1 = memo.get(a1) else #notFound -> #top;
           if name == "bitAnd" { eval_bit_and_bound(b0, b1) } else if name == "bitOr" || name == "bitXor" {
             match b0 {
-              #fin(m0, nn0) -> match b1 {
-                #fin(m1, nn1) -> {
-                  mx = if m0 >= m1 then m0 else m1;
-                  if nn0 && nn1 then #fin(bit_mask_cover(mx), true) else signed_bit_cover(mx)
-                },
+              #fin(x0, x1) -> match b1 {
+                #fin(y0, y1) -> if x0 >= 0 && y0 >= 0 {
+                  #fin(0, bit_mask_cover(if x1 >= y1 then x1 else y1))
+                } else { signed_bit_cover(x0, x1, y0, y1) },
                 #top -> #top,
               },
               #top -> #top,
@@ -260,13 +303,14 @@ eval_call_bound(
           } else if name == "shr" {
             match b0 {
               #top -> #top,
-              #fin(mag, nn) -> match eval_const_int(ast, interner, a1) {
-                #none -> match b1 { #fin(_, nb1) -> if nb1 then #fin(mag, nn) else #top, #top -> #top },
-                k -> if k < 0 { #top } else if nn || mag == 0 {
-                  #fin(if k >= 128 { 0 } else { mag div pow2_small(k) else #divByZero -> 0 }, nn)
-                } else if k == 0 { #fin(mag, false) } else if k >= 128 { #fin(1, false) } else {
-                  #fin(((mag - 1) div pow2_small(k) else #divByZero -> 0) + 1, false)
+              #fin(lo, hi) -> match eval_const_int(ast, interner, a1) {
+                #none -> match b1 {
+                  #fin(klo, _) -> if klo >= 0 {
+                    #fin(if lo >= 0 then 0 else lo, if hi < 0 then -1 else hi)
+                  } else { #top },
+                  #top -> #top,
                 },
+                k -> if k < 0 { #top } else { #fin(arith_shr_i64(lo, k), arith_shr_i64(hi, k)) },
               },
             }
           } else if name == "shl" { eval_shl_bound(ast, interner, b0, b1, a1) } else { #top }

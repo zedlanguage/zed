@@ -84,12 +84,12 @@ pub(crate) const RULES_PART1: [RuleExplain; 48] = [
     },
     RuleExplain {
         code: "E_CRYPTOSAFE_UNBOUNDED_INT",
-        title: "Secret-dependent `int` operation not proved within 128 bits inside `@cryptosafe`",
+        title: "Secret-dependent `int` operation not proved within 64 bits inside `@cryptosafe`",
         severity: ERR,
-        summary: "Inside `@cryptosafe`, every secret-dependent integer operation must be statically proved to fit within 128 bits so execution never falls back to variable-time arbitrary-precision heap allocation.",
+        summary: "Inside `@cryptosafe`, every secret-dependent integer operation must be statically proved to fit within 64 bits so execution never falls back to variable-time arbitrary-precision heap allocation.",
         spec_ref: "design/04-type-system-and-verification/04-facets-units-and-security-part2.md §7.3",
         bad_example: "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = a * b;",
-        good_example: "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0xFFFF_FFFF) * bitAnd(b, 0xFFFF_FFFF);",
+        good_example: "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0x7FFF_FFFF) * bitAnd(b, 0x7FFF_FFFF);",
         typical_safety: LOCAL,
     },
     RuleExplain {

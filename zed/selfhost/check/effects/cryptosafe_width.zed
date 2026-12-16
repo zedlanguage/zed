@@ -1,8 +1,8 @@
-//! Static 128-bit integer width verification inside `@cryptosafe` scopes (`design/04-04 §7.3`).
+//! Static 64-bit inline integer width verification inside `@cryptosafe` scopes (`design/04-04 §7.3`).
 //!
-//! Secret-dependent `int` operations inside `@cryptosafe` functions or blocks whose magnitude is not
-//! statically proved `< 2^128` fail closed with `E_CRYPTOSAFE_UNBOUNDED_INT`. Strictly iterative `$O(|AST|)`
-//! post-order bound propagation.
+//! Secret-dependent `int` operations inside `@cryptosafe` functions or blocks whose range is not statically
+//! proved to fit within inline signed 64-bit `i64` (`[-2^63, 2^63 - 1]`) fail closed with
+//! `E_CRYPTOSAFE_UNBOUNDED_INT`. Strictly iterative `$O(|AST|)` post-order bound propagation.
 //!
 //! Mirrors: crates/zed-check/src/effects/cryptosafe_width.rs
 
@@ -15,8 +15,9 @@ import check.effects.cryptosafe_prop.{expr_secret_mask};
 import check.effects.cryptosafe_scan.{collect_cryptosafe_and_secrets};
 
 import check.effects.cryptosafe_width_bounds.{
+  I64_MAX,
+  I64_MIN,
   IntBound,
-  U128_MAX,
   def_type_bound,
   eval_bin_bound,
   eval_call_bound,
@@ -132,17 +133,17 @@ local compute_expr_bound(
   raw: IntBound = match arena_expr(ctx.ast, eid) {
     #int(_) -> match eval_const_int(ctx.ast, ctx.interner, eid) {
       #none -> #top,
-      v -> {
-        mag = if v < 0 then 0 - v else v;
-        if mag <= U128_MAX then #fin(mag, v >= 0) else #top
-      },
+      v -> if v >= I64_MIN && v <= I64_MAX then #fin(v, v) else #top,
     },
     #name(_) -> match rv_expr_resolution(ctx.resolved, eid) {
       #resSingle(d) -> def_bounds.get(d.raw) else #notFound -> def_type_bound(ctx.env, d),
       _ -> #top,
     },
     #unary(u) -> match u.op {
-      #neg -> match memo.get(u.operand) else #notFound -> #top { #fin(m, _) -> #fin(m, false), #top -> #top },
+      #neg -> match memo.get(u.operand) else #notFound -> #top {
+        #fin(lo, hi) -> if lo > I64_MIN then #fin(0 - hi, 0 - lo) else #top,
+        #top -> #top,
+      },
       #not -> #top,
     },
     #binary(b) -> {
@@ -372,7 +373,7 @@ check_cryptosafe_int_width(
     };
     spans = collect_offender_spans(ctx, scan, eval_res.mm, ordered);
     msg = "secret-dependent `int` operation inside `@cryptosafe` is not statically proved to fit within"
-      ++ " 128 bits";
+      ++ " 64 bits";
     loop i {
       initial .e = env;
       while i < spans.len;

@@ -1,5 +1,5 @@
-//! Regression tests for `@cryptosafe` static 128-bit integer width verification
-//! (`design/04-04 §7.3`, [`E_CRYPTOSAFE_UNBOUNDED_INT`]).
+//! Regression tests for `@cryptosafe` static 64-bit inline integer width verification
+//! (`design/04-04 §7.3`, [`E_CRYPTOSAFE_UNBOUNDED_INT`], including BUG-02 regressions).
 
 #![forbid(unsafe_code)]
 
@@ -25,21 +25,40 @@ fn count_width_diags(src: &str) -> usize {
 }
 
 #[test]
-fn cryptosafe_width_rejects_unbounded_secret_ops() -> TestRes {
+fn cryptosafe_width_rejects_unbounded_and_bigint_overflow_secret_ops() -> TestRes {
     assert_eq!(
         count_width_diags(
             "@cryptosafe\nf(a: int with taint(#secret), b: int with taint(#secret)) -> int = a * b;"
         ),
         1
     );
+    // BUG-02 exact repro: `shl(1, s)` with `s: int[0..=100]` allocates BigInt for s >= 63.
     assert_eq!(
         count_width_diags(
-            "@cryptosafe\nf(s: int with taint(#secret)) -> int = shl(bitAnd(s, 1), 128);"
+            "@cryptosafe\nf(s: int[0..=100] with taint(#secret)) -> int = shl(1, s);"
+        ),
+        1
+    );
+    // BUG-02 exact boundary: `s: int[0..=63]` reaches `2^63 > i64::MAX` -> rejected!
+    assert_eq!(
+        count_width_diags("@cryptosafe\nf(s: int[0..=63] with taint(#secret)) -> int = shl(1, s);"),
+        1
+    );
+    assert_eq!(
+        count_width_diags(
+            "@cryptosafe\nf(s: int with taint(#secret)) -> int = shl(bitAnd(s, 1), 63);"
         ),
         1
     );
     assert_eq!(
         count_width_diags("@cryptosafe\nf(a: int with taint(#secret)) -> int = bitAnd(a, -1);"),
+        1
+    );
+    // Negating `i64::MIN` overflows signed 64-bit (`+2^63` promotes to BigInt) -> rejected!
+    assert_eq!(
+        count_width_diags(
+            "@cryptosafe\nf(a: int[-9223372036854775808..=0] with taint(#secret)) -> int = -a;"
+        ),
         1
     );
     let bad_loop = r#"
@@ -54,22 +73,48 @@ f(s: int with taint(#secret)) -> int {
 }
 "#;
     assert!(count_width_diags(bad_loop) >= 1);
-    let bad_u128_ovf = r#"
+    // 32-bit unsigned product `(2^32 - 1)^2 > i64::MAX` promotes to BigInt -> rejected!
+    let bad_i64_ovf = r#"
 @cryptosafe
 f(a: int with taint(#secret), b: int with taint(#secret)) -> int {
-    local x = bitAnd(a, 0x1_FFFF_FFFF_FFFF_FFFF);
-    local y = bitAnd(b, 0x1_FFFF_FFFF_FFFF_FFFF);
+    local x = bitAnd(a, 0xFFFF_FFFF);
+    local y = bitAnd(b, 0xFFFF_FFFF);
     x * y
 }
 "#;
-    assert_eq!(count_width_diags(bad_u128_ovf), 1);
+    assert_eq!(count_width_diags(bad_i64_ovf), 1);
     Ok(())
 }
 
 #[test]
-fn cryptosafe_width_accepts_proved_bounded_and_public_ops() -> TestRes {
-    let ok_masked = "@cryptosafe\nf(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0xFFFF_FFFF) * bitAnd(b, 0xFFFF_FFFF);";
+fn cryptosafe_width_accepts_proved_inline_i64_and_public_ops() -> TestRes {
+    // 31-bit product `(2^31 - 1)^2 < 2^62 < i64::MAX` stays strictly inline.
+    let ok_masked = "@cryptosafe\nf(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0x7FFF_FFFF) * bitAnd(b, 0x7FFF_FFFF);";
     assert_eq!(count_width_diags(ok_masked), 0);
+
+    // BUG-02 safe boundary: `shl(1, s)` with `s: int[0..=62]` stays `<= 2^62 < i64::MAX`.
+    assert_eq!(
+        count_width_diags("@cryptosafe\nf(s: int[0..=62] with taint(#secret)) -> int = shl(1, s);"),
+        0
+    );
+    assert_eq!(
+        count_width_diags("@cryptosafe\nf(s: int[0..=61] with taint(#secret)) -> int = shl(1, s);"),
+        0
+    );
+
+    // Full signed i64 constant-time select (`i64::MIN..=i64::MAX`) stays strictly inline.
+    let ok_ct_select_i64 = r#"
+@cryptosafe
+ct_select_i64(
+    flag: int with taint(#secret),
+    a: int[-9223372036854775808..=9223372036854775807] with taint(#secret),
+    b: int[-9223372036854775808..=9223372036854775807] with taint(#secret),
+) -> int {
+    local mask = 0 - bitAnd(flag, 1);
+    bitXor(b, bitAnd(bitXor(a, b), mask))
+}
+"#;
+    assert_eq!(count_width_diags(ok_ct_select_i64), 0);
 
     let ok_public_shift = r#"
 @cryptosafe
@@ -84,14 +129,15 @@ f(a: int with taint(#secret)) -> int {
     let ok_refined = "@cryptosafe\nf(a: int[0..=65535] with taint(#secret), b: int[0..=65535] with taint(#secret)) -> int = a * b + (a - b) + (-a);";
     assert_eq!(count_width_diags(ok_refined), 0);
 
+    // 26-bit limbs (radix-2^25.5 / Poly1305) keep every product sum `< 2^57 < 2^63`.
     let ok_limb = r#"
 @cryptosafe
 f(a: int with taint(#secret), b: int with taint(#secret)) -> int {
-    local a0 = bitAnd(a, 0xF_FFFF_FFFF_FFFF);
-    local b0 = bitAnd(b, 0xF_FFFF_FFFF_FFFF);
+    local a0 = bitAnd(a, 0x3FF_FFFF);
+    local b0 = bitAnd(b, 0x3FF_FFFF);
     local p = a0 * b0 + a0 * (b0 * 19);
-    local c = shr(p, 51);
-    bitAnd(p, 0x7_FFFF_FFFF_FFFF) + c * 19
+    local c = shr(p, 26);
+    bitAnd(p, 0x3FF_FFFF) + c * 19
 }
 "#;
     assert_eq!(count_width_diags(ok_limb), 0);
@@ -145,12 +191,14 @@ fn cryptosafe_width_covers_bitwise_branches_unions_and_shifts() -> TestRes {
         "@cryptosafe\nf(a: int with taint(#secret)) -> int | #divByZero = bitAnd(a, 0xFF) div 3;",
         "@cryptosafe\nf(a: int with taint(#secret)) -> int = -(a + 1);",
         "@cryptosafe\nf(a: int with taint(#secret)) -> int = shl(a, 2);",
-        "@cryptosafe\nf(a: int[0..=340282366920938463463374607431768211456] with taint(#secret)) -> int = a + 1;",
-        "@cryptosafe\nf(a: int[-340282366920938463463374607431768211455..=0] with taint(#secret)) -> int = bitXor(a, 1);",
-        "@cryptosafe\nf(a: int[-340282366920938463463374607431768211455..=0] with taint(#secret)) -> int = bitAnd(a, -2);",
+        "@cryptosafe\nf(a: int[0..=9223372036854775808] with taint(#secret)) -> int = a + 1;",
+        "@cryptosafe\nf(a: int[-9223372036854775809..=0] with taint(#secret)) -> int = bitXor(a, 1);",
+        "@cryptosafe\nf(a: int[-9223372036854775809..=0] with taint(#secret)) -> int = bitAnd(a, -2);",
         "@cryptosafe\nf(k: int with taint(#secret)) -> int = k * 0;",
         "@cryptosafe\nf(k: int with taint(#secret)) -> int = 0 * k;",
         "@cryptosafe\nf(s: int[0..] with taint(#secret)) -> int = shl(0, s);",
+        "@cryptosafe\nf(a: int[0..=9223372036854775807] with taint(#secret)) -> int = a + 1;",
+        "@cryptosafe\nf(a: int[-9223372036854775808..=0] with taint(#secret)) -> int = a - 1;",
     ];
     for src in bad_cases {
         assert_eq!(count_width_diags(src), 1, "expected 1 diag for:\n{src}");

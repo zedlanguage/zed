@@ -1,156 +1,235 @@
 //! `@cryptosafe` constant-time Montgomery Curve25519 / X25519 (`mod 2^255 - 19`, RFC 7748 §5/§6.1)
-//! (`zed/lib/crypto/x25519.zed`, `PortCaps = []`). 5-limb radix-2^51 [Fe] keeps every secret intermediate
-//! statically `< 2^116 < 2^128` with zero arbitrary-precision widening.
+//! (`zed/lib/crypto/x25519.zed`, `PortCaps = []`). 10-limb radix-2^25.5 [Fe] keeps every secret intermediate
+//! statically `< 2^62 < 2^63` with zero arbitrary-precision `BigInt` allocation.
 
-// --- 1. 5-Limb Radix-2^51 Branchless Field Arithmetic over GF(2^255 - 19) ---
+// --- 1. 10-Limb Radix-2^25.5 Branchless Field Arithmetic over GF(2^255 - 19) ---
 
-/// Five radix-2^51 limbs of a Curve25519 field element.
-struct Fe { l0: int = 0, l1: int = 0, l2: int = 0, l3: int = 0, l4: int = 0 }
+/// Ten alternating 26/25-bit limbs of a Curve25519 field element (`ref10` representation).
+struct Fe {
+  l0: int = 0,
+  l1: int = 0,
+  l2: int = 0,
+  l3: int = 0,
+  l4: int = 0,
+  l5: int = 0,
+  l6: int = 0,
+  l7: int = 0,
+  l8: int = 0,
+  l9: int = 0,
+}
 
 /// The two outputs of a conditional field-element swap.
 struct FePair { lo: Fe, hi: Fe }
 
-/// Division-free branchless carry chain reducing 5 bounded `< 2^115` accumulators to `< 2^52`.
+/// Packs a 10-element limb array into [Fe].
 @cryptosafe
-fe_carry(
-  t0: int with taint(#secret),
-  t1: int with taint(#secret),
-  t2: int with taint(#secret),
-  t3: int with taint(#secret),
-  t4: int with taint(#secret),
-) -> Fe {
-  m115 = 0x7_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
-  m51 = 0x7_FFFF_FFFF_FFFF;
-  s0 = bitAnd(t0, m115);
-  c0 = shr(s0, 51);
-  r0 = bitAnd(s0, m51);
-  s1 = bitAnd(t1, m115) + c0;
-  c1 = shr(s1, 51);
-  r1 = bitAnd(s1, m51);
-  s2 = bitAnd(t2, m115) + c1;
-  c2 = shr(s2, 51);
-  r2 = bitAnd(s2, m51);
-  s3 = bitAnd(t3, m115) + c2;
-  c3 = shr(s3, 51);
-  r3 = bitAnd(s3, m51);
-  s4 = bitAnd(t4, m115) + c3;
-  c4 = shr(s4, 51);
-  r4 = bitAnd(s4, m51);
-  u0 = r0 + c4 * 19;
-  c0b = shr(u0, 51);
-  Fe(l0: bitAnd(u0, m51), l1: r1 + c0b, l2: r2, l3: r3, l4: r4)
+local fe_from_arr(v: [int]) -> Fe = Fe(
+  l0: v[0] else #outOfBounds -> 0,
+  l1: v[1] else #outOfBounds -> 0,
+  l2: v[2] else #outOfBounds -> 0,
+  l3: v[3] else #outOfBounds -> 0,
+  l4: v[4] else #outOfBounds -> 0,
+  l5: v[5] else #outOfBounds -> 0,
+  l6: v[6] else #outOfBounds -> 0,
+  l7: v[7] else #outOfBounds -> 0,
+  l8: v[8] else #outOfBounds -> 0,
+  l9: v[9] else #outOfBounds -> 0,
+);
+
+/// Unpacks [Fe] into a 10-element limb array.
+@cryptosafe
+local fe_to_arr(a: Fe) -> [int] = [a.l0, a.l1, a.l2, a.l3, a.l4, a.l5, a.l6, a.l7, a.l8, a.l9];
+
+/// Division-free branchless carry chain reducing 10 bounded `< 2^61` accumulators to 26/25-bit limbs.
+@cryptosafe
+local fe_carry_arr(t: [int]) -> Fe {
+  m61 = 0x1FFF_FFFF_FFFF_FFFF;
+  m37 = 0x1F_FFFF_FFFF;
+  m26 = 0x3FF_FFFF;
+  m25 = 0x1FF_FFFF;
+  lp = loop i {
+    initial .rs: [int] = [];
+    initial .carry = 0;
+    while i < 10;
+    s = bitAnd(t[i] else #outOfBounds -> 0, m61) + bitAnd(carry, m37);
+    ev = bitAnd(i, 1) == 0;
+    carry' = if ev { shr(s, 26) } else { shr(s, 25) };
+    rs' = rs.push(bitAnd(s, if ev { m26 } else { m25 }));
+  };
+  u0 = bitAnd(lp.rs[0] else #outOfBounds -> 0, m26) + bitAnd(lp.carry, m37) * 19;
+  l0 = bitAnd(u0, m26);
+  l1 = bitAnd(lp.rs[1] else #outOfBounds -> 0, m25) + shr(u0, 26);
+  fe_from_arr(
+    for i in 0..<10 { if i == 0 { l0 } else if i == 1 { l1 } else { lp.rs[i] else #outOfBounds -> 0 } },
+  )
 }
 
 /// Adds two Curve25519 field elements.
 @cryptosafe
 fe_add(a: Fe, b: Fe) -> Fe {
-  m = 0xF_FFFF_FFFF_FFFF;
-  fe_carry(
-    bitAnd(a.l0, m) + bitAnd(b.l0, m),
-    bitAnd(a.l1, m) + bitAnd(b.l1, m),
-    bitAnd(a.l2, m) + bitAnd(b.l2, m),
-    bitAnd(a.l3, m) + bitAnd(b.l3, m),
-    bitAnd(a.l4, m) + bitAnd(b.l4, m),
+  m = 0x3FF_FFFF;
+  aa = fe_to_arr(a);
+  bb = fe_to_arr(b);
+  fe_carry_arr(
+    for i in 0..<10 { bitAnd(aa[i] else #outOfBounds -> 0, m) + bitAnd(bb[i] else #outOfBounds -> 0, m) },
   )
 }
 
 /// Adds `4 * (2^255 - 19)` bias before subtracting so every limb stays strictly positive.
 @cryptosafe
 fe_sub(a: Fe, b: Fe) -> Fe {
-  m = 0xF_FFFF_FFFF_FFFF;
-  p4_0 = 0x1F_FFFF_FFFF_FFB4;
-  p4_n = 0x1F_FFFF_FFFF_FFFC;
-  fe_carry(
-    bitAnd(a.l0, m) + p4_0 - bitAnd(b.l0, m),
-    bitAnd(a.l1, m) + p4_n - bitAnd(b.l1, m),
-    bitAnd(a.l2, m) + p4_n - bitAnd(b.l2, m),
-    bitAnd(a.l3, m) + p4_n - bitAnd(b.l3, m),
-    bitAnd(a.l4, m) + p4_n - bitAnd(b.l4, m),
+  m = 0x3FF_FFFF;
+  mb = 0x1FFF_FFFF;
+  aa = fe_to_arr(a);
+  bb = fe_to_arr(b);
+  bias = [
+    268435380,
+    134217724,
+    268435452,
+    134217724,
+    268435452,
+    134217724,
+    268435452,
+    134217724,
+    268435452,
+    134217724,
+  ];
+  fe_carry_arr(
+    for i in 0..<10 {
+      bitAnd(aa[i] else #outOfBounds -> 0, m) + bitAnd(bias[i], mb) - bitAnd(bb[i] else #outOfBounds -> 0, m)
+    },
   )
 }
 
-/// Schoolbook 5x51-bit multiplication mod `2^255 - 19` (every product sum `< 2^111 < 2^128`).
+/// Schoolbook 10-limb radix-2^25.5 multiplication mod `2^255 - 19` (every sum `< 2^61 < 2^63`).
 @cryptosafe
 fe_mul(a: Fe, b: Fe) -> Fe {
-  m = 0xF_FFFF_FFFF_FFFF;
+  m = 0x3FF_FFFF;
   a0 = bitAnd(a.l0, m);
   a1 = bitAnd(a.l1, m);
   a2 = bitAnd(a.l2, m);
   a3 = bitAnd(a.l3, m);
   a4 = bitAnd(a.l4, m);
+  a5 = bitAnd(a.l5, m);
+  a6 = bitAnd(a.l6, m);
+  a7 = bitAnd(a.l7, m);
+  a8 = bitAnd(a.l8, m);
+  a9 = bitAnd(a.l9, m);
   b0 = bitAnd(b.l0, m);
   b1 = bitAnd(b.l1, m);
   b2 = bitAnd(b.l2, m);
   b3 = bitAnd(b.l3, m);
   b4 = bitAnd(b.l4, m);
+  b5 = bitAnd(b.l5, m);
+  b6 = bitAnd(b.l6, m);
+  b7 = bitAnd(b.l7, m);
+  b8 = bitAnd(b.l8, m);
+  b9 = bitAnd(b.l9, m);
+  a1_2 = a1 * 2;
+  a3_2 = a3 * 2;
+  a5_2 = a5 * 2;
+  a7_2 = a7 * 2;
+  a9_2 = a9 * 2;
   b1_19 = b1 * 19;
   b2_19 = b2 * 19;
   b3_19 = b3 * 19;
   b4_19 = b4 * 19;
-  t0 = a0 * b0 + a1 * b4_19 + a2 * b3_19 + a3 * b2_19 + a4 * b1_19;
-  t1 = a0 * b1 + a1 * b0 + a2 * b4_19 + a3 * b3_19 + a4 * b2_19;
-  t2 = a0 * b2 + a1 * b1 + a2 * b0 + a3 * b4_19 + a4 * b3_19;
-  t3 = a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0 + a4 * b4_19;
-  t4 = a0 * b4 + a1 * b3 + a2 * b2 + a3 * b1 + a4 * b0;
-  fe_carry(t0, t1, t2, t3, t4)
+  b5_19 = b5 * 19;
+  b6_19 = b6 * 19;
+  b7_19 = b7 * 19;
+  b8_19 = b8 * 19;
+  b9_19 = b9 * 19;
+  t0 = a0 * b0
+    + a1_2 * b9_19
+    + a2 * b8_19
+    + a3_2 * b7_19
+    + a4 * b6_19
+    + (a5_2 * b5_19 + a6 * b4_19 + a7_2 * b3_19 + a8 * b2_19 + a9_2 * b1_19);
+  t1 = a0 * b1
+    + a1 * b0
+    + a2 * b9_19
+    + a3 * b8_19
+    + a4 * b7_19
+    + (a5 * b6_19 + a6 * b5_19 + a7 * b4_19 + a8 * b3_19 + a9 * b2_19);
+  t2 = a0 * b2
+    + a1_2 * b1
+    + a2 * b0
+    + a3_2 * b9_19
+    + a4 * b8_19
+    + (a5_2 * b7_19 + a6 * b6_19 + a7_2 * b5_19 + a8 * b4_19 + a9_2 * b3_19);
+  t3 = a0 * b3
+    + a1 * b2
+    + a2 * b1
+    + a3 * b0
+    + a4 * b9_19
+    + (a5 * b8_19 + a6 * b7_19 + a7 * b6_19 + a8 * b5_19 + a9 * b4_19);
+  t4 = a0 * b4
+    + a1_2 * b3
+    + a2 * b2
+    + a3_2 * b1
+    + a4 * b0
+    + (a5_2 * b9_19 + a6 * b8_19 + a7_2 * b7_19 + a8 * b6_19 + a9_2 * b5_19);
+  t5 = a0 * b5
+    + a1 * b4
+    + a2 * b3
+    + a3 * b2
+    + a4 * b1
+    + (a5 * b0 + a6 * b9_19 + a7 * b8_19 + a8 * b7_19 + a9 * b6_19);
+  t6 = a0 * b6
+    + a1_2 * b5
+    + a2 * b4
+    + a3_2 * b3
+    + a4 * b2
+    + (a5_2 * b1 + a6 * b0 + a7_2 * b9_19 + a8 * b8_19 + a9_2 * b7_19);
+  t7 = a0 * b7
+    + a1 * b6
+    + a2 * b5
+    + a3 * b4
+    + a4 * b3
+    + (a5 * b2 + a6 * b1 + a7 * b0 + a8 * b9_19 + a9 * b8_19);
+  t8 = a0 * b8
+    + a1_2 * b7
+    + a2 * b6
+    + a3_2 * b5
+    + a4 * b4
+    + (a5_2 * b3 + a6 * b2 + a7_2 * b1 + a8 * b0 + a9_2 * b9_19);
+  t9 = a0 * b9 + a1 * b8 + a2 * b7 + a3 * b6 + a4 * b5 + (a5 * b4 + a6 * b3 + a7 * b2 + a8 * b1 + a9 * b0);
+  fe_carry_arr([t0, t1, t2, t3, t4, t5, t6, t7, t8, t9])
 }
 
 /// Multiplies `a` by the Curve25519 constant `a24 = (486662 - 2) / 4 = 121665`.
 @cryptosafe
 fe_mul_a24(a: Fe) -> Fe {
-  m = 0xF_FFFF_FFFF_FFFF;
-  fe_carry(
-    bitAnd(a.l0, m) * 121665,
-    bitAnd(a.l1, m) * 121665,
-    bitAnd(a.l2, m) * 121665,
-    bitAnd(a.l3, m) * 121665,
-    bitAnd(a.l4, m) * 121665,
-  )
+  m = 0x3FF_FFFF;
+  aa = fe_to_arr(a);
+  fe_carry_arr(for i in 0..<10 { bitAnd(aa[i] else #outOfBounds -> 0, m) * 121665 })
 }
 
-/// Strictly branchless constant-time swap with nonnegative 52-bit mask (zero secret branches).
+/// Strictly branchless constant-time swap with nonnegative 26-bit mask (zero secret branches).
 @cryptosafe
 fe_cswap(swap: int with taint(#secret), a: Fe, b: Fe) -> FePair {
-  m52 = 0xF_FFFF_FFFF_FFFF;
-  mask = bitAnd(swap, 1) * m52;
-  a0 = bitAnd(a.l0, m52);
-  b0 = bitAnd(b.l0, m52);
-  d0 = bitAnd(bitXor(a0, b0), mask);
-  a1 = bitAnd(a.l1, m52);
-  b1 = bitAnd(b.l1, m52);
-  d1 = bitAnd(bitXor(a1, b1), mask);
-  a2 = bitAnd(a.l2, m52);
-  b2 = bitAnd(b.l2, m52);
-  d2 = bitAnd(bitXor(a2, b2), mask);
-  a3 = bitAnd(a.l3, m52);
-  b3 = bitAnd(b.l3, m52);
-  d3 = bitAnd(bitXor(a3, b3), mask);
-  a4 = bitAnd(a.l4, m52);
-  b4 = bitAnd(b.l4, m52);
-  d4 = bitAnd(bitXor(a4, b4), mask);
-  FePair(
-    lo: Fe(
-      l0: bitXor(a0, d0),
-      l1: bitXor(a1, d1),
-      l2: bitXor(a2, d2),
-      l3: bitXor(a3, d3),
-      l4: bitXor(a4, d4),
-    ),
-    hi: Fe(
-      l0: bitXor(b0, d0),
-      l1: bitXor(b1, d1),
-      l2: bitXor(b2, d2),
-      l3: bitXor(b3, d3),
-      l4: bitXor(b4, d4),
-    ),
-  )
+  m = 0x3FF_FFFF;
+  mask = bitAnd(swap, 1) * m;
+  aa = fe_to_arr(a);
+  bb = fe_to_arr(b);
+  lo_a = for i in 0..<10 {
+    ai = bitAnd(aa[i] else #outOfBounds -> 0, m);
+    bi = bitAnd(bb[i] else #outOfBounds -> 0, m);
+    bitXor(ai, bitAnd(bitXor(ai, bi), mask))
+  };
+  hi_a = for i in 0..<10 {
+    ai = bitAnd(aa[i] else #outOfBounds -> 0, m);
+    bi = bitAnd(bb[i] else #outOfBounds -> 0, m);
+    bitXor(bi, bitAnd(bitXor(ai, bi), mask))
+  };
+  FePair(lo: fe_from_arr(lo_a), hi: fe_from_arr(hi_a))
 }
 
 /// Constant-time Fermat inversion `z^(2^255 - 21) mod p` over public exponent bits.
 @cryptosafe
 fe_inv(z: Fe) -> Fe {
   lp = loop step {
-    initial .acc = Fe(l0: 1, l1: 0, l2: 0, l3: 0, l4: 0);
+    initial .acc = Fe(l0: 1);
     while step < 255;
     t = 254 - step;
     sq = fe_mul(acc, acc);
@@ -160,7 +239,7 @@ fe_inv(z: Fe) -> Fe {
   lp.acc
 }
 
-// --- 2. RFC 7748 Clamping & Little-Endian 5-Limb Codecs ---
+// --- 2. RFC 7748 Clamping & Little-Endian 10-Limb Codecs ---
 
 /// RFC 7748 §5 scalar clamping: clears bits 0..2 and bit 255, sets bit 254.
 @cryptosafe
@@ -169,12 +248,12 @@ x25519_clamp_scalar(k: [int]) -> [int] = for i in 0..<32 {
   if i == 0 { bitAnd(raw, 248) } else if i == 31 { bitOr(bitAnd(raw, 127), 64) } else { raw }
 };
 
-/// Loads a little-endian word from a coordinate.
+/// Loads a 32-bit little-endian word from a coordinate (masks bit 255 at byte 31).
 @cryptosafe
-local fe_load_le64(u: [int], off: int) -> int {
+local fe_load_le32(u: [int], off: int) -> int {
   word = loop i {
     initial .bits = 0;
-    while i < 8;
+    while i < 4;
     mask = if off + i == 31 { 127 } else { 255 };
     byte = bitAnd(u[off + i] else #outOfBounds -> 0, mask);
     bits' = bitOr(bits, shl(byte, 8 * i));
@@ -182,90 +261,94 @@ local fe_load_le64(u: [int], off: int) -> int {
   word.bits
 }
 
-/// Decodes a 32-byte little-endian `u`-coordinate into 5x51-bit limbs, masking bit 255 per RFC 7748.
+/// Decodes a 32-byte little-endian `u`-coordinate into 10 radix-2^25.5 limbs, masking bit 255.
 @cryptosafe
 fe_from_bytes(u: [int]) -> Fe {
-  m51 = 0x7_FFFF_FFFF_FFFF;
+  m26 = 0x3FF_FFFF;
+  m25 = 0x1FF_FFFF;
   Fe(
-    l0: bitAnd(fe_load_le64(u, 0), m51),
-    l1: bitAnd(shr(fe_load_le64(u, 6), 3), m51),
-    l2: bitAnd(shr(fe_load_le64(u, 12), 6), m51),
-    l3: bitAnd(shr(fe_load_le64(u, 19), 1), m51),
-    l4: bitAnd(shr(fe_load_le64(u, 25), 4), m51),
+    l0: bitAnd(fe_load_le32(u, 0), m26),
+    l1: bitAnd(shr(fe_load_le32(u, 3), 2), m25),
+    l2: bitAnd(shr(fe_load_le32(u, 6), 3), m26),
+    l3: bitAnd(shr(fe_load_le32(u, 9), 5), m25),
+    l4: bitAnd(shr(fe_load_le32(u, 12), 6), m26),
+    l5: bitAnd(fe_load_le32(u, 16), m25),
+    l6: bitAnd(shr(fe_load_le32(u, 19), 1), m26),
+    l7: bitAnd(shr(fe_load_le32(u, 22), 3), m25),
+    l8: bitAnd(shr(fe_load_le32(u, 25), 4), m26),
+    l9: bitAnd(shr(fe_load_le32(u, 28), 6), m25),
   )
 }
 
 /// Constant-time full reduction to `[0, 2^255 - 20]` via branchless `k + 19` carry-bit select.
 @cryptosafe
 local fe_canonical(a: Fe) -> Fe {
-  m51 = 0x7_FFFF_FFFF_FFFF;
-  m52 = 0xF_FFFF_FFFF_FFFF;
-  r = fe_carry(bitAnd(a.l0, m52), bitAnd(a.l1, m52), bitAnd(a.l2, m52), bitAnd(a.l3, m52), bitAnd(a.l4, m52));
-  r2 = fe_carry(
-    bitAnd(r.l0, m52),
-    bitAnd(r.l1, m52),
-    bitAnd(r.l2, m52),
-    bitAnd(r.l3, m52),
-    bitAnd(r.l4, m52),
-  );
-  l0 = bitAnd(r2.l0, m51);
-  s1 = bitAnd(r2.l1, m52);
-  c1 = shr(s1, 51);
-  l1 = bitAnd(s1, m51);
-  s2 = bitAnd(r2.l2, m52) + c1;
-  c2 = shr(s2, 51);
-  l2 = bitAnd(s2, m51);
-  s3 = bitAnd(r2.l3, m52) + c2;
-  c3 = shr(s3, 51);
-  l3 = bitAnd(s3, m51);
-  s4 = bitAnd(r2.l4, m52) + c3;
-  c4 = shr(s4, 51);
-  l4 = bitAnd(s4, m51);
-  u0 = l0 + c4 * 19;
-  c0 = shr(u0, 51);
-  k0 = bitAnd(u0, m51);
-  k1 = l1 + c0;
-  q0 = k0 + 19;
-  qc0 = shr(q0, 51);
-  t0 = bitAnd(q0, m51);
-  q1 = k1 + qc0;
-  qc1 = shr(q1, 51);
-  t1 = bitAnd(q1, m51);
-  q2 = l2 + qc1;
-  qc2 = shr(q2, 51);
-  t2 = bitAnd(q2, m51);
-  q3 = l3 + qc2;
-  qc3 = shr(q3, 51);
-  t3 = bitAnd(q3, m51);
-  q4 = l4 + qc3;
-  ge = bitAnd(shr(q4, 51), 1);
-  t4 = bitAnd(q4, m51);
-  mask = ge * m51;
-  Fe(
-    l0: bitXor(k0, bitAnd(bitXor(k0, t0), mask)),
-    l1: bitXor(k1, bitAnd(bitXor(k1, t1), mask)),
-    l2: bitXor(l2, bitAnd(bitXor(l2, t2), mask)),
-    l3: bitXor(l3, bitAnd(bitXor(l3, t3), mask)),
-    l4: bitXor(l4, bitAnd(bitXor(l4, t4), mask)),
-  )
+  m26 = 0x3FF_FFFF;
+  m25 = 0x1FF_FFFF;
+  r1 = fe_carry_arr(fe_to_arr(a));
+  r2 = fe_carry_arr(fe_to_arr(r1));
+  rr = fe_to_arr(r2);
+  p1 = loop i {
+    initial .ks: [int] = [bitAnd(rr[0] else #outOfBounds -> 0, m26)];
+    initial .c = 0;
+    while i < 9;
+    idx = i + 1;
+    s = bitAnd(rr[idx] else #outOfBounds -> 0, m26) + bitAnd(c, 3);
+    ev = bitAnd(idx, 1) == 0;
+    c' = if ev { shr(s, 26) } else { shr(s, 25) };
+    ks' = ks.push(bitAnd(s, if ev { m26 } else { m25 }));
+  };
+  u0 = bitAnd(p1.ks[0] else #outOfBounds -> 0, m26) + bitAnd(p1.c, 3) * 19;
+  k0 = bitAnd(u0, m26);
+  k1 = bitAnd(p1.ks[1] else #outOfBounds -> 0, m25) + shr(u0, 26);
+  ks = for i in 0..<10 {
+    if i == 0 { k0 } else if i == 1 { k1 } else { bitAnd(p1.ks[i] else #outOfBounds -> 0, m26) }
+  };
+  p2 = loop i {
+    initial .ts: [int] = [];
+    initial .c = 19;
+    while i < 10;
+    q = bitAnd(ks[i] else #outOfBounds -> 0, m26) + bitAnd(c, 31);
+    ev = bitAnd(i, 1) == 0;
+    c' = if ev { shr(q, 26) } else { shr(q, 25) };
+    ts' = ts.push(bitAnd(q, if ev { m26 } else { m25 }));
+  };
+  mask = bitAnd(p2.c, 1) * m26;
+  out = for i in 0..<10 {
+    ki = bitAnd(ks[i] else #outOfBounds -> 0, m26);
+    ti = bitAnd(p2.ts[i] else #outOfBounds -> 0, m26);
+    bitXor(ki, bitAnd(bitXor(ki, ti), mask))
+  };
+  fe_from_arr(out)
 }
 
 /// Serializes the canonical field element in little-endian order.
 @cryptosafe
 fe_to_bytes(a: Fe) -> [int] {
   c = fe_canonical(a);
-  m51 = 0x7_FFFF_FFFF_FFFF;
-  f0 = bitAnd(c.l0, m51);
-  f1 = bitAnd(c.l1, m51);
-  f2 = bitAnd(c.l2, m51);
-  f3 = bitAnd(c.l3, m51);
-  f4 = bitAnd(c.l4, m51);
-  w0 = bitOr(f0, shl(bitAnd(f1, 0x1FFF), 51));
-  w1 = bitOr(shr(f1, 13), shl(bitAnd(f2, 0x3FF_FFFF), 38));
-  w2 = bitOr(shr(f2, 26), shl(bitAnd(f3, 0x7F_FFFF_FFFF), 25));
-  w3 = bitOr(shr(f3, 39), shl(f4, 12));
-  words = [w0, w1, w2, w3];
-  for i in 0..<32 { bitAnd(shr(words[i div 8], 8 * bitAnd(i, 7)), 255) }
+  m26 = 0x3FF_FFFF;
+  m25 = 0x1FF_FFFF;
+  m32 = 0xFFFF_FFFF;
+  f0 = bitAnd(c.l0, m26);
+  f1 = bitAnd(c.l1, m25);
+  f2 = bitAnd(c.l2, m26);
+  f3 = bitAnd(c.l3, m25);
+  f4 = bitAnd(c.l4, m26);
+  f5 = bitAnd(c.l5, m25);
+  f6 = bitAnd(c.l6, m26);
+  f7 = bitAnd(c.l7, m25);
+  f8 = bitAnd(c.l8, m26);
+  f9 = bitAnd(c.l9, m25);
+  w0 = bitAnd(bitOr(f0, shl(bitAnd(f1, 0x3F), 26)), m32);
+  w1 = bitAnd(bitOr(shr(f1, 6), shl(bitAnd(f2, 0x1FFF), 19)), m32);
+  w2 = bitAnd(bitOr(shr(f2, 13), shl(bitAnd(f3, 0x7_FFFF), 13)), m32);
+  w3 = bitAnd(bitOr(shr(f3, 19), shl(f4, 6)), m32);
+  w4 = bitAnd(bitOr(f5, shl(bitAnd(f6, 0x7F), 25)), m32);
+  w5 = bitAnd(bitOr(shr(f6, 7), shl(bitAnd(f7, 0x1FFF), 19)), m32);
+  w6 = bitAnd(bitOr(shr(f7, 13), shl(bitAnd(f8, 0xF_FFFF), 12)), m32);
+  w7 = bitAnd(bitOr(shr(f8, 20), shl(f9, 6)), m32);
+  words = [w0, w1, w2, w3, w4, w5, w6, w7];
+  for i in 0..<32 { bitAnd(shr(words[i div 4], 8 * bitAnd(i, 3)), 255) }
 }
 
 /// Returns the encoded X25519 base point.
@@ -305,10 +388,10 @@ x25519_scalarmult(scalar_bytes: [int], u_bytes: [int]) -> [int] | #invalidKey {
     k = x25519_clamp_scalar(scalar_bytes);
     x_1 = fe_from_bytes(u_bytes);
     lp = loop step {
-      initial .x_2 = Fe(l0: 1, l1: 0, l2: 0, l3: 0, l4: 0);
-      initial .z_2 = Fe(l0: 0, l1: 0, l2: 0, l3: 0, l4: 0);
+      initial .x_2 = Fe(l0: 1);
+      initial .z_2 = Fe();
       initial .x_3 = x_1;
-      initial .z_3 = Fe(l0: 1, l1: 0, l2: 0, l3: 0, l4: 0);
+      initial .z_3 = Fe(l0: 1);
       initial .prev_swap = 0;
       while step < 255;
 

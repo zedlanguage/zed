@@ -101,15 +101,15 @@ local rules_part1a_c2() -> [RuleExplain] = [
   // Permanent rule `E_CRYPTOSAFE_UNBOUNDED_INT`.
   rule_explain_new(
     "E_CRYPTOSAFE_UNBOUNDED_INT",
-    "Secret-dependent `int` operation not proved within 128 bits inside `@cryptosafe`",
+    "Secret-dependent `int` operation not proved within 64 bits inside `@cryptosafe`",
     #error,
     "Inside `@cryptosafe`, every secret-dependent integer operation must be statically proved to "
-      ++ "fit within 128 bits so execution never falls back to variable-time arbitrary-precision heap "
+      ++ "fit within 64 bits so execution never falls back to variable-time arbitrary-precision heap "
       ++ "allocation.",
     "design/04-type-system-and-verification/04-facets-units-and-security-part2.md \u{00a7}7.3",
     "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = a * b;",
-    "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0xF"
-      ++ "FFF_FFFF) * bitAnd(b, 0xFFFF_FFFF);",
+    "@cryptosafe f(a: int with taint(#secret), b: int with taint(#secret)) -> int = bitAnd(a, 0x7"
+      ++ "FFF_FFFF) * bitAnd(b, 0x7FFF_FFFF);",
     #localControlOrFallback,
   ),
 ];
