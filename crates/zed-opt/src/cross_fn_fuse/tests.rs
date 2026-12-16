@@ -337,3 +337,73 @@ fn role_classification_and_2stage_3stage_range_and_horizontal_fusion() -> TestRe
     assert!(!has_array_push(&out.module, main_body));
     Ok(())
 }
+
+#[test]
+fn audit_s2_trivial_gamma_refuses_fallible_unknown_and_impure_predicates()
+-> Result<(), zed_zir::ZirError> {
+    use crate::cross_fn_fuse::simplify::try_fold_trivial_gamma;
+    use zed_hash::FastHashMap;
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{EdgeFact, ModuleBuilder, ParamSpec, Purity, RegionKind, ZirType};
+
+    let sp = Span::synthetic();
+    let mut intern = Interner::new();
+    let dz = intern.intern("divByZero");
+    let cases = [
+        (
+            EdgeFact::typed(ZirType::Union(vec![ZirType::Bool, ZirType::Atom(Some(dz))])),
+            false,
+        ),
+        (EdgeFact::default(), false),
+        (
+            EdgeFact {
+                purity: Purity::Impure,
+                ..EdgeFact::typed(ZirType::Bool)
+            },
+            false,
+        ),
+        (EdgeFact::typed(ZirType::Bool), true),
+    ];
+    let int_ps = [ParamSpec {
+        name: None,
+        fact: EdgeFact::typed(ZirType::Int),
+    }];
+    for (pred_fact, expect_fold) in cases {
+        let mut b = ModuleBuilder::new();
+        let (_, root, pv) = b.begin_function(
+            intern.intern("g"),
+            &[
+                ParamSpec {
+                    name: None,
+                    fact: pred_fact,
+                },
+                int_ps[0].clone(),
+            ],
+            true,
+            sp,
+        )?;
+        let (b0, p0) = b.create_region(RegionKind::GammaBranch, &int_ps)?;
+        b.set_region_results(b0, &[p0[0]])?;
+        let (b1, p1) = b.create_region(RegionKind::GammaBranch, &int_ps)?;
+        b.set_region_results(b1, &[p1[0]])?;
+        let (gnid, gouts) = b.emit_gamma(
+            root,
+            pv[0],
+            &[pv[1]],
+            &[b0, b1],
+            &[EdgeFact::typed(ZirType::Int)],
+            sp,
+        )?;
+        b.set_region_results(root, &gouts)?;
+        let m = b.finish();
+        let folded = match m.nodes.get(gnid).map(|n| n.kind) {
+            Some(zed_zir::NodeKind::Gamma { branches }) => {
+                try_fold_trivial_gamma(&m, gnid, branches, &FastHashMap::default())
+            }
+            _ => None,
+        };
+        assert_eq!(folded.is_some(), expect_fold);
+    }
+    Ok(())
+}

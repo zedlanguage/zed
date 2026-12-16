@@ -21,9 +21,11 @@ import opt.ad_opt.rebuild.{rebuild_module_into_builder, resolve_alias};
 
 import opt.ad_opt.types.{AdOptConfig, AdOptError, AdOptResult, AdOptStats, ad_opt_stats_new};
 
+import opt.laws.cryptosafe.{build_cryptosafe_regions};
+
 import span.types.{span_synthetic};
 
-import zir.arr.{get_int};
+import zir.arr.{get_bool, get_int};
 
 import zir.ir.{
   FuncDef,
@@ -175,6 +177,7 @@ local regions_postorder(src: ZirModule) -> [int] {
 local mark_dead_nodes_in_region(
   src: ZirModule,
   rid: int,
+  is_crypto: bool,
   aliases: Map(int, int),
   live: Map(int, bool),
   dead_nodes: Map(int, bool),
@@ -194,7 +197,7 @@ local mark_dead_nodes_in_region(
     while i < nlen;
     nid = get_int(reg.nodes, nlen - 1 - i, -1);
     outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
-    is_aliased = outs.len == 1 && aliases.contains(get_int(outs, 0, -1));
+    is_aliased = !is_crypto && outs.len == 1 && aliases.contains(get_int(outs, 0, -1));
     if is_aliased {
       dn' = dn.set(nid, true);
     } else {
@@ -205,7 +208,7 @@ local mark_dead_nodes_in_region(
           hit' = true;
         };
       }.hit;
-      must_keep = !is_dce_safe_node(src, nid) || any_live;
+      must_keep = is_crypto || !is_dce_safe_node(src, nid) || any_live;
       if must_keep {
         ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
         lv' = loop j {
@@ -337,6 +340,7 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
   dead_nodes: Map(int, bool),
   stats: AdOptStats,
 } {
+  crypto_r = build_cryptosafe_regions(src);
   scoped = src.ad_sites.len > 0;
   empty_rr: Map(int, bool) = Map();
   reals_r = if scoped && config.mode is #reals { compute_reals_regions(src) } else { empty_rr };
@@ -344,7 +348,8 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
     initial .aliases: Map(int, int) = Map();
     initial .stats = stats0;
     while rid < src.regions.len;
-    use_r = config.mode is #reals && (!scoped || (reals_r[rid] else #notFound -> false));
+    is_crypto = get_bool(crypto_r, rid, false);
+    use_r = !is_crypto && config.mode is #reals && (!scoped || (reals_r[rid] else #notFound -> false));
     rcfg = config with { mode = if use_r { #reals } else { #strictIeee } };
     reg = src.regions[rid] else #outOfBounds -> empty_zir_region();
     rv0 = loop j {
@@ -367,7 +372,7 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
         m' = m.set(get_int(outs, k, -1), true);
       }.m;
       rv' = rv1;
-      st' = try_alias_node(src, nid, rcfg, rv1, st);
+      st' = if is_crypto { st } else { try_alias_node(src, nid, rcfg, rv1, st) };
     }.st;
     aliases' = reg_step.aliases;
     stats' = reg_step.stats;
@@ -380,7 +385,7 @@ local analyze_module(src: ZirModule, config: AdOptConfig, stats0: AdOptStats) ->
       initial .st = fwd.stats;
       while i < postorder.len;
       rid = get_int(postorder, i, -1);
-      step = mark_dead_nodes_in_region(src, rid, fwd.aliases, lv, dn, st);
+      step = mark_dead_nodes_in_region(src, rid, get_bool(crypto_r, rid, false), fwd.aliases, lv, dn, st);
       lv' = step.live;
       dn' = step.dead_nodes;
       st' = step.stats;

@@ -7,8 +7,8 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_span::Span;
 use zed_zir::{
-    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
-    ZirModule, ZirType,
+    ConstVal, EdgeFact, IdSpan, Node, NodeId, NodeKind, PrimOp, Purity, RegionId, ValueId,
+    ValueOrigin, ZirModule, ZirType,
 };
 
 use crate::inline_small_clone::{alloc_value_pub, apply_subst_in_region_tree, resolve_subst};
@@ -74,6 +74,12 @@ pub(super) fn try_fold_trivial_gamma(
                 .zip(map_br(brs[usize::from(b)])?)
                 .collect(),
         );
+    }
+    let pred_pure_bool = module
+        .edge_fact(pred)
+        .is_some_and(|f| f.purity == Purity::Pure && f.ty == ZirType::Bool);
+    if !pred_pure_bool {
+        return None;
     }
     let (v0, v1) = (map_br(brs[0])?, map_br(brs[1])?);
     (v0 == v1).then(|| outs.iter().copied().zip(v0).collect())

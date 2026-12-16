@@ -425,14 +425,9 @@ fn build_unswitched_arm(
     let sp = Span::synthetic();
     let (u_pos_f, rem_f, next_f) = rem_facts(module, site.u_outer, site.u_body);
     let arm_u_f = if is_pos {
-        u_pos_f.clone()
+        u_pos_f
     } else {
         module.edge_fact(site.u_outer).cloned().unwrap_or_default()
-    };
-    let slot_f = if is_pos {
-        rem_f.clone()
-    } else {
-        module.edge_fact(site.mod_out).cloned().unwrap_or_default()
     };
     let (br, p_br) = batch.create_region(
         module,
@@ -440,22 +435,40 @@ fn build_unswitched_arm(
         std::slice::from_ref(&arm_u_f),
     );
     let u_arm = p_br[0];
+    let mut ins: Vec<ValueId> = orig_ins
+        .iter()
+        .map(|&v| if v == site.u_outer { u_arm } else { v })
+        .collect();
+    if !is_pos {
+        let (arm_body, arm_params) = batch.create_region(module, RegionKind::ThetaBody, src_pfacts);
+        let res = inline_region_filtered(
+            batch,
+            module,
+            idx,
+            body_rid,
+            arm_body,
+            None,
+            &arm_params,
+            &[(site.u_outer, u_arm)],
+            &[],
+            src_res,
+        );
+        set_region_results(module, arm_body, res);
+        let mut em = LoopEmit::new(module, batch, sp);
+        let outs = em.theta(br, None, arm_body, &ins, orig_ofacts);
+        set_region_results(em.m, br, outs);
+        return br;
+    }
     let init_slot = {
         let mut em = LoopEmit::new(module, batch, sp);
-        let d0 = if is_pos {
-            emit_init_div(&mut em, br, None, site)
-        } else {
-            em.c_int(br, None, 0)
-        };
-        em.prim(br, None, PrimOp::Mod, &[d0, u_arm], slot_f.clone())
+        let d0 = emit_init_div(&mut em, br, None, site);
+        em.prim(br, None, PrimOp::Mod, &[d0, u_arm], rem_f.clone())
     };
     let mut pfacts = src_pfacts.to_vec();
-    pfacts.extend_from_slice(&[arm_u_f.clone(), slot_f.clone()]);
+    pfacts.extend_from_slice(&[arm_u_f.clone(), rem_f.clone()]);
     let (arm_body, arm_params) = batch.create_region(module, RegionKind::ThetaBody, &pfacts);
     let n_orig = src_pfacts.len();
     let (u_p, slot_p) = (arm_params[n_orig], arm_params[n_orig + 1]);
-    let xmap = [(site.u_outer, u_p), (site.mod_out, slot_p)];
-    let skip = [site.mod_nid];
     let mut res = inline_region_filtered(
         batch,
         module,
@@ -464,25 +477,17 @@ fn build_unswitched_arm(
         arm_body,
         None,
         &arm_params[..n_orig],
-        &xmap,
-        &skip,
+        &[(site.u_outer, u_p), (site.mod_out, slot_p)],
+        &[site.mod_nid],
         src_res,
     );
     let mut em = LoopEmit::new(module, batch, sp);
-    let next_slot = if is_pos {
-        emit_wraparound_step(&mut em, arm_body, None, (slot_p, u_p), (&rem_f, &next_f))
-    } else {
-        slot_p
-    };
+    let next_slot = emit_wraparound_step(&mut em, arm_body, None, (slot_p, u_p), (&rem_f, &next_f));
     res.extend_from_slice(&[u_p, next_slot]);
     set_region_results(em.m, arm_body, res);
-    let mut ins: Vec<ValueId> = orig_ins
-        .iter()
-        .map(|&v| if v == site.u_outer { u_arm } else { v })
-        .collect();
     ins.extend_from_slice(&[u_arm, init_slot]);
     let mut ofacts = orig_ofacts.to_vec();
-    ofacts.extend_from_slice(&[arm_u_f, slot_f]);
+    ofacts.extend_from_slice(&[arm_u_f, rem_f]);
     let outs = em.theta(br, None, arm_body, &ins, &ofacts);
     set_region_results(em.m, br, outs[..orig_ofacts.len()].to_vec());
     br

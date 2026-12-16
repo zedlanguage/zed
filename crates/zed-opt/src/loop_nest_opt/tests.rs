@@ -228,7 +228,7 @@ fn unrefined_divisor_unswitches_and_dependent_ij_refuses_licm_but_strength_reduc
 
     assert_eq!(hoist_nested_invariant_reductions(&mut m, false)?, 0);
     assert_eq!(strength_reduce_unit_stride_mods(&mut m)?, 1);
-    assert_eq!(n_inner_mods(&m), 0);
+    assert_eq!(n_inner_mods(&m), 1);
 
     let cfg = LoopNestOptConfig {
         no_threads: true,
@@ -292,7 +292,7 @@ fn while_gamma_and_zero_trip_outer_guarded_hoisting_and_else_mod_sr() -> Res {
     assert_eq!(r.nested_zero_trip_guarded, 1);
     assert_eq!(r.iv_mod_strength_reduced, 2);
     assert_eq!(r.iv_mod_guarded_unswitched, 1);
-    assert_eq!(n_inner_mods(&opt.module), 0);
+    assert_eq!(n_inner_mods(&opt.module), 1);
     Ok(())
 }
 

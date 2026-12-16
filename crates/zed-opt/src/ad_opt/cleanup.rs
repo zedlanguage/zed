@@ -78,10 +78,14 @@ fn analyze_module(
     config: &AdOptConfig,
     stats: &mut AdOptStats,
 ) -> (FastHashMap<ValueId, ValueId>, FastHashSet<NodeId>) {
-    let reg_modes = compute_region_modes(src, config.mode);
+    let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
+    let reg_modes = compute_region_modes(src, config.mode, &crypto_regs);
     let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut dead_nodes: FastHashSet<NodeId> = FastHashSet::default();
     for (rid, reg) in src.regions.iter_enumerated() {
+        if crypto_regs.get(rid.index()).copied().unwrap_or(false) {
+            continue;
+        }
         let reg_cfg = AdOptConfig {
             mode: reg_modes[rid.index()],
             ..*config
@@ -113,10 +117,12 @@ fn analyze_module(
         let postorder = regions_postorder(src);
         let mut live: FastHashSet<ValueId> = FastHashSet::default();
         for rid in postorder {
+            let is_crypto = crypto_regs.get(rid.index()).copied().unwrap_or(false);
             mark_dead_nodes_in_region(
                 src,
                 rid,
                 &topo_orders[rid.index()],
+                is_crypto,
                 &aliases,
                 &mut live,
                 &mut dead_nodes,
@@ -190,9 +196,20 @@ fn for_each_child_region(src: &ZirModule, kind: NodeKind, mut visit: impl FnMut(
 /// private spliced AD helpers exclusively reachable from them) whenever
 /// `src.ad_sites` is populated; standalone AD subgraphs (`ad_sites.is_empty()`)
 /// honor `mode` directly.
-fn compute_region_modes(src: &ZirModule, mode: JvpMode) -> Vec<JvpMode> {
-    if src.ad_sites.is_empty() || mode == JvpMode::StrictIeee {
-        return vec![mode; src.regions.len()];
+fn compute_region_modes(src: &ZirModule, mode: JvpMode, crypto_regs: &[bool]) -> Vec<JvpMode> {
+    if mode == JvpMode::StrictIeee {
+        return vec![JvpMode::StrictIeee; src.regions.len()];
+    }
+    if src.ad_sites.is_empty() {
+        return (0..src.regions.len())
+            .map(|i| {
+                if crypto_regs.get(i).copied().unwrap_or(false) {
+                    JvpMode::StrictIeee
+                } else {
+                    mode
+                }
+            })
+            .collect();
     }
     let n_funcs = src.funcs.len();
     let mut strict_site = vec![false; n_funcs];
@@ -219,7 +236,9 @@ fn compute_region_modes(src: &ZirModule, mode: JvpMode) -> Vec<JvpMode> {
             rstack.push(fdef.body);
         }
         while let Some(rid) = rstack.pop() {
-            if modes.get(rid.index()) != Some(&JvpMode::StrictIeee) {
+            if crypto_regs.get(rid.index()).copied().unwrap_or(false)
+                || modes.get(rid.index()) != Some(&JvpMode::StrictIeee)
+            {
                 continue;
             }
             modes[rid.index()] = JvpMode::Reals;
@@ -382,10 +401,15 @@ fn simplify_scalar_prim(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "backward region liveness sweep with @cryptosafe barrier"
+)]
 fn mark_dead_nodes_in_region(
     src: &ZirModule,
     rid: RegionId,
     topo_nodes: &[NodeId],
+    is_crypto: bool,
     aliases: &FastHashMap<ValueId, ValueId>,
     live: &mut FastHashSet<ValueId>,
     dead_nodes: &mut FastHashSet<NodeId>,
@@ -399,11 +423,12 @@ fn mark_dead_nodes_in_region(
     }
     for &nid in topo_nodes.iter().rev() {
         let outs = src.node_outputs(nid).unwrap_or(&[]);
-        if outs.len() == 1 && aliases.contains_key(&outs[0]) {
+        if !is_crypto && outs.len() == 1 && aliases.contains_key(&outs[0]) {
             dead_nodes.insert(nid);
             continue;
         }
-        let must_keep = !is_dce_safe_node(src, nid) || outs.iter().any(|v| live.contains(v));
+        let must_keep =
+            is_crypto || !is_dce_safe_node(src, nid) || outs.iter().any(|v| live.contains(v));
         if must_keep {
             for &iv in src.node_inputs(nid).unwrap_or(&[]) {
                 live.insert(resolve_alias(aliases, iv));

@@ -80,6 +80,12 @@ indexable_zip_producer_is_total(prod_may_fail: bool) -> bool = !prod_may_fail;
 /// branches (`br_zero`/`br_run`) so hoisting never leaves a dangling `ValueId`.
 br_zero_init_is_sound(in_dead_guard_reg: bool) -> bool = !in_dead_guard_reg;
 
+/// Returns `true` when a pass-through `Gamma(pred, v, v) -> v` fold preserves failure-atom semantics (`pred`
+/// is strictly pure `Bool` so no atom union or impure predicate can be swallowed).
+trivial_gamma_fold_is_sound(pred_is_pure: bool, pred_is_bool: bool, arms_equal: bool) -> bool = pred_is_pure
+  && pred_is_bool
+  && arms_equal;
+
 /// Combines accumulator [acc] with element [elem] under exact integer operator [op].
 local eval_int_parfold_step(op: ParFoldBinOp, acc: int, elem: int) -> int = match op {
   #intAdd -> acc + elem,
@@ -180,7 +186,11 @@ test_cross_fn_fuse_ext() -> bool {
     && indexable_zip_producer_is_total(false)
     && !indexable_zip_producer_is_total(true)
     && br_zero_init_is_sound(false)
-    && !br_zero_init_is_sound(true);
+    && !br_zero_init_is_sound(true)
+    && trivial_gamma_fold_is_sound(true, true, true)
+    && !trivial_gamma_fold_is_sound(false, true, true)
+    && !trivial_gamma_fold_is_sound(true, false, true)
+    && !trivial_gamma_fold_is_sound(true, true, false);
   p_a = IndexableRangeSpec(limit: 10, scale: 3, bias: 1);
   r_a = hoist_parfold_combinator_chain(p_a, [#reindexScaleBias(2, 5)], #intAdd, 0);
   p_b = IndexableRangeSpec(limit: 10, scale: 1, bias: 1);

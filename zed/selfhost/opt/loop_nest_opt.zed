@@ -14,7 +14,7 @@
 //!
 //! ## Invariants
 //! - Unit-stride `Mod(base + j, u)` requires `j_0 >= 0`, `j' = j + 1`, `base >= 0`, and invariant `u`.
-//! - Unproved divisor signs unswitch under `u > 0` so `u <= 0` preserves `#divByZero` semantics.
+//! - Unproved divisor signs unswitch under `u > 0` so `u <= 0` preserves `#divByZero` and `u < 0` `mod`.
 //! - Nested `Theta` reduction hoisting requires pure outer-invariant steps and 0-trip outer guards.
 //! - Strict IEEE float reductions are never reassociated unless `approx_float` is explicitly enabled.
 //! - `@cryptosafe` regions fail closed; `no_threads` strips `parallel_chunks` to `1`.
@@ -141,7 +141,16 @@ wrap_mod_step(rem: int, u: int) -> int {
 /// Evaluates `sum_{j=0}^{n-1} ((base + j) mod u)` via one pre-header `mod` and wraparound steps.
 eval_wrap_mod_sum(base: int, n: int, u: int) -> int | #divByZero {
   if n <= 0 { 0 } else {
-    if u <= 0 { #divByZero } else {
+    if u <= 0 {
+      if u == 0 { #divByZero } else {
+        loop j {
+          initial .acc: int = 0;
+          while j < n;
+          rem = (base + j) mod u else #divByZero -> 0;
+          acc' = acc + rem;
+        }.acc
+      }
+    } else {
       rem0 = base mod u;
       res = loop j {
         initial .acc: int = 0;
@@ -300,6 +309,7 @@ local check_iv_mod_and_licm() -> bool {
   v1 = eval_wrap_mod_sum(0, 10, 3) else #divByZero -> -1;
   v2 = eval_wrap_mod_sum(5, 7, 4) else #divByZero -> -1;
   v0 = eval_wrap_mod_sum(0, 0, 0) else #divByZero -> -1;
+  vn = eval_wrap_mod_sum(0, 6, -3) else #divByZero -> -1;
   dz = match eval_wrap_mod_sum(0, 4, 0) { #divByZero -> true, _ -> false };
   fallible_base = IvModSiteSummary(
     in_cryptosafe: false,
@@ -315,7 +325,7 @@ local check_iv_mod_and_licm() -> bool {
     && classify_iv_mod_site(mk_mod_site(false, false, true)) == #rewriteUnswitchedGuard
     && classify_iv_mod_site(mk_mod_site(true, true, true)) == #skip
     && classify_iv_mod_site(fallible_base) == #skip;
-  mod_vals = v1 == 9 && v2 == 12 && v0 == 0 && dz;
+  mod_vals = v1 == 9 && v2 == 12 && v0 == 0 && vn == 6 && dz;
   d_trap = classify_nested_reduction_hoist(mk_nest(#i64, false, true, false));
   d_dep = classify_nested_reduction_hoist(mk_nest(#i64, true, false, true));
   d_flt = classify_nested_reduction_hoist(mk_nest(#f64, false, false, true));
