@@ -114,3 +114,31 @@ fn repl_session_error_and_reserved_ident_edges() {
     }
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn protocol_commands_mcp_missing_args_and_default_explain_edges() {
+    let lines = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"dev","arguments":{}}}"#,
+        "
+",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ports","arguments":{}}}"#,
+        "
+",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cover","arguments":{}}}"#,
+        "
+",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"explain","arguments":{}}}"#,
+        "
+",
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explain","arguments":{"rule_id":"NO_SUCH_RULE_XYZ"}}}"#,
+        "
+",
+    );
+    let mut input = Cursor::new(lines.as_bytes());
+    let mut out = Vec::new();
+    crate::protocol_commands::serve_mcp_io(&mut input, &mut out, false).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("missing `file` argument"), "{text}");
+    assert!(text.contains(r#""id":4,"result""#), "{text}");
+    assert!(text.contains(r#""id":5,"error""#), "{text}");
+}

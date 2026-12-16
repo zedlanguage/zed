@@ -390,9 +390,6 @@ pub(crate) fn verify_unit_inline_pins(
         if is_under_tampered_dep(&key, tampered_deps) {
             continue;
         }
-        let Some(&actual) = hash_by_unit.get(&key) else {
-            continue;
-        };
         if let Some(pin_sym) = spec.pin {
             let raw = interner.resolve_or_empty(pin_sym);
             let lit_span = inline_pin_literal_span(u.file_id, u.source, spec.span);
@@ -409,19 +406,26 @@ pub(crate) fn verify_unit_inline_pins(
                         ),
                     ));
                 }
-                Some(expected) if expected != actual => {
-                    mismatches.push(PinMismatch {
-                        kind: PinKind::Unit,
-                        key,
-                        expected: Some(expected),
-                        actual,
-                        span: lit_span,
-                        source: PinSource::InlineImport,
-                    });
+                Some(expected) => {
+                    let Some(&actual) = hash_by_unit.get(&key) else {
+                        continue;
+                    };
+                    if expected != actual {
+                        mismatches.push(PinMismatch {
+                            kind: PinKind::Unit,
+                            key,
+                            expected: Some(expected),
+                            actual,
+                            span: lit_span,
+                            source: PinSource::InlineImport,
+                        });
+                    }
                 }
-                Some(_) => {}
             }
         } else if strict_verify_pins {
+            let Some(&actual) = hash_by_unit.get(&key) else {
+                continue;
+            };
             mismatches.push(PinMismatch {
                 kind: PinKind::Unit,
                 key,

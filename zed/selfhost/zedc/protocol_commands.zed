@@ -81,10 +81,13 @@ struct KernelStepReply { payload: Utf8String, should_exit: bool, exec_count: int
 /// JSON-RPC 2.0 parse error code.
 local JSONRPC_PARSE_ERROR = -32700;
 
+/// ASCII minus sign (`-`) byte value.
 local ASCII_MINUS = 45;
 
+/// ASCII digit `'0'` byte value.
 local ASCII_ZERO = 48;
 
+/// ASCII digit `'9'` byte value.
 local ASCII_NINE = 57;
 
 /// Checks whether [s] is a valid JSON signed integer lexeme.

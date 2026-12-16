@@ -232,7 +232,7 @@ fn build_allowed_roots(scope_root: &Path, workspace_roots: &[PathBuf]) -> Vec<Pa
     }
     if let Some(parent) = canon_scope.parent()
         && parent.parent().is_some()
-        && canon_ws.iter().any(|w| canon_scope.starts_with(w))
+        && canon_ws.iter().any(|w| parent.starts_with(w))
     {
         let p = parent.to_path_buf();
         if !allowed.contains(&p) {

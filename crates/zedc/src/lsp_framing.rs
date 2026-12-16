@@ -77,8 +77,9 @@ pub(crate) fn read_lsp_frame(reader: &mut dyn BufRead) -> std::io::Result<Option
         return Err(invalid_frame("Content-Length exceeds maximum frame size"));
     }
     let mut buf = Vec::new();
-    buf.try_reserve_exact(len)
-        .map_err(|_| invalid_frame("Content-Length exceeds available memory"))?;
+    if buf.try_reserve_exact(len).is_err() {
+        return Err(invalid_frame("Content-Length exceeds available memory"));
+    }
     buf.resize(len, 0u8);
     reader.read_exact(&mut buf)?;
     String::from_utf8(buf)

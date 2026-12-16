@@ -116,6 +116,15 @@ write_lsp_frame_str(body: Utf8String) -> Utf8String {
   "Content-Length: " ++ diag_int_dec(body.byte_len) ++ "\r\n\r\n" ++ body
 }
 
+/// Maximum allowed byte length of a single LSP header line.
+local MAX_LSP_HEADER_LINE_BYTES = 16384;
+
+/// Maximum allowed number of LSP header lines per frame.
+local MAX_LSP_HEADER_LINES = 64;
+
+/// ASCII line-feed (`\n`) byte value.
+local ASCII_LF = 10;
+
 /// Reads a single LSP `Content-Length` framed UTF-8 JSON message starting at byte [offset] in [stream].
 ///
 /// Mirrors `read_lsp_frame`.
@@ -126,12 +135,6 @@ write_lsp_frame_str(body: Utf8String) -> Utf8String {
 ///
 /// ## Returns
 /// `#eof` at clean end, `#ok((body, next_offset))` on valid frame, or `#err(reason)`.
-local MAX_LSP_HEADER_LINE_BYTES = 16384;
-
-local MAX_LSP_HEADER_LINES = 64;
-
-local ASCII_LF = 10;
-
 read_lsp_frame_at(stream: Utf8String, offset: int) -> #eof | #ok((Utf8String, int)) | #err(Utf8String) {
   bs = stream.bytes();
   n = bs.len;

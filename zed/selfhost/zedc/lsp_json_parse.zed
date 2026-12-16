@@ -30,6 +30,7 @@ local JTOK = {
 /// depth.
 local MAX_JSON_DEPTH = 65536;
 
+/// Explicit stack frame for iterative JSON container parsing.
 local type ParseFrame = #fArr([int]) | #fObj(Map(Utf8String, int), Utf8String);
 
 /// Parses an object `"key":` prefix starting at [pos].
