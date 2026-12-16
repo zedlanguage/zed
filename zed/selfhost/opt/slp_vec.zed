@@ -1,6 +1,8 @@
 //! Strict-IEEE Horizontal Superword-Level Parallelism (SLP) Tree Matcher & Cost Model.
 //!
-//! Mirrors: crates/zed-opt/src/slp_vec.rs, crates/zed-opt/src/slp_vec/analyze.rs
+//! Mirrors: crates/zed-opt/src/slp_vec.rs
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
 /// Maximum connected horizontal SLP tree depth (`MAX_SLP_TREE_DEPTH`).
 MAX_SLP_TREE_DEPTH() -> int = 16;

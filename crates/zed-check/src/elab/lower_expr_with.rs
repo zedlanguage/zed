@@ -51,7 +51,7 @@ pub(crate) fn finish_with(
         if top.next_idx < top.nodes.len() {
             let (fname, node) = &top.nodes[top.next_idx];
             top.next_idx += 1;
-            let is_final_root = frames.len() == 1 && top.next_idx == top.nodes.len();
+            let is_final_root = last == 0 && top.next_idx == top.nodes.len();
             if let Some(child) = step_with_node(
                 ctx,
                 top,
