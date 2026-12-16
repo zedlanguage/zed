@@ -14,6 +14,7 @@ import cli.args_types.{
   InspectEmit,
   OptTier,
   is_flag_token,
+  is_valid_backend,
   need_flag_val,
   parse_opt_tier,
   parse_uint_decimal,
@@ -21,14 +22,27 @@ import cli.args_types.{
 
 import cli.targets.{canonicalize_target_triple};
 
+// Default benchmark parameters and `--flag=value` lexical constants.
+local DEFAULT_BENCH_SIZE = 64;
+
+local DEFAULT_BENCH_RUNS = 5;
+
+local LONG_EQ_FLAG_MIN_LEN = 4;
+
+local LONG_EQ_POS_MIN = 3;
+
+local ASCII_DASH = 45;
+
+local ASCII_EQ = 61;
+
 /// Parses `zedc bench` arguments (`--size`, `--runs`, `--require-pmu`, `--only`, `--skip`, `--json`,
 /// `--dot-assign`) in `O(n)` time.
 parse_bench_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
   st = loop {
     initial i = 0;
     initial .file: Utf8String | #none = #none;
-    initial .size = 64;
-    initial .runs = 5;
+    initial .size = DEFAULT_BENCH_SIZE;
+    initial .runs = DEFAULT_BENCH_RUNS;
     initial .req_pmu = false;
     initial .only: Utf8String | #none = #none;
     initial .skip: Utf8String | #none = #none;
@@ -72,9 +86,11 @@ parse_bench_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
       };
     } else if is_flag_token(tok) {
       err' = "unknown flag `" ++ tok ++ "` for `zedc bench`";
-    } else {
+    } else if match file { #none -> true, _ -> false } {
       file' = tok;
       i' = i + 1;
+    } else {
+      err' = "unexpected extra argument `" ++ tok ++ "` for `zedc bench`";
     };
   };
   match st.err {
@@ -149,9 +165,11 @@ parse_doc_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
       };
     } else if is_flag_token(tok) {
       err' = "unknown flag `" ++ tok ++ "` for `zedc doc`";
-    } else {
+    } else if match file { #none -> true, _ -> false } {
       file' = tok;
       i' = i + 1;
+    } else {
+      err' = "unexpected extra argument `" ++ tok ++ "` for `zedc doc`";
     };
   };
   match st.err {
@@ -207,8 +225,9 @@ local step_inspect(ins: InspectCliArgs, args: [Utf8String], i: int) -> #ok((Insp
         }
       } else { match parse_opt_tier(v) { #err(e) -> #err(e), #ok(o) -> #ok((ins with { opt = o }, i + 2)) } },
     }
-  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc inspect`") } else {
-    #ok((ins with { file = tok }, i + 1))
+  } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc inspect`") } else if ins.file
+    == "" { #ok((ins with { file = tok }, i + 1)) } else {
+    #err("unexpected extra argument `" ++ tok ++ "` for `zedc inspect`")
   }
 }
 
@@ -379,16 +398,18 @@ local expand_eq_argv(raw: [Utf8String]) -> [Utf8String] = loop i {
     out' = out.push(tok);
   } else {
     bs = tok.bytes();
-    eq = if bs.len >= 4 && (bs[0] else #outOfBounds -> 0) == 45 && (bs[1] else #outOfBounds -> 0) == 45 {
+    eq = if bs.len >= LONG_EQ_FLAG_MIN_LEN
+      && (bs[0] else #outOfBounds -> 0) == ASCII_DASH
+      && (bs[1] else #outOfBounds -> 0) == ASCII_DASH {
       loop j {
         initial .pos = -1;
         while j < bs.len && pos < 0;
-        if (bs[j] else #outOfBounds -> 0) == 61 {
+        if (bs[j] else #outOfBounds -> 0) == ASCII_EQ {
           pos' = j;
         };
       }.pos
     } else { -1 };
-    if eq >= 3 {
+    if eq >= LONG_EQ_POS_MIN {
       k = str_from_bytes(bs.slice(0, eq)) else #badEncoding -> tok;
       v = str_from_bytes(bs.slice(eq + 1, bs.len)) else #badEncoding -> "";
       out' = out.push(k).push(v);
@@ -420,8 +441,12 @@ parse_cli_argv(raw_argv: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
               err' = e;
             },
             #ok(v) -> if tok == "--backend" {
-              g_be' = v;
-              i' = i + 2;
+              if is_valid_backend(v) {
+                g_be' = v;
+                i' = i + 2;
+              } else {
+                err' = "unknown backend `" ++ v ++ "`";
+              };
             } else {
               match canonicalize_target_triple(v) {
                 #err(e) -> {

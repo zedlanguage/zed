@@ -156,30 +156,23 @@ local step_eval_expr(
   #if(fi) -> s with {
     stack = push_cont(push_cont(rest, #branchIf(fi.then_branch, fi.else_branch)), #evalExpr(fi.cond)),
   },
-  #block(blk) -> {
-    z: int = 0;
-    s with { stack = push_cont(rest, #runBlock(blk.stmts, z, blk.tail)) }
-  },
+  #block(blk) -> s with { stack = push_cont(rest, #runBlock(blk.stmts, 0, blk.tail)) },
   #call(c) -> match arena_expr(arena, c.callee) {
     #name(sym) -> {
       fn_nm = interner_resolve_or_empty(it, sym);
       empty_vals: [EvalVal] = [];
       if c.args.len == 0 {
-        z: int = 0;
-        s with { stack = push_cont(rest, #evalCallArgs(fn_nm, c.args, z, empty_vals)) }
+        s with { stack = push_cont(rest, #evalCallArgs(fn_nm, c.args, 0, empty_vals)) }
       } else {
         match c.args[0] {
           #outOfBounds -> s with { err = "missing call argument expression" },
           a0 -> match a0.value {
             #none -> s with { err = "missing call argument expression" },
-            aeid -> {
-              one: int = 1;
-              s with {
-                stack = push_cont(
-                  push_cont(rest, #evalCallArgs(fn_nm, c.args, one, empty_vals)),
-                  #evalExpr(aeid),
-                ),
-              }
+            aeid -> s with {
+              stack = push_cont(
+                push_cont(rest, #evalCallArgs(fn_nm, c.args, 1, empty_vals)),
+                #evalExpr(aeid),
+              ),
             },
           },
         }

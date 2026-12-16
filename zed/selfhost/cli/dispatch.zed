@@ -9,6 +9,27 @@ import cli.args_tools.{parse_cli_argv};
 
 import cli.targets.{all_release_targets, render_target_json, resolve_target_profile, target_index_o1};
 
+/// ASCII double-quote byte (`'"'`) escaped in JSON strings.
+local ASCII_QUOTE = 34;
+
+/// ASCII backslash byte (`'\\'`) escaped in JSON strings.
+local ASCII_BACKSLASH = 92;
+
+/// ASCII line-feed byte (`'\n'`) escaped in JSON strings.
+local ASCII_LF = 10;
+
+/// ASCII carriage-return byte (`'\r'`) escaped in JSON strings.
+local ASCII_CR = 13;
+
+/// ASCII horizontal-tab byte (`'\t'`) escaped in JSON strings.
+local ASCII_TAB = 9;
+
+/// Number of canonical `v0.0.1` release targets.
+local RELEASE_TARGET_COUNT = 7;
+
+/// Target index of `wasm32-wasip1` in the 7-target release matrix.
+local WASM_TARGET_IDX = 6;
+
 /// Result of dispatching a `zedc` CLI invocation (`exit_code`, `stdout`, `stderr`).
 ///
 /// ## Fields
@@ -45,9 +66,9 @@ local json_escape_str(raw: Utf8String) -> Utf8String {
     initial .out = "";
     while i < n;
     b = bs[i] else #outOfBounds -> 0;
-    esc = if b == 34 { "\\\"" } else if b == 92 { "\\\\" } else if b == 10 { "\\n" } else if b == 13 {
-      "\\r"
-    } else if b == 9 { "\\t" } else { "" };
+    esc = if b == ASCII_QUOTE { "\\\"" } else if b == ASCII_BACKSLASH { "\\\\" } else if b == ASCII_LF {
+      "\\n"
+    } else if b == ASCII_CR { "\\r" } else if b == ASCII_TAB { "\\t" } else { "" };
     if esc.byte_len > 0 {
       chunk = str_from_bytes(bs.slice(seg_start, i)) else #badEncoding -> "";
       out' = out ++ chunk ++ esc;
@@ -217,10 +238,10 @@ dispatch_cli(argv: [Utf8String]) -> CliOutcome {
 
 /// Zero-allocation `O(1)` target-profile classification kernel for `zed-benchkit`.
 bench_o1_target_resolve(n: int) -> int {
-  idx = (if n < 0 then -n else n) mod 7;
-  ptr_bits = if idx == 6 then 32 else 64;
+  idx = (if n < 0 then -n else n) mod RELEASE_TARGET_COUNT;
+  ptr_bits = if idx == WASM_TARGET_IDX then 32 else 64;
   fmt_id = if idx <= 1 { 1 } else if idx <= 3 { 2 } else if idx <= 5 { 3 } else { 4 };
-  sched_id = if idx == 6 then 1 else 2;
+  sched_id = if idx == WASM_TARGET_IDX then 1 else 2;
   ptr_bits * 16 + fmt_id * 4 + sched_id
 }
 
@@ -242,7 +263,7 @@ bench_alloc_cli_dispatch_batch(n: int) -> int {
     initial i = 0;
     initial .ok_cnt = 0;
     while i < lim;
-    tgt = ts[i mod 7] else #outOfBounds -> "wasm32-wasip1";
+    tgt = ts[i mod RELEASE_TARGET_COUNT] else #outOfBounds -> "wasm32-wasip1";
     out = dispatch_cli(
       ["zedc", "build", "--opt", "release", "--strip", "--dot-assign", "--target", tgt, "app.zed"],
     );
@@ -318,7 +339,19 @@ test_cli_negative_controls_fail_closed() -> bool {
   e8 = dispatch_cli(["zedc", "--wasi", "--standalone", "build", "a.zed"]).exit_code == 2
     && dispatch_cli(["zedc", "build", "--wasi", "--standalone", "a.zed"]).exit_code == 2
     && dispatch_cli(["zedc", "build", "--output-mode", "bogus", "a.zed"]).exit_code == 2;
-  e1 && e2 && e3 && e4 && e5 && e6 && e7 && e8
+  e9 = dispatch_cli(["zedc", "check", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "fmt", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "test", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "run", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "build", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "bench", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "doc", "a.zed", "b.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "inspect", "a.zed", "b.zed"]).exit_code == 2;
+  e10 = dispatch_cli(["zedc", "build", "--wasi", "--target", "x86_64-linux", "a.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "build", "--standalone", "a.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "build", "--backend", "bogus", "a.zed"]).exit_code == 2
+    && dispatch_cli(["zedc", "--backend", "bogus", "build", "a.zed"]).exit_code == 2;
+  e1 && e2 && e3 && e4 && e5 && e6 && e7 && e8 && e9 && e10
 }
 
 /// Regression test for JSON escaping, `zedc.error.v1` schema, `--flag=val`, `--opt off|debug`,
