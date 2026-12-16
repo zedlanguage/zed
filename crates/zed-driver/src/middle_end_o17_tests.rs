@@ -262,6 +262,24 @@ fn egraph_fusion_reemits_ddg_after_inlining_unpacking_and_propagates_errors() ->
         .is_err()
     );
 
+    let mut bad_cs = broken(valid.clone())?;
+    bad_cs.cryptosafe_funcs.push(FuncId(0));
+    let mut rc_cs = rc_base.clone();
+    let mut rep_cs = MiddleEndReport::default();
+    assert!(
+        run_egraph_and_fusion_passes(
+            &mut bad_cs,
+            &mut rc_cs,
+            &unit.interner,
+            &schedule,
+            true,
+            &mut rep_cs
+        )
+        .is_err()
+    );
+    assert!(reemit_ddg_and_replan_rc(&mut bad_cs, &mut rc_cs, &unit.interner, false).is_err());
+    assert!(reemit_ddg_and_replan_rc(&mut bad_cs, &mut rc_cs, &unit.interner, true).is_err());
+
     let mut bad2 = broken(valid)?;
     let mut rc2 = rc_base;
     let mut rep2 = MiddleEndReport::default();
@@ -455,5 +473,15 @@ fn middle_end_and_pure_zed_cache_error_propagation_edges() -> TestRes {
     );
     let _caps = cache::stage1_port_caps_scoped(&[Path::new("/")], &[Path::new("/")]);
     assert!(!cache::is_executable_file(&tmp.dir.join("no_such_bin")));
+    Ok(())
+}
+
+#[test]
+fn debug_middle_end_lowers_const_maps_and_reemits_ddg() -> TestRes {
+    let src = "M = { #a -> 10, #b -> 20 };\nlookup(k: #a | #b) -> int = M[k];\nmain() -> int = lookup(#a) + lookup(#b);\n";
+    let unit = compile_off("o17_dbg_cmap.zed", src)?;
+    let base = residual_of(&unit)?;
+    let (opt, rep) = optimize_residual(&base, &unit.interner, MiddleEndLevel::Debug)?;
+    assert!(opt.is_some() && rep.applied);
     Ok(())
 }

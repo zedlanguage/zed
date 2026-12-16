@@ -19,6 +19,13 @@ pub mod bilinear_lower;
 /// kernel-checked `verify/lean/ZedVerify.lean` `BitVec 64` theorems (`Step 9C`).
 pub mod bv_peephole;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
+/// Zero-allocation constant-map lowering (`MapMake` / 0-arg helper maps).
+pub mod const_map_lower;
+mod const_map_lower_emit;
+#[cfg(test)]
+mod const_map_lower_tests;
+#[cfg(test)]
+mod const_map_lower_tests_b;
 /// Mutual tail-call SCC contification (`Wave O2-A`).
 pub mod contify_scc;
 mod contify_scc_analyze;
@@ -158,6 +165,7 @@ pub use bilinear_lower::{
     verify_and_lower_bilinear, verify_custom_bilinear_cert, verify_float_strassen_fptaylor,
     verify_float_strassen_fptaylor_for_size,
 };
+pub use const_map_lower::{ConstMapLowerReport, lower_const_maps, lower_const_maps_validated};
 pub use contify_scc::{
     ContifySccConfig, ContifySccError, ContifySccResult, ContifySccStats, DEFAULT_MAX_SCC_NODES,
     contify_scc_module,

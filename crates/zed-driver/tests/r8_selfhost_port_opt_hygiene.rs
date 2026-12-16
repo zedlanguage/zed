@@ -34,6 +34,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
         "lib",
     ],
     &[
+        "const_map_lower",
         "contify_scc",
         "converge",
         "cross_fn_fuse",
@@ -65,7 +66,7 @@ const SUBSYSTEM_GROUPS: [&[&str]; 15] = [
 ];
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 23] = [
+const RUNTIME_TEST_SUITES: [&str; 24] = [
     "r8_selfhost_port_opt_core.rs",
     "r8_selfhost_port_opt_symbolic.rs",
     "r8_selfhost_port_opt_egraph.rs",
@@ -89,6 +90,7 @@ const RUNTIME_TEST_SUITES: [&str; 23] = [
     "r10_compiler_pushdown_ml_selfhost_vmap.rs",
     "r10_wave_o17_ml_f64_fastpaths.rs",
     "r10_wave_o24_cross_fn_fusion.rs",
+    "r10_const_map_zero_alloc.rs",
 ];
 
 fn opt_src_dir() -> PathBuf {
@@ -201,6 +203,8 @@ fn every_zed_opt_rust_file_is_mirrored_by_a_zed_module() -> TestRes {
                         | "gamma_tuple_split_tests.rs"
                         | "lib_const_fold_tests.rs"
                         | "theta_acc_arr_tests.rs"
+                        | "const_map_lower_tests.rs"
+                        | "const_map_lower_tests_b.rs"
                 )
         })
         .collect();

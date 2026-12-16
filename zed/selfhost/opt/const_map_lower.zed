@@ -1,0 +1,277 @@
+//! Zero-allocation constant-map lowering (`MapMake` / 0-arg helper maps).
+//!
+//! Mirrors: crates/zed-opt/src/const_map_lower.rs, crates/zed-opt/src/const_map_lower_emit.rs
+//!
+//! ## Invariants
+//! - Deduplicates constant map keys with last-wins semantics while preserving insertion order.
+//! - Folds `MapLen` and constant-key `MapGet` / `MapContains` directly to constants.
+//! - Lowers dynamic-key `MapGet` / `MapContains` into zero-allocation `Gamma` decision chains outside
+//!   `@cryptosafe` regions, while skipping dynamic-key lowering inside `@cryptosafe`.
+//! - Respects `#285` auto-total maps where the output type cannot hold `#notFound`.
+
+/// Compile-time constant map key supported for zero-allocation lowering.
+///
+/// ## Variants
+/// - [#int]: Exact integer key.
+/// - [#bool]: Boolean key.
+/// - [#atom]: Interned atom symbol identifier.
+/// - [#str]: UTF-8 string key.
+type ConstKey = #int(int) | #bool(bool) | #atom(int) | #str(Utf8String);
+
+/// Optional constant key (`#none` when the lookup key is dynamic at runtime).
+type OptConstKey = #none | ConstKey;
+
+/// Optional constant value identifier (`#none` on key miss).
+type OptConstId = #none | int;
+
+/// Deduplicated constant-map entry pairing a [ConstKey] with its value constant ID.
+///
+/// ## Fields
+/// - [key]: Constant map key.
+/// - [val_cid]: Constant-pool identifier of the mapped value.
+struct ConstMapEntry { key: ConstKey, val_cid: int }
+
+/// Summary counters returned by constant-map lowering (`zed_opt::ConstMapLowerReport`).
+///
+/// ## Fields
+/// - [const_ops_folded]: `MapLen` and constant-key `MapGet`/`MapContains` ops folded to constants.
+/// - [dynamic_ops_lowered]: Dynamic-key `MapGet`/`MapContains` ops lowered to `Gamma` chains.
+/// - [dead_maps_eliminated]: Dead `MapMake` and 0-arg constant-map `Apply` nodes removed.
+struct ConstMapLowerReport { const_ops_folded: int, dynamic_ops_lowered: int, dead_maps_eliminated: int }
+
+/// Lowering decision emitted for a single `MapLen`, `MapContains`, or `MapGet` operation.
+///
+/// ## Variants
+/// - [#skip]: Operation cannot be lowered safely (e.g. `@cryptosafe` dynamic key or invalid miss).
+/// - [#foldInt]: Folds directly to an integer constant (used for `MapLen`).
+/// - [#foldBool]: Folds directly to a boolean constant (used for `MapContains`).
+/// - [#foldVal]: Folds directly to the value constant at the given constant-pool ID.
+/// - [#foldNotFound]: Folds directly to `#notFound`.
+/// - [#gammaChain]: Lowers to a `Gamma` decision chain with the given step count and `can_miss`.
+type LowerDecision = #skip
+  | #foldInt(int)
+  | #foldBool(bool)
+  | #foldVal(int)
+  | #foldNotFound
+  | #gammaChain(int, bool);
+
+/// Kind of constant-map operation evaluated in a batch lowering pass.
+///
+/// ## Variants
+/// - [#len]: `PrimOp::MapLen`.
+/// - [#contains]: `PrimOp::MapContains`.
+/// - [#get]: `PrimOp::MapGet`.
+type MapOpKind = #len | #contains | #get;
+
+/// Single map operation query for batch differential verification.
+///
+/// ## Fields
+/// - [op]: Operation kind.
+/// - [key]: Static key (`ConstKey`) or `#none` for a dynamic runtime key.
+/// - [can_miss]: Whether the result type can hold `#notFound`.
+/// - [in_crypto]: Whether the enclosing region is `@cryptosafe`.
+struct MapQuery { op: MapOpKind, key: OptConstKey, can_miss: bool, in_crypto: bool }
+
+/// Creates a zero-initialized [ConstMapLowerReport].
+///
+/// ## Returns
+/// Empty [ConstMapLowerReport].
+const_map_report_empty() -> ConstMapLowerReport = ConstMapLowerReport(
+  const_ops_folded: 0,
+  dynamic_ops_lowered: 0,
+  dead_maps_eliminated: 0,
+);
+
+/// Returns `true` when [rep] recorded at least one rewrite.
+///
+/// ## Params
+/// - [rep]: Lowering report to inspect.
+///
+/// ## Returns
+/// `true` iff any counter in [rep] is strictly positive.
+const_map_report_changed(rep: ConstMapLowerReport) -> bool = rep.const_ops_folded > 0
+  || rep.dynamic_ops_lowered > 0
+  || rep.dead_maps_eliminated > 0;
+
+/// Checks exact structural equality between two [ConstKey] values.
+///
+/// ## Params
+/// - [a]: First key.
+/// - [b]: Second key.
+///
+/// ## Returns
+/// `true` iff [a] and [b] have identical tag and payload.
+const_key_eq(a: ConstKey, b: ConstKey) -> bool = match a {
+  #int(x) -> match b { #int(y) -> x == y, _ -> false },
+  #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+  #atom(x) -> match b { #atom(y) -> x == y, _ -> false },
+  #str(x) -> match b { #str(y) -> x == y, _ -> false },
+};
+
+/// Finds the index of [key] in [entries], or `-1` when absent.
+///
+/// ## Params
+/// - [entries]: Deduplicated entry list.
+/// - [key]: Key to search for.
+///
+/// ## Returns
+/// Zero-based index or `-1`.
+find_key_index(entries: [ConstMapEntry], key: ConstKey) -> int {
+  n = entries.len;
+  loop {
+    initial i = 0;
+    initial .found = -1 with carryForward;
+    if i >= n || found >= 0 {
+      break;
+    };
+    e = entries[i] else #outOfBounds -> ConstMapEntry(key: #int(0), val_cid: 0);
+    if const_key_eq(e.key, key) {
+      found' = i;
+    };
+    i' = i + 1;
+  }.found
+}
+
+/// Deduplicates [raw] entries with last-wins semantics while preserving insertion order.
+///
+/// ## Params
+/// - [raw]: Raw key-value entries in literal order.
+///
+/// ## Returns
+/// Deduplicated entries matching `extract_map_make_entries`.
+dedup_const_map_entries(raw: [ConstMapEntry]) -> [ConstMapEntry] {
+  n = raw.len;
+  empty: [ConstMapEntry] = [];
+  loop {
+    initial i = 0;
+    initial .acc = empty;
+    if i >= n {
+      break;
+    };
+    e = raw[i] else #outOfBounds -> ConstMapEntry(key: #int(0), val_cid: 0);
+    idx = find_key_index(acc, e.key);
+    acc' = if idx >= 0 { acc.set(idx, e) else #outOfBounds -> acc } else { acc.push(e) };
+    i' = i + 1;
+  }.acc
+}
+
+/// Looks up [key] in deduplicated [entries].
+///
+/// ## Params
+/// - [entries]: Deduplicated constant-map entries.
+/// - [key]: Static key to look up.
+///
+/// ## Returns
+/// Value constant ID or `#none` when absent.
+lookup_const_key(entries: [ConstMapEntry], key: ConstKey) -> OptConstId {
+  idx = find_key_index(entries, key);
+  if idx < 0 { #none } else { match entries[idx] { #outOfBounds -> #none, e -> e.val_cid } }
+}
+
+/// Decides lowering for `PrimOp::MapLen` on deduplicated [entries].
+///
+/// ## Params
+/// - [entries]: Deduplicated constant-map entries.
+///
+/// ## Returns
+/// `#foldInt(entries.len)`.
+decide_map_len(entries: [ConstMapEntry]) -> LowerDecision = #foldInt(entries.len);
+
+/// Decides lowering for `PrimOp::MapContains` on deduplicated [entries].
+///
+/// ## Params
+/// - [entries]: Deduplicated constant-map entries.
+/// - [key_opt]: Static key or `#none` for a dynamic runtime key.
+/// - [in_crypto]: `true` inside `@cryptosafe` regions.
+///
+/// ## Returns
+/// [LowerDecision] matching `try_lower_map_contains`.
+decide_map_contains(
+  entries: [ConstMapEntry],
+  key_opt: OptConstKey,
+  in_crypto: bool,
+) -> LowerDecision = match key_opt {
+  #none -> if in_crypto { #skip } else if entries.len == 0 { #foldBool(false) } else {
+    #gammaChain(entries.len, true)
+  },
+  k -> match lookup_const_key(entries, k) { #none -> #foldBool(false), _ -> #foldBool(true) },
+};
+
+/// Decides lowering for `PrimOp::MapGet` on deduplicated [entries].
+///
+/// ## Params
+/// - [entries]: Deduplicated constant-map entries.
+/// - [key_opt]: Static key or `#none` for a dynamic runtime key.
+/// - [can_miss]: Whether the output type can represent `#notFound`.
+/// - [in_crypto]: `true` inside `@cryptosafe` regions.
+///
+/// ## Returns
+/// [LowerDecision] matching `try_lower_map_get`.
+decide_map_get(
+  entries: [ConstMapEntry],
+  key_opt: OptConstKey,
+  can_miss: bool,
+  in_crypto: bool,
+) -> LowerDecision = match key_opt {
+  #none -> if in_crypto { #skip } else if entries.len == 0 {
+    if can_miss { #foldNotFound } else { #skip }
+  } else if entries.len == 1 && !can_miss {
+    match entries[0] { #outOfBounds -> #skip, first -> #foldVal(first.val_cid) }
+  } else if can_miss { #gammaChain(entries.len, true) } else { #gammaChain(entries.len - 1, false) },
+  k -> match lookup_const_key(entries, k) {
+    #none -> if can_miss { #foldNotFound } else { #skip },
+    cid -> #foldVal(cid),
+  },
+};
+
+/// Evaluates a batch of [queries] against [raw_entries] and tallies the resulting report.
+///
+/// ## Params
+/// - [raw_entries]: Raw literal entries before deduplication.
+/// - [queries]: Map operations targeting the constant map.
+/// - [map_escapes]: `true` when the map value still has a non-lowered use.
+///
+/// ## Returns
+/// Aggregated [ConstMapLowerReport].
+lower_const_map_batch(
+  raw_entries: [ConstMapEntry],
+  queries: [MapQuery],
+  map_escapes: bool,
+) -> ConstMapLowerReport {
+  entries = dedup_const_map_entries(raw_entries);
+  qn = queries.len;
+  loop_res = loop {
+    initial i = 0;
+    initial .folded = 0 with carryForward;
+    initial .lowered = 0 with carryForward;
+    initial .skipped = 0 with carryForward;
+    if i >= qn {
+      break;
+    };
+    q = queries[i] else #outOfBounds -> MapQuery(op: #len, key: #none, can_miss: false, in_crypto: false);
+    dec = match q.op {
+      #len -> decide_map_len(entries),
+      #contains -> decide_map_contains(entries, q.key, q.in_crypto),
+      #get -> decide_map_get(entries, q.key, q.can_miss, q.in_crypto),
+    };
+    match dec {
+      #skip -> {
+        skipped' = skipped + 1;
+      },
+      #gammaChain(_, _) -> {
+        lowered' = lowered + 1;
+      },
+      _ -> {
+        folded' = folded + 1;
+      },
+    };
+    i' = i + 1;
+  };
+  res = loop_res;
+  dead = if !map_escapes && res.skipped == 0 && (res.folded > 0 || res.lowered > 0) { 1 } else { 0 };
+  ConstMapLowerReport(
+    const_ops_folded: res.folded,
+    dynamic_ops_lowered: res.lowered,
+    dead_maps_eliminated: dead,
+  )
+}

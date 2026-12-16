@@ -144,7 +144,8 @@ fn a15_p1_1_unsupported_op_fail_closed_and_auto_promote() -> TestRes {
     ));
 
     let clean = EvalCap::pure(111, "a15-map");
-    let map_src = "main() -> int = { m = Map().set(\"k\", 42); m.get(\"k\") else #notFound -> 0 };";
+    let map_src =
+        "main(x: int) -> int = { m = Map().set(\"k\", x); m.get(\"k\") else #notFound -> 0 };";
     let map_zir = compile_source_to_zir(&clean, map_src)?;
     let no_nat = LivePatchCap::new(111, "no-nat").with_native_codegen(false);
     let mut tbl = LiveCodeTable::new(LiveTableConfig::default());
@@ -155,7 +156,10 @@ fn a15_p1_1_unsupported_op_fail_closed_and_auto_promote() -> TestRes {
     let nat_cap = LivePatchCap::new(112, "yes-nat");
     let slot = tbl.live_add_fn(&nat_cap, map_zir, ExecutionTier::InterpretedZir)?;
     assert_eq!(tbl.slot_snapshot(slot)?.tier, ExecutionTier::NativeCodePage);
-    assert_eq!(tbl.live_invoke(slot, &[])?, Value::Int(Int::from(42)));
+    assert_eq!(
+        tbl.live_invoke(slot, &[Value::Int(Int::from(42))])?,
+        Value::Int(Int::from(42))
+    );
     Ok(())
 }
 

@@ -125,7 +125,7 @@ test_map_unique_and_shared_restitute() -> bool {
   sh_next = loop_map(9, sh_base);
   u0 = u[0] else #notFound -> -1;
   u1 = u[1] else #notFound -> -1;
-  b0 = sh_base[0] else #notFound -> -1;
+  b0 = sh_base[0];
   n1 = sh_next[1] else #notFound -> -1;
   u0 == 100 && u1 == 200 && b0 == 7 && n1 == 200
 }

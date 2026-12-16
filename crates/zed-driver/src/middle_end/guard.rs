@@ -8,7 +8,10 @@ use zed_opt::{OptError, PipelineOptConfig};
 use zed_zir::{AliasClass, ZirModule, validate_module};
 
 use super::pass_cert::{MiddleEndPassKind, certify_and_verify_middle_end_pass};
-use super::{MiddleEndReport, OptimizedModule, Optimizer};
+use super::{
+    MiddleEndLevel, MiddleEndOutput, MiddleEndReport, OptimizedModule, Optimizer, host_target_kind,
+    validate_cryptosafe_fast_path, vector_par_pass,
+};
 use crate::DriverError;
 use crate::oracle_opt::{check_r3_opt_audit, plan_and_verify_opt_rc};
 
@@ -313,6 +316,35 @@ pub(super) fn validate_cryptosafe_entries(module: &ZirModule) -> Result<(), Driv
         }
     }
     Ok(())
+}
+
+/// Fast path when middle-end optimization is skipped for an unsupported table (e.g. all-`@cryptosafe`).
+pub(super) fn run_unsupported_table_path(
+    module: &ZirModule,
+    interner: &Interner,
+    table: &'static str,
+    level: MiddleEndLevel,
+    mut report: MiddleEndReport,
+) -> Result<MiddleEndOutput, DriverError> {
+    if table == "cryptosafe_funcs" {
+        validate_cryptosafe_entries(module)?;
+        let fast = validate_cryptosafe_fast_path(host_target_kind())?;
+        report.strategy_digest = fast.strategy_digest;
+        report.codegen_strategy_digest = fast.codegen_strategy_digest;
+        report.proof_unlocks = fast.catalog_unlocks;
+    }
+    report.skipped = Some(table);
+    let has_tier_meta = !module.cpu_tiers.is_empty()
+        || !module.intrinsics.is_empty()
+        || !module.tier_variants.is_empty();
+    if level == MiddleEndLevel::Release && has_tier_meta {
+        vector_par_pass::run_tier_vector_plan_only(module, interner, &mut report)?;
+    }
+    Ok(MiddleEndOutput {
+        optimized: None,
+        report,
+        egraph_certs: Vec::new(),
+    })
 }
 
 #[cfg(test)]

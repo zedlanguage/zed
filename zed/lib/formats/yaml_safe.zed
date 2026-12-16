@@ -22,26 +22,6 @@ struct TcYamlScanStep {
   lerr: int = 0,
 }
 
-/// Iterative YAML 1.2 parser state with O(1) chained anchor buckets and amortized O(1) indentation stack.
-struct TcYamlStep {
-  p: int = 0,
-  docs: int = 1,
-  nodes: int = 0,
-  aliases: int = 0,
-  a_offs: [int] = [],
-  a_lens: [int] = [],
-  a_next: [int] = [],
-  a_bkt: [int] = [],
-  a_weights: [int] = [],
-  act_idx: [int] = [],
-  act_ind: [int] = [],
-  act_map: [int] = [],
-  act_pend: [int] = [],
-  act_open: [int] = [],
-  hash: int = 2166136261,
-  err: int = 0,
-}
-
 /// Reads octet [i] from [buf], or `-1` out of range.
 tc_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd(
   buf[i] else #outOfBounds -> 0,
@@ -50,10 +30,6 @@ tc_b(buf: [int], i: int) -> int = if i < 0 || i >= buf.len() then -1 else bitAnd
 
 /// Reads index [i] from [v] with default [def].
 tc_get(v: [int], i: int, def: int) -> int = v[i] else #outOfBounds -> def;
-
-local tc_set(v: [int], i: int, x: int) -> [int] = if i >= 0 && i < v.len() {
-  v.set(i, x) else #outOfBounds -> []
-} else { v };
 
 /// Mixes integer [x] into rolling 31-bit checksum [h].
 tc_mix(h: int, x: int) -> int {
@@ -164,7 +140,25 @@ local tc_scan_qstr(buf: [int], start: int, end_pos: int, q: int) -> int {
   if st.closed && !st.bad then st.p else -1
 }
 
-local tc_find_anchor(buf: [int], offs: [int], lens: [int], next: [int], bkt: [int], s: int, e: int) -> int {
+/// Anchor record stride (`[off, len, next, weight, open]`).
+local ANC_STRIDE = 5;
+
+/// Anchor field offset for weight.
+local ANC_WEIGHT = 3;
+
+/// Anchor field offset for open-recursion count.
+local ANC_OPEN = 4;
+
+/// Active indentation frame stride (`[id, ind, is_map, pend]`).
+local ACT_STRIDE = 4;
+
+/// Active frame offset for pending subtree node weight.
+local ACT_PEND = 3;
+
+/// Initial power-of-two anchor hash bucket count.
+local INIT_BKT_CAP = 16;
+
+local tc_find_anchor(buf: [int], anc: [int], bkt: [int], s: int, e: int) -> int {
   cap = bkt.len();
   if cap == 0 { -1 } else {
     slot = bitAnd(tc_hash_slice(buf, s, e), cap - 1);
@@ -173,26 +167,29 @@ local tc_find_anchor(buf: [int], offs: [int], lens: [int], next: [int], bkt: [in
       initial cur = tc_get(bkt, slot, -1);
       initial .found = -1;
       while cur >= 0 && found < 0;
-      eq = tc_slice_eq(buf, tc_get(offs, cur, 0), tc_get(lens, cur, 0), s, len);
+      base = cur * ANC_STRIDE;
+      eq = tc_slice_eq(buf, tc_get(anc, base, 0), tc_get(anc, base + 1, 0), s, len);
       found' = if eq then cur else -1;
-      cur' = if eq then -1 else tc_get(next, cur, -1);
+      cur' = if eq then -1 else tc_get(anc, base + 2, -1);
     }.found
   }
 }
 
-local tc_rehash_anchors(buf: [int], offs: [int], lens: [int], new_cap: int) -> ([int], [int]) {
+local tc_rehash_anchors(buf: [int], anc: [int], new_cap: int) -> ([int], [int]) {
+  cnt = anc.len() div ANC_STRIDE;
   lp = loop i {
     initial .bkt = for _k in 0..<new_cap { -1 };
-    initial .nxt: [int] = [];
-    while i < offs.len();
-    o = tc_get(offs, i, 0);
-    l = tc_get(lens, i, 0);
+    initial .na = anc;
+    while i < cnt;
+    base = i * ANC_STRIDE;
+    o = tc_get(na, base, 0);
+    l = tc_get(na, base + 1, 0);
     slot = bitAnd(tc_hash_slice(buf, o, o + l), new_cap - 1);
     head = tc_get(bkt, slot, -1);
-    bkt' = tc_set(bkt, slot, i);
-    nxt' = nxt.push(head);
+    bkt' = bkt.set(slot, i) else #outOfBounds -> bkt;
+    na' = na.set(base + 2, head) else #outOfBounds -> na;
   };
-  (lp.nxt, lp.bkt)
+  (lp.na, lp.bkt)
 }
 
 local tc_strip_hash_comment(buf: [int], s: int, e: int) -> int = loop {
@@ -216,162 +213,170 @@ local tc_pop_i(xs: [int]) -> [int] = match xs.pop() { #empty -> xs, pair -> pair
 
 local tc_cap_add(a: int, b: int, lim: int) -> int = if a + b > lim then lim else a + b;
 
+local tc_scan_ident_end(buf: [int], q: int, ce: int) -> int = loop {
+  initial .r = q + 1;
+  while r < ce && tc_b(buf, r) is int[45..=46, 48..=57, 65..=90, 95, 97..=122];
+  r' = r + 1;
+}.r;
+
 local tc_scan_yaml_line(
   buf: [int],
   s: int,
   ce: int,
-  st: TcYamlStep,
+  anc: [int],
+  bkt: [int],
+  aliases: int,
+  nodes: int,
   max_alias: int,
   max_nodes: int,
 ) -> TcYamlScanStep {
-  scan = loop {
-    initial .sc: TcYamlScanStep = { q: s, def_s: -1, def_e: -1, lw: 1, la: 0, fstk: [], lerr: 0 };
-    while sc.q < ce && sc.lerr == 0;
-    q = sc.q;
+  lp = loop {
+    initial .q = s;
+    initial .def_s = -1;
+    initial .def_e = -1;
+    initial .lw = 1;
+    initial .la = 0;
+    initial .fstk: [int] = [];
+    initial .lerr = 0;
+    while q < ce && lerr == 0;
     c = tc_b(buf, q);
-    sc' = if c is int[34, 39] {
+    if c is int[34, 39] {
       qe = tc_scan_qstr(buf, q, ce, c);
-      if qe < 0 then sc with { lerr = 1 } else sc with { q = qe }
+      q' = if qe < 0 then q else qe;
+      lerr' = if qe < 0 then 1 else 0;
     } else if c == 38 {
-      ae = loop {
-        initial .r = q + 1;
-        while r < ce && tc_b(buf, r) is int[45..=46, 48..=57, 65..=90, 95, 97..=122];
-        r' = r + 1;
-      }.r;
-      if ae <= q + 1 then sc with { lerr = 1 } else sc with { q = ae, def_s = q + 1, def_e = ae }
+      ae = tc_scan_ident_end(buf, q, ce);
+      ok_a = ae > q + 1;
+      q' = if ok_a then ae else q;
+      def_s' = if ok_a then q + 1 else def_s;
+      def_e' = if ok_a then ae else def_e;
+      lerr' = if ok_a then 0 else 1;
     } else if c == 42 {
-      ae = loop {
-        initial .r = q + 1;
-        while r < ce && tc_b(buf, r) is int[45..=46, 48..=57, 65..=90, 95, 97..=122];
-        r' = r + 1;
-      }.r;
-      if ae <= q + 1 { sc with { lerr = 1 } } else {
-        aidx = tc_find_anchor(buf, st.a_offs, st.a_lens, st.a_next, st.a_bkt, q + 1, ae);
-        if aidx < 0 { sc with { lerr = 3 } } else if tc_get(st.act_open, aidx, 0) > 0 {
-          sc with { lerr = 2 }
-        } else {
-          nw = sc.lw + tc_get(st.a_weights, aidx, 1);
-          na = sc.la + 1;
-          if st.aliases + na > max_alias || st.nodes + nw > max_nodes then sc with { lerr = 2 } else sc with {
-            q = ae,
-            lw = nw,
-            la = na,
-          }
-        }
+      ae = tc_scan_ident_end(buf, q, ce);
+      if ae <= q + 1 {
+        lerr' = 1;
+      } else {
+        aidx = tc_find_anchor(buf, anc, bkt, q + 1, ae);
+        base = aidx * ANC_STRIDE;
+        nw = if aidx >= 0 then lw + tc_get(anc, base + ANC_WEIGHT, 1) else lw;
+        na = la + 1;
+        ec = if aidx < 0 { 3 } else if tc_get(anc, base + ANC_OPEN, 0) > 0
+          || aliases + na > max_alias
+          || nodes + nw > max_nodes { 2 } else { 0 };
+        q' = if ec == 0 then ae else q;
+        lw' = if ec == 0 then nw else lw;
+        la' = if ec == 0 then na else la;
+        lerr' = ec;
       }
     } else if c >= 128 {
       u8 = tc_utf8_step(buf, q, ce);
-      if u8 < 0 then sc with { lerr = 1 } else sc with { q = q + u8 }
+      q' = if u8 < 0 then q else q + u8;
+      lerr' = if u8 < 0 then 1 else 0;
     } else if c is int[91, 123] {
-      sc with { q = q + 1, fstk = sc.fstk.push(if c == 91 then 1 else 2) }
+      q' = q + 1;
+      fstk' = fstk.push(if c == 91 then 1 else 2);
+      lerr' = 0;
     } else if c is int[93, 125] {
       want = if c == 93 then 1 else 2;
-      if sc.fstk.len() == 0 || tc_get(sc.fstk, sc.fstk.len() - 1, 0) != want then sc with {
-        q = q + 1,
-        lerr = 1,
-      } else sc with { q = q + 1, fstk = tc_pop_i(sc.fstk) }
-    } else { sc with { q = q + 1, lw = if c == 44 && sc.fstk.len() > 0 then sc.lw + 1 else sc.lw } };
-  }.sc;
-  if scan.lerr == 0 && scan.fstk.len() != 0 then scan with { lerr = 1 } else scan
+      bad = fstk.len() == 0 || tc_get(fstk, fstk.len() - 1, 0) != want;
+      q' = q + 1;
+      fstk' = if bad then fstk else tc_pop_i(fstk);
+      lerr' = if bad then 1 else 0;
+    } else {
+      q' = q + 1;
+      lw' = if c == 44 && fstk.len() > 0 then lw + 1 else lw;
+      lerr' = 0;
+    }
+  };
+  fe = if lp.lerr == 0 && lp.fstk.len() != 0 then 1 else lp.lerr;
+  TcYamlScanStep(q: lp.q, def_s: lp.def_s, def_e: lp.def_e, lw: lp.lw, la: lp.la, fstk: [], lerr: fe)
 }
 
-local tc_yaml_pop_closed(
-  st: TcYamlStep,
-  ind: int,
-  is_dash: bool,
-  pop_all: bool,
-  max_nodes: int,
-) -> TcYamlStep = loop {
-  initial .s = st;
-  while s.act_idx.len() > 0
+local tc_need_pop(act: [int], ind: int, is_dash: bool, pop_all: bool) -> bool {
+  n = act.len();
+  n >= ACT_STRIDE
     && (pop_all
-      || tc_get(s.act_ind, s.act_idx.len() - 1, -1) > ind
-      || tc_get(s.act_ind, s.act_idx.len() - 1, -1) == ind
-        && !(is_dash && tc_get(s.act_map, s.act_idx.len() - 1, 0) == 1));
-  k = s.act_idx.len() - 1;
-  id = tc_get(s.act_idx, k, -1);
-  pw = tc_get(s.act_pend, k, 0);
-  nw = if id >= 0 && id < s.a_weights.len() && pw > 0 then tc_set(
-    s.a_weights,
-    id,
-    tc_cap_add(tc_get(s.a_weights, id, 1), pw, max_nodes + 1),
-  ) else s.a_weights;
-  oc = tc_get(s.act_open, id, 0) - 1;
-  nap = tc_pop_i(s.act_pend);
-  nap2 = if nap.len() > 0 && pw > 0 then tc_set(
-    nap,
-    nap.len() - 1,
-    tc_cap_add(tc_get(nap, nap.len() - 1, 0), pw, max_nodes + 1),
-  ) else nap;
-  s' = s with {
-    a_weights = nw,
-    act_idx = tc_pop_i(s.act_idx),
-    act_ind = tc_pop_i(s.act_ind),
-    act_map = tc_pop_i(s.act_map),
-    act_pend = nap2,
-    act_open = if id >= 0 && id < s.act_open.len() then tc_set(
-      s.act_open,
-      id,
-      if oc > 0 then oc else 0,
-    ) else s.act_open,
-  };
-}.s;
+      || tc_get(act, n - 3, -1) > ind
+      || tc_get(act, n - 3, -1) == ind && !(is_dash && tc_get(act, n - 2, 0) == 1))
+}
 
-local tc_yaml_commit_line(
+local tc_pop_closed(anc: [int], act: [int], ind: int, is_dash: bool, pop_all: bool, max_nodes: int) -> (
+  [int],
+  [int],
+) {
+  if !tc_need_pop(act, ind, is_dash, pop_all) { (anc, act) } else {
+    lp = loop {
+      initial .a = anc;
+      initial .s = act;
+      while tc_need_pop(s, ind, is_dash, pop_all);
+      base = s.len() - ACT_STRIDE;
+      id = tc_get(s, base, -1);
+      pw = tc_get(s, base + ACT_PEND, 0);
+      ab = id * ANC_STRIDE;
+      a1 = if id >= 0 && ab + ANC_OPEN < a.len() && pw > 0 {
+        a.set(ab + ANC_WEIGHT, tc_cap_add(tc_get(a, ab + ANC_WEIGHT, 1), pw, max_nodes + 1))
+          else #outOfBounds -> a
+      } else { a };
+      oc = tc_get(a1, ab + ANC_OPEN, 0) - 1;
+      a' = if id >= 0 && ab + ANC_OPEN < a1.len() {
+        a1.set(ab + ANC_OPEN, if oc > 0 then oc else 0) else #outOfBounds -> a1
+      } else { a1 };
+      s1 = tc_pop_i(tc_pop_i(tc_pop_i(tc_pop_i(s))));
+      s' = if s1.len() >= ACT_STRIDE && pw > 0 {
+        pi = s1.len() - 1;
+        s1.set(pi, tc_cap_add(tc_get(s1, pi, 0), pw, max_nodes + 1)) else #outOfBounds -> s1
+      } else { s1 };
+    };
+    (lp.a, lp.s)
+  }
+}
+
+local tc_line_indent_end(buf: [int], p: int, eol: int) -> int = loop {
+  initial .q = p;
+  while q < eol && tc_b(buf, q) == 32;
+  q' = q + 1;
+}.q;
+
+local tc_is_doc_sep(buf: [int], ie: int, ce: int) -> bool {
+  b0 = tc_b(buf, ie);
+  ce - ie == 3
+    && (b0 == 45 && tc_b(buf, ie + 1) == 45 && tc_b(buf, ie + 2) == 45
+      || b0 == 46 && tc_b(buf, ie + 1) == 46 && tc_b(buf, ie + 2) == 46)
+}
+
+local tc_commit_anchor(
   buf: [int],
-  st: TcYamlStep,
-  np: int,
+  p_anc: [int],
+  bkt: [int],
+  p_act: [int],
+  sc: TcYamlScanStep,
   ind: int,
   is_dash: bool,
-  sc: TcYamlScanStep,
-  lh: int,
   max_nodes: int,
-) -> TcYamlStep {
-  ap1 = if st.act_pend.len() > 0 then tc_set(
-    st.act_pend,
-    st.act_pend.len() - 1,
-    tc_cap_add(tc_get(st.act_pend, st.act_pend.len() - 1, 0), sc.lw, max_nodes + 1),
-  ) else st.act_pend;
+) -> ([int], [int], [int]) {
+  act1 = if p_act.len() >= ACT_STRIDE {
+    pi = p_act.len() - 1;
+    p_act.set(pi, tc_cap_add(tc_get(p_act, pi, 0), sc.lw, max_nodes + 1)) else #outOfBounds -> p_act
+  } else { p_act };
   has_def = sc.def_s >= 0 && sc.def_e > sc.def_s;
-  existing = if has_def then tc_find_anchor(
-    buf,
-    st.a_offs,
-    st.a_lens,
-    st.a_next,
-    st.a_bkt,
-    sc.def_s,
-    sc.def_e,
-  ) else -1;
-  cap_lw = if sc.lw > max_nodes + 1 then max_nodes + 1 else sc.lw;
-  new_id = if existing >= 0 then existing else st.a_offs.len();
-  nao = if has_def && existing < 0 then st.a_offs.push(sc.def_s) else st.a_offs;
-  nal = if has_def && existing < 0 then st.a_lens.push(sc.def_e - sc.def_s) else st.a_lens;
-  ins_ht = if has_def && existing < 0 {
-    if nao.len() * 2 >= st.a_bkt.len() { tc_rehash_anchors(buf, nao, nal, st.a_bkt.len() * 2) } else {
-      slot = bitAnd(tc_hash_slice(buf, sc.def_s, sc.def_e), st.a_bkt.len() - 1);
-      (st.a_next.push(tc_get(st.a_bkt, slot, -1)), tc_set(st.a_bkt, slot, new_id))
-    }
-  } else { (st.a_next, st.a_bkt) };
-  naw = if !has_def { st.a_weights } else if existing >= 0 { tc_set(st.a_weights, existing, cap_lw) } else {
-    st.a_weights.push(cap_lw)
-  };
-  st with {
-    p = np,
-    nodes = st.nodes + sc.lw,
-    aliases = st.aliases + sc.la,
-    a_offs = nao,
-    a_lens = nal,
-    a_next = ins_ht[0],
-    a_bkt = ins_ht[1],
-    a_weights = naw,
-    act_idx = if has_def then st.act_idx.push(new_id) else st.act_idx,
-    act_ind = if has_def then st.act_ind.push(ind) else st.act_ind,
-    act_map = if has_def then st.act_map.push(if is_dash then 0 else 1) else st.act_map,
-    act_pend = if has_def then ap1.push(0) else ap1,
-    act_open = if !has_def { st.act_open } else if existing >= 0 {
-      tc_set(st.act_open, existing, tc_get(st.act_open, existing, 0) + 1)
-    } else { st.act_open.push(1) },
-    hash = lh,
+  if !has_def { (p_anc, bkt, act1) } else {
+    existing = tc_find_anchor(buf, p_anc, bkt, sc.def_s, sc.def_e);
+    cap_lw = if sc.lw > max_nodes + 1 then max_nodes + 1 else sc.lw;
+    new_id = if existing >= 0 then existing else p_anc.len() div ANC_STRIDE;
+    upd = if existing >= 0 {
+      ab = existing * ANC_STRIDE;
+      a1 = p_anc.set(ab + ANC_WEIGHT, cap_lw) else #outOfBounds -> p_anc;
+      a2 = a1.set(ab + ANC_OPEN, tc_get(a1, ab + ANC_OPEN, 0) + 1) else #outOfBounds -> a1;
+      (a2, bkt)
+    } else {
+      slot = bitAnd(tc_hash_slice(buf, sc.def_s, sc.def_e), bkt.len() - 1);
+      a1 = p_anc.push(sc.def_s).push(sc.def_e - sc.def_s).push(tc_get(bkt, slot, -1)).push(cap_lw).push(1);
+      if (new_id + 1) * 2 >= bkt.len() { tc_rehash_anchors(buf, a1, bkt.len() * 2) } else {
+        (a1, bkt.set(slot, new_id) else #outOfBounds -> bkt)
+      }
+    };
+    act2 = act1.push(new_id).push(ind).push(if is_dash then 0 else 1).push(0);
+    (upd[0], upd[1], act2)
   }
 }
 
@@ -381,52 +386,61 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
   | #yamlAliasBomb
   | #yamlUnknownAlias {
   n = buf.len();
-  init_st = TcYamlStep(p: tc_bom_off(buf), a_bkt: for _i in 0..<32 { -1 });
   lp = loop {
-    initial .st = init_st;
-    while st.p < n && st.err == 0;
-    eol = tc_find_eol(buf, st.p, n);
+    initial .p = tc_bom_off(buf);
+    initial .docs = 1;
+    initial .nodes = 0;
+    initial .aliases = 0;
+    initial .anc: [int] = [];
+    initial .bkt = for _i in 0..<INIT_BKT_CAP { -1 };
+    initial .act: [int] = [];
+    initial .hash = 2166136261;
+    initial .err = 0;
+    while p < n && err == 0;
+    eol = tc_find_eol(buf, p, n);
     np = tc_next_line(buf, eol, n);
-    ie = loop {
-      initial .q = st.p;
-      while q < eol && tc_b(buf, q) == 32;
-      q' = q + 1;
-    }.q;
-    st' = if ie < eol && tc_b(buf, ie) == 9 { st with { p = np, err = 1 } } else {
-      ce_raw = tc_strip_hash_comment(buf, ie, eol);
-      ce = tc_trim_end_hws(buf, ie, ce_raw);
-      if !tc_valid_utf8_span(buf, ce_raw, eol) { st with { p = np, err = 1 } } else if ie >= ce {
-        st with { p = np }
+    ie = tc_line_indent_end(buf, p, eol);
+    ce_raw = if ie < eol && tc_b(buf, ie) == 9 then ie else tc_strip_hash_comment(buf, ie, eol);
+    ce = tc_trim_end_hws(buf, ie, ce_raw);
+    bad_hdr = ie < eol && tc_b(buf, ie) == 9 || !tc_valid_utf8_span(buf, ce_raw, eol);
+    if bad_hdr || ie >= ce {
+      p' = np;
+      err' = if bad_hdr then 1 else 0;
+    } else {
+      b0 = tc_b(buf, ie);
+      is_sep = tc_is_doc_sep(buf, ie, ce);
+      ind = if is_sep then 0 else ie - p;
+      is_dash = !is_sep && b0 == 45 && (ie + 1 == ce || tc_b(buf, ie + 1) == 32);
+      popped = tc_pop_closed(anc, act, ind, is_dash, is_sep, max_nodes);
+      p_anc = popped[0];
+      p_act = popped[1];
+      if is_sep {
+        p' = np;
+        docs' = if b0 == 45 && nodes > 0 then docs + 1 else docs;
+        anc' = p_anc;
+        act' = p_act;
+        err' = 0;
       } else {
-        b0 = tc_b(buf, ie);
-        is_sep = ce - ie == 3
-          && (b0 == 45 && tc_b(buf, ie + 1) == 45 && tc_b(buf, ie + 2) == 45
-            || b0 == 46 && tc_b(buf, ie + 1) == 46 && tc_b(buf, ie + 2) == 46);
-        if is_sep {
-          p_st = tc_yaml_pop_closed(st, 0, false, true, max_nodes);
-          p_st with { p = np, docs = if b0 == 45 && st.nodes > 0 then st.docs + 1 else st.docs }
+        sc = tc_scan_yaml_line(buf, ie, ce, p_anc, bkt, aliases, nodes, max_alias, max_nodes);
+        if sc.lerr != 0 || nodes + sc.lw > max_nodes {
+          p' = np;
+          anc' = p_anc;
+          act' = p_act;
+          err' = if sc.lerr != 0 then sc.lerr else 2;
         } else {
-          is_dash = b0 == 45 && (ie + 1 == ce || tc_b(buf, ie + 1) == 32);
-          p_st = tc_yaml_pop_closed(st, ie - st.p, is_dash, false, max_nodes);
-          sc = tc_scan_yaml_line(buf, ie, ce, p_st, max_alias, max_nodes);
-          if sc.lerr != 0 { p_st with { p = np, err = sc.lerr } } else if p_st.nodes + sc.lw > max_nodes {
-            p_st with { p = np, err = 2 }
-          } else {
-            tc_yaml_commit_line(
-              buf,
-              p_st,
-              np,
-              ie - st.p,
-              is_dash,
-              sc,
-              tc_mix(st.hash, tc_hash_slice(buf, ie, ce)),
-              max_nodes,
-            )
-          }
+          res = tc_commit_anchor(buf, p_anc, bkt, p_act, sc, ind, is_dash, max_nodes);
+          p' = np;
+          nodes' = nodes + sc.lw;
+          aliases' = aliases + sc.la;
+          anc' = res[0];
+          bkt' = res[1];
+          act' = res[2];
+          hash' = tc_mix(hash, tc_hash_slice(buf, ie, ce));
+          err' = 0;
         }
       }
-    };
-  }.st;
+    }
+  };
   match lp.err {
     1 -> #yamlSyntaxError,
     2 -> #yamlAliasBomb,
@@ -434,7 +448,7 @@ yaml_parse_safe(buf: [int], max_alias: int, max_nodes: int) -> TcfgStats
     _ -> TcfgStats(
       records: lp.docs,
       entries: lp.nodes,
-      sections: lp.a_offs.len(),
+      sections: lp.anc.len() div ANC_STRIDE,
       alias_expansions: lp.aliases,
       checksum: lp.hash,
     ),
