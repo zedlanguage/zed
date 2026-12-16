@@ -308,6 +308,9 @@ fn emit_kcoll_prim(
             crate::interval_set::emit_kernel_interval_set_op(ctx, op, args, span)
         }
         KCollPrimPlan::Corpus => emit_corpus_kcoll_prim(ctx, op, &args, span),
+        KCollPrimPlan::Quant => {
+            crate::elab::kernel_coll_quant::emit_kquant_coll_prim(ctx, op, &args, false, span)
+        }
     }
 }
 

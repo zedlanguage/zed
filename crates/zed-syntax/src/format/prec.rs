@@ -467,8 +467,8 @@ pub(super) const fn par_bool_prec(op: ParBoolOp) -> u8 {
 
 pub(super) const fn bin_prec(op: BinOp) -> u8 {
     match op {
-        BinOp::Or => PREC_OR,
-        BinOp::And => PREC_AND,
+        BinOp::Or | BinOp::ParOr => PREC_OR,
+        BinOp::And | BinOp::ParAnd => PREC_AND,
         BinOp::Eq | BinOp::Ne => PREC_EQ,
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::In | BinOp::NotIn => PREC_REL,
         BinOp::Reduce => PREC_REDUCE,

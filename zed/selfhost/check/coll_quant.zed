@@ -1,0 +1,260 @@
+//! Collection quantifiers (`any`, `all`, `none`, `count(p)`), uniform `isEmpty`/`nonEmpty`, `Array`/`Bytes`
+//! membership, and `Set` predicates (`isSubsetOf`, `isDisjoint`) (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/coll_quant.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.coll_corpus.facets_peek.{corpus_wrap_atoms};
+
+import check.coll_seq.{expect_arity};
+
+import check.diag.{invalid_op_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import intern.interner.{StringInterner, SymId, interner_resolve};
+
+import span.types.{Span};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{is_subtype};
+
+/// Collection carrier classification for Wave Q1 quantifier and emptiness ops.
+type CollQuantCarrier = #array | #map | #set | #bytes | #range | #str | #intervalSet;
+
+/// Quantifier polarity for `.any`, `.all`, and `.none`.
+type CollQuantKind = #any | #all | #none;
+
+/// Resolved Wave Q1 quantifier/predicate operation tag.
+type QuantCollOp = #collIsEmpty(CollQuantCarrier, bool)
+  | #arrayContains
+  | #arrayNotContains
+  | #bytesContains
+  | #bytesNotContains
+  | #setIsSubsetOf
+  | #setIsDisjoint
+  | #collQuant(CollQuantKind, CollQuantCarrier, int[0..=2])
+  | #collCountPred(CollQuantCarrier, int[1..=2]);
+
+/// Decoded carrier shape for a collection receiver.
+type QuantShape = { carrier: CollQuantCarrier, key_ty: TypeId, val_ty: TypeId };
+
+local sub_ok(arena: TypeArena, sub: TypeId, sup: TypeId) -> bool = match is_subtype(arena, sub.raw, sup.raw) {
+  #ok(b) -> b,
+  #refusal(_) -> false,
+};
+
+local push_bad_op(
+  env: TypeEnv,
+  interner: StringInterner,
+  span: Span,
+  op: Utf8String,
+  tys: [TypeId],
+  msg: Utf8String,
+) -> TypeEnv = type_env_push_diag(env, invalid_op_diag(env.arena, interner, span, op, tys, msg));
+
+local extract_fn_sig(arena: TypeArena, ty: TypeId) -> ([TypeId], TypeId) | #none = match arena_get(
+  arena,
+  peel_mu_head(arena, ty),
+) {
+  #fnTy(params, ret) -> (params, ret),
+  _ -> #none,
+};
+
+local finish_quant_op(env: TypeEnv, qop: QuantCollOp, core: TypeId, atoms: [TypeId]) -> (
+  TypeEnv,
+  (QuantCollOp, TypeId),
+) {
+  (ar1, bubbled) = merge_operand_atoms(env.arena, env.errs_sym, atoms);
+  (ar2, res) = corpus_wrap_atoms(ar1, core, bubbled);
+  env2 = env with { arena = ar2 };
+  (env2, (qop, res))
+}
+
+local first_arg_ty(args: [ResolvedCallArg]) -> TypeId | #none = match args[0] {
+  #outOfBounds -> #none,
+  arg -> arg.ty,
+};
+
+local parse_quant_kind(name: Utf8String) -> CollQuantKind | #none = match name {
+  "any" -> #any,
+  "all" -> #all,
+  "none" -> #none,
+  _ -> #none,
+};
+
+/// Classifies a pure (atom-stripped) receiver type into a [`QuantShape`].
+classify_quant_carrier(arena: TypeArena, pure: TypeId) -> QuantShape | #none = match arena_get(
+  arena,
+  peel_mu_head(arena, pure),
+) {
+  #array(elem, _) -> ({ carrier: #array, key_ty: arena.int_ty, val_ty: elem }),
+  #morphism((_, dom, cod, _)) -> ({ carrier: #map, key_ty: dom, val_ty: cod }),
+  #set(elem) -> ({ carrier: #set, key_ty: elem, val_ty: elem }),
+  #bytes -> ({ carrier: #bytes, key_ty: arena.int_ty, val_ty: arena.int_ty }),
+  #range(elem, _) -> ({ carrier: #range, key_ty: arena.int_ty, val_ty: elem }),
+  #utf8String -> ({ carrier: #str, key_ty: arena.int_ty, val_ty: arena.str_ty }),
+  _ -> #none,
+};
+
+local check_quant_field_inner(
+  env1: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  fname: Utf8String,
+  shape: QuantShape,
+  atoms_r: TypeId,
+  span: Span,
+) -> (TypeEnv, (QuantCollOp, TypeId) | #none) = if fname == "isEmpty" || fname == "nonEmpty" {
+  finish_quant_op(env1, #collIsEmpty(shape.carrier, fname == "nonEmpty"), env1.arena.bool_ty, [atoms_r])
+} else {
+  match parse_quant_kind(fname) {
+    #none -> (env1, #none),
+    kind -> if shape.carrier == #intervalSet { (env1, #none) } else if !sub_ok(
+      env1.arena,
+      shape.val_ty,
+      env1.arena.bool_ty,
+    ) {
+      env_err = push_bad_op(
+        env1,
+        interner,
+        span,
+        fname,
+        [recv_ty],
+        "0-arg quantifier requires bool elements",
+      );
+      (env_err, #none)
+    } else { finish_quant_op(env1, #collQuant(kind, shape.carrier, 0), env1.arena.bool_ty, [atoms_r]) },
+  }
+};
+
+/// Checks uniform 0-arg `.isEmpty`, `.nonEmpty`, and `[bool]` `.any`/`.all`/`.none` property access across
+/// all collection carriers.
+try_check_quant_field(env: TypeEnv, interner: StringInterner, recv_ty: TypeId, field: SymId, span: Span) -> (
+  TypeEnv,
+  (QuantCollOp, TypeId) | #none,
+) = match interner_resolve(interner, field) {
+  #none -> (env, #none),
+  fname -> {
+    w0 = without_atoms(env.arena, recv_ty);
+    a0 = extract_atoms(w0.arena, recv_ty);
+    env1 = env with { arena = a0.arena };
+    match classify_quant_carrier(env1.arena, w0.id) {
+      #none -> (env1, #none),
+      shape -> check_quant_field_inner(env1, interner, recv_ty, fname, shape, a0.id, span),
+    }
+  },
+};
+
+local check_unary_bool_method(
+  env1: TypeEnv,
+  mname: Utf8String,
+  args: [ResolvedCallArg],
+  atoms_r: TypeId,
+  qop: QuantCollOp,
+  span: Span,
+) -> (TypeEnv, (QuantCollOp, TypeId) | #none) {
+  (env2, ok) = expect_arity(env1, mname, 1, args.len, span);
+  if !ok { (env2, #none) } else {
+    match first_arg_ty(args) {
+      #none -> (env2, #none),
+      arg_ty -> {
+        aa = extract_atoms(env2.arena, arg_ty);
+        env3 = env2 with { arena = aa.arena };
+        finish_quant_op(env3, qop, env3.arena.bool_ty, [atoms_r, aa.id])
+      },
+    }
+  }
+}
+
+local check_quant_pred_method(
+  env1: TypeEnv,
+  interner: StringInterner,
+  mname: Utf8String,
+  shape: QuantShape,
+  args: [ResolvedCallArg],
+  atoms_r: TypeId,
+  span: Span,
+) -> (TypeEnv, (QuantCollOp, TypeId) | #none) {
+  (env2, ok) = expect_arity(env1, mname, 1, args.len, span);
+  if !ok { (env2, #none) } else {
+    match first_arg_ty(args) {
+      #none -> (env2, #none),
+      pred_ty -> {
+        wp = without_atoms(env2.arena, pred_ty);
+        ap = extract_atoms(wp.arena, pred_ty);
+        env3 = env2 with { arena = ap.arena };
+        match extract_fn_sig(env3.arena, wp.id) {
+          #none -> {
+            env_e = push_bad_op(env3, interner, span, mname, [pred_ty], "expected predicate function");
+            (env_e, #none)
+          },
+          (params, ret_ty) -> {
+            arity: int[1..=2] = if params.len == 2 { 2 } else { 1 };
+            wr = without_atoms(env3.arena, ret_ty);
+            ar = extract_atoms(wr.arena, ret_ty);
+            env4 = env3 with { arena = ar.arena };
+            if !sub_ok(env4.arena, wr.id, env4.arena.bool_ty) {
+              env_e = push_bad_op(env4, interner, span, mname, [ret_ty], "predicate must return bool");
+              (env_e, #none)
+            } else if mname == "count" {
+              finish_quant_op(
+                env4,
+                #collCountPred(shape.carrier, arity),
+                env4.arena.int_ty,
+                [atoms_r, ap.id, ar.id],
+              )
+            } else {
+              kind = match mname { "all" -> #all, "none" -> #none, _ -> #any };
+              finish_quant_op(
+                env4,
+                #collQuant(kind, shape.carrier, arity),
+                env4.arena.bool_ty,
+                [atoms_r, ap.id, ar.id],
+              )
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Checks `.any(p)`, `.all(p)`, `.none(p)`, 1-arg `.count(p)`, `Array`/`Bytes` `.contains(x)`, and `Set`
+/// `.isSubsetOf(b)` / `.isDisjoint(b)`.
+try_check_quant_method(
+  env: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  method: SymId,
+  args: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (QuantCollOp, TypeId) | #none) = match interner_resolve(interner, method) {
+  #none -> (env, #none),
+  mname -> {
+    w0 = without_atoms(env.arena, recv_ty);
+    a0 = extract_atoms(w0.arena, recv_ty);
+    env1 = env with { arena = a0.arena };
+    match classify_quant_carrier(env1.arena, w0.id) {
+      #none -> (env1, #none),
+      shape -> if mname == "contains" && (shape.carrier == #array || shape.carrier == #bytes) {
+        qop: QuantCollOp = if shape.carrier == #bytes { #bytesContains } else { #arrayContains };
+        check_unary_bool_method(env1, mname, args, a0.id, qop, span)
+      } else if (mname == "isSubsetOf" || mname == "isDisjoint") && shape.carrier == #set {
+        qop: QuantCollOp = if mname == "isSubsetOf" { #setIsSubsetOf } else { #setIsDisjoint };
+        check_unary_bool_method(env1, mname, args, a0.id, qop, span)
+      } else if (mname == "any" || mname == "all" || mname == "none" || mname == "count" && args.len == 1)
+        && shape.carrier != #intervalSet {
+        check_quant_pred_method(env1, interner, mname, shape, args, a0.id, span)
+      } else { (env1, #none) },
+    }
+  },
+};

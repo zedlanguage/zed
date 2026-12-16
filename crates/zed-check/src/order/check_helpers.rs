@@ -54,6 +54,11 @@ pub(crate) fn expected_builtin_method_param_types(
     {
         return Some(corpus_exp);
     }
+    if let Some(quant_exp) =
+        crate::coll_quant::expected_quant_method_param_types(env, inputs, method, recv_ty, args)
+    {
+        return Some(quant_exp);
+    }
     crate::remap::expected_remap_method_param_types(env, inputs, method, recv_ty, args)
 }
 

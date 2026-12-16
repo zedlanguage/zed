@@ -55,6 +55,10 @@ pub mod par_fold_op {
     pub const BIT_OR: u8 = 8;
     /// Bitwise XOR (`bitXor`).
     pub const BIT_XOR: u8 = 9;
+    /// Parallel temporal short-circuit AND (`&&&`).
+    pub const PAR_AND: u8 = 10;
+    /// Parallel temporal short-circuit OR (`|||`).
+    pub const PAR_OR: u8 = 11;
 }
 
 /// Evaluation policy codes encoded in bits `4..=5` of `flags`.
@@ -97,7 +101,7 @@ impl ParFoldCfg {
     #[must_use]
     pub(crate) fn decode(op: u8, flags: u32, empty_atom: u32, type_err_atom: u32) -> Option<Self> {
         let reserved = flags & !((0x1FFu32 << 16) | PAR_FOLD_FLAG_EMPTY_ATOM | 0xFF);
-        if reserved != 0 || !(par_fold_op::ADD..=par_fold_op::BIT_XOR).contains(&op) {
+        if reserved != 0 || !(par_fold_op::ADD..=par_fold_op::PAR_OR).contains(&op) {
             return None;
         }
         let policy = ((flags >> 4) & 0x3) as u8;
@@ -386,8 +390,14 @@ pub(crate) fn empty_result_word(cfg: ParFoldCfg) -> Word {
         ) => Word::int(0),
         (par_fold_carrier::AUTO | par_fold_carrier::INT, par_fold_op::MUL) => Word::int(1),
         (par_fold_carrier::AUTO | par_fold_carrier::INT, par_fold_op::BIT_AND) => Word::int(-1),
-        (par_fold_carrier::AUTO | par_fold_carrier::BOOL, par_fold_op::AND) => Word::bool(true),
-        (par_fold_carrier::AUTO | par_fold_carrier::BOOL, par_fold_op::OR) => Word::bool(false),
+        (
+            par_fold_carrier::AUTO | par_fold_carrier::BOOL,
+            par_fold_op::AND | par_fold_op::PAR_AND,
+        ) => Word::bool(true),
+        (
+            par_fold_carrier::AUTO | par_fold_carrier::BOOL,
+            par_fold_op::OR | par_fold_op::PAR_OR,
+        ) => Word::bool(false),
         (_, par_fold_op::MIN | par_fold_op::MAX) => Word::atom(cfg.empty_atom),
         _ => Word::atom(cfg.type_err_atom),
     }
@@ -400,6 +410,11 @@ fn reduce_words_borrowed<B: FoldBackend>(
     items: &[Word],
     cfg: ParFoldCfg,
 ) -> FoldOut {
+    if let Some(out) =
+        crate::par_fold_quant::try_run_par_bool_words(sched_cache, ctx_workers, items, cfg)
+    {
+        return out;
+    }
     if items.is_empty() {
         return FoldOut::Word(empty_result_word(cfg));
     }

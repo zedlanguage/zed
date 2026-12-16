@@ -285,7 +285,7 @@ fn emit_op_func_klambda(
     let va = ctx.arena.alloc_spanned(Term::Var(a), span);
     let vb = ctx.arena.alloc_spanned(Term::Var(b), span);
     let body = match op {
-        BinOp::And => {
+        BinOp::And | BinOp::ParAnd => {
             let f_lit = ctx.arena.alloc_spanned(Term::Lit(Value::Bool(false)), span);
             ctx.arena.alloc_spanned(
                 Term::If {
@@ -296,7 +296,7 @@ fn emit_op_func_klambda(
                 span,
             )
         }
-        BinOp::Or => {
+        BinOp::Or | BinOp::ParOr => {
             let t_lit = ctx.arena.alloc_spanned(Term::Lit(Value::Bool(true)), span);
             ctx.arena.alloc_spanned(
                 Term::If {

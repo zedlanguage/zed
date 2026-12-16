@@ -167,7 +167,7 @@ pub(super) fn record_expr_crypto_sites(
     }
 }
 
-pub(super) fn expr_secret_mask(
+pub(in crate::effects) fn expr_secret_mask(
     ast: &AstArena,
     resolved: &ResolvedUnit,
     scan: &CryptoScan,

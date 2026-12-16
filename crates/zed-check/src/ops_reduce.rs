@@ -165,7 +165,13 @@ fn unwrap_op_func(ast: &zed_syntax::ast::AstArena, mut expr: ExprId) -> Option<B
 fn is_reducible_op_func(op: BinOp) -> bool {
     matches!(
         op,
-        BinOp::Add | BinOp::Mul | BinOp::Concat | BinOp::And | BinOp::Or
+        BinOp::Add
+            | BinOp::Mul
+            | BinOp::Concat
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::ParAnd
+            | BinOp::ParOr
     )
 }
 

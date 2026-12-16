@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod annotate;
+mod coll_quant_effects;
 mod collect;
 mod cryptosafe;
 mod cryptosafe_bind;

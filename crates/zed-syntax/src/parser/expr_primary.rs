@@ -427,6 +427,8 @@ const fn op_func_binop(kind: TokenKind) -> Option<BinOp> {
         TokenKind::Kw(Keyword::Mod) => Some(BinOp::Mod),
         TokenKind::AmpAmp => Some(BinOp::And),
         TokenKind::PipePipe => Some(BinOp::Or),
+        TokenKind::AmpAmpAmp => Some(BinOp::ParAnd),
+        TokenKind::PipePipePipe => Some(BinOp::ParOr),
         TokenKind::EqEq => Some(BinOp::Eq),
         TokenKind::NotEq => Some(BinOp::Ne),
         TokenKind::Le => Some(BinOp::Le),

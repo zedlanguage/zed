@@ -96,6 +96,16 @@ pub(crate) fn try_check_builtin_method(
     ) {
         return Some(ty);
     }
+    if let Some(ty) = crate::coll_quant::try_check_coll_quant_method(
+        env,
+        inputs,
+        site.call_id,
+        site.callee_name,
+        args,
+        site.span,
+    ) {
+        return Some(ty);
+    }
     crate::coll_methods::try_check_coll_method(
         env,
         inputs,

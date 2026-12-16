@@ -17,9 +17,9 @@ mod sec73;
 #[path = "cryptosafe_width.rs"]
 mod width;
 use self::callee::{or_secret_def_raw, propagate_secret_defs};
-pub(super) use self::leak::check_cryptosafe_secret_leaks;
 pub use self::leak::{E_CRYPTOSAFE_SECRET_INDEX, E_CRYPTOSAFE_SECRET_LOOP};
-use self::leak::{expr_secret_mask, push_crypto_expr_children, record_expr_crypto_sites};
+pub(super) use self::leak::{check_cryptosafe_secret_leaks, expr_secret_mask};
+use self::leak::{push_crypto_expr_children, record_expr_crypto_sites};
 pub(super) use self::sec73::check_cryptosafe_sec73;
 pub use self::sec73::{
     E_CRYPTOSAFE_SECRET_ALLOC, E_CRYPTOSAFE_SECRET_DIV, E_CRYPTOSAFE_SECRET_FLOAT,
@@ -205,6 +205,7 @@ fn collect_cryptosafe_full_scan_par_bools(
             full_scan.insert(eid);
         }
     }
+    super::coll_quant_effects::quant_full_scans(ast, resolved, scan, memo, &mut full_scan);
     full_scan
 }
 

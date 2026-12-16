@@ -158,7 +158,7 @@ pub fn synth_binary(env: &mut TypeEnv, interner: &Interner, input: BinOpInput) -
         return bubbled;
     }
     let core = match input.op {
-        BinOp::And | BinOp::Or => {
+        BinOp::And | BinOp::Or | BinOp::ParAnd | BinOp::ParOr => {
             synth_logical(env, interner, input.op, pure_l, pure_r, input.span)
         }
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {

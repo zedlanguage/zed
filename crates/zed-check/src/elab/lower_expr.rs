@@ -279,12 +279,16 @@ pub(crate) fn binop_to_prim(op: BinOp, span: Span) -> Result<PrimOp, ElabError> 
         BinOp::Le => Ok(PrimOp::Le),
         BinOp::Gt => Ok(PrimOp::Gt),
         BinOp::Ge => Ok(PrimOp::Ge),
-        BinOp::Or | BinOp::And | BinOp::In | BinOp::NotIn | BinOp::Reduce => {
-            Err(ElabError::UnsupportedExpr {
-                kind: op.as_str(),
-                span,
-            })
-        }
+        BinOp::Or
+        | BinOp::And
+        | BinOp::ParOr
+        | BinOp::ParAnd
+        | BinOp::In
+        | BinOp::NotIn
+        | BinOp::Reduce => Err(ElabError::UnsupportedExpr {
+            kind: op.as_str(),
+            span,
+        }),
     }
 }
 

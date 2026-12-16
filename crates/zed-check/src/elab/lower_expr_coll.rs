@@ -413,5 +413,11 @@ fn emit_coll_prim(
             crate::interval_set::emit_zir_interval_set_op(ctx, op, args, fact, ct, span)
         }
         P::Corpus => emit_corpus_coll_prim(ctx, op, args, fact, span),
+        P::Quant => {
+            let full_scan = ct || ctx.typed.effects.is_cryptosafe_full_scan_par_bool(eid);
+            crate::elab::lower_coll_quant::emit_quant_coll_prim(
+                ctx, op, args, full_scan, fact, span,
+            )
+        }
     }
 }

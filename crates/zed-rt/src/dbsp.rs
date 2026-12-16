@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "dbsp_quant.rs"]
+pub mod quant;
+
 use thiserror::Error;
 
 use crate::zset::ZSetError;

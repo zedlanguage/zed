@@ -133,11 +133,12 @@ fn narrow_expr_step(
         Expr::Binary { op, lhs, rhs } => {
             if let Some(raw_op) = binop_to_raw_cmp(*op) {
                 narrow_comparison(env, ctx, raw_op, pol, *lhs, *rhs);
+                crate::coll_quant_narrow::try_narrow_coll_quant(env, ctx, expr, pol);
             } else {
-                crate::coll_ops::map_guarantee::narrow_map_cond(env, ctx, expr, pol);
+                crate::coll_quant_narrow::narrow_coll_cond(env, ctx, expr, pol);
             }
         }
-        _ => crate::coll_ops::map_guarantee::narrow_map_cond(env, ctx, expr, pol),
+        _ => crate::coll_quant_narrow::narrow_coll_cond(env, ctx, expr, pol),
     }
 }
 

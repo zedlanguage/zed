@@ -115,6 +115,46 @@ pub(crate) enum CollectionOp {
         is_set: bool,
     },
     StrSliceRange,
+    CollIsEmpty {
+        carrier: CollQuantCarrier,
+        negated: bool,
+    },
+    ArrayContains,
+    ArrayNotContains,
+    BytesContains,
+    BytesNotContains,
+    SetIsSubsetOf,
+    SetIsDisjoint,
+    CollQuant {
+        kind: CollQuantKind,
+        carrier: CollQuantCarrier,
+        arity: u8,
+        unbounded: bool,
+    },
+    CollCountPred {
+        carrier: CollQuantCarrier,
+        arity: u8,
+    },
+}
+
+/// Carrier tag for uniform collection quantifiers and emptiness predicates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CollQuantCarrier {
+    Array,
+    Map,
+    Set,
+    Bytes,
+    Range,
+    Str,
+    IntervalSet,
+}
+
+/// Quantifier mode for `m.any`, `m.all`, and `m.none`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CollQuantKind {
+    Any,
+    All,
+    None,
 }
 
 /// Returns `true` when `name` is one of the built-in polymorphic collection
@@ -358,6 +398,10 @@ pub(crate) fn check_in_op(
         Some(TypeNode::Morphism { .. }) => CollectionOp::MapContains,
         Some(TypeNode::Set(_)) if negated => CollectionOp::SetNotContains,
         Some(TypeNode::Set(_)) => CollectionOp::SetContains,
+        Some(TypeNode::Array { .. }) if negated => CollectionOp::ArrayNotContains,
+        Some(TypeNode::Array { .. }) => CollectionOp::ArrayContains,
+        Some(TypeNode::Bytes) if negated => CollectionOp::BytesNotContains,
+        Some(TypeNode::Bytes) => CollectionOp::BytesContains,
         Some(TypeNode::Range { .. }) => {
             let atoms_k = extract_atoms(&mut env.arena, key_ty);
             let pure_k = without_atoms(&mut env.arena, key_ty);

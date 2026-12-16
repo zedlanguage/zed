@@ -242,7 +242,9 @@ pub(super) fn transfer_binary(
         | BinOp::In
         | BinOp::NotIn
         | BinOp::And
-        | BinOp::Or => ValInfo::exact(false),
+        | BinOp::Or
+        | BinOp::ParAnd
+        | BinOp::ParOr => ValInfo::exact(false),
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => {
             let mut joined = lhs.join_with(&rhs, table);
             joined.rounded_from_inexact = false;

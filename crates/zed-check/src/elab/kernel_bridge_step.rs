@@ -353,12 +353,16 @@ pub(crate) fn binop_to_kprim(op: BinOp, use_fdiv: bool, span: Span) -> Result<Pr
         BinOp::Gt => Ok(Prim::Gt),
         BinOp::Ge => Ok(Prim::Ge),
         BinOp::Concat => Ok(Prim::Concat),
-        BinOp::Or | BinOp::And | BinOp::In | BinOp::NotIn | BinOp::Reduce => {
-            Err(ElabError::UnsupportedExpr {
-                kind: op.as_str(),
-                span,
-            })
-        }
+        BinOp::Or
+        | BinOp::And
+        | BinOp::ParOr
+        | BinOp::ParAnd
+        | BinOp::In
+        | BinOp::NotIn
+        | BinOp::Reduce => Err(ElabError::UnsupportedExpr {
+            kind: op.as_str(),
+            span,
+        }),
     }
 }
 

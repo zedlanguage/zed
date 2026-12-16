@@ -1,9 +1,6 @@
-//! Checked typed-AST to canonical RVSDG ZIR elaboration, minimal free-variable
-//! closure conversion, and `zed-kernel` differential oracle translation (`R1-07b`).
-//!
-//! Refuses to elaborate any unit with resolution or type errors, translates
-//! semantic types and `zed-domains` bounds into [`zed_zir::EdgeFact`]s, and
-//! verifies every [`zed_zir::ZirModule`] via `validate_module` and `verify_rc_balance`.
+//! Checked typed-AST to RVSDG ZIR elaboration, closure conversion, and `zed-kernel`
+//! oracle translation (`R1-07b`), translating `zed-domains` bounds into [`zed_zir::EdgeFact`]s
+//! and verifying every [`zed_zir::ZirModule`] via `validate_module` and `verify_rc_balance`.
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +29,7 @@ mod kernel_bridge_step;
 mod kernel_bridge_with;
 mod kernel_call_args;
 mod kernel_coll_corpus;
+mod kernel_coll_quant;
 mod kernel_unit_rw;
 mod lower_ad;
 mod lower_ad_fin;
@@ -43,6 +41,7 @@ mod lower_cast;
 pub mod lower_closure;
 mod lower_closure_walk;
 mod lower_coll_corpus;
+mod lower_coll_quant;
 mod lower_discard;
 pub mod lower_expr;
 mod lower_expr_call;

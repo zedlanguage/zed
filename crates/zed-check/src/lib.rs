@@ -23,6 +23,8 @@ pub mod codec;
 mod coll_corpus;
 mod coll_methods;
 mod coll_ops;
+mod coll_quant;
+mod coll_quant_narrow;
 mod coll_seq;
 mod coll_str;
 pub mod compat;

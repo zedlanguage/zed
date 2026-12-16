@@ -380,7 +380,7 @@ fn emit_op_func_combine(
     bool_fact: &EdgeFact,
 ) -> Result<ValueId, ElabError> {
     match op {
-        BinOp::And => {
+        BinOp::And | BinOp::ParAnd => {
             let (f_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
             let f_val = ctx.emit_const(f_rid, ConstVal::Bool(false), bool_fact.clone(), cfg.span);
             ctx.set_region_results(f_rid, &[f_val]);
@@ -395,7 +395,7 @@ fn emit_op_func_combine(
                 cfg.span,
             ))
         }
-        BinOp::Or => {
+        BinOp::Or | BinOp::ParOr => {
             let (f_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);
             ctx.set_region_results(f_rid, &[elem]);
             let (t_rid, _) = ctx.create_region(RegionKind::GammaBranch, &[]);

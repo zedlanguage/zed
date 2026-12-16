@@ -2,7 +2,7 @@
 //! for [`crate::PrimOp::ParFold`] `(coll, flags_const) -> scalar_or_atom`.
 //!
 //! Layout inside a non-negative `i64` / `u32` constant operand:
-//! - bits `0..=3`: combiner op (`op::ADD..=op::BIT_XOR`)
+//! - bits `0..=3`: combiner op (`op::ADD..=op::PAR_OR`)
 //! - bits `4..=5`: reduction policy (`policy::CANONICAL_TREE..=policy::EXACT_F64`)
 //! - bits `6..=7`: carrier hint (`carrier::AUTO..=carrier::BOOL`)
 //! - bit `8`: `FLAG_EMPTY_ATOM` (`1` = surface `><` returns `#empty` on empty input;
@@ -30,6 +30,10 @@ pub mod op {
     pub const BIT_OR: u8 = 8;
     /// Bitwise XOR (`bitXor`).
     pub const BIT_XOR: u8 = 9;
+    /// Parallel temporal short-circuit AND (`&&&`).
+    pub const PAR_AND: u8 = 10;
+    /// Parallel temporal short-circuit OR (`|||`).
+    pub const PAR_OR: u8 = 11;
 }
 
 /// Evaluation policy codes (bits `4..=5`).
@@ -60,7 +64,7 @@ pub const FLAG_EMPTY_ATOM: u32 = 1 << 8;
 /// Decoded [`crate::PrimOp::ParFold`] descriptor carried in operand 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParFoldFlags {
-    /// Combiner opcode (`op::ADD..=op::BIT_XOR`).
+    /// Combiner opcode (`op::ADD..=op::PAR_OR`).
     pub op: u8,
     /// Reduction policy (`policy::CANONICAL_TREE..=policy::EXACT_F64`).
     pub policy: u8,
@@ -93,7 +97,7 @@ impl ParFoldFlags {
         let op = (bits & 0x0f) as u8;
         let policy = ((bits >> 4) & 0x03) as u8;
         let carrier = ((bits >> 6) & 0x03) as u8;
-        if op < op::ADD || op > op::BIT_XOR || policy > policy::EXACT_F64 {
+        if op < op::ADD || op > op::PAR_OR || policy > policy::EXACT_F64 {
             return None;
         }
         Some(Self {
@@ -111,7 +115,7 @@ mod tests {
 
     #[test]
     fn par_fold_flags_round_trip_and_reject_invalid() {
-        for o in op::ADD..=op::BIT_XOR {
+        for o in op::ADD..=op::PAR_OR {
             for p in policy::CANONICAL_TREE..=policy::EXACT_F64 {
                 for c in carrier::AUTO..=carrier::BOOL {
                     for empty in [false, true] {
@@ -129,7 +133,7 @@ mod tests {
         assert_eq!(ParFoldFlags::decode(-1), None);
         assert_eq!(ParFoldFlags::decode(0), None);
         assert_eq!(ParFoldFlags::decode(0x200), None);
-        assert_eq!(ParFoldFlags::decode(10), None);
+        assert_eq!(ParFoldFlags::decode(12), None);
         assert_eq!(ParFoldFlags::decode((3 << 4) | i64::from(op::ADD)), None);
     }
 }

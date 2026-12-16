@@ -22,6 +22,7 @@ pub(crate) enum KCollPrimPlan {
     FnPatch(bool),
     IntervalSet,
     Corpus,
+    Quant,
 }
 
 /// Maps every [`CollectionOp`] exhaustively to its [`KCollPrimPlan`].
@@ -101,6 +102,15 @@ pub(crate) const fn plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan {
         | O::CollFlatMap
         | O::CollDomain { .. }
         | O::StrSliceRange => P::Corpus,
+        O::CollIsEmpty { .. }
+        | O::ArrayContains
+        | O::ArrayNotContains
+        | O::BytesContains
+        | O::BytesNotContains
+        | O::SetIsSubsetOf
+        | O::SetIsDisjoint
+        | O::CollQuant { .. }
+        | O::CollCountPred { .. } => P::Quant,
     }
 }
 

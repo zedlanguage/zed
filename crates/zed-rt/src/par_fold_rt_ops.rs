@@ -59,7 +59,10 @@ pub(crate) const fn op_valid_for_kind(op: u8, policy: u8, kind: ElemKind) -> boo
                 | par_fold_op::BIT_XOR
         ),
         ElemKind::F64 => decode_f64_op(op).is_some(),
-        ElemKind::Bool => matches!(op, par_fold_op::AND | par_fold_op::OR),
+        ElemKind::Bool => matches!(
+            op,
+            par_fold_op::AND | par_fold_op::OR | par_fold_op::PAR_AND | par_fold_op::PAR_OR
+        ),
     }
 }
 

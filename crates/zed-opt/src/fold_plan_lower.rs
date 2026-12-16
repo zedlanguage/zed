@@ -37,7 +37,7 @@ pub struct FoldPlanApplyReport {
     pub changed: bool,
 }
 
-const OP_MAP: [(u8, MonoidOp); 9] = [
+const OP_MAP: [(u8, MonoidOp); 11] = [
     (pf::op::ADD, MonoidOp::Add),
     (pf::op::MUL, MonoidOp::Mul),
     (pf::op::MIN, MonoidOp::Min),
@@ -47,6 +47,8 @@ const OP_MAP: [(u8, MonoidOp); 9] = [
     (pf::op::BIT_AND, MonoidOp::BitAnd),
     (pf::op::BIT_OR, MonoidOp::BitOr),
     (pf::op::BIT_XOR, MonoidOp::BitXor),
+    (pf::op::PAR_AND, MonoidOp::And),
+    (pf::op::PAR_OR, MonoidOp::Or),
 ];
 
 /// Validates every [`PrimOp::ParFold`] node in `module` against `determinism`,

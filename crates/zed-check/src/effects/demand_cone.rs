@@ -49,6 +49,7 @@ pub(crate) fn check_unit_demand_cones(
         };
         checker.check_root(root);
     }
+    super::coll_quant_effects::check_coll_quant_effects(env, ast, resolved, interner, source);
     emit_sorted_cryptosafe_notes(env, ast);
 }
 

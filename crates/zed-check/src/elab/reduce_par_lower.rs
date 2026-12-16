@@ -78,9 +78,13 @@ pub(crate) const fn carrier_for_combiner(ty: &ZirType, comb: ParFoldCombiner) ->
             | ParFoldCombiner::Min
             | ParFoldCombiner::Max,
         ) => Some(par_fold_flags::carrier::F64),
-        (ZirType::Bool, ParFoldCombiner::And | ParFoldCombiner::Or) => {
-            Some(par_fold_flags::carrier::BOOL)
-        }
+        (
+            ZirType::Bool,
+            ParFoldCombiner::And
+            | ParFoldCombiner::Or
+            | ParFoldCombiner::ParAnd
+            | ParFoldCombiner::ParOr,
+        ) => Some(par_fold_flags::carrier::BOOL),
         _ => None,
     }
 }

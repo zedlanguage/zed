@@ -21,6 +21,10 @@ pub enum BinOp {
     Or,
     /// `&&`
     And,
+    /// `|||` (operator function)
+    ParOr,
+    /// `&&&` (operator function)
+    ParAnd,
     /// `==`
     Eq,
     /// `!=`
@@ -64,6 +68,8 @@ impl BinOp {
         match self {
             Self::Or => "||",
             Self::And => "&&",
+            Self::ParOr => "|||",
+            Self::ParAnd => "&&&",
             Self::Eq => "==",
             Self::Ne => "!=",
             Self::Lt => "<",

@@ -29,6 +29,11 @@ pub(crate) fn try_check_coll_field(
     {
         return Some(ty);
     }
+    if let Some(ty) =
+        crate::coll_quant::try_check_coll_quant_field(env, interner, id, field, recv_ty, span)
+    {
+        return Some(ty);
+    }
     let fname = interner.resolve(field)?;
     let atoms = extract_atoms(&mut env.arena, recv_ty);
     let raw_pure = without_atoms(&mut env.arena, recv_ty);

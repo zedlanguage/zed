@@ -154,6 +154,7 @@ mod pam_types;
 pub mod par_fold;
 mod par_fold_exec;
 mod par_fold_f64;
+pub mod par_fold_quant;
 pub mod par_fold_rt;
 mod par_fold_rt_ops;
 mod par_fold_scan;

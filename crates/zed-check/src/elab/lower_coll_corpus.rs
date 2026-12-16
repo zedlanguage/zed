@@ -25,6 +25,7 @@ pub(crate) enum CollPrimPlan {
     FnPatch(bool),
     IntervalSet,
     Corpus,
+    Quant,
 }
 
 use CollPrimPlan as P;
@@ -110,6 +111,15 @@ pub(crate) const fn plan_coll_prim(op: CollectionOp) -> CollPrimPlan {
         | O::CollFlatMap
         | O::CollDomain { .. }
         | O::StrSliceRange => P::Corpus,
+        O::CollIsEmpty { .. }
+        | O::ArrayContains
+        | O::ArrayNotContains
+        | O::BytesContains
+        | O::BytesNotContains
+        | O::SetIsSubsetOf
+        | O::SetIsDisjoint
+        | O::CollQuant { .. }
+        | O::CollCountPred { .. } => P::Quant,
     }
 }
 

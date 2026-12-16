@@ -43,16 +43,20 @@ pub(crate) fn try_check_corpus_coll_field(
     let pure = without_atoms(&mut env.arena, recv_ty);
     let shape = extract_order_coll_shape(&mut env.arena, pure)?;
     require_finite(env, interner, fname, pure, span);
+    let non_empty = matches!(
+        env.arena.get(pure),
+        Some(TypeNode::Array { len: Some(d), .. })
+            if matches!(d.interval().lo(), Some(zed_domains::Bound::Finite(m)) if *m >= zed_num::Int::one())
+    );
+    let elem_or_none = if non_empty {
+        shape.val
+    } else {
+        env.arena.union([shape.val, env.remaps.none_ty])
+    };
     let (cop, res) = match fname {
         "sum" => check_sum_shape(env, interner, shape.val, span),
-        "first" => (
-            CollectionOp::CollFirst,
-            env.arena.union([shape.val, env.remaps.none_ty]),
-        ),
-        _ => (
-            CollectionOp::CollLast,
-            env.arena.union([shape.val, env.remaps.none_ty]),
-        ),
+        "first" => (CollectionOp::CollFirst, elem_or_none),
+        _ => (CollectionOp::CollLast, elem_or_none),
     };
     env.coll_ops.insert(id, cop);
     env.resolved_builtin_spans.insert(span);
