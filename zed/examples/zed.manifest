@@ -1,0 +1,4 @@
+/// Pure package manifest for corpus audit examples and PMU benchmarks.
+/// Zero external ports granted.
+
+grants = "";

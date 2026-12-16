@@ -264,8 +264,8 @@ function verifyCoreConstructs() {
     "/* outer /* inner /* deep */ mid */ still_outer */ after_comment",
     's = "hi\\n\\r\\t\\\\\\"\\0\\$\\u{202E}\\q${x + { a: 1 }}";',
     'm = """\n  multi ${val}\n  """;',
-    "nums = (0xFF_00, 0o755, 0b1010_0101, 1_000_000, 3r, 0.1r, 1.5e-2r, 1.0f64, 0.5f32, 2.0f16, 3.0bf16, 1e-5);",
-    "sym = (#ok, #semantic, #_, @checked, @test);",
+    "nums = (0xFF_00, 0o755, 0b1010_0101, 1_000_000, 3r, 0.1r, 1.5e-2r, 1.0f64, 0.5f32, 2.0f16, 3.0bf16, 1.0tf32, 1.0f128, 1.0f8e4m3, 1.0f8e4m3fn, 1.0f8e4m3fnuz, 1.0f8e5m2, 1.0f8e5m2fnuz, 1.0f8e8m0, 1.0e8m0, 1.0f6e2m3, 1.0f6e3m2, 1.0f4e2m1, 1.0bf8, 1e-5);",
+    "sym = (#ok, #semantic, #_, @checked, @test, @cryptosafe, @approx);",
     "dist: f64 with units(\"m\") = 1.0;",
     "positional = 42;",
     "res = if cond then (e1) else e2;",
@@ -276,7 +276,7 @@ function verifyCoreConstructs() {
     "type Id = int; interface Eq(T) { law refl(x: T) = x == x; }",
     "Point.origin() -> Point = Point(x: 0, y: 0);",
     "ops = (a ~plus~ b, xs::len, main::files, p <- v, a &&& b ||| c, 0..<n, 0..=n, 0.., f(label: 1, pl:));",
-    "ty: (int, rat, bool, char32, f16, bf16, f32, f64, i8, i128, u8, u128, Never, Utf8String, Bytes, Set(T), Seq(T1), Stream(Point), Fixed, Quant, Ptr, Proof, MainArgs) ->? int = ?;",
+    "ty: (int, rat, bool, char32, t1_58, f4e2m1, f6e2m3, f6e3m2, f8e4m3, f8e5m2, e8m0, f16, bf16, tf32, f32, f64, f128, i1, i8, i128, u1, u8, u128, Never, Utf8String, Bytes, Set(T), Seq(T1), Stream(Point), Fixed, Quant, Ptr, Proof, MainArgs) ->? int = ?;",
     "d = (A \\ B); _ = 0;",
   ].join("\n");
   const { tokens, finalStackDepth } = tokenize(src);
@@ -301,6 +301,21 @@ function verifyCoreConstructs() {
     ["0.1r", "constant.numeric.rational.zed", "rat"],
     ["1.0f64", "constant.numeric.float.zed", "f64"],
     ["3.0bf16", "constant.numeric.float.zed", "bf16"],
+    ["1.0tf32", "constant.numeric.float.zed", "tf32"],
+    ["1.0f128", "constant.numeric.float.zed", "f128"],
+    ["1.0f8e4m3fnuz", "constant.numeric.float.zed", "f8e4m3fnuz"],
+    ["1.0f8e5m2fnuz", "constant.numeric.float.zed", "f8e5m2fnuz"],
+    ["1.0f8e8m0", "constant.numeric.float.zed", "f8e8m0"],
+    ["1.0e8m0", "constant.numeric.float.zed", "e8m0"],
+    ["1.0f6e2m3", "constant.numeric.float.zed", "f6e2m3"],
+    ["1.0f6e3m2", "constant.numeric.float.zed", "f6e3m2"],
+    ["1.0f4e2m1", "constant.numeric.float.zed", "f4e2m1"],
+    ["1.0bf8", "constant.numeric.float.zed", "bf8"],
+    ["t1_58", "support.type.primitive.zed", "t1_58"],
+    ["i1", "support.type.primitive.zed", "i1"],
+    ["u1", "support.type.primitive.zed", "u1"],
+    ["cryptosafe", "entity.name.tag.annotation.zed", "annot-cryptosafe"],
+    ["approx", "entity.name.tag.annotation.zed", "annot-approx"],
     ["ok", "constant.other.symbol.atom.zed", "atom"],
     ["#semantic", "meta.attribute.semantic.zed", "semantic-atom"],
     ["units", "support.type.units.zed", "units-clause"],
@@ -486,6 +501,22 @@ function verifyRealGrammarScaling() {
   return ratios.join(" ");
 }
 
+function verifyManifestAndBranding() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(here, "package.json"), "utf8"));
+  if (pkg.publisher !== "zedpl") {
+    throw new Error(`expected publisher "zedpl", got ${JSON.stringify(pkg.publisher)}`);
+  }
+  const exts = pkg.contributes?.languages?.[0]?.extensions ?? [];
+  for (const ext of [".zed", ".znb", ".zmd"]) {
+    if (!exts.includes(ext)) throw new Error(`package.json missing extension ${ext}`);
+  }
+  for (const name of ["zed.tmLanguage.json", "language-configuration.json", "package.json", "README.md"]) {
+    const raw = fs.readFileSync(path.join(here, name), "utf8");
+    if (new RegExp("zed" + "lang", "i").test(raw)) throw new Error(`deprecated branding in editors/textmate/${name}`);
+  }
+}
+
+verifyManifestAndBranding();
 verifyCoreConstructs();
 verifyMemberAndRangeAccess();
 const { corpusCount, totalTokens } = verifyKeywordsAndCorpus();

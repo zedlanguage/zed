@@ -1,0 +1,122 @@
+/// Core corpus kernel benchmarks and 4-way parity driver. Exercises O(n) histogram counting, Kadane
+/// max-prefix-sum, running variance, and 1D Dirichlet heat-stencil diffusion with zero external ports.
+
+/// Named kernel constants (zero bare magic numbers).
+K = {
+  #buckets -> 16,
+  #lcgMul -> 1103515245,
+  #lcgInc -> 12345,
+  #lcgMod -> 2147483648,
+  #valSpan -> 17,
+  #valBias -> 8,
+  #kadaneMul -> 7,
+  #kadaneOff -> 3,
+  #varMul -> 5,
+  #heatLeft -> 1000,
+  #heatMid -> 100,
+  #heatDiv -> 4,
+  #parityN -> 64,
+};
+
+/// Corpus #02 kernel: deterministic O(n) bucket histogram sum check.
+corpus_histogram_sum(n: int) -> int {
+  if n <= 0 {
+    return 0;
+  };
+  buckets = K[#buckets];
+  mul = K[#lcgMul];
+  inc = K[#lcgInc];
+  modulus = K[#lcgMod];
+  r = loop i {
+    initial .state = 1;
+    initial .acc = 0;
+    while i < n;
+    nxt = (state * mul + inc) mod modulus;
+    b = nxt div buckets mod buckets;
+    .state' = nxt;
+    .acc' = acc + b + 1;
+  };
+  r.acc
+}
+
+/// Corpus #05 kernel: deterministic O(n) Kadane max-prefix-sum scan.
+corpus_kadane_max(n: int) -> int {
+  if n <= 0 {
+    return 0;
+  };
+  span = K[#valSpan];
+  bias = K[#valBias];
+  kmul = K[#kadaneMul];
+  koff = K[#kadaneOff];
+  r = loop i {
+    initial .cur = 0;
+    initial .best = 0;
+    while i < n;
+    v = (i * kmul + koff) mod span - bias;
+    c = cur + v;
+    nc = if c > 0 { c } else { 0 };
+    nb = if nc > best { nc } else { best };
+    .cur' = nc;
+    .best' = nb;
+  };
+  r.best
+}
+
+/// Corpus #04 kernel: deterministic O(n) integer running-variance numerator sum.
+corpus_variance_num(n: int) -> int {
+  if n <= 0 {
+    return 0;
+  };
+  span = K[#valSpan];
+  vmul = K[#varMul];
+  r = loop i {
+    initial .s1 = 0;
+    initial .s2 = 0;
+    while i < n;
+    x = (i * vmul + 1) mod span;
+    .s1' = s1 + x;
+    .s2' = s2 + x * x;
+  };
+  n * r.s2 - r.s1 * r.s1
+}
+
+/// Corpus #26 kernel: deterministic O(n) 1D heat-stencil single-step interior sum.
+corpus_heat_step_sum(n: int) -> int {
+  if n <= 2 {
+    return 0;
+  };
+  left_bc = K[#heatLeft];
+  mid_v = K[#heatMid];
+  div_k = K[#heatDiv];
+  r = loop i {
+    initial .acc = 0;
+    while i < n - 2;
+    lv = if i == 0 { left_bc } else { mid_v + i };
+    cv = mid_v + i + 1;
+    rv = if i == n - 3 { 0 } else { mid_v + i + 2 };
+    .acc' = acc + (lv + 2 * cv + rv) div div_k;
+  };
+  r.acc
+}
+
+/// Hardware-PMU O(n) scaling benchmark for histogram kernel (64 -> 512).
+@bench(complexity: "O(n)", sizes: [64, 512])
+bench_corpus_histogram_on(n: int) -> int = corpus_histogram_sum(n);
+
+/// Hardware-PMU O(n) scaling benchmark for Kadane max-prefix-sum kernel (64 -> 512).
+@bench(complexity: "O(n)", sizes: [64, 512])
+bench_corpus_kadane_on(n: int) -> int = corpus_kadane_max(n);
+
+/// Hardware-PMU O(n) scaling benchmark for running-variance kernel (64 -> 512).
+@bench(complexity: "O(n)", sizes: [64, 512])
+bench_corpus_variance_on(n: int) -> int = corpus_variance_num(n);
+
+/// Hardware-PMU O(n) scaling benchmark for 1D heat-stencil kernel (64 -> 512).
+@bench(complexity: "O(n)", sizes: [64, 512])
+bench_corpus_heat_stencil_on(n: int) -> int = corpus_heat_step_sum(n);
+
+/// 4-way differential parity entrypoint combining all 4 corpus kernels.
+main() -> int {
+  n = K[#parityN];
+  corpus_histogram_sum(n) + corpus_kadane_max(n) + corpus_variance_num(n) + corpus_heat_step_sum(n)
+}

@@ -1,0 +1,36 @@
+/// Regression tests for core corpus audit kernels in `corpus_audit_pmu_bench.zed`.
+import corpus_audit_pmu_bench.{
+  corpus_heat_step_sum,
+  corpus_histogram_sum,
+  corpus_kadane_max,
+  corpus_variance_num,
+};
+
+/// Verifies empty and non-positive inputs fail closed to zero across all kernels.
+@test
+test_corpus_kernels_empty_and_nonpositive() -> bool {
+  corpus_histogram_sum(0) == 0
+    && corpus_histogram_sum(-5) == 0
+    && corpus_kadane_max(0) == 0
+    && corpus_variance_num(0) == 0
+    && corpus_heat_step_sum(2) == 0
+}
+
+/// Verifies histogram and Kadane monotonicity on growing prefix lengths.
+@test
+test_corpus_histogram_and_kadane_monotonic() -> bool {
+  h1 = corpus_histogram_sum(16);
+  h2 = corpus_histogram_sum(64);
+  k1 = corpus_kadane_max(16);
+  k2 = corpus_kadane_max(64);
+  h1 > 0 && h2 > h1 && k1 >= 0 && k2 >= k1
+}
+
+/// Verifies integer variance numerator is non-negative (Cauchy-Schwarz) and heat step is positive.
+@test
+test_corpus_variance_nonneg_and_heat_step() -> bool {
+  v1 = corpus_variance_num(1);
+  v64 = corpus_variance_num(64);
+  hs = corpus_heat_step_sum(64);
+  v1 == 0 && v64 > 0 && hs > 0
+}

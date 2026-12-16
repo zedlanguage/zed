@@ -20,7 +20,9 @@
           "zed"
         ],
         "extensions": [
-          ".zed"
+          ".zed",
+          ".znb",
+          ".zmd"
         ],
         "configuration": "./language-configuration.json"
       }
