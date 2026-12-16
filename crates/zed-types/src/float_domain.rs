@@ -356,40 +356,43 @@ pub fn merge_float_domains(kind: FloatKind, items: &[FloatDomain]) -> Vec<FloatD
 }
 
 /// Exact `O((P + N) log(P + N))` emptiness check for `(⋃ pos) \ (⋃ neg)` over
-/// float intervals of the same [`FloatKind`].
+/// precision-tagged [`FloatDomain`] intervals (never coercing across precisions).
 #[must_use]
 pub fn float_diff_is_empty(pos: &[FloatDomain], neg: &[FloatDomain]) -> bool {
-    let mut pos_nan = false;
-    let mut pos_ranges = Vec::with_capacity(pos.len());
+    let (mut has_pos, mut pos_nan, mut neg_nan) = ([false; 4], [false; 4], [false; 4]);
+    let mut pos_ranges: [Vec<(u64, u64)>; 4] = Default::default();
+    let mut neg_ranges: [Vec<(u64, u64)>; 4] = Default::default();
     for &d in pos {
-        if d.is_empty() {
-            continue;
-        }
-        pos_nan |= d.may_nan();
-        if let Some(r) = d.key_range() {
-            pos_ranges.push(r);
+        if !d.is_empty() {
+            let k = d.kind() as usize;
+            has_pos[k] = true;
+            pos_nan[k] |= d.may_nan();
+            pos_ranges[k].extend(d.key_range());
         }
     }
-    let mut neg_nan = false;
-    let mut neg_ranges = Vec::with_capacity(neg.len());
     for &d in neg {
-        if d.is_empty() {
+        let k = d.kind() as usize;
+        if has_pos[k] && !d.is_empty() {
+            neg_nan[k] |= d.may_nan();
+            neg_ranges[k].extend(d.key_range());
+        }
+    }
+    for k in 0..4 {
+        if !has_pos[k] {
             continue;
         }
-        neg_nan |= d.may_nan();
-        if let Some(r) = d.key_range() {
-            neg_ranges.push(r);
+        if pos_nan[k] && !neg_nan[k] {
+            return false;
+        }
+        if !pos_ranges[k].is_empty() {
+            merge_key_ranges(&mut pos_ranges[k]);
+            merge_key_ranges(&mut neg_ranges[k]);
+            if !key_ranges_covered_by(&pos_ranges[k], &neg_ranges[k]) {
+                return false;
+            }
         }
     }
-    if pos_nan && !neg_nan {
-        return false;
-    }
-    if pos_ranges.is_empty() {
-        return true;
-    }
-    merge_key_ranges(&mut pos_ranges);
-    merge_key_ranges(&mut neg_ranges);
-    key_ranges_covered_by(&pos_ranges, &neg_ranges)
+    true
 }
 
 /// Exact `O((A + B) log(A + B))` intersection of two same-precision float unions.
