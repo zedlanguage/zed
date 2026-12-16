@@ -140,6 +140,9 @@ local HP_DYN_BASE = 62;
 /// Compaction threshold for dead dynamic-table head slots (`64`).
 local HP_COMPACT_MIN_HEAD = 64;
 
+/// Maximum cumulative decompressed header-list bytes per HPACK block (`65536`).
+local HP_MAX_DECODED_BYTES = 65536;
+
 /// Computes RFC 7541 §4.1 entry size (`name.len + value.len + 32`).
 local hp_entry_size(h: HttpHeader) -> int = h.name.len + h.value.len + HP_ENTRY_OVERHEAD;
 
@@ -368,6 +371,7 @@ hpack_decode(ctx: HpackContext, block: [int], max_headers: int) -> HpackDecodeOu
     initial .c = ctx;
     initial .headers: [HttpHeader] = [];
     initial seen_hdr = false;
+    initial dec_bytes = 0;
     initial .bad = false;
     while pos < block.len && !bad;
     match hp_decode_step(c, block, pos, headers, seen_hdr, max_headers) {
@@ -375,10 +379,19 @@ hpack_decode(ctx: HpackContext, block: [int], max_headers: int) -> HpackDecodeOu
         bad' = true;
       },
       (nc, nh, np, ns) -> {
-        c' = nc;
-        headers' = nh;
-        pos' = np;
-        seen_hdr' = ns;
+        added = if nh.len > headers.len {
+          hp_entry_size(nh[nh.len - 1] else #outOfBounds -> HttpHeader())
+        } else { 0 };
+        nb = dec_bytes + added;
+        if nb > HP_MAX_DECODED_BYTES {
+          bad' = true;
+        } else {
+          c' = nc;
+          headers' = nh;
+          pos' = np;
+          seen_hdr' = ns;
+          dec_bytes' = nb;
+        };
       },
     };
   };

@@ -1,0 +1,217 @@
+//! RFC crypto vector, TLS 1.3 constant-time/DER, and HTTP/QUIC/HPACK/WS security audit tests
+//! (`PortCaps = []`).
+
+import crypto.{ct_eq_bytes, hkdf_expand, hkdf_extract, hmac_sha256, sha256_bytes};
+
+import crypto.aead.{AeadSealed, aead_chacha20_poly1305_open, aead_chacha20_poly1305_seal, chacha20_xor};
+
+import crypto.x25519.{x25519, x25519_public_key, x25519_scalarmult};
+
+import net.hpack.{hpack_context_new, hpack_decode};
+
+import net.http1.{http1_parse_request};
+
+import net.http1_multipart.{http1_extract_boundary, http1_parse_multipart};
+
+import net.http2.{
+  H2Frame,
+  H2StepOut,
+  H2_HEADERS,
+  H2_PRIORITY,
+  H2_RST_STREAM,
+  H2_SETTINGS,
+  h2_conn_new,
+  h2_conn_step,
+};
+
+import net.http3.{H3Settings, h3_encode_settings, qpack_decode_headers, qpack_table_new};
+
+import net.http_types.{ByteSpan, HttpLimits, http_str_bytes};
+
+import net.quic_frame.{QUIC_FRAME_MAX_DATA, QuicFrame, quic_decode_packet, quic_encode_frame};
+
+import net.tls13.{tls_finished_verify_data, tls_handshake_step, tls_make_session, tls_record_nonce};
+
+import net.tls13.hello.{tls_read_hello, tls_write_hello};
+
+import net.tls13.x509.{tls_parse_certificate};
+
+import net.websocket.{WS_CLOSE, ws_encode_frame};
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len && ct_eq_bytes(a, b) == 1;
+
+local repeat_byte(v: int, n: int) -> [int] = for _i in 0..<n { v };
+
+local hex_nib(c: int) -> int = if c >= 48 && c <= 57 then c - 48 else if c >= 97 && c <= 102 then c
+  - 87 else if c >= 65 && c <= 70 then c - 55 else 0;
+
+local hex_bytes(s: Utf8String) -> [int] {
+  bs = http_str_bytes(s);
+  for i in 0..<bs.len / 2 {
+    hi = hex_nib(bs[i * 2] else #outOfBounds -> 0);
+    lo = hex_nib(bs[i * 2 + 1] else #outOfBounds -> 0);
+    hi * 16 + lo
+  }
+}
+
+/// FIPS 180-4 SHA-256 and RFC 4231 HMAC-SHA256 full-digest test vectors.
+test_rfc_sha256_and_hmac_vectors() -> bool {
+  d_empty = sha256_bytes([]);
+  ok_e = bytes_eq(d_empty, hex_bytes("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+  d_2blk = sha256_bytes(http_str_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+  ok_2 = bytes_eq(d_2blk, hex_bytes("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+  tc1 = hmac_sha256(repeat_byte(0x0B, 20), http_str_bytes("Hi There"));
+  ok_t1 = bytes_eq(tc1, hex_bytes("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));
+  tc6 = hmac_sha256(
+    repeat_byte(0xAA, 131),
+    http_str_bytes("Test Using Larger Than Block-Size Key - Hash Key First"),
+  );
+  ok_t6 = bytes_eq(tc6, hex_bytes("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+  ok_e && ok_2 && ok_t1 && ok_t6
+}
+
+/// RFC 5869 HKDF-SHA256 TC1 and TC3 (empty salt/info) full vectors.
+test_rfc5869_hkdf_vectors() -> bool {
+  ikm1 = repeat_byte(0x0B, 22);
+  salt1 = hex_bytes("000102030405060708090a0b0c");
+  info1 = hex_bytes("f0f1f2f3f4f5f6f7f8f9");
+  prk1 = hkdf_extract(salt1, ikm1);
+  ok_p1 = bytes_eq(prk1, hex_bytes("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"));
+  okm1 = hkdf_expand(prk1, info1, 42) else #invalidLength -> [];
+  ok_o1 = bytes_eq(
+    okm1,
+    hex_bytes("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"),
+  );
+  prk3 = hkdf_extract([], ikm1);
+  okm3 = hkdf_expand(prk3, [], 42) else #invalidLength -> [];
+  ok_o3 = bytes_eq(
+    okm3,
+    hex_bytes("8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"),
+  );
+  ok_p1 && ok_o1 && ok_o3
+}
+
+/// RFC 8439 AEAD tamper/overflow and RFC 7748 X25519 vector + all-zero rejection.
+test_rfc8439_aead_and_rfc7748_x25519() -> bool {
+  key = hex_bytes("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+  nonce = hex_bytes("070000004041424344454647");
+  aad = hex_bytes("50515253c0c1c2c3c4c5c6c7");
+  pt = http_str_bytes("Ladies and Gentlemen of the class of '99: If I could offer you ").concat(
+    http_str_bytes("only one tip for the future, sunscreen would be it."),
+  );
+  sealed = aead_chacha20_poly1305_seal(key, nonce, aad, pt) else _ -> AeadSealed();
+  ok_tag = bytes_eq(sealed.tag, hex_bytes("1ae10b594f09e26a7e902ecbd0600691"));
+  opened = aead_chacha20_poly1305_open(key, nonce, aad, sealed.ciphertext, sealed.tag) else _ -> [];
+  ok_open = bytes_eq(opened, pt);
+  bad_tag = sealed.tag.set(0, bitXor(sealed.tag[0] else #outOfBounds -> 0, 1)) else #outOfBounds -> [];
+  ok_tamper = match aead_chacha20_poly1305_open(key, nonce, aad, sealed.ciphertext, bad_tag) {
+    #authFailed -> true,
+    _ -> false,
+  };
+  ok_ovf = match chacha20_xor(key, 0xFFFF_FFFF, nonce, repeat_byte(0, 65)) {
+    #counterOverflow -> true,
+    _ -> false,
+  };
+  sk = hex_bytes("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+  uk = hex_bytes("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+  exp_dh = hex_bytes("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+  got_dh = x25519_scalarmult(sk, uk) else #invalidKey -> [];
+  ok_dh = bytes_eq(got_dh, exp_dh);
+  pub = x25519_public_key(sk) else #invalidKey -> [];
+  ok_zero = match x25519(sk, repeat_byte(0, 32)) { #invalidKey -> true, _ -> false };
+  ok_tag && ok_open && ok_tamper && ok_ovf && ok_dh && pub.len == 32 && ok_zero
+}
+
+/// TLS 1.3 nonce/octet validation, CT Finished check, downgrade sentinel, and DER depth bomb.
+test_tls13_hardening_and_der_depth_cap() -> bool {
+  ok_iv = match tls_record_nonce(repeat_byte(0, 11).push(256), 0) { #tlsSeqOverflow -> true, _ -> false };
+  ok_seq = match tls_record_nonce(repeat_byte(0, 12), 18446744073709551615) {
+    #tlsSeqOverflow -> true,
+    _ -> false,
+  };
+  s0 = tls_make_session(0, 0, 0, [], [], [], [], []);
+  s1 = tls_handshake_step(s0, 1, [1, 2], []) else _ -> s0;
+  s2 = tls_handshake_step(s1, 2, [3, 4], []) else _ -> s0;
+  s3 = tls_handshake_step(s2, 3, [], repeat_byte(7, 32)) else _ -> s0;
+  fin = tls_finished_verify_data(s3.s_hs_secret, s3.transcript);
+  ok_hdr = match tls_handshake_step(s3, 4, [20, 0, 0, 33].concat(fin), fin) {
+    #tlsBadRecordMac -> true,
+    _ -> false,
+  };
+  ok_oct = match tls_handshake_step(s0, 1, [256], []) { #tlsUnexpectedMessage -> true, _ -> false };
+  downgrade_rnd = repeat_byte(1, 24).concat([0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01]);
+  sh_bad = tls_write_hello(true, downgrade_rnd, [], repeat_byte(9, 32)) else #tlsIllegalParameter -> [];
+  ok_dg = match tls_read_hello(sh_bad, true) { #tlsIllegalParameter -> true, _ -> false };
+  deep_der = loop i {
+    initial .acc: [int] = [0x05, 0x00];
+    while i < 36;
+    acc' = [0x30, acc.len].concat(acc);
+  }.acc;
+  ok_der = match tls_parse_certificate(deep_der) { #tlsBadCertificate -> true, _ -> false };
+  ok_iv && ok_seq && ok_hdr && ok_oct && ok_dg && ok_der
+}
+
+/// HTTP/1.0 TE rejection, bare chunk-size trailing WS, and multipart boundary/header DoS.
+test_http1_and_multipart_security_fixes() -> bool {
+  lim = HttpLimits();
+  req10 = http_str_bytes("POST /a HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+  ok10 = match http1_parse_request(req10, 0, lim) { #badRequest -> true, _ -> false };
+  req_ws = http_str_bytes(
+    "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\nhello\r\n0\r\n\r\n",
+  );
+  ok_ws = match http1_parse_request(req_ws, 0, lim) { #badRequest -> true, _ -> false };
+  ct_sp = http_str_bytes("multipart/form-data; boundary=\"abc \"");
+  ok_sp = match http1_extract_boundary(ct_sp, ByteSpan(off: 0, len: ct_sp.len)) {
+    #badRequest -> true,
+    _ -> false,
+  };
+  bad_ctl = http_str_bytes("multipart/form-data; boundary=\"ab").push(1).concat(http_str_bytes("\""));
+  ok_ctl = match http1_extract_boundary(bad_ctl, ByteSpan(off: 0, len: bad_ctl.len)) {
+    #badRequest -> true,
+    _ -> false,
+  };
+  hdrs65 = loop i {
+    initial .acc = http_str_bytes("--b\r\n");
+    while i < 65;
+    acc' = acc.concat(http_str_bytes("X-H: v\r\n"));
+  }.acc.concat(http_str_bytes("\r\nbody\r\n--b--\r\n"));
+  ok_hdrs = match http1_parse_multipart(hdrs65, http_str_bytes("b"), 16) { #badRequest -> true, _ -> false };
+  ok10 && ok_ws && ok_sp && ok_ctl && ok_hdrs
+}
+
+/// HTTP/2 PRIORITY idle-stream bypass, RST on idle, and SETTINGS_HEADER_TABLE_SIZE cap.
+test_http2_priority_idle_and_settings_cap() -> bool {
+  c0 = h2_conn_new();
+  prio2 = H2Frame(frame_type: H2_PRIORITY, flags: 0, stream_id: 2, payload: [0, 0, 0, 0, 15]);
+  c1 = (h2_conn_step(c0, prio2) else _ -> H2StepOut(conn: c0)).conn;
+  hdr2 = H2Frame(frame_type: H2_HEADERS, flags: 5, stream_id: 2, payload: [0x82]);
+  ok_even = match h2_conn_step(c1, hdr2) { #h2ProtocolError -> true, _ -> false };
+  rst2 = H2Frame(frame_type: H2_RST_STREAM, flags: 0, stream_id: 2, payload: [0, 0, 0, 0]);
+  ok_rst = match h2_conn_step(c1, rst2) { #h2ProtocolError -> true, _ -> false };
+  big_set = H2Frame(frame_type: H2_SETTINGS, flags: 0, stream_id: 0, payload: [0, 1, 0x7F, 0xFF, 0xFF, 0xFF]);
+  c2 = (h2_conn_step(c0, big_set) else _ -> H2StepOut(conn: c0)).conn;
+  ok_even && ok_rst && c2.hpack_enc.max_size <= c2.max_header_block_bytes
+}
+
+/// HPACK/QPACK decompression bombs, QUIC varint overflow & short-length error, and 1B WS_CLOSE.
+test_hpack_qpack_quic_ws_security_fixes() -> bool {
+  ok_hp = match hpack_decode(hpack_context_new(4096), repeat_byte(0x82, 2000), 2500) {
+    #hpackError -> true,
+    _ -> false,
+  };
+  qp_bomb = [0x00, 0x00].concat(repeat_byte(0xC0, 1600));
+  ok_qp = match qpack_decode_headers(qpack_table_new(0), qp_bomb, 2000) { #qpackError -> true, _ -> false };
+  ok_h3 = h3_encode_settings(H3Settings(qpack_max_table_capacity: -1)).len == 0;
+  ok_qf = match quic_encode_frame(QuicFrame(frame_type: QUIC_FRAME_MAX_DATA, max_val: -1)) {
+    #quicProtocolError -> true,
+    _ -> false,
+  }
+    && match quic_encode_frame(QuicFrame(frame_type: 0x02, ack_largest: -1)) {
+      #quicProtocolError -> true,
+      _ -> false,
+    };
+  bad_long = [0xC0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+  ok_ql = match quic_decode_packet(bad_long, 0, 0) { #quicProtocolError -> true, _ -> false };
+  ok_ws = match ws_encode_frame(true, WS_CLOSE, false, [], [0x03]) { #wsProtocolError -> true, _ -> false };
+  ok_hp && ok_qp && ok_h3 && ok_qf && ok_ql && ok_ws
+}

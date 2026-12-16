@@ -3,10 +3,14 @@
 
 // --- 1. `@cryptosafe` Constant-Time Primitives & Wipe Helpers ---
 
-/// Auto-total map of SHA-256, HMAC-SHA256, HKDF-SHA256, and 32-bit word arithmetic constants.
+/// Zero-allocation 32-bit unsigned word bitmask for `@cryptosafe` constant-time hot paths.
+local CRYPTO_U32_MASK = 0xFFFF_FFFF;
+
+/// Zero-allocation 2^32 modulus for `@cryptosafe` branchless zero/equality checks.
+local CRYPTO_U32_MOD = 0x1_0000_0000;
+
+/// Auto-total map of SHA-256, HMAC-SHA256, and HKDF-SHA256 protocol constants.
 local CRYPTO_C = {
-  #u32Mask -> 0xFFFF_FFFF,
-  #u32Mod -> 0x1_0000_0000,
   #u32Bits -> 32,
   #byteMask -> 0xFF,
   #shaPadByte -> 0x80,
@@ -35,14 +39,14 @@ ct_select_i64(
 /// Branchless constant-time zero check on unsigned 32-bit values (`1` iff zero, else `0`).
 @cryptosafe
 ct_is_zero_u32(x: int with taint(#secret)) -> int {
-  v = bitAnd(x, CRYPTO_C[#u32Mask]);
-  bitAnd(shr(CRYPTO_C[#u32Mod] - v, 32), 1)
+  v = bitAnd(x, CRYPTO_U32_MASK);
+  bitAnd(shr(CRYPTO_U32_MOD - v, 32), 1)
 }
 
 /// Branchless constant-time 32-bit equality (`1` iff `a == b` mod 2^32, else `0`).
 @cryptosafe
 ct_eq_u32(a: int with taint(#secret), b: int with taint(#secret)) -> int = ct_is_zero_u32(
-  bitXor(bitAnd(a, CRYPTO_C[#u32Mask]), bitAnd(b, CRYPTO_C[#u32Mask])),
+  bitXor(bitAnd(a, CRYPTO_U32_MASK), bitAnd(b, CRYPTO_U32_MASK)),
 );
 
 /// Constant-time byte-slice equality over public-length buffers (`1` iff equal, else `0`). Never exits early
@@ -55,8 +59,8 @@ ct_eq_bytes(a: [int], b: [int]) -> int {
       while i < a.len();
       av = a[i] else #outOfBounds -> 0;
       bv = b[i] else #outOfBounds -> 0;
-      lo = bitXor(bitAnd(av, CRYPTO_C[#u32Mask]), bitAnd(bv, CRYPTO_C[#u32Mask]));
-      hi = bitXor(bitAnd(shr(av, 32), CRYPTO_C[#u32Mask]), bitAnd(shr(bv, 32), CRYPTO_C[#u32Mask]));
+      lo = bitXor(bitAnd(av, CRYPTO_U32_MASK), bitAnd(bv, CRYPTO_U32_MASK));
+      hi = bitXor(bitAnd(shr(av, 32), CRYPTO_U32_MASK), bitAnd(shr(bv, 32), CRYPTO_U32_MASK));
       diff' = bitOr(diff, bitOr(lo, hi));
     };
     ct_is_zero_u32(lp.diff)
@@ -78,8 +82,8 @@ wipe_verify_zero(buf: [int]) -> int {
     initial .acc = 0;
     while i < buf.len();
     v = buf[i] else #outOfBounds -> 1;
-    lo = bitAnd(v, CRYPTO_C[#u32Mask]);
-    hi = bitAnd(shr(v, 32), CRYPTO_C[#u32Mask]);
+    lo = bitAnd(v, CRYPTO_U32_MASK);
+    hi = bitAnd(shr(v, 32), CRYPTO_U32_MASK);
     acc' = bitOr(acc, bitOr(lo, hi));
   };
   ct_is_zero_u32(lp.acc)
@@ -89,15 +93,15 @@ wipe_verify_zero(buf: [int]) -> int {
 
 /// Adds two SHA-256 words modulo 2^32.
 @cryptosafe
-u32_add(a: int, b: int) -> int = bitAnd(a + b, CRYPTO_C[#u32Mask]);
+u32_add(a: int, b: int) -> int = bitAnd(a + b, CRYPTO_U32_MASK);
 
 /// Rotates a SHA-256 word right.
 @cryptosafe
 u32_rotr(x: int, r: int) -> int {
-  v = bitAnd(x, CRYPTO_C[#u32Mask]);
+  v = bitAnd(x, CRYPTO_U32_MASK);
   s = if r < 0 { 0 } else if r > 31 { 31 } else { r };
   l = 32 - s;
-  bitAnd(bitOr(shr(v, s), shl(v, l)), CRYPTO_C[#u32Mask])
+  bitAnd(bitOr(shr(v, s), shl(v, l)), CRYPTO_U32_MASK)
 }
 
 /// Returns the 64 SHA-256 round constants.
@@ -200,7 +204,7 @@ sha256_compress(st: [int], padded: [int], ktbl: [int], base: int) -> [int] {
     initial .h = h7;
     while t < 64;
     s1 = bitXor(bitXor(u32_rotr(e, 6), u32_rotr(e, 11)), u32_rotr(e, 25));
-    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, CRYPTO_C[#u32Mask]), g));
+    ch = bitXor(bitAnd(e, f), bitAnd(bitXor(e, CRYPTO_U32_MASK), g));
     kt = ktbl[t] else #outOfBounds -> 0;
     wt = w[t] else #outOfBounds -> 0;
     tmp1 = u32_add(u32_add(u32_add(h, s1), ch), u32_add(kt, wt));

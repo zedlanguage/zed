@@ -78,7 +78,8 @@ tls_make_session(
 /// Computes the RFC 8446 per-record nonce and rejects the terminal uint64 value ([#tlsSeqOverflow]).
 @cryptosafe
 tls_record_nonce(iv12: [int], seq: int) -> [int] | #tlsSeqOverflow {
-  if iv12.len() != TLS_L[#iv] || seq < 0 || seq >= 18446744073709551615 { #tlsSeqOverflow } else {
+  bad = iv12.len() != TLS_L[#iv] || !valid_octets(iv12) || seq < 0 || seq >= 18446744073709551615;
+  if bad { #tlsSeqOverflow } else {
     for i in 0..<12 {
       bitXor(iv12[i] else #outOfBounds -> 0, if i < 4 then 0 else bitAnd(shr(seq, (11 - i) * 8), TLS_V[#u8]))
     }
@@ -357,14 +358,15 @@ tls_handshake_keys(tr: [int], shared: [int]) -> TlsSession | #tlsUnexpectedMessa
 tls_handshake_step(st: TlsSession, next_phase: int, msg: [int], kv: [int]) -> TlsSession
   | #tlsUnexpectedMessage
   | #tlsBadRecordMac {
-  if !(st.phase is int[0..=5]) || !(next_phase is int[0..=6]) { #tlsUnexpectedMessage } else if next_phase
-    == 6 { st with { phase = 6 } } else if next_phase != st.phase + 1 || next_phase > 5 {
+  if !(st.phase is int[0..=5]) || !(next_phase is int[0..=6]) || !valid_octets(msg) {
+    #tlsUnexpectedMessage
+  } else if next_phase == 6 { st with { phase = 6 } } else if next_phase != st.phase + 1 || next_phase > 5 {
     #tlsUnexpectedMessage
   } else if next_phase == 3 { tls_handshake_keys(st.transcript.concat(msg), kv) } else if next_phase == 4
     || next_phase == 5 {
     sec = if next_phase == 4 then st.s_hs_secret else st.c_hs_secret;
     ok = tls_verify_finished(sec, st.transcript, kv) else #tlsBadRecordMac -> false;
-    if !ok || msg != [20, 0, 0, 32].concat(kv) { #tlsBadRecordMac } else if next_phase == 4 {
+    if !ok || ct_eq_bytes(msg, [20, 0, 0, 32].concat(kv)) != 1 { #tlsBadRecordMac } else if next_phase == 4 {
       st with { phase = 4, transcript = st.transcript.concat(msg) }
     } else {
       app = tls_application_secret(st.hs_secret, st.transcript, false);
@@ -475,15 +477,7 @@ tls_self_check() -> int {
     else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s5, record: [] });
   sl2 = tls_seal(sl1.session, cap, key, iv, [23], [65, 66, 67])
     else (#capabilityDenied | #tlsSeqOverflow | #tlsRecordOverflow) -> ({ session: s5, record: [] });
-  op1 = (tls_open(s5, cap, key, iv, [23], sl1.record)
-    else (#capabilityDenied
-    | #tlsTruncated
-    | #tlsInvalidContentType
-    | #tlsInvalidVersion
-    | #tlsRecordOverflow
-    | #tlsEmptyRecord
-    | #tlsSeqOverflow
-    | #tlsBadRecordMac) -> ({ session: s5, plaintext: [] })).plaintext;
+  op1 = (tls_open(s5, cap, key, iv, [23], sl1.record) else _ -> ({ session: s5, plaintext: [] })).plaintext;
   ok2 = if bad_neg.phase == 99
     && bad_mac.phase == 88
     && s5.phase == 5

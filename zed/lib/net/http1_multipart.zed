@@ -43,6 +43,10 @@ local mp_extract_quoted(buf: [int], start: int, end: int, key_eq: [int]) -> [int
 }
 
 /// Parses part headers starting at [start] up to the blank CRLF separator.
+local MP_MAX_HDRS = 64;
+
+local MP_MAX_HDR_BYTES = 16384;
+
 local mp_parse_part_headers(body: [int], start: int) -> MpPartHdrs {
   lp = loop {
     initial .hp = start;
@@ -51,14 +55,18 @@ local mp_parse_part_headers(body: [int], start: int) -> MpPartHdrs {
     initial .ctype: [int] = [];
     initial .hdone = false;
     initial .herr = false;
+    initial hcnt = 0;
     while !hdone && !herr;
-    le = http_find_crlf(body, hp, body.len);
+    le = http_find_crlf(body, hp, start + MP_MAX_HDR_BYTES);
     if le < 0 {
       herr' = true;
     } else if le == hp {
       hdone' = true;
       hp' = le + 2;
+    } else if hcnt >= MP_MAX_HDRS {
+      herr' = true;
     } else {
+      hcnt' = hcnt + 1;
       col = loop {
         initial .p = hp;
         while p < le && (body[p] else #outOfBounds -> 0) != 58;
@@ -106,7 +114,17 @@ http1_extract_boundary(raw: [int], ct: ByteSpan) -> [int] | #badRequest {
         p' = p + 1;
       }.p;
       blen = ve - s;
-      if quoted && ve >= end || blen < 1 || blen > 70 { #badRequest } else { raw.slice(s, ve) }
+      bnd_ok = loop i {
+        initial .ok = true;
+        while i < blen && ok;
+        b = raw[s + i] else #outOfBounds -> 0;
+        ok' = b is int[32..=126];
+      }.ok;
+      if quoted && ve >= end
+        || blen < 1
+        || blen > 70
+        || !bnd_ok
+        || (raw[ve - 1] else #outOfBounds -> 0) == 32 { #badRequest } else { raw.slice(s, ve) }
     }
   }
 }

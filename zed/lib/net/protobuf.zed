@@ -66,12 +66,15 @@ proto_decode_varint(buf: [int], off: int) -> ProtoVarint | #protoTruncated | #pr
   }
 }
 
+/// Encode a 32-bit little-endian fixed integer.
 proto_encode_fixed32(val: int) -> [int] = for i in 0..<4 {
   bitAnd(shr(bitAnd(val, 0xFFFF_FFFF), i * 8), 0xFF)
 };
 
+/// Encode a 64-bit little-endian fixed integer.
 proto_encode_fixed64(val: int) -> [int] = for i in 0..<8 { bitAnd(shr(val, i * 8), 0xFF) };
 
+/// Decode a 32-bit little-endian fixed integer at `off`.
 proto_decode_fixed32(buf: [int], off: int) -> int | #protoTruncated {
   if off < 0 || off + 4 > buf.len() { #protoTruncated } else {
     b0 = bitAnd(buf[off] else #outOfBounds -> 0, 0xFF);
@@ -82,6 +85,7 @@ proto_decode_fixed32(buf: [int], off: int) -> int | #protoTruncated {
   }
 }
 
+/// Decode a 64-bit little-endian fixed integer at `off`.
 proto_decode_fixed64(buf: [int], off: int) -> int | #protoTruncated {
   if off < 0 || off + 8 > buf.len() { #protoTruncated } else {
     lp = loop i {
@@ -94,6 +98,7 @@ proto_decode_fixed64(buf: [int], off: int) -> int | #protoTruncated {
   }
 }
 
+/// Concatenate two byte arrays.
 proto_append(a: [int], b: [int]) -> [int] {
   lp = loop i {
     initial .out = a;
@@ -103,6 +108,7 @@ proto_append(a: [int], b: [int]) -> [int] {
   lp.out
 }
 
+/// Encode a length-delimited field with tag and byte payload.
 proto_encode_len_field(field_num: int, payload: [int]) -> [int]
   | #protoInvalidTag
   | #protoInvalidWireType
@@ -121,6 +127,7 @@ proto_encode_len_field(field_num: int, payload: [int]) -> [int]
 
 struct ProtoScanStep { next: int = 0, e: int = 0 }
 
+/// Decode a varint into a tagged `ProtoVarint` record.
 proto_decode_varint_tagged(buf: [int], off: int) -> ProtoVarint = proto_decode_varint(buf, off)
   else #protoTruncated -> ProtoVarint(value: -1, next_off: -1),
     #protoVarintOverflow -> ProtoVarint(value: -2, next_off: -2);
@@ -271,6 +278,7 @@ proto_scan_fields(buf: [int]) -> int
 // --- 4. Benchmark Entrypoint & Self-Check ---
 
 // Strictly O(N) Protobuf message build + single-pass field scan across `n` fields.
+/// Benchmark helper scanning `n` repeated varint fields linearly.
 proto_bench_scan_linear(n: int) -> int {
   count = if n < 0 { 0 } else { n };
   pbuf = loop i {
@@ -286,6 +294,7 @@ proto_bench_scan_linear(n: int) -> int {
     | #protoDepthExceeded) -> 0
 }
 
+/// Run protobuf codec self-checks.
 proto_self_check() -> int {
   v300: [int] = proto_encode_varint(300) else #protoVarintOverflow -> [];
   dv300 = proto_decode_varint(v300, 0)
@@ -314,4 +323,5 @@ proto_self_check() -> int {
   ok1 * 10 + ok2
 }
 
+/// Entrypoint running protobuf self-checks.
 main() -> int = proto_self_check();

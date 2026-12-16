@@ -202,7 +202,9 @@ local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplet
           tail = if pt == QUIC_PKT_RETRY { (0, after_tok, buf.len, buf.len) } else {
             match quic_decode_varint(buf, after_tok) {
               #incomplete -> (-1, 0, 0, 0),
-              lv -> if lv.value < pn_len || lv.next_off + lv.value > buf.len { (-1, 0, 0, 0) } else {
+              lv -> if lv.value < pn_len { (-2, 0, 0, 0) } else if lv.next_off + lv.value > buf.len {
+                (-1, 0, 0, 0)
+              } else {
                 (
                   q_read_be(buf, lv.next_off, pn_len),
                   lv.next_off + pn_len,
@@ -213,7 +215,7 @@ local q_decode_long(buf: [int], off: int, b0: int) -> QuicPacketOut | #incomplet
             }
           };
           (pn, ps, pe, nend) = tail;
-          if pn < 0 { #incomplete } else {
+          if pn == -2 { #quicProtocolError } else if pn < 0 { #incomplete } else {
             QuicPacketOut(
               packet: QuicPacket(
                 is_long: true,
@@ -266,10 +268,10 @@ quic_decode_packet(buf: [int], off: int, short_dcid_len: int) -> QuicPacketOut
   }
 }
 
-local q_vi_or_empty(dst: [int], v: int) -> [int] = quic_append_varint(dst, v) else #quicVarintOverflow -> [];
+local q_vi_or_empty(dst: [int], v: int) -> [int] = if dst.len == 0 then [] else quic_append_varint(dst, v)
+  else #quicVarintOverflow -> [];
 
-/// Encodes one RFC 9000 QUIC frame [f] (`PADDING`, `PING`, `ACK`, `CRYPTO`, `STREAM`, `MAX_DATA`,
-/// `MAX_STREAM_DATA`, `CONNECTION_CLOSE`).
+/// Encodes one RFC 9000 QUIC frame [f].
 quic_encode_frame(f: QuicFrame) -> [int] | #quicProtocolError {
   match f.frame_type {
     0x00 -> [0x00],
@@ -277,7 +279,7 @@ quic_encode_frame(f: QuicFrame) -> [int] | #quicProtocolError {
     0x02 -> {
       p0 = q_vi_or_empty([0x02], f.ack_largest);
       p1 = q_vi_or_empty(p0, f.ack_delay);
-      p2 = q_vi_or_empty(p1.push(0), f.ack_first_range);
+      p2 = if p1.len == 0 then [] else q_vi_or_empty(p1.push(0), f.ack_first_range);
       if p2.len == 0 then #quicProtocolError else p2
     },
     0x06 -> {

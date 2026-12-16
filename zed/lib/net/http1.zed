@@ -213,7 +213,8 @@ local h1_scan_headers(raw: [int], start: int, lim: HttpLimits, ver_minor: int) -
       };
     };
   };
-  final_err = if lp.err != 0 then lp.err else if ver_minor == 1 && lp.host_count != 1 then 1 else 0;
+  final_err = if lp.err != 0 then lp.err else if ver_minor == 1 && lp.host_count != 1
+    || ver_minor == 0 && lp.has_te then 1 else 0;
   H1HdrScan(
     err: final_err,
     headers: lp.headers,
@@ -233,7 +234,7 @@ local h1_parse_chunk_size(raw: [int], start: int, end: int) -> int {
     while p < end && (raw[p] else #outOfBounds -> 0) != 59;
     p' = p + 1;
   }.p;
-  e = http_trim_right(raw, start, semi);
+  e = if semi < end then http_trim_right(raw, start, semi) else end;
   ext_bad = semi < end && h1_val_has_ctl(raw, ByteSpan(off: semi + 1, len: end - semi - 1));
   if start >= e || e - start > 7 || ext_bad { -1 } else {
     lp = loop i {

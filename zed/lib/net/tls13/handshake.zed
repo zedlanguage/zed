@@ -100,6 +100,7 @@ tls_hello_record(server: bool, random: [int], sid: [int], private_key: [int]) ->
 local hs_plain(b: [int]) -> [int] {
   if b.len() < 9
     || b.len() > HS_C[#maxRecord]
+    || !valid_octets(b)
     || (b[0] else #outOfBounds -> -1) != HS_C[#recHandshake]
     || (b[1] else #outOfBounds -> -1) != 3
     || (b[2] else #outOfBounds -> -1) != 3

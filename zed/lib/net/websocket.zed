@@ -312,9 +312,10 @@ ws_encode_frame(fin: bool, opcode: int, masked: bool, mask_key: [int], payload: 
   | #wsProtocolError {
   plen = payload.len;
   is_ctrl = opcode >= 8;
-  if !ws_valid_opcode(opcode) || is_ctrl && (!fin || plen > 125) || masked && mask_key.len != 4 {
-    #wsProtocolError
-  } else {
+  if !ws_valid_opcode(opcode)
+    || is_ctrl && (!fin || plen > 125)
+    || opcode == WS_CLOSE && plen == 1
+    || masked && mask_key.len != 4 { #wsProtocolError } else {
     b0 = bitOr(if fin then 0x80 else 0, opcode);
     mbit = if masked then 0x80 else 0;
     hdr0: [int] = if plen <= 125 { [b0, bitOr(mbit, plen)] } else if plen <= 65535 {

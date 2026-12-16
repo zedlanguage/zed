@@ -22,7 +22,15 @@ local DER_TAG = {
 };
 
 /// Auto-total map of ASN.1 DER bitmasks, length prefixes, and X.509 OID prefix constants.
-local DER_C = { #tagLow -> 31, #constr -> 32, #highBit -> 128, #oidX509 -> 85, #oidAttr -> 4, #oidExt -> 29 };
+local DER_C = {
+  #tagLow -> 31,
+  #constr -> 32,
+  #highBit -> 128,
+  #oidX509 -> 85,
+  #oidAttr -> 4,
+  #oidExt -> 29,
+  #maxDepth -> 32,
+};
 
 /// DER tag and half-open content range. A negative tag marks an invalid cursor.
 struct DerItem { tag: int, start: int, end: int }
@@ -115,7 +123,9 @@ local der_tree(b: [int]) -> bool {
     v = der_read(b, pos, bound);
     tag = v.tag;
     constructed = tag >= 0 && bitAnd(tag, DER_C[#constr]) != 0;
-    valid = if constructed { tag is int[48..=49, 160..=255] } else { tag > 0 && der_primitive(b, v) };
+    valid = if constructed { ends.len() < DER_C[#maxDepth] && tag is int[48..=49, 160..=255] } else {
+      tag > 0 && der_primitive(b, v)
+    };
     pos' = if closing { pos } else if !valid { -1 } else if constructed { v.start } else { v.end };
     ends' = if closing { match ends.pop() { #empty -> ends, popped -> popped[0] } } else if constructed {
       ends.push(v.end)

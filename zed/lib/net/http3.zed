@@ -104,18 +104,17 @@ h3_decode_frame(buf: [int], off: int) -> H3FrameOut | #incomplete | #h3FrameErro
 /// Appends one `(id, val)` setting pair onto [dst].
 local h3_append_setting(dst: [int], id: int, val: int) -> [int] {
   p0 = quic_append_varint(dst, id) else #quicVarintOverflow -> [];
-  quic_append_varint(p0, val) else #quicVarintOverflow -> []
+  if p0.len == 0 then [] else quic_append_varint(p0, val) else #quicVarintOverflow -> []
 }
 
 /// Encodes an RFC 9114 `SETTINGS` frame payload from [s].
 h3_encode_settings(s: H3Settings) -> [int] {
   p0 = h3_append_setting([], 0x01, s.qpack_max_table_capacity);
-  p1 = h3_append_setting(p0, 0x06, s.max_field_section_size);
-  h3_append_setting(p1, 0x07, s.qpack_blocked_streams)
+  p1 = if p0.len == 0 then [] else h3_append_setting(p0, 0x06, s.max_field_section_size);
+  if p1.len == 0 then [] else h3_append_setting(p1, 0x07, s.qpack_blocked_streams)
 }
 
-/// Decodes an RFC 9114 `SETTINGS` payload [payload], rejecting HTTP/2 reserved IDs `0x02..=0x05` and
-/// duplicates.
+/// Decodes an RFC 9114 `SETTINGS` payload, rejecting HTTP/2 IDs `0x02..=0x05` and duplicates.
 h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
   lp = loop {
     initial pos = 0;
@@ -370,6 +369,7 @@ qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHe
           lp = loop {
             initial pos = db.next_off;
             initial .out: [HttpHeader] = [];
+            initial dec_bytes = 0;
             initial .bad = false;
             while pos < block.len && !bad;
             if out.len >= max_headers {
@@ -380,8 +380,13 @@ qpack_decode_headers(tbl: QpackTable, block: [int], max_headers: int) -> [HttpHe
                   bad' = true;
                 },
                 (hdr, np) -> {
-                  out' = out.push(hdr);
-                  pos' = np;
+                  nb = dec_bytes + hdr.name.len + hdr.value.len + 32;
+                  bad' = nb > 65536;
+                  if nb <= 65536 {
+                    out' = out.push(hdr);
+                    dec_bytes' = nb;
+                    pos' = np;
+                  };
                 },
               };
             };

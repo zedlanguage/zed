@@ -3,17 +3,29 @@
 
 // --- 1. Constant-Time Bitwise & Little-Endian Helpers ---
 
+/// Zero-allocation 32-bit word mask for `@cryptosafe` ChaCha20/Poly1305 hot loops.
+local AEAD_U32_MASK = 0xFFFF_FFFF;
+
+/// Zero-allocation 2^32 modulus for `@cryptosafe` ChaCha20/Poly1305 arithmetic.
+local AEAD_U32_MOD = 0x1_0000_0000;
+
+/// Zero-allocation 26-bit limb mask for Poly1305 radix-2^26 reduction.
+local AEAD_M26 = 0x3FF_FFFF;
+
+/// Zero-allocation 27-bit limb mask for Poly1305 clamping.
+local AEAD_M27 = 0x7FF_FFFF;
+
 /// Adds two words modulo 2^32.
 @cryptosafe
-aead_u32_add(a: int, b: int) -> int = bitAnd(a + b, 0xFFFF_FFFF);
+aead_u32_add(a: int, b: int) -> int = bitAnd(a + b, AEAD_U32_MASK);
 
 /// Rotates a ChaCha20 word left.
 @cryptosafe
 aead_rotl32(x: int, r: int) -> int {
-  v = bitAnd(x, 0xFFFF_FFFF);
+  v = bitAnd(x, AEAD_U32_MASK);
   s = if r < 0 { 0 } else if r > 31 { 31 } else { r };
   rr = 32 - s;
-  bitAnd(bitOr(shl(v, s), shr(v, rr)), 0xFFFF_FFFF)
+  bitAnd(bitOr(shl(v, s), shr(v, rr)), AEAD_U32_MASK)
 }
 
 /// Loads a little-endian word.
@@ -45,11 +57,11 @@ aead_ct_eq_bytes(a: [int], b: [int]) -> int {
       while i < a.len();
       av = a[i] else #outOfBounds -> 0;
       bv = b[i] else #outOfBounds -> 0;
-      lo = bitXor(bitAnd(av, 0xFFFF_FFFF), bitAnd(bv, 0xFFFF_FFFF));
-      hi = bitXor(bitAnd(shr(av, 32), 0xFFFF_FFFF), bitAnd(shr(bv, 32), 0xFFFF_FFFF));
+      lo = bitXor(bitAnd(av, AEAD_U32_MASK), bitAnd(bv, AEAD_U32_MASK));
+      hi = bitXor(bitAnd(shr(av, 32), AEAD_U32_MASK), bitAnd(shr(bv, 32), AEAD_U32_MASK));
       diff' = bitOr(diff, bitOr(lo, hi));
     };
-    bitAnd(shr(0x1_0000_0000 - bitAnd(lp.diff, 0xFFFF_FFFF), 32), 1)
+    bitAnd(shr(AEAD_U32_MOD - bitAnd(lp.diff, AEAD_U32_MASK), 32), 1)
   }
 }
 
@@ -110,7 +122,7 @@ chacha20_block(key32: [int], counter: int, nonce12: [int]) -> [int] {
   constants = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
   init = for i in 0..<16 {
     if i < 4 { constants[i] } else if i < 12 { aead_le32_at(key32, 4 * (i - 4)) } else if i == 12 {
-      bitAnd(counter, 0xFFFF_FFFF)
+      bitAnd(counter, AEAD_U32_MASK)
     } else { aead_le32_at(nonce12, 4 * (i - 13)) }
   };
   lp = loop r {
@@ -140,8 +152,8 @@ chacha20_xor(key32: [int], counter: int, nonce12: [int], input: [int]) -> [int]
     || !aead_valid_octets(key32)
     || !aead_valid_octets(nonce12)
     || !aead_valid_octets(input) { #invalidKey } else if counter < 0
-    || counter >= 0x1_0000_0000
-    || counter + n_blocks > 0x1_0000_0000 { #counterOverflow } else {
+    || counter >= AEAD_U32_MOD
+    || counter + n_blocks > AEAD_U32_MOD { #counterOverflow } else {
     lp = loop b {
       initial .out: [int] = [];
       while b < n_blocks;
@@ -173,7 +185,7 @@ struct PolyState { h0: int = 0, h1: int = 0, h2: int = 0, h3: int = 0, h4: int =
 local poly_limbs(block: [int]) -> PolyState {
   limbs = for i in 0..<5 {
     word = aead_le32_at(block, i * 26 div 8);
-    bitAnd(shr(word, bitAnd(i * 26, 7)), 0x3FF_FFFF)
+    bitAnd(shr(word, bitAnd(i * 26, 7)), AEAD_M26)
   };
   PolyState(
     h0: limbs[0] else #outOfBounds -> 0,
@@ -200,88 +212,84 @@ local poly_block_bytes(msg: [int], off: int, chunk: int) -> [int] = for j in 0..
 /// Multiplies the updated accumulator by the clamped key modulo 2^130 - 5.
 @cryptosafe
 local poly_mul_reduce(h: PolyState, blk: [int], r: PolyState) -> PolyState {
-  m26 = 0x3FF_FFFF;
-  m27 = 0x7FF_FFFF;
-  r0 = bitAnd(r.h0, m26);
-  r1 = bitAnd(r.h1, m26);
-  r2 = bitAnd(r.h2, m26);
-  r3 = bitAnd(r.h3, m26);
-  r4 = bitAnd(r.h4, m26);
+  r0 = bitAnd(r.h0, AEAD_M26);
+  r1 = bitAnd(r.h1, AEAD_M26);
+  r2 = bitAnd(r.h2, AEAD_M26);
+  r3 = bitAnd(r.h3, AEAD_M26);
+  r4 = bitAnd(r.h4, AEAD_M26);
   s1 = r1 * 5;
   s2 = r2 * 5;
   s3 = r3 * 5;
   s4 = r4 * 5;
   input = poly_limbs(blk);
-  a0 = bitAnd(h.h0, m27) + input.h0;
-  a1 = bitAnd(h.h1, m27) + input.h1;
-  a2 = bitAnd(h.h2, m27) + input.h2;
-  a3 = bitAnd(h.h3, m27) + input.h3;
+  a0 = bitAnd(h.h0, AEAD_M27) + input.h0;
+  a1 = bitAnd(h.h1, AEAD_M27) + input.h1;
+  a2 = bitAnd(h.h2, AEAD_M27) + input.h2;
+  a3 = bitAnd(h.h3, AEAD_M27) + input.h3;
   hibit = bitAnd(blk[16] else #outOfBounds -> 0, 1);
-  a4 = bitAnd(h.h4, m27) + input.h4 + shl(hibit, 24);
+  a4 = bitAnd(h.h4, AEAD_M27) + input.h4 + shl(hibit, 24);
   d0 = a0 * r0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1;
   d1 = a0 * r1 + a1 * r0 + a2 * s4 + a3 * s3 + a4 * s2;
   d2 = a0 * r2 + a1 * r1 + a2 * r0 + a3 * s4 + a4 * s3;
   d3 = a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * s4;
   d4 = a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0;
   c0 = shr(d0, 26);
-  n0 = bitAnd(d0, m26);
+  n0 = bitAnd(d0, AEAD_M26);
   e1 = d1 + c0;
   c1 = shr(e1, 26);
-  n1 = bitAnd(e1, m26);
+  n1 = bitAnd(e1, AEAD_M26);
   e2 = d2 + c1;
   c2 = shr(e2, 26);
-  n2 = bitAnd(e2, m26);
+  n2 = bitAnd(e2, AEAD_M26);
   e3 = d3 + c2;
   c3 = shr(e3, 26);
-  n3 = bitAnd(e3, m26);
+  n3 = bitAnd(e3, AEAD_M26);
   e4 = d4 + c3;
   c4 = shr(e4, 26);
-  n4 = bitAnd(e4, m26);
+  n4 = bitAnd(e4, AEAD_M26);
   u0 = n0 + c4 * 5;
   c0b = shr(u0, 26);
-  PolyState(h0: bitAnd(u0, m26), h1: n1 + c0b, h2: n2, h3: n3, h4: n4)
+  PolyState(h0: bitAnd(u0, AEAD_M26), h1: n1 + c0b, h2: n2, h3: n3, h4: n4)
 }
 
 /// Final carry chain, branchless conditional subtract of `p = 2^130 - 5` (via `h + 5` carry bit `ge`), and
 /// addition of the one-time pad `key32[16..32]` modulo `2^128`.
 @cryptosafe
 local poly_finish(h: PolyState, key32: [int]) -> [int] {
-  m26 = 0x3FF_FFFF;
-  m27 = 0x7FF_FFFF;
-  m32 = 0xFFFF_FFFF;
-  h0a = bitAnd(h.h0, m26);
-  s1 = bitAnd(h.h1, m27);
+  m32 = AEAD_U32_MASK;
+  h0a = bitAnd(h.h0, AEAD_M26);
+  s1 = bitAnd(h.h1, AEAD_M27);
   c1 = shr(s1, 26);
-  h1a = bitAnd(s1, m26);
-  s2 = bitAnd(h.h2, m27) + c1;
+  h1a = bitAnd(s1, AEAD_M26);
+  s2 = bitAnd(h.h2, AEAD_M27) + c1;
   c2 = shr(s2, 26);
-  h2 = bitAnd(s2, m26);
-  s3 = bitAnd(h.h3, m27) + c2;
+  h2 = bitAnd(s2, AEAD_M26);
+  s3 = bitAnd(h.h3, AEAD_M27) + c2;
   c3 = shr(s3, 26);
-  h3 = bitAnd(s3, m26);
-  s4 = bitAnd(h.h4, m27) + c3;
+  h3 = bitAnd(s3, AEAD_M26);
+  s4 = bitAnd(h.h4, AEAD_M27) + c3;
   c4 = shr(s4, 26);
-  h4 = bitAnd(s4, m26);
+  h4 = bitAnd(s4, AEAD_M26);
   u0 = h0a + c4 * 5;
   c0 = shr(u0, 26);
-  h0 = bitAnd(u0, m26);
+  h0 = bitAnd(u0, AEAD_M26);
   h1 = h1a + c0;
   g0 = h0 + 5;
   gc0 = shr(g0, 26);
-  q0 = bitAnd(g0, m26);
+  q0 = bitAnd(g0, AEAD_M26);
   g1 = h1 + gc0;
   gc1 = shr(g1, 26);
-  q1 = bitAnd(g1, m26);
+  q1 = bitAnd(g1, AEAD_M26);
   g2 = h2 + gc1;
   gc2 = shr(g2, 26);
-  q2 = bitAnd(g2, m26);
+  q2 = bitAnd(g2, AEAD_M26);
   g3 = h3 + gc2;
   gc3 = shr(g3, 26);
-  q3 = bitAnd(g3, m26);
+  q3 = bitAnd(g3, AEAD_M26);
   g4 = h4 + gc3;
   ge = bitAnd(shr(g4, 26), 1);
-  q4 = bitAnd(g4, m26);
-  mask = ge * m26;
+  q4 = bitAnd(g4, AEAD_M26);
+  mask = ge * AEAD_M26;
   f0 = bitXor(h0, bitAnd(bitXor(h0, q0), mask));
   f1 = bitXor(h1, bitAnd(bitXor(h1, q1), mask));
   f2 = bitXor(h2, bitAnd(bitXor(h2, q2), mask));
@@ -376,7 +384,7 @@ aead_chacha20_poly1305_seal(key32: [int], nonce12: [int], aad: [int], plaintext:
     || !aead_valid_octets(key32)
     || !aead_valid_octets(nonce12)
     || !aead_valid_octets(aad)
-    || !aead_valid_octets(plaintext) { #invalidKey } else if 1 + n_blocks > 0x1_0000_0000 {
+    || !aead_valid_octets(plaintext) { #invalidKey } else if 1 + n_blocks > AEAD_U32_MOD {
     #counterOverflow
   } else {
     otk = aead_otk(key32, nonce12);
@@ -401,9 +409,7 @@ aead_chacha20_poly1305_open(key32: [int], nonce12: [int], aad: [int], ciphertext
     || !aead_valid_octets(nonce12)
     || !aead_valid_octets(aad)
     || !aead_valid_octets(ciphertext)
-    || !aead_valid_octets(tag) { #authFailed } else if 1 + n_blocks > 0x1_0000_0000 {
-    #counterOverflow
-  } else {
+    || !aead_valid_octets(tag) { #authFailed } else if 1 + n_blocks > AEAD_U32_MOD { #counterOverflow } else {
     otk = aead_otk(key32, nonce12);
     mac_in = aead_build_mac_data(aad, ciphertext);
     expect_tag = poly1305_mac(otk, mac_in);
