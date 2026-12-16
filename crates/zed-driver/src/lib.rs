@@ -94,6 +94,8 @@ pub mod workspace_diags;
 pub mod workspace_ext;
 mod workspace_fs;
 pub mod workspace_loader;
+pub mod zedi_cache;
+pub mod zedi_codec;
 
 use thiserror::Error;
 use zed_codegen::CodegenError;
@@ -321,10 +323,7 @@ pub use watch_probe::{
     PromotedTestRow, WatchProbeBatchReport, WatchProbeCache, WatchProbeError, WatchProbeOutcome,
     WatchProbeSite, evaluate_watch_probes, extract_watch_probes, promote_probe_to_test_row,
 };
-pub use workspace_diags::{
-    grant_violation_to_doc, import_cycle_to_doc, manifest_error_to_doc, missing_manifest_doc,
-    missing_unit_file_doc, pin_mismatch_to_doc, pin_parse_error_to_doc,
-};
+pub use workspace_diags::*;
 pub use workspace_ext::{LIBZED_PKG_NAME, discover_libzed_root};
 pub use workspace_fs::atomic_write_file;
 pub use workspace_loader::{
@@ -346,6 +345,8 @@ pub use zed_rt::{
     MockPortHost, OwnedWord, PortCaps, ReleaseError, ReplayLog, StdPortHost, WordRef,
 };
 pub use zed_syntax::SyntaxMode;
+pub use zedi_cache::*;
+pub use zedi_codec::*;
 
 /// Execution backend selected for `zedc run`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

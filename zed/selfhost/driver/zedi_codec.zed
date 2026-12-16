@@ -1,0 +1,492 @@
+//! Deterministic `.zedi` alpha-content-addressed unit interface summary codec.
+//!
+//! Mirrors: crates/zed-driver/src/zedi_codec.rs
+
+import driver.s1_core.text.{bytes_find_byte_from, bytes_slice_str, dec_str, is_ascii_ws, str_cmp};
+
+import hash.digest.{Digest, digest_eq, digest_from_bytes, digest_zero};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import zir.arr.{get_int, get_str};
+
+/// Wire magic bytes (`"ZEDI"`).
+local W_MAGIC = [90, 69, 68, 73];
+
+/// Wire numeric limits and header widths.
+local W_NUM = { #ver -> 1, #max -> 67108864, #dsz -> 32, #hdr -> 8, #u32 -> 4, #mask -> 255 };
+
+/// Domain hash sub-tags.
+local W_TAG = { #iface -> 17, #exp -> 18, #dep -> 19, #body -> 33, #tag -> 49 };
+
+/// Little-endian bit shifts.
+local W_SH = { #s8 -> 8, #s16 -> 16, #s24 -> 24 };
+
+/// ASCII delimiter and printable bounds.
+local W_ASCII = { #lp -> 40, #rp -> 41, #comma -> 44, #colon -> 58, #sp -> 32, #tilde -> 126 };
+
+/// Printable ASCII lookup table (`32..=126`) for `[int]` -> `Utf8String` decoding.
+local ASCII_PRINTABLE = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
+  ++ "abcdefghijklmnopqrstuvwxyz{|}~";
+
+/// Default compiler ABI tag baked into `.zedi` interface and body digests.
+ZEDI_ABI_TAG = "zedi.abi.v1";
+
+/// Current `.zedi` wire format version (`1`).
+ZEDI_FORMAT_VERSION = W_NUM[#ver];
+
+/// Public exported declaration metadata hashed into a unit's `interface_hash`.
+/// ## Fields
+/// - [name]: Exported symbol name.
+/// - [signature]: Public type/function signature (alpha-normalized before hashing).
+/// - [effects]: Declared effect labels.
+/// - [caps]: Declared capability port names.
+struct ZediExportItem { name: Utf8String, signature: Utf8String, effects: [Utf8String], caps: [Utf8String] }
+
+/// Canonical `(unit, interface_hash)` dependency entry recorded in a `.zedi` summary.
+/// ## Fields
+/// - [unit]: Canonical dependency unit path.
+/// - [interface_hash]: Dependency alpha-normalized public `interface_hash`.
+struct ZediDepDigest { unit: Utf8String, interface_hash: Digest }
+
+/// Inputs required to construct a deterministic [ZediSummary].
+/// ## Fields
+/// - [unit_path]: Canonical unit path.
+/// - [abi_tag]: Compiler ABI/version tag.
+/// - [exports]: Public exported items.
+/// - [private_body]: Private implementation body text.
+/// - [deps]: Upstream dependency `(unit, interface_hash)` entries.
+/// - [s0_payload]: Serialized `S0` ZIR/check summary bytes (`0..=255`).
+struct ZediUnitInput {
+  unit_path: Utf8String,
+  abi_tag: Utf8String,
+  exports: [ZediExportItem],
+  private_body: Utf8String,
+  deps: [ZediDepDigest],
+  s0_payload: [int],
+}
+
+/// Verified `.zedi` unit summary holding `interface_hash`, `body_hash`, sorted `deps`, serialized
+/// `s0_payload`, and trailing BLAKE3 `integrity_tag`.
+struct ZediSummary {
+  unit_path: Utf8String,
+  abi_tag: Utf8String,
+  interface_hash: Digest,
+  body_hash: Digest,
+  deps: [ZediDepDigest],
+  s0_payload: [int],
+  integrity_tag: Digest,
+}
+
+/// Fail-closed `.zedi` decode errors (`#badMagic`, `#unsupportedVersion`, `#truncated`, `#trailingBytes`,
+/// `#digestMismatch`, `#invalidUtf8`, `#frameTooLarge`).
+type ZediCodecError = #badMagic
+  | #unsupportedVersion
+  | #truncated
+  | #trailingBytes
+  | #digestMismatch
+  | #invalidUtf8
+  | #frameTooLarge;
+
+/// Canonicalizes a public signature string so alpha-equivalent parameter renamings hash identically.
+/// ## Params
+/// - [sig]: Raw public signature text.
+/// ## Returns
+/// Alpha-normalized signature string.
+alpha_normalize_signature(sig: Utf8String) -> Utf8String {
+  raw_bs = sig.bytes();
+  compact = loop i {
+    initial .acc = "";
+    while i < raw_bs.len;
+    b = raw_bs[i] else #outOfBounds -> 0;
+    acc' = if is_ascii_ws(b) { acc } else { acc ++ bytes_slice_str(raw_bs, i, i + 1) };
+  }.acc;
+  bs = compact.bytes();
+  open = bytes_find_byte_from(bs, W_ASCII[#lp], 0);
+  if open < 0 { compact } else {
+    close = bytes_find_byte_from(bs, W_ASCII[#rp], open + 1);
+    if close < 0 || close == open + 1 { compact } else {
+      body = loop {
+        initial .pos = open + 1;
+        initial .idx = 0;
+        initial .acc = "";
+        while pos <= close;
+        raw_comma = bytes_find_byte_from(bs, W_ASCII[#comma], pos);
+        seg_end = if raw_comma >= 0 && raw_comma < close { raw_comma } else { close };
+        colon = bytes_find_byte_from(bs, W_ASCII[#colon], pos);
+        piece = if colon >= pos && colon < seg_end {
+          "$" ++ dec_str(idx) ++ ":" ++ bytes_slice_str(bs, colon + 1, seg_end)
+        } else { bytes_slice_str(bs, pos, seg_end) };
+        acc' = acc ++ if idx > 0 { "," } else { "" } ++ piece;
+        idx' = idx + 1;
+        pos' = seg_end + 1;
+      }.acc;
+      bytes_slice_str(bs, 0, open + 1) ++ body ++ bytes_slice_str(bs, close, bs.len)
+    }
+  }
+}
+
+/// Inserts [item] into a name-sorted [ZediExportItem] array.
+local insert_export_sorted(sorted: [ZediExportItem], item: ZediExportItem) -> [ZediExportItem] {
+  st = loop i {
+    initial .out: [ZediExportItem] = [];
+    initial .ins = false;
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> item;
+    take = !ins && str_cmp(item.name, cur.name) < 0;
+    out' = if take { out.push(item).push(cur) } else { out.push(cur) };
+    ins' = ins || take;
+  };
+  if st.ins { st.out } else { st.out.push(item) }
+}
+
+/// Sorts [deps] canonically by `unit`.
+/// ## Params
+/// - [deps]: Unsorted dependency digest entries.
+/// ## Returns
+/// Canonically sorted dependency array.
+sort_zedi_deps(deps: [ZediDepDigest]) -> [ZediDepDigest] = loop i {
+  initial .acc: [ZediDepDigest] = [];
+  while i < deps.len;
+  acc' = match deps[i] {
+    #outOfBounds -> acc,
+    dep -> {
+      st = loop j {
+        initial .out: [ZediDepDigest] = [];
+        initial .ins = false;
+        while j < acc.len;
+        cur = acc[j] else #outOfBounds -> dep;
+        take = !ins && str_cmp(dep.unit, cur.unit) < 0;
+        out' = if take { out.push(dep).push(cur) } else { out.push(cur) };
+        ins' = ins || take;
+      };
+      if st.ins { st.out } else { st.out.push(dep) }
+    },
+  };
+}.acc;
+
+/// Computes the canonical alpha-normalized public `interface_hash` for a unit.
+/// ## Params
+/// - [unit_path]: Canonical unit path.
+/// - [abi_tag]: Compiler ABI tag.
+/// - [exports]: Public exported items.
+/// - [deps]: Upstream dependency `(unit, interface_hash)` entries.
+/// ## Returns
+/// Framed `Domain::Module` BLAKE3-256 `Digest`.
+compute_interface_hash(
+  unit_path: Utf8String,
+  abi_tag: Utf8String,
+  exports: [ZediExportItem],
+  deps: [ZediDepDigest],
+) -> Digest {
+  s_exports = loop i {
+    initial .acc: [ZediExportItem] = [];
+    while i < exports.len;
+    acc' = match exports[i] { #outOfBounds -> acc, e -> insert_export_sorted(acc, e) };
+  }.acc;
+  s_deps = sort_zedi_deps(deps);
+  h0 = hasher_new(#module)
+    .write_tag(W_TAG[#iface])
+    .write_str(unit_path)
+    .write_str(abi_tag)
+    .write_u32(s_exports.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < s_exports.len;
+    h' = match s_exports[i] {
+      #outOfBounds -> h,
+      item -> {
+        effs = sort_dedup_strs(item.effects);
+        caps = sort_dedup_strs(item.caps);
+        he = loop j {
+          initial .hj = h
+            .write_tag(W_TAG[#exp])
+            .write_str(item.name)
+            .write_str(alpha_normalize_signature(item.signature))
+            .write_u32(effs.len);
+          while j < effs.len;
+          hj' = hj.write_str(get_str(effs, j, ""));
+        }.hj;
+        loop k {
+          initial .hk = he.write_u32(caps.len);
+          while k < caps.len;
+          hk' = hk.write_str(get_str(caps, k, ""));
+        }.hk
+      },
+    };
+  }.h;
+  loop i {
+    initial .h = h1.write_u32(s_deps.len);
+    while i < s_deps.len;
+    h' = match s_deps[i] {
+      #outOfBounds -> h,
+      d -> h.write_tag(W_TAG[#dep]).write_str(d.unit).write_digest(d.interface_hash),
+    };
+  }.h.finish
+}
+
+/// Computes the implementation `body_hash` covering private body text and `S0` payload.
+/// ## Params
+/// - [unit_path]: Canonical unit path.
+/// - [abi_tag]: Compiler ABI tag.
+/// - [interface_hash]: Unit public interface digest.
+/// - [private_body]: Private implementation body text.
+/// - [s0_payload]: Serialized `S0` payload bytes.
+/// ## Returns
+/// Framed `Domain::Source` BLAKE3-256 `Digest`.
+compute_body_hash(
+  unit_path: Utf8String,
+  abi_tag: Utf8String,
+  interface_hash: Digest,
+  private_body: Utf8String,
+  s0_payload: [int],
+) -> Digest = hasher_new(#source)
+  .write_tag(W_TAG[#body])
+  .write_str(unit_path)
+  .write_str(abi_tag)
+  .write_digest(interface_hash)
+  .write_str(private_body)
+  .write_bytes(s0_payload).finish;
+
+/// Appends a little-endian `u32`.
+local push_u32_le(out: [int], val: int) -> [int] = out
+  .push(bitAnd(val, W_NUM[#mask]))
+  .push(bitAnd(shr(val, W_SH[#s8]), W_NUM[#mask]))
+  .push(bitAnd(shr(val, W_SH[#s16]), W_NUM[#mask]))
+  .push(bitAnd(shr(val, W_SH[#s24]), W_NUM[#mask]));
+
+/// Appends a byte slice.
+local push_bytes(out: [int], src: [int]) -> [int] = loop i {
+  initial .acc = out;
+  while i < src.len;
+  acc' = acc.push(get_int(src, i, 0));
+}.acc;
+
+/// Appends a length-prefixed string.
+local push_lp_str(out: [int], text: Utf8String) -> [int] {
+  bs = text.bytes();
+  loop i {
+    initial .acc = push_u32_le(out, bs.len);
+    while i < bs.len;
+    acc' = acc.push(bs[i] else #outOfBounds -> 0);
+  }.acc
+}
+
+/// Serializes the unsigned `.zedi` frame body preceding the 32-byte integrity tag.
+local encode_zedi_body(summary: ZediSummary) -> [int] {
+  b0 = push_u32_le(W_MAGIC, W_NUM[#ver]);
+  b1 = push_lp_str(push_lp_str(b0, summary.unit_path), summary.abi_tag);
+  b2 = push_bytes(push_bytes(b1, summary.interface_hash.bytes), summary.body_hash.bytes);
+  b3 = loop i {
+    initial .acc = push_u32_le(b2, summary.deps.len);
+    while i < summary.deps.len;
+    acc' = match summary.deps[i] {
+      #outOfBounds -> acc,
+      d -> push_bytes(push_lp_str(acc, d.unit), d.interface_hash.bytes),
+    };
+  }.acc;
+  push_bytes(push_u32_le(b3, summary.s0_payload.len), summary.s0_payload)
+}
+
+/// Builds a canonical, integrity-tagged [ZediSummary] from [input].
+/// ## Params
+/// - [input]: Unit interface, body, dependency, and payload inputs.
+/// ## Returns
+/// Deterministic integrity-tagged [ZediSummary].
+build_zedi_summary(input: ZediUnitInput) -> ZediSummary {
+  deps = sort_zedi_deps(input.deps);
+  iface = compute_interface_hash(input.unit_path, input.abi_tag, input.exports, deps);
+  body_h = compute_body_hash(input.unit_path, input.abi_tag, iface, input.private_body, input.s0_payload);
+  draft = ZediSummary(
+    unit_path: input.unit_path,
+    abi_tag: input.abi_tag,
+    interface_hash: iface,
+    body_hash: body_h,
+    deps:,
+    s0_payload: input.s0_payload,
+    integrity_tag: digest_zero(),
+  );
+  draft with {
+    integrity_tag = hasher_new(#cert).write_tag(W_TAG[#tag]).write_bytes(encode_zedi_body(draft)).finish,
+  }
+}
+
+/// Encodes a [ZediSummary] into a self-verifying binary `.zedi` frame.
+/// ## Params
+/// - [summary]: Summary to serialize.
+/// ## Returns
+/// Byte array (`0..=255`) with trailing 32-byte BLAKE3 integrity tag.
+encode_zedi(summary: ZediSummary) -> [int] {
+  body = encode_zedi_body(summary);
+  push_bytes(body, hasher_new(#cert).write_tag(W_TAG[#tag]).write_bytes(body).finish.bytes)
+}
+
+/// Reads a little-endian `u32`.
+local read_u32_le(buf: [int], offset: int) -> #ok(int) | ZediCodecError = if offset + W_NUM[#u32] > buf.len {
+  #truncated
+} else {
+  #ok(
+    get_int(buf, offset, 0)
+      + shl(get_int(buf, offset + 1, 0), W_SH[#s8])
+      + shl(get_int(buf, offset + 2, 0), W_SH[#s16])
+      + shl(get_int(buf, offset + 3, 0), W_SH[#s24]),
+  )
+};
+
+/// Slices an integer byte array.
+local slice_ints(buf: [int], lo: int, hi: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < hi - lo;
+  acc' = acc.push(get_int(buf, lo + i, 0));
+}.acc;
+
+/// Reads a length-prefixed printable ASCII string starting at [pos].
+local read_lp_str(buf: [int], pos: int) -> #ok((Utf8String, int)) | ZediCodecError = match read_u32_le(
+  buf,
+  pos,
+) {
+  #ok(n) -> {
+    start = pos + W_NUM[#u32];
+    end = start + n;
+    if end > buf.len { #truncated } else {
+      tbl = ASCII_PRINTABLE.bytes();
+      st = loop i {
+        initial .acc = "";
+        initial .bad = false;
+        while i < n && !bad;
+        b = get_int(buf, start + i, -1);
+        if b >= W_ASCII[#sp] && b <= W_ASCII[#tilde] {
+          idx = b - W_ASCII[#sp];
+          acc' = acc ++ bytes_slice_str(tbl, idx, idx + 1);
+        } else {
+          bad' = true;
+        };
+      };
+      if st.bad { #invalidUtf8 } else { #ok((st.acc, end)) }
+    }
+  },
+  err -> err,
+};
+
+/// Decodes and fail-closed verifies a binary `.zedi` frame.
+/// ## Params
+/// - [frame]: Raw `.zedi` frame byte array.
+/// ## Returns
+/// `#ok(ZediSummary)` or fail-closed [ZediCodecError].
+decode_zedi(frame: [int]) -> #ok(ZediSummary) | ZediCodecError {
+  if frame.len > W_NUM[#max] { #frameTooLarge } else if frame.len < W_NUM[#hdr] + W_NUM[#dsz] {
+    #truncated
+  } else if get_int(frame, 0, -1) != get_int(W_MAGIC, 0, -1)
+    || get_int(frame, 1, -1) != get_int(W_MAGIC, 1, -1)
+    || get_int(frame, 2, -1) != get_int(W_MAGIC, 2, -1)
+    || get_int(frame, 3, -1) != get_int(W_MAGIC, 3, -1) { #badMagic } else {
+    match read_u32_le(frame, W_NUM[#u32]) {
+      #ok(v) -> if v != W_NUM[#ver] { #unsupportedVersion } else {
+        body_end = frame.len - W_NUM[#dsz];
+        body = slice_ints(frame, 0, body_end);
+        tag = digest_from_bytes(slice_ints(frame, body_end, frame.len));
+        exp = hasher_new(#cert).write_tag(W_TAG[#tag]).write_bytes(body).finish;
+        if !digest_eq(tag, exp) { #digestMismatch } else { decode_zedi_body(body, tag) }
+      },
+      err -> err,
+    }
+  }
+}
+
+/// Decodes verified `.zedi` body fields after header and integrity verification.
+local decode_zedi_body(body: [int], tag: Digest) -> #ok(ZediSummary) | ZediCodecError {
+  d_sz = W_NUM[#dsz];
+  match read_lp_str(body, W_NUM[#hdr]) {
+    #ok((unit_path, p1)) -> match read_lp_str(body, p1) {
+      #ok((abi_tag, p2)) -> {
+        dep_off = p2 + d_sz + d_sz;
+        if dep_off + W_NUM[#u32] > body.len { #truncated } else {
+          base = ZediSummary(
+            unit_path:,
+            abi_tag:,
+            interface_hash: digest_from_bytes(slice_ints(body, p2, p2 + d_sz)),
+            body_hash: digest_from_bytes(slice_ints(body, p2 + d_sz, dep_off)),
+            deps: [],
+            s0_payload: [],
+            integrity_tag: tag,
+          );
+          match read_u32_le(body, dep_off) {
+            #ok(n) -> decode_deps_tail(body, dep_off + W_NUM[#u32], n, base),
+            err -> err,
+          }
+        }
+      },
+      err -> err,
+    },
+    err -> err,
+  }
+}
+
+/// Decodes dependency entries and trailing `s0_payload` slice from [body].
+local decode_deps_tail(body: [int], start_pos: int, dep_count: int, base: ZediSummary) -> #ok(ZediSummary)
+  | ZediCodecError {
+  d_sz = W_NUM[#dsz];
+  st = loop i {
+    initial .pos = start_pos;
+    initial .deps: [ZediDepDigest] = [];
+    initial .err: #none | ZediCodecError = #none;
+    while i < dep_count && match err { #none -> true, _ -> false };
+    match read_lp_str(body, pos) {
+      #ok((dep_u, next_p)) -> if next_p + d_sz > body.len {
+        err' = #truncated;
+      } else {
+        h = digest_from_bytes(slice_ints(body, next_p, next_p + d_sz));
+        deps' = deps.push(ZediDepDigest(unit: dep_u, interface_hash: h));
+        pos' = next_p + d_sz;
+      },
+      e -> {
+        err' = e;
+      },
+    };
+  };
+  match st.err {
+    #none -> match read_u32_le(body, st.pos) {
+      #ok(plen) -> {
+        p_start = st.pos + W_NUM[#u32];
+        p_end = p_start + plen;
+        if p_end > body.len { #truncated } else if p_end != body.len { #trailingBytes } else {
+          #ok(base with { deps = st.deps, s0_payload = slice_ints(body, p_start, p_end) })
+        }
+      },
+      e -> e,
+    },
+    e -> e,
+  }
+}
+
+/// Returns `true` when [next] preserves the exact public `interface_hash` of [prev].
+/// ## Params
+/// - [prev]: Previously compiled unit summary.
+/// - [next]: Newly compiled unit summary.
+/// ## Returns
+/// `true` if `interface_hash` is bit-identical.
+interface_cutoff_unchanged(prev: ZediSummary, next: ZediSummary) -> bool = digest_eq(
+  prev.interface_hash,
+  next.interface_hash,
+);
+
+/// Returns `true` when every recorded dependency `(unit, interface_hash)` in [summary] matches
+/// [live_interfaces].
+/// ## Params
+/// - [summary]: Candidate cached summary.
+/// - [live_interfaces]: Map of unit path to live public `interface_hash`.
+/// ## Returns
+/// `true` when all dependency interface hashes match.
+deps_match_interfaces(summary: ZediSummary, live_interfaces: Map(Utf8String, Digest)) -> bool = loop i {
+  initial .ok = true;
+  while i < summary.deps.len && ok;
+  ok' = match summary.deps[i] {
+    #outOfBounds -> false,
+    dep -> match live_interfaces.get(dep.unit) {
+      #notFound -> false,
+      live -> digest_eq(live, dep.interface_hash),
+    },
+  };
+}.ok;

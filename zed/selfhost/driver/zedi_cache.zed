@@ -1,0 +1,496 @@
+//! Global bounded-LRU content-addressed `$ZED_CACHE_DIR` store & `.zedi` cutoff planner.
+//!
+//! Mirrors: crates/zed-driver/src/zedi_cache.rs
+
+import driver.zedi_codec.{
+  ZediDepDigest,
+  ZediSummary,
+  ZediUnitInput,
+  build_zedi_summary,
+  decode_zedi,
+  encode_zedi,
+  interface_cutoff_unchanged,
+  sort_zedi_deps,
+};
+
+import hash.digest.{Digest};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.sort.{sort_dedup_strs};
+
+import zir.arr.{get_str};
+
+/// Named cache configuration and framing constants (zero bare magic numbers).
+local ZEDI_CACHE_CONST = {
+  #default_max_bytes -> 268435456,
+  #default_max_entries -> 4096,
+  #tag_cache_key -> 65,
+};
+
+/// Environment variable overriding the global `.zedi` disk cache directory.
+ENV_ZED_CACHE_DIR = "ZED_CACHE_DIR";
+
+/// Default disk budget for cached `.zedi` artifacts (`256 MiB`).
+DEFAULT_ZEDI_MAX_BYTES = ZEDI_CACHE_CONST[#default_max_bytes];
+
+/// Default maximum number of cached `.zedi` entries.
+DEFAULT_ZEDI_MAX_ENTRIES = ZEDI_CACHE_CONST[#default_max_entries];
+
+/// Versioned subdirectory under the cache root holding `.zedi` frames.
+ZEDI_SUBDIR = "zedi_v1";
+
+/// File extension for serialized `.zedi` summaries.
+ZEDI_EXT = ".zedi";
+
+/// Configuration for [ZediDiskCache].
+///
+/// ## Fields
+/// - [root]: Root cache directory containing `zedi_v1/`.
+/// - [max_bytes]: Maximum total bytes retained before LRU eviction.
+/// - [max_entries]: Maximum entry count retained before LRU eviction.
+/// - [no_cache]: When `true`, bypasses all reads and writes.
+struct ZediCacheConfig { root: Utf8String, max_bytes: int, max_entries: int, no_cache: bool }
+
+/// Constructs a [ZediCacheConfig] with explicit [root] and default caps.
+///
+/// ## Params
+/// - [root]: Cache root directory path.
+/// - [no_cache]: Whether to bypass cache reads and writes.
+///
+/// ## Returns
+/// Configured [ZediCacheConfig].
+zedi_cache_config_with_root(root: Utf8String, no_cache: bool) -> ZediCacheConfig = ZediCacheConfig(
+  root:,
+  max_bytes: DEFAULT_ZEDI_MAX_BYTES,
+  max_entries: DEFAULT_ZEDI_MAX_ENTRIES,
+  no_cache:,
+);
+
+/// Pure cache-root resolver accepting explicit environment values.
+///
+/// ## Params
+/// - [zed_cache_dir]: Optional `ZED_CACHE_DIR` value.
+/// - [xdg_cache_home]: Optional `XDG_CACHE_HOME` value.
+/// - [fallback_temp_dir]: Fallback platform temp directory.
+///
+/// ## Returns
+/// Resolved cache root path.
+resolve_cache_root_from_pairs(
+  zed_cache_dir: Utf8String | #none,
+  xdg_cache_home: Utf8String | #none,
+  fallback_temp_dir: Utf8String,
+) -> Utf8String {
+  z_dir = match zed_cache_dir { #none -> "", s -> s };
+  x_dir = match xdg_cache_home { #none -> "", s -> s };
+  if z_dir.byte_len > 0 { z_dir } else if x_dir.byte_len > 0 { x_dir ++ "/zed" } else {
+    fallback_temp_dir ++ "/zed-cache"
+  }
+}
+
+/// Computes the deterministic content-addressed lookup key for a compiled unit artifact.
+///
+/// ## Params
+/// - [unit_path]: Canonical unit path.
+/// - [abi_tag]: Compiler ABI tag.
+/// - [source_digest]: Source content digest.
+/// - [deps]: Upstream dependency `(unit, interface_hash)` pairs.
+///
+/// ## Returns
+/// Framed `Domain::Module` BLAKE3-256 `Digest`.
+compute_zedi_cache_key(
+  unit_path: Utf8String,
+  abi_tag: Utf8String,
+  source_digest: Digest,
+  deps: [ZediDepDigest],
+) -> Digest {
+  s_deps = sort_zedi_deps(deps);
+  h0 = hasher_new(#module)
+    .write_tag(ZEDI_CACHE_CONST[#tag_cache_key])
+    .write_str(unit_path)
+    .write_str(abi_tag)
+    .write_digest(source_digest)
+    .write_u32(s_deps.len);
+  loop i {
+    initial .h = h0;
+    while i < s_deps.len;
+    h' = match s_deps[i] { #outOfBounds -> h, d -> h.write_str(d.unit).write_digest(d.interface_hash) };
+  }.h.finish
+}
+
+/// Reason a cache lookup did not return a cached summary.
+///
+/// ## Variants
+/// - [#bypassed]: Cache was disabled via `--no-cache`.
+/// - [#notFound]: Key was absent from the cache.
+/// - [#corrupt]: On-disk frame failed integrity verification and was evicted.
+/// - [#ioError]: Storage read error treated fail-closed as a miss.
+type ZediMissReason = #bypassed | #notFound | #corrupt | #ioError;
+
+/// Outcome of a cache lookup.
+///
+/// ## Variants
+/// - [#hit]: Verified `.zedi` cache hit wrapping [ZediSummary].
+/// - [#miss]: Cache miss wrapping [ZediMissReason].
+type ZediCacheLookup = #hit(ZediSummary) | #miss(ZediMissReason);
+
+/// Summary statistics of the bounded-LRU cache state.
+///
+/// ## Fields
+/// - [entry_count]: Live entries currently tracked.
+/// - [total_bytes]: Total bytes across all live entries.
+/// - [evicted_entries]: Entries evicted during the last insert.
+/// - [evicted_bytes]: Bytes reclaimed during the last insert.
+struct ZediCacheStats { entry_count: int, total_bytes: int, evicted_entries: int, evicted_bytes: int }
+
+/// One LRU slot tracked by [ZediLruIndex].
+///
+/// ## Fields
+/// - [key_hex]: Lowercase hex cache key.
+/// - [bytes]: Frame byte size.
+/// - [tick]: Monotonic recency tick.
+struct ZediLruSlot { key_hex: Utf8String, bytes: int, tick: int }
+
+/// Pure deterministic bounded-LRU index mirroring `zedi_cache::ZediLruIndex`.
+///
+/// ## Fields
+/// - [max_bytes]: Byte cap.
+/// - [max_entries]: Entry count cap.
+/// - [tick]: Monotonic logical clock.
+/// - [total_bytes]: Current sum of live slot bytes.
+/// - [slots]: Live slots ordered from oldest to newest.
+struct ZediLruIndex { max_bytes: int, max_entries: int, tick: int, total_bytes: int, slots: [ZediLruSlot] }
+
+/// Creates an empty [ZediLruIndex] with [max_bytes] and [max_entries] caps.
+///
+/// ## Params
+/// - [max_bytes]: Maximum byte budget.
+/// - [max_entries]: Maximum entry count.
+///
+/// ## Returns
+/// Empty [ZediLruIndex].
+zedi_lru_new(max_bytes: int, max_entries: int) -> ZediLruIndex = ZediLruIndex(
+  max_bytes:,
+  max_entries:,
+  tick: 0,
+  total_bytes: 0,
+  slots: [],
+);
+
+/// Returns `true` if [key_hex] is currently indexed in [idx].
+///
+/// ## Params
+/// - [idx]: Bounded-LRU index.
+/// - [key_hex]: Hex cache key.
+///
+/// ## Returns
+/// `true` when present.
+zedi_lru_contains(idx: ZediLruIndex, key_hex: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < idx.slots.len && !found;
+  found' = match idx.slots[i] { #outOfBounds -> false, s -> s.key_hex == key_hex };
+}.found;
+
+/// Removes [key_hex] from [idx], returning `(updated_index, removed_bytes)`.
+///
+/// ## Params
+/// - [idx]: Bounded-LRU index.
+/// - [key_hex]: Hex cache key to remove.
+///
+/// ## Returns
+/// Updated index and removed byte count (`0` if absent).
+zedi_lru_remove(idx: ZediLruIndex, key_hex: Utf8String) -> (ZediLruIndex, int) {
+  st = loop i {
+    initial .kept: [ZediLruSlot] = [];
+    initial .removed = 0;
+    while i < idx.slots.len;
+    slot = idx.slots[i] else #outOfBounds -> ZediLruSlot(key_hex: "", bytes: 0, tick: 0);
+    if slot.key_hex == key_hex {
+      removed' = removed + slot.bytes;
+    } else {
+      kept' = kept.push(slot);
+    };
+  };
+  (idx with { total_bytes = idx.total_bytes - st.removed, slots = st.kept }, st.removed)
+}
+
+/// Marks [key_hex] as most-recently-used in [idx].
+///
+/// ## Params
+/// - [idx]: Bounded-LRU index.
+/// - [key_hex]: Hex cache key to touch.
+///
+/// ## Returns
+/// Updated [ZediLruIndex].
+zedi_lru_touch(idx: ZediLruIndex, key_hex: Utf8String) -> ZediLruIndex {
+  if !zedi_lru_contains(idx, key_hex) { idx } else {
+    (base, bytes) = zedi_lru_remove(idx, key_hex);
+    next_tick = base.tick + 1;
+    slot = ZediLruSlot(key_hex:, bytes:, tick: next_tick);
+    base with { tick = next_tick, total_bytes = base.total_bytes + bytes, slots = base.slots.push(slot) }
+  }
+}
+
+/// Inserts or updates [key_hex] with [bytes] and evicts oldest slots to enforce caps.
+///
+/// ## Params
+/// - [idx]: Bounded-LRU index.
+/// - [key_hex]: Hex cache key.
+/// - [bytes]: Serialized frame byte length.
+///
+/// ## Returns
+/// `(updated_index, evicted_keys, evicted_bytes)`.
+zedi_lru_insert_and_evict(idx: ZediLruIndex, key_hex: Utf8String, bytes: int) -> (
+  ZediLruIndex,
+  [Utf8String],
+  int,
+) {
+  (base, _) = zedi_lru_remove(idx, key_hex);
+  if idx.max_entries <= 0 || bytes > idx.max_bytes { (base, [key_hex], bytes) } else {
+    next_tick = base.tick + 1;
+    with_new = base.slots.push(ZediLruSlot(key_hex:, bytes:, tick: next_tick));
+    ev = loop i {
+      initial .cur_bytes = base.total_bytes + bytes;
+      initial .cur_count = with_new.len;
+      initial .ev_keys: [Utf8String] = [];
+      initial .ev_bytes = 0;
+      initial .kept: [ZediLruSlot] = [];
+      while i < with_new.len;
+      slot = with_new[i] else #outOfBounds -> ZediLruSlot(key_hex: "", bytes: 0, tick: 0);
+      need_evict = cur_bytes > idx.max_bytes || cur_count > idx.max_entries;
+      cur_bytes' = if need_evict { cur_bytes - slot.bytes } else { cur_bytes };
+      cur_count' = if need_evict { cur_count - 1 } else { cur_count };
+      ev_keys' = if need_evict { ev_keys.push(slot.key_hex) } else { ev_keys };
+      ev_bytes' = if need_evict { ev_bytes + slot.bytes } else { ev_bytes };
+      kept' = if need_evict { kept } else { kept.push(slot) };
+    };
+    (base with { tick = next_tick, total_bytes = ev.cur_bytes, slots = ev.kept }, ev.ev_keys, ev.ev_bytes)
+  }
+}
+
+/// Pure in-memory disk-cache model mirroring [ZediDiskCache] with fail-closed decode.
+///
+/// ## Fields
+/// - [config]: Active cache configuration.
+/// - [index]: Bounded-LRU occupancy index.
+/// - [frames]: Stored raw `.zedi` frame bytes keyed by hex digest.
+struct ZediDiskCache { config: ZediCacheConfig, index: ZediLruIndex, frames: Map(Utf8String, [int]) }
+
+/// Opens an empty [ZediDiskCache] with [config].
+///
+/// ## Params
+/// - [config]: Cache configuration.
+///
+/// ## Returns
+/// Initialized [ZediDiskCache].
+zedi_disk_cache_open(config: ZediCacheConfig) -> ZediDiskCache = ZediDiskCache(
+  config:,
+  index: zedi_lru_new(config.max_bytes, config.max_entries),
+  frames: Map(),
+);
+
+/// Looks up [key] in [cache], rejecting corrupt frames fail-closed and evicting them.
+///
+/// ## Params
+/// - [cache]: Active cache store.
+/// - [key]: Content-addressed cache key.
+///
+/// ## Returns
+/// `(updated_cache, lookup_outcome)`.
+zedi_disk_cache_get(cache: ZediDiskCache, key: Digest) -> (ZediDiskCache, ZediCacheLookup) {
+  if cache.config.no_cache { (cache, #miss(#bypassed)) } else {
+    key_hex = key.to_hex;
+    match cache.frames.get(key_hex) {
+      #notFound -> (cache, #miss(#notFound)),
+      raw -> match decode_zedi(raw) {
+        #ok(s) -> (cache with { index = zedi_lru_touch(cache.index, key_hex) }, #hit(s)),
+        _ -> {
+          (next_idx, _) = zedi_lru_remove(cache.index, key_hex);
+          (cache with { index = next_idx, frames = cache.frames.remove(key_hex) }, #miss(#corrupt))
+        },
+      },
+    }
+  }
+}
+
+/// Publishes [summary] under [key] and enforces bounded-LRU eviction.
+///
+/// ## Params
+/// - [cache]: Active cache store.
+/// - [key]: Content-addressed cache key.
+/// - [summary]: Verified unit summary to store.
+///
+/// ## Returns
+/// `(updated_cache, stats)`.
+zedi_disk_cache_put(cache: ZediDiskCache, key: Digest, summary: ZediSummary) -> (
+  ZediDiskCache,
+  ZediCacheStats,
+) {
+  if cache.config.no_cache {
+    st = ZediCacheStats(
+      entry_count: cache.index.slots.len,
+      total_bytes: cache.index.total_bytes,
+      evicted_entries: 0,
+      evicted_bytes: 0,
+    );
+    (cache, st)
+  } else {
+    frame = encode_zedi(summary);
+    key_hex = key.to_hex;
+    (next_idx, ev_keys, ev_bytes) = zedi_lru_insert_and_evict(cache.index, key_hex, frame.len);
+    with_frame = if cache.config.max_entries <= 0 || frame.len > cache.config.max_bytes {
+      cache.frames
+    } else { cache.frames.set(key_hex, frame) };
+    pruned = loop i {
+      initial .m = with_frame;
+      while i < ev_keys.len;
+      ev_k = get_str(ev_keys, i, "");
+      m' = if ev_k == key_hex { m } else { m.remove(ev_k) };
+    }.m;
+    st = ZediCacheStats(
+      entry_count: next_idx.slots.len,
+      total_bytes: next_idx.total_bytes,
+      evicted_entries: ev_keys.len,
+      evicted_bytes: ev_bytes,
+    );
+    (cache with { index = next_idx, frames = pruned }, st)
+  }
+}
+
+/// Result of an incremental `.zedi` interface-hash cutoff rebuild pass.
+///
+/// ## Fields
+/// - [recompiled_units]: Units whose implementation was recompiled.
+/// - [cutoff_units]: Units whose `interface_hash` was unchanged, halting propagation.
+/// - [invalidated_dependents]: Transitive downstream dependents invalidated by signature changes.
+struct ZediRebuildPlan {
+  recompiled_units: [Utf8String],
+  cutoff_units: [Utf8String],
+  invalidated_dependents: [Utf8String],
+}
+
+/// Workspace-level `.zedi` interface-hash cutoff tracker.
+///
+/// ## Fields
+/// - [summaries]: Live unit summaries keyed by unit path.
+/// - [dependents]: Reverse dependency map (`dep_unit -> [dependent_units]`).
+struct ZediWorkspaceCutoff {
+  summaries: Map(Utf8String, ZediSummary),
+  dependents: Map(Utf8String, [Utf8String]),
+}
+
+/// Creates an empty [ZediWorkspaceCutoff] tracker.
+///
+/// ## Returns
+/// Empty cutoff tracker.
+zedi_cutoff_new() -> ZediWorkspaceCutoff = ZediWorkspaceCutoff(summaries: Map(), dependents: Map());
+
+/// Registers [summary] and its reverse dependency edges in [ws].
+///
+/// ## Params
+/// - [ws]: Workspace cutoff tracker.
+/// - [summary]: Compiled unit summary.
+///
+/// ## Returns
+/// Updated [ZediWorkspaceCutoff].
+zedi_cutoff_register_unit(ws: ZediWorkspaceCutoff, summary: ZediSummary) -> ZediWorkspaceCutoff {
+  next_deps = loop i {
+    initial .m = ws.dependents;
+    while i < summary.deps.len;
+    m' = match summary.deps[i] {
+      #outOfBounds -> m,
+      dep -> {
+        cur: [Utf8String] = m.get(dep.unit) else #notFound -> [];
+        m.set(dep.unit, sort_dedup_strs(cur.push(summary.unit_path)))
+      },
+    };
+  }.m;
+  ws with { summaries = ws.summaries.set(summary.unit_path, summary), dependents = next_deps }
+}
+
+/// Applies [edits] and computes the minimal incremental rebuild cone.
+///
+/// ## Params
+/// - [ws]: Workspace cutoff tracker.
+/// - [edits]: Updated unit inputs.
+///
+/// ## Returns
+/// `(updated_tracker, rebuild_plan)`.
+zedi_cutoff_apply_edits(ws: ZediWorkspaceCutoff, edits: [ZediUnitInput]) -> (
+  ZediWorkspaceCutoff,
+  ZediRebuildPlan,
+) {
+  st = loop i {
+    initial .sums = ws.summaries;
+    initial .recomp: [Utf8String] = [];
+    initial .cut: [Utf8String] = [];
+    initial .front: [Utf8String] = [];
+    initial .vis: Set(Utf8String) = Set();
+    while i < edits.len;
+    match edits[i] {
+      #outOfBounds -> {
+        break;
+      },
+      inp -> {
+        nxt = build_zedi_summary(inp);
+        same = match sums.get(inp.unit_path) {
+          #notFound -> false,
+          prev -> interface_cutoff_unchanged(prev, nxt),
+        };
+        sums' = sums.set(inp.unit_path, nxt);
+        recomp' = recomp.push(inp.unit_path);
+        vis2 = vis.insert(inp.unit_path);
+        cut' = if same { cut.push(inp.unit_path) } else { cut };
+        revs: [Utf8String] = if same { [] } else { ws.dependents.get(inp.unit_path) else #notFound -> [] };
+        enq = loop j {
+          initial .f = front;
+          initial .v = vis2;
+          while j < revs.len;
+          u = get_str(revs, j, "");
+          if !v.contains(u) {
+            f' = f.push(u);
+            v' = v.insert(u);
+          };
+        };
+        front' = enq.f;
+        vis' = enq.v;
+      },
+    };
+  };
+  inv = propagate_dependents(ws.dependents, st.front, st.vis);
+  plan = ZediRebuildPlan(
+    recompiled_units: st.recomp,
+    cutoff_units: st.cut,
+    invalidated_dependents: sort_dedup_strs(inv),
+  );
+  (ws with { summaries = st.sums }, plan)
+}
+
+/// Breadth-first transitive dependent propagation from [frontier].
+local propagate_dependents(
+  dependents: Map(Utf8String, [Utf8String]),
+  frontier: [Utf8String],
+  visited: Set(Utf8String),
+) -> [Utf8String] = loop {
+  initial .q = frontier;
+  initial .idx = 0;
+  initial .vis = visited;
+  initial .out: [Utf8String] = [];
+  while idx < q.len;
+  u = get_str(q, idx, "");
+  out' = out.push(u);
+  revs: [Utf8String] = dependents.get(u) else #notFound -> [];
+  enq = loop j {
+    initial .qq = q;
+    initial .vv = vis;
+    while j < revs.len;
+    d = get_str(revs, j, "");
+    if !vv.contains(d) {
+      qq' = qq.push(d);
+      vv' = vv.insert(d);
+    };
+  };
+  q' = enq.qq;
+  vis' = enq.vv;
+  idx' = idx + 1;
+}.out;

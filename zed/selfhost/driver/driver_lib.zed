@@ -6,6 +6,16 @@
 //!
 //! Mirrors: crates/zed-driver/src/lib.rs
 
+import driver.zedi_cache.{
+  ZediCacheConfig,
+  ZediDiskCache,
+  ZediWorkspaceCutoff,
+  zedi_cutoff_new,
+  zedi_disk_cache_open,
+};
+
+import driver.zedi_codec.{ZediSummary, ZediUnitInput, build_zedi_summary};
+
 import diag.model.{DiagDoc};
 
 import driver.diag_bridge.{syntax_errors_to_docs};
@@ -190,3 +200,12 @@ driver_rt_err(msg: Utf8String) -> DriverError = rt_err(msg);
 
 /// Builds an I/O `DriverError` via the root facade.
 driver_io_err(msg: Utf8String) -> DriverError = io_err(msg);
+
+/// Builds a deterministic `.zedi` interface summary via the root driver facade.
+driver_build_zedi_summary(input: ZediUnitInput) -> ZediSummary = build_zedi_summary(input);
+
+/// Opens an empty bounded-LRU `.zedi` cache model via the root driver facade.
+driver_open_zedi_cache(config: ZediCacheConfig) -> ZediDiskCache = zedi_disk_cache_open(config);
+
+/// Creates a workspace `.zedi` interface-hash cutoff tracker via the root driver facade.
+driver_new_zedi_cutoff() -> ZediWorkspaceCutoff = zedi_cutoff_new();

@@ -1,0 +1,159 @@
+//! Pure-Zed unit & 4-way parity tests for `.zedi` interface-hash cutoff & bounded-LRU cache mirrors.
+
+import driver.zedi_cache.{
+  ZediCacheConfig,
+  compute_zedi_cache_key,
+  resolve_cache_root_from_pairs,
+  zedi_cache_config_with_root,
+  zedi_cutoff_apply_edits,
+  zedi_cutoff_new,
+  zedi_cutoff_register_unit,
+  zedi_disk_cache_get,
+  zedi_disk_cache_open,
+  zedi_disk_cache_put,
+  zedi_lru_contains,
+};
+
+import driver.zedi_codec.{
+  ZEDI_ABI_TAG,
+  ZediDepDigest,
+  ZediExportItem,
+  ZediUnitInput,
+  alpha_normalize_signature,
+  build_zedi_summary,
+  decode_zedi,
+  deps_match_interfaces,
+  encode_zedi,
+  interface_cutoff_unchanged,
+};
+
+import hash.digest.{digest_eq, digest_zero};
+
+/// Sample `S0` payload bytes.
+local SAMPLE_PAYLOAD = [1, 2, 3, 4];
+
+/// Builds a sample [ZediUnitInput].
+local mk_input(
+  unit_path: Utf8String,
+  sig: Utf8String,
+  body: Utf8String,
+  deps: [ZediDepDigest],
+) -> ZediUnitInput = ZediUnitInput(
+  unit_path:,
+  abi_tag: ZEDI_ABI_TAG,
+  exports: [ZediExportItem(name: "run", signature: sig, effects: ["io"], caps: ["fs"])],
+  private_body: body,
+  deps:,
+  s0_payload: SAMPLE_PAYLOAD,
+);
+
+/// Verifies alpha-normalized signature invariance and private-body interface cutoff.
+test_alpha_normalize_and_private_body_cutoff() -> bool {
+  s1 = alpha_normalize_signature("(lhs: int, rhs: int) -> int");
+  s2 = alpha_normalize_signature("( a : int , b : int ) -> int");
+  u1 = build_zedi_summary(mk_input("app.leaf", "(x: int) -> int", "x + 1", []));
+  u2 = build_zedi_summary(mk_input("app.leaf", "(y: int) -> int", "y * 2 + 1", []));
+  s1 == s2 && interface_cutoff_unchanged(u1, u2) && !digest_eq(u1.body_hash, u2.body_hash)
+}
+
+/// Verifies binary `.zedi` round-trip and fail-closed corruption rejection.
+test_zedi_encode_decode_and_fail_closed() -> bool {
+  sum = build_zedi_summary(mk_input("app.core", "(n: int) -> int", "n + 1", []));
+  frame = encode_zedi(sum);
+  ok_rt = match decode_zedi(frame) {
+    #ok(dec) -> dec.unit_path == "app.core"
+      && digest_eq(dec.interface_hash, sum.interface_hash)
+      && digest_eq(dec.body_hash, sum.body_hash)
+      && dec.s0_payload.len == SAMPLE_PAYLOAD.len,
+    _ -> false,
+  };
+  bad_magic = match decode_zedi([0, 0, 0, 0, 1, 0, 0, 0] ++ frame) { #badMagic -> true, _ -> false };
+  bad_trunc = match decode_zedi([90, 69, 68, 73]) { #truncated -> true, _ -> false };
+  tampered = loop i {
+    initial .out: [int] = [];
+    while i < frame.len;
+    b = frame[i] else #outOfBounds -> 0;
+    out' = out.push(if i == frame.len - 1 { bitXor(b, 1) } else { b });
+  }.out;
+  bad_tag = match decode_zedi(tampered) { #digestMismatch -> true, _ -> false };
+  live = Map().set("app.core", sum.interface_hash);
+  dep_sum = build_zedi_summary(
+    mk_input(
+      "app.mid",
+      "(n: int) -> int",
+      "n",
+      [ZediDepDigest(unit: "app.core", interface_hash: sum.interface_hash)],
+    ),
+  );
+  ok_rt && bad_magic && bad_trunc && bad_tag && deps_match_interfaces(dep_sum, live)
+}
+
+/// Verifies deterministic bounded-LRU eviction and `--no-cache` bypass.
+test_zedi_lru_eviction_and_no_cache_bypass() -> bool {
+  ok_roots = resolve_cache_root_from_pairs("/tmp/z", "/tmp/x", "/tmp") == "/tmp/z"
+    && resolve_cache_root_from_pairs(#none, "/tmp/x", "/tmp") == "/tmp/x/zed"
+    && resolve_cache_root_from_pairs(#none, #none, "/tmp") == "/tmp/zed-cache";
+  s1 = build_zedi_summary(mk_input("u.one", "(a: int) -> int", "1", []));
+  s2 = build_zedi_summary(mk_input("u.two", "(a: int) -> int", "2", []));
+  s3 = build_zedi_summary(mk_input("u.three", "(a: int) -> int", "3", []));
+  k1 = compute_zedi_cache_key("u.one", ZEDI_ABI_TAG, digest_zero(), []);
+  k2 = compute_zedi_cache_key("u.two", ZEDI_ABI_TAG, s1.body_hash, []);
+  k3 = compute_zedi_cache_key("u.three", ZEDI_ABI_TAG, s2.body_hash, []);
+  cfg = ZediCacheConfig(root: "/tmp/zed-test", max_bytes: 1000000, max_entries: 2, no_cache: false);
+  c0 = zedi_disk_cache_open(cfg);
+  (c1, _) = zedi_disk_cache_put(c0, k1, s1);
+  (c2, _) = zedi_disk_cache_put(c1, k2, s2);
+  (c3, hit1) = zedi_disk_cache_get(c2, k1);
+  (c4, st3) = zedi_disk_cache_put(c3, k3, s3);
+  ok_lru = match hit1 { #hit(_) -> true, _ -> false }
+    && st3.entry_count == 2
+    && st3.evicted_entries == 1
+    && zedi_lru_contains(c4.index, k1.to_hex)
+    && !zedi_lru_contains(c4.index, k2.to_hex)
+    && zedi_lru_contains(c4.index, k3.to_hex);
+  nc0 = zedi_disk_cache_open(zedi_cache_config_with_root("/tmp/zed-nc", true));
+  (nc1, st_nc) = zedi_disk_cache_put(nc0, k1, s1);
+  (_, res_nc) = zedi_disk_cache_get(nc1, k1);
+  ok_nc = st_nc.entry_count == 0 && match res_nc { #miss(#bypassed) -> true, _ -> false };
+  ok_roots && ok_lru && ok_nc
+}
+
+/// Verifies workspace interface-hash cutoff vs transitive invalidation.
+test_zedi_workspace_cutoff() -> bool {
+  leaf = build_zedi_summary(mk_input("w.leaf", "(x: int) -> int", "x + 1", []));
+  mid = build_zedi_summary(
+    mk_input(
+      "w.mid",
+      "(x: int) -> int",
+      "x + 2",
+      [ZediDepDigest(unit: "w.leaf", interface_hash: leaf.interface_hash)],
+    ),
+  );
+  top = build_zedi_summary(
+    mk_input(
+      "w.top",
+      "(x: int) -> int",
+      "x + 3",
+      [ZediDepDigest(unit: "w.mid", interface_hash: mid.interface_hash)],
+    ),
+  );
+  ws0 = zedi_cutoff_register_unit(
+    zedi_cutoff_register_unit(zedi_cutoff_register_unit(zedi_cutoff_new(), leaf), mid),
+    top,
+  );
+  (ws1, p_priv) = zedi_cutoff_apply_edits(ws0, [mk_input("w.leaf", "(z: int) -> int", "z * 10", [])]);
+  (_, p_pub) = zedi_cutoff_apply_edits(ws1, [mk_input("w.leaf", "(z: int) -> bool", "z > 0", [])]);
+  p_priv.cutoff_units.len == 1
+    && p_priv.invalidated_dependents.len == 0
+    && p_pub.cutoff_units.len == 0
+    && p_pub.invalidated_dependents.len == 2
+}
+
+/// Entrypoint returning `42` when all `.zedi` codec/cache parity tests pass.
+main() -> int {
+  ok = test_alpha_normalize_and_private_body_cutoff()
+    && test_zedi_encode_decode_and_fail_closed()
+    && test_zedi_lru_eviction_and_no_cache_bypass()
+    && test_zedi_workspace_cutoff();
+  if ok { 42 } else { 1 }
+}
