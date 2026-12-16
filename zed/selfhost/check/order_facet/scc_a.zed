@@ -48,6 +48,9 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Explicit work item for live body graph scanning with undo-logged port scope rollback.
 ///
 /// ## Variants
@@ -199,7 +202,7 @@ scan_live_stmt_push_caps(
         && tgt.path.len == 1
         && match interner_resolve(b.interner, tgt.path[0] else #outOfBounds -> SymId(raw: 0)) {
           #none -> false,
-          nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39,
+          nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == ASCII_PRIME,
         };
       if is_primed { (nb, caps) } else {
         target_is_nb = no_port

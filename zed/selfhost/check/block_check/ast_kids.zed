@@ -1,7 +1,7 @@
 //! Shared non-block expression child pushers and declaration unwrapping helpers for `block_check`
 //! (`design/03-02 §2.1`).
 //!
-//! Mirrors: crates/zed-check/src/block_check/prepass.rs, crates/zed-check/src/block_check/post.rs
+//! Mirrors: crates/zed-check/src/block_check/prepass.rs Mirrors: crates/zed-check/src/block_check/post.rs
 
 import syntax.ast.{AstArena, arena_decl, arena_stmt};
 

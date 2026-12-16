@@ -1,9 +1,9 @@
 //! Strictly `O(|AST| + V + E)` reverse-dependency worklist fixed-point solver for Phase-1
 //! sink/callable/parameter value flows, summary seeding/joining, and sanitizer usage accounting.
 //!
-//! Mirrors: crates/zed-check/src/taint/flow_worklist.rs, crates/zed-check/src/taint/flow_dedup.rs
-//!
-//! Mirrors: crates/zed-check/src/taint/flow_pure_types.rs, crates/zed-check/src/taint/flow_relevance.rs
+//! Mirrors: crates/zed-check/src/taint/flow_worklist.rs Mirrors: crates/zed-check/src/taint/flow_dedup.rs
+//! Mirrors: crates/zed-check/src/taint/flow_pure_types.rs Mirrors:
+//! crates/zed-check/src/taint/flow_relevance.rs
 
 import check.shared_s1.effects.{is_builtin_or_unresolved_callee};
 

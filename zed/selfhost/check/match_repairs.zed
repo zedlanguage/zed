@@ -15,6 +15,12 @@ import syntax.ast.ids.{PatId};
 
 import types.arena_node.{TypeArena, TypeId, arena_get};
 
+/// ASCII byte for comma (`,`).
+local ASCII_COMMA = 44;
+
+/// ASCII byte for right brace (`}`).
+local ASCII_RBRACE = 125;
+
 /// Extracts raw UTF-8 slice `[span.start..span.end]` from [src], or `#none` if out of bounds.
 local slice_src(src: Utf8String, span: Span) -> Utf8String | #none {
   lo = span.start.raw;
@@ -72,7 +78,7 @@ local match_closing_insert_span(source: Utf8String | #none, match_span: Span) ->
         initial i = sl.byte_len - 1;
         initial .found = -1;
         while i >= 0 && found < 0;
-        if (sl.byte_at(i) else #outOfBounds -> 0) == 125 {
+        if (sl.byte_at(i) else #outOfBounds -> 0) == ASCII_RBRACE {
           found' = i;
         };
         i' = i - 1;
@@ -110,7 +116,7 @@ local arm_insert_prefix(
                 ch' = b;
               };
             }.ch;
-            if first_non_ws == 44 then " " else ", "
+            if first_non_ws == ASCII_COMMA then " " else ", "
           },
         }
       },
@@ -133,7 +139,7 @@ local expand_arm_delete_span(source: Utf8String | #none, arm_span: Span) -> Span
         done' = true;
       };
     }.cur;
-    final_end = if end_idx < src.byte_len && (src.byte_at(end_idx) else #outOfBounds -> 0) == 44 {
+    final_end = if end_idx < src.byte_len && (src.byte_at(end_idx) else #outOfBounds -> 0) == ASCII_COMMA {
       end_idx + 1
     } else { arm_span.end.raw };
     span_new(arm_span.file, arm_span.start, BytePos(raw: final_end))

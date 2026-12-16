@@ -59,14 +59,20 @@ import check.s4_core.util.{
   unescape_string_lit,
 };
 
+/// Reserved raw symbol ID for synthetic kernel `this` bindings (`0x7FFF_FFFF`).
+local KERNEL_THIS_SYM_RAW = 0x7FFF_FFFF;
+
+/// High tag bit distinguishing synthetic `DefId` kernel symbols (`0x8000_0000`).
+local DEF_SYM_TAG_BIT = 0x8000_0000;
+
 /// Synthetic kernel symbol representing method receiver `this` (`0x7FFF_FFFF`).
-kernel_this_sym() -> SymId = SymId(raw: 2147483647);
+kernel_this_sym() -> SymId = SymId(raw: KERNEL_THIS_SYM_RAW);
 
 /// Computes the deterministic unique synthetic kernel variable symbol for definition [def_id]
 /// (`0x8000_0000 | def_id.raw`).
 ///
 /// Mirrors `crates/zed-check/src/elab/kernel_bridge.rs::def_sym`.
-def_sym(def_id: DefId) -> SymId = SymId(raw: bitOr(2147483648, def_id.raw));
+def_sym(def_id: DefId) -> SymId = SymId(raw: bitOr(DEF_SYM_TAG_BIT, def_id.raw));
 
 /// Metadata for one top-level function/method lowered by `KernelLowerer`.
 struct KFuncInfo { name: SymId, params: [Param], is_method: bool, body: ExprId, span: Span }

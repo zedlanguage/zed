@@ -27,6 +27,9 @@ import types.quant.scale.{QuantScale, ScaleCarrier, ZeroPointMode, scale_carrier
 
 import types.quant.spec.{QuantRounding, StochasticSeed};
 
+/// Maximum unsigned 32-bit integer value (`4294967295`).
+local U32_MAX = 4294967295;
+
 /// Parses a non-negative `u32` literal expression.
 ///
 /// ## Params
@@ -45,7 +48,7 @@ local parse_expr_u32(ast: AstArena, interner: StringInterner, eid: ExprId, span:
       #none -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
       iv -> match int_as_small(iv) {
         #none -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
-        v -> if v >= 0 && v <= 4294967295 { #ok(v) } else {
+        v -> if v >= 0 && v <= U32_MAX { #ok(v) } else {
           #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal"))
         },
       },

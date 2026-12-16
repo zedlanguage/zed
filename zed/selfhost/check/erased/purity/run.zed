@@ -18,13 +18,16 @@ import syntax.ast.decl.{PushTarget};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Returns `true` iff [target] is a primed loop-state push (`x' <- v;`), not an external port push.
 is_primed_loop_push(target: PushTarget, interner: StringInterner) -> bool {
   if target.port is not #none || target.path.len != 1 { false } else {
     s = target.path[0] else #outOfBounds -> SymId(raw: 0);
     nm = erased_sym_str(interner, s);
     n = nm.byte_len;
-    n > 0 && (nm.byte_at(n - 1) else #outOfBounds -> 0) == 39
+    n > 0 && (nm.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_PRIME
   }
 }
 

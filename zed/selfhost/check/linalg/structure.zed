@@ -4,6 +4,9 @@
 //!
 //! Mirrors: crates/zed-check/src/linalg/structure.rs
 
+/// Maximum unsigned 16-bit integer value (`65535`).
+local U16_MAX = 65535;
+
 /// Permanent diagnostic code for linear-algebra rank, shape, or squareness mismatches (`§8.4`).
 e_linalg_shape_mismatch() -> Utf8String = "E_LINALG_SHAPE_MISMATCH";
 
@@ -128,8 +131,8 @@ structured_kind_requires_square(kind: StructuredMatrixKind) -> bool = match kind
 /// - [b]: Second bandwidth.
 ///
 /// ## Returns
-/// `min(65535, a + b)`.
-local sat_add_u16(a: int, b: int) -> int = min(65535, a + b);
+/// `min(U16_MAX, a + b)`.
+local sat_add_u16(a: int, b: int) -> int = min(U16_MAX, a + b);
 
 /// $O(1)$ zero-allocation triangular closure helper for matrix multiplication `A * B`.
 ///

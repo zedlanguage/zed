@@ -44,6 +44,15 @@ import types.arena_ops_inter.{arena_record};
 
 import types.atoms.{extract_atoms, without_atoms};
 
+/// ASCII byte for lowercase `'f'`.
+local ASCII_LOWER_F = 102;
+
+/// ASCII byte for digit `'3'`.
+local ASCII_DIGIT_3 = 51;
+
+/// ASCII byte for digit `'2'`.
+local ASCII_DIGIT_2 = 50;
+
 /// Collection/string operation tag recorded for corpus-driven fields, methods, and read facets.
 ///
 /// ## Variants
@@ -191,9 +200,9 @@ local type PeekFoldlStep = #visit(ExprId) | #packTuple(int) | #packRecord([SymId
 local ends_with_f32(s: Utf8String) -> bool {
   n = s.byte_len;
   n >= 3
-    && (s.byte_at(n - 3) else #outOfBounds -> 0) == 102
-    && (s.byte_at(n - 2) else #outOfBounds -> 0) == 51
-    && (s.byte_at(n - 1) else #outOfBounds -> 0) == 50
+    && (s.byte_at(n - 3) else #outOfBounds -> 0) == ASCII_LOWER_F
+    && (s.byte_at(n - 2) else #outOfBounds -> 0) == ASCII_DIGIT_3
+    && (s.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_DIGIT_2
 }
 
 /// Pushes reverse-order `#visit` tasks onto [work] for expression list [xs].

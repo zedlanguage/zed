@@ -56,6 +56,12 @@ import domains.units_affine.types.{cval_from_f32_bits, cval_from_f64_bits, Numer
 
 import span.types.{Span};
 
+/// IEEE 754 `f64` sign-bit mask (`0x8000_0000_0000_0000`).
+local F64_SIGN_BIT = 0x8000_0000_0000_0000;
+
+/// IEEE 754 `f32` sign-bit mask (`0x8000_0000`).
+local F32_SIGN_BIT = 0x8000_0000;
+
 /// Unary operations checked by [check_unary_op].
 ///
 /// ## Variants
@@ -134,8 +140,8 @@ local check_unitless_unary(env: UnitCheckEnv, op: UnaryUnitOp, arg: QuantityType
   #neg -> match arg.const_val {
     #int(n) -> #ok(qty_unitless_const(#int(0 - n))),
     #rat(r) -> #ok(qty_unitless_const(#rat(rat_neg(r)))),
-    #f64(f) -> #ok(qty_unitless_const(cval_from_f64_bits(bitXor(f.bits, 9223372036854775808)))),
-    #f32(f) -> #ok(qty_unitless_const(cval_from_f32_bits(bitXor(f.bits, 2147483648)))),
+    #f64(f) -> #ok(qty_unitless_const(cval_from_f64_bits(bitXor(f.bits, F64_SIGN_BIT)))),
+    #f32(f) -> #ok(qty_unitless_const(cval_from_f32_bits(bitXor(f.bits, F32_SIGN_BIT)))),
     _ -> #ok(qty_unitless(arg.numeric)),
   },
   #invTrig -> #ok(qty_strict(arg.numeric, unit_axis(env.prelude.radian, #none), #derived)),

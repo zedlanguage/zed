@@ -52,6 +52,9 @@ import types.float_domain.{float_domain_kind, float_kind_eq};
 
 import types.subtype.{is_subtype};
 
+/// Maximum exponent evaluated by constant integer exponentiation.
+local MAX_CONST_POW_EXP = 256;
+
 /// Binary operator inputs packed to keep operator transfer signatures compact.
 struct BinOpInput { expr_id: ExprId, op: BinOp, lhs_ty: TypeId, rhs_ty: TypeId, rhs_span: Span, span: Span }
 
@@ -283,7 +286,7 @@ local synth_int_arith(env: TypeEnv, it: StringInterner, input: BinOpInput, lhs: 
             r = synth_int_pow_arena(e0.arena, dl.interval, nn_dr);
             (e0 with { arena = r.arena }, r.id)
           },
-          ev -> if ev >= 0 && ev <= 256 {
+          ev -> if ev >= 0 && ev <= MAX_CONST_POW_EXP {
             r = arena_int_domain(e0.arena, idom_pow(dl, ev));
             (e0 with { arena = r.arena }, r.id)
           } else {

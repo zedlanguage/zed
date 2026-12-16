@@ -1,7 +1,7 @@
 //! Boundary data models consumed by elaboration for `with`-update trees, unit conversion rewrites, and linear
 //! `mustConsume` resource facets.
 //!
-//! Mirrors: crates/zed-check/src/record_ctor.rs, crates/zed-check/src/unit_rewrite.rs,
+//! Mirrors: crates/zed-check/src/record_ctor.rs Mirrors: crates/zed-check/src/unit_rewrite.rs Mirrors:
 //! crates/zed-check/src/ports_consume.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};

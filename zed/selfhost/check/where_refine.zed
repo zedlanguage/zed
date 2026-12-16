@@ -64,6 +64,9 @@ import syntax.ast.ids.{ExprId};
 
 import types.arena.{ty_arena_new};
 
+/// Maximum interval count retained when meeting integer domains.
+local IDOM_MEET_MAX_INTERVALS = 256;
+
 /// Checked opaque `where` clause attached to a surface refined type.
 struct WhereClauseCheck { binder: SymId | #none, pred_expr: ExprId, refined: RefinedType, span: Span }
 
@@ -99,7 +102,7 @@ meet_opt_dom(dst: IntDomain | #none, src: IntDomain | #none) -> (bool, IntDomain
   #none -> (true, dst),
   rhs -> match dst {
     #none -> (true, rhs),
-    lhs -> match idom_meet(lhs, rhs, 256) {
+    lhs -> match idom_meet(lhs, rhs, IDOM_MEET_MAX_INTERVALS) {
       #some(tight) -> (true, tight),
       #none -> (false, lhs),
       #refusal(_) -> (true, lhs),

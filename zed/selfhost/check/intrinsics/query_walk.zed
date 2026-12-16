@@ -30,6 +30,12 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 import zir.intrinsics.{IntrinsicId, intrinsic_canonical_name, intrinsic_from_canonical};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII byte for backslash (`\`).
+local ASCII_BACKSLASH = 92;
+
 /// Diagnostic code: user module outside trusted prelude/`libzed` wrote `@intrinsic(...)`.
 e_intrinsic_restricted() -> Utf8String = "E_INTRINSIC_RESTRICTED";
 
@@ -43,12 +49,12 @@ e_target_query_requires_equivalent() -> Utf8String = "E_TARGET_QUERY_REQUIRES_EQ
 unquote_string_lit(raw: Utf8String) -> Utf8String | #none {
   n = raw.byte_len;
   if n < 2
-    || (raw.byte_at(0) else #outOfBounds -> 0) != 34
-    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != 34 { #none } else {
+    || (raw.byte_at(0) else #outOfBounds -> 0) != ASCII_DQUOTE
+    || (raw.byte_at(n - 1) else #outOfBounds -> 0) != ASCII_DQUOTE { #none } else {
     has_bs = loop i {
       initial .found = false;
       while i + 1 < n && !found;
-      if i > 0 && (raw.byte_at(i) else #outOfBounds -> 0) == 92 {
+      if i > 0 && (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_BACKSLASH {
         found' = true;
       };
     }.found;

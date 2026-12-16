@@ -43,6 +43,9 @@ import syntax.ast.decl_annot.{BindTarget};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Attaches [child] flow summary under [prefix] in [dst].
 ///
 /// ## Params
@@ -336,7 +339,7 @@ local primed_base_sym(interner: StringInterner, sym: SymId | #none) -> SymId | #
   #none -> #none,
   s -> match interner_resolve(interner, s) {
     #none -> #none,
-    raw -> if raw.byte_len > 0 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == 39 {
+    raw -> if raw.byte_len > 0 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == ASCII_PRIME {
       interner_get(interner, raw.slice(0, raw.len - 1))
     } else { #none },
   },

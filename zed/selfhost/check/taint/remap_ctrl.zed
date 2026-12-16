@@ -37,6 +37,9 @@ import syntax.ast.ids.{ExprId, PatId, StmtId};
 
 import syntax.ast.remap.{RemapBinder, RemapClause, RemapOutLevel};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Explicit work item for iterative bottom-up expression evaluation.
 ///
 /// ## Variants
@@ -180,7 +183,7 @@ path_has_prime(b: TaintBuilder, path: [SymId]) -> bool = loop i {
   s = path[i] else #outOfBounds -> SymId(raw: 0);
   h' = match interner_resolve(b.interner, s) {
     #none -> false,
-    nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39,
+    nm -> nm.byte_len > 0 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == ASCII_PRIME,
   };
 }.h;
 

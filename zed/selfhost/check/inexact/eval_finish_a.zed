@@ -43,6 +43,9 @@ import syntax.ast.ids.{ExprId};
 
 import types.arena_node.{TypeId};
 
+/// Maximum parameter bit index tracked in inexact-flow bitmasks.
+local MAX_PARAM_BIT_INDEX = 58;
+
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
@@ -100,7 +103,10 @@ local build_param_val_inner(
   };
   t1 = emit_invalid_bounds(ctx, table, parsed.invalid_bounds);
   pname = match interner_resolve(ctx.interner, p.name) { #none -> "param", s -> s };
-  pmask = match slot { #none -> 0, s -> if s >= 58 then shl(1, 58) else if s >= 0 then shl(1, s) else 0 };
+  pmask = match slot {
+    #none -> 0,
+    s -> if s >= MAX_PARAM_BIT_INDEX then shl(1, MAX_PARAM_BIT_INDEX) else if s >= 0 then shl(1, s) else 0,
+  };
   if is_quant {
     (origs, oid) = origin_arena_push_site(t1.origins, #quantizedOp, p.span, #quantized, pname, #none);
     (

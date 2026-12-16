@@ -23,6 +23,18 @@ import span.types.{BytePos, Span, span_new};
 
 import syntax.ast.ids.{ExprId};
 
+/// ASCII byte for left parenthesis (`(`).
+local ASCII_LPAREN = 40;
+
+/// ASCII byte for comma (`,`).
+local ASCII_COMMA = 44;
+
+/// ASCII byte for colon (`:`).
+local ASCII_COLON = 58;
+
+/// ASCII byte for equals sign (`=`).
+local ASCII_EQ = 61;
+
 /// Record-destructuring field metadata copied from `RecDestructField` for repair generation.
 ///
 /// ## Fields
@@ -100,7 +112,7 @@ local locate_record_field_binder(src: Utf8String, field: RecordFieldMeta, name: 
       colon = loop i {
         initial .h = -1;
         while h < 0 && i < text.byte_len;
-        if (text.byte_at(i) else #outOfBounds -> 0) == 58 {
+        if (text.byte_at(i) else #outOfBounds -> 0) == ASCII_COLON {
           h' = i;
         };
       }.h;
@@ -133,7 +145,7 @@ local locate_nth_target(
       skip_ws(text, p0 + 7)
     } else if strip_initial { -1 } else { p0 };
     if p1 < 0 { #none } else {
-      p2 = if strip_parens && (text.byte_at(p1) else #outOfBounds -> 0) == 40 then p1 + 1 else p1;
+      p2 = if strip_parens && (text.byte_at(p1) else #outOfBounds -> 0) == ASCII_LPAREN then p1 + 1 else p1;
       loop {
         initial pos = p2;
         initial cur_idx = 0;
@@ -152,11 +164,11 @@ local locate_nth_target(
           nxt = loop {
             initial .r = q;
             while r < text.byte_len
-              && (text.byte_at(r) else #outOfBounds -> 0) != 44
-              && (text.byte_at(r) else #outOfBounds -> 0) != 61;
+              && (text.byte_at(r) else #outOfBounds -> 0) != ASCII_COMMA
+              && (text.byte_at(r) else #outOfBounds -> 0) != ASCII_EQ;
             r' = r + 1;
           }.r;
-          if (text.byte_at(nxt) else #outOfBounds -> 0) == 44 {
+          if (text.byte_at(nxt) else #outOfBounds -> 0) == ASCII_COMMA {
             pos' = nxt + 1;
             cur_idx' = cur_idx + 1;
           } else {

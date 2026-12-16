@@ -37,6 +37,9 @@ import syntax.ast.expr_ops.{CallArg, Param};
 
 import syntax.ast.ids.{ExprId};
 
+/// Iteration cap when resolving expression shapes.
+local MAX_EXPR_SHAPE_STEPS = 4096;
+
 /// Records higher-order parameter shapes, return shape, and full callable `ArrowNameShape` for [def_id].
 ///
 /// ## Params
@@ -237,7 +240,7 @@ resolve_expr_shape(env: TypeEnv, inputs: CheckInputs, expr_id: ExprId) -> ArrowN
     initial .base: ArrowNameShape = #none;
     initial steps = 0;
     initial done = false;
-    while !done && steps < 4096;
+    while !done && steps < MAX_EXPR_SHAPE_STEPS;
     steps' = steps + 1;
     cached = env.arrow_shapes.expr_shapes.get(cur) else #notFound -> #none;
     if !arrow_shape_is_none(cached) {

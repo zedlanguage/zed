@@ -34,6 +34,12 @@ import syntax.ast.decl_item.{StructField};
 
 import syntax.ast.ty_pat.{TypeFacet};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
+/// Maximum unsigned 32-bit integer value (`4294967295`).
+local U32_MAX = 4294967295;
+
 /// Verified `@foreign struct` summary extracted from a parsed Zed unit.
 struct VerifiedAstFfiStruct {
   name: SymId,
@@ -168,7 +174,7 @@ parse_field_layout_facets(
               acc' = acc.push(#alignmentMismatch(FfiDetailInfo(span: f.span, detail: det)));
               ok' = false;
             },
-            v -> if is_pow2(v) && v <= 4294967295 {
+            v -> if is_pow2(v) && v <= U32_MAX {
               ea' = v;
             } else {
               det = "`with align(...)` on " ++ ctx ++ " requires a positive power-of-two alignment";
@@ -183,7 +189,7 @@ parse_field_layout_facets(
               acc' = acc.push(#invalidAttr(FfiDetailInfo(span: f.span, detail: det)));
               ok' = false;
             },
-            v -> if v <= 255 {
+            v -> if v <= U8_MAX {
               bw' = v;
             } else {
               det = "`with bits(...)` on " ++ ctx ++ " requires an integer bit width";

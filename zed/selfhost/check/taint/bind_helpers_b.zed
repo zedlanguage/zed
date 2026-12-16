@@ -56,6 +56,9 @@ import syntax.ast.gen_keys.{BoundaryItem, IndexKey, InitTarget};
 
 import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Collects a top-level or local `Decl::IndexedDef` declaration including key/boundary expressions.
 ///
 /// ## Params
@@ -162,7 +165,7 @@ propagate_primed_sym(
   local_by_name: Map(Utf8String, [DefId]),
 ) -> Map(int, TaintVal) = match interner_resolve(b.interner, sym) {
   #none -> locals,
-  raw -> if raw.byte_len > 0 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == 39 {
+  raw -> if raw.byte_len > 0 && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> 0) == ASCII_PRIME {
     base = raw.slice(0, raw.len - 1);
     defs: [DefId] = local_by_name.get(base) else #notFound -> [];
     loop i {

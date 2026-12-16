@@ -11,6 +11,9 @@ import check.shared_s1.arr.{s1_sort_strs};
 
 import ds.bit_ops.{bs_word_mask, bs_word_not, bs_word_popcount};
 
+/// ASCII byte for hash (`#`).
+local ASCII_HASH = 35;
+
 /// Maximum number of non-`#clean` labels supported in a single [TaintLattice] (`128`).
 ///
 /// ## Returns
@@ -210,7 +213,7 @@ struct TaintLattice {
 /// Canonical label name without leading `#`.
 local strip_hash(raw: Utf8String) -> Utf8String {
   t = raw.trim;
-  if t.byte_len > 0 && (t.byte_at(0) else #outOfBounds -> 0) == 35 { t.slice(1, t.len) } else { t }
+  if t.byte_len > 0 && (t.byte_at(0) else #outOfBounds -> 0) == ASCII_HASH { t.slice(1, t.len) } else { t }
 }
 
 /// Creates the standard prelude taint lattice `#clean < #untrusted`.

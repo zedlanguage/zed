@@ -1,6 +1,6 @@
 //! Core prefix-scan strategy, refusal, method-kind, and plan-table types (`R3-02b2`).
 //!
-//! Mirrors: crates/zed-check/src/scan.rs, crates/zed-check/src/scan/synth.rs,
+//! Mirrors: crates/zed-check/src/scan.rs Mirrors: crates/zed-check/src/scan/synth.rs Mirrors:
 //! crates/zed-check/src/scan/check.rs
 
 import check.s3_core.order_types.{SeqOrderFact};

@@ -35,6 +35,12 @@ import syntax.ast.expr_ops.{BinOp, Param};
 
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
+/// Maximum unsigned 16-bit integer value (`65535`).
+local U16_MAX = 65535;
+
 /// Builds per-parameter integer intervals from written parameter types.
 build_param_intervals(ast: AstArena, params: [Param], it: StringInterner) -> Map(int, Interval) = loop i {
   initial .m: Map(int, Interval) = Map();
@@ -45,8 +51,8 @@ build_param_intervals(ast: AstArena, params: [Param], it: StringInterner) -> Map
     },
     p -> {
       iv = match param_type_name(ast, p, it) {
-        "u8" -> iv_closed(#finite(v: 0), #finite(v: 255)),
-        "u16" -> iv_closed(#finite(v: 0), #finite(v: 65535)),
+        "u8" -> iv_closed(#finite(v: 0), #finite(v: U8_MAX)),
+        "u16" -> iv_closed(#finite(v: 0), #finite(v: U16_MAX)),
         "u32" -> iv_at_least(0),
         "u64" -> iv_at_least(0),
         "u128" -> iv_at_least(0),

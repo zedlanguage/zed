@@ -10,6 +10,15 @@ import hash.digest.{Digest, digest_eq};
 
 import span.types.{Span, span_synthetic};
 
+/// Odd 32-bit hash multiplier for port IDs.
+local HASH_PRIME_PORT = 2246822519;
+
+/// Knuth multiplicative 32-bit hash multiplier for key IDs.
+local HASH_PRIME_KEY = 2654435761;
+
+/// Right-shift width for avalanche bit mixing.
+local HASH_MIX_SHIFT = 16;
+
 /// Three-way algebraic effect classification for external writes (`design/05-09 §2.1`).
 ///
 /// ## Variants
@@ -147,8 +156,8 @@ local flat_key_tab_new(n: int) -> FlatKeyTab {
 
 /// Computes non-negative probe start slot for `(port_id, key_id)` modulo `mask + 1`.
 local flat_key_slot(port_id: int, key_id: int, mask: int) -> int {
-  h = bitXor(port_id * 2246822519, key_id * 2654435761);
-  bitAnd(bitXor(h, shr(h, 16)), mask)
+  h = bitXor(port_id * HASH_PRIME_PORT, key_id * HASH_PRIME_KEY);
+  bitAnd(bitXor(h, shr(h, HASH_MIX_SHIFT)), mask)
 }
 
 /// Probes flat arrays `(ports, keys, vals, mask)` for `(port_id, key_id)`.

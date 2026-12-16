@@ -15,6 +15,9 @@ import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
 
 import types.arena_ops.{ty_union};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Diagnostic code emitted for codec lattice, wire-type, or port-attachment violations.
 E_CODEC_CONTRACT: Utf8String = "E_TYPE_MISMATCH";
 
@@ -100,7 +103,7 @@ codec_count_unit_infer(arena: TypeArena, ty: TypeId) -> CodecCountUnit = if type
     #int(dom) -> match dom.interval {
       #range(lo, hi) -> match lo {
         #finite(lv) -> match hi {
-          #finite(hv) -> if lv == 0 && hv == 255 then #bytes else #items,
+          #finite(hv) -> if lv == 0 && hv == U8_MAX then #bytes else #items,
           _ -> #items,
         },
         _ -> #items,

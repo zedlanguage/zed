@@ -34,6 +34,9 @@ import types.union_project.{project_atom_payload, project_tuple_elem};
 
 import types.union_tracker.{tracker_fast_scalar_carrier, tracker_remaining_type};
 
+/// Full 18-bit carrier bitmask covering all semantic carrier kinds (`0x3_FFFF`).
+local CARRIER_ALL_MASK = 0x3_FFFF;
+
 /// Returns `true` when [root] contains only wildcards, binders, bare atoms, or `or`-chains thereof.
 local is_bare_atom_or_wild(ast: AstArena, root: PatId) -> bool {
   empty_pids: [PatId] = [];
@@ -122,7 +125,7 @@ local check_range_node(
   c = arena_carriers(env.arena, cur_ty).bits;
   if bitAnd(c, carrier_mask(#int).bits) == 0 { env } else {
     allowed = bitOr(carrier_mask(#int).bits, carrier_mask(#atom).bits);
-    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+    if bitAnd(c, bitXor(CARRIER_ALL_MASK, allowed)) != 0 {
       refuse_pat(
         env,
         ast,
@@ -176,7 +179,7 @@ local check_tuple_node(
   c = arena_carriers(env.arena, cur_ty).bits;
   if bitAnd(c, carrier_mask(#tuple).bits) == 0 { (env, work) } else {
     allowed = bitOr(carrier_mask(#tuple).bits, carrier_mask(#atom).bits);
-    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+    if bitAnd(c, bitXor(CARRIER_ALL_MASK, allowed)) != 0 {
       (
         refuse_pat(
           env,
@@ -279,7 +282,7 @@ local check_atom_field_slots(
   c = arena_carriers(env.arena, pay_ty).bits;
   if bitAnd(c, carrier_mask(#tuple).bits) == 0 { (env, work) } else {
     allowed = bitOr(carrier_mask(#tuple).bits, carrier_mask(#atom).bits);
-    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+    if bitAnd(c, bitXor(CARRIER_ALL_MASK, allowed)) != 0 {
       (
         refuse_pat(
           env,

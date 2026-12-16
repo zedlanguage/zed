@@ -1,7 +1,8 @@
 //! Diverging-block and loop/stream-effect reachability queries for `check.block_check` (`design/03-02 §2.1`,
 //! `design/03-05b`).
 //!
-//! Mirrors: crates/zed-check/src/block_check/branches.rs, crates/zed-check/src/block_check/dot_assign.rs
+//! Mirrors: crates/zed-check/src/block_check/branches.rs Mirrors:
+//! crates/zed-check/src/block_check/dot_assign.rs
 
 import check.block_check.ast_kids.{unwrap_decl_id};
 

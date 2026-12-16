@@ -40,6 +40,9 @@ import types.union.tracker_state.{MatchTracker};
 
 import types.union_project.{project_record_field};
 
+/// Full 18-bit carrier bitmask covering all semantic carrier kinds (`0x3_FFFF`).
+local CARRIER_ALL_MASK = 0x3_FFFF;
+
 /// Returns `true` when [pid] is an active (non-wildcard, non-name) sub-pattern.
 is_active_subpat(ast: AstArena, pid: PatId) -> bool = match arena_pat(ast, pid) {
   #wild -> false,
@@ -371,7 +374,7 @@ check_record_node(
   if type_id_eq(rec_ty, e0.arena.never) { (e0, work) } else {
     c = arena_carriers(e0.arena, cur_ty).bits;
     allowed = bitOr(carrier_mask(#struct).bits, carrier_mask(#atom).bits);
-    if bitAnd(c, bitXor(262143, allowed)) != 0 {
+    if bitAnd(c, bitXor(CARRIER_ALL_MASK, allowed)) != 0 {
       (
         refuse_pat(
           e0,

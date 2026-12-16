@@ -35,6 +35,9 @@ import syntax.ast.ty_pat.{ArrowParam};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+/// ASCII byte for forward slash (`/`).
+local ASCII_SLASH = 47;
+
 /// Solves C11 `(size, align)` of a plain (non-`@foreign`) struct for `@export("c")` parameter/return audit.
 local try_solve_plain_c_struct(
   ast: AstArena,
@@ -319,7 +322,7 @@ local is_valid_foreign_library_spec(lib: Utf8String) -> bool {
       b = lib.byte_at(i) else #outOfBounds -> 0;
       if b < 32 || b is int[92, 127] {
         bad' = true;
-      } else if b == 47 {
+      } else if b == ASCII_SLASH {
         slashes' = slashes + 1;
       } else if b == 58 {
         colons' = colons + 1;
@@ -327,18 +330,15 @@ local is_valid_foreign_library_spec(lib: Utf8String) -> bool {
     };
     if sc.bad { false } else if sc.slashes == 0 { sc.colons == 0 } else if (lib.byte_at(0)
       else #outOfBounds -> 0)
-      != 47
-      || (lib.byte_at(n - 1) else #outOfBounds -> 0) == 47 { false } else {
+      != ASCII_SLASH
+      || (lib.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_SLASH { false } else {
       st = loop i {
         initial .seg_start = 1;
         initial .ok = true;
         while i < n && ok;
-        if i >= 1 && (lib.byte_at(i) else #outOfBounds -> 0) == 47 {
-          if is_bad_path_seg(lib, seg_start, i) {
-            ok' = false;
-          } else {
-            seg_start' = i + 1;
-          };
+        if i >= 1 && (lib.byte_at(i) else #outOfBounds -> 0) == ASCII_SLASH {
+          ok' = !is_bad_path_seg(lib, seg_start, i);
+          seg_start' = i + 1;
         };
       };
       st.ok && !is_bad_path_seg(lib, st.seg_start, n)

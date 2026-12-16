@@ -129,8 +129,8 @@ bkn_verify_assignment(
         ok' = false;
       },
       g -> {
-        p = assign[def_to_local.get(g.caller) else #notFound -> 0] else #outOfBounds -> -1;
-        q = assign[def_to_local.get(g.callee) else #notFound -> 0] else #outOfBounds -> -1;
+        p = assign[def_to_local.get(g.caller) else #notFound -> -1] else #outOfBounds -> -1;
+        q = assign[def_to_local.get(g.callee) else #notFound -> -1] else #outOfBounds -> -1;
         if p < 0 || q < 0 {
           ok' = false;
         } else {

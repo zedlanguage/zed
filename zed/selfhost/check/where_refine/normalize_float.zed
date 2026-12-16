@@ -24,6 +24,9 @@ import types.float_domain.{
 
 import types.subtype.{arena_is_subtype};
 
+/// IEEE 754 `f64` bit pattern for `-0.0`.
+local F64_NEG_ZERO_BITS = 0x8000_0000_0000_0000;
+
 /// Applies a positive (`base & target`) or negated (`base \ target`) constraint to [base_ty].
 apply_polarity(arena: TypeArena, base_ty: TypeId, target: TypeId, pol: bool) -> (TypeArena, TypeId) {
   if pol {
@@ -79,7 +82,7 @@ local exact_f64_cmp_domain(op: WhereBinOp, rhs_bits: int) -> FloatDomain | #none
     k_pos_inf = float_kind_pos_inf_key(#f64);
     k = f64_to_key(rhs_bits);
     if k < k_neg_inf || k > k_pos_inf { float_domain_empty(#f64) } else {
-      k_nz = f64_to_key(0x8000_0000_0000_0000);
+      k_nz = f64_to_key(F64_NEG_ZERO_BITS);
       k_pz = f64_to_key(0);
       is_zero = k == k_nz || k == k_pz;
       k_lo = if is_zero then k_nz else k;

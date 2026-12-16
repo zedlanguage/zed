@@ -37,6 +37,9 @@ import types.coll_rules.{is_finite_iterable};
 
 import types.subtype.{arena_is_subtype};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Enforces exact arity [expected] for built-in method [name], pushing `E_ARITY_MISMATCH` on mismatch.
 ///
 /// ## Params
@@ -350,7 +353,7 @@ check_bytes_method(
       (e_s, at, ip) = split_arg(env1, a0.ty);
       (require_int(e_s, interner, name, ip, a0.span), at)
     } else { (env1, []) };
-    br = arena_int_interval(env2.arena, iv_from_i64(0, 255));
+    br = arena_int_interval(env2.arena, iv_from_i64(0, U8_MAX));
     u = ty_union(br.arena, [br.id, env2.out_of_bounds_ty]);
     (env2 with { arena = u.arena, coll_ops = env2.coll_ops.set(call_id, #bytesGet) }, (atoms, u.id))
   },

@@ -35,6 +35,9 @@ import types.arena_ops.{ty_union};
 
 import types.subtype.{arena_is_subtype};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Checks built-in `Utf8String` methods, proving static totality on constant string literals when the index
 /// interval is proved in `0..<len`.
 ///
@@ -68,7 +71,7 @@ check_str_method(
   },
   "byte_at" -> {
     (env1, atoms, total) = check_str_indexed(env0, ast, interner, call_id, name, args, span, false);
-    br = arena_int_interval(env1.arena, iv_from_i64(0, 255));
+    br = arena_int_interval(env1.arena, iv_from_i64(0, U8_MAX));
     (ar2, res) = if total { (br.arena, br.id) } else {
       u = ty_union(br.arena, [br.id, env1.out_of_bounds_ty]);
       (u.arena, u.id)

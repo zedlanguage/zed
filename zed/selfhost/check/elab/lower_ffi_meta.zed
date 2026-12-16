@@ -16,6 +16,9 @@ import syntax.ast.side.{arena_type_facets};
 
 import zir.ffi_meta.{OptUtf8String, ZirFfiPrim};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
 /// Appends annotations [xs] onto [acc] in place (`RC=1` safe).
 local push_annots(acc: [Annot], xs: [Annot]) -> [Annot] = loop i {
   initial .o = acc;
@@ -64,8 +67,8 @@ find_annot(annots: [Annot], interner: StringInterner, want: Utf8String) -> Annot
 local strip_quotes(s: Utf8String) -> Utf8String {
   n = s.byte_len;
   if n >= 2
-    && (s.byte_at(0) else #outOfBounds -> 0) == 34
-    && (s.byte_at(n - 1) else #outOfBounds -> 0) == 34 {
+    && (s.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+    && (s.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_DQUOTE {
     str_from_bytes(s.bytes().slice(1, n - 1)) else #badEncoding -> s
   } else { s }
 }

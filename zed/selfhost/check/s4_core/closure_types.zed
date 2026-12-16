@@ -1,8 +1,9 @@
 //! Core capture-analysis data structures and `O(touched)` bitset scratch buffers shared by
 //! `lower_closure_walk`, `lower_closure`, and `lower_expr_step`.
 //!
-//! Mirrors: crates/zed-check/src/elab/lower_closure.rs (`CaptureSet`, `CaptureScratch`, `CaptureInputs`,
-//! `CapWork`).
+//! Defines `CaptureSet`, `CaptureScratch`, `CaptureInputs`, and `CapWork`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_closure.rs
 
 import ds.bitset.{BitSet, bitset_contains, bitset_insert, bitset_remove, bitset_with_capacity};
 

@@ -46,6 +46,17 @@ import types.arena_ops.{ty_diff, ty_inter, ty_neg, ty_union};
 
 import types.record.{rec_open};
 
+/// Returns closed `(lo, hi)` bounds for fixed-width primitive integer [name], or `#none`.
+local prim_int_bounds(name: Utf8String) -> (int, int) | #none = match name {
+  "u8" -> (0, 255),
+  "u16" -> (0, 65535),
+  "u32" -> (0, 4294967295),
+  "i8" -> (-128, 127),
+  "i16" -> (-32768, 32767),
+  "i32" -> (-2147483648, 2147483647),
+  _ -> #none,
+};
+
 /// Lowers a built-in primitive type name [name] directly into a `TypeArena` handle.
 ///
 /// ## Params
@@ -67,35 +78,17 @@ lower_builtin_type_name(arena: TypeArena, name: Utf8String) -> (TypeArena, TypeI
   "Unit" -> (arena, arena.unit),
   "Never" -> (arena, arena.never),
   "Any" -> (arena, arena.any),
-  "u8" -> {
-    r = arena_int_interval(arena, iv_from_i64(0, 255));
-    (r.arena, r.id)
-  },
-  "u16" -> {
-    r = arena_int_interval(arena, iv_from_i64(0, 65535));
-    (r.arena, r.id)
-  },
-  "u32" -> {
-    r = arena_int_interval(arena, iv_from_i64(0, 4294967295));
-    (r.arena, r.id)
-  },
-  "i8" -> {
-    r = arena_int_interval(arena, iv_from_i64(-128, 127));
-    (r.arena, r.id)
-  },
-  "i16" -> {
-    r = arena_int_interval(arena, iv_from_i64(-32768, 32767));
-    (r.arena, r.id)
-  },
-  "i32" -> {
-    r = arena_int_interval(arena, iv_from_i64(-2147483648, 2147483647));
-    (r.arena, r.id)
-  },
   "Float" -> {
     r = ty_union(arena, [arena.f16_ty, arena.bf16_ty, arena.f32_ty, arena.f64_ty]);
     (r.arena, r.id)
   },
-  _ -> (arena, #none),
+  _ -> match prim_int_bounds(name) {
+    #none -> (arena, #none),
+    (lo, hi) -> {
+      r = arena_int_interval(arena, iv_from_i64(lo, hi));
+      (r.arena, r.id)
+    },
+  },
 };
 
 /// Iterative worklist frame for [lower_ast_type].

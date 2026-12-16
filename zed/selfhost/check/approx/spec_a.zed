@@ -15,6 +15,9 @@ import span.types.{Span};
 
 import syntax.ast.ids.{DeclId, ExprId};
 
+/// ASCII byte for hash (`#`).
+local ASCII_HASH = 35;
+
 /// Unknown named `@approx` parameter (only `relErr`, `absErr`, `prefer`, `strategy`).
 e_approx_unknown_param() -> Utf8String = "E_APPROX_UNKNOWN_PARAM";
 
@@ -381,7 +384,7 @@ max_decimal_exp() -> int = 2000;
 /// ## Returns
 /// Text without leading `#`.
 strip_leading_hash(s: Utf8String) -> Utf8String = if s.byte_len > 0
-  && (s.byte_at(0) else #outOfBounds -> 0) == 35 { s.slice(1, s.len) } else { s };
+  && (s.byte_at(0) else #outOfBounds -> 0) == ASCII_HASH { s.slice(1, s.len) } else { s };
 
 /// Maps a known `@approx` parameter name to slot index `0..=3` (or `-1` if unknown).
 ///

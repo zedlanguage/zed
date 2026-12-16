@@ -46,6 +46,9 @@ import syntax.ast.ty_pat as atp;
 
 import syntax.ast.ty_pat.{TypeArg, TypeFacet, TypeField};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
 /// Local alias for `syntax.ast.ty_pat.Type`.
 local type AstType = atp.Type;
 
@@ -192,8 +195,8 @@ local join_opt_taint(cur: TaintSet | #none, add: TaintSet) -> TaintSet = match c
 /// ## Returns
 /// Unquoted string content.
 local unquote_str(s: Utf8String) -> Utf8String = if s.byte_len >= 2
-  && (s.byte_at(0) else #outOfBounds -> 0) == 34
-  && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 34 { s.slice(1, s.len - 1) } else { s };
+  && (s.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+  && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == ASCII_DQUOTE { s.slice(1, s.len - 1) } else { s };
 
 /// Parses taint label arguments inside `taint(#clean)`, `taint(#user)`, `taint("pii")`.
 ///

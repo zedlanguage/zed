@@ -52,6 +52,9 @@ import types.arena_ops_union.{arena_union};
 
 import types.atoms.{without_atoms};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Extracts `(while_stops, until_stops)` tuples from a `LoopSyntaxSummary`.
 ///
 /// ## Params
@@ -117,7 +120,7 @@ local iter_value_type(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeId) {
         stack' = srest;
       },
       #bytes -> {
-        ri = arena_int_interval(a, iv_from_i64(0, 255));
+        ri = arena_int_interval(a, iv_from_i64(0, U8_MAX));
         a' = ri.arena;
         parts' = parts.push(ri.id);
         stack' = srest;
@@ -185,7 +188,7 @@ local peel_iter_key_value(arena: TypeArena, raw_ty: TypeId) -> (TypeArena, TypeI
         stack' = srest;
       },
       #bytes -> {
-        ri = arena_int_interval(a, iv_from_i64(0, 255));
+        ri = arena_int_interval(a, iv_from_i64(0, U8_MAX));
         a' = ri.arena;
         ks' = ks.push(r_nn.id);
         vs' = vs.push(ri.id);

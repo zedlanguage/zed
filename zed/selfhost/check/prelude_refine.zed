@@ -27,6 +27,9 @@ import types.atoms.{without_atoms};
 
 import types.carrier.{carrier_mask};
 
+/// Full 18-bit carrier bitmask covering all semantic carrier kinds (`0x3_FFFF`).
+local CARRIER_ALL_MASK = 0x3_FFFF;
+
 /// Maximum right-hand shift bound refined by [shl_interval].
 max_shl_refine_bits() -> int = 62;
 
@@ -192,11 +195,11 @@ refine_prelude_return(env: TypeEnv, it: StringInterner, sig: FnSig, args: [Resol
             def_a = ResolvedCallArg(expr_id: 0, ty: env.arena.never, label: #none, span: sig.span);
             a0 = args[0] else #outOfBounds -> def_a;
             c = arena_carriers(env.arena, a0.ty).bits;
-            non_atom = bitAnd(c, bitXor(262143, carrier_mask(#atom).bits));
-            if bitAnd(non_atom, bitXor(262143, carrier_mask(#int).bits)) == 0 {
+            non_atom = bitAnd(c, bitXor(CARRIER_ALL_MASK, carrier_mask(#atom).bits));
+            if bitAnd(non_atom, bitXor(CARRIER_ALL_MASK, carrier_mask(#int).bits)) == 0 {
               r = without_atoms(env.arena, a0.ty);
               (env with { arena = r.arena }, r.id)
-            } else if bitAnd(non_atom, bitXor(262143, carrier_mask(#rat).bits)) == 0 {
+            } else if bitAnd(non_atom, bitXor(CARRIER_ALL_MASK, carrier_mask(#rat).bits)) == 0 {
               (env, env.arena.int_ty)
             } else if bitAnd(non_atom, carrier_mask(#utf8String).bits) != 0 { (env, sig.ret_ty) } else {
               u = ty_union(env.arena, [env.arena.int_ty, env.not_finite_ty]);

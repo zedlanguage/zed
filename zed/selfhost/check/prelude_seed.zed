@@ -38,6 +38,15 @@ import types.arena_ops.{ty_union};
 
 import types.record.{rec_closed};
 
+/// Highest Unicode scalar value below the UTF-16 surrogate range (`U+D7FF`).
+local UNICODE_SURROGATE_LO_END = 0xD7FF;
+
+/// Lowest Unicode scalar value above the UTF-16 surrogate range (`U+E000`).
+local UNICODE_SURROGATE_HI_START = 0xE000;
+
+/// Maximum valid Unicode scalar value (`U+10FFFF`).
+local UNICODE_SCALAR_MAX = 0x10FFFF;
+
 /// Standard prelude extra type names seeded alongside built-in scalar types.
 prelude_extra_type_names() -> [Utf8String] = [
   "Map",
@@ -170,8 +179,8 @@ local prelude_helper_types(env: TypeEnv) -> (
 ) {
   a0 = env.arena;
   r_nn = arena_int_interval(a0, iv_at_least(0));
-  r_lo = arena_int_interval(r_nn.arena, iv_from_i64(0, 0xD7FF));
-  r_hi = arena_int_interval(r_lo.arena, iv_from_i64(0xE000, 0x10FFFF));
+  r_lo = arena_int_interval(r_nn.arena, iv_from_i64(0, UNICODE_SURROGATE_LO_END));
+  r_hi = arena_int_interval(r_lo.arena, iv_from_i64(UNICODE_SURROGATE_HI_START, UNICODE_SCALAR_MAX));
   r_sc = ty_union(r_hi.arena, [r_lo.id, r_hi.id]);
   r_sb = ty_union(r_sc.arena, [a0.str_ty, env.bad_encoding_ty]);
   r_nf = ty_union(r_sb.arena, [a0.int_ty, env.not_finite_ty]);

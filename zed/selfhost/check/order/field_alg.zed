@@ -51,6 +51,9 @@ import types.atoms.{without_atoms};
 
 import types.record_ops.{record_field_type};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Iteratively folds algebraic expressions referencing a single common field path on [param].
 ///
 /// Evaluates one `#eval(eid)` step in [fold_field_algebra].
@@ -356,7 +359,7 @@ array_len_bounds(arena: TypeArena, ty: TypeId) -> (int, int) | #none = match are
 /// ## Returns
 /// `(next_arena, CollShape)` pair.
 bytes_shape(arena: TypeArena) -> (TypeArena, CollShape) {
-  r1 = arena_int_interval(arena, iv_from_i64(0, 255));
+  r1 = arena_int_interval(arena, iv_from_i64(0, U8_MAX));
   r2 = arena_int_interval(r1.arena, iv_at_least(0));
   (r2.arena, CollShape(key_ty: r2.id, val_ty: r1.id, is_array: true, is_finite: true))
 }

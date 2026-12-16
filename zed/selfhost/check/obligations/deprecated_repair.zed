@@ -20,6 +20,9 @@ import syntax.ast.decl_annot.{Annot};
 
 import syntax.ast.ids.{DeclId};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
 /// Metadata collected for one `@deprecated` declaration.
 struct DeprecatedDeclInfo { decl_span: Span, replacement: Utf8String | #none }
 
@@ -27,8 +30,10 @@ struct DeprecatedDeclInfo { decl_span: Span, replacement: Utf8String | #none }
 local unquote(raw: Utf8String) -> Utf8String {
   n = raw.byte_len;
   if n >= 2
-    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
-    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { str_slice_bytes(raw, 1, n - 1) } else { raw }
+    && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_DQUOTE { str_slice_bytes(raw, 1, n - 1) } else {
+    raw
+  }
 }
 
 /// Checks if [s] is a valid non-keyword Zed identifier.

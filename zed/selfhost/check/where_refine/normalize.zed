@@ -46,6 +46,9 @@ import types.arena_ops.{ty_inter, ty_union};
 
 import types.subtype.{arena_is_subtype};
 
+/// Maximum interval count retained when meeting integer domains.
+local IDOM_MEET_MAX_INTERVALS = 256;
+
 /// Compile-time outcome of `x.refine(p) : T | #invalid` (`design/04-02 §1.2`).
 type RefineCoercionOutcome = #staticallyEntailed(RefinedType)
   | #alwaysFailing(DiagDoc)
@@ -142,7 +145,10 @@ local combine_and_refined(arena: TypeArena, lhs: RefinedType, rhs: RefinedType) 
   op = opaque_and(lhs.opaque, rhs.opaque);
   ld: IntDomain | #none = match lhs.len_domain {
     #none -> rhs.len_domain,
-    la -> match rhs.len_domain { #none -> la, lb -> match idom_meet(la, lb, 256) { #some(m) -> m, _ -> la } },
+    la -> match rhs.len_domain {
+      #none -> la,
+      lb -> match idom_meet(la, lb, IDOM_MEET_MAX_INTERVALS) { #some(m) -> m, _ -> la },
+    },
   };
   rt = RefinedType(
     base: ib.id,

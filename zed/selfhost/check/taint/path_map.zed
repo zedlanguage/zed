@@ -1,7 +1,7 @@
 //! `O(1)` amortized path-keyed value-flow maps (`[SymId] -> [T]`) with deterministic insertion order,
 //! first-symbol bucket indexing, excluded-path algebra, and iterative `FlowWork` scheduling.
 //!
-//! Mirrors: crates/zed-check/src/taint/path_map.rs, crates/zed-check/src/taint/path_map_ops.rs
+//! Mirrors: crates/zed-check/src/taint/path_map.rs Mirrors: crates/zed-check/src/taint/path_map_ops.rs
 
 import check.taint.path_map_a.{
   PathIntEntry,

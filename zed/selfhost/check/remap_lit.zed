@@ -51,6 +51,15 @@ import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
 
 import types.arena_ops.{ty_union};
 
+/// Bit shift for little-endian byte 1.
+local BYTE_SHIFT_1 = 8;
+
+/// Bit shift for little-endian byte 2.
+local BYTE_SHIFT_2 = 16;
+
+/// Bit shift for little-endian byte 3.
+local BYTE_SHIFT_3 = 24;
+
 /// Normalized collection/morphism shape extracted from a receiver type.
 struct CollShape {
   guarantee: TypeId,
@@ -155,7 +164,9 @@ const_lit_to_witness(lit: ConstLit) -> WitnessVal = match lit {
     b1 = d.bytes[1] else #outOfBounds -> 0;
     b2 = d.bytes[2] else #outOfBounds -> 0;
     b3 = d.bytes[3] else #outOfBounds -> 0;
-    #wOpaqueIdx(idx: bitOr(bitOr(b0, shl(b1, 8)), bitOr(shl(b2, 16), shl(b3, 24))))
+    #wOpaqueIdx(
+      idx: bitOr(bitOr(b0, shl(b1, BYTE_SHIFT_1)), bitOr(shl(b2, BYTE_SHIFT_2), shl(b3, BYTE_SHIFT_3))),
+    )
   },
   #clAtom(s) -> #wTag(tag_id: s.raw, payload: #wTuple(vals: [])),
   #clTuple(xs) -> #wTuple(

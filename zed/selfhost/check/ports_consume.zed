@@ -24,6 +24,9 @@ import zir.validate_ports.consume.{validate_must_consume};
 
 import zir.validate_ports.consume_types.{ConsumeViolation, MustConsumeSpec};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
 /// Permanent diagnostic code for unconsumed, aliased, or improperly consumed `mustConsume` resources.
 E_UNCONSUMED_RESOURCE = "E_UNCONSUMED_RESOURCE";
 
@@ -85,8 +88,10 @@ local parse_else_msg(arena: AstArena, val_id: ExprId, arg_span: Span, interner: 
     raw = match interner_resolve(interner, raw_sym) { #none -> "", s -> s };
     n = raw.byte_len;
     unquoted = if n >= 2
-      && (raw.byte_at(0) else #outOfBounds -> 0) == 34
-      && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { str_slice_bytes(raw, 1, n - 1) } else { raw };
+      && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+      && (raw.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_DQUOTE { str_slice_bytes(raw, 1, n - 1) } else {
+      raw
+    };
     if str_trim(unquoted) == "" {
       #err(mc_err(arg_span, "`mustConsume(..., else: \"\")` message must not be empty"))
     } else { #ok(unquoted) }

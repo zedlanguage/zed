@@ -1,7 +1,8 @@
 //! Boundary plan descriptors consumed by elaboration from checked remap, order, scan, join, generation,
 //! hyperplane schedule, and recursive-fold analyses.
 //!
-//! Mirrors: crates/zed-check/src/gen.rs, crates/zed-check/src/remap.rs, crates/zed-check/src/witness.rs
+//! Mirrors: crates/zed-check/src/gen.rs Mirrors: crates/zed-check/src/remap.rs Mirrors:
+//! crates/zed-check/src/witness.rs
 
 import domains.injective.types.{InjectivityWitness};
 

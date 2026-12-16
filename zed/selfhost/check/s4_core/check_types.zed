@@ -1,8 +1,8 @@
 //! Boundary data models consumed by elaboration from peer type-checking passes (atom bubbling, block forms,
 //! collection ops, failure patterns, interpolation holes, and lowered struct metadata).
 //!
-//! Mirrors: crates/zed-check/src/atom_bubble.rs, crates/zed-check/src/block_check.rs,
-//! crates/zed-check/src/coll_ops.rs, crates/zed-check/src/failure.rs
+//! Mirrors: crates/zed-check/src/atom_bubble.rs Mirrors: crates/zed-check/src/block_check.rs Mirrors:
+//! crates/zed-check/src/coll_ops.rs Mirrors: crates/zed-check/src/failure.rs
 
 import intern.interner.{SymId};
 

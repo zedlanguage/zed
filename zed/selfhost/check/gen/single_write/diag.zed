@@ -36,6 +36,9 @@ import syntax.ast.{AstArena, arena_decl, arena_stmt};
 
 import syntax.ast.ids.{StmtId};
 
+/// ASCII byte for right brace (`}`).
+local ASCII_RBRACE = 125;
+
 /// Replaces the primary label message on [doc] when present (`RC=1` safe).
 local set_primary_label(doc: DiagDoc, msg: Utf8String) -> DiagDoc = if doc.labels.len == 0 { doc } else {
   lbls0 = doc.labels;
@@ -207,7 +210,7 @@ local repair_wrap_trailing_in_else(
       && if_e <= sec_s
       && sec_s <= src.byte_len;
     if !ok_range { #none } else {
-      ends_brace = if_e > if_s && (src.byte_at(if_e - 1) else #outOfBounds -> 0) == 125;
+      ends_brace = if_e > if_s && (src.byte_at(if_e - 1) else #outOfBounds -> 0) == ASCII_RBRACE;
       gap_ok = loop {
         initial i = if_e;
         initial .ok = ends_brace;

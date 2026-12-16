@@ -13,6 +13,9 @@ import syntax.ast.ids.{ExprId};
 
 import types.arena_node.{TypeId};
 
+/// Maximum unsigned 16-bit integer value (`65535`).
+local U16_MAX = 65535;
+
 /// A constant operand of a straight-line unit rewrite program.
 type RwConst = #rwInt(int)
   | #rwRat(Rat)
@@ -50,7 +53,7 @@ rw_program_new() -> RwProgram = RwProgram(nodes: []);
 rw_program_push(prog: RwProgram, node: RwNode) -> (RwProgram, int) {
   next = RwProgram(nodes: prog.nodes.push(node));
   raw_idx = next.nodes.len - 1;
-  idx = if raw_idx > 65535 then 65535 else raw_idx;
+  idx = if raw_idx > U16_MAX then U16_MAX else raw_idx;
   (next, idx)
 }
 

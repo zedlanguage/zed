@@ -1,7 +1,7 @@
 //! Iterative AST child collection, resolved-table lookup helpers, prelude carrier flags, and explicit
 //! loose-atom predicates shared across elaboration passes.
 //!
-//! Mirrors: crates/zed-check/src/atom_bubble.rs, crates/zed-check/src/cone_walk.rs,
+//! Mirrors: crates/zed-check/src/atom_bubble.rs Mirrors: crates/zed-check/src/cone_walk.rs Mirrors:
 //! crates/zed-check/src/order.rs
 
 import intern.interner.{StringInterner, SymId, interner_resolve};

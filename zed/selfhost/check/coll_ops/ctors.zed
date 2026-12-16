@@ -36,6 +36,9 @@ import types.subtype.{arena_is_subtype};
 
 import types.union_project.{project_tuple_elem};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Checks a built-in collection constructor call `Map(...)`, `Set(...)`, `Bytes(...)`, `Seq(...)`, or
 /// `IntervalSet(...)`.
 ///
@@ -162,7 +165,7 @@ local check_bytes_ctor(env0: TypeEnv, interner: StringInterner, call_id: ExprId,
   TypeEnv,
   TypeId,
 ) {
-  br = arena_int_interval(env0.arena, iv_from_i64(0, 255));
+  br = arena_int_interval(env0.arena, iv_from_i64(0, U8_MAX));
   byte_ty = br.id;
   st = loop i {
     initial .env = env0 with { arena = br.arena };

@@ -71,6 +71,15 @@ import zir.layout.witness.{LayoutTransformKind, certify_layout};
 
 import zir.remap.{ZirInjectivityCert, zir_cert_is_affine};
 
+/// High tag bit identifying layout dimension variables (`0x8000_0000`).
+local DIM_VAR_TAG_BIT = 0x8000_0000;
+
+/// 31-bit payload mask for layout dimension variable indices (`0x7FFF_FFFF`).
+local DIM_VAR_INDEX_MASK = 0x7FFF_FFFF;
+
+/// Maximum integer bit-width clamped when forming layout bounds.
+local MAX_LAYOUT_WIDTH_BITS = 60;
+
 /// Certified `#hint layout(...)` attachment metadata produced by the layout checker.
 ///
 /// ## Fields
@@ -143,7 +152,7 @@ local size_expr_to_layout_dim(axis: int, expr: SizeExpr, span: Span) -> #ok(Layo
         #err(e) -> #err(layout_error_to_diag(e, span)),
         d -> #ok(d),
       }
-    } else { #ok(layout_dim_var(bitOr(2147483648, bitAnd(axis, 2147483647)))) }
+    } else { #ok(layout_dim_var(bitOr(DIM_VAR_TAG_BIT, bitAnd(axis, DIM_VAR_INDEX_MASK)))) }
   },
   #nonLinear(_) -> #err(
     diag_error(
@@ -293,7 +302,8 @@ local cross_check_swizzle_in_domains(sw: LayoutSwizzle, span: Span) -> #ok
   )
 } else {
   wb = sw.width_bits;
-  hi = if wb >= 60 then shl(1, 60) - 1 else if wb >= 0 then shl(1, wb) - 1 else 0;
+  hi = if wb >= MAX_LAYOUT_WIDTH_BITS then shl(1, MAX_LAYOUT_WIDTH_BITS) - 1 else if wb >= 0 then shl(1, wb)
+    - 1 else 0;
   idom = IntDomain(
     interval: iv_closed(#finite(0), #finite(hi)),
     congruence: cong_top(),

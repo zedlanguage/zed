@@ -24,6 +24,9 @@ import types.facet.facet_set.{facet_set_new};
 
 import types.facet.registry.{facet_registry_id_by_name, facet_registry_with_prelude};
 
+/// ASCII byte for hash (`#`).
+local ASCII_HASH = 35;
+
 /// Permanent diagnostic code emitted when tainted data reaches a clean-only sink.
 e_taint_sink_violation() -> Utf8String = "E_TAINT_SINK_VIOLATION";
 
@@ -328,7 +331,7 @@ struct TaintViolation {
 /// Always `#err(DiagDoc)` with `E_TAINT_NOT_REMOVABLE`.
 check_taint_without_rejected(label_name: Utf8String, on_type: bool, span: Span) -> #err(DiagDoc) {
   reg = facet_registry_with_prelude();
-  clean = if label_name.byte_len > 0 && (label_name.byte_at(0) else #outOfBounds -> 0) == 35 {
+  clean = if label_name.byte_len > 0 && (label_name.byte_at(0) else #outOfBounds -> 0) == ASCII_HASH {
     label_name.slice(1, label_name.len)
   } else { label_name };
   _chk = match facet_registry_id_by_name(reg, "taint") {

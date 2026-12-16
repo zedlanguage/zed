@@ -12,6 +12,9 @@ import syntax.ast.expr_ops.{BinOp, Param, UnaryOp};
 
 import syntax.ast.ids.{ExprId};
 
+/// Maximum boolean parameter count for exhaustive truth-table evaluation.
+local MAX_EXHAUSTIVE_BOOL_PARAMS = 6;
+
 /// Runtime value used during ground/finite-boolean AST evaluation.
 local type AstVal = #bool(bool) | #int(int) | #atom(SymId);
 
@@ -271,7 +274,7 @@ eval_finite_bool_params(
   expr_id: ExprId,
   params: [Param],
   it: StringInterner,
-) -> SurfaceEvalOutcome {
+) -> SurfaceEvalOutcome = if params.len < 0 || params.len > MAX_EXHAUSTIVE_BOOL_PARAMS { #open } else {
   count = shl(1, params.len);
   loop mask {
     initial .out: SurfaceEvalOutcome = #proved(#checkedExhaustive);
@@ -314,4 +317,4 @@ eval_finite_bool_params(
       },
     };
   }.out
-}
+};

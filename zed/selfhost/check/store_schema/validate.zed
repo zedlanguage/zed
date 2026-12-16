@@ -23,6 +23,9 @@ import intern.interner.{StringInterner, SymId};
 
 import span.types.{span_synthetic};
 
+/// Prime per-byte position multiplier for schema field hashing.
+local FIELD_HASH_MUL = 131;
+
 /// Result of [validate_store_schema]: validated schema or diagnostics list.
 type ValidateSchemaRes = #ok(ValidatedStoreSchema) | #err([DiagDoc]);
 
@@ -104,7 +107,7 @@ local mix_str(h: int, s: Utf8String) -> int {
     initial .cur = h0;
     while i < s.byte_len;
     b = s.byte_at(i) else #outOfBounds -> 0;
-    cur' = splitmix64(bitXor(cur, b + i * 131));
+    cur' = splitmix64(bitXor(cur, b + i * FIELD_HASH_MUL));
   }.cur
 }
 

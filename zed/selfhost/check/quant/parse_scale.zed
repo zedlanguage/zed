@@ -26,6 +26,12 @@ import types.quant.scale.{QuantScale, ScaleCarrier, ZeroPointMode, scale_carrier
 
 import types.quant.spec.{QuantRounding, StochasticSeed};
 
+/// Maximum unsigned 16-bit integer value (`65535`).
+local U16_MAX = 65535;
+
+/// Maximum unsigned 32-bit integer value (`4294967295`).
+local U32_MAX = 4294967295;
+
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
@@ -47,7 +53,7 @@ parse_type_u32(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Sp
       #none -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
       iv -> match int_as_small(iv) {
         #none -> #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal")),
-        n -> if n >= 0 && n <= 4294967295 { #ok(n) } else {
+        n -> if n >= 0 && n <= U32_MAX { #ok(n) } else {
           #err(diag_error(e_quant_invalid_spec(), span, "expected non-negative integer literal"))
         },
       },
@@ -69,7 +75,7 @@ parse_type_u32(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Sp
 parse_type_u16(ast: AstArena, interner: StringInterner, tid: AstTypeId, span: Span) -> #ok(int)
   | #err(DiagDoc) = match parse_type_u32(ast, interner, tid, span) {
   #err(d) -> #err(d),
-  #ok(v) -> if v <= 65535 { #ok(v) } else {
+  #ok(v) -> if v <= U16_MAX { #ok(v) } else {
     #err(
       diag_error(
         e_quant_invalid_spec(),

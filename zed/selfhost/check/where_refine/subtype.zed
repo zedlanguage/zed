@@ -34,6 +34,9 @@ import types.print.{format_type};
 
 import types.subtype.{arena_is_subtype, arena_try_is_disjoint};
 
+/// Maximum interval count retained when meeting integer domains.
+local IDOM_MEET_MAX_INTERVALS = 256;
+
 /// Actionable repair strategy offered whenever a refined subtype check cannot be discharged statically.
 type RepairKind = #runtimeGuard | #refineCoercion | #proofBlock;
 
@@ -114,7 +117,7 @@ are_refined_disjoint(arena: TypeArena, store: ImplicationStore, a: RefinedType, 
   } else {
     len_disj = match a.len_domain {
       #none -> false,
-      la -> match b.len_domain { #none -> false, lb -> idom_meet(la, lb, 256) is #none },
+      la -> match b.len_domain { #none -> false, lb -> idom_meet(la, lb, IDOM_MEET_MAX_INTERVALS) is #none },
     };
     if len_disj { true } else {
       both = opaque_and(a.opaque, b.opaque);

@@ -69,6 +69,9 @@ import syntax.ast.expr_ops.{Param};
 
 import types.arena_node.{TypeId, arena_get};
 
+/// Maximum parameter bit index tracked in inexact-flow bitmasks.
+local MAX_PARAM_BIT_INDEX = 58;
+
 /// Seeds parameter and method-receiver initial `ValInfo` entries into [st].
 ///
 /// ## Params
@@ -399,7 +402,7 @@ local update_fn_decl_summary(
       initial .ps = sum.propagates_param;
       initial .chg = chg0;
       while i < ps.len;
-      bit = shl(1, min(58, i));
+      bit = shl(1, min(MAX_PARAM_BIT_INDEX, i));
       if bitAnd(param_mask, bit) != 0 && !(ps[i] else #outOfBounds -> true) {
         ps' = s1_set_bool(ps, i, true);
         chg' = true;

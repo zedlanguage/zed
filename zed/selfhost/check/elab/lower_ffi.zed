@@ -68,6 +68,9 @@ import check.s4_core.typed_unit.{typed_def_type};
 
 import check.s4_core.zir_step_types.{FuncMeta};
 
+/// High tag prefix for synthetic unnamed FFI parameter symbols (`0xF000_0000`).
+local FFI_SYNTH_PARAM_TAG = 0xF000_0000;
+
 /// Returns a default `ConstVal` matching [ty] for foreign import wrapper bodies.
 local default_const_for(ty: ZirType) -> ConstVal = match ty {
   #unit -> #unit,
@@ -111,7 +114,7 @@ local lower_foreign_params(
     (ps1, pf1, ap1, fp1, pc1) = match params[i] {
       #outOfBounds -> (ps, pf, ap, fp, pc),
       p -> {
-        pname = match p.name { #none -> SymId(raw: bitOr(4026531840, i)), s -> s };
+        pname = match p.name { #none -> SymId(raw: bitOr(FFI_SYNTH_PARAM_TAG, i)), s -> s };
         pspan = arena_type_span(ctx.ast, p.ty) else #none -> span;
         pfact = match fn_param_tys[i] {
           #outOfBounds -> edge_fact_unknown(),
@@ -297,7 +300,7 @@ collect_kernel_decls_and_ffi(ctx: KernelLowerer, top_decls: [DeclId]) -> KernelL
                 (cc1, sp1, lp1) = match ar.params[j] {
                   #outOfBounds -> (cc, sp, lp),
                   p -> {
-                    pname = match p.name { #none -> SymId(raw: bitOr(4026531840, j)), s -> s };
+                    pname = match p.name { #none -> SymId(raw: bitOr(FFI_SYNTH_PARAM_TAG, j)), s -> s };
                     (cc_n, lsym) = kfresh_sym(cc);
                     pspan = arena_type_span(cc_n.ast, p.ty) else #none -> span;
                     (cc_n, sp.push(Param(name: pname, ty: p.ty, default: #none, span: pspan)), lp.push(lsym))

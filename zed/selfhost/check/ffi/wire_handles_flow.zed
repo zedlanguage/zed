@@ -28,6 +28,9 @@ import syntax.ast.ids as ast_ids;
 
 import syntax.ast.ids.{DeclId, ExprId, StmtId};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
 /// Local alias for AST `TypeId`.
 local type AstTypeId = ast_ids.TypeId;
 
@@ -328,8 +331,8 @@ build_expr_handle_flow(ast: AstArena, root: ExprId, table: HandleContractTable) 
 local trim_quotes(raw: Utf8String) -> Utf8String {
   n = raw.byte_len;
   if n >= 2
-    && (raw.byte_at(0) else #outOfBounds -> 0) == 34
-    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == 34 { raw.slice(1, n - 1) } else { raw }
+    && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+    && (raw.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_DQUOTE { raw.slice(1, n - 1) } else { raw }
 }
 
 /// Extracts an array of identifier names `[a, b, ...]` from AST expression [eid].

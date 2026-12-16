@@ -67,6 +67,9 @@ import syntax.ast.expr_ops.{BinOp};
 
 import syntax.ast.ids.{ExprId};
 
+/// Maximum unsigned 16-bit integer value (`65535`).
+local U16_MAX = 65535;
+
 /// Local alias for AST `StringInterner`.
 local type AstInterner = ast_it_m.StringInterner;
 
@@ -91,7 +94,7 @@ local parse_nonneg_bw(
   span: Span,
 ) -> (LinalgEvalCtx, int) = match eval_const_small_int(ast, ast_it, eid) {
   #none -> (ctx, 1),
-  n -> if n >= 0 { (ctx, min(65535, n)) } else {
+  n -> if n >= 0 { (ctx, min(U16_MAX, n)) } else {
     d = diag_error(
       e_linalg_structure_error(),
       span,

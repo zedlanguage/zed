@@ -45,6 +45,9 @@ import syntax.ast.expr_ops.{CallArg};
 
 import syntax.ast.ids.{ExprId, TypeId};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
 /// Framed BLAKE3 tag for quiescent [CapabilitySummary] digests.
 local cap_summary_hash_tag() -> Utf8String = "zed.check.cap.summary.v1";
 
@@ -424,8 +427,10 @@ expr_arg_text(ast: AstArena, eid: ExprId, interner: StringInterner) -> Utf8Strin
   #string(s) -> match interner_resolve(interner, s) {
     #none -> #none,
     t -> if t.byte_len >= 2
-      && (t.byte_at(0) else #outOfBounds -> 0) == 34
-      && (t.byte_at(t.byte_len - 1) else #outOfBounds -> 0) == 34 { t.slice(1, t.len - 1) } else { t },
+      && (t.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+      && (t.byte_at(t.byte_len - 1) else #outOfBounds -> 0) == ASCII_DQUOTE { t.slice(1, t.len - 1) } else {
+      t
+    },
   },
   #atom(s) -> interner_resolve(interner, s),
   #name(s) -> interner_resolve(interner, s),

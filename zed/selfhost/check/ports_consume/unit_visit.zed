@@ -49,6 +49,9 @@ import syntax.ast.expr_ops.{CallArg, ElseArm, MatchArm};
 
 import syntax.ast.ids.{ExprId};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Checks a variable read of [sym] against enclosing pure regions.
 check_port_read(ctx: PortWalkCtx, sym: SymId, span: Span) -> PortWalkCtx {
   if ctx.regions.len == 0 { ctx } else {
@@ -392,7 +395,7 @@ check_push_target(ast: AstArena, ctx: PortWalkCtx, target: PushTarget, span: Spa
           #none -> #none,
           s -> {
             n = s.byte_len;
-            if n > 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == 39 {
+            if n > 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_PRIME {
               base_s = str_slice_bytes(s, 0, n - 1);
               match interner_get(ctx.interner, base_s) {
                 #none -> #none,

@@ -39,6 +39,12 @@ import types.facet.facet_set_types.{FacetAttachment};
 
 import types.facet.registry.{facet_registry_id_by_name, facet_registry_with_prelude};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII byte for hash (`#`).
+local ASCII_HASH = 35;
+
 /// Permanent diagnostic code emitted when a collection join combines conflicting `order(...)` facets.
 e_order_join_conflict() -> Utf8String = "E_ORDER_JOIN_CONFLICT";
 
@@ -305,7 +311,7 @@ check_order_join(lhs: OrderLevelFacet, rhs: OrderLevelFacet, span: Span) -> #ok(
 /// ## Returns
 /// String without leading `#`.
 local strip_hash(s: Utf8String) -> Utf8String = if s.byte_len > 0
-  && (s.byte_at(0) else #outOfBounds -> 0) == 35 { s.slice(1, s.len) } else { s };
+  && (s.byte_at(0) else #outOfBounds -> 0) == ASCII_HASH { s.slice(1, s.len) } else { s };
 
 /// Validates `x without order(requested)` through the canonical prelude `FacetRegistry`.
 ///
@@ -363,8 +369,8 @@ check_order_without(current: OrderLevelFacet, requested: OrderLevelFacet, on_typ
 /// ## Returns
 /// Unquoted string content.
 local unquote_str(s: Utf8String) -> Utf8String = if s.byte_len >= 2
-  && (s.byte_at(0) else #outOfBounds -> 0) == 34
-  && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == 34 { s.slice(1, s.len - 1) } else { s };
+  && (s.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
+  && (s.byte_at(s.byte_len - 1) else #outOfBounds -> 0) == ASCII_DQUOTE { s.slice(1, s.len - 1) } else { s };
 
 /// Parses arguments of `with order(...)` or `@order(...)` into [OrderLevelFacet].
 ///

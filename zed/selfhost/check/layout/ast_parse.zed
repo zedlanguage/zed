@@ -30,6 +30,9 @@ import zir.layout.mode.{LayoutMode, layout_mode_leaf, layout_mode_tuple};
 
 import zir.layout.swizzle.{LayoutSwizzle, layout_swizzle_from_spec, swizzle_spec_new};
 
+/// Maximum unsigned 8-bit integer value (`255`).
+local U8_MAX = 255;
+
 /// Permanent diagnostic code for unknown, duplicate, missing, or out-of-range axes in `layout(...)` (`§8.4`).
 e_layout_invalid_axis() -> Utf8String = "E_LAYOUT_INVALID_AXIS";
 
@@ -106,7 +109,7 @@ local parse_swizzle_int_args(ast: AstArena, args: [CallArg], interner: StringInt
           span,
           "`swizzle` argument " ++ s1_int_to_str(i) ++ " must be a non-negative integer in 0..=255",
         );
-        match v_opt { #none -> #err(bad), v -> if v < 0 || v > 255 then #err(bad) else #ok(ns.push(v)) }
+        match v_opt { #none -> #err(bad), v -> if v < 0 || v > U8_MAX then #err(bad) else #ok(ns.push(v)) }
       },
     };
   }.acc
@@ -157,7 +160,7 @@ local parse_swizzle_call(
           bits = ns[0] else #outOfBounds -> 0;
           base = ns[1] else #outOfBounds -> 0;
           shift = ns[2] else #outOfBounds -> 0;
-          width = if ns.len == 4 { ns[3] else #outOfBounds -> 0 } else { min(255, base + shift + bits) };
+          width = if ns.len == 4 { ns[3] else #outOfBounds -> 0 } else { min(U8_MAX, base + shift + bits) };
           match swizzle_spec_new(bits, base, shift, width) {
             #err(e) -> #err(layout_error_to_diag(e, span)),
             spec -> match layout_swizzle_from_spec(spec) {

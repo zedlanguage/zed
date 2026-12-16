@@ -22,6 +22,9 @@ import syntax.ast.expr_ops.{BinOp};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Collects `(inits, updates)` from top-level loop statements (`base_name -> unique expr | #none`).
 local collect_loop_state(ast: AstArena, it: StringInterner, stmts: [StmtId]) -> (
   Map(int, ExprId | #none),
@@ -53,7 +56,7 @@ local collect_loop_state(ast: AstArena, it: StringInterner, stmts: [StmtId]) -> 
             #none -> updates,
             s -> {
               n = s.byte_len;
-              if n > 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == 39 {
+              if n > 1 && (s.byte_at(n - 1) else #outOfBounds -> 0) == ASCII_PRIME {
                 base = str_slice_bytes(s, 0, n - 1);
                 v: ExprId | #none = if updates.contains(base) then #none else sb.value;
                 updates.set(base, v)

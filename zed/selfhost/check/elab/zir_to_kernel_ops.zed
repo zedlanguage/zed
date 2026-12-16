@@ -37,11 +37,17 @@ import zir.ir_ops.{ConstVal, ElseArm, IdSpan, OptRegionId, PrimOp};
 
 import check.elab.{ElabError};
 
+/// High tag bit for synthetic ZIR function symbols (`0x8000_0000`).
+local FUNC_SYM_TAG_BIT = 0x8000_0000;
+
+/// High tag prefix for synthetic ZIR SSA value symbols (`0xA000_0000`).
+local VAL_SYM_TAG_BITS = 0xA000_0000;
+
 /// Deterministic synthetic kernel symbol for top-level ZIR function [fid] (`0x8000_0000 | fid`).
-func_sym(fid: FuncId) -> SymId = SymId(raw: bitOr(2147483648, fid));
+func_sym(fid: FuncId) -> SymId = SymId(raw: bitOr(FUNC_SYM_TAG_BIT, fid));
 
 /// Deterministic synthetic kernel symbol for ZIR SSA value [vid] (`0xA000_0000 | vid`).
-val_sym(vid: ValueId) -> SymId = SymId(raw: bitOr(2684354560, vid));
+val_sym(vid: ValueId) -> SymId = SymId(raw: bitOr(VAL_SYM_TAG_BITS, vid));
 
 /// Translation context translating a validated `ZirModule` into `zed-kernel` terms.
 struct ZirKernelCtx { module: ZirModule, arena: TermArena, vals: ValArena, next_fresh: int }
@@ -481,16 +487,10 @@ try_lower_core_prim(ctx: ZirKernelCtx, op: PrimOp, ins: [ValueId], ts: [TermId],
       #some(#ok(zk_alloc(c1, #prim(#isAtom, [t0, tag_t]), span)))
     },
     #isAnyAtom -> #some(#ok(lower_is_any_atom(ctx, t0, span))),
-    #div -> {
-      is_int = match first_ty { #int -> true, _ -> false };
-      #some(#ok(zk_alloc(ctx, #prim(if is_int then #div else #fDiv, ts), span)))
-    },
+    #div -> #some(#ok(zk_alloc(ctx, #prim(if first_ty is #int then #div else #fDiv, ts), span))),
     #shl -> #some(#ok(lower_shift_prim(ctx, #mul, t0, t1, span))),
     #shr -> #some(#ok(lower_shift_prim(ctx, #div, t0, t1, span))),
-    #add -> {
-      is_str = match first_ty { #str -> true, _ -> false };
-      #some(#ok(zk_alloc(ctx, #prim(if is_str then #concat else #add, ts), span)))
-    },
+    #add -> #some(#ok(zk_alloc(ctx, #prim(if first_ty is #str then #concat else #add, ts), span))),
     _ -> match map_simple_prim(op) {
       #some(prim) -> #some(#ok(zk_alloc(ctx, #prim(prim, ts), span))),
       #none -> #none,

@@ -29,6 +29,12 @@ import syntax.ast.side.{arena_type_facets};
 
 import syntax.ast.ty_pat.{TypeFacet};
 
+/// ASCII byte for double quote (`"`).
+local ASCII_DQUOTE = 34;
+
+/// ASCII byte for apostrophe/prime (`'`).
+local ASCII_PRIME = 39;
+
 /// Read-only context shared across `@cryptosafe` secret-scanning passes.
 struct CryptoCtx { env: CheckEnv, ast: AstArena, resolved: ResolvedView, interner: StringInterner }
 
@@ -98,12 +104,12 @@ local trim_quotes(raw: Utf8String) -> Utf8String {
   n = raw.byte_len;
   lo = loop {
     initial .i = 0;
-    while i < n && (raw.byte_at(i) else #outOfBounds -> 0) == 34;
+    while i < n && (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_DQUOTE;
     i' = i + 1;
   }.i;
   hi = loop {
     initial .j = n;
-    while j > lo && (raw.byte_at(j - 1) else #outOfBounds -> 0) == 34;
+    while j > lo && (raw.byte_at(j - 1) else #outOfBounds -> 0) == ASCII_DQUOTE;
     j' = j - 1;
   }.j;
   utf8_byte_slice(raw, lo, hi) else #none -> ""
@@ -379,7 +385,7 @@ local link_primed_loop_sym(
   scan: CryptoScan,
 ) -> CryptoScan = match interner_resolve(ctx.interner, sym) {
   #none -> scan,
-  nm -> if nm.byte_len > 1 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == 39 {
+  nm -> if nm.byte_len > 1 && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> 0) == ASCII_PRIME {
     base = utf8_byte_slice(nm, 0, nm.byte_len - 1) else #none -> "";
     empty_d: [DefId] = [];
     defs = scan.loop_defs_by_name.get(base) else #notFound -> empty_d;
