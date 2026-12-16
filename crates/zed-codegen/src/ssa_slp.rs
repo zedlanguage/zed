@@ -11,11 +11,12 @@
 #![forbid(unsafe_code)]
 
 mod plan;
+mod schedule;
 
-use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
+use cranelift_codegen::ir::{ConstantData, InstBuilder, Type, Value, types};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
-use zed_zir::{NodeId, RegionId, ValueId, ZirModule};
+use zed_zir::{ConstVal, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr};
@@ -153,7 +154,6 @@ impl ModuleSlpState {
 pub(super) struct ScheduledPack {
     pub(super) op: SlpCgOp,
     pub(super) carrier: SlpCarrier,
-    pub(super) topo_depth: u32,
     pub(super) inputs: Vec<Vec<ValueId>>,
     pub(super) outputs: Vec<ValueId>,
     pub(super) extract_mask: u8,
@@ -226,8 +226,67 @@ pub(super) fn same_pack_lanes(
     Some(fp)
 }
 
-fn scalar_ssa_value(val: SsaVal) -> Option<Value> {
-    match val {
+/// Resolves `vid` to raw little-endian scalar constant bits for `carrier`, if pure `Const`.
+pub(super) fn resolve_const_bits(
+    zir: &ZirModule,
+    vid: ValueId,
+    carrier: SlpCarrier,
+) -> Option<u64> {
+    let cv = zir
+        .values
+        .get(vid)
+        .and_then(|v| match v.origin {
+            ValueOrigin::NodeOutput { node, .. } => zir.nodes.get(node),
+            _ => None,
+        })
+        .and_then(|n| match n.kind {
+            NodeKind::Const(cid) => zir.const_val(cid),
+            _ => None,
+        })?;
+    match (carrier, cv) {
+        (SlpCarrier::F64X2, ConstVal::F64(f)) => Some(f.get().to_bits()),
+        (SlpCarrier::F32X4, ConstVal::F32(f)) => Some(u64::from(f.get().to_bits())),
+        (SlpCarrier::I64X2, ConstVal::Int(i)) => i.to_i64().map(|v| v as u64),
+        _ => None,
+    }
+}
+
+fn emit_const_vec<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    carrier: SlpCarrier,
+    lanes: &[ValueId],
+) -> Option<Value> {
+    let mut bytes = [0u8; 16];
+    for (i, &vid) in lanes.iter().enumerate() {
+        let bits = resolve_const_bits(fl.mctx.zir, vid, carrier)?;
+        if carrier == SlpCarrier::F32X4 {
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&(bits as u32).to_le_bytes());
+        } else {
+            bytes[i * 8..(i + 1) * 8].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let handle = fl
+        .builder
+        .func
+        .dfg
+        .constants
+        .insert(ConstantData::from(bytes.as_slice()));
+    Some(fl.builder.ins().vconst(carrier.vec_ty(), handle))
+}
+
+fn resolve_lane_ssa<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    carrier: SlpCarrier,
+    vid: ValueId,
+) -> Option<Value> {
+    if let Some(bits) = resolve_const_bits(fl.mctx.zir, vid, carrier) {
+        return Some(match carrier {
+            SlpCarrier::F64X2 => fl.builder.ins().f64const(f64::from_bits(bits)),
+            SlpCarrier::F32X4 => fl.builder.ins().f32const(f32::from_bits(bits as u32)),
+            SlpCarrier::I64X2 => fl.builder.ins().iconst(types::I64, bits as i64),
+        });
+    }
+    match fl.val(vid) {
         SsaVal::F64(v) | SsaVal::F32(v) | SsaVal::I64(v) => Some(v),
         _ => None,
     }
@@ -245,14 +304,19 @@ fn assemble_operand_vec<M: Module>(
     {
         return Some(live_v);
     }
+    if let Some(cv) = emit_const_vec(fl, carrier, lanes) {
+        return Some(cv);
+    }
     let v_ty = carrier.vec_ty();
-    let lane0 = scalar_ssa_value(fl.val(*lanes.first()?))?;
-    let mut vec_val = fl.builder.ins().splat(v_ty, lane0);
+    let mut ssa_lanes = Vec::with_capacity(lanes.len());
+    for &vid in lanes {
+        ssa_lanes.push(resolve_lane_ssa(fl, carrier, vid)?);
+    }
+    let mut vec_val = fl.builder.ins().splat(v_ty, ssa_lanes[0]);
     if lanes.windows(2).all(|w| w[0] == w[1]) {
         return Some(vec_val);
     }
-    for (i, &vid) in lanes.iter().enumerate().skip(1) {
-        let s = scalar_ssa_value(fl.val(vid))?;
+    for (i, &s) in ssa_lanes.iter().enumerate().skip(1) {
         vec_val = fl.builder.ins().insertlane(vec_val, s, i as u8);
     }
     Some(vec_val)

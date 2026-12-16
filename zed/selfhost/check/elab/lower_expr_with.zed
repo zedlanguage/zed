@@ -17,7 +17,7 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 import zir.builder.{builder_finish};
 
-import zir.facts.{EdgeFact, edge_fact_unknown};
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
 
 import zir.ir.{ZirModule};
 
@@ -63,7 +63,9 @@ finish_with(
     while i < tree.roots.len;
     (fname, nid) = tree.roots[i] else #outOfBounds -> (SymId(raw: 0), 0);
     is_last = i + 1 == tree.roots.len;
-    sf = if is_last then fact else edge_fact_unknown();
+    sf = if is_last { fact } else {
+      match fact.ty { #record(_) -> edge_fact_typed(#record([])), _ -> edge_fact_unknown() }
+    };
     (c1, nxt) = match tree.nodes[nid] {
       #outOfBounds -> (c, cur),
       #leaf(vidx, _) -> zir_emit_prim(
