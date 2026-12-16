@@ -167,6 +167,7 @@ fn step_must_expr(
                 results.push(MustState::default());
             }
         }
+        Some(Expr::Annotated { expr, .. }) => tasks.push(MustTask::EvalExpr(*expr)),
         _ => results.push(MustState::default()),
     }
 }
@@ -203,7 +204,7 @@ fn step_must_stmt(
             always_exits: true,
             may_break_inner: in_for,
         }),
-        Some(Stmt::While(_)) => results.push(MustState {
+        Some(Stmt::While(_) | Stmt::Until(_)) => results.push(MustState {
             definitely_updated: FastHashSet::default(),
             always_exits: false,
             may_break_inner: in_for,
@@ -225,7 +226,13 @@ fn step_must_stmt(
             tasks.push(MustTask::PushFixed(lhs));
             tasks.push(MustTask::EvalExpr(*value));
         }
-        Some(Stmt::Push { target, value }) if target.path.len() == 1 && target.port.is_none() => {
+        Some(
+            Stmt::Push { target, value }
+            | Stmt::Emit {
+                target: Some(target),
+                value,
+            },
+        ) if target.path.len() == 1 && target.port.is_none() => {
             let lhs = primed_single_must_result(interner, target.path[0]);
             tasks.push(MustTask::JoinSeq(2));
             tasks.push(MustTask::PushFixed(lhs));
@@ -253,6 +260,12 @@ fn step_must_decl(
         }
         Some(Decl::IndexedDef { name, value, .. }) => {
             let lhs = primed_single_must_result(interner, *name);
+            tasks.push(MustTask::JoinSeq(2));
+            tasks.push(MustTask::PushFixed(lhs));
+            tasks.push(MustTask::EvalExpr(*value));
+        }
+        Some(Decl::Push { target, value }) if target.path.len() == 1 && target.port.is_none() => {
+            let lhs = primed_single_must_result(interner, target.path[0]);
             tasks.push(MustTask::JoinSeq(2));
             tasks.push(MustTask::PushFixed(lhs));
             tasks.push(MustTask::EvalExpr(*value));

@@ -189,6 +189,7 @@ local step_must_expr(
   #for(ef) -> if for_is_statically_non_empty(arena, interner, ef.gens, ef.guard) {
     (tasks.push(#finishFor).push(#evalExpr(ef.body)).push(#enterFor), results)
   } else { (tasks, results.push(must_state_default())) },
+  #annotated(an) -> (tasks.push(#evalExpr(an.expr)), results),
   _ -> (tasks, results.push(must_state_default())),
 };
 
@@ -206,6 +207,10 @@ local step_must_stmt(
     results.push(MustState(definitely_updated: Set(), always_exits: true, may_break_inner: in_for)),
   ),
   #while(_) -> (
+    tasks,
+    results.push(MustState(definitely_updated: Set(), always_exits: false, may_break_inner: in_for)),
+  ),
+  #until(_) -> (
     tasks,
     results.push(MustState(definitely_updated: Set(), always_exits: false, may_break_inner: in_for)),
   ),
@@ -228,6 +233,16 @@ local step_must_stmt(
       (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(p.value)), results)
     } else { (tasks, results.push(must_state_default())) }
   },
+  #emit(e) -> match e.target {
+    #none -> (tasks, results.push(must_state_default())),
+    t -> {
+      no_port = t.port is #none;
+      if t.path.len == 1 && no_port {
+        lhs = primed_single_must_result(interner, t.path[0] else #outOfBounds -> SymId(raw: -1));
+        (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(e.value)), results)
+      } else { (tasks, results.push(must_state_default())) }
+    },
+  },
   #expr(e) -> (tasks.push(#evalExpr(e)), results),
   #decl(did) -> (tasks.push(#evalDecl(did)), results),
   _ -> (tasks, results.push(must_state_default())),
@@ -248,6 +263,13 @@ local step_must_decl(
   #indexedDef(id) -> {
     lhs = primed_single_must_result(interner, id.name);
     (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(id.value)), results)
+  },
+  #push(p) -> {
+    no_port = p.target.port is #none;
+    if p.target.path.len == 1 && no_port {
+      lhs = primed_single_must_result(interner, p.target.path[0] else #outOfBounds -> SymId(raw: -1));
+      (tasks.push(#joinSeq(2)).push(#pushFixed(lhs)).push(#evalExpr(p.value)), results)
+    } else { (tasks, results.push(must_state_default())) }
   },
   #expr(e) -> (tasks.push(#evalExpr(e)), results),
   #annotated(an) -> (tasks.push(#evalDecl(an.decl)), results),
