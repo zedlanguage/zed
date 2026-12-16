@@ -175,12 +175,16 @@ fn validate_module_rejects_odd_arity_record_make() -> TestRes {
     Ok(())
 }
 
-/// Bug Z3: `Abs` VJP in `JvpMode::Ieee` must not unconditionally elide `CotanVal::Zero`.
+/// Dead `Abs` (unused output -> `CotanVal::Zero`) must be elided even in `StrictIeee` so it never
+/// poisons `grad`/`vjp` with `#notDifferentiable`, while a live `0.0 * abs(x)` (`CotanVal::Val`)
+/// must still guard the kink and preserve `#notDifferentiable` / IEEE `NaN`.
 #[test]
-fn vjp_ieee_mode_does_not_elide_zero_cotangent_on_abs() -> TestRes {
+fn vjp_ieee_mode_elides_dead_abs_but_guards_live_zero_scaled_abs() -> TestRes {
     let mut interner = Interner::new();
     let nd = interner.intern("notDifferentiable");
     let sp = Span::synthetic();
+
+    // Dead abs(x): unused output has CotanVal::Zero -> elided, zero kinks guarded.
     let mut mb = ModuleBuilder::new();
     let (fid, rid, ps) = mb.begin_function(
         interner.intern("unused_abs"),
@@ -203,9 +207,54 @@ fn vjp_ieee_mode_does_not_elide_zero_cotangent_on_abs() -> TestRes {
 
     let vjp_res = vjp_function(&module, fid, &VjpConfig::strict_ieee(nd))?;
     validate_module(&vjp_res.module)?;
+    assert!(
+        vjp_res.stats.zero_cotangents_elided >= 1 && vjp_res.stats.kinks_guarded == 0,
+        "dead Abs must elide CotanVal::Zero without guarding a spurious kink"
+    );
+
+    // Live 0.0 * abs(x): output flows to return -> CotanVal::Val(0.0 * u) -> kink MUST be guarded!
+    let mut mb_live = ModuleBuilder::new();
+    let (fid_l, rid_l, ps_l) = mb_live.begin_function(
+        interner.intern("live_zero_scaled_abs"),
+        &[ParamSpec::typed(None, ZirType::F64)],
+        true,
+        sp,
+    )?;
+    let z = mb_live
+        .emit_const(
+            rid_l,
+            ConstVal::F64(CanonF64::new(0.0)),
+            EdgeFact::typed(ZirType::F64),
+            sp,
+        )?
+        .1;
+    let abs_l = mb_live
+        .emit_prim(
+            rid_l,
+            PrimOp::Abs,
+            &[ps_l[0]],
+            EdgeFact::typed(ZirType::F64),
+            sp,
+        )?
+        .1;
+    let scaled = mb_live
+        .emit_prim(
+            rid_l,
+            PrimOp::Mul,
+            &[z, abs_l],
+            EdgeFact::typed(ZirType::F64),
+            sp,
+        )?
+        .1;
+    mb_live.set_region_results(rid_l, &[scaled])?;
+    let mod_live = mb_live.finish();
+    validate_module(&mod_live)?;
+
+    let live_res = vjp_function(&mod_live, fid_l, &VjpConfig::strict_ieee(nd))?;
+    validate_module(&live_res.module)?;
     assert_eq!(
-        vjp_res.stats.zero_cotangents_elided, 0,
-        "JvpMode::Ieee must not elide zero cotangent on Abs (kink/NaN must be preserved)"
+        live_res.stats.kinks_guarded, 1,
+        "live 0.0 * abs(x) must still guard the kink in StrictIeee mode"
     );
     Ok(())
 }
@@ -251,12 +300,15 @@ fn jvp_and_vjp_pow_zero_const_f32_avoids_pow_neg_one() -> TestRes {
     Ok(())
 }
 
-/// Bug Z3b: `Min`/`Max` VJP in `JvpMode::Ieee` must not elide `CotanVal::Zero`.
+/// Dead `Min` (unused output -> `CotanVal::Zero`) must be elided even in `StrictIeee` so it never
+/// poisons `grad`/`vjp` at ties, while live `0.0 * min(a, b)` still guards the tie kink.
 #[test]
-fn vjp_ieee_mode_does_not_elide_zero_cotangent_on_min() -> TestRes {
+fn vjp_ieee_mode_elides_dead_min_but_guards_live_zero_scaled_min() -> TestRes {
     let mut interner = Interner::new();
     let nd = interner.intern("notDifferentiable");
     let sp = Span::synthetic();
+
+    // Dead min(a, b): unused output -> elided, zero kinks guarded.
     let mut mb = ModuleBuilder::new();
     let (min_fid, r_min, ps_min) = mb.begin_function(
         interner.intern("min_f64"),
@@ -295,9 +347,69 @@ fn vjp_ieee_mode_does_not_elide_zero_cotangent_on_min() -> TestRes {
     cfg.math.register(JvpMathOp::Min, min_fid);
     let vjp_res = vjp_function(&module, fid, &cfg)?;
     validate_module(&vjp_res.module)?;
+    assert!(
+        vjp_res.stats.zero_cotangents_elided >= 1 && vjp_res.stats.kinks_guarded == 0,
+        "dead Min must elide CotanVal::Zero without guarding a spurious kink"
+    );
+
+    // Live 0.0 * min(a, b): output flows to return -> kink MUST be guarded!
+    let mut mb_live = ModuleBuilder::new();
+    let (min_fid2, r_min2, ps_min2) = mb_live.begin_function(
+        interner.intern("min_f64"),
+        &[
+            ParamSpec::typed(None, ZirType::F64),
+            ParamSpec::typed(None, ZirType::F64),
+        ],
+        false,
+        sp,
+    )?;
+    mb_live.set_region_results(r_min2, &[ps_min2[0]])?;
+    let (fid_l, rid_l, ps_l) = mb_live.begin_function(
+        interner.intern("live_zero_scaled_min"),
+        &[
+            ParamSpec::typed(None, ZirType::F64),
+            ParamSpec::typed(None, ZirType::F64),
+        ],
+        true,
+        sp,
+    )?;
+    let z = mb_live
+        .emit_const(
+            rid_l,
+            ConstVal::F64(CanonF64::new(0.0)),
+            EdgeFact::typed(ZirType::F64),
+            sp,
+        )?
+        .1;
+    let mval = mb_live
+        .emit_apply(
+            rid_l,
+            ApplyTarget::Direct(min_fid2),
+            &[ps_l[0], ps_l[1]],
+            &[EdgeFact::typed(ZirType::F64)],
+            sp,
+        )?
+        .1[0];
+    let scaled = mb_live
+        .emit_prim(
+            rid_l,
+            PrimOp::Mul,
+            &[z, mval],
+            EdgeFact::typed(ZirType::F64),
+            sp,
+        )?
+        .1;
+    mb_live.set_region_results(rid_l, &[scaled])?;
+    let mod_live = mb_live.finish();
+    validate_module(&mod_live)?;
+
+    let mut cfg2 = VjpConfig::strict_ieee(nd);
+    cfg2.math.register(JvpMathOp::Min, min_fid2);
+    let live_res = vjp_function(&mod_live, fid_l, &cfg2)?;
+    validate_module(&live_res.module)?;
     assert_eq!(
-        vjp_res.stats.zero_cotangents_elided, 0,
-        "JvpMode::Ieee must not elide zero cotangent on Min"
+        live_res.stats.kinks_guarded, 1,
+        "live 0.0 * min(a, b) must still guard the tie kink in StrictIeee mode"
     );
     Ok(())
 }
