@@ -85,6 +85,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(unsafe_code, reason = "unit testing C-ABI string normalization shims")]
     fn str_norm_shims_cover_null_atoms_ascii_and_unicode() {
         let tbl = AtomTable {
             type_mismatch: 666,
