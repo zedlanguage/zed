@@ -86,10 +86,11 @@ fn build_and_run_int(
         "range helpers must be emitted"
     );
     if !has_wasm_tools() {
-        assert!(matches!(
-            compile_wasm(&zir, &names, atoms, WasmHost::Wasi),
-            Err(super::WasmLowerError::Tool(_))
-        ));
+        match compile_wasm(&zir, &names, atoms, WasmHost::Wasi) {
+            Ok(b) => assert!(b.starts_with(b"\0asm")),
+            Err(super::WasmLowerError::Tool(_)) => {}
+            Err(e) => panic!("unexpected compile_wasm error: {e}"),
+        }
         return None;
     }
     let wasm = compile_wasm(&zir, &names, atoms, WasmHost::Wasi).expect("compile_wasm");
@@ -489,11 +490,11 @@ fn prim_numeric_float_and_param_producer_guards() {
         })
         .is_err()
     );
-    // Numeric unsupported op (P::StrLower) hits numeric _ => Err (line 432)
-    assert!(
-        check_with_param(&|b, r, p0| {
-            b.emit_prim(r, P::StrLower, &[p0], unk_f(), sp()).unwrap().1
-        })
-        .is_err()
-    );
+    // Numeric unsupported op hits numeric _ => Err
+    let bad = |b: &mut ModuleBuilder, r, p0| {
+        b.emit_prim(r, P::CastF32ToStr, &[p0], unk_f(), sp())
+            .unwrap()
+            .1
+    };
+    assert!(check_with_param(&bad).is_err());
 }

@@ -199,6 +199,18 @@ impl Function<'_> {
                 self.gets(a);
                 self.ins("call $str_split");
             }
+            P::StrLower => {
+                self.get(a[0]);
+                self.ins("call $str_lower");
+            }
+            P::StrUpper => {
+                self.get(a[0]);
+                self.ins("call $str_upper");
+            }
+            P::StrCodepoints => {
+                self.get(a[0]);
+                self.ins("call $str_codepoints");
+            }
             P::CastToStr => {
                 self.get(a[0]);
                 self.ins("call $cast_to_str");

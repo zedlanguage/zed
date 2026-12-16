@@ -351,3 +351,55 @@
     end
   end
   local.get $rlo local.get $lo call $add local.get $rlo local.get $hi call $add i64.const 0 call $range_make)
+(func $str_case (param $s i64) (param $lo i32) (param $hi i32) (param $delta i32) (result i64)
+  (local $d i32) (local $n i32) (local $r i64) (local $out i32) (local $i i32) (local $b i32)
+  local.get $s call $data local.set $d
+  local.get $s call $len local.tee $n i32.const 1 i64.const 5 call $seq local.tee $r call $data local.set $out
+  block $done loop $lp
+    local.get $i local.get $n i32.ge_u br_if $done
+    local.get $d local.get $i i32.add i32.load8_u local.set $b
+    local.get $out local.get $i i32.add
+    local.get $b local.get $delta i32.add local.get $b
+    local.get $b local.get $lo i32.ge_u local.get $b local.get $hi i32.le_u i32.and select
+    i32.store8
+    local.get $i i32.const 1 i32.add local.set $i br $lp
+  end end local.get $r)
+(func $str_lower (param $s i64) (result i64)
+  local.get $s i32.const 65 i32.const 90 i32.const 32 call $str_case)
+(func $str_upper (param $s i64) (result i64)
+  local.get $s i32.const 97 i32.const 122 i32.const -32 call $str_case)
+(func $str_codepoints (param $s i64) (result i64)
+  (local $d i32) (local $n i32) (local $cnt i32) (local $r i64)
+  (local $i i32) (local $k i32) (local $b0 i32) (local $cp i32)
+  local.get $s call $data local.set $d
+  local.get $s call $len local.set $n
+  local.get $s call $str_len call $integer i32.wrap_i64 local.tee $cnt
+  i32.const 8 i64.const 7 call $seq local.set $r
+  block $done loop $lp
+    local.get $i local.get $n i32.ge_u br_if $done
+    local.get $d local.get $i i32.add i32.load8_u local.tee $b0
+    i32.const 0x80 i32.lt_u if
+      local.get $b0 local.set $cp
+      local.get $i i32.const 1 i32.add local.set $i
+    else local.get $b0 i32.const 0xE0 i32.lt_u if
+      local.get $b0 i32.const 0x1F i32.and i32.const 6 i32.shl
+      local.get $d local.get $i i32.const 1 i32.add i32.add i32.load8_u i32.const 0x3F i32.and i32.or
+      local.set $cp
+      local.get $i i32.const 2 i32.add local.set $i
+    else local.get $b0 i32.const 0xF0 i32.lt_u if
+      local.get $b0 i32.const 0x0F i32.and i32.const 12 i32.shl
+      local.get $d local.get $i i32.const 1 i32.add i32.add i32.load8_u i32.const 0x3F i32.and i32.const 6 i32.shl i32.or
+      local.get $d local.get $i i32.const 2 i32.add i32.add i32.load8_u i32.const 0x3F i32.and i32.or
+      local.set $cp
+      local.get $i i32.const 3 i32.add local.set $i
+    else
+      local.get $b0 i32.const 0x07 i32.and i32.const 18 i32.shl
+      local.get $d local.get $i i32.const 1 i32.add i32.add i32.load8_u i32.const 0x3F i32.and i32.const 12 i32.shl i32.or
+      local.get $d local.get $i i32.const 2 i32.add i32.add i32.load8_u i32.const 0x3F i32.and i32.const 6 i32.shl i32.or
+      local.get $d local.get $i i32.const 3 i32.add i32.add i32.load8_u i32.const 0x3F i32.and i32.or
+      local.set $cp
+      local.get $i i32.const 4 i32.add local.set $i
+    end end end
+    local.get $r local.get $k call $slot local.get $cp i64.extend_i32_u call $int i64.store
+    local.get $k i32.const 1 i32.add local.set $k br $lp
+  end end local.get $r)

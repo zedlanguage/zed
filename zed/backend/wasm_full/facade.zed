@@ -69,6 +69,7 @@ import lower_demos.{
   emit_lower_cryptosafe_select_module,
   emit_lower_dual_struct_array_module,
   emit_lower_f64_module,
+  emit_lower_str_text_module,
   emit_lower_tail_call_module,
 };
 
@@ -382,3 +383,7 @@ wf_superopt_zir_module(m: ZirModule) -> ZirModule = superopt_zir_module(m);
 wf_superopt_simd128_gated(enable_simd128: bool) -> [int] | #wasmSimdRequired = wasm_superopt_simd128_gated(
   enable_simd128,
 );
+
+/// Emits the live-executable Linear-Memory string/text lowering module (`str_lower`, `str_upper`,
+/// `str_codepoints`).
+wf_emit_str_text_module() -> [int] = emit_lower_str_text_module();

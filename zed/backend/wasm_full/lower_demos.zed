@@ -152,6 +152,55 @@ emit_lower_f64_module() -> [int] {
     else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> []
 }
 
+/// Lowers ASCII case-folding (`str_lower`, `str_upper`) and UTF-8 scalar decoding (`str_codepoints`) into a
+/// live-executable Linear-Memory Wasm32 module exporting `memory`, `str_case`, `str_lower`, `str_upper`, and
+/// `str_codepoints`.
+emit_lower_str_text_module() -> [int] {
+  b_case = zb_push_code(
+    zb_new(),
+    "54 64 55 64 4 5 4 2 37 0 60 1 4 0 4 5 28 0 74 0 5 6 4 1 4 5 28 0 4 6 4 4 28 0 4 6 4 6 4 3 29 0 "
+      ++ "1 26 36 0 8 0 75 0 4 5 1 1 28 0 5 5 59 0 58 0 58 0 4 2",
+  );
+  f_case = zb_finish(
+    "str_case",
+    [VAL_I32(), VAL_I32(), VAL_I32(), VAL_I32(), VAL_I32()],
+    VAL_I32(),
+    [VAL_I32(), VAL_I32()],
+    b_case,
+  );
+  b_low = zb_push_code(zb_new(), "4 0 4 1 4 2 1 65 1 32 63 0");
+  f_low = zb_finish("str_lower", [VAL_I32(), VAL_I32(), VAL_I32()], VAL_I32(), [], b_low);
+  b_up = zb_push_code(zb_new(), "4 0 4 1 4 2 1 97 1 -32 63 0");
+  f_up = zb_finish("str_upper", [VAL_I32(), VAL_I32(), VAL_I32()], VAL_I32(), [], b_up);
+  b_cp = zb_push_code(
+    zb_new(),
+    "54 64 55 64 4 3 4 1 37 0 60 1 4 0 4 3 28 0 74 0 6 5 1 128 36 0 56 64 4 5 5 6 4 3 1 1 28 0 5 3 "
+      ++ "57 0 4 5 1 224 36 0 56 64 4 5 1 31 31 0 1 6 33 0 4 0 4 3 28 0 74 1 1 63 31 0 32 0 5 6 4 3 "
+      ++ "1 2 28 0 5 3 57 0 4 5 1 240 36 0 56 64 4 5 1 15 31 0 1 12 33 0 4 0 4 3 28 0 74 1 1 63 31 0 "
+      ++ "1 6 33 0 32 0 4 0 4 3 28 0 74 2 1 63 31 0 32 0 5 6 4 3 1 3 28 0 5 3 57 0 4 5 1 7 31 0 1 18 "
+      ++ "33 0 4 0 4 3 28 0 74 1 1 63 31 0 1 12 33 0 32 0 4 0 4 3 28 0 74 2 1 63 31 0 1 6 33 0 32 0 "
+      ++ "4 0 4 3 28 0 74 3 1 63 31 0 32 0 5 6 4 3 1 4 28 0 5 3 58 0 58 0 58 0 4 2 4 4 1 3 33 0 28 0 "
+      ++ "4 6 42 0 71 0 4 4 1 1 28 0 5 4 59 0 58 0 58 0 4 4",
+  );
+  f_cp = zb_finish(
+    "str_codepoints",
+    [VAL_I32(), VAL_I32(), VAL_I32()],
+    VAL_I32(),
+    [VAL_I32(), VAL_I32(), VAL_I32(), VAL_I32()],
+    b_cp,
+  );
+  m = ZirModule(
+    funcs: [f_case, f_low, f_up, f_cp],
+    use_gc: false,
+    mem_pages: 1,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: false,
+  );
+  lower_zir_module(m)
+    else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> []
+}
+
 /// Runs positive and fail-closed negative self-checks across all Low-ZIR lowering modes.
 lower_self_check() -> int {
   tc = emit_lower_tail_call_module();
@@ -160,6 +209,7 @@ lower_self_check() -> int {
   sw = emit_lower_br_table_module();
   ct = emit_lower_cryptosafe_select_module();
   fp = emit_lower_f64_module();
+  st = emit_lower_str_text_module();
   bad_if_b = zb_new()
     .zb_op1(ZIR_LOCAL_GET, 0)
     .zb_op2(ZIR_IF, VAL_I64(), 1)
@@ -199,5 +249,9 @@ lower_self_check() -> int {
     (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
     v -> if v.func_count == 2 then 1 else 0,
   };
-  tc.len + lin.len + gc.len + sw.len + ct.len + fp.len + rej_if + rej_div + rej_gc + v_ok
+  st_ok = match validate_core_module(st) {
+    (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> 0,
+    v -> if v.func_count == 4 then 1 else 0,
+  };
+  tc.len + lin.len + gc.len + sw.len + ct.len + fp.len + st.len + rej_if + rej_div + rej_gc + v_ok + st_ok
 }
