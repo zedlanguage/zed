@@ -331,6 +331,35 @@ where
             std::mem::swap(&mut frontier, &mut next_frontier);
         }
     }
+
+    fn step_seq(&mut self, elems: &'a [WtoElem], next_idx: usize) {
+        if next_idx >= elems.len() {
+            return;
+        }
+        self.stack.push(WtoFrame::Seq {
+            elems,
+            next_idx: next_idx + 1,
+        });
+        match &elems[next_idx] {
+            WtoElem::Vertex(v) => {
+                let next = (self.transfer)(*v, self.rev.successors(*v), &self.states, self.ctx);
+                let changed = next != self.states[v.index()];
+                self.states[v.index()] = next;
+                if changed {
+                    Ops::on_update(*v, &self.states[v.index()], self.ctx);
+                }
+                self.evaluations += 1;
+            }
+            WtoElem::Component { head, body } => {
+                self.stack.push(WtoFrame::Component {
+                    head: *head,
+                    body,
+                    revisits: 0,
+                    phase: ComponentPhase::AscendHead,
+                });
+            }
+        }
+    }
 }
 
 fn enqueue_in_component(
@@ -409,39 +438,7 @@ where
 
     while let Some(frame) = runner.stack.pop() {
         match frame {
-            WtoFrame::Seq { elems, next_idx } => {
-                if next_idx >= elems.len() {
-                    continue;
-                }
-                runner.stack.push(WtoFrame::Seq {
-                    elems,
-                    next_idx: next_idx + 1,
-                });
-                match &elems[next_idx] {
-                    WtoElem::Vertex(v) => {
-                        let next = (runner.transfer)(
-                            *v,
-                            runner.rev.successors(*v),
-                            &runner.states,
-                            runner.ctx,
-                        );
-                        let changed = next != runner.states[v.index()];
-                        runner.states[v.index()] = next;
-                        if changed {
-                            Ops::on_update(*v, &runner.states[v.index()], runner.ctx);
-                        }
-                        runner.evaluations += 1;
-                    }
-                    WtoElem::Component { head, body } => {
-                        runner.stack.push(WtoFrame::Component {
-                            head: *head,
-                            body,
-                            revisits: 0,
-                            phase: ComponentPhase::AscendHead,
-                        });
-                    }
-                }
-            }
+            WtoFrame::Seq { elems, next_idx } => runner.step_seq(elems, next_idx),
             WtoFrame::Component {
                 head,
                 body,
