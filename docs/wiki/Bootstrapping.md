@@ -362,3 +362,27 @@ cc -O2 -g0 -no-pie -Wl,--build-id=none -s \
 cmp -s build/bootstrap/out/stage2.o build/bootstrap/out/stage2_B.o
 cmp -s build/bootstrap/out/stage2   build/bootstrap/out/stage2_B
 ```
+
+---
+
+## 5. Trusting-Trust Bootstrap Chain & Breaking-Change Migration Ledger
+
+To defend permanently against Ken Thompson's *"Reflections on Trusting Trust"* attack — even years after the Rust bootstrap compiler is retired and regardless of future language, syntax, IR, ABI, or CLI evolution — `ZedPL/zedc` enforces an **unbroken stepping-stone bootstrap chain** starting from the archived Rust genesis compiler (`rust-bootstrap-v0.1`):
+
+### 5.1 Stepping-Stone Invariant
+
+1. **No binary-only leaps:** Every pure-Zed `zedc` release (and every breaking language, grammar, ABI, CLI, or self-hosting change on `main`) MUST compile cleanly from its immediate predecessor stepping-stone compiler `step_{k-1}` without requiring any prebuilt binary downloaded from the internet.
+2. **Mandatory bridge commits for breaking changes:** Whenever a future change introduces new syntax, semantics, or runtime ABI features that the compiler itself will later adopt, the change lands in two ordered commits (with a pinned tag `bootstrap-step-N` on the bridge):
+   - **Commit A (compiler support):** Written strictly in the language subset accepted by `step_{k-1}`, teaching `zedc` to compile the new feature. Building Commit A with `step_{k-1}` and verifying its hermetic `stage2 == stage3` fixpoint yields `step_k`.
+   - **Commit B (compiler adoption / breaking removal):** Uses the new feature or removes deprecated legacy syntax/behavior inside `zed/selfhost/**` and `zed/backend/**`, compiled by `step_k`.
+3. **Zero-trust replay from genesis:** Walking every row in the ledger below from Step `0` (`rust-bootstrap-v0.1`) to Step `N` (`HEAD`) deterministically reproduces the exact modern `zedc` binary from audited source code alone, verifiable at any step via Wheeler Diverse Double-Compiling (Section 4.5).
+
+### 5.2 Complete Migration Ledger (`rust-bootstrap-v0.1` → Modern `zedc`)
+
+> **Status:** Pre-retirement staging. Upon executing the Rust retirement commit (`v0.0.1`), exact immutable Git commit SHAs and hermetic `stage2 == stage3` SHA-256 / BLAKE3-256 digests will be pinned in Steps `0` and `1`, and every subsequent breaking change will append a new row.
+
+| Step | Tag / Anchor | Parent Seed | Breaking / Migration Changes | Exact Rebuild Command | Hermetic Fixpoint (`stage2 == stage3`) |
+| --- | --- | --- | --- | --- | --- |
+| `0` | `rust-bootstrap-v0.1` *(archived at retirement)* | Rust host (`cargo --locked`) | Genesis Rust bootstrap host (`stage0`) compiling the initial pure-Zed self-hosting compiler (`stage1 -> stage2 == stage3`). | See **Section 4.2–4.5** (`cargo build --release --locked -p zedc` + hermetic `stage1 -> stage2 == stage3` + Wheeler DDC). | *Pinned at Rust retirement cut (pre-cut anchor `zed0-v0.1`: `e1d02d6d...`, `1,349,776 B`).* |
+| `1` | `v0.0.1` *(pure-Zed genesis)* | Step `0` (`stage3`) | Rust compiler (`crates/`, `Cargo.toml`, `Cargo.lock`) retired from `main`; canonical 4-space indentation; first-class bijective maps (`K <-> V`); single-`else` multi-arm failure syntax. | See **Section 1.2** (`env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ./stage3 emit-obj ...` -> `zedc_v0.0.1` fixpoint). | *Pinned at `v0.0.1` tag release (`SHA256SUMS.txt` + `BLAKE3SUMS`).* |
+| `N` | `bootstrap-step-N` *(append on every future breaking change)* | Step `N-1` | Document exact breaking syntax/semantic/ABI/CLI delta, bridge commit SHA (Commit A) and adoption commit SHA (Commit B), and any updated CLI flags. | `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ./zedc_step_{N-1} emit-obj ...` (plus `stage2 == stage3` check). | *Exact `stage2.o == stage3.o` & binary SHA-256 / BLAKE3-256.* |

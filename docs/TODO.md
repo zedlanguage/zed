@@ -150,16 +150,29 @@ Full normative engineering specification: [`design/05-compilation-and-runtime/04
 
 ---
 
-## 9. Rust Retirement Commit, `Bootstrapping` Wiki Page & `v0.0.1` 7-Artifact CI Release
+## 9. Rust Retirement Commit, `Bootstrapping` Wiki Page, Trusting-Trust Migration Ledger & `v0.0.1` 7-Artifact CI Release
 
 - [ ] **Fold all remaining compiler passes into unified self-hosted `zedc` & verify all 7 retirement criteria:** Complete `stage1 -> stage2 == stage3` hermetic (`PATH=/nonexistent`) bit-for-bit fixpoint, Wheeler Diverse Double-Compiling (`stage2 == alt-stage2`), post-link TCB machine-code audit, 31/31 corpus parity, all ported pure-Zed tests & PMU scaling benchmarks, and zero-Rust fresh-clone build verification ([Self-Hosting and Bootstrap §2.3](../design/06-tooling-and-architecture/02-self-hosting-and-bootstrap.md#rust-compiler-retirement-criteria)).
-- [ ] **Archive `rust-bootstrap-v0.1` & land Rust retirement commit:** Permanently preserve the Rust bootstrap host on tag/branch `rust-bootstrap-v0.1` and remove `crates/`, `Cargo.toml`, `Cargo.lock`, and temporary C/Rust bootstrap shims from `main`.
-- [x] **Author `Bootstrapping` guide & `v0.0.1` release notes:** Documented the full verifiable bootstrap chain, Wheeler DDC reproduction steps, 7-target verification, and zero-SDK audit in [`docs/BOOTSTRAPPING.md`](BOOTSTRAPPING.md), [`docs/RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md), [`docs/POST_RETIREMENT_CI_PLAN.md`](POST_RETIREMENT_CI_PLAN.md), and [`docs/wiki/`](wiki/Home.md), paired with `.github/workflows/release-v0.0.1.yml` and release-workflow hygiene validation.
+- [ ] **Archive `rust-bootstrap-v0.1` & land Rust retirement commit (point of quiescence):** Permanently preserve the Rust bootstrap host on tag/branch `rust-bootstrap-v0.1` and remove `crates/`, `Cargo.toml`, `Cargo.lock`, and temporary C/Rust bootstrap shims from `main`.
+- [ ] **Pin & maintain the Trusting-Trust `Bootstrapping` Wiki & Breaking-Change Migration Ledger:** Pin the exact `rust-bootstrap-v0.1` genesis SHA, `v0.0.1` fixpoint SHA-256/BLAKE3 digests, and Wheeler DDC commands in [`docs/wiki/Bootstrapping.md`](wiki/Bootstrapping.md) (synced live to `ZedPL/zedc.wiki/Bootstrapping`), and enforce the **unbroken stepping-stone invariant**: every future breaking syntax, semantics, ABI, CLI, or self-hosting change in Zed-bootstrapped `zedc` MUST append a migration step (`bootstrap-step-N`, parent seed tag, breaking change summary, exact hermetic rebuild command, and fixpoint digest) so any auditor defending against Ken Thompson's *"Reflections on Trusting Trust"* can deterministically walk from `rust-bootstrap-v0.1` (zero prebuilt binaries) to any modern `zedc` release.
 - [ ] **Ship `v0.0.1` 7-artifact CI release:** Publish hermetic cross-compiled release assets for all 7 targets (`{x86_64,aarch64}-{linux,macos,windows}` + `wasm32-wasi`) with cross-host bit-identity checks, native platform CI smoke suites, `SHA256SUMS.txt`, `BLAKE3SUMS`, and the signed `BOOTSTRAP.md` chain attestation ([`BOOTSTRAP.md`](../BOOTSTRAP.md)).
 
 ---
 
-## 10. Post-`v0.0.1` Compiler, Runtime, Verification & Deferred-Target Backlog
+## 9.5 Immediate Post-Retirement Full-Swarm Speed, Comprehensive Benchmark & Tiny-Binary Sprint *(FIRST Priority After Rust Retirement — Strictly Before §§10–14)*
+
+*(Starts immediately once Rust is retired and `v0.0.1` is quiescent — BEFORE starting any additional post-pure-Zed feature work such as `libzed` consolidation, QSBR/backlinks, solver-class parity ports, or MCU/Arduino/Copper. Dispatch up to ALL available workers in parallel.)*
+
+- [ ] **Expand `ZedPL/zed-benchmarks` to stress EVERY part of the Zed language:** Add fair, idiomatic cross-language benchmarks (Zed vs. C/C++/Rust/Go) exercising every subsystem: collections/maps/BiMaps/sets/strings/ropes/UTF-8, ADTs & deep pattern matching, closures & zero-RAM producer-consumer fusion pipelines, DBSP reactive/incremental queries & $d$-D wavefront DP, `struct ... grammar` binary & text parsers/serializers, exact `int`/`BigInt`/`rat` + 15 GPU/CPU float formats + sub-byte ints, Hurwitz algebras (`complex`/`quat`/`oct`) + tensors/linalg/ML + built-in AD (`grad`/`jvp`/`vjp`/`hvp`), graph algorithms, SMT/concolic solver kernels, `@cryptosafe` crypto primitives, `EventLoop`/channels/HTTP/WebSocket/gRPC servers, `1..16`-core parallel work-stealing, `wasm32-wasip1`, and compile-time `S0` partial evaluation.
+- [ ] **Full-swarm general-purpose compiled-code speed push:** Optimize pure-Zed `zedc` across middle-end RVSDG/ZIR optimization, Perceus `RC == 1` in-place reuse & unboxing, zero-RAM fusion, `S0` PE specialization, loop/SLP vectorization, register allocation, inlining, and native `x64_full` / `arm64_full` / `wasm_full` lowering (strictly general-purpose compiler optimizations, zero benchmark-specific hacks) to make Zed-compiled code run extremely fast across the entire expanded suite.
+- [ ] **Full-swarm tiny-binary push across all 6 native targets + WASI:** Push interprocedural `S0` runtime tree-shaking, dead-code/dead-data elimination, Tier-0/Tier-1 static-syscall & minimal-runtime emission, symbol/`.rodata`/table deduplication, compact unwind/EH metadata, and linker compaction to make standalone compiled binaries as tiny as possible across small utilities, parsers, servers, and large programs.
+- [ ] **Mandatory Equivalence & $\le O(n \log n)$ Scaling Gate on EVERY Change:** Every optimization and binary-size change MUST include:
+  1. **Correctness & completeness unit tests + before/after equivalence verification:** Prove bit-for-bit identical results and identical test pass outcomes before vs. after across all execution tiers (`--interp == --opt off == --opt release == stripped AOT ELF` + selfhost `stage2 == stage3`).
+  2. **Strict $\le O(n \log n)$ hardware-PMU scaling proofs (`ZED_BENCH_REQUIRE_PMU=1`):** Verify both the compiler pass and generated runtime code scale at **at most $O(n \log n)$** (`1x -> 8x` PMU instructions & heap bytes `<= 9.0x` preferred / `< 10.5x` hard cap for $`O(n)`$ / $`O(n \log n)`$, `<= 1.5x` for $`O(1)`$, `<= 2.0x` for $`O(\log n)`$) with fail-closed negative controls proving every check can fail, plus recorded before/after wall/instruction speedups and stripped ELF byte reductions.
+
+---
+
+## 10. Post-`v0.0.1` Compiler, Runtime, Verification & Deferred-Target Backlog *(After §9.5 Sprint)*
 
 ### 10.1 Deferred Hardware Targets (`TargetBlocker` Fail-Closed Until Implemented)
 - [ ] **Microcontrollers (`#mcu`):** FPU-less ARM Cortex-M / RISC-V RV32IMAC static-memory (`--total` + `@preallocated` + `@stack`) lowering with `Fixed(m, n)` auto-integerization, shift-add CORDIC transcendentals, ELF emission, and QEMU verification.
