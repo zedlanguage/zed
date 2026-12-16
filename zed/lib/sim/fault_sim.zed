@@ -1,0 +1,220 @@
+//! Pure-Zed deterministic VOPR-style fault-injection simulator (`zed/lib/sim/fault_sim.zed`,
+//! `PortCaps = []`).
+
+import sim.wal_vfs.{
+  WalRecord,
+  WalRecovery,
+  WalVfs,
+  splitmix64_next,
+  wal_recover,
+  wal_vfs_append,
+  wal_vfs_crash,
+  wal_vfs_fsync,
+  wal_vfs_new,
+};
+
+/// Parts-per-million probability denominator (`1_000_000`).
+local FAULT_PPM_SCALE = 1000000;
+
+/// Fault bit for `#ioTimeout` (`1`).
+local BIT_IO_TIMEOUT = 1;
+
+/// Fault bit for `#eintr` (`2`).
+local BIT_EINTR = 2;
+
+/// Fault bit for `#tornWrite` (`4`).
+local BIT_TORN_WRITE = 4;
+
+/// Fault bit for `#fsyncDrop` (`8`).
+local BIT_FSYNC_DROP = 8;
+
+/// Fault bit for `#reorderPending` (`16`).
+local BIT_REORDER_PENDING = 16;
+
+/// Fault bit for `#permissionDenied` (`32`).
+local BIT_PERMISSION_DENIED = 32;
+
+/// Fault bit for `#diskFull` (`64`).
+local BIT_DISK_FULL = 64;
+
+/// Fault bit for `#clockSkew` (`128`).
+local BIT_CLOCK_SKEW = 128;
+
+/// Fault bit for `#crashStop` (`256`).
+local BIT_CRASH_STOP = 256;
+
+/// Mask enabling all nine canonical fault kinds (`511`).
+local MASK_ALL = 511;
+
+/// Canonical list of all nine fault kinds in bit-index order.
+local ALL_FAULTS = [
+  #ioTimeout,
+  #eintr,
+  #tornWrite,
+  #fsyncDrop,
+  #reorderPending,
+  #permissionDenied,
+  #diskFull,
+  #clockSkew,
+  #crashStop,
+];
+
+/// Nine canonical injectable fault event atoms.
+///
+/// ## Variants
+/// - [#ioTimeout]: I/O operation timed out.
+/// - [#eintr]: Interrupted system call.
+/// - [#tornWrite]: Partial prefix write persisted before crash.
+/// - [#fsyncDrop]: Unflushed write dropped on crash.
+/// - [#reorderPending]: Pending writes flushed out of order.
+/// - [#permissionDenied]: Permission denied.
+/// - [#diskFull]: Disk quota exhausted.
+/// - [#clockSkew]: Wall-clock skew injected.
+/// - [#crashStop]: Abrupt process crash-stop.
+type FaultKind = #ioTimeout
+  | #eintr
+  | #tornWrite
+  | #fsyncDrop
+  | #reorderPending
+  | #permissionDenied
+  | #diskFull
+  | #clockSkew
+  | #crashStop;
+
+/// One deterministic scheduled fault event.
+///
+/// ## Fields
+/// - [step]: Zero-based operation step index.
+/// - [kind]: Canonical [FaultKind] atom.
+/// - [param]: Deterministic auxiliary parameter.
+struct FaultEvent { step: int, kind: FaultKind, param: int }
+
+/// Deterministic fault-injection simulator state.
+///
+/// ## Fields
+/// - [seed]: Root seed.
+/// - [prng]: Current SplitMix64 state.
+/// - [mask]: Enabled fault bitmask.
+/// - [ppm]: Per-operation fault probability in parts-per-million.
+/// - [step]: Next operation step index.
+/// - [vfs]: Underlying [WalVfs].
+/// - [events]: Recorded [FaultEvent] schedule.
+struct FaultSim { seed: int, prng: int, mask: int, ppm: int, step: int, vfs: WalVfs, events: [FaultEvent] }
+
+/// Returns the single-bit mask for [kind].
+///
+/// ## Params
+/// - [kind]: Target [FaultKind].
+///
+/// ## Returns
+/// Bitmask integer.
+fault_bit(kind: FaultKind) -> int = match kind {
+  #ioTimeout -> BIT_IO_TIMEOUT,
+  #eintr -> BIT_EINTR,
+  #tornWrite -> BIT_TORN_WRITE,
+  #fsyncDrop -> BIT_FSYNC_DROP,
+  #reorderPending -> BIT_REORDER_PENDING,
+  #permissionDenied -> BIT_PERMISSION_DENIED,
+  #diskFull -> BIT_DISK_FULL,
+  #clockSkew -> BIT_CLOCK_SKEW,
+  #crashStop -> BIT_CRASH_STOP,
+};
+
+/// Returns the mask enabling all nine fault kinds (`511`).
+///
+/// ## Returns
+/// Combined bitmask.
+fault_mask_all() -> int = MASK_ALL;
+
+/// Returns `true` iff [kind] is enabled in [mask].
+///
+/// ## Params
+/// - [mask]: Fault bitmask.
+/// - [kind]: Target [FaultKind].
+///
+/// ## Returns
+/// `true` iff enabled.
+fault_enabled(mask: int, kind: FaultKind) -> bool = bitAnd(mask, fault_bit(kind)) != 0;
+
+/// Creates a deterministic [FaultSim] initialized from [seed], [mask], and [ppm].
+///
+/// ## Params
+/// - [seed]: Deterministic SplitMix64 seed.
+/// - [mask]: Enabled fault bitmask.
+/// - [ppm]: Per-operation fault probability in PPM (`0..=1_000_000`).
+///
+/// ## Returns
+/// Initialized [FaultSim].
+fault_sim_new(seed: int, mask: int, ppm: int) -> FaultSim = FaultSim(
+  seed:,
+  prng: seed,
+  mask:,
+  ppm:,
+  step: 0,
+  vfs: wal_vfs_new(),
+  events: [],
+);
+
+/// Runs one deterministic WAL write step on [sim], injecting faults according to [sim.mask]/[sim.ppm].
+///
+/// ## Params
+/// - [sim]: Active [FaultSim].
+/// - [rec]: [WalRecord] to write.
+/// - [do_fsync]: Whether caller requests `fsync` after appending.
+///
+/// ## Returns
+/// Updated [FaultSim] with recorded fault event (if any).
+fault_sim_write(sim: FaultSim, rec: WalRecord, do_fsync: bool) -> FaultSim {
+  cands = ALL_FAULTS.where(k -> fault_enabled(sim.mask, k));
+  s1 = splitmix64_next(sim.prng);
+  fire = cands.len() > 0
+    && sim.ppm > 0
+    && (sim.ppm >= FAULT_PPM_SCALE || s1.value mod FAULT_PPM_SCALE < sim.ppm);
+  if !fire {
+    v1 = wal_vfs_append(sim.vfs, rec);
+    v2 = if do_fsync then wal_vfs_fsync(v1) else v1;
+    FaultSim(
+      seed: sim.seed,
+      prng: s1.state,
+      mask: sim.mask,
+      ppm: sim.ppm,
+      step: sim.step + 1,
+      vfs: v2,
+      events: sim.events,
+    )
+  } else {
+    s2 = splitmix64_next(s1.state);
+    s3 = splitmix64_next(s2.state);
+    idx = s2.value mod cands.len() else #divByZero -> 0;
+    kind = cands[idx] else #notFound -> #ioTimeout;
+    ev = FaultEvent(step: sim.step, kind:, param: s3.value);
+    v_next = match kind {
+      #fsyncDrop -> wal_vfs_append(sim.vfs, rec),
+      #tornWrite -> wal_vfs_crash(wal_vfs_append(sim.vfs, rec), s3.value, BIT_TORN_WRITE),
+      #crashStop -> wal_vfs_crash(wal_vfs_append(sim.vfs, rec), s3.value, sim.mask),
+      (#ioTimeout | #eintr | #reorderPending | #permissionDenied | #diskFull | #clockSkew) -> sim.vfs,
+    };
+    FaultSim(
+      seed: sim.seed,
+      prng: s3.state,
+      mask: sim.mask,
+      ppm: sim.ppm,
+      step: sim.step + 1,
+      vfs: v_next,
+      events: sim.events.push(ev),
+    )
+  }
+}
+
+/// Crashes [sim] with [crash_seed] and returns the recovered [WalRecovery].
+///
+/// ## Params
+/// - [sim]: Active [FaultSim].
+/// - [crash_seed]: Deterministic crash seed.
+///
+/// ## Returns
+/// [WalRecovery] decoded from durable storage.
+fault_sim_crash_recover(sim: FaultSim, crash_seed: int) -> WalRecovery {
+  post = wal_vfs_crash(sim.vfs, crash_seed, sim.mask);
+  wal_recover(post.durable)
+}

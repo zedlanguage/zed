@@ -1,0 +1,283 @@
+//! Deterministic VOPR-style fault-injection simulator and 1-minimal `ddmin_shrink` trace shrinker.
+//!
+//! Mirrors: crates/zed-rt/src/port_fault_sim.rs
+
+import rt.port_fault_wal.{
+  FaultKind,
+  FaultScheduleEntry,
+  WalRecovery,
+  WalVfsFile,
+  fault_kind_bit,
+  fault_mask_all,
+  fault_mask_contains,
+  recover_wal_bytes,
+  splitmix64_step,
+  wal_vfs_simulate_crash,
+};
+
+/// Default virtual wall-clock epoch anchor (`1_000_000_000` ns).
+local DEFAULT_WALL_NS = 1000000000;
+
+/// Default maximum clock skew step in nanoseconds (`5_000_000` ns).
+local DEFAULT_CLOCK_SKEW_NS = 5000000;
+
+/// Parts-per-million probability denominator (`1_000_000`).
+local FAULT_PPM_SCALE = 1000000;
+
+/// Minimum granularity for Zeller's `ddmin` algorithm (`2`).
+local DDMIN_MIN_GRAN = 2;
+
+/// Canonical list of all nine fault kinds in bit-index order.
+local ALL_FAULTS = [
+  #ioTimeout,
+  #eintr,
+  #tornWrite,
+  #fsyncDrop,
+  #reorderPending,
+  #permissionDenied,
+  #diskFull,
+  #clockSkew,
+  #crashStop,
+];
+
+/// Configuration for a deterministic fault-injection simulation run (`port_fault_sim.rs::FaultSimConfig`).
+///
+/// ## Fields
+/// - [seed]: Deterministic SplitMix64 root seed.
+/// - [fault_mask]: Enabled fault bitmask.
+/// - [fault_ppm]: Per-operation fault probability in parts-per-million (`0..=1_000_000`).
+/// - [clock_skew_max_ns]: Maximum wall-clock skew step in nanoseconds.
+struct FaultSimConfig { seed: int, fault_mask: int, fault_ppm: int, clock_skew_max_ns: int }
+
+/// Deterministic fault-injection simulator state (`port_fault_sim.rs::FaultSimPortHost`).
+///
+/// ## Fields
+/// - [config]: Active [FaultSimConfig].
+/// - [prng_state]: Current SplitMix64 state.
+/// - [step]: Next zero-based operation step index.
+/// - [vfs]: Dual durable-vs-pending [WalVfsFile].
+/// - [wall_ns]: Current virtual wall-clock timestamp.
+/// - [monotonic_ns]: Current virtual monotonic timestamp.
+/// - [crashed]: `true` after `#crashStop` until restarted.
+/// - [injected]: Recorded [FaultScheduleEntry] events.
+struct FaultSimState {
+  config: FaultSimConfig,
+  prng_state: int,
+  step: int,
+  vfs: WalVfsFile,
+  wall_ns: int,
+  monotonic_ns: int,
+  crashed: bool,
+  injected: [FaultScheduleEntry],
+}
+
+/// Result of one fault decision step (`FaultSimPortHost::decide_fault`).
+///
+/// ## Fields
+/// - [state]: Updated [FaultSimState].
+/// - [fault]: Selected [FaultKind] or `#none`.
+/// - [param]: Deterministic auxiliary parameter (`0` when `#none`).
+struct FaultDecision { state: FaultSimState, fault: FaultKind | #none, param: int }
+
+/// Outcome of 1-minimal delta-debugging shrinking (`port_fault_sim.rs::ShrinkResult`).
+///
+/// ## Fields
+/// - [original_len]: Original failing schedule length.
+/// - [minimal]: Shrunk failing [FaultScheduleEntry] schedule.
+/// - [iterations]: Number of oracle evaluations performed.
+/// - [is_one_minimal]: `true` iff removing any single entry clears the failure.
+struct ShrinkResult {
+  original_len: int,
+  minimal: [FaultScheduleEntry],
+  iterations: int,
+  is_one_minimal: bool,
+}
+
+/// Creates a default [FaultSimConfig] for [seed], [fault_mask], and [fault_ppm].
+///
+/// ## Params
+/// - [seed]: Deterministic root seed.
+/// - [fault_mask]: Enabled fault bitmask.
+/// - [fault_ppm]: Per-operation fault probability in PPM.
+///
+/// ## Returns
+/// Initialized [FaultSimConfig].
+fault_sim_config_new(seed: int, fault_mask: int, fault_ppm: int) -> FaultSimConfig = FaultSimConfig(
+  seed:,
+  fault_mask:,
+  fault_ppm:,
+  clock_skew_max_ns: DEFAULT_CLOCK_SKEW_NS,
+);
+
+/// Initializes a deterministic [FaultSimState] from [config].
+///
+/// ## Params
+/// - [config]: Active [FaultSimConfig].
+///
+/// ## Returns
+/// Clean [FaultSimState] with zero open handles and zero injected faults.
+fault_sim_new(config: FaultSimConfig) -> FaultSimState = FaultSimState(
+  config:,
+  prng_state: config.seed,
+  step: 0,
+  vfs: WalVfsFile(durable: [], pending: [], open_handles: 0),
+  wall_ns: DEFAULT_WALL_NS,
+  monotonic_ns: 0,
+  crashed: false,
+  injected: [],
+);
+
+/// Selects a deterministic fault for the next step restricted to [eligible] bitmask.
+///
+/// ## Params
+/// - [sim]: Current [FaultSimState].
+/// - [eligible]: Bitmask of fault kinds eligible for this operation.
+///
+/// ## Returns
+/// [FaultDecision] with updated state and optional fault.
+fault_sim_decide(sim: FaultSimState, eligible: int) -> FaultDecision {
+  active = bitAnd(sim.config.fault_mask, eligible);
+  cands = ALL_FAULTS.where(k -> fault_mask_contains(active, k));
+  if cands.len() == 0 || sim.config.fault_ppm <= 0 {
+    FaultDecision(state: sim, fault: #none, param: 0)
+  } else {
+    s1 = splitmix64_step(sim.prng_state);
+    fire = sim.config.fault_ppm >= FAULT_PPM_SCALE || s1.value mod FAULT_PPM_SCALE < sim.config.fault_ppm;
+    if !fire {
+      ns = FaultSimState(
+        config: sim.config,
+        prng_state: s1.state,
+        step: sim.step + 1,
+        vfs: sim.vfs,
+        wall_ns: sim.wall_ns,
+        monotonic_ns: sim.monotonic_ns,
+        crashed: sim.crashed,
+        injected: sim.injected,
+      );
+      FaultDecision(state: ns, fault: #none, param: 0)
+    } else {
+      s2 = splitmix64_step(s1.state);
+      s3 = splitmix64_step(s2.state);
+      idx = s2.value mod cands.len() else #divByZero -> 0;
+      chosen = cands[idx] else #notFound -> #ioTimeout;
+      entry = FaultScheduleEntry(step: sim.step, kind: chosen, param: s3.value);
+      ns = FaultSimState(
+        config: sim.config,
+        prng_state: s3.state,
+        step: sim.step + 1,
+        vfs: sim.vfs,
+        wall_ns: sim.wall_ns,
+        monotonic_ns: sim.monotonic_ns,
+        crashed: sim.crashed,
+        injected: sim.injected.push(entry),
+      );
+      FaultDecision(state: ns, fault: chosen, param: s3.value)
+    }
+  }
+}
+
+/// Triggers a deterministic crash on [sim] and recovers its WAL (`simulate_crash` + `recover_wal`).
+///
+/// ## Params
+/// - [sim]: Active [FaultSimState].
+/// - [crash_seed]: Deterministic crash seed.
+///
+/// ## Returns
+/// [WalRecovery] decoded from the post-crash durable image.
+fault_sim_crash_and_recover(sim: FaultSimState, crash_seed: int) -> WalRecovery {
+  post = wal_vfs_simulate_crash(sim.vfs, crash_seed, sim.config.fault_mask);
+  recover_wal_bytes(post.durable)
+}
+
+/// Verifies that [sim] has zero open virtual resources (`open_handles == 0`).
+///
+/// ## Params
+/// - [sim]: Target [FaultSimState].
+///
+/// ## Returns
+/// `true` iff `sim.vfs.open_handles == 0`.
+fault_sim_invariants_ok(sim: FaultSimState) -> bool = sim.vfs.open_handles == 0;
+
+/// Returns a copy of [items] omitting elements in `[start, end_idx)`.
+local omit_range(items: [FaultScheduleEntry], start: int, end_idx: int) -> [FaultScheduleEntry] {
+  lp = loop i {
+    initial .acc = [];
+    while i < items.len();
+    keep = i < start || i >= end_idx;
+    acc' = if keep then acc.push(
+      items[i] else #outOfBounds -> FaultScheduleEntry(step: 0, kind: #ioTimeout, param: 0),
+    ) else acc;
+  };
+  lp.acc
+}
+
+/// Deterministically shrinks a failing [schedule] to a 1-minimal reproducer (`ddmin_shrink`).
+///
+/// ## Params
+/// - [schedule]: Initial failing fault schedule.
+/// - [max_iters]: Upper bound on oracle evaluations.
+/// - [fails]: Deterministic failure predicate returning `true` iff a candidate still fails.
+///
+/// ## Returns
+/// [ShrinkResult] holding the 1-minimal schedule and verification flag.
+ddmin_shrink(
+  schedule: [FaultScheduleEntry],
+  max_iters: int,
+  fails: [FaultScheduleEntry] -> bool,
+) -> ShrinkResult {
+  lp = loop step {
+    initial .cur = schedule;
+    initial .iters = 0;
+    initial .gran = DDMIN_MIN_GRAN;
+    initial .done = false;
+    while !done && cur.len() >= DDMIN_MIN_GRAN && iters < max_iters;
+    n = if gran < cur.len() then gran else cur.len();
+    chunk = (cur.len() + n - 1) div n else #divByZero -> 1;
+    scan = loop idx {
+      initial .found = false;
+      initial .next_cur = cur;
+      initial .used = iters;
+      while !found && idx < n && used < max_iters;
+      start = idx * chunk;
+      end_raw = start + chunk;
+      end_idx = if end_raw < cur.len() then end_raw else cur.len();
+      comp = omit_range(cur, start, end_idx);
+      still_fails = if start < end_idx then fails(comp) else false;
+      used' = if start < end_idx then used + 1 else used;
+      found' = still_fails;
+      next_cur' = if still_fails then comp else next_cur;
+    };
+    next_gran = if scan.found { if n - 1 > DDMIN_MIN_GRAN then n - 1 else DDMIN_MIN_GRAN } else {
+      if n * 2 < cur.len() then n * 2 else cur.len()
+    };
+    cur' = scan.next_cur;
+    iters' = scan.used;
+    gran' = next_gran;
+    done' = !scan.found && n >= cur.len();
+  };
+  ver = loop j {
+    initial .ok = true;
+    initial .used = lp.iters;
+    while ok && j < lp.cur.len();
+    can_run = used < max_iters;
+    sub_fails = if can_run then fails(omit_range(lp.cur, j, j + 1)) else true;
+    used' = if can_run then used + 1 else used;
+    ok' = can_run && !sub_fails;
+  };
+  ShrinkResult(original_len: schedule.len(), minimal: lp.cur, iterations: ver.used, is_one_minimal: ver.ok)
+}
+
+/// Returns the combined bitmask of all nine fault kinds (`FaultMask::ALL`).
+///
+/// ## Returns
+/// Bitmask `511`.
+fault_sim_all_mask() -> int = fault_mask_all();
+
+/// Returns the bit for [kind] (`FaultKind::bit`).
+///
+/// ## Params
+/// - [kind]: Target [FaultKind].
+///
+/// ## Returns
+/// Single-bit integer mask.
+fault_sim_kind_bit(kind: FaultKind) -> int = fault_kind_bit(kind);

@@ -1,0 +1,228 @@
+//! Executable pure-Zed test suite and 4-way differential parity probe for `zed/lib/sim/` (`PortCaps = []`).
+
+import sim.fault_sim.{FaultEvent, fault_mask_all, fault_sim_crash_recover, fault_sim_new, fault_sim_write};
+
+import sim.shrink.{ddmin_shrink};
+
+import sim.wal_vfs.{
+  WalRecord,
+  wal_encode_record,
+  wal_recover,
+  wal_slice,
+  wal_vfs_append,
+  wal_vfs_close,
+  wal_vfs_crash,
+  wal_vfs_fsync,
+  wal_vfs_new,
+  wal_vfs_open,
+};
+
+/// Test seed A (`42`).
+local SEED_A = 42;
+
+/// Test seed B (`1337`).
+local SEED_B = 1337;
+
+/// Fault injection probability (`450_000` PPM = 45%).
+local TEST_PPM = 450000;
+
+/// Maximum `ddmin` shrinker iterations (`128`).
+local MAX_SHRINK_ITERS = 128;
+
+/// Fault bit for `#tornWrite` (`4`).
+local BIT_TORN_WRITE = 4;
+
+/// Compares two integer byte arrays for exact element-by-element equality.
+///
+/// ## Params
+/// - [a]: First byte array.
+/// - [b]: Second byte array.
+///
+/// ## Returns
+/// `true` iff both arrays have identical lengths and element values.
+bytes_equal(a: [int], b: [int]) -> bool {
+  if a.len() != b.len() { false } else {
+    lp = loop i {
+      initial .eq = true;
+      while i < a.len() && eq;
+      va = a[i] else #outOfBounds -> -1;
+      vb = b[i] else #outOfBounds -> -2;
+      eq' = va == vb;
+    };
+    lp.eq
+  }
+}
+
+/// Compares two fault event schedules for exact element-by-element equality.
+///
+/// ## Params
+/// - [a]: First fault schedule.
+/// - [b]: Second fault schedule.
+///
+/// ## Returns
+/// `true` iff both schedules have identical lengths, steps, kinds, and parameters.
+events_equal(a: [FaultEvent], b: [FaultEvent]) -> bool {
+  if a.len() != b.len() { false } else {
+    lp = loop i {
+      initial .eq = true;
+      while i < a.len() && eq;
+      ea = a[i] else #outOfBounds -> FaultEvent(step: -1, kind: #ioTimeout, param: -1);
+      eb = b[i] else #outOfBounds -> FaultEvent(step: -2, kind: #crashStop, param: -2);
+      eq' = ea.step == eb.step && ea.kind == eb.kind && ea.param == eb.param;
+    };
+    lp.eq
+  }
+}
+
+/// Verifies deterministic multi-seed replay: identical seed + mask yields identical fault schedule & WAL.
+///
+/// ## Params
+/// - [seed]: Root seed to run twice.
+///
+/// ## Returns
+/// `true` iff both runs produce identical schedules and durable images.
+check_determinism(seed: int) -> bool {
+  r1 = WalRecord(
+    seq: 1,
+    tx_id: 1,
+    strength: #transactional,
+    is_commit: true,
+    idem_key: [],
+    payload: [10, 20, 30],
+  );
+  r2 = WalRecord(
+    seq: 2,
+    tx_id: 0,
+    strength: #idempotent,
+    is_commit: true,
+    idem_key: [65, 66],
+    payload: [40, 50],
+  );
+  a1 = fault_sim_write(fault_sim_new(seed, fault_mask_all(), TEST_PPM), r1, true);
+  a2 = fault_sim_write(a1, r2, true);
+  b1 = fault_sim_write(fault_sim_new(seed, fault_mask_all(), TEST_PPM), r1, true);
+  b2 = fault_sim_write(b1, r2, true);
+  a2.prng == b2.prng
+    && events_equal(a2.events, b2.events)
+    && bytes_equal(a2.vfs.durable, b2.vfs.durable)
+    && bytes_equal(a2.vfs.pending, b2.vfs.pending)
+} test { 42 -> true, 1337 -> true }
+
+/// Verifies torn-write WAL prefix recovery, `#transactional` rollback, `#idempotent` dedup, and
+/// `open_handles == 0`.
+///
+/// ## Params
+/// - [_u]: Unused test input.
+///
+/// ## Returns
+/// `true` iff all durability and handle-reclamation invariants hold.
+check_wal_torn_and_durability(_u: int) -> bool {
+  v0 = wal_vfs_open(wal_vfs_new());
+  tx1a = WalRecord(
+    seq: 1,
+    tx_id: 10,
+    strength: #transactional,
+    is_commit: false,
+    idem_key: [],
+    payload: [1, 2],
+  );
+  tx1b = WalRecord(
+    seq: 2,
+    tx_id: 10,
+    strength: #transactional,
+    is_commit: true,
+    idem_key: [],
+    payload: [3, 4],
+  );
+  idem1 = WalRecord(
+    seq: 3,
+    tx_id: 0,
+    strength: #idempotent,
+    is_commit: true,
+    idem_key: [75, 49],
+    payload: [9],
+  );
+  idem2 = WalRecord(
+    seq: 4,
+    tx_id: 0,
+    strength: #idempotent,
+    is_commit: true,
+    idem_key: [75, 49],
+    payload: [9],
+  );
+  tx2u = WalRecord(
+    seq: 5,
+    tx_id: 20,
+    strength: #transactional,
+    is_commit: false,
+    idem_key: [],
+    payload: [7, 8],
+  );
+  v1 = wal_vfs_fsync(
+    wal_vfs_append(
+      wal_vfs_append(wal_vfs_append(wal_vfs_append(wal_vfs_append(v0, tx1a), tx1b), idem1), idem2),
+      tx2u,
+    ),
+  );
+  rec = wal_recover(v1.durable);
+  full_ok = rec.committed_tx_count == 2
+    && rec.rolled_back_tx_count == 1
+    && rec.idempotent_count == 1
+    && rec.deduplicated_retries == 1
+    && rec.discarded_tail_bytes == 0;
+  torn_tail = wal_slice(v1.durable, 0, v1.durable.len() - 5);
+  rec_torn = wal_recover(torn_tail);
+  torn_ok = rec_torn.committed_tx_count == 2 && rec_torn.discarded_tail_bytes > 0;
+  v_dirty = wal_vfs_append(
+    v1,
+    WalRecord(seq: 6, tx_id: 30, strength: #raw, is_commit: false, idem_key: [], payload: [5, 6, 7]),
+  );
+  crashed = wal_vfs_crash(v_dirty, SEED_B, BIT_TORN_WRITE);
+  handles_ok = crashed.open_handles == 0 && wal_vfs_close(v0).open_handles == 0;
+  full_ok && torn_ok && handles_ok
+} test { 0 -> true }
+
+/// Verifies 1-minimal `ddmin_shrink` reduces a 10-event failing schedule to its 2 interacting fault events.
+///
+/// ## Params
+/// - [_u]: Unused test input.
+///
+/// ## Returns
+/// `true` iff shrunk schedule has length `2`, `is_one_minimal == true`, and matches steps `2` & `7`.
+check_ddmin_one_minimal(_u: int) -> bool {
+  sched = [
+    FaultEvent(step: 0, kind: #ioTimeout, param: 1),
+    FaultEvent(step: 1, kind: #eintr, param: 2),
+    FaultEvent(step: 2, kind: #tornWrite, param: 3),
+    FaultEvent(step: 3, kind: #fsyncDrop, param: 4),
+    FaultEvent(step: 4, kind: #clockSkew, param: 5),
+    FaultEvent(step: 5, kind: #diskFull, param: 6),
+    FaultEvent(step: 6, kind: #reorderPending, param: 7),
+    FaultEvent(step: 7, kind: #crashStop, param: 8),
+    FaultEvent(step: 8, kind: #permissionDenied, param: 9),
+    FaultEvent(step: 9, kind: #ioTimeout, param: 10),
+  ];
+  oracle = (cand: [FaultEvent]) -> {
+    has_a = cand.where(e -> e.step == 2 && e.kind == #tornWrite).len() > 0;
+    has_b = cand.where(e -> e.step == 7 && e.kind == #crashStop).len() > 0;
+    has_a && has_b
+  };
+  res = ddmin_shrink(sched, MAX_SHRINK_ITERS, oracle);
+  res.minimal.len() == 2 && res.is_one_minimal && oracle(res.minimal)
+} test { 0 -> true }
+
+/// Deterministic 4-way differential parity entry point (kernel == Pre-PE JIT == Post-PE JIT == AOT ELF).
+///
+/// ## Returns
+/// Checksum `1111` when determinism, WAL torn-write recovery, `ddmin` shrink, and crash recovery all pass.
+main() -> int {
+  ok1 = if check_determinism(SEED_A) then 1000 else 0;
+  ok2 = if check_wal_torn_and_durability(0) then 100 else 0;
+  ok3 = if check_ddmin_one_minimal(0) then 10 else 0;
+  sim0 = fault_sim_new(SEED_A, fault_mask_all(), 0);
+  r = WalRecord(seq: 1, tx_id: 1, strength: #transactional, is_commit: true, idem_key: [], payload: [42]);
+  sim1 = fault_sim_write(sim0, r, true);
+  rec = fault_sim_crash_recover(sim1, SEED_B);
+  ok4 = if rec.committed_tx_count == 1 && wal_encode_record(r).len() > 0 then 1 else 0;
+  ok1 + ok2 + ok3 + ok4
+}

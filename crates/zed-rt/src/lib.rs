@@ -4,18 +4,12 @@
 //! compiled Zed executables stay well under 1 MB and decoupled from the compiler.
 //!
 //! # Architecture
-//! - [`word`]: 16-byte `#[repr(C)]` tagged [`Word`] ABI (`Unit`, `Bool`, `Int`,
-//!   `F64` with canonical quiet NaN, bare `Atom`, and `HeapPtr`) plus inline scalar ops.
-//! - [`heap`]: Single-allocation `[RcHeader | payload]` precise RC heap (`RtHeap`)
-//!   with iterative `O(1)`-stack deallocation, Perceus uniqueness & in-place reuse,
-//!   and explicit memory-budget accounting.
-//! - [`rope`]: AVL-balanced immutable UTF-8 rope strings with `O(1)` amortized
-//!   concatenation and `O(log N)` byte/char indexing and boundary-checked splitting.
-//! - [`objects`]: Tuples, flat arrays, boxed arbitrary-precision integers, tagged
-//!   failure atom payloads, and closures.
+//! - [`word`]: 16-byte `#[repr(C)]` tagged [`Word`] ABI and inline scalar ops.
+//! - [`heap`]: Precise RC heap (`RtHeap`) with Perceus reuse and budget accounting.
+//! - [`rope`]: AVL-balanced immutable UTF-8 rope strings.
+//! - [`objects`]: Tuples, flat arrays, boxed bigints, atoms, and closures.
 //! - [`limits`]: Checked `MainLimits` resource configuration and [`LimitTracker`].
-//! - [`ports`]: Capability-based R1 ports (`stdio`, `fs`, `clock`) with [`MemoryPortHost`]
-//!   and [`StdPortHost`].
+//! - [`ports`], [`port_fault_sim`], [`port_fault_wal`]: Capability ports & deterministic fault sim.
 //! - [`replay`]: Lossless binary [`ReplayLog`], [`RecordingHost`], and [`ReplayHost`].
 //! - [`stack`]: Explicit recursion depth [`StackGuard`] and per-execution [`RtContext`].
 //! - [`abi`]: Unmangled `extern "C" fn zed_rt_*` entrypoints for Cranelift JIT & AOT.
@@ -181,6 +175,8 @@ mod pmap_remove;
 pub mod pmu_abi;
 pub mod pmu_port;
 mod port_cap;
+pub mod port_fault_sim;
+pub mod port_fault_wal;
 pub mod port_fs;
 mod port_host_ext;
 mod port_io_reason;
@@ -413,6 +409,8 @@ pub use pmu_port::{
     MAX_OPEN_PMU_HANDLES, PmuError, PmuReading, PmuRegistry, ScriptedPmuPlan, ScriptedPmuStep,
     map_linux_read_error, validate_pmu_reading,
 };
+pub use port_fault_sim::{FaultScheduleEntry, FaultSimConfig, FaultSimPortHost, ddmin_shrink};
+pub use port_fault_wal::{CrashSummary, FaultKind, FaultMask, FaultPrng, WalRecord, WalVfs};
 pub use port_mock::{
     FaultScript, FaultTarget, FsDirEvent, LogEvent, MockFault, MockFs, MockFsNode, MockNet,
     MockPortHost, MockProc, MockStore, NetEvent, PolicyEvent, ProcEvent, RandomEvent,

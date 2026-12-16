@@ -1,0 +1,79 @@
+//! Pure-Zed 1-minimal `ddmin` delta-debugging trace shrinker (`zed/lib/sim/shrink.zed`, `PortCaps = []`).
+
+import sim.fault_sim.{FaultEvent};
+
+/// Minimum partition count for Zeller's `ddmin` algorithm (`2`).
+local DDMIN_MIN_GRAN = 2;
+
+/// Outcome of 1-minimal delta-debugging trace shrinking.
+///
+/// ## Fields
+/// - [original_len]: Original failing schedule length.
+/// - [minimal]: Shrunk failing [FaultEvent] schedule.
+/// - [iterations]: Number of predicate evaluations performed.
+/// - [is_one_minimal]: `true` iff removing any single entry clears the failure.
+struct ShrinkOutcome { original_len: int, minimal: [FaultEvent], iterations: int, is_one_minimal: bool }
+
+/// Returns [items] with indices `[start, end_idx)` omitted.
+local omit_slice(items: [FaultEvent], start: int, end_idx: int) -> [FaultEvent] {
+  lp = loop i {
+    initial .acc = [];
+    while i < items.len();
+    keep = i < start || i >= end_idx;
+    ev = items[i] else #outOfBounds -> FaultEvent(step: 0, kind: #ioTimeout, param: 0);
+    acc' = if keep then acc.push(ev) else acc;
+  };
+  lp.acc
+}
+
+/// Deterministically shrinks a failing [schedule] to a 1-minimal failing reproducer within [max_iters].
+///
+/// ## Params
+/// - [schedule]: Initial failing [FaultEvent] list.
+/// - [max_iters]: Maximum oracle evaluations allowed.
+/// - [fails]: Deterministic predicate returning `true` iff candidate still triggers failure.
+///
+/// ## Returns
+/// [ShrinkOutcome] containing the shrunk schedule and verified 1-minimality flag.
+ddmin_shrink(schedule: [FaultEvent], max_iters: int, fails: [FaultEvent] -> bool) -> ShrinkOutcome {
+  lp = loop round {
+    initial .cur = schedule;
+    initial .iters = 0;
+    initial .gran = DDMIN_MIN_GRAN;
+    initial .done = false;
+    while !done && cur.len() >= DDMIN_MIN_GRAN && iters < max_iters;
+    n = if gran < cur.len() then gran else cur.len();
+    chunk = (cur.len() + n - 1) div n else #divByZero -> 1;
+    scan = loop idx {
+      initial .found = false;
+      initial .next_cur = cur;
+      initial .used = iters;
+      while !found && idx < n && used < max_iters;
+      start = idx * chunk;
+      end_raw = start + chunk;
+      end_idx = if end_raw < cur.len() then end_raw else cur.len();
+      comp = omit_slice(cur, start, end_idx);
+      still_fails = if start < end_idx then fails(comp) else false;
+      used' = if start < end_idx then used + 1 else used;
+      found' = still_fails;
+      next_cur' = if still_fails then comp else next_cur;
+    };
+    next_gran = if scan.found { if n - 1 > DDMIN_MIN_GRAN then n - 1 else DDMIN_MIN_GRAN } else {
+      if n * 2 < cur.len() then n * 2 else cur.len()
+    };
+    cur' = scan.next_cur;
+    iters' = scan.used;
+    gran' = next_gran;
+    done' = !scan.found && n >= cur.len();
+  };
+  ver = loop j {
+    initial .ok = true;
+    initial .used = lp.iters;
+    while ok && j < lp.cur.len();
+    can_run = used < max_iters;
+    sub_fails = if can_run then fails(omit_slice(lp.cur, j, j + 1)) else true;
+    used' = if can_run then used + 1 else used;
+    ok' = can_run && !sub_fails;
+  };
+  ShrinkOutcome(original_len: schedule.len(), minimal: lp.cur, iterations: ver.used, is_one_minimal: ver.ok)
+}
