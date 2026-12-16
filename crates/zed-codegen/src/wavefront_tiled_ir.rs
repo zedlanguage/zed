@@ -1,6 +1,6 @@
-//! Pure safe Cranelift SSA IR builders (`#![forbid(unsafe_code)]`) for `W7`
-//! `R x C` anti-diagonal tiled 2D wavefront callbacks, inline serial ring-2
-//! fallback kernels, and automatic work-quantum / target-aware dispatch wrappers.
+//! Pure safe Cranelift SSA IR builders (`#![forbid(unsafe_code)]`) for `W7` / `O20`
+//! inline serial ring-2 fallback kernels and automatic work-quantum / target-aware
+//! dispatch wrappers.
 
 #![forbid(unsafe_code)]
 
@@ -11,16 +11,21 @@ use cranelift_codegen::ir::{
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 
-fn load_i64(b: &mut FunctionBuilder<'_>, base: Value, idx: Value) -> Value {
+const TRUSTED: MachMemFlags = MachMemFlags::trusted();
+
+fn idx_addr(b: &mut FunctionBuilder<'_>, base: Value, idx: Value) -> Value {
     let off = b.ins().ishl_imm_u(idx, 3);
-    let addr = b.ins().iadd(base, off);
-    b.ins().load(types::I64, MachMemFlags::trusted(), addr, 0)
+    b.ins().iadd(base, off)
+}
+
+pub(crate) fn load_i64(b: &mut FunctionBuilder<'_>, base: Value, idx: Value) -> Value {
+    let addr = idx_addr(b, base, idx);
+    b.ins().load(types::I64, TRUSTED, addr, 0)
 }
 
 fn store_i64(b: &mut FunctionBuilder<'_>, base: Value, idx: Value, val: Value) {
-    let off = b.ins().ishl_imm_u(idx, 3);
-    let addr = b.ins().iadd(base, off);
-    b.ins().store(MachMemFlags::trusted(), val, addr, 0);
+    let addr = idx_addr(b, base, idx);
+    b.ins().store(TRUSTED, val, addr, 0);
 }
 
 fn emit_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, count: Value) {
@@ -43,7 +48,12 @@ fn emit_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, count
     b.seal_block(done);
 }
 
-fn emit_guarded_store_idx(b: &mut FunctionBuilder<'_>, base: Value, idx: Value, val: Value) {
+pub(crate) fn emit_guarded_store_idx(
+    b: &mut FunctionBuilder<'_>,
+    base: Value,
+    idx: Value,
+    val: Value,
+) {
     let non_null = b.ins().icmp_imm_s(IntCC::NotEqual, base, 0);
     let (do_store, cont) = (b.create_block(), b.create_block());
     b.ins().brif(non_null, do_store, &[], cont, &[]);
@@ -67,20 +77,8 @@ fn emit_guarded_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Valu
     b.seal_block(done_b);
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "degenerate n==0 serial boundary helper threads builder, dims, boundary pointers, exit block, and ok sentinel"
-)]
-fn emit_serial_n0(
-    b: &mut FunctionBuilder<'_>,
-    m: Value,
-    left_col: Value,
-    last_row_out: Value,
-    last_col_out: Value,
-    result_out: Value,
-    exit: Block,
-    ok_val: Value,
-) {
+fn emit_serial_n0(b: &mut FunctionBuilder<'_>, ps: &[Value], exit: Block, ok_val: Value) {
+    let (m, left_col, last_row_out, last_col_out, result_out) = (ps[0], ps[3], ps[4], ps[5], ps[7]);
     let zero = b.ins().iconst(types::I64, 0);
     let m_p1 = b.ins().iadd_imm_s(m, 1);
     let corner = load_i64(b, left_col, m);
@@ -97,9 +95,8 @@ fn emit_serial_work_call(
     exit: Block,
     ok_val: Value,
 ) {
-    let (m, n, top_row, left_col, last_row_out, last_col_out, env_ptr, result_out, fail_cell_out) = (
-        ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7], ps[8],
-    );
+    let (m, n, top_row, left_col, last_row_out) = (ps[0], ps[1], ps[2], ps[3], ps[4]);
+    let (last_col_out, env_ptr, result_out, fail_cell_out) = (ps[5], ps[6], ps[7], ps[8]);
     let zero = b.ins().iconst(types::I64, 0);
     let n_p1 = b.ins().iadd_imm_s(n, 1);
     emit_copy_i64_loop(b, top_row, last_row_out, n_p1);
@@ -109,20 +106,18 @@ fn emit_serial_work_call(
     let has_lc = b.ins().icmp_imm_s(IntCC::NotEqual, last_col_out, 0);
     let lc_plus8 = b.ins().iadd_imm_s(last_col_out, 8);
     let right_out = b.ins().select(has_lc, lc_plus8, zero);
-    let call = b.ins().call(
-        tile_ref,
-        &[
-            zero,
-            m,
-            zero,
-            n,
-            last_row_out,
-            left_in,
-            right_out,
-            env_ptr,
-            fail_cell_out,
-        ],
-    );
+    let args = [
+        zero,
+        m,
+        zero,
+        n,
+        last_row_out,
+        left_in,
+        right_out,
+        env_ptr,
+        fail_cell_out,
+    ];
+    let call = b.ins().call(tile_ref, &args);
     let rc = b.inst_results(call)[0];
     let ok = b.ins().icmp_imm_s(IntCC::SignedLessThan, rc, 0);
     let ok_blk = b.create_block();
@@ -135,7 +130,7 @@ fn emit_serial_work_call(
 }
 
 /// Emits native Cranelift SSA for inline serial single-row / ring-2 2D execution:
-/// `(m, n, top_row, left_col, last_row_out, last_col_out, env_ptr, result_out, fail_cell_out) -> i64`.
+/// `(m, n, top, left, last_row, last_col, env, result_out, fail_cell_out) -> i64`.
 pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
     module: &mut M,
     func: &mut Function,
@@ -151,29 +146,26 @@ pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
     b.seal_block(entry);
 
     let ps: Vec<Value> = b.block_params(entry).to_vec();
-    let (m, n, top_row, left_col, last_row_out, last_col_out, result_out) =
-        (ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[7]);
+    let (m, n, top_row, last_row_out, last_col_out, result_out) =
+        (ps[0], ps[1], ps[2], ps[4], ps[5], ps[7]);
     let (ok_val, err_val, zero) = (
         b.ins().iconst(types::I64, -1),
         b.ins().iconst(types::I64, -2),
         b.ins().iconst(types::I64, 0),
     );
-    let (exit, chk_m0, chk_n0, m0_blk, n0_blk, work_blk) = (
-        b.create_block(),
-        b.create_block(),
-        b.create_block(),
-        b.create_block(),
-        b.create_block(),
-        b.create_block(),
-    );
+    let (exit, chk_m0, chk_n0) = (b.create_block(), b.create_block(), b.create_block());
+    let (m0_blk, n0_blk, work_blk) = (b.create_block(), b.create_block(), b.create_block());
     b.append_block_param(exit, types::I64);
-    let b0 = b.ins().icmp_imm_s(IntCC::SignedLessThan, m, 0);
-    let b1 = b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
-    let b2 = b.ins().icmp_imm_s(IntCC::Equal, m, i64::MAX);
-    let b3 = b.ins().icmp_imm_s(IntCC::Equal, n, i64::MAX);
-    let bad0 = b.ins().bor(b0, b1);
-    let bad1 = b.ins().bor(b2, b3);
-    let bad = b.ins().bor(bad0, bad1);
+    let (m_neg, n_neg) = (
+        b.ins().icmp_imm_s(IntCC::SignedLessThan, m, 0),
+        b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0),
+    );
+    let (m_max, n_max) = (
+        b.ins().icmp_imm_s(IntCC::Equal, m, i64::MAX),
+        b.ins().icmp_imm_s(IntCC::Equal, n, i64::MAX),
+    );
+    let (neg, maxd) = (b.ins().bor(m_neg, n_neg), b.ins().bor(m_max, n_max));
+    let bad = b.ins().bor(neg, maxd);
     b.ins()
         .brif(bad, exit, &[BlockArg::Value(err_val)], chk_m0, &[]);
 
@@ -198,16 +190,7 @@ pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
 
     b.switch_to_block(n0_blk);
     b.seal_block(n0_blk);
-    emit_serial_n0(
-        &mut b,
-        m,
-        left_col,
-        last_row_out,
-        last_col_out,
-        result_out,
-        exit,
-        ok_val,
-    );
+    emit_serial_n0(&mut b, &ps, exit, ok_val);
 
     b.switch_to_block(work_blk);
     b.seal_block(work_blk);
@@ -217,5 +200,109 @@ pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
     b.seal_block(exit);
     let ret = b.block_params(exit)[0];
     b.ins().return_(&[ret]);
+    b.finalize(target_cfg);
+}
+
+/// Optional parallel dispatch target configuration for [`build_wavefront_auto_dispatch_ir`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParallelDispatchTarget {
+    pub(crate) rt_tiled_2d_fid: ClifFuncId,
+    pub(crate) tile_cb_fid: ClifFuncId,
+    pub(crate) tile_r: usize,
+    pub(crate) tile_c: usize,
+    pub(crate) min_work_quantum: usize,
+}
+
+fn emit_serial_dispatch_call(b: &mut FunctionBuilder<'_>, ser_ref: FuncRef, ps: &[Value]) -> Value {
+    let call = b.ins().call(
+        ser_ref,
+        &[
+            ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[7], ps[8], ps[10],
+        ],
+    );
+    b.inst_results(call)[0]
+}
+
+fn emit_auto_dispatch_branches(
+    b: &mut FunctionBuilder<'_>,
+    ser_ref: FuncRef,
+    rt_ref: FuncRef,
+    cb_ref: FuncRef,
+    p: ParallelDispatchTarget,
+    ps: &[Value],
+) {
+    let (m, n, workers) = (ps[0], ps[1], ps[6]);
+    let m_pos = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, m, 0);
+    let n_pos = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, n, 0);
+    let not_one = b.ins().icmp_imm_s(IntCC::NotEqual, workers, 1);
+    let cells = b.ins().imul(m, n);
+    let hi = b.ins().umulhi(m, n);
+    let hi_nz = b.ins().icmp_imm_s(IntCC::NotEqual, hi, 0);
+    let min_q = b.ins().iconst(types::I64, p.min_work_quantum as i64);
+    let ge_q = b
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, cells, min_q);
+    let over_q = b.ins().bor(hi_nz, ge_q);
+    let c0 = b.ins().band(m_pos, n_pos);
+    let c1 = b.ins().band(c0, not_one);
+    let take_par = b.ins().band(c1, over_q);
+
+    let (par_blk, ser_blk) = (b.create_block(), b.create_block());
+    b.ins().brif(take_par, par_blk, &[], ser_blk, &[]);
+
+    b.switch_to_block(par_blk);
+    b.seal_block(par_blk);
+    let tile_r_v = b.ins().iconst(types::I64, p.tile_r as i64);
+    let tile_c_v = b.ins().iconst(types::I64, p.tile_c as i64);
+    let cb_addr = b.ins().func_addr(types::I64, cb_ref);
+    let par_call = b.ins().call(
+        rt_ref,
+        &[
+            ps[0], ps[1], tile_r_v, tile_c_v, ps[2], ps[3], ps[4], ps[5], ps[6], cb_addr, ps[7],
+            ps[8], ps[9], ps[10],
+        ],
+    );
+    let par_rc = b.inst_results(par_call)[0];
+    b.ins().return_(&[par_rc]);
+
+    b.switch_to_block(ser_blk);
+    b.seal_block(ser_blk);
+    let ser_rc = emit_serial_dispatch_call(b, ser_ref, ps);
+    b.ins().return_(&[ser_rc]);
+}
+
+/// Emits native Cranelift SSA for the automatic 2D wavefront dispatch wrapper:
+/// `(m, n, top, left, last_row, last_col, workers, env, res, fail_w, fail_c) -> i64`.
+pub(crate) fn build_wavefront_auto_dispatch_ir<M: Module>(
+    module: &mut M,
+    func: &mut Function,
+    serial_fid: ClifFuncId,
+    parallel: Option<ParallelDispatchTarget>,
+) {
+    let target_cfg = module.target_config();
+    let ser_ref = module.declare_func_in_func(serial_fid, func);
+    let par_refs = parallel.map(|p| {
+        (
+            module.declare_func_in_func(p.rt_tiled_2d_fid, func),
+            module.declare_func_in_func(p.tile_cb_fid, func),
+            p,
+        )
+    });
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(func, &mut fb_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let ps: Vec<Value> = b.block_params(entry).to_vec();
+    match par_refs {
+        Some((rt_ref, cb_ref, p)) => {
+            emit_auto_dispatch_branches(&mut b, ser_ref, rt_ref, cb_ref, p, &ps);
+        }
+        None => {
+            let rc = emit_serial_dispatch_call(&mut b, ser_ref, &ps);
+            b.ins().return_(&[rc]);
+        }
+    }
     b.finalize(target_cfg);
 }
