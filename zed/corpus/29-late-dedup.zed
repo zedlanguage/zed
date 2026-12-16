@@ -16,10 +16,12 @@ ALLOWED_LATENESS = 5;
 // Parses `"id t value"`; uses `t = -1` as a sentinel so malformed lines are filtered out.
 parse(l: Utf8String) -> Reading {
   w = l.split(" ");
+  t_raw = w[1] else #outOfBounds -> "";
+  v_raw = w[2] else #outOfBounds -> "";
   Reading(
     id: w[0] else #outOfBounds -> "",
-    t: int(w[1] else #outOfBounds -> "") else #invalid -> -1,
-    v: int(w[2] else #outOfBounds -> "") else #invalid -> 0,
+    t: int(t_raw) else #invalid -> -1,
+    v: int(v_raw) else #invalid -> 0,
   )
 }
 

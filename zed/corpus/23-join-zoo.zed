@@ -11,10 +11,12 @@ LOW_KEY_LIMIT = 10;
 
 parse(l: Utf8String) -> Row {
   w = l.split(" ");
+  id_raw = w[1] else (#ioError | #outOfBounds) -> "";
+  n_raw = w[2] else (#ioError | #outOfBounds) -> "";
   Row(
     side: w[0] else (#ioError | #outOfBounds) -> "",
-    id: int(w[1] else (#ioError | #outOfBounds) -> "") else #invalid -> -1,
-    n: int(w[2] else (#ioError | #outOfBounds) -> "") else #invalid -> 0,
+    id: int(id_raw) else #invalid -> -1,
+    n: int(n_raw) else #invalid -> 0,
   )
 }
 

@@ -18,7 +18,8 @@ parse(l: Utf8String) -> Tx {
   w = l.split(" ");
   kind = w[0] else (#ioError | #outOfBounds) -> "";
   id = w[1] else (#ioError | #outOfBounds) -> "";
-  amt = int(w[2] else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
+  amt_raw = w[2] else (#ioError | #outOfBounds) -> "";
+  amt = int(amt_raw) else #invalid -> 0;
   if kind == "open" { #open(id:) } else if kind == "dep" { #deposit(id:, amt:) } else if kind == "wd" {
     #withdraw(id:, amt:)
   } else { #bad }

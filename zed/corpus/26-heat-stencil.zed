@@ -12,7 +12,8 @@ CENTER_WEIGHT = 2;
 STENCIL_DIV = 4;
 
 main(m: MainArgs) {
-  steps = int(m.stdin[0] else (#ioError | #outOfBounds) -> "") else #invalid -> 0;
+  steps_raw = m.stdin[0] else (#ioError | #outOfBounds) -> "";
+  steps = int(steps_raw) else #invalid -> 0;
   init = (m.stdin[1] else (#ioError | #outOfBounds) -> "")
     .split(" ")
     .map(s -> int(s) else #invalid -> 0).orderedValues;

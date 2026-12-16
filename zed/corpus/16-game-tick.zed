@@ -11,10 +11,12 @@ MAX_POS = 10;
 
 parse(l: Utf8String) -> Ev {
   w = l.split(" ");
+  tick_raw = w[0] else (#badEncoding | #ioError | #outOfBounds) -> "";
+  dx_raw = w[2] else (#badEncoding | #ioError | #outOfBounds) -> "";
   Ev(
-    tick: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0,
+    tick: int(tick_raw) else #invalid -> 0,
     player: w[1] else (#badEncoding | #ioError | #outOfBounds) -> "",
-    dx: int(w[2] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0,
+    dx: int(dx_raw) else #invalid -> 0,
   )
 }
 

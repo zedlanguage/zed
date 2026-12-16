@@ -1,6 +1,57 @@
 //! Standard Zed scalar integer and IEEE-754 floating-point math prelude helpers and target-overridable math
 //! intrinsics (`design/05-04 §5b`).
 
+/// IEEE-754 binary64 integer-rounding magic offset `2^52`.
+local TWO_POW_52 = 4503599627370496.0;
+
+/// IEEE-754 binary64 half-ULP reciprocal `2^53`.
+local TWO_POW_53 = 9007199254740992.0;
+
+/// Veltkamp-Dekker 27-bit splitting factor `2^27 + 1` for exact `f64` products.
+local VELTKAMP_SPLIT = 134217729.0;
+
+/// Half-ULP at `[0.5, 1.0)` (`2^-53`) for correctly rounded square root refinement.
+local F64_HALF_ULP = 1.1102230246251565e-16;
+
+/// One ULP at `[1.0, 2.0)` (`2^-52`) for correctly rounded square root refinement.
+local F64_ULP = 2.220446049250313e-16;
+
+/// Coarse range-reduction factor `2^24` for `sqrt` mantissa scaling.
+local TWO_POW_24 = 16777216.0;
+
+/// Inverse coarse range-reduction factor `2^-24` for `sqrt` mantissa scaling.
+local INV_TWO_POW_24 = 0.000000059604644775390625;
+
+/// Square root of `TWO_POW_24` (`2^12`) applied to the `sqrt` scale accumulator.
+local TWO_POW_12 = 4096.0;
+
+/// Inverse of `TWO_POW_12` (`2^-12`) applied to the `sqrt` scale accumulator.
+local INV_TWO_POW_12 = 0.000244140625;
+
+/// Number of Newton-Raphson iterations used for reduced-range `sqrt`.
+local SQRT_NEWTON_STEPS = 12;
+
+/// Power-of-two scaling base `2^16` used in logarithmic FMA rescaling.
+local TWO_POW_16 = 65536.0;
+
+/// Maximum normal IEEE-754 binary64 unbiased exponent (`1023`).
+local F64_MAX_EXP = 1023;
+
+/// Minimum normal IEEE-754 binary64 unbiased exponent (`-1022`).
+local F64_MIN_NORMAL_EXP = -1022;
+
+/// Highest subnormal IEEE-754 binary64 unbiased exponent (`-1023`).
+local F64_SUBNORMAL_BOUNDARY_EXP = -1023;
+
+/// Lowest representable subnormal boundary exponent (`-1075`) below which results underflow to zero.
+local F64_MIN_SUBNORMAL_EXP = -1075;
+
+/// Exponent difference threshold beyond which the smaller FMA addend is collapsed to a sticky bit.
+local FMA_DIFF_LIMIT = 110;
+
+/// Exponent used to construct the sticky-bit magnitude `2^-112` in software FMA.
+local FMA_TINY_EXP = -112;
+
 /// Returns the non-negative magnitude of integer [n].
 local abs_nonneg(n: int) -> int = if n < 0 then -n else n;
 
@@ -77,13 +128,12 @@ sat_sub(a: int, b: int) -> int = if a > b then a - b else 0;
 fabs(x: f64) -> f64 = if x != x then x else if x == 0.0 then 0.0 else if x < 0.0 then -x else x;
 
 /// Rounds non-negative `f64` [a] (`< 2^52`) to nearest even integer via magic-number addition.
-local math_round_pos(a: f64) -> f64 = a + 4503599627370496.0 - 4503599627370496.0;
+local math_round_pos(a: f64) -> f64 = a + TWO_POW_52 - TWO_POW_52;
 
 /// Truncates `f64` [x] toward zero preserving NaN, infinities, and signed zero.
-local math_trunc_body(x: f64) -> f64 = if x != x
-  || x == 0.0
-  || x >= 4503599627370496.0
-  || x <= -4503599627370496.0 { x } else {
+local math_trunc_body(x: f64) -> f64 = if x != x || x == 0.0 || x >= TWO_POW_52 || x <= -TWO_POW_52 {
+  x
+} else {
   a = if x < 0.0 then -x else x;
   r = math_round_pos(a);
   t = if r > a then r - 1.0 else r;
@@ -92,9 +142,8 @@ local math_trunc_body(x: f64) -> f64 = if x != x
 
 /// Rounds [x] to the nearest IEEE-754 integer, breaking halfway ties to even.
 @intrinsic("math.round_even")
-round_even(x: f64) -> f64 = if x != x || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
-  x
-} else if x < 0.0 { -math_round_pos(-x) } else { math_round_pos(x) };
+round_even(x: f64) -> f64 = if x != x || x == 0.0 || x >= TWO_POW_52 || x <= -TWO_POW_52 { x } else if x
+  < 0.0 { -math_round_pos(-x) } else { math_round_pos(x) };
 
 /// Truncates [x] toward zero to an integral IEEE-754 `f64`.
 @intrinsic("math.trunc")
@@ -102,18 +151,16 @@ trunc_f64(x: f64) -> f64 = math_trunc_body(x);
 
 /// Returns the greatest integral `f64` less than or equal to [x].
 @intrinsic("math.floor")
-floor_f64(x: f64) -> f64 = if x != x || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
-  x
-} else if x >= 0.0 { math_trunc_body(x) } else {
+floor_f64(x: f64) -> f64 = if x != x || x == 0.0 || x >= TWO_POW_52 || x <= -TWO_POW_52 { x } else if x
+  >= 0.0 { math_trunc_body(x) } else {
   t = math_trunc_body(x);
   if t > x then t - 1.0 else t
 };
 
 /// Returns the least integral `f64` greater than or equal to [x].
 @intrinsic("math.ceil")
-ceil_f64(x: f64) -> f64 = if x != x || x == 0.0 || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
-  x
-} else if x <= 0.0 { math_trunc_body(x) } else {
+ceil_f64(x: f64) -> f64 = if x != x || x == 0.0 || x >= TWO_POW_52 || x <= -TWO_POW_52 { x } else if x
+  <= 0.0 { math_trunc_body(x) } else {
   t = math_trunc_body(x);
   if t < x then t + 1.0 else t
 };
@@ -147,22 +194,23 @@ local math_sqrt_newton(m: f64, g: f64, steps: int) -> f64 = if steps <= 0 then g
 /// Correctly rounds approximate square root [g] of [m] using Dekker splitting.
 local math_sqrt_refine(m: f64, g: f64) -> f64 {
   p = g * g;
-  cg = 134217729.0 * g;
+  cg = VELTKAMP_SPLIT * g;
   gh = cg - (cg - g);
   gl = g - gh;
   e = gh * gh - p + 2.0 * gh * gl + gl * gl;
   rem = m - p - e;
-  ulp_up = if g < 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
-  ulp_dn = if g <= 1.0 then 1.1102230246251565e-16 else 2.220446049250313e-16;
+  ulp_up = if g < 1.0 then F64_HALF_ULP else F64_ULP;
+  ulp_dn = if g <= 1.0 then F64_HALF_ULP else F64_ULP;
   if rem > g * ulp_up then g + ulp_up else if rem <= -(g * ulp_dn) then g - ulp_dn else g
 }
 
 /// Range-reduces positive finite [m] into `[0.25, 4.0)` tracking power-of-two factor [s].
-local math_sqrt_scale(m: f64, s: f64) -> f64 = if m >= 16777216.0 {
-  math_sqrt_scale(m * 0.000000059604644775390625, s * 4096.0)
-} else if m < 0.000000059604644775390625 { math_sqrt_scale(m * 16777216.0, s * 0.000244140625) } else if m
-  >= 4.0 { math_sqrt_scale(m * 0.25, s * 2.0) } else if m < 0.25 { math_sqrt_scale(m * 4.0, s * 0.5) } else {
-  math_sqrt_refine(m, math_sqrt_newton(m, 1.0, 12)) * s
+local math_sqrt_scale(m: f64, s: f64) -> f64 = if m >= TWO_POW_24 {
+  math_sqrt_scale(m * INV_TWO_POW_24, s * TWO_POW_12)
+} else if m < INV_TWO_POW_24 { math_sqrt_scale(m * TWO_POW_24, s * INV_TWO_POW_12) } else if m >= 4.0 {
+  math_sqrt_scale(m * 0.25, s * 2.0)
+} else if m < 0.25 { math_sqrt_scale(m * 4.0, s * 0.5) } else {
+  math_sqrt_refine(m, math_sqrt_newton(m, 1.0, SQRT_NEWTON_STEPS)) * s
 };
 
 /// Correctly rounded IEEE-754 square root of [x].
@@ -176,7 +224,7 @@ local fma_abs(x: f64) -> f64 = if x < 0.0 then -x else x;
 
 /// Scales finite [x] by `2^k` in logarithmic steps without intermediate overflow.
 local fma_scale(x: f64, k: int) -> f64 {
-  p16 = 65536.0;
+  p16 = TWO_POW_16;
   p64 = p16 * p16 * p16 * p16;
   p256 = p64 * p64 * p64 * p64;
   if k >= 256 { fma_scale(x * p256, k - 256) } else if k <= -256 {
@@ -192,7 +240,7 @@ local fma_scale(x: f64, k: int) -> f64 {
 /// Normalizes non-zero finite [x] into `[1.0, 2.0)` returning `(mantissa, exponent)` offset by [e].
 local fma_norm(x: f64, e: int) -> (f64, int) {
   ax = fma_abs(x);
-  p16 = 65536.0;
+  p16 = TWO_POW_16;
   p64 = p16 * p16 * p16 * p16;
   p256 = p64 * p64 * p64 * p64;
   if ax >= p256 { fma_norm(x * (1.0 / p256), e + 256) } else if ax < 1.0 / p256 {
@@ -212,8 +260,8 @@ local fma_norm(x: f64, e: int) -> (f64, int) {
 local fma_round_odd(w: f64, r: f64) -> f64 = if r == 0.0 || w == 0.0 { w } else {
   wm, we = fma_norm(w, 0);
   am = fma_abs(wm);
-  half_u = 1.0 / 9007199254740992.0;
-  ulp = 1.0 / 4503599627370496.0;
+  half_u = 1.0 / TWO_POW_53;
+  ulp = 1.0 / TWO_POW_52;
   if am + half_u != am { w } else {
     adj = if r > 0.0 { if wm == -1.0 then wm + half_u else wm + ulp } else if wm == 1.0 { wm - half_u } else {
       wm - ulp
@@ -226,19 +274,19 @@ local fma_round_odd(w: f64, r: f64) -> f64 = if r == 0.0 || w == 0.0 { w } else 
 local fma_finish_scaled(res_hi: f64, rem: f64, em: int) -> f64 = if res_hi == 0.0 { 0.0 } else {
   sm, se = fma_norm(res_hi, 0);
   ef = em + se;
-  if ef > 1023 { if res_hi < 0.0 then -1.0 / 0.0 else 1.0 / 0.0 } else if ef >= -1022 {
+  if ef > F64_MAX_EXP { if res_hi < 0.0 then -1.0 / 0.0 else 1.0 / 0.0 } else if ef >= F64_MIN_NORMAL_EXP {
     fma_scale(res_hi, em)
-  } else if ef < -1075 { if res_hi < 0.0 then -0.0 else 0.0 } else {
-    sub_in = if ef == -1023 {
+  } else if ef < F64_MIN_SUBNORMAL_EXP { if res_hi < 0.0 then -0.0 else 0.0 } else {
+    sub_in = if ef == F64_SUBNORMAL_BOUNDARY_EXP {
       am = fma_abs(sm);
-      half_u = 1.0 / 9007199254740992.0;
-      ulp = 1.0 / 4503599627370496.0;
+      half_u = 1.0 / TWO_POW_53;
+      ulp = 1.0 / TWO_POW_52;
       if rem != 0.0 && am + half_u != am {
         adj = if rem > 0.0 then sm + ulp else sm - ulp;
-        fma_scale(adj, -1022)
-      } else { fma_scale(sm, -1022) }
-    } else { fma_scale(fma_round_odd(res_hi, rem), -1022 - se) };
-    sub_in * fma_scale(1.0, ef + 1022)
+        fma_scale(adj, F64_MIN_NORMAL_EXP)
+      } else { fma_scale(sm, F64_MIN_NORMAL_EXP) }
+    } else { fma_scale(fma_round_odd(res_hi, rem), F64_MIN_NORMAL_EXP - se) };
+    sub_in * fma_scale(1.0, ef - F64_MIN_NORMAL_EXP)
   }
 };
 
@@ -279,19 +327,17 @@ fma(a: f64, b: f64, c: f64) -> f64 = if a != a || b != b || c != c { a * b + c }
   mc, ec = fma_norm(c, 0);
   ep = ea + eb;
   p = ma * mb;
-  split = 134217729.0;
-  ca = split * ma;
+  ca = VELTKAMP_SPLIT * ma;
   ah = ca - (ca - ma);
   al = ma - ah;
-  cb = split * mb;
+  cb = VELTKAMP_SPLIT * mb;
   bh = cb - (cb - mb);
   bl = mb - bh;
   pe = ah * bh - p + ah * bl + al * bh + al * bl;
   diff = ep - ec;
-  tiny = fma_scale(1.0, -112);
-  if diff > 110 { fma_sum3(p, pe, if mc > 0.0 then tiny else -tiny, ep) } else if diff < -110 {
-    fma_sum3(mc, if p > 0.0 then tiny else -tiny, 0.0, ec)
-  } else if diff >= 0 { fma_sum3(p, pe, fma_scale(mc, -diff), ep) } else {
-    fma_sum3(mc, fma_scale(p, diff), fma_scale(pe, diff), ec)
-  }
+  tiny = fma_scale(1.0, FMA_TINY_EXP);
+  if diff > FMA_DIFF_LIMIT { fma_sum3(p, pe, if mc > 0.0 then tiny else -tiny, ep) } else if diff
+    < -FMA_DIFF_LIMIT { fma_sum3(mc, if p > 0.0 then tiny else -tiny, 0.0, ec) } else if diff >= 0 {
+    fma_sum3(p, pe, fma_scale(mc, -diff), ep)
+  } else { fma_sum3(mc, fma_scale(p, diff), fma_scale(pe, diff), ec) }
 };

@@ -13,7 +13,8 @@ main(m: MainArgs) {
     .map(
       l -> {
         w = l.split(" ");
-        (int(w[0] else #outOfBounds -> "") else #invalid -> -1, w.drop(1))
+        t_raw = w[0] else #outOfBounds -> "";
+        (int(t_raw) else #invalid -> -1, w.drop(1))
       },
     )
     .where(msg -> msg[0] >= 0);

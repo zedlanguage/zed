@@ -269,7 +269,8 @@ test_tlv_roundtrip_and_corruption() -> bool {
   ok_dec = match tlv_decode(pkt) { #corruptFrame -> false, (t, p) -> t == 42 && p == payload };
   trunc = for i in 0..<pkt.len - 1 { pkt[i] else #outOfBounds -> 0 };
   bad_trunc = match tlv_decode(trunc) { #corruptFrame -> true, _ -> false };
-  flipped = pkt.set(4, bitXor(pkt[4] else #outOfBounds -> 0, 1)) else #outOfBounds -> pkt;
+  orig_b = pkt[4] else #outOfBounds -> 0;
+  flipped = pkt.set(4, bitXor(orig_b, 1)) else #outOfBounds -> pkt;
   bad_flip = match tlv_decode(flipped) { #corruptFrame -> true, _ -> false };
   ok_dec && bad_trunc && bad_flip
 }

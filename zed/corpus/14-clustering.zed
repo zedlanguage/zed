@@ -31,16 +31,16 @@ merge(label: [int], link: (int, int, int) | #none) -> [int] = match link {
 };
 
 main(m: MainArgs) {
-  k = int(m.stdin[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 1;
+  k_raw = m.stdin[0] else (#badEncoding | #ioError | #outOfBounds) -> "";
+  k = int(k_raw) else #invalid -> 1;
   pts = m.stdin
     .drop(1)
     .map(
       l -> {
         w = l.split(" ");
-        Pt(
-          x: int(w[0] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0,
-          y: int(w[1] else (#badEncoding | #ioError | #outOfBounds) -> "") else #invalid -> 0,
-        )
+        x_raw = w[0] else (#badEncoding | #ioError | #outOfBounds) -> "";
+        y_raw = w[1] else (#badEncoding | #ioError | #outOfBounds) -> "";
+        Pt(x: int(x_raw) else #invalid -> 0, y: int(y_raw) else #invalid -> 0)
       },
     ).orderedValues;
   run = loop t {

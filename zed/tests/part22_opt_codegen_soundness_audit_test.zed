@@ -30,7 +30,7 @@ fib_plain(n: int) -> int = if n <= 1 { n } else { fib_plain(n - 1) + fib_plain(n
 
 sum_mod_pos(n: int, u: int) -> int | #divByZero = if n <= 0 { 0 } else if u <= 0 { #divByZero } else {
   loop j {
-    initial .acc: int = 0;
+    initial .acc = 0;
     while j < n;
     acc' = acc + j mod u;
   }.acc

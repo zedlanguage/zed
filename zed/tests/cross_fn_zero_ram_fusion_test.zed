@@ -53,7 +53,7 @@ local make_b(n: int) -> [int] = for i in 0..<n { i * 3 + 2 };
 local zip_dot(xs: [int], ys: [int]) -> int {
   lim = if xs.len < ys.len then xs.len else ys.len;
   loop i {
-    initial acc: int = 0;
+    initial acc = 0;
     while i < lim;
     a = xs[i] else #outOfBounds -> 0;
     b = ys[i] else #outOfBounds -> 0;
