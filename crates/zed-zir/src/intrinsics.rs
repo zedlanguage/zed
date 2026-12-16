@@ -8,7 +8,7 @@
 pub mod cpu_feat {
     /// x86-64 baseline SSE2.
     pub const SSE2: u64 = 1 << 0;
-    /// x86-64 SSE4.1 (`roundsd`, `pshufb`).
+    /// x86-64 SSE4.1 (`roundsd`).
     pub const SSE41: u64 = 1 << 1;
     /// x86-64 SSE4.2 (`crc32`).
     pub const SSE42: u64 = 1 << 2;

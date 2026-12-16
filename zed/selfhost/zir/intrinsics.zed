@@ -7,7 +7,7 @@
 /// Target-independent ISA feature capability bit: x86-64 baseline SSE2 (`1 << 0`).
 cpu_feat_sse2() -> int = 1;
 
-/// x86-64 SSE4.1 (`roundsd`, `pshufb`, `1 << 1`).
+/// x86-64 SSE4.1 (`roundsd`, `1 << 1`).
 cpu_feat_sse41() -> int = 2;
 
 /// x86-64 SSE4.2 (`crc32`, `1 << 2`).

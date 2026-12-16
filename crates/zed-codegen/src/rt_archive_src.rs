@@ -13,6 +13,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_atoms",
     "rt_atoms_hole",
     "rt_cli",
+    "rt_cli_pure",
     "rt_arith",
     "rt_cmp",
     "rt_coll",
@@ -270,5 +271,35 @@ pub unsafe extern "C" fn zed_aot_run_scalar(
     };
     // SAFETY: Generated main supplies the matching entry wrapper and valid C argv.
     unsafe { rt_cli::run_aot_with_host(entry, Box::new(zed_rt::ScalarStdPortHost::new(caps)), limits, output_mode, spec, argc, argv) }
+}
+
+#[expect(unsafe_code, reason = "exporting C-ABI entrypoint for pure 0-arg AOT programs")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_aot_run_pure(
+    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    stack_limit: u32,
+    _caps_bits: i32,
+    output_mode: i32,
+    _cli_spec: *const rt_cli::AotCliSpec,
+    _argc: i32,
+    _argv: *const *const u8,
+) -> i32 {
+    // SAFETY: Generated main supplies a valid 0-arg entry wrapper for a pure program.
+    unsafe { rt_cli_pure::run_aot_pure(entry, stack_limit, output_mode) }
+}
+
+#[expect(unsafe_code, reason = "exporting C-ABI entrypoint for pure scalar-return AOT programs")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_aot_run_pure_imm(
+    entry: unsafe extern "C" fn(*mut RtContext, *const Word, usize) -> Word,
+    stack_limit: u32,
+    _caps_bits: i32,
+    output_mode: i32,
+    _cli_spec: *const rt_cli::AotCliSpec,
+    _argc: i32,
+    _argv: *const *const u8,
+) -> i32 {
+    // SAFETY: Generated main supplies a valid 0-arg entry wrapper with slim scalar return.
+    unsafe { rt_cli_pure::run_aot_pure_imm(entry, stack_limit, output_mode) }
 }
 "#;

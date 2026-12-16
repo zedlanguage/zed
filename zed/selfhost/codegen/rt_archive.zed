@@ -117,7 +117,7 @@ compute_archive_key_from_inputs(
   cargo_toml = render_archive_cargo_toml(ws_root);
   lib_rs = render_archive_lib_rs(ws_root);
   h0 = hasher_new(#module)
-    .write_str("zed-aot-rt-v4")
+    .write_str("zed-aot-rt-v5")
     .write_bytes(rustc_ver)
     .write_str(cargo_toml)
     .write_str(lib_rs);
