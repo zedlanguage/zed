@@ -171,15 +171,23 @@ impl Session {
                 .arena
                 .decl_span(id)
                 .context("missing declaration span")?;
-            let raw = &line[span.start.as_usize()..span.end.as_usize()];
+            let raw = line
+                .get(span.start.as_usize()..span.end.as_usize())
+                .context("declaration span out of bounds")?;
             let text = raw
                 .strip_prefix("local")
                 .filter(|rest| rest.starts_with(char::is_whitespace))
                 .map_or(raw, str::trim_start);
-            let start = span.end.as_usize() - text.len();
-            let initializer = value
-                .and_then(|v| parsed.arena.expr_span(v))
-                .map(|r| r.start.as_usize() - start..r.end.as_usize() - start);
+            let start = span
+                .end
+                .as_usize()
+                .checked_sub(text.len())
+                .context("declaration span underflow")?;
+            let initializer = value.and_then(|v| parsed.arena.expr_span(v)).and_then(|r| {
+                let s = r.start.as_usize().checked_sub(start)?;
+                let e = r.end.as_usize().checked_sub(start)?;
+                (s <= e && e <= text.len()).then_some(s..e)
+            });
             updates.push(Update {
                 name: name.to_owned(),
                 declaration: text.to_owned(),

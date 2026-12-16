@@ -50,7 +50,9 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Converts a `file://` URI into a local filesystem [`PathBuf`].
+pub(crate) use crate::lsp_framing::{read_bounded_line, read_lsp_frame};
+
+/// Converts a `file://` URI into a local filesystem [`PathBuf`], rejecting NUL bytes.
 #[must_use]
 pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
@@ -58,7 +60,11 @@ pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
-    Some(PathBuf::from(percent_decode(raw)))
+    let decoded = percent_decode(raw);
+    if decoded.contains('\0') {
+        return None;
+    }
+    Some(PathBuf::from(decoded))
 }
 
 /// Converts a local filesystem [`Path`] into a canonical `file://` URI string.

@@ -789,10 +789,8 @@ main() -> bool = ops_check(1, 1);\n",
         0
     );
 
-    assert_eq!(
-        extract_json_str("{\"k\":\"a\\zb\"}", "k").as_deref(),
-        Some("azb")
-    );
+    // Strict RFC-8259 parser rejects invalid `\z` escape sequences.
+    assert_eq!(extract_json_str("{\"k\":\"a\\zb\"}", "k"), None);
     assert_eq!(extract_json_str("{\"k\":\"unterminated", "k"), None);
     assert_eq!(extract_json_str("{\"k\" 1}", "k"), None);
     assert_eq!(extract_json_str("{\"k\":123}", "k"), None);

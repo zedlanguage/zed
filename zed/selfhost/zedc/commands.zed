@@ -10,6 +10,8 @@ import syntax.format.text_util.{str_ends_with, str_starts_with, str_strip_prefix
 
 import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
 
+import zedc.lsp_json_parse.{parse_json};
+
 /// Default recursion stack frame limit matching `zed_driver::DEFAULT_STACK_LIMIT`.
 ///
 /// ## Returns
@@ -213,7 +215,8 @@ format_json_error_payload(msg: Utf8String) -> Utf8String {
   trimmed = str_trim(msg);
   is_obj = str_starts_with(trimmed, "{") && str_ends_with(trimmed, "}");
   is_arr = str_starts_with(trimmed, "[") && str_ends_with(trimmed, "]");
-  if is_obj || is_arr { trimmed } else {
+  valid_json = (is_obj || is_arr) && match parse_json(trimmed) { #ok(_) -> true, #err(_) -> false };
+  if valid_json { trimmed } else {
     w0 = jw_begin_obj(jw_new());
     w1 = jw_field_str(w0, "schema", "zedc.error.v1");
     w2 = jw_field_str(w1, "error", trimmed);

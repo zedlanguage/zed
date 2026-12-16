@@ -44,3 +44,19 @@ fixpoint_verify_sidecar_hash(
   actual_hash: Utf8String,
   verified_flag: bool,
 ) -> bool = verified_flag && recorded_s2 == recorded_s3 && recorded_s2 == actual_hash;
+
+/// Verifies that recorded fixpoint sidecar hashes and byte lengths match the actual binary.
+fixpoint_verify_sidecar_record(
+  recorded_s2: Utf8String,
+  recorded_s3: Utf8String,
+  recorded_s2_len: int,
+  recorded_s3_len: int,
+  actual_hash: Utf8String,
+  actual_len: int,
+  verified_flag: bool,
+) -> bool = verified_flag
+  && actual_len > 0
+  && recorded_s2_len == actual_len
+  && recorded_s3_len == actual_len
+  && recorded_s2 == recorded_s3
+  && recorded_s2 == actual_hash;

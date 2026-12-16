@@ -26,7 +26,10 @@ local JTOK = {
   #lenNull -> 4,
 };
 
-/// Open container frame pushed onto the iterative JSON parser stack.
+/// Open container frame pushed onto the iterative JSON parser stack. Maximum allowed JSON container nesting
+/// depth.
+local MAX_JSON_DEPTH = 65536;
+
 local type ParseFrame = #fArr([int]) | #fObj(Map(Utf8String, int), Utf8String);
 
 /// Parses an object `"key":` prefix starting at [pos].
@@ -169,7 +172,7 @@ local parse_json_step(bs: Bytes, p: int, nodes: [JsonNode], stack: [ParseFrame])
     p1 = skip_json_ws(bs, p + 1);
     if p1 < n && (bs[p1] else #outOfBounds -> 0) == JTOK[#rbrace] {
       unwind_json_frames(bs, p1 + 1, nodes.push(#jObj(Map())), stack, nodes.len)
-    } else {
+    } else if stack.len >= MAX_JSON_DEPTH { #err("json nesting depth exceeded") } else {
       match parse_obj_key(bs, p1) {
         #err(e) -> #err(e),
         #ok(kp) -> {
@@ -182,7 +185,9 @@ local parse_json_step(bs: Bytes, p: int, nodes: [JsonNode], stack: [ParseFrame])
     p1 = skip_json_ws(bs, p + 1);
     if p1 < n && (bs[p1] else #outOfBounds -> 0) == JTOK[#rbrack] {
       unwind_json_frames(bs, p1 + 1, nodes.push(#jArr([])), stack, nodes.len)
-    } else { #ok((p1, nodes, stack.push(#fArr([])), #none)) }
+    } else if stack.len >= MAX_JSON_DEPTH { #err("json nesting depth exceeded") } else {
+      #ok((p1, nodes, stack.push(#fArr([])), #none))
+    }
   } else {
     match parse_json_scalar(bs, p) {
       #err(e) -> #err(e),

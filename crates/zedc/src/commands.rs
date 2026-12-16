@@ -101,7 +101,7 @@ pub(crate) fn format_json_error_payload(msg: &str) -> String {
     let trimmed = msg.trim();
     let looks_json = (trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']'));
-    if looks_json {
+    if looks_json && crate::lsp_json::parse_json(trimmed).is_ok() {
         return trimmed.to_owned();
     }
     let mut w = JsonWriter::with_capacity(96 + trimmed.len());
