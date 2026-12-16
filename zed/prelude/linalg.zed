@@ -139,7 +139,7 @@ local la_dmg(d: LaVec, b: LaMat, rt: bool) -> LaMat | #dimensionMismatch {
 local la_ddiv(d: LaVec, b: LaVec, io: bool, tol: f64, i: int, a: LaVec) -> LaVec | #singularMatrix {
   if i >= d.len { a } else if tol < 0.0 {
     s = la_nv(d, 0.0, 0, 0.0);
-    if s != s || s == 0.0 then #singularMatrix else la_ddiv(d, b, io, 1.0e-13 * s, 0, [])
+    if s != s || s == 0.0 || s == 1.0 / 0.0 then #singularMatrix else la_ddiv(d, b, io, 1.0e-13 * s, 0, [])
   } else {
     di = la_g(d, i);
     if fabs(di) <= tol || di != di { #singularMatrix } else {
@@ -223,7 +223,7 @@ local la_sol1(a: LaMat, aux: LaMat, e: LaVec, tol: f64, k: int, rb: (int, int)) 
   z = la_e(n, -1, 0, []);
   if tol < 0.0 {
     s = la_nm(a, 0.0, 0, 0.0);
-    if s != s || s == 0.0 then #singularMatrix else la_sol1(a, aux, e, 1.0e-13 * s, k, rb)
+    if s != s || s == 0.0 || s == 1.0 / 0.0 then #singularMatrix else la_sol1(a, aux, e, 1.0e-13 * s, k, rb)
   } else if k == 1 { la_ts(a, e, n, tol, n - 1, z) } else if k == 2 { la_ts(a, e, -1, tol, 0, []) } else if k
     == 3 {
     yf = la_ts(a, e, -1, tol, 0, []);
@@ -248,7 +248,7 @@ local la_invc(a: LaMat, aux: LaMat, tol: f64, k: int, c: int, r: LaMat) -> LaMat
 local la_inv_ok(a: LaMat, k: int) -> LaMat | #singularMatrix | #dimensionMismatch {
   if !la_sq(a) { #dimensionMismatch } else {
     s = la_nm(a, 0.0, 0, 0.0);
-    if s != s || s == 0.0 then #singularMatrix else la_invc(a, [], 1.0e-13 * s, k, 0, [])
+    if s != s || s == 0.0 || s == 1.0 / 0.0 then #singularMatrix else la_invc(a, [], 1.0e-13 * s, k, 0, [])
   }
 }
 
@@ -376,11 +376,11 @@ matmul(a: Orthogonal, b: Orthogonal) -> Orthogonal | #dimensionMismatch {
 }
 
 matmul(a: UpperTriangular, b: UpperTriangular) -> UpperTriangular | #dimensionMismatch {
-  match matmul(a.rows, b.rows) { #dimensionMismatch -> #dimensionMismatch, p -> UpperTriangular(rows: p) }
+  match matmul(a, b.rows) { #dimensionMismatch -> #dimensionMismatch, p -> UpperTriangular(rows: p) }
 }
 
 matmul(a: LowerTriangular, b: LowerTriangular) -> LowerTriangular | #dimensionMismatch {
-  match matmul(a.rows, b.rows) { #dimensionMismatch -> #dimensionMismatch, p -> LowerTriangular(rows: p) }
+  match matmul(a, b.rows) { #dimensionMismatch -> #dimensionMismatch, p -> LowerTriangular(rows: p) }
 }
 
 matmul(u: UpperTriangular, b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_mg(u.rows, b, (0, 0, 1));
@@ -395,7 +395,7 @@ matmul(a: Banded, b: [[f64]]) -> [[f64]] | #dimensionMismatch = la_mg(a.rows, b,
 det(a: [[f64]]) -> f64 | #dimensionMismatch {
   if !la_sq(a) { #dimensionMismatch } else {
     s = la_nm(a, 0.0, 0, 0.0);
-    if s != s { 0.0 / 0.0 } else if s == 0.0 { 0.0 } else {
+    if s != s || s == 1.0 / 0.0 { 0.0 / 0.0 } else if s == 0.0 { 0.0 } else {
       match la_gauss(a, 0, a.len, a.len, 1.0e-13 * s, 1.0) { #singularMatrix -> 0.0, res -> res[1] }
     }
   }
@@ -411,9 +411,9 @@ det(l: LowerTriangular) -> f64 | #dimensionMismatch = la_diag(l.rows, true);
 cholesky(a: [[f64]]) -> [[f64]] | #notPositiveDefinite | #dimensionMismatch {
   if !la_sq(a) { #dimensionMismatch } else {
     s = la_nm(a, 0.0, 0, 0.0);
-    if s != s || s == 0.0 || !la_sym_ok(a, 0, 1, 1.0e-10 * s) { #notPositiveDefinite } else {
-      la_chol(a, 0, 1.0e-14 * s, [])
-    }
+    if s != s || s == 0.0 || s == 1.0 / 0.0 || !la_sym_ok(a, 0, 1, 1.0e-10 * s) {
+      #notPositiveDefinite
+    } else { la_chol(a, 0, 1.0e-14 * s, []) }
   }
 }
 

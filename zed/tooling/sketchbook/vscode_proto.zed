@@ -384,13 +384,14 @@ vsp_decode_notification(bs: Bytes) -> VspDecodeResult = if bs.len < 24
     early_close = !in_str && st_res[0].len == 0 && i < bs.len - 1;
     top = !in_str && stack.len == 1;
     is_ver_k = top && vsp_match_seq(bs, i, [34, 106, 115, 111, 110, 114, 112, 99, 34, 58]);
-    is_ver_20 = is_ver_k
-      && vsp_match_seq(bs, i, [34, 106, 115, 111, 110, 114, 112, 99, 34, 58, 34, 50, 46, 48, 34]);
+    ver_p = if is_ver_k then vsp_skip_ws(bs, i + 10) else 0;
+    is_ver_20 = is_ver_k && vsp_match_seq(bs, ver_p, [34, 50, 46, 48, 34]);
     is_m_k = top && vsp_match_seq(bs, i, [34, 109, 101, 116, 104, 111, 100, 34, 58]);
-    m_det = if is_m_k then vsp_detect_method_at(bs, i + 9) else 0;
+    m_det = if is_m_k then vsp_detect_method_at(bs, vsp_skip_ws(bs, i + 9)) else 0;
     is_p_k = top && vsp_match_seq(bs, i, [34, 112, 97, 114, 97, 109, 115, 34, 58]);
-    p_obj = is_p_k && vsp_byte(bs, i + 9) == 123;
-    p_empty = p_obj && vsp_byte(bs, vsp_skip_ws(bs, i + 10)) == 125;
+    p_pos = if is_p_k then vsp_skip_ws(bs, i + 9) else 0;
+    p_obj = is_p_k && vsp_byte(bs, p_pos) == 123;
+    p_empty = p_obj && vsp_byte(bs, vsp_skip_ws(bs, p_pos + 1)) == 125;
     stack' = st_res[0];
     in_str' = next_in;
     esc' = next_esc;

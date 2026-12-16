@@ -112,7 +112,11 @@ sdiff_alpha_unit_digest(nodes: [AlphaIrNode], root_id: int, param_count: int) ->
 sdiff_alpha_unchanged_fast(old_snap: UnitSnapshot, new_snap: UnitSnapshot, slot: int) -> int[-1..=1] = if slot
   < 0
   || slot >= old_snap.unit_ids.len
-  || slot >= new_snap.unit_ids.len { -1 } else if sdiff_get(old_snap.unit_ids, slot, -1)
+  || slot >= new_snap.unit_ids.len
+  || slot >= old_snap.sig_hashes.len
+  || slot >= new_snap.sig_hashes.len
+  || slot >= old_snap.body_hashes.len
+  || slot >= new_snap.body_hashes.len { -1 } else if sdiff_get(old_snap.unit_ids, slot, -1)
   == sdiff_get(new_snap.unit_ids, slot, -2)
   && sdiff_get(old_snap.sig_hashes, slot, -1) == sdiff_get(new_snap.sig_hashes, slot, -2)
   && sdiff_get(old_snap.body_hashes, slot, -1) == sdiff_get(new_snap.body_hashes, slot, -2) { 1 } else { 0 };

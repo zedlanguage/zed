@@ -23,6 +23,14 @@ import live_debug.provenance.{ProvNode, ProvStep, prov_format_fact_addr};
 
 import lsp_core.{lsp_parse_frame_header};
 
+import agent_api.semantic_diff.{UnitSnapshot, sdiff_alpha_unchanged_fast};
+
+import lsp_handlers.watch_probes.{wp_eval_probe_slice};
+
+import repl.parse.{rparse_cell_bytes};
+
+import sketchbook.vscode_proto.{vsp_decode_notification};
+
 import tooling_tests.merge_driver.{MergeItem, md_merge_units};
 
 local str_has_sub(hay: Utf8String, needle: Utf8String) -> bool {
@@ -220,4 +228,90 @@ test_audit_lsp_and_mcp_case_insensitive_dup_content_length() -> bool {
     && !mcp_parse_stdio_frame(dup_upper).ok
     && !mcp_parse_stdio_frame(dup_nospace).ok
     && mcp_parse_stdio_frame(valid_ct).ok
+}
+
+/// Audit 14: Prelude `linalg` rejects `Inf` tolerances in `det`/`solve`/`inv`/`cholesky` and enforces
+/// square/triangular semantics in triangular `matmul`.
+test_audit_prelude_linalg_inf_and_triangular() -> bool {
+  inf = 1.0 / 0.0;
+  d_inf = det([[inf]]) else #dimensionMismatch -> 1.0;
+  ch_inf = match cholesky([[inf, 0.0], [1.0, 1.0]]) { #notPositiveDefinite -> true, _ -> false };
+  sv_inf = match solve([[inf]], [1.0]) { #singularMatrix -> true, _ -> false };
+  iv_inf = match inv([[inf]]) { #singularMatrix -> true, _ -> false };
+  // Off-triangle entry 99.0 in UpperTriangular `a` must be ignored; rectangular must fail.
+  u_a = UpperTriangular(rows: [[2.0, 3.0], [99.0, 4.0]]);
+  u_b = UpperTriangular(rows: [[1.0, 5.0], [0.0, 6.0]]);
+  u_prod = match matmul(u_a, u_b) {
+    #dimensionMismatch -> false,
+    r -> (r.rows[1] else #outOfBounds -> []) == [0.0, 24.0],
+  };
+  u_rect = match matmul(UpperTriangular(rows: [[1.0, 2.0]]), UpperTriangular(rows: [[1.0], [2.0]])) {
+    #dimensionMismatch -> true,
+    _ -> false,
+  };
+  d_inf != d_inf && ch_inf && sv_inf && iv_inf && u_prod && u_rect
+}
+
+/// Audit 15: Prelude `cexp(-Inf, Inf)` returns `complex(0.0, 0.0)` instead of `NaN`, preserving `-0.0` imag.
+test_audit_prelude_cexp_neg_inf_imag_inf() -> bool {
+  inf = 1.0 / 0.0;
+  r1 = cexp(complex(-inf, inf));
+  r2 = cexp(complex(-inf, -inf));
+  r3 = cexp(complex(-inf, -0.0));
+  r1.c_re == 0.0
+    && r1.c_im == 0.0
+    && r2.c_re == 0.0
+    && r2.c_im == 0.0
+    && r3.c_re == 0.0
+    && r3.c_im == 0.0
+    && 1.0 / r3.c_im < 0.0
+}
+
+/// Audit 16: LSP and MCP accept lowercase `content-length: ` headers; MCP rejects bare trailing `\r` NDJSON.
+test_audit_lsp_mcp_case_insensitive_and_ndjson_cr() -> bool {
+  lower = "content-length: 2\r\n\r\n{}".bytes();
+  mixed = "CoNtEnT-LeNgTh: 2\r\n\r\n{}".bytes();
+  bare_cr = "{}\r".bytes();
+  crlf = "{}\r\n".bytes();
+  lsp_parse_frame_header(lower).ok
+    && lsp_parse_frame_header(mixed).ok
+    && mcp_parse_stdio_frame(lower).ok
+    && mcp_parse_stdio_frame(mixed).ok
+    && !mcp_parse_stdio_frame(bare_cr).ok
+    && mcp_parse_stdio_frame(crlf).ok
+}
+
+/// Audit 17: `sdiff_alpha_unchanged_fast` returns `-1` when `sig_hashes` or `body_hashes` is truncated.
+test_audit_sdiff_truncated_snapshot_bounds() -> bool {
+  ok_s = UnitSnapshot(unit_ids: [1, 2], sig_hashes: [10, 20], body_hashes: [100, 200]);
+  trunc_sig = UnitSnapshot(unit_ids: [1, 2], sig_hashes: [10], body_hashes: [100, 200]);
+  trunc_body = UnitSnapshot(unit_ids: [1, 2], sig_hashes: [10, 20], body_hashes: [100]);
+  sdiff_alpha_unchanged_fast(ok_s, ok_s, 1) == 1
+    && sdiff_alpha_unchanged_fast(trunc_sig, ok_s, 1) == -1
+    && sdiff_alpha_unchanged_fast(ok_s, trunc_body, 1) == -1
+}
+
+/// Audit 21: `vsp_decode_notification` accepts RFC-8259 whitespace after colons in JSON-RPC payloads.
+test_audit_vsp_decode_ws_after_colon() -> bool {
+  spaced = "{\"jsonrpc\": \"2.0\", \"method\": \"zed/watchProbe\", \"params\": { \"a\": 1 }}".bytes();
+  r = vsp_decode_notification(spaced);
+  r.ok && r.method_id == 4 && r.has_params
+}
+
+/// Audit 22: `repl/parse` ignores backslashes in `${...}` interpolation code; `watch_probes` rejects
+/// >18-digit integer overflow literals.
+test_audit_repl_interp_escape_and_watch_probe_overflow() -> bool {
+  // Inside `${...}`, a backslash before `}` must not swallow the closing `}`.
+  interp = Bytes(34, 104, 105, 32, 36, 123, 120, 92, 125, 34);
+  lex_ok = match rparse_cell_bytes(interp, 0) {
+    #unclosedString -> false,
+    #unclosedComment -> false,
+    #invalidScript -> false,
+    _ -> true,
+  };
+  big = "99999999999999999999".bytes();
+  wp_big = wp_eval_probe_slice(big, 0, big.len, [], []);
+  small = "42".bytes();
+  wp_ok = wp_eval_probe_slice(small, 0, small.len, [], []);
+  lex_ok && !wp_big.ok && wp_ok.ok && wp_ok.value == 42
 }

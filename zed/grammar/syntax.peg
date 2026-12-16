@@ -13,6 +13,7 @@ UnitDecl      = ~UnitLocal                                                      
               | ~TypeDecl                                                          L2
               | ~Interface                                                         L10
               | ~Law                                                               L15
+              | ~ProofDecl                                                         L15
               | ~Function                                                          L1
               | ~Method                                                            L2
               | ~UnitIndexedDef                                                    L6
@@ -51,6 +52,7 @@ Decl          = ~RetiredLocal                                                   
               | ~TypeDecl                                                          L2
               | ~Interface                                                         L10
               | ~Law                                                               L15
+              | ~ProofDecl                                                         L15
               | ~Return                                                            L1
               | ~Emit                                                              L4
               | ~While                                                             L6
@@ -120,6 +122,7 @@ PortName      = 'main' '::' Name                                                
               | Name                                                               L7
 TestCase      = Expr12 '->' Expr12                                                 L1
 Proof         = 'proof' Block                                                      L15
+ProofDecl     = 'proof' (Name ('(' nest(Params?) ')')?)? Block                    L15
 
 IndexedDef    = '.'? Name ('[' nest(IndexKey) ']')+ '=' Expr Boundary? ';'         L6
 IndexKey      = Name 'in' Expr                                                     L6

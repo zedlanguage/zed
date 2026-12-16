@@ -285,7 +285,7 @@ local rp_scan_string(src: Bytes, pos: int) -> int {
     while p < src.len && !closed;
     b = rp_byte(src, p);
     b1 = rp_byte(src, p + 1);
-    esc = b == 92 && p + 1 < src.len;
+    esc = (depth == 0 || nested) && b == 92 && p + 1 < src.len;
     open_i = !nested && b == 36 && b1 == 123;
     open_b = !nested && depth > 0 && b == 123;
     close_i = !nested && depth > 0 && b == 125;

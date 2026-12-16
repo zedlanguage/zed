@@ -366,7 +366,7 @@ normSq(o: OctInt) -> int = normSq(o.o_lo) + normSq(o.o_hi);
 
 normSq(o: OctF64) -> f64 = normSq(o.o_lo) + normSq(o.o_hi);
 
-local alg_rcp(r: f64) -> f64 = if r > 0.0 && r < 1.0 / 0.0 then 1.0 / r else 0.0;
+local alg_rcp(r: f64) -> f64 = if r > 0.0 && 1.0 / r < 1.0 / 0.0 then 1.0 / r else 0.0;
 
 /// Overflow/underflow-safe multiplicative inverse across all four division algebras.
 inv(x: f64) -> f64 = 1.0 / x;
@@ -472,7 +472,9 @@ csqrt(z: ComplexF64) -> ComplexF64 {
 
 cexp(z: ComplexF64) -> ComplexF64 {
   ea = exp(z.c_re);
-  if z.c_im == 0.0 then complex(ea, z.c_im) else complex(ea * cos(z.c_im), ea * sin(z.c_im))
+  if z.c_im == 0.0 { complex(ea, z.c_im) } else if ea == 0.0 { complex(0.0, 0.0) } else {
+    complex(ea * cos(z.c_im), ea * sin(z.c_im))
+  }
 }
 
 clog(z: ComplexF64) -> ComplexF64 = complex(log(hypot(z.c_re, z.c_im)), alg_atan2(z.c_im, z.c_re));
@@ -488,12 +490,9 @@ cpow(z: ComplexF64, w: ComplexF64) -> ComplexF64 {
 /// Exact flooring integer square root, `k`-th root, base-2 log, and base-`b` log.
 isqrt(n: int[0..]) -> int = if n <= 1 then n else alg_isqrt_newton(n, alg_pow2(alg_ilog2(n, 0) div 2 + 1));
 
-iroot(k: int[1..], n: int[0..]) -> int = if n <= 1 || k == 1 then n else alg_ir_bs(
-  k,
-  n,
-  1,
-  alg_ir_hi(k, n, 2),
-);
+iroot(k: int[1..], n: int[0..]) -> int {
+  if n <= 1 || k == 1 then n else alg_ir_bs(k, n, 1, alg_ir_hi(k, n, 2))
+}
 
 ilog2(n: int[1..]) -> int = alg_ilog2(n, 0);
 

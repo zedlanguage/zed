@@ -88,15 +88,7 @@ local lsp_is_cl_header_at(bs: Bytes, pos: int) -> bool {
     }.ok
 }
 
-lsp_has_cl_prefix(bs: Bytes) -> bool {
-  hdr = "Content-Length: ";
-  bs.len >= 20
-    && loop i {
-      initial .ok = true;
-      while ok && i < 16;
-      ok' = lsp_byte(bs, i) == (hdr.byte_at(i) else #outOfBounds -> -2);
-    }.ok
-}
+lsp_has_cl_prefix(bs: Bytes) -> bool = bs.len >= 20 && lsp_is_cl_header_at(bs, 0) && lsp_byte(bs, 15) == 32;
 
 struct LspDigits { ok: bool, val: int, pos: int }
 

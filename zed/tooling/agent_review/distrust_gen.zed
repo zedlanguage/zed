@@ -9,9 +9,13 @@ import sort_util.{canonical_str_set};
 local render_distrust_int(name: Utf8String, lo: int, hi: int) -> Utf8String {
   lo_b = if lo <= hi then lo else hi;
   hi_b = if lo <= hi then hi else lo;
-  mid = lo_b + (hi_b - lo_b) div 2;
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  mid = if lo_b < 0 && hi_b > 0 then (lo_b + hi_b) div 2 else lo_b + (hi_b - lo_b) div 2;
   in_dom = [lo_b, if lo_b < hi_b then lo_b + 1 else lo_b, mid, if hi_b > lo_b then hi_b - 1 else hi_b, hi_b];
-  edges = [lo_b - 1, hi_b + 1, 0, -1, 1];
+  lo_prev = if lo_b > i64_min then lo_b - 1 else lo_b;
+  hi_next = if hi_b < i64_max then hi_b + 1 else hi_b;
+  edges = [lo_prev, hi_next, 0, -1, 1];
   "{"
     ++ json_field_str("name", name)
     ++ ","
@@ -106,3 +110,11 @@ render_distrust_param_fields(
       ++ "}"
   },
 };
+
+/// Audit 18: `render_distrust_param_fields` stays overflow-safe across `[i64::MIN, i64::MAX]`.
+test_audit_distrust_int_i64_bounds() -> bool {
+  i64_min = -9223372036854775807 - 1;
+  i64_max = 9223372036854775807;
+  dj = render_distrust_param_fields("x", 0, i64_min, i64_max, 0, []);
+  dj.len > 40
+}

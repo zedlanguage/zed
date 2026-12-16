@@ -346,7 +346,7 @@ pack_context(graph: ContextGraph, entry: int, max_tokens: int) -> ContextPackRes
           omit_ids' = omit_ids.push(node.id);
         } else {
           cost = effective_node_tokens(node);
-          if used + cost > budget {
+          if cost > budget - used {
             trunc' = true;
             omit_ids' = omit_ids.push(node.id);
           } else {
@@ -395,3 +395,30 @@ pack_context_markdown(graph: ContextGraph, entry: int, max_tokens: int) -> Utf8S
   entry,
   max_tokens,
 ).markdown;
+
+/// Audit 19: `pack_context` avoids signed `i64` overflow when `token_cost == i64::MAX`.
+test_audit_context_pack_i64_max_cost() -> bool {
+  i64_max = 9223372036854775807;
+  n0 = ContextNode(
+    id: 0,
+    name: "a",
+    signature: "a()",
+    effects: [],
+    capabilities: [],
+    contracts: [],
+    token_cost: 5,
+    imports: [1],
+  );
+  n1 = ContextNode(
+    id: 1,
+    name: "b",
+    signature: "b()",
+    effects: [],
+    capabilities: [],
+    contracts: [],
+    token_cost: i64_max,
+    imports: [],
+  );
+  pk = pack_context(ContextGraph(nodes: [n0, n1]), 0, 100);
+  pk.truncated && pk.included_ids == [0] && pk.omitted_ids == [1]
+}

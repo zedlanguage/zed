@@ -371,14 +371,14 @@ local site_atoms(site: FaultSite) -> [Utf8String] = if site.atoms.len > 0 then s
 explore_fault_all(sites: [FaultSite], max_budget: int) -> FaultAllReport {
   budget: int[0..] = if max_budget < 0 then 0 else max_budget;
   k = sites.len;
-  cap_lim = budget + 1000000;
+  i64_max = 9223372036854775807;
+  cap_lim = if budget > i64_max - 1000000 then i64_max else budget + 1000000;
   total: int[0..] = if k == 0 { 1 } else {
     loop i {
       initial .prod: int[0..] = 1;
       while i < k;
       rad = match sites[i] { #outOfBounds -> 1, s -> site_atoms(s).len };
-      next_p = prod * rad;
-      prod' = if next_p > cap_lim then cap_lim else next_p;
+      prod' = if rad > 0 && prod > cap_lim div rad then cap_lim else prod * rad;
     }.prod
   };
   limit = if total < budget then total else budget;
@@ -444,4 +444,16 @@ explore_fault_all(sites: [FaultSite], max_budget: int) -> FaultAllReport {
     branches: res.branches,
     json: js,
   )
+}
+
+/// Audit 20: `explore_fault_all` clamps `cap_lim` and product without `i64` overflow at
+/// `max_budget == i64::MAX`.
+test_audit_vacuity_hostile_i64_max_budget() -> bool {
+  i64_max = 9223372036854775807;
+  sites = [
+    FaultSite(site_id: 0, label: "s0", atoms: ["#e1", "#e2", "#e3", "#e4"]),
+    FaultSite(site_id: 1, label: "s1", atoms: ["#e1", "#e2", "#e3", "#e4"]),
+  ];
+  fr = explore_fault_all(sites, i64_max);
+  fr.total_combinations == 16
 }

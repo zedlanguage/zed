@@ -79,23 +79,7 @@ mcp_int_str(n: int) -> Utf8String = if n == -9223372036854775807 - 1 { "-9223372
   < 0 { "-" ++ mcp_nat_str(-n, "") } else { mcp_nat_str(n, "") };
 
 // --- 1. Dual Content-Length / NDJSON Stdio Frame Parser ---
-mcp_has_cl_prefix(bs: Bytes) -> bool = bs.len >= 22
-  && mcp_byte(bs, 0) == 67
-  && mcp_byte(bs, 1) == 111
-  && mcp_byte(bs, 2) == 110
-  && mcp_byte(bs, 3) == 116
-  && mcp_byte(bs, 4) == 101
-  && mcp_byte(bs, 5) == 110
-  && mcp_byte(bs, 6) == 116
-  && mcp_byte(bs, 7) == 45
-  && mcp_byte(bs, 8) == 76
-  && mcp_byte(bs, 9) == 101
-  && mcp_byte(bs, 10) == 110
-  && mcp_byte(bs, 11) == 103
-  && mcp_byte(bs, 12) == 116
-  && mcp_byte(bs, 13) == 104
-  && mcp_byte(bs, 14) == 58
-  && mcp_byte(bs, 15) == 32;
+mcp_has_cl_prefix(bs: Bytes) -> bool = bs.len >= 22 && mcp_is_cl_header_at(bs, 0) && mcp_byte(bs, 15) == 32;
 
 mcp_scan_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> McpDigits {
   lp = loop {
@@ -223,7 +207,7 @@ mcp_parse_stdio_frame(bs: Bytes) -> McpFrame = if bs.len == 0 {
 } else if mcp_byte(bs, 0) == 123 {
   // Line-framed NDJSON: optional trailing LF (or CRLF), zero embedded newlines.
   trim1 = if bs.len > 0 && mcp_byte(bs, bs.len - 1) == 10 then bs.len - 1 else bs.len;
-  trim2 = if trim1 > 0 && mcp_byte(bs, trim1 - 1) == 13 then trim1 - 1 else trim1;
+  trim2 = if trim1 < bs.len && trim1 > 0 && mcp_byte(bs, trim1 - 1) == 13 then trim1 - 1 else trim1;
   lp = loop i {
     while i < trim2;
     initial .no_nl = true;

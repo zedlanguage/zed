@@ -390,7 +390,12 @@ local wp_eval_factor(
       }
     } else if wp_is_digit(b) {
       e2 = wp_read_int_end(bs, p, end);
-      WpParseState(ok: true, err: wp_ok(), val: wp_parse_num(bs, p, e2, 0), pos: e2)
+      if e2 - p > 18 then WpParseState(ok: false, err: wp_err_malformed(), val: 0, pos: p) else WpParseState(
+        ok: true,
+        err: wp_ok(),
+        val: wp_parse_num(bs, p, e2, 0),
+        pos: e2,
+      )
     } else if wp_is_ident_start(b) {
       e2 = wp_read_ident_end(bs, p, end);
       if wp_is_impure_ident(bs, p, e2) {
