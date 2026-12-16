@@ -233,3 +233,135 @@ fn check_dag_catches_renamed_build_and_target_workspace_deps() {
         );
     }
 }
+
+#[test]
+fn bug8_lean_verifier_rejects_unicode_ws_m_interp_and_raw_strings() {
+    // 8a: Unicode whitespace between `@`/`attribute`/`partial` and target must not bypass.
+    let nbsp_attr = "theorem ok : True := trivial\n@\u{00A0}[implemented_by foo] def x : Nat := 0\n#print axioms ok\n";
+    assert!(
+        compute_lean_baseline(nbsp_attr)
+            .unwrap_err()
+            .contains("@[implemented_by")
+    );
+
+    let em_attr = "theorem ok : True := trivial\nattribute\u{2003}[extern \"c_fn\"] def x : Nat := 0\n#print axioms ok\n";
+    assert!(
+        compute_lean_baseline(em_attr)
+            .unwrap_err()
+            .contains("@[extern")
+    );
+
+    let nbsp_partial =
+        "theorem ok : True := trivial\npartial\u{00A0}def loop : Nat := loop\n#print axioms ok\n";
+    assert!(
+        compute_lean_baseline(nbsp_partial)
+            .unwrap_err()
+            .contains("partial def")
+    );
+
+    // 8b: Lean 4 `m!"... {sorry} ..."` MessageData interpolation evaluates `{sorry}` as code.
+    let m_interp =
+        "theorem ok : True := trivial\ndef msg : String := m!\"bad {sorry}\"\n#print axioms ok\n";
+    assert!(
+        compute_lean_baseline(m_interp)
+            .unwrap_err()
+            .contains("sorry")
+    );
+
+    // 8c: Lean 4 raw string `r#"..."#` with inner quotes must not desync string state.
+    let raw_benign = "def s : String := r#\"inner \"sorry\"\nline2\"#\ntheorem ok : True := trivial\n#print axioms ok\n";
+    assert!(compute_lean_baseline(raw_benign).is_ok());
+
+    let raw_then_sorry =
+        "def s : String := r#\"inner \"\"#\ntheorem bad : True := by sorry\n#print axioms bad\n";
+    assert!(
+        compute_lean_baseline(raw_then_sorry)
+            .unwrap_err()
+            .contains("sorry")
+    );
+
+    let raw_unterminated = "def s : String := r#\"unterminated\ntheorem ok : True := trivial\n";
+    assert!(
+        compute_lean_baseline(raw_unterminated)
+            .unwrap_err()
+            .contains("unterminated Lean raw string")
+    );
+}
+
+#[test]
+fn bug9_gfm_width_handles_trailing_ws_close_and_unclosed_pre() {
+    use crate::gfm_width::validate_markdown_zed_line_widths;
+
+    // 9a: Trailing spaces after `</code></pre>` must close the block so later prose > 92 cols passes.
+    let long_prose = "a".repeat(110);
+    let md = format!(
+        "<pre><code><b>let</b> x = 1;\n<b>let</b> y = 2;</code></pre>   \n\n{long_prose}\n"
+    );
+    assert_eq!(
+        validate_markdown_zed_line_widths("ws_close.md", &md).unwrap(),
+        2
+    );
+
+    // 9b: Single-line `<pre><code>...</code></pre>   ` with trailing spaces closes cleanly.
+    let single = format!("<pre><code><b>let</b> x = 1;</code></pre>  \n{long_prose}\n");
+    assert_eq!(
+        validate_markdown_zed_line_widths("single_ws.md", &single).unwrap(),
+        1
+    );
+
+    // 9c: Unclosed `<pre><code>` fails closed with opening line number.
+    let unclosed = "intro\n<pre><code><b>let</b> x = 1;\n<b>let</b> y = 2;\n";
+    let err = validate_markdown_zed_line_widths("unclosed.md", unclosed).unwrap_err();
+    assert!(
+        err.contains("unclosed.md:2: unclosed `<pre><code>`"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn bug10_hygiene_malformed_char_lit_preserves_line_numbers() {
+    use crate::hygiene::find_forbidden_interior_mutability;
+
+    let src = "let _ = '\\bad\nlet x: RefCell<i32>;\n";
+    assert_eq!(
+        find_forbidden_interior_mutability(src),
+        Some((2, "RefCell"))
+    );
+}
+
+#[test]
+fn coverage_closes_remaining_xtask_edge_paths() {
+    use crate::{Task, run_task_with};
+
+    // 1. mathjax_gfm::is_heading_or_rule: table immediately followed by `# Heading`
+    let tbl_heading = "| A | B |\n| --- | --- |\n| 1 | 2 |\n# Next Section\n";
+    assert_eq!(
+        validate_markdown_mathjax("tbl_h.md", tbl_heading).unwrap(),
+        0
+    );
+
+    // 2. main::run_task_with HighlightGfm error path (missing target path)
+    let tmp = audit_tmp("edge_paths");
+    let res = run_task_with(
+        &tmp,
+        Task::HighlightGfm {
+            check: true,
+            paths: vec![tmp.join("does_not_exist.md")],
+        },
+        &crate::SystemExecutor,
+        &mut |_| Ok(()),
+    );
+    assert!(res.is_err());
+
+    // 3. lean_gate::update_lean_baseline_files write-error path (lock path is a directory)
+    let lean_dir = tmp.join("verify/lean");
+    fs::create_dir_all(lean_dir.join("baseline.lock")).unwrap();
+    fs::write(
+        lean_dir.join("ZedVerify.lean"),
+        "theorem ok : True := trivial\n#print axioms ok\n",
+    )
+    .unwrap();
+    assert!(crate::lean_gate::update_lean_baseline_files(&tmp).is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

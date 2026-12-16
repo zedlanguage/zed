@@ -294,6 +294,18 @@ pub(crate) fn validate_markdown_mathjax(label: &str, text: &str) -> Result<usize
     validate_markdown_mathjax_with_tables(label, text).map(|(exprs, _)| exprs)
 }
 
+fn step_html_pre(trimmed: &str, in_html_pre: &mut bool) -> bool {
+    if !*in_html_pre && (trimmed.starts_with("<pre>") || trimmed.starts_with("<pre ")) {
+        *in_html_pre = !trimmed.contains("</pre>");
+        return true;
+    }
+    if *in_html_pre {
+        *in_html_pre = !trimmed.contains("</pre>");
+        return true;
+    }
+    false
+}
+
 fn validate_markdown_mathjax_with_tables(
     label: &str,
     text: &str,
@@ -304,19 +316,12 @@ fn validate_markdown_mathjax_with_tables(
     for (idx, line) in text.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim_start();
-        if st.fence.is_none() && !st.in_display && st.code_ticks == 0 {
-            if !in_html_pre && (trimmed.starts_with("<pre>") || trimmed.starts_with("<pre ")) {
-                if !trimmed.contains("</pre>") {
-                    in_html_pre = true;
-                }
-                continue;
-            }
-            if in_html_pre {
-                if trimmed.contains("</pre>") {
-                    in_html_pre = false;
-                }
-                continue;
-            }
+        if st.fence.is_none()
+            && !st.in_display
+            && st.code_ticks == 0
+            && step_html_pre(trimmed, &mut in_html_pre)
+        {
+            continue;
         }
         if !st.in_display
             && st.code_ticks == 0

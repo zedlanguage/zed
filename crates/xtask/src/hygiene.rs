@@ -418,11 +418,15 @@ fn skip_raw_string(bytes: &[u8], i: usize) -> (usize, usize) {
 pub(crate) fn skip_char_or_lifetime(src: &str, i: usize) -> usize {
     let bytes = src.as_bytes();
     if bytes.get(i + 1) == Some(&b'\\') {
-        let mut j = i + 3;
+        let mut j = (i + 3).min(bytes.len());
         while j < bytes.len() && bytes[j] != b'\'' && bytes[j] != b'\n' {
             j += 1;
         }
-        return (j + 1).min(bytes.len());
+        return if bytes.get(j) == Some(&b'\'') {
+            j + 1
+        } else {
+            j
+        };
     }
     if let Some(ch) = src[i + 1..].chars().next() {
         let after_ch = i + 1 + ch.len_utf8();

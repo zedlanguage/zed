@@ -40,6 +40,40 @@ fn step_lean_str(
     }
 }
 
+fn try_skip_lean_raw_str(
+    bytes: &[u8],
+    i: usize,
+    out: &mut String,
+) -> Result<Option<usize>, String> {
+    if bytes[i] != b'r' {
+        return Ok(None);
+    }
+    let mut j = i + 1;
+    while bytes.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    let hashes = j - (i + 1);
+    if hashes == 0 || bytes.get(j) != Some(&b'"') {
+        return Ok(None);
+    }
+    j += 1;
+    while j < bytes.len() {
+        if bytes[j] == b'"'
+            && bytes
+                .get(j + 1..j + 1 + hashes)
+                .is_some_and(|s| s.iter().all(|&b| b == b'#'))
+        {
+            out.push(' ');
+            return Ok(Some(j + 1 + hashes));
+        }
+        if bytes[j] == b'\n' {
+            out.push('\n');
+        }
+        j += 1;
+    }
+    Err("unterminated Lean raw string literal".to_owned())
+}
+
 fn try_skip_lean_char_lit(src: &str, i: usize) -> Option<usize> {
     let b = src.as_bytes();
     if b.get(i + 1) == Some(&b'\\') {
@@ -101,9 +135,14 @@ pub(crate) fn strip_lean_comments_and_strings(src: &str) -> Result<String, Strin
         {
             out.push(' ');
             (prev_ident, i) = (false, ni);
-        } else if !prev_ident && bytes.get(i..i + 3) == Some(b"s!\"") {
+        } else if !prev_ident && matches!(bytes.get(i..i + 3), Some(b"s!\"" | b"m!\"")) {
             interp.push(0);
             (in_str, prev_ident, i) = (true, false, i + 3);
+        } else if !prev_ident
+            && bytes[i] == b'r'
+            && let Some(ni) = try_skip_lean_raw_str(bytes, i, &mut out)?
+        {
+            (prev_ident, i) = (false, ni);
         } else if bytes[i] == b'"' {
             (in_str, prev_ident, i) = (true, false, i + 1);
         } else if let Some(bd) = interp.last_mut().filter(|d| **d > 0)

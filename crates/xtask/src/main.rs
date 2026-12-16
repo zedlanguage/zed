@@ -357,6 +357,30 @@ const BENCH_ARGS: &[&str] = &[
 
 const BENCH_ENVS: &[(&str, &str)] = &[("ZED_BENCH_REQUIRE_PMU", "1")];
 
+fn run_check_dag_task(root: &Path) -> Result<()> {
+    let crates = check_workspace_dag(root)?;
+    if root.join("docs/plan_dag.md").exists() {
+        let plan = check_plan_dag(root)?;
+        println!(
+            "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verified, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges) and {} module sub-DAGs ({} sub-nodes, {} done, 0 cycles, 0 redundant edges)",
+            plan.total,
+            plan.done,
+            plan.verified,
+            plan.verifying,
+            plan.active,
+            plan.ready,
+            plan.sub_parents,
+            plan.sub_total,
+            plan.sub_done
+        );
+    } else {
+        println!(
+            "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions; plan_dag.md retired)"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn run_task_with(
     root: &Path,
     task: Task,
@@ -364,28 +388,7 @@ pub(crate) fn run_task_with(
     cov_fn: &mut dyn FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     match task {
-        Task::CheckDag => {
-            let crates = check_workspace_dag(root)?;
-            if root.join("docs/plan_dag.md").exists() {
-                let plan = check_plan_dag(root)?;
-                println!(
-                    "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions); plan_dag.md has {} rows ({} done, {} verified, {} verifying, {} active, {} ready, 0 cycles, 0 redundant edges) and {} module sub-DAGs ({} sub-nodes, {} done, 0 cycles, 0 redundant edges)",
-                    plan.total,
-                    plan.done,
-                    plan.verified,
-                    plan.verifying,
-                    plan.active,
-                    plan.ready,
-                    plan.sub_parents,
-                    plan.sub_total,
-                    plan.sub_done
-                );
-            } else {
-                println!(
-                    "check-dag OK: {crates} workspace crates (6-layer acyclic DAG, 0 dylibs, 0 interior-mutability exemptions; plan_dag.md retired)"
-                );
-            }
-        }
+        Task::CheckDag => run_check_dag_task(root)?,
         Task::Check => {
             check_workspace_dag(root)?;
             if root.join("docs/plan_dag.md").exists() {

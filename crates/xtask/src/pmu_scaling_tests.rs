@@ -12,9 +12,11 @@ use zed_benchkit::{
 
 use crate::cov::meets_min_coverage;
 use crate::cov_json::parse_llvm_cov_export;
+use crate::gfm_highlight::convert_markdown_zed_blocks;
 use crate::gfm_width::validate_markdown_zed_line_widths;
 use crate::hygiene::find_forbidden_interior_mutability;
 use crate::hygiene_docs::is_banned_model_token;
+use crate::hygiene_prose::find_banned_prose;
 use crate::lean_gate::compute_lean_baseline;
 use crate::mathjax::validate_markdown_mathjax;
 
@@ -186,6 +188,30 @@ fn xtask_pmu_scaling_linear_and_o1_scanners() {
     rep_o1
         .assert_work(WorkExpectation::Sublinear { max_ratio: 1.5 })
         .unwrap();
+
+    let rep_hl = check_scaling(
+        "xtask_gfm_highlight_linear",
+        64,
+        512,
+        gen_gfm_zed_doc,
+        |md| {
+            let (out, n) = convert_markdown_zed_blocks(black_box(md));
+            keep(&out);
+            n
+        },
+    )
+    .unwrap();
+    assert_linear(&rep_hl, BytesExpectation::MustAllocate);
+
+    let rep_prose = check_scaling(
+        "xtask_hygiene_prose_linear",
+        128,
+        1024,
+        gen_rust_src,
+        |src| black_box(find_banned_prose(black_box(src))),
+    )
+    .unwrap();
+    assert_linear(&rep_prose, BytesExpectation::ExpectZero);
 }
 
 #[test]

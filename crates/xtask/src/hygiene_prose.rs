@@ -235,26 +235,32 @@ fn scan_attribute(
     start_line: usize,
 ) -> (usize, usize, Option<(usize, &'static str)>, bool) {
     let bytes = src.as_bytes();
-    let (body_start, mut depth, mut added) = (i, 1usize, 0usize);
-    let mut hit = None;
+    let (mut depth, mut added, mut code_body, mut hit) = (1usize, 0usize, String::new(), None);
     while i < bytes.len() && depth > 0 {
         match bytes[i] {
             b'\n' => {
                 added += 1;
                 i += 1;
             }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                let end = scan_line_end(bytes, i + 2);
+                hit = hit.or_else(|| scan_prose_str(&src[i + 2..end], start_line + added));
+                i = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let (end, lines, inner) = scan_block_comment(src, i + 2);
+                hit = hit.or_else(|| scan_prose_str(inner, start_line + added));
+                (i, added) = (end, added + lines);
+            }
+            b'\'' => i = skip_char_or_lifetime(src, i),
             b'"' => {
                 let (end, lines, inner) = scan_quoted_string(src, i + 1);
-                if hit.is_none() {
-                    hit = scan_prose_str(inner, start_line + added);
-                }
+                hit = hit.or_else(|| scan_prose_str(inner, start_line + added));
                 (i, added) = (end, added + lines);
             }
             b'r' if starts_raw_string(bytes, i) => {
                 let (end, lines, inner) = scan_raw_string(src, i);
-                if hit.is_none() {
-                    hit = scan_prose_str(inner, start_line + added);
-                }
+                hit = hit.or_else(|| scan_prose_str(inner, start_line + added));
                 (i, added) = (end, added + lines);
             }
             b'[' => {
@@ -265,15 +271,18 @@ fn scan_attribute(
                 depth -= 1;
                 i += 1;
             }
-            _ => i += 1,
+            b => {
+                if depth == 1 && !b.is_ascii_whitespace() {
+                    code_body.push(char::from(b));
+                }
+                i += 1;
+            }
         }
     }
-    let body_end = if depth == 0 { i.saturating_sub(1) } else { i };
-    let body = src[body_start..body_end].trim();
-    let is_test = body == "test"
-        || body
+    let is_test = code_body == "test"
+        || code_body
             .rsplit_once("::")
-            .is_some_and(|(_, tail)| tail.trim() == "test");
+            .is_some_and(|(_, t)| t == "test");
     (i, added, hit, is_test)
 }
 

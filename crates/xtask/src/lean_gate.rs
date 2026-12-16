@@ -51,9 +51,9 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
             continue;
         }
         if b == b'@' {
-            let j = skip_ascii_ws(bytes, i + 1);
+            let (j, nl) = skip_unicode_ws(&clean, i + 1);
             if bytes.get(j) == Some(&b'[') {
-                line += bytes[i + 1..j].iter().filter(|&&c| c == b'\n').count();
+                line += nl;
                 scan_attr_bracket_block(bytes, j + 1, line, &mut hits);
                 i = j + 1;
                 continue;
@@ -68,9 +68,8 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
             if let Some(construct) = classify_forbidden_token(tok) {
                 hits.push(ForbiddenHit { line, construct });
             } else if tok == "attribute" {
-                let j = skip_ascii_ws(bytes, i);
+                let (j, nl) = skip_unicode_ws(&clean, i);
                 if bytes.get(j) == Some(&b'[') {
-                    let nl = bytes[i..j].iter().filter(|&&c| c == b'\n').count();
                     scan_attr_bracket_block(bytes, j + 1, line + nl, &mut hits);
                 }
             } else if tok == "partial" && follows_partial_def(&clean, bytes, i) {
@@ -86,11 +85,16 @@ pub(crate) fn scan_forbidden_constructs(stripped: &str) -> Vec<ForbiddenHit> {
     hits
 }
 
-fn skip_ascii_ws(bytes: &[u8], mut j: usize) -> usize {
-    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-        j += 1;
+fn skip_unicode_ws(s: &str, mut j: usize) -> (usize, usize) {
+    let mut nl = 0usize;
+    while let Some(ch) = s[j..].chars().next() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        nl += usize::from(ch == '\n');
+        j += ch.len_utf8();
     }
-    j
+    (j, nl)
 }
 
 fn scan_attr_bracket_block(
@@ -138,7 +142,7 @@ fn scan_attr_bracket_block(
 
 fn follows_partial_def(stripped: &str, bytes: &[u8], mut j: usize) -> bool {
     loop {
-        j = skip_ascii_ws(bytes, j);
+        j = skip_unicode_ws(stripped, j).0;
         let start = j;
         while j < bytes.len() && is_ident_byte(bytes[j]) {
             j += 1;

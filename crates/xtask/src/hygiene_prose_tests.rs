@@ -241,3 +241,22 @@ fn bug5_catches_raw_ident_and_whitespace_test_attr_bypasses() {
         Some((2, "golden"))
     );
 }
+
+#[test]
+fn bug10_catches_comment_and_char_inside_test_attribute_bypass() {
+    // Block comment containing `]` inside `#[...]` must not close attribute early.
+    let src1 = "#[/* ] */ test]\nfn golden_hidden() {}\n";
+    assert_eq!(find_banned_prose(src1), Some((2, "golden")));
+
+    // Line comment inside `#[...]` must also preserve `#[test]` recognition and scan comment text.
+    let src2 = "#[// ok ]\ntest]\nfn golden_multiline() {}\n";
+    assert_eq!(find_banned_prose(src2), Some((3, "golden")));
+
+    // Banned word inside attribute comment must be caught.
+    let src3 = "#[/* golden comment */ allow(dead_code)]\nfn clean() {}\n";
+    assert_eq!(find_banned_prose(src3), Some((1, "golden")));
+
+    // Char literal `']'` inside attribute must not prematurely close attribute.
+    let src4 = "#[cfg_attr(all(), doc = \"ok\")]\n#[doc = ']']\nfn clean() {}\n";
+    assert_eq!(find_banned_prose(src4), None);
+}

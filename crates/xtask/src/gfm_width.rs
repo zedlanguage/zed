@@ -72,7 +72,7 @@ fn check_width(label: &str, ln: usize, cols: usize) -> Result<(), String> {
 pub(crate) fn validate_markdown_zed_line_widths(label: &str, text: &str) -> Result<usize, String> {
     let mut checked = 0usize;
     let mut fence: Option<(u8, usize, bool, usize)> = None;
-    let mut in_pre = false;
+    let mut pre_open_line: Option<usize> = None;
     for (idx, raw_line) in text.lines().enumerate() {
         let ln = idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -89,10 +89,10 @@ pub(crate) fn validate_markdown_zed_line_widths(label: &str, text: &str) -> Resu
                 check_width(label, ln, strip_indent(line, base_indent).chars().count())?;
                 checked += 1;
             }
-        } else if in_pre {
-            if let Some(before) = line.strip_suffix("</code></pre>") {
+        } else if pre_open_line.is_some() {
+            if let Some(before) = line.trim_end().strip_suffix("</code></pre>") {
                 check_width(label, ln, visible_gfm_html_width(before))?;
-                in_pre = false;
+                pre_open_line = None;
             } else {
                 check_width(label, ln, visible_gfm_html_width(line))?;
             }
@@ -100,14 +100,17 @@ pub(crate) fn validate_markdown_zed_line_widths(label: &str, text: &str) -> Resu
         } else if let Some((ch, len, rest)) = fence_marker(trimmed) {
             fence = Some((ch, len, is_zed_fence(rest), indent));
         } else if let Some(rest) = trimmed.strip_prefix("<pre><code>") {
-            if let Some(inner) = rest.strip_suffix("</code></pre>") {
+            if let Some(inner) = rest.trim_end().strip_suffix("</code></pre>") {
                 check_width(label, ln, visible_gfm_html_width(inner))?;
             } else {
                 check_width(label, ln, visible_gfm_html_width(rest))?;
-                in_pre = true;
+                pre_open_line = Some(ln);
             }
             checked += 1;
         }
+    }
+    if let Some(open_ln) = pre_open_line {
+        return Err(format!("{label}:{open_ln}: unclosed `<pre><code>` block"));
     }
     Ok(checked)
 }
