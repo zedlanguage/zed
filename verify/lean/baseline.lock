@@ -4,9 +4,9 @@
 schema_version = 1
 file = "verify/lean/ZedVerify.lean"
 theorem_count = 374
-axiom_guard_count = 186
+axiom_guard_count = 374
 definition_count = 385
-theorems_sha256 = "baf2a26abc8fd6e850e8863d1389422e5b89f0e2104c662212160e71de1a4133"
-definitions_sha256 = "5591ea1b60116def39c6af5aefb5da3341d60cfec4532696c3346b424352f332"
-axiom_guards_sha256 = "cbd198e6af9c19b2015b64268a0f63be883bd4fdd3def251297e9ff8f055bc2b"
-combined_sha256 = "6b7e72d48b25bd126c2c406a41b6fbc5b74b12b04e68fe5b0d526281e2fddf33"
+theorems_sha256 = "c8983b866e5ffb43666354502629abdbad40d58f45c18907daf55af2b5fa42ee"
+definitions_sha256 = "6da65987d216a51d451cc20a4cfc6d29e9d5e9c7e69dde8a2bc8f2fa970066b7"
+axiom_guards_sha256 = "cc1f9dd9305e5305124f354e362ec3fb6b027274a54812814a33c3f843764aca"
+combined_sha256 = "467a6289d8d9f3e262369110b2eadf435fdfaffcb847e3d608548dcc22828036"

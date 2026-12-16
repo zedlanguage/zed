@@ -1787,7 +1787,7 @@ def forallNat : Nat → (Nat → Bool) → Bool
   | 0, _ => true
   | n + 1, f => forallNat n f && f n
 
-private theorem forallNat_eq_true :
+theorem forallNat_eq_true :
     ∀ {n : Nat} {f : Nat → Bool}, forallNat n f = true → ∀ x, x < n → f x = true
   | 0, _, _, x, hx => absurd hx (Nat.not_lt_zero x)
   | n + 1, f, h, x, hx => by
@@ -1836,7 +1836,7 @@ def factoredForm (c : BilinearCertModel) (a b d : Nat → Int) : Int :=
     sumRange c.dimN (fun j => lookupFactor c.v j r * b j) *
     sumRange c.dimP (fun k => lookupFactor c.w k r * d k))
 
-private theorem sumRange_congr :
+theorem sumRange_congr :
     ∀ {n : Nat} {f g : Nat → Int},
       (∀ x, x < n → f x = g x) → sumRange n f = sumRange n g
   | 0, _, _, _ => rfl
@@ -1844,19 +1844,19 @@ private theorem sumRange_congr :
       simp only [sumRange]
       rw [sumRange_congr (fun x hx => h x (Nat.lt_succ_of_lt hx)), h n (Nat.lt_succ_self n)]
 
-private theorem sumRange_mul_left (s : Int) :
+theorem sumRange_mul_left (s : Int) :
     ∀ (n : Nat) (f : Nat → Int), s * sumRange n f = sumRange n (fun x => s * f x)
   | 0, _ => by simp [sumRange]
   | n + 1, f => by
       simp only [sumRange, Int.mul_add, sumRange_mul_left s n f]
 
-private theorem sumRange_mul_right (s : Int) :
+theorem sumRange_mul_right (s : Int) :
     ∀ (n : Nat) (f : Nat → Int), sumRange n f * s = sumRange n (fun x => f x * s)
   | 0, _ => by simp [sumRange]
   | n + 1, f => by
       simp only [sumRange, Int.add_mul, sumRange_mul_right s n f]
 
-private theorem sumRange_add :
+theorem sumRange_add :
     ∀ (n : Nat) (f g : Nat → Int),
       sumRange n (fun x => f x + g x) = sumRange n f + sumRange n g
   | 0, _, _ => by simp [sumRange]
@@ -1864,11 +1864,11 @@ private theorem sumRange_add :
       simp only [sumRange, sumRange_add n f g]
       omega
 
-private theorem sumRange_zero : ∀ (n : Nat), sumRange n (fun _ => 0) = 0
+theorem sumRange_zero : ∀ (n : Nat), sumRange n (fun _ => 0) = 0
   | 0 => rfl
   | n + 1 => by simp [sumRange, sumRange_zero n]
 
-private theorem sumRange_swap :
+theorem sumRange_swap :
     ∀ (m n : Nat) (f : Nat → Nat → Int),
       sumRange m (fun i => sumRange n (fun j => f i j)) =
       sumRange n (fun j => sumRange m (fun i => f i j))
@@ -1877,7 +1877,7 @@ private theorem sumRange_swap :
       simp only [sumRange]
       rw [sumRange_swap m n f, ← sumRange_add n]
 
-private theorem bilinear_eval_of_contraction (c : BilinearCertModel)
+theorem bilinear_eval_of_contraction (c : BilinearCertModel)
     (hc : ExactContraction c) (a b d : Nat → Int) :
     c.scale * targetForm c a b d = factoredForm c a b d := by
   unfold targetForm factoredForm
@@ -2142,7 +2142,7 @@ def strictlyAscBy {α : Type} (key : α → Nat) : List α → Bool
   | [_] => true
   | x :: y :: rest => decide (key x < key y) && strictlyAscBy key (y :: rest)
 
-private theorem strictlyAscBy_head_lt {α : Type} (key : α → Nat) :
+theorem strictlyAscBy_head_lt {α : Type} (key : α → Nat) :
     ∀ {x : α} {xs : List α},
       strictlyAscBy key (x :: xs) = true →
       ∀ (j : Nat) (hj : j < xs.length), key x < key xs[j]
@@ -2155,7 +2155,7 @@ private theorem strictlyAscBy_head_lt {α : Type} (key : α → Nat) :
       have hRest := strictlyAscBy_head_lt key h.2 j (Nat.lt_of_succ_lt_succ hj)
       exact Nat.lt_trans h.1 hRest
 
-private theorem strictlyAscBy_index_lt {α : Type} (key : α → Nat) :
+theorem strictlyAscBy_index_lt {α : Type} (key : α → Nat) :
     ∀ {xs : List α},
       strictlyAscBy key xs = true →
       ∀ (i j : Nat) (hi : i < xs.length) (hj : j < xs.length),
@@ -3792,7 +3792,7 @@ theorem peep_abs_nonpos_neg (x : BitVec 64) (hx : x.toInt ≤ 0) :
 def ctSignedLtMask (x y : BitVec 64) : BitVec 64 :=
   ((x - y) ^^^ ((x ^^^ y) &&& ((x - y) ^^^ x))).sshiftRight 63
 
-private theorem ctSignedLtMask_eq (x y : BitVec 64) :
+theorem ctSignedLtMask_eq (x y : BitVec 64) :
     ctSignedLtMask x y = 0#64 - (if x.slt y then 1#64 else 0#64) := by
   unfold ctSignedLtMask
   rw [sshiftRight63_eq]
@@ -3841,7 +3841,7 @@ theorem peep_ct_max_branchless (x y : BitVec 64) :
     x ^^^ ((x ^^^ y) &&& ctSignedLtMask x y) = if x.slt y then y else x := by
   rw [ctSignedLtMask_eq, BitVec.xor_comm x y, peep_select_mask]
 
-private theorem nat_add_eq_two_mul_and_add_xor (a b : Nat) :
+theorem nat_add_eq_two_mul_and_add_xor (a b : Nat) :
     a + b = 2 * (a &&& b) + (a ^^^ b) := by
   if h : a = 0 ∨ b = 0 then
     rcases h with rfl | rfl <;> simp <;> omega
@@ -3907,7 +3907,7 @@ theorem cong_shl_sound (x r m : Int) (k : Nat) (h : x % m = r % m) :
   rw [Int.mul_comm x, Int.mul_comm m, Int.mul_comm r,
       Int.mul_emod_mul_of_pos _ _ hp, Int.mul_emod_mul_of_pos _ _ hp, h]
 
-private theorem nat_add_eq_two_mul_or_sub_xor (a b : Nat) :
+theorem nat_add_eq_two_mul_or_sub_xor (a b : Nat) :
     a + b + (a ^^^ b) = 2 * (a ||| b) := by
   if h : a = 0 ∨ b = 0 then
     rcases h with rfl | rfl <;> simp <;> omega
@@ -4048,7 +4048,7 @@ theorem peep_ct_ne_zero_mask (x : BitVec 64) :
       simp [hnm]
     · simp
 
-private theorem nat_xor_and_complement : ∀ (n a b : Nat),
+theorem nat_xor_and_complement : ∀ (n a b : Nat),
     a < 2 ^ n → b < 2 ^ n → a ^^^ (a &&& (2 ^ n - 1 - b)) = a &&& b
   | 0, a, b, ha, hb => by
       have : a = 0 := by omega
@@ -4086,25 +4086,105 @@ theorem peep_clear_lowest_set_bit (x : BitVec 64) :
   rw [BitVec.toNat_xor, BitVec.toNat_and, BitVec.toNat_and, hneg]
   exact nat_xor_and_complement 64 x.toNat (x - 1#64).toNat x.isLt (x - 1#64).isLt
 
+/--
+info: 'ZedVerify.peep_mul_pow2_minus_one' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_mul_pow2_minus_one
+/--
+info: 'ZedVerify.peep_srem_pow2_nonneg' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_srem_pow2_nonneg
+/--
+info: 'ZedVerify.peep_sdiv_pow2_exact_sar' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_sdiv_pow2_exact_sar
+/--
+info: 'ZedVerify.peep_rem_bounded_id' depends on axioms: [propext]
+-/
+#guard_msgs in
 #print axioms peep_rem_bounded_id
+/--
+info: 'ZedVerify.peep_abs_nonneg_id' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_abs_nonneg_id
+/--
+info: 'ZedVerify.peep_abs_nonpos_neg' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_abs_nonpos_neg
+/--
+info: 'ZedVerify.peep_ct_min_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_ct_min_branchless
+/--
+info: 'ZedVerify.peep_ct_max_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_ct_max_branchless
+/--
+info: 'ZedVerify.peep_ct_avg_floor_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_ct_avg_floor_branchless
+/--
+info: 'ZedVerify.peep_range_check_unsigned_fold' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_range_check_unsigned_fold
+/--
+info: 'ZedVerify.cong_bit_not_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
 #print axioms cong_bit_not_sound
+/--
+info: 'ZedVerify.cong_shl_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
 #print axioms cong_shl_sound
+/--
+info: 'ZedVerify.peep_ct_avg_ceil_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_ct_avg_ceil_branchless
+/--
+info: 'ZedVerify.peep_uavg_floor_branchless' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_uavg_floor_branchless
+/--
+info: 'ZedVerify.peep_uavg_ceil_branchless' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_uavg_ceil_branchless
+/--
+info: 'ZedVerify.peep_uadd_sat_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_uadd_sat_branchless
+/--
+info: 'ZedVerify.peep_usub_sat_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_usub_sat_branchless
+/--
+info: 'ZedVerify.peep_signum_branchless' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_signum_branchless
+/--
+info: 'ZedVerify.peep_ct_ne_zero_mask' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_ct_ne_zero_mask
+/--
+info: 'ZedVerify.peep_clear_lowest_set_bit' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
 #print axioms peep_clear_lowest_set_bit
 
 end OfflineMOpDomains
@@ -7206,7 +7286,7 @@ def dedupElseArms : List Nat → List ElseArmSpec → List ElseArmSpec
       | none => dedupElseArms seen rest
       | some (seen', a') => a' :: dedupElseArms seen' rest
 
-private theorem dispatchAtom_dedup_eq
+theorem dispatchAtom_dedup_eq
     (tag : Nat) (payload : Int) :
     ∀ (arms : List ElseArmSpec) (seen : List Nat),
       seen.contains tag = false →
@@ -7517,11 +7597,11 @@ theorem bumpMany_preserves_wf (t : LrMemoTable) (ps : List Nat) (hwf : TableGenW
       · exact (bumpLrGenScalar_bounds_and_ne (t.lrGen p) (hwf p)).1
       · exact hwf q
 
-private theorem findSlot_upsert_same (s : MemoSlot) (slots : List MemoSlot) :
+theorem findSlot_upsert_same (s : MemoSlot) (slots : List MemoSlot) :
     findSlot s.rule s.pos (upsertSlot s slots) = some s := by
   simp [upsertSlot, findSlot]
 
-private theorem findSlot_upsert_other (s : MemoSlot) (rule pos : Nat)
+theorem findSlot_upsert_other (s : MemoSlot) (rule pos : Nat)
     (hNe : ¬(s.rule = rule ∧ s.pos = pos)) :
     ∀ (slots : List MemoSlot),
       findSlot rule pos (upsertSlot s slots) = findSlot rule pos slots := by
@@ -7589,7 +7669,7 @@ theorem bumpPosGen_preserves_other_positions
     lookup (bumpPosGen t p) rule q = lookup t rule q := by
   simp [lookup, bumpPosGen, hne]
 
-private theorem lookup_slot_of_immortal
+theorem lookup_slot_of_immortal
     (t : LrMemoTable) (rule pos : Nat) (s : MemoSlot)
     (hFind : findSlot rule pos t.slots = some s)
     (hImm : s.genTag = IMMORTAL_GEN) :
@@ -7611,7 +7691,7 @@ theorem immortal_non_lr_survives_all_bumps
   · exact findSlot_upsert_same ⟨rule, p, IMMORTAL_GEN, .done res⟩ t.slots
   · rfl
 
-private theorem lookup_slot_of_active
+theorem lookup_slot_of_active
     (t : LrMemoTable) (rule pos : Nat) (s : MemoSlot)
     (hFind : findSlot rule pos t.slots = some s)
     (hAct : s.genTag = ACTIVE_GEN) :
@@ -7675,7 +7755,7 @@ theorem upsertSlot_preserves_unique_keys (s : MemoSlot) (slots : List MemoSlot)
           exact hyNotIn z (List.mem_filter.mp hz).1
         · exact ih hYsUniq
 
-private theorem findSlot_mem :
+theorem findSlot_mem :
     ∀ {rule pos : Nat} {slots : List MemoSlot} {s : MemoSlot},
       findSlot rule pos slots = some s → s ∈ slots ∧ s.rule = rule ∧ s.pos = pos
   | _, _, [], _, h => by cases h
@@ -7691,7 +7771,7 @@ private theorem findSlot_mem :
         rcases findSlot_mem h with ⟨hMem, hr, hp⟩
         exact ⟨List.Mem.tail _ hMem, hr, hp⟩
 
-private theorem lookup_slots_filter_eq (lrGen : Nat → Nat) (rule pos : Nat) :
+theorem lookup_slots_filter_eq (lrGen : Nat → Nat) (rule pos : Nat) :
     ∀ (slots : List MemoSlot),
       UniqueSlotKeys slots →
       lookup { lrGen := lrGen, slots := slots.filter (fun s => slotGenValid (lrGen s.pos) s.genTag) } rule pos =
@@ -7911,7 +7991,7 @@ structure FormatSpec15 where
 
 /-- Exact 15-entry specification table mirroring `zed_num::low_float::spec_table::FORMAT_SPECS`. -/
 def specOf : FloatFormat15 → FormatSpec15
-  | .f128       => ⟨128, 128, 1, 15, 112, true,  true,  true,  false, false, 1, 16383⟩
+  | .f128       => ⟨128, 128, 1, 15, 112, true,  true,  true,  false, false, 10384593717069655257060992658440191, 16271⟩
   | .f64        => ⟨64,  64,  1, 11, 52,  true,  true,  true,  false, false, 9007199254740991, 971⟩
   | .f32        => ⟨32,  32,  1, 8,  23,  true,  true,  true,  false, false, 16777215, 104⟩
   | .tf32       => ⟨19,  32,  1, 8,  10,  true,  true,  true,  false, false, 2047, 117⟩
@@ -7985,12 +8065,12 @@ def encodeOverflow (fmt : FloatFormat15) (mode : OverflowMode) (neg : Bool) : En
 def encodeFiniteInput
     (fmt : FloatFormat15) (mode : OverflowMode)
     (neg : Bool) (magTwice maxTwice : Nat) : EncodedClass :=
-  if fmt == .e8m0 && neg then
-    .nan
-  else if fmt == .e8m0 && magTwice == 0 then
+  if fmt == .e8m0 && magTwice == 0 then
     match mode with
     | .saturate => .inRangeFinite false 0
     | .ieee => .nan
+  else if fmt == .e8m0 && neg then
+    .nan
   else if magTwice == 0 then
     let effNeg := neg && (specOf fmt).hasSignedZero
     .inRangeFinite effNeg 0
@@ -8208,6 +8288,9 @@ info: 'ZedVerify.Float15Overflow.fnuz_neg_zero_to_pos_zero' depends on axioms: [
 #guard encodeOverflow .e8m0 .saturate false == .maxFinite false
 #guard encodeOverflow .e8m0 .ieee false == .nan
 #guard encodeFiniteInput .f8e4m3fnuz .ieee true 0 480 == .inRangeFinite false 0
+#guard encodeFiniteInput .e8m0 .saturate true 0 254 == .inRangeFinite false 0
+#guard encodeFiniteInput .e8m0 .ieee true 0 254 == .nan
+#guard (specOf .f128).maxSig == 10384593717069655257060992658440191 && (specOf .f128).maxExp2 == 16271
 #guard clampSigned 448 999 == 448
 #guard clampSigned 448 (-999) == -448
 #guard clampSigned 448 (-120) == -120
@@ -8310,7 +8393,7 @@ theorem same_wave_mutually_independent {p q : TileCoord} (hw : tileWave p = tile
       have hr : r1 = r2 := by omega
       rw [hr, hc]
 
-private theorem nat_succ_div_eq_or_succ (i k : Nat) (hk : 0 < k) :
+theorem nat_succ_div_eq_or_succ (i k : Nat) (hk : 0 < k) :
     (i + 1) / k = i / k ∨ (i + 1) / k = i / k + 1 := by
   have hle : i / k ≤ (i + 1) / k := Nat.div_le_div_right (Nat.le_succ i)
   have h1 := Nat.div_add_mod i k
@@ -8430,11 +8513,11 @@ def dagVal {α : Type} (k : TileKernel α) : Nat → Nat → α
   | r + 1, c + 1 =>
       k (r + 1, c + 1) (some (dagVal k r (c + 1))) (some (dagVal k (r + 1) c)) (some (dagVal k r c))
 
-private theorem stepTile_dagVal {α : Type} (k : TileKernel α) (r c : Nat) :
+theorem stepTile_dagVal {α : Type} (k : TileKernel α) (r c : Nat) :
     stepTile k (dagVal k) (r, c) = dagVal k r c := by
   cases r <;> cases c <;> simp [stepTile, dagVal]
 
-private theorem stepTile_congr {α : Type} (k : TileKernel α)
+theorem stepTile_congr {α : Type} (k : TileKernel α)
     (st1 st2 : GridState α) (t : TileCoord)
     (hPreds : ∀ p : TileCoord, IsTilePred p t → st1 p.1 p.2 = st2 p.1 p.2) :
     stepTile k st1 t = stepTile k st2 t := by
@@ -8555,14 +8638,14 @@ theorem canonicalWaveSchedule_valid (numRows numCols : Nat) :
       omega
     · cases hSome
 
-private theorem execSeqSchedule_append {α : Type} (k : TileKernel α)
+theorem execSeqSchedule_append {α : Type} (k : TileKernel α)
     (l1 l2 : List TileCoord) (st : GridState α) :
     execSeqSchedule k st (l1 ++ l2) = execSeqSchedule k (execSeqSchedule k st l1) l2 := by
   induction l1 generalizing st with
   | nil => rfl
   | cons _ _ ih => exact ih _
 
-private theorem execSeq_rowCoords_inv {α : Type} (k : TileKernel α)
+theorem execSeq_rowCoords_inv {α : Type} (k : TileKernel α)
     (r numCols : Nat) :
     ∀ (c : Nat) (st : GridState α),
       c ≤ numCols →
@@ -8605,7 +8688,7 @@ private theorem execSeq_rowCoords_inv {α : Type} (k : TileKernel α)
         · exact Or.inl h1
         · exact Or.inr ⟨hrEq, by omega⟩
 
-private theorem runSerialRowMajor_eq_dagVal {α : Type}
+theorem runSerialRowMajor_eq_dagVal {α : Type}
     (k : TileKernel α) (numRows numCols : Nat) (init : GridState α) :
     ∀ r c, r < numRows → c < numCols →
       runSerialRowMajor k numRows numCols init r c = dagVal k r c := by
@@ -8631,7 +8714,7 @@ private theorem runSerialRowMajor_eq_dagVal {α : Type}
           · have hEq : r = nr := by omega
             exact Or.inr ⟨hEq, hc⟩)
 
-private theorem commitBatch_preserves_other {α : Type}
+theorem commitBatch_preserves_other {α : Type}
     (q : TileCoord) :
     ∀ (pairs : List (TileCoord × α)) (st : GridState α),
       (∀ p ∈ pairs, p.1 ≠ q) →
@@ -8650,7 +8733,7 @@ private theorem commitBatch_preserves_other {α : Type}
         rw [h.1, h.2]
       simp [hNot]
 
-private theorem commitBatch_writes_agree {α : Type}
+theorem commitBatch_writes_agree {α : Type}
     (q : TileCoord) (v : α) :
     ∀ (pairs : List (TileCoord × α)) (st : GridState α),
       (q, v) ∈ pairs →
@@ -8676,7 +8759,7 @@ private theorem commitBatch_writes_agree {α : Type}
             exfalso
             exact hAllNe (q, v) hIn rfl
 
-private theorem execWaveRange_step_last {α : Type}
+theorem execWaveRange_step_last {α : Type}
     (k : TileKernel α) (waveSchedule : Nat → List TileCoord) :
     ∀ (cnt w0 : Nat) (st : GridState α),
       execWaveRange k waveSchedule w0 (cnt + 1) st =
@@ -8692,7 +8775,7 @@ private theorem execWaveRange_step_last {α : Type}
       rw [hAdd]
       rfl
 
-private theorem execWaveRange_from_zero_inv {α : Type}
+theorem execWaveRange_from_zero_inv {α : Type}
     (k : TileKernel α) (numRows numCols : Nat)
     (waveSchedule : Nat → List TileCoord)
     (hSched : ValidWaveSchedule numRows numCols waveSchedule)
@@ -8786,7 +8869,7 @@ def WaveFailLtProp (a b : WaveFailObs) : Prop :=
   a.wave < b.wave ∨
     (a.wave = b.wave ∧ (a.ti < b.ti ∨ (a.ti = b.ti ∧ a.cellIdx < b.cellIdx)))
 
-private theorem waveFailLt_iff (a b : WaveFailObs) :
+theorem waveFailLt_iff (a b : WaveFailObs) :
     waveFailLt a b = true ↔ WaveFailLtProp a b := by
   unfold waveFailLt WaveFailLtProp
   simp [Bool.or_eq_true, Bool.and_eq_true]
@@ -8951,3 +9034,1135 @@ private def zeroGrid : GridState Int := fun _ _ => 0
 end TiledWavefront
 
 end ZedVerify
+
+/-!
+## Complete Axiom-Guard Closure (100% Theorem Coverage)
+-/
+
+/--
+info: 'ZedVerify.RatVal.eqv_refl' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.eqv_refl
+
+/--
+info: 'ZedVerify.RatVal.eqv_symm' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.eqv_symm
+
+/--
+info: 'ZedVerify.RatVal.eqv_trans' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.eqv_trans
+
+/--
+info: 'ZedVerify.RatVal.add_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_eqv
+
+/--
+info: 'ZedVerify.RatVal.mulInt_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.mulInt_eqv
+
+/--
+info: 'ZedVerify.RatVal.add_comm_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_comm_eqv
+
+/--
+info: 'ZedVerify.RatVal.add_assoc_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_assoc_eqv
+
+/--
+info: 'ZedVerify.RatVal.add_zero_left_eqv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_zero_left_eqv
+
+/--
+info: 'ZedVerify.RatVal.add_zero_right_eqv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_zero_right_eqv
+
+/--
+info: 'ZedVerify.RatVal.mulInt_zero_eqv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.mulInt_zero_eqv
+
+/--
+info: 'ZedVerify.RatVal.mulInt_add_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.mulInt_add_eqv
+
+/--
+info: 'ZedVerify.RatVal.add_mulInt_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_mulInt_eqv
+
+/--
+info: 'ZedVerify.RatVal.mulInt_mulInt_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.mulInt_mulInt_eqv
+
+/--
+info: 'ZedVerify.RatVal.ofInt_add_eqv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.ofInt_add_eqv
+
+/--
+info: 'ZedVerify.RatVal.ofInt_mul_eqv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.ofInt_mul_eqv
+
+/--
+info: 'ZedVerify.RatVal.le_iff_of_eqv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.le_iff_of_eqv
+
+/--
+info: 'ZedVerify.RatVal.ofInt_le_iff' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.ofInt_le_iff
+
+/--
+info: 'ZedVerify.RatVal.add_le_add' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.add_le_add
+
+/--
+info: 'ZedVerify.RatVal.mulInt_le_of_pos' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.RatVal.mulInt_le_of_pos
+
+/--
+info: 'ZedVerify.lhsRat_addV' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.lhsRat_addV
+
+/--
+info: 'ZedVerify.lhsRat_scaleV' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.lhsRat_scaleV
+
+/--
+info: 'ZedVerify.lhsRat_divV' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.lhsRat_divV
+
+/--
+info: 'ZedVerify.lhsRat_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.lhsRat_zero
+
+/--
+info: 'ZedVerify.allNonzeroInt_divV' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.allNonzeroInt_divV
+
+/--
+info: 'ZedVerify.lhsRat_int_of_allNonzeroInt' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.lhsRat_int_of_allNonzeroInt
+
+/--
+info: 'ZedVerify.negateGoal_holdsRat' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.negateGoal_holdsRat
+
+/--
+info: 'ZedVerify.combine_holdsRat' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.combine_holdsRat
+
+/--
+info: 'ZedVerify.tighten_holdsRat' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.tighten_holdsRat
+
+/--
+info: 'ZedVerify.finishCombine_holdsRat' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.finishCombine_holdsRat
+
+/--
+info: 'ZedVerify.runStep_holdsRat' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.runStep_holdsRat
+
+/--
+info: 'ZedVerify.replay_holdsRat' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.replay_holdsRat
+
+/--
+info: 'ZedVerify.lhsRat_ofInt_eqv' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.lhsRat_ofInt_eqv
+
+/--
+info: 'ZedVerify.holds_iff_holdsRat_ofInt' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.holds_iff_holdsRat_ofInt
+
+/--
+info: 'ZedVerify.VersionRank.ltBool_eq_true_iff' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.VersionRank.ltBool_eq_true_iff
+
+/--
+info: 'ZedVerify.VersionRank.lt_irrefl' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.VersionRank.lt_irrefl
+
+/--
+info: 'ZedVerify.VersionRank.lt_trans' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.VersionRank.lt_trans
+
+/--
+info: 'ZedVerify.ranked_edge_strict' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ranked_edge_strict
+
+/--
+info: 'ZedVerify.ranked_walk_strict' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ranked_walk_strict
+
+/--
+info: 'ZedVerify.no_ranked_ddg_cycle' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.no_ranked_ddg_cycle
+
+/--
+info: 'ZedVerify.strictly_ascending_aux_lt' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.strictly_ascending_aux_lt
+
+/--
+info: 'ZedVerify.disjoint_keys_pairwise_ne' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.disjoint_keys_pairwise_ne
+
+/--
+info: 'ZedVerify.dotInt_zeroVec' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.dotInt_zeroVec
+
+/--
+info: 'ZedVerify.addVec_length' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.addVec_length
+
+/--
+info: 'ZedVerify.sumVec_length' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumVec_length
+
+/--
+info: 'ZedVerify.dotInt_addVec' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.dotInt_addVec
+
+/--
+info: 'ZedVerify.dotInt_sumVec_ge_len' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.dotInt_sumVec_ge_len
+
+/--
+info: 'ZedVerify.hyperplane_path_positive' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.hyperplane_path_positive
+
+/--
+info: 'ZedVerify.rec_walk_strict_drop' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.rec_walk_strict_drop
+
+/--
+info: 'ZedVerify.no_rec_scc_cycle' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.no_rec_scc_cycle
+
+/--
+info: 'ZedVerify.rec_rank_well_founded' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.rec_rank_well_founded
+
+/--
+info: 'ZedVerify.walkMinScope_le_srcScope' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.walkMinScope_le_srcScope
+
+/--
+info: 'ZedVerify.walkMinScope_le_maxScope' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.walkMinScope_le_maxScope
+
+/--
+info: 'ZedVerify.walk_start_scope_ge_min' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.walk_start_scope_ge_min
+
+/--
+info: 'ZedVerify.stream_walk_head_scope' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.stream_walk_head_scope
+
+/--
+info: 'ZedVerify.stream_walk_ne_nil' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.stream_walk_ne_nil
+
+/--
+info: 'ZedVerify.walk_all_scopes_ge_bound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.walk_all_scopes_ge_bound
+
+/--
+info: 'ZedVerify.walkMinScope_attained' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.walkMinScope_attained
+
+/--
+info: 'ZedVerify.stream_walk_layer_rank_le' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.stream_walk_layer_rank_le
+
+/--
+info: 'ZedVerify.stream_walk_layer_rank_strict' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.stream_walk_layer_rank_strict
+
+/--
+info: 'ZedVerify.scoped_stream_cycle_progress' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.scoped_stream_cycle_progress
+
+/--
+info: 'ZedVerify.call_graph_walk_strict' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.call_graph_walk_strict
+
+/--
+info: 'ZedVerify.no_uncertified_call_cycle' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.no_uncertified_call_cycle
+
+/--
+info: 'ZedVerify.versionRank_lt_wf' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.versionRank_lt_wf
+
+/--
+info: 'ZedVerify.call_graph_well_founded' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.call_graph_well_founded
+
+/--
+info: 'ZedVerify.forallNat_eq_true' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.forallNat_eq_true
+
+/--
+info: 'ZedVerify.sumRange_congr' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumRange_congr
+
+/--
+info: 'ZedVerify.sumRange_mul_left' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumRange_mul_left
+
+/--
+info: 'ZedVerify.sumRange_mul_right' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumRange_mul_right
+
+/--
+info: 'ZedVerify.sumRange_add' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumRange_add
+
+/--
+info: 'ZedVerify.sumRange_zero' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumRange_zero
+
+/--
+info: 'ZedVerify.sumRange_swap' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sumRange_swap
+
+/--
+info: 'ZedVerify.bilinear_eval_of_contraction' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.bilinear_eval_of_contraction
+
+/--
+info: 'ZedVerify.strictlyAscBy_head_lt' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.strictlyAscBy_head_lt
+
+/--
+info: 'ZedVerify.strictlyAscBy_index_lt' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.strictlyAscBy_index_lt
+
+/--
+info: 'ZedVerify.scopePathWF_iff_check' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.scopePathWF_iff_check
+
+/--
+info: 'ZedVerify.lexicalPath_wf' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.lexicalPath_wf
+
+/--
+info: 'ZedVerify.lexicalPath_lt_import' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.lexicalPath_lt_import
+
+/--
+info: 'ZedVerify.lexicalPath_lt_wild' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.lexicalPath_lt_wild
+
+/--
+info: 'ZedVerify.closedSummary_sym_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.closedSummary_sym_eq
+
+/--
+info: 'ZedVerify.refs_eq_of_map_summary_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.refs_eq_of_map_summary_eq
+
+/--
+info: 'ZedVerify.mem_map_summary_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.mem_map_summary_eq
+
+/--
+info: 'ZedVerify.refs_eq_of_summary_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.refs_eq_of_summary_eq
+
+/--
+info: 'ZedVerify.closed_agreement_of_summary_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.closed_agreement_of_summary_eq
+
+/--
+info: 'ZedVerify.canonNan_idem' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.canonNan_idem
+
+/--
+info: 'ZedVerify.copysignRaw_nan_compat' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.copysignRaw_nan_compat
+
+/--
+info: 'ZedVerify.evalPerOp_canonical' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.evalPerOp_canonical
+
+/--
+info: 'ZedVerify.evalBoundary_nanEquiv_evalPerOp' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.evalBoundary_nanEquiv_evalPerOp
+
+/--
+info: 'ZedVerify.DbspBilinear.zadd_sub_cancel' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.zadd_sub_cancel
+
+/--
+info: 'ZedVerify.DbspBilinear.Bilinear.sub_left' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.Bilinear.sub_left
+
+/--
+info: 'ZedVerify.DbspBilinear.Bilinear.sub_right' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.Bilinear.sub_right
+
+/--
+info: 'ZedVerify.DbspBilinear.Bilinear.zero_left' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.Bilinear.zero_left
+
+/--
+info: 'ZedVerify.DbspBilinear.bilinear_delta_three' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.bilinear_delta_three
+
+/--
+info: 'ZedVerify.DbspBilinear.bilinear_delta_two' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.bilinear_delta_two
+
+/--
+info: 'ZedVerify.DbspBilinear.accA_closed' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.accA_closed
+
+/--
+info: 'ZedVerify.DbspBilinear.incremental_step_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.incremental_step_exact
+
+/--
+info: 'ZedVerify.DbspBilinear.stop_rule_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.stop_rule_sound
+
+/--
+info: 'ZedVerify.DbspBilinear.stable_forever' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.stable_forever
+
+/--
+info: 'ZedVerify.DbspBilinear.sumOver_add' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.sumOver_add
+
+/--
+info: 'ZedVerify.DbspBilinear.issue8_acceptance_reachable' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.issue8_acceptance_reachable
+
+/--
+info: 'ZedVerify.DbspBilinear.issue8_acceptance_deltas' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.issue8_acceptance_deltas
+
+/--
+info: 'ZedVerify.DbspBilinear.issue8_acceptance_converged' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.DbspBilinear.issue8_acceptance_converged
+
+/--
+info: 'ZedVerify.sshiftRight63_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.sshiftRight63_eq
+
+/--
+info: 'ZedVerify.ctSignedLtMask_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.ctSignedLtMask_eq
+
+/--
+info: 'ZedVerify.nat_add_eq_two_mul_and_add_xor' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.nat_add_eq_two_mul_and_add_xor
+
+/--
+info: 'ZedVerify.nat_add_eq_two_mul_or_sub_xor' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.nat_add_eq_two_mul_or_sub_xor
+
+/--
+info: 'ZedVerify.nat_xor_and_complement' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.nat_xor_and_complement
+
+/--
+info: 'ZedVerify.MOpLayer.step_of_not_running' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.step_of_not_running
+
+/--
+info: 'ZedVerify.MOpLayer.run_of_not_running' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.run_of_not_running
+
+/--
+info: 'ZedVerify.MOpLayer.run_add' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.run_add
+
+/--
+info: 'ZedVerify.MOpLayer.checkFrom_get' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.checkFrom_get
+
+/--
+info: 'ZedVerify.MOpLayer.entails_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.entails_sound
+
+/--
+info: 'ZedVerify.MOpLayer.implies_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.implies_sound
+
+/--
+info: 'ZedVerify.MOpLayer.sat_upd' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.sat_upd
+
+/--
+info: 'ZedVerify.MOpLayer.kill_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.kill_sound
+
+/--
+info: 'ZedVerify.MOpLayer.toNat_add_of_lt' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.toNat_add_of_lt
+
+/--
+info: 'ZedVerify.MOpLayer.genSet_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.genSet_sound
+
+/--
+info: 'ZedVerify.MOpLayer.ea_eq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.ea_eq
+
+/--
+info: 'ZedVerify.MOpLayer.hisOf_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.hisOf_sound
+
+/--
+info: 'ZedVerify.MOpLayer.congsOf_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.congsOf_sound
+
+/--
+info: 'ZedVerify.MOpLayer.align_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.align_sound
+
+/--
+info: 'ZedVerify.MOpLayer.accessOk_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.accessOk_sound
+
+/--
+info: 'ZedVerify.MOpLayer.distinct_killBase' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.distinct_killBase
+
+/--
+info: 'ZedVerify.MOpLayer.killBase_get' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.killBase_get
+
+/--
+info: 'ZedVerify.MOpLayer.freeOk_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.freeOk_sound
+
+/--
+info: 'ZedVerify.MOpLayer.freePost_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.freePost_sound
+
+/--
+info: 'ZedVerify.MOpLayer.exec_good' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.exec_good
+
+/--
+info: 'ZedVerify.MOpLayer.step_good' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.step_good
+
+/--
+info: 'ZedVerify.MOpLayer.Expr.eval_pub' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.Expr.eval_pub
+
+/--
+info: 'ZedVerify.MOpLayer.Expr.lat_eq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.Expr.lat_eq
+
+/--
+info: 'ZedVerify.MOpLayer.upd_low' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.upd_low
+
+/--
+info: 'ZedVerify.MOpLayer.cond_low' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.cond_low
+
+/--
+info: 'ZedVerify.MOpLayer.list_map_low' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.list_map_low
+
+/--
+info: 'ZedVerify.MOpLayer.exec_low' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.exec_low
+
+/--
+info: 'ZedVerify.MOpLayer.step_low' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.step_low
+
+/--
+info: 'ZedVerify.MOpLayer.run_halted_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.run_halted_eq
+
+/--
+info: 'ZedVerify.MOpLayer.relsim_run' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.relsim_run
+
+/--
+info: 'ZedVerify.MOpLayer.exec_erase' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.exec_erase
+
+/--
+info: 'ZedVerify.MOpLayer.step_pointwise' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.step_pointwise
+
+/--
+info: 'ZedVerify.MOpLayer.step_erase' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.step_erase
+
+/--
+info: 'ZedVerify.MOpLayer.instrEq_refl' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.instrEq_refl
+
+/--
+info: 'ZedVerify.MOpLayer.setReg_instrEq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.setReg_instrEq
+
+/--
+info: 'ZedVerify.MOpLayer.mulProg_check' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.mulProg_check
+
+/--
+info: 'ZedVerify.MOpLayer.leaProg_check' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.leaProg_check
+
+/--
+info: 'ZedVerify.MOpLayer.x86_load_footprint' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.x86_load_footprint
+
+/--
+info: 'ZedVerify.MOpLayer.a64_free_effect' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.a64_free_effect
+
+/--
+info: 'ZedVerify.MOpLayer.x86Demo_check' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.x86Demo_check
+
+/--
+info: 'ZedVerify.MOpLayer.x86Uaf_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.x86Uaf_rejected
+
+/--
+info: 'ZedVerify.MOpLayer.x86Oob_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.x86Oob_rejected
+
+/--
+info: 'ZedVerify.MOpLayer.a64Demo_check' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.a64Demo_check
+
+/--
+info: 'ZedVerify.MOpLayer.ctSelect_ok' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.ctSelect_ok
+
+/--
+info: 'ZedVerify.MOpLayer.ctLeakBranch_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.ctLeakBranch_rejected
+
+/--
+info: 'ZedVerify.MOpLayer.ctLeakAddr_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.ctLeakAddr_rejected
+
+/--
+info: 'ZedVerify.MOpLayer.ctMul_doit_ok' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.ctMul_doit_ok
+
+/--
+info: 'ZedVerify.MOpLayer.ctMul_nodoit_rejected' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.MOpLayer.ctMul_nodoit_rejected
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_mov_eax_imm32_zext' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_mov_eax_imm32_zext
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_6' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_6
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_10' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_10
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_12' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_12
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_15' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_15
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_25' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_25
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_45' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_45
+
+/--
+info: 'ZedVerify.IsaSuperopt.x64_lea2_mul_81' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.x64_lea2_mul_81
+
+/--
+info: 'ZedVerify.IsaSuperopt.arm64_mul_17_add_lsl' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.arm64_mul_17_add_lsl
+
+/--
+info: 'ZedVerify.IsaSuperopt.wasm_ct_masked_select_zero' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.wasm_ct_masked_select_zero
+
+/--
+info: 'ZedVerify.IsaSuperopt.wasm_ct_masked_select_all_ones' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.IsaSuperopt.wasm_ct_masked_select_all_ones
+
+/--
+info: 'ZedVerify.Z3OptPass3.lea_mul_add_2' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Z3OptPass3.lea_mul_add_2
+
+/--
+info: 'ZedVerify.Z3OptPass3.lea_mul_add_3' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Z3OptPass3.lea_mul_add_3
+
+/--
+info: 'ZedVerify.Z3OptPass3.lea_mul_add_4' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Z3OptPass3.lea_mul_add_4
+
+/--
+info: 'ZedVerify.Z3OptPass3.lea_mul_add_5' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Z3OptPass3.lea_mul_add_5
+
+/--
+info: 'ZedVerify.Z3OptPass3.lea_mul_add_8' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.Z3OptPass3.lea_mul_add_8
+
+/--
+info: 'ZedVerify.SingleElseSemantics.dispatchAtom_dedup_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SingleElseSemantics.dispatchAtom_dedup_eq
+
+/--
+info: 'ZedVerify.LrMemoGen.findSlot_upsert_same' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LrMemoGen.findSlot_upsert_same
+
+/--
+info: 'ZedVerify.LrMemoGen.findSlot_upsert_other' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LrMemoGen.findSlot_upsert_other
+
+/--
+info: 'ZedVerify.LrMemoGen.lookup_slot_of_immortal' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LrMemoGen.lookup_slot_of_immortal
+
+/--
+info: 'ZedVerify.LrMemoGen.lookup_slot_of_active' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LrMemoGen.lookup_slot_of_active
+
+/--
+info: 'ZedVerify.LrMemoGen.findSlot_mem' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LrMemoGen.findSlot_mem
+
+/--
+info: 'ZedVerify.LrMemoGen.lookup_slots_filter_eq' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.LrMemoGen.lookup_slots_filter_eq
+
+/--
+info: 'ZedVerify.TiledWavefront.nat_succ_div_eq_or_succ' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.nat_succ_div_eq_or_succ
+
+/--
+info: 'ZedVerify.TiledWavefront.stepTile_dagVal' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.stepTile_dagVal
+
+/--
+info: 'ZedVerify.TiledWavefront.stepTile_congr' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.stepTile_congr
+
+/--
+info: 'ZedVerify.TiledWavefront.execSeqSchedule_append' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.execSeqSchedule_append
+
+/--
+info: 'ZedVerify.TiledWavefront.execSeq_rowCoords_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.execSeq_rowCoords_inv
+
+/--
+info: 'ZedVerify.TiledWavefront.runSerialRowMajor_eq_dagVal' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.runSerialRowMajor_eq_dagVal
+
+/--
+info: 'ZedVerify.TiledWavefront.commitBatch_preserves_other' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.commitBatch_preserves_other
+
+/--
+info: 'ZedVerify.TiledWavefront.commitBatch_writes_agree' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.commitBatch_writes_agree
+
+/--
+info: 'ZedVerify.TiledWavefront.execWaveRange_step_last' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.execWaveRange_step_last
+
+/--
+info: 'ZedVerify.TiledWavefront.execWaveRange_from_zero_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.execWaveRange_from_zero_inv
+
+/--
+info: 'ZedVerify.TiledWavefront.waveFailLt_iff' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.TiledWavefront.waveFailLt_iff

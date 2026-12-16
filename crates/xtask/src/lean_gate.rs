@@ -190,25 +190,81 @@ fn extract_decl_name(rest: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
+fn update_namespace_stack(t: &str, ns: &mut Vec<String>) -> bool {
+    if let Some(rest) = t.strip_prefix("namespace ") {
+        if let Some(name) = extract_decl_name(rest) {
+            ns.extend(name.split('.').map(str::to_owned));
+        }
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("end ") {
+        if let Some(name) = extract_decl_name(rest) {
+            let parts: Vec<&str> = name.split('.').collect();
+            if ns.len() >= parts.len()
+                && ns[ns.len() - parts.len()..]
+                    .iter()
+                    .map(String::as_str)
+                    .eq(parts.iter().copied())
+            {
+                ns.truncate(ns.len() - parts.len());
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn qualify_decl(ns: &[String], name: &str) -> String {
+    if ns.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{}.{name}", ns.join("."))
+    }
+}
+
+fn resolve_axiom_guard(
+    ns: &[String],
+    raw: &str,
+    theorems: &BTreeMap<String, String>,
+) -> Option<String> {
+    for depth in (0..=ns.len()).rev() {
+        let cand = qualify_decl(&ns[..depth], raw);
+        if theorems.contains_key(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+type RawGuard = (Vec<String>, String);
+
 fn extract_theorems_and_defs(
     stripped: &str,
-) -> (BTreeMap<String, String>, Vec<String>, BTreeSet<String>) {
+) -> (BTreeMap<String, String>, Vec<String>, Vec<RawGuard>) {
     let lines: Vec<&str> = stripped.lines().collect();
     let mut theorems: BTreeMap<String, String> = BTreeMap::new();
     let mut defs: Vec<String> = Vec::new();
-    let mut guards: BTreeSet<String> = BTreeSet::new();
+    let mut guards: Vec<RawGuard> = Vec::new();
+    let mut ns: Vec<String> = Vec::new();
     let mut idx = 0usize;
     while idx < lines.len() {
         let t = lines[idx].trim();
+        if update_namespace_stack(t, &mut ns) {
+            idx += 1;
+            continue;
+        }
         if let Some(rest) = t.strip_prefix("#print axioms ") {
             if let Some(name) = extract_decl_name(rest) {
-                guards.insert(name.to_owned());
+                guards.push((ns.clone(), name.to_owned()));
             }
             idx += 1;
             continue;
         }
         let body = strip_visibility_prefix(t);
-        if let Some(rest) = body.strip_prefix("theorem ") {
+        if let Some(rest) = body
+            .strip_prefix("theorem ")
+            .or_else(|| body.strip_prefix("lemma "))
+        {
             if let Some(name) = extract_decl_name(rest) {
                 let mut sig = String::from(body);
                 let mut j = idx + 1;
@@ -222,7 +278,7 @@ fn extract_theorems_and_defs(
                     j += 1;
                 }
                 let header = sig.split(":=").next().unwrap_or(&sig);
-                theorems.insert(name.to_owned(), normalize_ws(header));
+                theorems.insert(qualify_decl(&ns, name), normalize_ws(header));
                 idx = j;
                 continue;
             }
@@ -291,17 +347,15 @@ pub(crate) fn compute_lean_baseline(src: &str) -> Result<LeanBaseline, String> {
             .join(", ");
         return Err(format!("forbidden Lean proof-bypass construct(s): {list}"));
     }
-    let (theorems, defs, guards) = extract_theorems_and_defs(&stripped);
+    let (theorems, defs, raw_guards) = extract_theorems_and_defs(&stripped);
     if theorems.is_empty() {
         return Err("no `theorem` declarations found in Lean source".to_owned());
     }
-    for g in &guards {
-        let short = g.rsplit('.').next().unwrap_or(g);
-        if !theorems.contains_key(g) && !theorems.contains_key(short) {
-            return Err(format!(
-                "`#print axioms {g}` does not match any extracted theorem"
-            ));
-        }
+    let mut guards: BTreeSet<String> = BTreeSet::new();
+    for (ns, g) in &raw_guards {
+        let resolved = resolve_axiom_guard(ns, g, &theorems)
+            .ok_or_else(|| format!("`#print axioms {g}` does not match any extracted theorem"))?;
+        guards.insert(resolved);
     }
     let theorems_sha256 = sha256_lines(theorems.values().map(String::as_str));
     let definitions_sha256 = sha256_lines(defs.iter().map(String::as_str));
