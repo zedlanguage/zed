@@ -41,24 +41,39 @@ pub(crate) fn lower_coll_or_reduce_prim(
         PrimOp::ParFold => lower_par_fold(ctx, ins, span),
         PrimOp::AtomTag if args.len() == 1 => Ok(lower_atom_access(ctx, true, args[0], span)),
         PrimOp::AtomPayload if args.len() == 1 => Ok(lower_atom_access(ctx, false, args[0], span)),
-        PrimOp::RangeMake { inclusive } if args.len() == 2 => Ok(ctx.alloc(
-            Term::Range {
+        PrimOp::RangeMake { inclusive } if args.len() == 2 => {
+            let t = Term::Range {
                 start: args[0],
                 end: Some(args[1]),
                 inclusive,
-            },
-            span,
-        )),
-        PrimOp::RangeMakeOpen if args.len() == 1 => Ok(ctx.alloc(
-            Term::Range {
+            };
+            Ok(ctx.alloc(t, span))
+        }
+        PrimOp::RangeMakeOpen if args.len() == 1 => {
+            let t = Term::Range {
                 start: args[0],
                 end: None,
                 inclusive: false,
-            },
-            span,
-        )),
+            };
+            Ok(ctx.alloc(t, span))
+        }
         PrimOp::MapContains | PrimOp::SetContains if args.len() == 2 => {
             Ok(ctx.prim(Prim::ContainsKey, vec![args[1], args[0]], span))
+        }
+        PrimOp::RangeContains if ins.len() == 2 && args.len() == 2 => {
+            let is_spec = zed_zir::decode_test_interval_set_value(ctx.module, ins[0]).is_some()
+                || zed_zir::type_test_spec_bytes(ctx.module, ins[0]).is_some();
+            let prim = if is_spec {
+                Prim::TestIntervalSet
+            } else {
+                Prim::RangeContains
+            };
+            Ok(ctx.prim(prim, args, span))
+        }
+        PrimOp::SetMake
+            if !ins.is_empty() && zed_zir::is_interval_set_make_value(ctx.module, ins[0]) =>
+        {
+            Ok(ctx.prim(Prim::IntervalSetMake, args[1..].to_vec(), span))
         }
         PrimOp::SeqRangeSummary => Ok(lower_range_summary(ctx, nid, args, span)),
         PrimOp::Discard if ins.len() == 2 => Ok(lower_discard_prim(ctx, nid, ins[1], &args, span)),
@@ -90,20 +105,11 @@ const fn par_fold_flags_valid(f: ParFoldFlags) -> bool {
                 f.carrier,
                 par_fold_flags::carrier::AUTO | par_fold_flags::carrier::F64
             ));
+    use par_fold_flags::{carrier as c, op as o};
     let carrier_ok = match f.carrier {
-        par_fold_flags::carrier::INT => {
-            !matches!(f.op, par_fold_flags::op::AND | par_fold_flags::op::OR)
-        }
-        par_fold_flags::carrier::F64 => matches!(
-            f.op,
-            par_fold_flags::op::ADD
-                | par_fold_flags::op::MUL
-                | par_fold_flags::op::MIN
-                | par_fold_flags::op::MAX
-        ),
-        par_fold_flags::carrier::BOOL => {
-            matches!(f.op, par_fold_flags::op::AND | par_fold_flags::op::OR)
-        }
+        c::INT => !matches!(f.op, o::AND | o::OR),
+        c::F64 => matches!(f.op, o::ADD | o::MUL | o::MIN | o::MAX),
+        c::BOOL => matches!(f.op, o::AND | o::OR),
         _ => true,
     };
     policy_ok && carrier_ok
@@ -292,14 +298,14 @@ fn lower_atom_access(ctx: &mut ZirKernelCtx<'_>, is_tag: bool, arg: TermId, span
             body,
         });
     }
-    let fallback = if is_tag {
+    let body = if is_tag {
         arg
     } else {
         ctx.alloc(Term::Lit(Value::Unit), span)
     };
     arms.push(MatchArm {
         pattern: Pattern::Wildcard,
-        body: fallback,
+        body,
     });
     ctx.alloc(
         Term::Match {
@@ -335,34 +341,27 @@ fn lower_discard_prim(
         vec![ctx.var(val_var, span)]
     };
     let pred = ctx.app(callee, call_args, span);
-    let disc = ctx.alloc(
-        Term::Discard {
-            source,
-            key_var,
-            val_var,
-            pred,
-            mode,
-        },
-        span,
-    );
+    let disc_t = Term::Discard {
+        source,
+        key_var,
+        val_var,
+        pred,
+        mode,
+    };
+    let disc = ctx.alloc(disc_t, span);
     let (scrutinee, atom_sym) = (ctx.var(pred_sym, span), ctx.fresh_sym());
     let ret_atom = ctx.var(atom_sym, span);
-    let guarded = ctx.alloc(
-        Term::Match {
-            scrutinee,
-            arms: vec![
-                MatchArm {
-                    pattern: Pattern::AnyAtom(Some(atom_sym)),
-                    body: ret_atom,
-                },
-                MatchArm {
-                    pattern: Pattern::Wildcard,
-                    body: disc,
-                },
-            ],
+    let arms = vec![
+        MatchArm {
+            pattern: Pattern::AnyAtom(Some(atom_sym)),
+            body: ret_atom,
         },
-        span,
-    );
+        MatchArm {
+            pattern: Pattern::Wildcard,
+            body: disc,
+        },
+    ];
+    let guarded = ctx.alloc(Term::Match { scrutinee, arms }, span);
     ctx.wrap_lets(&[(pred_sym, pred_t)], guarded, span)
 }
 
@@ -411,7 +410,6 @@ const fn map_direct_coll_prim(op: PrimOp) -> Option<Prim> {
         PrimOp::SetInter => Prim::SetInter,
         PrimOp::SetDiff => Prim::SetDiff,
         PrimOp::RangeGet => Prim::RangeGet,
-        PrimOp::RangeContains => Prim::RangeContains,
         PrimOp::RangeSlice => Prim::RangeSlice,
         PrimOp::KeypathShow => Prim::KeypathShow,
         PrimOp::KeypathOrigin => Prim::KeypathOrigin,
@@ -442,9 +440,10 @@ pub(crate) fn lower_par_bool(
         .iter()
         .filter_map(|br| reg_terms.get(br).copied())
         .collect();
-    let kop = match op {
-        ZirParBoolOp::And => KernelParBoolOp::And,
-        ZirParBoolOp::Or => KernelParBoolOp::Or,
+    let kop = if matches!(op, ZirParBoolOp::And) {
+        KernelParBoolOp::And
+    } else {
+        KernelParBoolOp::Or
     };
     ctx.alloc(
         Term::ParBool {
@@ -486,13 +485,14 @@ fn z_half(ctx: &mut ZirKernelCtx<'_>, f_sym: SymId, arity: Option<usize>, span: 
     let x_sym = ctx.fresh_sym();
     let (x1, x2) = (ctx.var(x_sym, span), ctx.var(x_sym, span));
     let xx = ctx.app(x1, vec![x2], span);
-    let wrapped = if let Some(n) = arity {
-        let arg_syms: Vec<SymId> = (0..n).map(|_| ctx.fresh_sym()).collect();
-        let fwd_args = arg_syms.iter().map(|&s| ctx.var(s, span)).collect();
-        let eta_body = ctx.app(xx, fwd_args, span);
-        ctx.lam(arg_syms, eta_body, span)
-    } else {
-        ctx.lam(Vec::new(), xx, span)
+    let wrapped = match arity {
+        Some(n) => {
+            let syms: Vec<SymId> = (0..n).map(|_| ctx.fresh_sym()).collect();
+            let fwd = syms.iter().map(|&s| ctx.var(s, span)).collect();
+            let eta = ctx.app(xx, fwd, span);
+            ctx.lam(syms, eta, span)
+        }
+        None => ctx.lam(Vec::new(), xx, span),
     };
     let f_ref = ctx.var(f_sym, span);
     let call_f = ctx.app(f_ref, vec![wrapped], span);

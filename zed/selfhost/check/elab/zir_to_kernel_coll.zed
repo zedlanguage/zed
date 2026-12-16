@@ -1,5 +1,4 @@
-//! Collection, parallel-reduction (`#parFold`), prefix-scan (`#prefixScan`), sequence, range, join, and
-//! filter translators for `check.elab.zir_to_kernel` (`R6-02b`).
+//! Collection, `#parFold`, `#prefixScan`, range, join, and filter translators (`R6-02b`).
 //!
 //! Mirrors: crates/zed-check/src/elab/zir_to_kernel_coll.rs
 
@@ -30,7 +29,11 @@ import zir.ir.{
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
+import zir.interval_set.{decode_test_interval_set_value, is_interval_set_make_value};
+
 import zir.ir_ops.{IdSpan, ParBoolOp, PrimOp};
+
+import zir.type_test.{type_test_spec_bytes};
 
 import zir.par_fold_flags.{
   ParFoldFlags,
@@ -55,10 +58,10 @@ import check.elab.{ElabError};
 
 import check.elab.zir_to_kernel_ops.{ZirKernelCtx, zk_alloc, zk_fresh_sym, zk_val_var, zk_var, zk_wrap_lets};
 
-/// Builds `#unsupportedExpr` for an unsupported `PrimOp` at [span].
-local unsupported_prim(span: Span) -> ElabError = #unsupportedExpr(
+/// Builds `#unsupportedExpr` for an unsupported `PrimOp` at [sp].
+local unsupported_prim(sp: Span) -> ElabError = #unsupportedExpr(
   "unsupported PrimOp in AD kernel oracle",
-  span,
+  sp,
 );
 
 /// Extracts an integer literal from constant-output SSA value [vid] in [module].
@@ -95,11 +98,11 @@ local par_fold_flags_valid(f: ParFoldFlags) -> bool {
 }
 
 /// Maps `#parFold` combiner code [op] to its binary kernel `Prim`.
-local par_fold_op_to_prim(op: int) -> Prim = if op == par_fold_op_mul() { #mul } else if op
-  == par_fold_op_min() { #min } else if op == par_fold_op_max() { #max } else if op == par_fold_op_and() {
-  #and
-} else if op == par_fold_op_or() { #or } else if op == par_fold_op_bit_and() { #bitAnd } else if op
-  == par_fold_op_bit_or() { #bitOr } else if op == par_fold_op_bit_xor() { #bitXor } else { #add };
+local par_fold_op_to_prim(op: int) -> Prim = if op == par_fold_op_mul() then #mul else if op
+  == par_fold_op_min() then #min else if op == par_fold_op_max() then #max else if op
+  == par_fold_op_and() then #and else if op == par_fold_op_or() then #or else if op
+  == par_fold_op_bit_and() then #bitAnd else if op == par_fold_op_bit_or() then #bitOr else if op
+  == par_fold_op_bit_xor() then #bitXor else #add;
 
 /// Emits `(a, b) -> prim(a, b)` on [ctx].
 local emit_binary_prim_lambda(ctx: ZirKernelCtx, prim: Prim, span: Span) -> (ZirKernelCtx, TermId) {
@@ -382,14 +385,12 @@ local map_direct_coll_prim(op: PrimOp) -> #none | #some(Prim) = match op {
   #mapInverse -> #some(#mapInverse),
   #mapImage -> #some(#mapImage),
   #group -> #some(#group),
-  #setMake -> #some(#setMake),
   #setInsert -> #some(#setInsert),
   #setRemove -> #some(#setRemove),
   #setUnion -> #some(#setUnion),
   #setInter -> #some(#setInter),
   #setDiff -> #some(#setDiff),
   #rangeGet -> #some(#rangeGet),
-  #rangeContains -> #some(#rangeContains),
   #rangeSlice -> #some(#rangeSlice),
   #keypathShow -> #some(#keypathShow),
   #keypathOrigin -> #some(#keypathOrigin),
@@ -413,7 +414,7 @@ local map_direct_coll_prim(op: PrimOp) -> #none | #some(Prim) = match op {
 };
 
 /// Lowers `#seqRangeSummary` at [nid] with optional scalar carrier hint appended to [args].
-local lower_range_summary(ctx: ZirKernelCtx, nid: NodeId, args: [TermId], span: Span) -> (
+local lower_range_summary(ctx: ZirKernelCtx, nid: NodeId, args: [TermId], sp: Span) -> (
   ZirKernelCtx,
   TermId,
 ) {
@@ -423,14 +424,14 @@ local lower_range_summary(ctx: ZirKernelCtx, nid: NodeId, args: [TermId], span: 
         h = range_summary_hint(ctx.module, outs[0] else #outOfBounds -> -1);
         if h > 0 {
           (va1, hv) = val_int(ctx.vals, int_from_zed(h));
-          (ca, ht) = zk_alloc(ctx with { vals = va1 }, #lit(hv), span);
+          (ca, ht) = zk_alloc(ctx with { vals = va1 }, #lit(hv), sp);
           (ca, args.push(ht))
         } else { (ctx, args) }
       } else { (ctx, args) },
       _ -> (ctx, args),
     }
   } else { (ctx, args) };
-  zk_alloc(c1, #prim(#seqRangeSummary, full_args), span)
+  zk_alloc(c1, #prim(#seqRangeSummary, full_args), sp)
 }
 
 /// Lowers collection, `#parFold`, `#prefixScan`, range, atom-access, and remap `PrimOp`s into kernel terms.
@@ -453,6 +454,15 @@ lower_coll_or_reduce_prim(
     #rangeMakeOpen -> if args.len == 1 then #ok(zk_alloc(ctx, #range(a0, #none, false), span)) else uerr,
     #mapContains -> if args.len == 2 then #ok(zk_alloc(ctx, #prim(#containsKey, [a1, a0]), span)) else uerr,
     #setContains -> if args.len == 2 then #ok(zk_alloc(ctx, #prim(#containsKey, [a1, a0]), span)) else uerr,
+    #rangeContains -> if ins.len == 2 && args.len == 2 {
+      i0 = ins[0] else #outOfBounds -> -1;
+      sp_hit = match decode_test_interval_set_value(ctx.module, i0) { #none -> false, _ -> true }
+        || match type_test_spec_bytes(ctx.module, i0) { #none -> false, _ -> true };
+      #ok(zk_alloc(ctx, #prim(if sp_hit then #testIntervalSet else #rangeContains, args), span))
+    } else { uerr },
+    #setMake -> if ins.len > 0 && is_interval_set_make_value(ctx.module, ins[0] else #outOfBounds -> -1) {
+      #ok(zk_alloc(ctx, #prim(#intervalSetMake, args.slice(1, args.len)), span))
+    } else { #ok(zk_alloc(ctx, #prim(#setMake, args), span)) },
     #seqRangeSummary -> #ok(lower_range_summary(ctx, nid, args, span)),
     #discard -> if ins.len == 2 {
       #ok(lower_discard_prim(ctx, nid, ins[1] else #outOfBounds -> 0, args, span))
@@ -480,8 +490,7 @@ lower_par_bool(
   reg_terms: Map(RegionId, TermId),
   span: Span,
 ) -> (ZirKernelCtx, TermId) {
-  er: [RegionId] = [];
-  brs: [RegionId] = match zir_region_pool_slice(ctx.module, branches) { #none -> er, #some(xs) -> xs };
+  brs: [RegionId] = match zir_region_pool_slice(ctx.module, branches) { #none -> [], #some(xs) -> xs };
   operands = loop i {
     initial .acc: [TermId] = [];
     while i < brs.len;
