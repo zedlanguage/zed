@@ -142,3 +142,94 @@ fn protocol_commands_mcp_missing_args_and_default_explain_edges() {
     assert!(text.contains(r#""id":4,"result""#), "{text}");
     assert!(text.contains(r#""id":5,"error""#), "{text}");
 }
+
+#[test]
+fn lsp_framing_io_error_and_workspace_flush_dirty_sibling_edges() {
+    use std::io::{self, BufRead, Read};
+
+    struct FailingReader;
+    impl Read for FailingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected read failure"))
+        }
+    }
+    impl BufRead for FailingReader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Err(io::Error::other("injected bufread failure"))
+        }
+        fn consume(&mut self, _amt: usize) {}
+    }
+
+    let mut raw = Vec::new();
+    let mut fr = FailingReader;
+    assert!(crate::lsp_framing::read_bounded_line(&mut fr, &mut raw, 64).is_err());
+    assert!(crate::lsp_framing::read_lsp_frame(&mut fr).is_err());
+    let mut trunc = Cursor::new(b"Content-Length: 10\r\n\r\nhi".as_slice());
+    assert!(crate::lsp_framing::read_lsp_frame(&mut trunc).is_err());
+
+    // path_to_file_uri escaping for '#' and '%'
+    let encoded = crate::lsp_workspace::path_to_file_uri(std::path::Path::new("/tmp/a#b%c.zed"));
+    assert!(
+        encoded.contains("%23") && encoded.contains("%25"),
+        "{encoded}"
+    );
+
+    // flush_dirty_docs_into_session with dirty sibling containing `import `
+    let tmp = std::env::temp_dir().join(format!("sec_flush_dirty_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let main_p = tmp.join("main.zed");
+    let sib_p = tmp.join("sib.zed");
+    let helper_p = tmp.join("helper.zed");
+    fs::write(
+        &helper_p,
+        "pub h() -> int = 7;
+",
+    )
+    .unwrap();
+    fs::write(
+        &sib_p,
+        "import helper;
+pub s() -> int = helper.h();
+",
+    )
+    .unwrap();
+    fs::write(
+        &main_p,
+        "import sib;
+main() -> int = sib.s();
+",
+    )
+    .unwrap();
+    let main_uri = crate::lsp_workspace::path_to_file_uri(&main_p);
+    let sib_uri = crate::lsp_workspace::path_to_file_uri(&sib_p);
+    let mut docs = zed_hash::FastHashMap::default();
+    docs.insert(
+        main_uri.clone(),
+        "import sib;
+main() -> int = sib.s();
+"
+        .to_owned(),
+    );
+    docs.insert(
+        sib_uri.clone(),
+        "import helper;
+pub s() -> int = helper.h();
+"
+        .to_owned(),
+    );
+    let mut dirty = zed_hash::FastHashSet::default();
+    dirty.insert(sib_uri);
+    let mut doc_imports = zed_hash::FastHashMap::default();
+    let mut session = zed_driver::LspWorkspaceSession::new(zed_driver::LspSessionConfig::default());
+    crate::lsp_workspace::flush_dirty_docs_into_session(
+        Some(&main_uri),
+        &mut dirty,
+        &[tmp.clone()],
+        &mut docs,
+        &mut doc_imports,
+        &mut session,
+    );
+    assert!(dirty.is_empty());
+    let _ = fs::remove_dir_all(&tmp);
+}
