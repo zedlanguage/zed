@@ -307,7 +307,11 @@ local pk_step_containers(v: PklVm, op: int, min_sp: int, avail: int) -> PklVm {
     }
   } else {
     pop_n = if op == 0x73 then 2 else 1;
-    if avail < pop_n + 1 then v with { err = 2 } else v with { pos = pos + 1, sp = v.sp - pop_n }
+    if avail < pop_n + 1 then v with { err = 2 } else if op == 0x62 then v with {
+      pos = pos + 1,
+      sp = v.sp - 1,
+      opq_cnt = v.opq_cnt + 1,
+    } else v with { pos = pos + 1, sp = v.sp - pop_n }
   }
 }
 

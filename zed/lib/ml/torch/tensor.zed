@@ -403,7 +403,7 @@ tensor_max(t: Tensor) -> f64 | #emptyTensor {
       initial .best = first;
       while i < n;
       v = get_f64(t.data, tensor_flat_offset(t, i));
-      if v > best {
+      if v != v || v > best {
         best' = v;
       };
     }.best

@@ -161,6 +161,7 @@ local tm_doc_section(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
     || tm_ht_contains(st.seen, 2, kr.bytes, kl)
       && !tm_ht_contains(st.seen, 3, kr.bytes, kl) else tm_ht_contains(st.seen, 1, kr.bytes, kl)
     || tm_ht_contains(st.seen, 3, kr.bytes, kl))
+    || tm_ht_contains(st.seen, 4, kr.bytes, kl)
     || tm_ht_contains(st.seen, 0, kr.bytes, kl)
     || tm_has_prefix_tagged(st.seen, 0, kr.bytes, 0);
   if !close_ok || np < 0 { st with { p = n, err = 1 } } else if dup_t { st with { p = n, err = 2 } } else {
@@ -191,6 +192,7 @@ local tm_doc_entry(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
       || tm_ht_contains(st.seen, 1, kr.bytes, kl)
       || tm_ht_contains(st.seen, 2, kr.bytes, kl)
       || tm_ht_contains(st.seen, 3, kr.bytes, kl)
+      || tm_ht_contains(st.seen, 4, kr.bytes, kl)
       || tm_has_prefix_tagged(st.seen, 0, kr.bytes, st.cur_sec.len());
     if vr.err == 2 || vr.err == 0 && np >= 0 && dup_k { st with { p = n, err = 2 } } else if vr.err != 0
       || np < 0 { st with { p = n, err = 1 } } else {
@@ -200,7 +202,7 @@ local tm_doc_entry(buf: [int], s: int, n: int, st: TmDocSt) -> TmDocSt {
         entries = st.entries + 1,
         seen = tm_insert_parents_tagged(
           tm_ht_insert(st.seen, 0, kr.bytes, kl),
-          2,
+          4,
           kr.bytes,
           st.cur_sec.len(),
         ),

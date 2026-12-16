@@ -478,7 +478,7 @@ cross_entropy_loss(logits: Tensor, targets: [int]) -> f64 | #shapeMismatch | #ou
             initial .mx = get_f64(lc.data, base);
             while j < c;
             v = get_f64(lc.data, base + j);
-            if v > mx {
+            if v != v || v > mx {
               mx' = v;
             };
           }.mx;
