@@ -10,7 +10,7 @@ This guide provides crystal-clear, reproducible instructions for both everyday b
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
 - **Interactive Docs & Playground:** <https://zedpl.org/>
-- **Companion Wiki Guides:** [Zed Features](Zed-Features.md) · [Partial Evaluation](Partial-Evaluation.md) · [Motivations & Design Philosophy](Motivations-and-Design-Philosophy-Behind-Zed.md)
+- **Companion Wiki Guides:** [Zed Features](Zed-Features) · [Partial Evaluation](Partial-Evaluation) · [Motivations & Design Philosophy](Motivations-and-Design-Philosophy-Behind-Zed)
 
 ---
 

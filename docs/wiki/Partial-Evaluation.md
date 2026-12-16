@@ -314,10 +314,10 @@ Zed's partial evaluator obeys five strict invariants verified continuously in CI
 
 ## Further Reading
 
-- [Zed Features Catalog](Zed-Features.md)
-- [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed.md)
+- [Zed Features Catalog](Zed-Features)
+- [Motivations and Design Philosophy Behind Zed](Motivations-and-Design-Philosophy-Behind-Zed)
 - [Design Philosophy, Goals & Pillars](https://github.com/ZedPL/zedc/blob/main/design/01-philosophy-and-overview/01-design-philosophy.md)
 - [Interleaved Check–PE Compilation DAG, Staging & Totality](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/02-interleaved-check-pe-dag.md)
 - [Universal Partial Evaluation, Reactivity & Multi-Axis Staging Theory](https://github.com/ZedPL/zedc/blob/main/design/05-compilation-and-runtime/07-reactivity-and-staging-theory.md)
-- [Bootstrapping `zedc` from Source](Bootstrapping.md)
+- [Bootstrapping `zedc` from Source](Bootstrapping)
 - [Interactive Zed Documentation & Playground](https://zedpl.org/)
