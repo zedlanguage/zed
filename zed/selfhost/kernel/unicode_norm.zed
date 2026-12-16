@@ -1,17 +1,233 @@
-//! Unicode UAX #15 normalization (`NFC`, `NFD`, `NFKC`, `NFKD`) mirror for `zed-kernel`.
+//! Exact zero-dependency Unicode UAX #15 normalization (`NFC`, `NFD`, `NFKC`, `NFKD`) with an `O(1)`
+//! zero-copy ASCII fast path, algorithmic Hangul syllable decomposition and composition (`U+AC00..=U+D7A3`),
+//! algorithmic fullwidth ASCII compatibility mapping (`U+FF01..=U+FF5E`), Canonical Combining Class (CCC)
+//! ordering, and binary-searched canonical/compatibility decomposition and primary composite tables.
 //!
 //! Mirrors: crates/zed-kernel/src/unicode_norm.rs
+
+import intern.unicode_case.{utf8_decode_scalars};
+
+import kernel.unicode_norm_tables.{
+  NormTables,
+  ccc_table,
+  lookup_canon_comp,
+  lookup_canon_decomp,
+  lookup_ccc,
+  lookup_compat_decomp,
+  norm_tables,
+};
 
 /// Unicode UAX #15 normalization form selector.
 type NormForm = #nfc | #nfd | #nfkc | #nfkd;
 
-/// Returns `true` when [text] is pure ASCII (`byte_len == len`), qualifying for the `O(1)` fast path.
-is_ascii_fast_path(text: Utf8String) -> bool = text.byte_len == text.len;
+/// First precomposed Hangul syllable (`U+AC00`).
+local HANGUL_S_BASE = 44032;
 
-/// Normalizes [text] into Unicode UAX #15 [form].
-normalize_str(text: Utf8String, form: NormForm) -> Utf8String = match form {
-  #nfc -> text::nfc,
-  #nfd -> text::nfd,
-  #nfkc -> text::nfkc,
-  #nfkd -> text::nfkd,
+/// First Hangul leading jamo (`U+1100`).
+local HANGUL_L_BASE = 4352;
+
+/// First Hangul vowel jamo (`U+1161`).
+local HANGUL_V_BASE = 4449;
+
+/// Base for Hangul trailing jamo (`U+11A7`, offset by `1` for `t > 0`).
+local HANGUL_T_BASE = 4519;
+
+/// Number of Hangul leading jamo (`19`).
+local HANGUL_L_COUNT = 19;
+
+/// Number of Hangul vowel jamo (`21`).
+local HANGUL_V_COUNT = 21;
+
+/// Number of Hangul trailing jamo slots including none (`28`).
+local HANGUL_T_COUNT = 28;
+
+/// Number of vowel x trailing combinations per leading jamo (`21 * 28 = 588`).
+local HANGUL_N_COUNT = 588;
+
+/// Total number of precomposed Hangul syllables (`19 * 588 = 11172`).
+local HANGUL_S_COUNT = 11172;
+
+/// First fullwidth ASCII codepoint (`U+FF01`, `'!'`).
+local FULLWIDTH_START = 65281;
+
+/// Last fullwidth ASCII codepoint (`U+FF5E`, `'~'`).
+local FULLWIDTH_END = 65374;
+
+/// Offset subtracting fullwidth ASCII into printable ASCII (`0xFEE0`).
+local FULLWIDTH_OFFSET = 65248;
+
+/// Highest Unicode scalar below the surrogate range (`U+D7FF`).
+local UNICODE_PRE_SURROGATE_MAX = 55295;
+
+/// Lowest Unicode scalar above the surrogate range (`U+E000`).
+local UNICODE_POST_SURROGATE_MIN = 57344;
+
+/// Highest valid Unicode scalar value (`U+10FFFF`).
+local UNICODE_MAX_SCALAR = 1114111;
+
+/// Sentinel index indicating no active starter scalar during canonical composition.
+local NO_STARTER = -1;
+
+/// Minimum buffer length required for canonical composition pairs.
+local MIN_COMPOSE_LEN = 2;
+
+/// Sets element [idx] of [xs] to [val] while preserving Perceus `RC=1` linearity.
+local arr_set_int(xs: [int], idx: int, val: int) -> [int] = match xs.set(idx, val) {
+  #outOfBounds -> [],
+  next -> next,
 };
+
+/// Converts the disjoint Unicode scalar interval above the surrogate range (`U+E000..=U+10FFFF`).
+local scalar_supplement(cp: int) -> Utf8String = if cp >= UNICODE_POST_SURROGATE_MIN
+  && cp <= UNICODE_MAX_SCALAR then from_codepoint(cp) else "";
+
+/// Converts a valid Unicode scalar value [cp] into a single-scalar `Utf8String`.
+local scalar_text(cp: int) -> Utf8String = if cp >= 0 && cp <= UNICODE_PRE_SURROGATE_MAX {
+  from_codepoint(cp)
+} else { scalar_supplement(cp) };
+
+/// Encodes a buffer of Unicode scalar codepoints [buf] (`0..<limit`) into a `Utf8String`.
+local scalars_to_utf8(buf: [int], limit: int) -> Utf8String = loop i {
+  initial .out = "";
+  while i < limit;
+  cp = buf[i] else #outOfBounds -> 0;
+  out' = out ++ scalar_text(cp);
+}.out;
+
+/// Returns the Canonical Combining Class (`0..=255`) for Unicode scalar [cp].
+canonical_combining_class(cp: int) -> int = lookup_ccc(ccc_table(), cp);
+
+/// Recursively appends the canonical or compatibility decomposition of [cp] onto [out].
+local decompose_scalar(tbl: NormTables, cp: int, compat: bool, out: [int]) -> [int] {
+  if cp >= HANGUL_S_BASE && cp < HANGUL_S_BASE + HANGUL_S_COUNT {
+    s_idx = cp - HANGUL_S_BASE;
+    l = HANGUL_L_BASE + s_idx div HANGUL_N_COUNT;
+    v = HANGUL_V_BASE + s_idx mod HANGUL_N_COUNT div HANGUL_T_COUNT;
+    t = s_idx mod HANGUL_T_COUNT;
+    out1 = out.push(l).push(v);
+    if t > 0 then out1.push(HANGUL_T_BASE + t) else out1
+  } else if compat && cp >= FULLWIDTH_START && cp <= FULLWIDTH_END { out.push(cp - FULLWIDTH_OFFSET) } else {
+    match lookup_canon_decomp(tbl.canon_decomp, cp) {
+      #none -> if compat {
+        match lookup_compat_decomp(tbl.compat_decomp, cp) {
+          #none -> out.push(cp),
+          (p0, p1, p2, p3) -> decompose_compat_parts(tbl, p0, p1, p2, p3, out),
+        }
+      } else { out.push(cp) },
+      (first, second) -> {
+        out1 = decompose_scalar(tbl, first, compat, out);
+        if second != 0 then decompose_scalar(tbl, second, compat, out1) else out1
+      },
+    }
+  }
+}
+
+/// Recursively decomposes up to 4 non-zero compatibility decomposition parts.
+local decompose_compat_parts(tbl: NormTables, p0: int, p1: int, p2: int, p3: int, out: [int]) -> [int] {
+  o0 = if p0 != 0 then decompose_scalar(tbl, p0, true, out) else out;
+  o1 = if p1 != 0 then decompose_scalar(tbl, p1, true, o0) else o0;
+  o2 = if p2 != 0 then decompose_scalar(tbl, p2, true, o1) else o1;
+  if p3 != 0 then decompose_scalar(tbl, p3, true, o2) else o2
+}
+
+/// Sorts combining mark runs in [buf] by ascending Canonical Combining Class (stable insertion sort).
+local canonical_order(ccc_rows: [(int, int)], buf: [int]) -> [int] = loop {
+  initial .arr = buf;
+  initial i = 1;
+  while i < arr.len;
+  cur_cp = arr[i] else #outOfBounds -> 0;
+  cur_ccc = lookup_ccc(ccc_rows, cur_cp);
+  arr' = if cur_ccc == 0 { arr } else { bubble_mark_left(ccc_rows, arr, i, cur_ccc) };
+  i' = i + 1;
+}.arr;
+
+/// Bubbles the combining mark at [start_j] with class [ccc] left across higher-CCC marks.
+local bubble_mark_left(ccc_rows: [(int, int)], buf: [int], start_j: int, ccc: int) -> [int] = loop {
+  initial .arr = buf;
+  initial j = start_j;
+  initial done = false;
+  while j > 0 && !done;
+  prev_cp = arr[j - 1] else #outOfBounds -> 0;
+  prev_ccc = lookup_ccc(ccc_rows, prev_cp);
+  if prev_ccc == 0 || prev_ccc <= ccc {
+    done' = true;
+  } else {
+    cur_cp = arr[j] else #outOfBounds -> 0;
+    a1 = arr_set_int(arr, j - 1, cur_cp);
+    arr' = arr_set_int(a1, j, prev_cp);
+    j' = j - 1;
+  };
+}.arr;
+
+/// Composes a `(starter, ch)` pair via algorithmic Hangul composition or `CANON_COMP`.
+local compose_pair(comp_rows: [(int, int, int)], starter: int, ch: int) -> int | #none {
+  if starter >= HANGUL_L_BASE
+    && starter < HANGUL_L_BASE + HANGUL_L_COUNT
+    && ch >= HANGUL_V_BASE
+    && ch < HANGUL_V_BASE + HANGUL_V_COUNT {
+    l_idx = starter - HANGUL_L_BASE;
+    v_idx = ch - HANGUL_V_BASE;
+    HANGUL_S_BASE + (l_idx * HANGUL_V_COUNT + v_idx) * HANGUL_T_COUNT
+  } else if starter >= HANGUL_S_BASE
+    && starter < HANGUL_S_BASE + HANGUL_S_COUNT
+    && (starter - HANGUL_S_BASE) mod HANGUL_T_COUNT == 0
+    && ch > HANGUL_T_BASE
+    && ch < HANGUL_T_BASE + HANGUL_T_COUNT { starter + (ch - HANGUL_T_BASE) } else {
+    lookup_canon_comp(comp_rows, starter, ch)
+  }
+}
+
+/// Applies UAX #15 canonical composition in place, returning `(compacted_buf, new_len)`.
+local canonical_compose(tbl: NormTables, buf: [int]) -> ([int], int) {
+  if buf.len < MIN_COMPOSE_LEN { (buf, buf.len) } else {
+    first_cp = buf[0] else #outOfBounds -> 0;
+    first_ccc = lookup_ccc(tbl.ccc, first_cp);
+    init_starter = if first_ccc == 0 then 0 else NO_STARTER;
+    st = loop {
+      initial .arr = buf;
+      initial starter_idx = init_starter;
+      initial last_ccc = first_ccc;
+      initial .write_idx = 1;
+      initial read_idx = 1;
+      while read_idx < arr.len;
+      ch = arr[read_idx] else #outOfBounds -> 0;
+      ccc = lookup_ccc(tbl.ccc, ch);
+      composed: int | #none = if starter_idx >= 0 && (last_ccc == 0 || last_ccc < ccc) {
+        starter_cp = arr[starter_idx] else #outOfBounds -> 0;
+        compose_pair(tbl.canon_comp, starter_cp, ch)
+      } else { #none };
+      match composed {
+        #none -> {
+          starter_idx' = if ccc == 0 then write_idx else starter_idx;
+          last_ccc' = ccc;
+          arr' = arr_set_int(arr, write_idx, ch);
+          write_idx' = write_idx + 1;
+        },
+        comp -> {
+          arr' = arr_set_int(arr, starter_idx, comp);
+        },
+      };
+      read_idx' = read_idx + 1;
+    };
+    (st.arr, st.write_idx)
+  }
+}
+
+/// Normalizes UTF-8 string [s] into Unicode UAX #15 [form], returning [s] zero-copy when pure ASCII.
+normalize_str(s: Utf8String, form: NormForm) -> Utf8String {
+  if s.byte_len == s.len { s } else {
+    compat = match form { #nfkc -> true, #nfkd -> true, _ -> false };
+    compose = match form { #nfc -> true, #nfkc -> true, _ -> false };
+    tbl = norm_tables();
+    scalars = utf8_decode_scalars(s);
+    decomposed = loop i {
+      initial .buf: [int] = [];
+      while i < scalars.len;
+      cp = scalars[i] else #outOfBounds -> 0;
+      buf' = decompose_scalar(tbl, cp, compat, buf);
+    }.buf;
+    ordered = canonical_order(tbl.ccc, decomposed);
+    (final_buf, final_len) = if compose { canonical_compose(tbl, ordered) } else { (ordered, ordered.len) };
+    scalars_to_utf8(final_buf, final_len)
+  }
+}

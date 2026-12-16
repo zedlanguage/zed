@@ -45,6 +45,8 @@ import check.elab.lower_local_decl.indexed.{lower_zir_local_indexed_def};
 
 import check.elab.lower_local_decl.local_kernel_decl as lkd;
 
+import check.elab.lower_local_decl.local_method.{enter_zir_local_method};
+
 import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
 
 import check.elab.lower_local_decl.order.zir_edges.{allocate_lifted_zir_fn_meta};
@@ -195,7 +197,10 @@ exec_zir_local_decl(
       w1 = work.push(#popDiscard).push(#popNonTail).push(#enterExpr(p.value));
       (ctx with { non_tail_depth = ctx.non_tail_depth + 1 }, w1, vals)
     },
-    #method(_) -> #err(#unsupportedExpr("block-local method declaration", dspan)),
+    #method(m) -> match enter_zir_local_method(ctx, decl_id, m.name, m.params, m.body, dspan, work) {
+      #err(e) -> #err(e),
+      (c1, w1) -> (c1, w1, vals),
+    },
     #indexedDef(ix) -> match exec_zir_indexed_def(
       ctx,
       decl_id,

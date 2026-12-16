@@ -1,0 +1,169 @@
+//! Pure-Zed behavioral parity tests for Wave STUB-1 `check/elab` selfhost mirrors
+//! (`lower_as_into_fold_custom` and `lower_local_decl/local_method`).
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kernel_lowerer_new};
+
+import check.elab.lower_as_into_fold_custom.{
+  alloc_indexed_get,
+  assemble_kernel_key_slice,
+  wrap_custom_kernel_folds,
+};
+
+import check.elab.lower_expr_step.{ZirLowerer, zir_lowerer_new};
+
+import check.elab.lower_local_decl.local_method.{enter_kernel_local_method, enter_zir_local_method};
+
+import check.s4_core.typed_unit.{typed_unit_new};
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+
+import kernel.term.{term_alloc_spanned, term_get};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
+
+import resolve.overload_arena.{OverloadArena};
+
+import resolve.unit_exports.{unit_exports_new};
+
+import resolve.walk_tables.{ResolutionTables};
+
+import span.types.{BytePos, FileId, Span, span_new};
+
+import syntax.ast.{AstArena, arena_alloc_decl, arena_alloc_expr, arena_new};
+
+import syntax.ast.decl_item.{DeclMethod};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena.{ty_arena_new};
+
+/// Builds a minimal [ResolvedUnit] with [defs] and [decl_defs].
+local mk_resolved(defs: [DefInfo], decl_defs: Map(int, DefId)) -> ResolvedUnit {
+  tables = ResolutionTables(
+    expr_res: Map(),
+    type_res: Map(),
+    pat_res: Map(),
+    decl_defs:,
+    decl_all_defs: Map(),
+    call_arg_pun_res: Map(),
+    record_field_pun_res: Map(),
+    struct_import_res: Map(),
+  );
+  ResolvedUnit(
+    unit: UnitId(raw: 0),
+    root_scope: ScopeId(raw: 0),
+    defs:,
+    scopes: [],
+    overloads: OverloadArena(chains: [], entries: []),
+    exports: unit_exports_new(),
+    tables:,
+    errors: [],
+  )
+}
+
+/// Fixture holding a minimal block-local `Decl::Method` AST + resolved + typed context.
+local struct LocalMethodFixture {
+  ast: AstArena,
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  decl_id: DeclId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+}
+
+/// Builds a fresh [LocalMethodFixture] containing one block-local method `m(x) = 42`.
+local mk_method_fixture() -> LocalMethodFixture {
+  sp = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 4));
+  (it1, sym_m) = interner_intern(interner_new(), "m");
+  (it2, sym_x) = interner_intern(it1, "x");
+  (it3, sym_42) = interner_intern(it2, "42");
+  (a1, body) = arena_alloc_expr(arena_new(), #int(sym_42), sp);
+  p = Param(name: sym_x, ty: #none, default: #none, span: sp);
+  dm = DeclMethod(is_local: true, receiver: sym_x, name: sym_m, params: [p], ret_ty: #none, body:, tests: []);
+  (a2, decl_id) = arena_alloc_decl(a1, #method(dm), sp);
+  m_def = DefId(raw: 0);
+  d_info = DefInfo(
+    name: sym_m,
+    kind: #dkFunc,
+    visibility: #visLocal,
+    unit: UnitId(raw: 0),
+    scope: ScopeId(raw: 0),
+    span: sp,
+    is_top: false,
+  );
+  resolved = mk_resolved([d_info], Map().set(decl_id, m_def));
+  LocalMethodFixture(ast: a2, resolved:, interner: it3, decl_id:, name: sym_m, params: [p], body:, span: sp)
+}
+
+/// Verifies `assemble_kernel_key_slice`, `alloc_indexed_get`, and `wrap_custom_kernel_folds`.
+test_custom_fold_kernel_helpers() -> bool {
+  fx = mk_method_fixture();
+  tu = typed_unit_new(ty_arena_new());
+  k0 = kernel_lowerer_new(fx.ast, fx.resolved, tu, fx.interner);
+  (a1, t0) = term_alloc_spanned(k0.arena, #var(fx.name), fx.span);
+  (a2, t1) = term_alloc_spanned(a1, #var(fx.name), fx.span);
+  k1 = k0 with { arena = a2 };
+  (k2, single) = assemble_kernel_key_slice(k1, [t0], false, fx.span);
+  (k3, flat_tup) = assemble_kernel_key_slice(k2, [t0, t1], true, fx.span);
+  (k4, nested_kp) = assemble_kernel_key_slice(k3, [t0, t1], false, fx.span);
+  (k5, tup_get) = alloc_indexed_get(k4, #tupleGet, fx.name, 1, fx.span);
+  (k6, same_wrap) = wrap_custom_kernel_folds(k5, t0, t1, 1, 1, fx.span);
+  (k7, one_wrap) = wrap_custom_kernel_folds(k6, t0, t1, 1, 2, fx.span);
+  ok_single = single.raw == t0.raw;
+  ok_tup = match term_get(k7.arena, flat_tup) { #tuple(ps) -> ps.len == 2, _ -> false };
+  ok_kp = match term_get(k7.arena, nested_kp) { #keyPath(ps) -> ps.len == 2, _ -> false };
+  ok_get = match term_get(k7.arena, tup_get) { #prim(#tupleGet, args) -> args.len == 2, _ -> false };
+  ok_same = same_wrap.raw == t0.raw;
+  ok_fold = match term_get(k7.arena, one_wrap) { #fold(_, _, _, _, _) -> true, _ -> false };
+  ok_single && ok_tup && ok_kp && ok_get && ok_same && ok_fold
+}
+
+/// Verifies `enter_zir_local_method` registers a lambda region and pushes `#finishLambda` + `#enterExpr`.
+test_zir_local_method() -> bool {
+  fx = mk_method_fixture();
+  tu = typed_unit_new(ty_arena_new());
+  z0: ZirLowerer = zir_lowerer_new(fx.ast, fx.resolved, tu, fx.interner);
+  bad_decl = fx.decl_id + 99;
+  ok_err = match enter_zir_local_method(z0, bad_decl, fx.name, fx.params, fx.body, fx.span, []) {
+    #err(#unresolvedBinding(_, _)) -> true,
+    _ -> false,
+  };
+  ok_ok = match enter_zir_local_method(z0, fx.decl_id, fx.name, fx.params, fx.body, fx.span, []) {
+    #err(_) -> false,
+    (z1, w1) -> w1.len == 2 && z1.builder.module.regions.len > z0.builder.module.regions.len,
+  };
+  ok_err && ok_ok
+}
+
+/// Verifies `enter_kernel_local_method` registers `KFuncInfo { is_method: true }` and emits its step chunk.
+test_kernel_local_method() -> bool {
+  fx = mk_method_fixture();
+  tu = typed_unit_new(ty_arena_new());
+  k0: KernelLowerer = kernel_lowerer_new(fx.ast, fx.resolved, tu, fx.interner);
+  bad_decl = fx.decl_id + 99;
+  ok_err = match enter_kernel_local_method(k0, bad_decl, fx.name, fx.params, fx.body, fx.span, [], []) {
+    #err(#unresolvedBinding(_, _)) -> true,
+    _ -> false,
+  };
+  ok_ok = match enter_kernel_local_method(k0, fx.decl_id, fx.name, fx.params, fx.body, fx.span, [], []) {
+    #err(_) -> false,
+    (k1, _, chunks1) -> match k1.func_infos.get(0) {
+      #notFound -> false,
+      info -> info.is_method && chunks1.len == 1,
+    },
+  };
+  ok_err && ok_ok
+}
+
+/// Runs all Wave STUB-1 `check/elab` selfhost parity tests, returning `0` on full pass.
+main() -> int {
+  if !test_custom_fold_kernel_helpers() { 1 } else if !test_zir_local_method() {
+    2
+  } else if !test_kernel_local_method() { 3 } else { 0 }
+}

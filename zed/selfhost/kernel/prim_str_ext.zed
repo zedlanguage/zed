@@ -27,6 +27,8 @@ import kernel.pseq.{pseq_build_from_vec};
 
 import kernel.term_prim.{Prim};
 
+import kernel.unicode_norm.{normalize_str};
+
 import kernel.value_types.{ValArena, ValId, val_get, val_i64, val_is_atom, val_str};
 
 /// Returns `true` when [vid] holds a `Value::Str`.
@@ -187,10 +189,10 @@ eval_str_unary_transform(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
           out_s = match prim {
             #strLower -> s.lower(),
             #strUpper -> s.upper(),
-            #strNfc -> s::nfc,
-            #strNfd -> s::nfd,
-            #strNfkc -> s::nfkc,
-            #strNfkd -> s::nfkd,
+            #strNfc -> normalize_str(s, #nfc),
+            #strNfd -> normalize_str(s, #nfd),
+            #strNfkc -> normalize_str(s, #nfkc),
+            #strNfkd -> normalize_str(s, #nfkd),
             _ -> s.trim(),
           };
           (va1, v) = val_str(va, out_s);

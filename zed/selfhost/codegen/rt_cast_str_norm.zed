@@ -1,23 +1,57 @@
-//! Cranelift JIT/AOT C-ABI runtime shim specification for Unicode UAX #15 string normalization facets
-//! (`StrNfc`, `StrNfd`, `StrNfkc`, `StrNfkd`).
+//! Cranelift JIT/AOT C-ABI runtime shims for Unicode UAX #15 string normalization facets (`StrNfc`, `StrNfd`,
+//! `StrNfkc`, `StrNfkd`) with borrowed error-atom propagation and `O(1)` zero-copy ASCII fast path.
 //!
 //! Mirrors: crates/zed-codegen/src/rt_cast_str_norm.rs
 
-/// Unicode UAX #15 normalization form tag for codegen C-ABI dispatch.
-type NormShimForm = #nfc | #nfd | #nfkc | #nfkd;
+import codegen.rt_atoms.{user_atom_id_of};
 
-/// Returns the exported C-ABI symbol name for [form].
-norm_shim_symbol_name(form: NormShimForm) -> Utf8String = match form {
-  #nfc -> "zed_jit_str_nfc_owned",
-  #nfd -> "zed_jit_str_nfd_owned",
-  #nfkc -> "zed_jit_str_nfkc_owned",
-  #nfkd -> "zed_jit_str_nfkd_owned",
+import codegen.s2_core.abi.{AtomTable};
+
+import codegen.s2_core.clif.{SimHeap, sim_alloc, sim_get_slot, sim_inc_rc};
+
+import rt.abi_str_unicode_norm.{NormForm, normalize_str};
+
+import rt.word.{Word, word_atom};
+
+/// Extracts UTF-8 text from a rope word in [h], or returns `#none`.
+local read_rope(h: SimHeap, w: Word) -> #none | #some(Utf8String) = match sim_get_slot(h, w) {
+  #some(sl) -> match sl.obj { #rope(s) -> #some(s), _ -> #none },
+  #none -> #none,
 };
 
-/// Applies the corresponding runtime Unicode normalization facet to [text].
-norm_shim_apply(text: Utf8String, form: NormShimForm) -> Utf8String = match form {
-  #nfc -> text::nfc,
-  #nfd -> text::nfd,
-  #nfkc -> text::nfkc,
-  #nfkd -> text::nfkd,
+/// Shared helper for `StrNfc`/`StrNfd`/`StrNfkc`/`StrNfkd` shims: propagates borrowed error atoms, takes the
+/// `O(1)` zero-alloc ASCII fast path (`byte_len == len`), and otherwise normalizes via UAX #15.
+///
+/// Mirrors `crates/zed-codegen/src/rt_cast_str_norm.rs::norm_owned`.
+local norm_owned(h: SimHeap, at: AtomTable, w: Word, form: NormForm) -> (
+  SimHeap,
+  Word,
+) = match user_atom_id_of(h, w) {
+  #some(_) -> (sim_inc_rc(h, w), w),
+  #none -> match read_rope(h, w) {
+    #none -> (h, word_atom(at.type_mismatch)),
+    #some(txt) -> if txt.byte_len == txt.len { (sim_inc_rc(h, w), w) } else {
+      sim_alloc(h, #rope(normalize_str(txt, form)))
+    },
+  },
 };
+
+/// Normalizes borrowed UTF-8 rope [s] to Unicode UAX #15 NFC.
+///
+/// Mirrors `crates/zed-codegen/src/rt_cast_str_norm.rs::zed_jit_str_nfc_owned`.
+zed_jit_str_nfc_owned(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) = norm_owned(h, at, s, #nfc);
+
+/// Normalizes borrowed UTF-8 rope [s] to Unicode UAX #15 NFD.
+///
+/// Mirrors `crates/zed-codegen/src/rt_cast_str_norm.rs::zed_jit_str_nfd_owned`.
+zed_jit_str_nfd_owned(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) = norm_owned(h, at, s, #nfd);
+
+/// Normalizes borrowed UTF-8 rope [s] to Unicode UAX #15 NFKC.
+///
+/// Mirrors `crates/zed-codegen/src/rt_cast_str_norm.rs::zed_jit_str_nfkc_owned`.
+zed_jit_str_nfkc_owned(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) = norm_owned(h, at, s, #nfkc);
+
+/// Normalizes borrowed UTF-8 rope [s] to Unicode UAX #15 NFKD.
+///
+/// Mirrors `crates/zed-codegen/src/rt_cast_str_norm.rs::zed_jit_str_nfkd_owned`.
+zed_jit_str_nfkd_owned(h: SimHeap, at: AtomTable, s: Word) -> (SimHeap, Word) = norm_owned(h, at, s, #nfkd);

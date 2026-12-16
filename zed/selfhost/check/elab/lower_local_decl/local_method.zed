@@ -1,12 +1,258 @@
-//! Block-local `Decl::Method` lowering for both ZIR and kernel-oracle bridges.
+//! Block-local `Decl::Method` elaboration for both `ZirLowerer` and `KernelLowerer`.
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_local_decl/local_method.rs
 
-/// Arity summary for a lowered block-local method declaration.
-type LocalMethodArity = { explicit_params: int, capture_count: int };
+import intern.interner.{SymId};
 
-/// Total callable parameter count including the leading `this` receiver parameter.
-local_method_total_params(info: LocalMethodArity) -> int = info.explicit_params + 1;
+import resolve.lookup.{resolved_unit_def};
 
-/// Returns `true` when the block-local method closes over outer lexical bindings.
-local_method_is_closure(info: LocalMethodArity) -> bool = info.capture_count > 0;
+import resolve.model.{DefId};
+
+import span.types.{Span, span_synthetic};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import types.arena_node.{arena_get};
+
+import zir.builder.{ParamSpec, param_spec_named, param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.elab.{ElabError};
+
+import check.elab.kernel_bridge_step.{KBlockItem, KFuncInfo, KStep, KernelLowerer, def_sym};
+
+import check.elab.lower_closure.{compute_lambda_captures_typed};
+
+import check.elab.lower_expr_step.{LowerStep, ZirLowerer, zir_create_region, zir_def_fact_ro};
+
+import check.elab.lower_local_decl.order.def_refs.{visit_expr_def_refs};
+
+import check.elab.lower_ty.{lower_type_to_edge_fact};
+
+import check.s4_core.ast_walk.{resolved_decl_def};
+
+import check.s4_core.closure_types.{CaptureInputs, CaptureSet};
+
+import check.s4_core.typed_unit.{typed_def_type};
+
+import check.s4_core.util.{get_int_or, sym_span_key};
+
+import check.s4_core.zir_step_types.{SavedLambdaEnv};
+
+/// Sentinel invalid definition ID for out-of-bounds guards.
+local INVALID_DEF_ID = -1;
+
+/// Returns `true` when [body] references [target] anywhere inside its AST subtree.
+local method_body_refs_def(ctx: KernelLowerer, body: ExprId, target: DefId) -> bool {
+  refs = visit_expr_def_refs(ctx.ast, ctx.resolved, ctx.typed, body);
+  loop i {
+    initial .found = false;
+    while i < refs.len && !found;
+    d = refs[i] else #outOfBounds -> DefId(raw: INVALID_DEF_ID);
+    if d.raw == target.raw {
+      found' = true;
+    };
+  }.found
+}
+
+/// Computes the `EdgeFact` of the implicit `this` receiver parameter for block-local method [def_id].
+local method_receiver_fact(ctx: ZirLowerer, def_id: DefId) -> EdgeFact = match typed_def_type(
+  ctx.typed,
+  def_id,
+) {
+  #none -> edge_fact_unknown(),
+  fn_ty -> match arena_get(ctx.typed.arena, fn_ty) {
+    #fnTy(params, _) -> if params.len > 0 {
+      match params[0] {
+        #outOfBounds -> edge_fact_unknown(),
+        recv_ty -> lower_type_to_edge_fact(ctx.typed.arena, recv_ty),
+      }
+    } else { edge_fact_unknown() },
+    _ -> edge_fact_unknown(),
+  },
+};
+
+/// Builds `ParamSpec` entries (`[this, ...params, ...captures]`) and outer capture `ValueId`s for a
+/// block-local method.
+local build_local_method_specs(ctx: ZirLowerer, def_id: DefId, params: [Param], captures: CaptureSet) -> (
+  [ParamSpec],
+  [ValueId],
+) {
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  p_specs = loop i {
+    initial .specs: [ParamSpec] = [param_spec_new(method_receiver_fact(ctx, def_id))];
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    p_fact = match ctx.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> edge_fact_unknown(),
+      d -> match typed_def_type(ctx.typed, d) {
+        #none -> edge_fact_unknown(),
+        t -> lower_type_to_edge_fact(ctx.typed.arena, t),
+      },
+    };
+    specs' = specs.push(param_spec_named(p.name, p_fact));
+  }.specs;
+  st = loop i {
+    initial .specs = p_specs;
+    initial .cap_vids: [ValueId] = [];
+    while i < captures.free_defs.len;
+    cap_def = captures.free_defs[i] else #outOfBounds -> DefId(raw: INVALID_DEF_ID);
+    (specs', cap_vids') = match ctx.def_values.get(cap_def.raw) {
+      #notFound -> (specs, cap_vids),
+      outer_v -> {
+        cf = match zir_edge_fact(ctx.builder.module, outer_v) {
+          #none -> edge_fact_unknown(),
+          #some(ef) -> ef,
+        };
+        cap_spec = match resolved_unit_def(ctx.resolved, cap_def) {
+          #none -> param_spec_new(cf),
+          info -> param_spec_named(info.name, cf),
+        };
+        (specs.push(cap_spec), cap_vids.push(outer_v))
+      },
+    };
+  };
+  (st.specs, st.cap_vids)
+}
+
+/// Saves the enclosing lexical environment of [ctx] and enters `body_rid` with `this`, explicit [params], and
+/// captured outer defs bound.
+local swap_in_local_method_env(
+  ctx: ZirLowerer,
+  body_rid: RegionId,
+  body_params: [ValueId],
+  params: [Param],
+  captures: CaptureSet,
+) -> (ZirLowerer, SavedLambdaEnv) {
+  outer_defs = ctx.def_values;
+  saved = SavedLambdaEnv(
+    region: ctx.cur_region,
+    def_values: outer_defs,
+    scope_syms: ctx.scope_syms,
+    def_undo: ctx.def_undo,
+    sym_undo: ctx.sym_undo,
+    this_val: ctx.this_val,
+    non_tail_depth: ctx.non_tail_depth,
+  );
+  def_p = Param(name: SymId(raw: 0), ty: #none, default: #none, span: span_synthetic());
+  p_bound = loop i {
+    initial .dv: Map(int, ValueId) = Map();
+    initial .ss: Map(int, DefId) = Map();
+    while i < params.len;
+    p = params[i] else #outOfBounds -> def_p;
+    (dv', ss') = match ctx.binder_defs.get(sym_span_key(p.name, p.span)) {
+      #notFound -> (dv, ss),
+      p_def -> if i + 1 < body_params.len {
+        p_vid = get_int_or(body_params, i + 1, 0);
+        (dv.set(p_def.raw, p_vid), ss.set(p.name.raw, p_def))
+      } else { (dv, ss) },
+    };
+  };
+  c_bound = loop i {
+    initial .dv = p_bound.dv;
+    initial .ss = p_bound.ss;
+    initial cap_slot = 1 + params.len;
+    while i < captures.free_defs.len;
+    cap_def = captures.free_defs[i] else #outOfBounds -> DefId(raw: INVALID_DEF_ID);
+    has_outer = match outer_defs.get(cap_def.raw) { #notFound -> false, _ -> true };
+    if has_outer && cap_slot < body_params.len {
+      cv = get_int_or(body_params, cap_slot, 0);
+      dv' = dv.set(cap_def.raw, cv);
+      ss' = match resolved_unit_def(ctx.resolved, cap_def) {
+        #none -> ss,
+        info -> ss.set(info.name.raw, cap_def),
+      };
+      cap_slot' = cap_slot + 1;
+    };
+  };
+  this_v: ValueId | #none = if body_params.len > 0 then get_int_or(body_params, 0, 0) else #none;
+  c1 = ctx with {
+    cur_region = body_rid,
+    def_values = c_bound.dv,
+    scope_syms = c_bound.ss,
+    def_undo = [],
+    sym_undo = [],
+    this_val = this_v,
+    non_tail_depth = 0,
+  };
+  (c1, saved)
+}
+
+/// Schedules ZIR lowering for a block-local `Decl::Method`, entering its closure region with implicit `this`
+/// receiver and minimal free-variable captures.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/local_method.rs::enter_zir_local_method`.
+enter_zir_local_method(
+  ctx: ZirLowerer,
+  decl_id: DeclId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  work: [LowerStep],
+) -> (ZirLowerer, [LowerStep]) | #err(ElabError) = match resolved_decl_def(ctx.resolved, decl_id) {
+  #none -> #err(#unresolvedBinding(name, span)),
+  def_id -> {
+    fn_fact = zir_def_fact_ro(ctx, def_id);
+    cap_inputs = CaptureInputs(
+      ast: ctx.ast,
+      resolved: ctx.resolved,
+      binder_defs: ctx.binder_defs,
+      outer_locals: ctx.def_values,
+      outer_scope_syms: ctx.scope_syms,
+      has_this: false,
+    );
+    (scratch1, captures) = compute_lambda_captures_typed(
+      cap_inputs,
+      ctx.typed,
+      params,
+      body,
+      ctx.capture_scratch,
+    );
+    c0 = ctx with { capture_scratch = scratch1 };
+    (specs, cap_vids) = build_local_method_specs(c0, def_id, params, captures);
+    (c1, body_rid, body_params) = zir_create_region(c0, #lambda, specs);
+    (c2, saved) = swap_in_local_method_env(c1, body_rid, body_params, params, captures);
+    param_count = 1 + params.len;
+    w1 = work
+      .push(#finishLambda(saved, body_rid, param_count, cap_vids, fn_fact, span))
+      .push(#enterExpr(body));
+    (c2, w1)
+  },
+};
+
+/// Schedules kernel-oracle lowering for a block-local `Decl::Method`, registering
+/// `KFuncInfo { is_method: true }` and emitting its `KStep` lowering chunk.
+///
+/// Mirrors `crates/zed-check/src/elab/lower_local_decl/local_method.rs::enter_kernel_local_method`.
+enter_kernel_local_method(
+  ctx: KernelLowerer,
+  decl_id: DeclId,
+  name: SymId,
+  params: [Param],
+  body: ExprId,
+  span: Span,
+  items: [KBlockItem],
+  stmt_chunks: [[KStep]],
+) -> (KernelLowerer, [KBlockItem], [[KStep]]) | #err(ElabError) = match resolved_decl_def(
+  ctx.resolved,
+  decl_id,
+) {
+  #none -> #err(#unresolvedBinding(name, span)),
+  def_id -> {
+    info = KFuncInfo(name:, params:, is_method: true, body:, span:);
+    c1 = ctx with { func_infos = ctx.func_infos.set(def_id.raw, info) };
+    _self_rec = method_body_refs_def(c1, body, def_id);
+    fn_sym = def_sym(def_id);
+    c2 = c1 with { scope_syms = c1.scope_syms.set(name.raw, fn_sym) };
+    chunks1 = stmt_chunks.push([#popNonTail, #enterExpr(body), #pushNonTail]);
+    (c2, items, chunks1)
+  },
+};

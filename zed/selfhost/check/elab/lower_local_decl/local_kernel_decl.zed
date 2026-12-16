@@ -33,6 +33,8 @@ import check.elab.lower_local_decl.indexed_kernel.{
 
 import check.elab.lower_local_decl.indexed_ops.{extract_indexed_stmt_parts};
 
+import check.elab.lower_local_decl.local_method.{enter_kernel_local_method};
+
 import check.elab.lower_local_decl.mutual_kernel.{
   KernelLocalFn,
   enter_kernel_local_fn,
@@ -138,7 +140,16 @@ enter_kernel_local_decl(
       items1 = items.push(#discard(unit_t, dspan));
       (c1, items1, chunks1)
     },
-    #method(_) -> #err(#unsupportedExpr("block-local method declaration", dspan)),
+    #method(m) -> enter_kernel_local_method(
+      ctx,
+      decl_id,
+      m.name,
+      m.params,
+      m.body,
+      dspan,
+      items,
+      stmt_chunks,
+    ),
     #indexedDef(ix) -> enter_kernel_indexed_def(
       ctx,
       decl_id,
