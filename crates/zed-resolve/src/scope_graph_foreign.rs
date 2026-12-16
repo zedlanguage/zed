@@ -241,7 +241,13 @@ fn expr_string_or_atom(
     interner: &StringInterner,
 ) -> Option<String> {
     match arena.expr(eid)? {
-        Expr::String(sym) => Some(interner.resolve(*sym)?.trim_matches('"').to_owned()),
+        Expr::String(sym) => {
+            let raw = interner.resolve(*sym)?;
+            Some(
+                zed_syntax::decode_string_literal(raw)
+                    .unwrap_or_else(|| raw.trim_matches('"').to_owned()),
+            )
+        }
         Expr::Atom(sym) | Expr::Name(sym) => Some(interner.resolve(*sym)?.to_owned()),
         _ => None,
     }

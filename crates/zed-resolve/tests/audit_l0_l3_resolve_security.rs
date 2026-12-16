@@ -77,11 +77,13 @@ fn labeled_foreign_string_args_must_not_bypass_capability_grants() {
         }],
         &interner,
     );
+    // Non-`lib:`/`library:` labeled string args fail closed to `<undecodable>` so
+    // they can never bypass grants even if `foreign(libc)` is granted.
     assert!(
         violations
             .iter()
-            .any(|v| v.capability == Capability::Foreign("libc".to_owned())),
-        "expected Foreign(\"libc\") capability violation, got: {violations:?}"
+            .any(|v| v.capability == Capability::Foreign("<undecodable>".to_owned())),
+        "expected fail-closed Foreign(\"<undecodable>\") capability violation, got: {violations:?}"
     );
 }
 

@@ -12,6 +12,8 @@ import resolve.deps.ast_ops.{AstAnnot, AstParam};
 
 import resolve.deps.intern.{StringInterner, SymId, interner_resolve, interner_resolve_or_empty};
 
+import resolve.deps.str_decode.{decode_string_literal};
+
 import resolve.deps.text.{str_byte, str_join, str_slice_bytes, str_trim};
 
 import resolve.model.{DefId, DefInfo};
@@ -145,7 +147,10 @@ foreign_abi_sig_format(sig: ForeignAbiSig) -> Utf8String {
 /// Extracts string, atom, or identifier text from an annotation argument expression.
 local expr_string_or_atom(arena: AstArena, eid: int, interner: StringInterner) -> #none
   | #some(Utf8String) = match ast_expr(arena, eid) {
-  #exprString(sym) -> match interner_resolve(interner, sym) { #none -> #none, s -> #some(trim_quotes(s)) },
+  #exprString(sym) -> match interner_resolve(interner, sym) {
+    #none -> #none,
+    s -> match decode_string_literal(s) { #none -> #some(trim_quotes(s)), dec -> #some(dec) },
+  },
   #exprAtom(sym) -> match interner_resolve(interner, sym) { #none -> #none, s -> #some(s) },
   #exprName(sym) -> match interner_resolve(interner, sym) { #none -> #none, s -> #some(s) },
   _ -> #none,

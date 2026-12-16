@@ -36,6 +36,44 @@ fn is_effect_only_foreign_annot(
         })
 }
 
+fn decode_call_arg_string(
+    arg: &CallArg,
+    arena: &AstArena,
+    interner: &StringInterner,
+) -> Option<String> {
+    let expr = arg.value.and_then(|eid| arena.expr(eid))?;
+    match expr {
+        Expr::String(sym) => decode_string_literal(interner.resolve_or_empty(*sym)),
+        _ => None,
+    }
+}
+
+fn extract_foreign_library_arg(
+    annot: &Annot,
+    arena: &AstArena,
+    interner: &StringInterner,
+) -> Option<String> {
+    let mut explicit_lib: Option<String> = None;
+    let mut explicit_lib_count = 0usize;
+    let mut first_pos: Option<Option<String>> = None;
+    for arg in &annot.args {
+        match arg.label.map(|s| interner.resolve_or_empty(s)) {
+            Some("lib" | "library") => {
+                explicit_lib_count += 1;
+                if explicit_lib_count > 1 {
+                    return None;
+                }
+                explicit_lib = Some(decode_call_arg_string(arg, arena, interner)?);
+            }
+            None if first_pos.is_none() => {
+                first_pos = Some(decode_call_arg_string(arg, arena, interner));
+            }
+            _ => {}
+        }
+    }
+    explicit_lib.or_else(|| first_pos.flatten())
+}
+
 pub(crate) fn collect_annot_caps(
     annot: &Annot,
     arena: &AstArena,
@@ -46,14 +84,13 @@ pub(crate) fn collect_annot_caps(
     if name == "foreign" && is_effect_only_foreign_annot(annot, arena, interner) {
         return;
     }
-    let first_expr = annot
-        .args
-        .first()
-        .and_then(|a| a.value)
-        .and_then(|eid| arena.expr(eid));
-    let decoded = match first_expr {
-        Some(Expr::String(sym)) => decode_string_literal(interner.resolve_or_empty(*sym)),
-        _ => None,
+    let decoded = if name == "foreign" {
+        extract_foreign_library_arg(annot, arena, interner)
+    } else {
+        annot
+            .args
+            .first()
+            .and_then(|a| decode_call_arg_string(a, arena, interner))
     };
     let fail_closed = || UNDECODABLE_CAP_ARG.to_owned();
     let capability = match (name, decoded) {

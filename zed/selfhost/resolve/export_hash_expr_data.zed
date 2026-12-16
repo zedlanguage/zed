@@ -269,7 +269,7 @@ hash_step_expr_data(
       initial .cw = w0;
       while i < x.annots.len;
       a: AstAnnot = x.annots[x.annots.len - 1 - i] else #outOfBounds -> dummy_annot();
-      ch1 = ch.write_str(interner_resolve_or_empty(interner, a.name));
+      ch1 = ch.write_str(interner_resolve_or_empty(interner, a.name)).write_bool(a.has_parens);
       res = hash_call_args(a.args, interner, ch1, cw);
       ch' = res[0];
       cw' = res[1];
@@ -314,12 +314,12 @@ local hash_dot_bind_meta_targets(
       };
     };
   }.ch;
-  // Match exact Rust destructuring framing (`0` plain, `1` tuple, `2` record without len prefix).
+  // Match exact Rust destructuring framing (`0` plain, `1` tuple, `2` record with len prefix).
   h3 = match meta.destruct {
     #destructPlain -> h2.write_tag(0),
     #destructTuple(we) -> h2.write_tag(1).write_bool(we),
     #destructRecord(rm) -> {
-      hr0 = h2.write_tag(2).write_bool(rm.whole_exposed);
+      hr0 = h2.write_tag(2).write_bool(rm.whole_exposed).write_u64(rm.fields.len);
       loop i {
         initial .ch = hr0;
         while i < rm.fields.len;
@@ -330,9 +330,9 @@ local hash_dot_bind_meta_targets(
       }.ch
     },
   };
-  // Emit optional acknowledged port-push target bytes only when `ack_target` is present.
+  // Emit presence bit for optional acknowledged port-push target.
   match meta.ack_target {
-    #none -> h3,
+    #none -> h3.write_bool(false),
     ack -> {
       ha = h3.write_bool(true).write_bool(ack.exposed);
       if ack.exposed then ha.write_str(interner_resolve_or_empty(interner, ack.sym)) else ha

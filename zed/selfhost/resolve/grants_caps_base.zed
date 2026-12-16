@@ -170,6 +170,53 @@ local is_effect_only_foreign_annot(
 ///
 /// ## Returns
 /// Updated `[DirectCapabilityUse]` list.
+local decode_call_arg_string(arg: AstCallArg, arena: AstArena, interner: StringInterner) -> Utf8String
+  | #none = if arg.value < 0 { #none } else {
+  match ast_expr(arena, arg.value) {
+    #exprString(sym) -> decode_string_literal(interner_resolve_or_empty(interner, sym)),
+    _ -> #none,
+  }
+};
+
+local extract_foreign_library_arg(annot: AstAnnot, arena: AstArena, interner: StringInterner) -> Utf8String
+  | #none {
+  st = loop i {
+    initial .exp: Utf8String | #none = #none;
+    initial .exp_cnt = 0;
+    initial .bad = false;
+    initial .pos_seen = false;
+    initial .pos: Utf8String | #none = #none;
+    while i < annot.args.len && !bad;
+    a: AstCallArg = annot.args[i]
+      else #outOfBounds -> AstCallArg(label: #none, value: -1, span: span_synthetic());
+    match a.label {
+      #none -> if !pos_seen {
+        pos_seen' = true;
+        pos' = decode_call_arg_string(a, arena, interner);
+      },
+      sym -> {
+        lbl = interner_resolve_or_empty(interner, sym);
+        if lbl == "lib" || lbl == "library" {
+          exp_cnt' = exp_cnt + 1;
+          if exp_cnt + 1 > 1 {
+            bad' = true;
+          } else {
+            match decode_call_arg_string(a, arena, interner) {
+              #none -> {
+                bad' = true;
+              },
+              s -> {
+                exp' = s;
+              },
+            }
+          }
+        }
+      },
+    };
+  };
+  if st.bad { #none } else { match st.exp { #none -> st.pos, s -> s } }
+}
+
 collect_annot_caps(
   annot: AstAnnot,
   arena: AstArena,
@@ -179,15 +226,12 @@ collect_annot_caps(
   name = interner_resolve_or_empty(interner, annot.name);
   eff_only = name == "foreign" && is_effect_only_foreign_annot(annot, arena, interner);
   fail_closed = "<undecodable>";
-  decoded: Utf8String | #none = if annot.args.len == 0 { #none } else {
+  decoded: Utf8String | #none = if name == "foreign" {
+    extract_foreign_library_arg(annot, arena, interner)
+  } else if annot.args.len == 0 { #none } else {
     a0: AstCallArg = annot.args[0]
       else #outOfBounds -> AstCallArg(label: #none, value: -1, span: span_synthetic());
-    if a0.value < 0 { #none } else {
-      match ast_expr(arena, a0.value) {
-        #exprString(sym) -> decode_string_literal(interner_resolve_or_empty(interner, sym)),
-        _ -> #none,
-      }
-    }
+    decode_call_arg_string(a0, arena, interner)
   };
   arg_str = match decoded { #none -> fail_closed, s -> s };
   if eff_only { caps } else if name == "foreign" {

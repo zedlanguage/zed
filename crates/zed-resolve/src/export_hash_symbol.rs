@@ -353,12 +353,14 @@ pub fn compute_closed_export_summaries(
         succs.dedup();
         let mut h = Hasher::new(Domain::Module);
         h.write_tag(0xF4);
+        h.write_u64(u64::try_from(members.len()).unwrap_or(u64::MAX));
         for (name, kind, digest) in members {
             h.write_str(name);
             h.write_str(kind);
             h.write_digest(digest);
         }
         h.write_tag(0xF5);
+        h.write_u64(u64::try_from(succs.len()).unwrap_or(u64::MAX));
         for &digest in succs {
             h.write_digest(digest);
         }

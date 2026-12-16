@@ -300,19 +300,25 @@ local hash_scc_component(
   sorted_mems = sort_export_summaries(acc.mems);
   sorted_succs = sort_digests(acc.succs);
   h_mem = loop mi {
-    initial .h = hasher_new(#module).write_tag(TAG_SYM_SCC_MEMBERS);
+    initial .h = hasher_new(#module).write_tag(TAG_SYM_SCC_MEMBERS).write_u64(sorted_mems.len);
     while mi < sorted_mems.len;
     h' = match sorted_mems[mi] {
       #outOfBounds -> h,
       it -> h.write_str(it.name).write_str(it.kind).write_digest(it.digest),
     };
   }.h;
-  h_fin = loop si {
-    initial .h = h_mem.write_tag(TAG_SYM_SCC_EDGES);
+  uniq_succs = loop si {
+    initial .acc: [Digest] = [];
     while si < sorted_succs.len;
     d = sorted_succs[si] else #outOfBounds -> digest_zero();
     dup = si > 0 && digest_eq(d, sorted_succs[si - 1] else #outOfBounds -> digest_zero());
-    h' = if dup then h else h.write_digest(d);
+    acc' = if dup then acc else acc.push(d);
+  }.acc;
+  h_fin = loop si {
+    initial .h = h_mem.write_tag(TAG_SYM_SCC_EDGES).write_u64(uniq_succs.len);
+    while si < uniq_succs.len;
+    d = uniq_succs[si] else #outOfBounds -> digest_zero();
+    h' = h.write_digest(d);
   }.h;
   h_fin.finish
 }

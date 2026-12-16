@@ -59,6 +59,7 @@ pub(super) fn hash_step_expr_data(
             work.push(HashWork::Expr(*expr));
             for a in annots.iter().rev() {
                 h.write_str(interner.resolve_or_empty(a.name));
+                h.write_bool(a.has_parens);
                 crate::export_hash_ty::hash_call_args(&a.args, interner, h, work);
             }
         }
@@ -258,14 +259,15 @@ fn hash_dot_bind_meta_targets(
         } => {
             h.write_tag(2);
             h.write_bool(*whole_exposed);
+            h.write_u64(u64::try_from(fields.len()).unwrap_or(u64::MAX));
             for f in fields {
                 h.write_str(interner.resolve_or_empty(f.field));
                 h.write_bool(f.exposed);
             }
         }
     }
+    h.write_bool(meta.ack_target.is_some());
     if let Some((sym, exp)) = meta.ack_target {
-        h.write_bool(true);
         h.write_bool(exp);
         if exp {
             h.write_str(interner.resolve_or_empty(sym));
