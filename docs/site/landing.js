@@ -126,16 +126,20 @@ total + running[4]`,
 type Nibble = int[0..=15];
 type Trit = int[-1..=1];
 
+SYN_FLAG = 2;
+ACK_FLAG = 16;
+PORT_MASK = 65535;
+
 packTcp(src: int[0..=65535], dst: int[0..=65535], syn: bool, ack: bool) -> int {
-  flags = (if syn then 2 else 0) + (if ack then 16 else 0);
+  flags = (if syn then SYN_FLAG else 0) + (if ack then ACK_FLAG else 0);
   shl(src, 24) + shl(dst, 8) + flags
 }
 
 exact = (1r / 10r + 2r / 10r) == (3r / 10r);
 scaleWeight(x: Nibble, w: Trit) -> int = x * w;
 wire = packTcp(443, 8080, true, true);
-src = bitAnd(shr(wire, 24), 65535);
-dst = bitAnd(shr(wire, 8), 65535);
+src = bitAnd(shr(wire, 24), PORT_MASK);
+dst = bitAnd(shr(wire, 8), PORT_MASK);
 src + dst + (if exact then scaleWeight(15, 1) else 0)`,
   },
   {

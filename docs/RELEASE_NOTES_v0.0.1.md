@@ -65,4 +65,4 @@ wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm versio
 
 ## 4. Developer & Agent Tooling Included in `zedc`
 
-`zedc` ships as a single self-contained CLI supporting `check`, `run`, `build`, `test` (`--no-cache`, `--mutate`, `--replay-only`, `--bench`), `bench --require-pmu`, `fmt`, `doc` (`--test`, `--strict-links`), `explain --json`, `skill --full`, `spec --json`, `context`, `check-exe`, `diff`, `query`, `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl`, `live-debug`, `merge-driver`, `replay`, `pin`, `kernel`, and `info`.
+`zedc` ships as a single self-contained CLI supporting `check`, `run`, `build`, `test` (`--no-cache`, `--mutate`, `--replay-only`, `--bench`), `bench --require-pmu`, `fmt`, `doc` (`--test`, `--strict-links`), `explain --json`, `skill --full`, `skills`, `spec --json`, `context`, `check-exe`, `diff`, `query`, `view`, `edit`, `dev`, `rewrite`, `targets`, `inspect`, `mem`, `size`, `cover`, `ports`, `proof`, `abi`, `lsp`, `mcp`, `repl`, `live-debug`, `merge-driver`, `replay`, `pin`, `trace`, `kernel`, and `info`.

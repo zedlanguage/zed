@@ -263,7 +263,7 @@ build/cargo/release/zedc --version
 build/cargo/release/zedc info --json
 ```
 
-Verify formatting, strict acyclic crate DAG hygiene, and machine-checked Lean 4 certificate verifier soundness (`374` verified kernel theorems, `186` `#print axioms` guards, `385` definitions, `0` `sorry`/`admit`, `--trust=0`):
+Verify formatting, strict acyclic crate DAG hygiene, and machine-checked Lean 4 certificate verifier soundness (`374` verified kernel theorems, `374` `#print axioms` guards, `385` definitions, `0` `sorry`/`admit`, `--trust=0`):
 
 ```bash
 cargo fmt --all -- --check

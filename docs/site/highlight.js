@@ -1,24 +1,41 @@
 // Zero-dependency tokenizer, HTML syntax highlighter, and exact symbol-span
-// wrapper for DotAssign Zed.
+// wrapper for DotAssign Zed. Synced with `crates/zed-syntax/src/token.rs` and
+// `editors/textmate/zed.tmLanguage.json`.
 
 const KEYWORDS = new Set([
-  'if', 'then', 'else', 'loop', 'initial', 'while', 'until', 'for', 'in', 'where',
-  'match', 'type', 'struct', 'pub', 'import', 'as', 'into', 'is', 'with', 'without',
-  'break', 'test', 'units', 'assumedUnits', 'taint', 'local', 'return', 'div', 'mod', 'true', 'false',
+  // All 36 reserved keywords from `crates/zed-syntax/src/token.rs`.
+  'as', 'asc', 'break', 'desc', 'div', 'else', 'emit', 'false', 'for', 'grammar',
+  'if', 'import', 'in', 'initial', 'interface', 'into', 'is', 'law', 'local',
+  'loop', 'match', 'matching', 'mod', 'not', 'proof', 'return', 'struct', 'test',
+  'this', 'true', 'type', 'unordered', 'until', 'while', 'with', 'without',
+  // Contextual clause/surface keywords synced with `zed.tmLanguage.json`.
+  'then', 'where', 'units', 'assumedUnits', 'taint', 'traits', 'tree',
+  'compensated', 'carryForward', 'sep', 'bits', 'from', 'by', 'select', 'order',
+  'group', 'window', 'step', 'on', 'onError', 'close',
 ]);
 
 const TYPES = new Set([
-  'int', 'f64', 'f32', 'f16', 'bf16', 'tf32', 'f128', 'rat', 'bool', 'Utf8String', 'Bytes',
-  'f4e2m1', 'f6e2m3', 'f6e3m2', 'f8e4m3', 'f8e4m3fn', 'f8e4m3fnuz', 'f8e5m2', 'bf8', 'f8e5m2fnuz', 'e8m0',
-  'u1', 'i1', 't1_58', 'i4', 'u4', 'i7', 'u7', 'i8', 'u8', 'i12', 'u12', 'i16', 'u16',
-  'u24', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128',
-  'Vec', 'Set', 'Map', 'Range', 'Facet', 'IntervalSet', 'MainArgs', 'TargetSpec', 'never',
+  // Primitive & low-precision numeric types.
+  'int', 'rat', 'bool', 'char32', 't1_58',
+  'f8e4m3fnuz', 'f8e5m2fnuz', 'f8e4m3fn', 'f8e4m3', 'f8e5m2', 'f8e8m0', 'e8m0',
+  'f6e2m3', 'f6e3m2', 'f4e2m1', 'f128', 'tf32', 'bf16', 'f16', 'f32', 'f64', 'bf8',
+  // Built-in standard library & carrier types.
+  'Never', 'never', 'Utf8String', 'Bytes', 'Vec', 'Set', 'Seq', 'Stream', 'Map',
+  'Range', 'Facet', 'IntervalSet', 'Fixed', 'Quant', 'Ptr', 'Proof', 'MainArgs',
+  'TargetSpec', 'Instant', 'Duration', 'Process', 'Signal', 'IoReason', 'Codec',
+  'CanonicalCodec', 'UnitDef', 'Edit', 'Json', 'Csv', 'Picture', 'Semigroup',
+  'Monoid', 'Ring', 'CommRing', 'BoolRing',
 ]);
+
+const INT_WIDTH_TYPE_RE = /^[iu](?:12[0-8]|1[01][0-9]|[1-9][0-9]?)$/;
 
 const BUILTINS = new Set([
   'derivative', 'diff', 'integral', 'gradient', 'grad', 'jvp', 'vjp', 'hvp',
   'simplify', 'expand', 'collect', 'nnf', 'anf', 'dnf', 'cnf', 'from_codepoint',
 ]);
+
+const FLOAT_SUFFIX = '(?:f8e4m3fnuz|f8e5m2fnuz|f8e4m3fn|f8e4m3|f8e5m2|f8e8m0|e8m0|f6e2m3|f6e3m2|f4e2m1|f128|tf32|bf16|f16|f32|f64|bf8)';
+const INT_SUFFIX = '(?:[iu](?:12[0-8]|1[01][0-9]|[1-9][0-9]?))';
 
 function esc(s) {
   return s
@@ -35,14 +52,16 @@ function span(cls, text) {
 const TOKEN_RE = new RegExp(
   [
     '(?<watch>//>[^\\n]*)',
-    '(?<comment>//[^\\n]*|/\\*[\\s\\S]*?\\*/)',
-    '(?<str>"(?:\\\\.|[^"\\\\])*")',
+    '(?<comment>//[^\\n]*)',
+    '(?<bcomment>/\\*)',
+    '(?<str>"""[\\s\\S]*?"""|"(?:\\\\.|[^"\\\\])*")',
     '(?<ann>@[A-Za-z_][A-Za-z0-9_]*)',
     '(?<atom>#[A-Za-z_][A-Za-z0-9_]*)',
     '(?<dotfield>(?<![A-Za-z0-9_])\\.[A-Za-z_][A-Za-z0-9_]*\'?)',
-    '(?<num>\\b0x[0-9A-Fa-f_]+|\\b\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+|r)?\\b)',
+    `(?<num>\\b0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*${INT_SUFFIX}?\\b|\\b0[oO][0-7](?:_?[0-7])*${INT_SUFFIX}?\\b|\\b0[bB][01](?:_?[01])*${INT_SUFFIX}?\\b|\\b\\d(?:_?\\d)*(?:\\.\\d(?:_?\\d)*)?(?:[eE][+-]?\\d(?:_?\\d)*)?r\\b|\\b\\d(?:_?\\d)*(?:\\.\\d(?:_?\\d)*(?:[eE][+-]?\\d(?:_?\\d)*)?|[eE][+-]?\\d(?:_?\\d)*)${FLOAT_SUFFIX}?\\b|\\b\\d(?:_?\\d)*(?:${FLOAT_SUFFIX}|${INT_SUFFIX})?\\b)`,
+    '(?<infix>~[A-Za-z_][A-Za-z0-9_]*~)',
     '(?<ident>[A-Za-z_][A-Za-z0-9_]*\'?)',
-    '(?<op><->\\?|<->|->\\?|->|<-|><|\\.\\.=|\\.\\.<|\\.\\.|==|!=|<=|>=|&&&|\\|\\|\\||&&|\\|\\||::|[|+\\-*/=<>!&])',
+    '(?<op><->\\?|<->|->\\?|->|<-|><|\\.\\.\\.|\\.\\.=|\\.\\.<|\\.\\.|\\*\\.|\\?\\.|==|!=|<=|>=|&&&|\\|\\|\\||&&|\\|\\||::|\\+\\+|[|+\\-*/^=<>!&\\\\])',
   ].join('|'),
   'g',
 );
@@ -55,10 +74,11 @@ function classifyToken(source, idx, raw, g) {
   if (g.atom) return 'atom';
   if (g.dotfield) return raw.endsWith("'") ? 'primed' : 'dotfield';
   if (g.num) return 'num';
+  if (g.infix) return 'op';
   if (g.ident) {
     if (raw.endsWith("'")) return 'primed';
     if (KEYWORDS.has(raw)) return 'kw';
-    if (TYPES.has(raw)) return 'type';
+    if (TYPES.has(raw) || INT_WIDTH_TYPE_RE.test(raw)) return 'type';
     if (BUILTINS.has(raw)) return 'builtin';
     return source[idx + raw.length] === '(' ? 'fn' : null;
   }
@@ -66,14 +86,40 @@ function classifyToken(source, idx, raw, g) {
   return null;
 }
 
+function scanNestedBlockComment(source, startIdx) {
+  let depth = 1;
+  let pos = startIdx + 2;
+  while (pos < source.length && depth > 0) {
+    if (source[pos] === '/' && source[pos + 1] === '*') {
+      depth += 1;
+      pos += 2;
+    } else if (source[pos] === '*' && source[pos + 1] === '/') {
+      depth -= 1;
+      pos += 2;
+    } else {
+      pos += 1;
+    }
+  }
+  return pos;
+}
+
 function tokenizeSegments(source) {
   const segs = [];
   let last = 0;
   TOKEN_RE.lastIndex = 0;
-  for (const m of source.matchAll(TOKEN_RE)) {
-    const idx = m.index ?? 0;
+  while (true) {
+    const m = TOKEN_RE.exec(source);
+    if (!m) break;
+    const idx = m.index;
     if (idx > last) {
       segs.push({ start: last, end: idx, cls: null });
+    }
+    if (m.groups.bcomment) {
+      const end = scanNestedBlockComment(source, idx);
+      segs.push({ start: idx, end, cls: 'comment' });
+      last = end;
+      TOKEN_RE.lastIndex = end;
+      continue;
     }
     const raw = m[0];
     segs.push({

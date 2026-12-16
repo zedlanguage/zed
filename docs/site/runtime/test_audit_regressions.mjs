@@ -1,5 +1,6 @@
 // Regression tests for JS playground parser recursion cap and Wasm bridge cleanup.
 import assert from 'node:assert/strict';
+import { highlightZed } from '../highlight.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -313,6 +314,44 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
 
   const landingJs = await fs.readFile(path.join(siteRoot, 'landing.js'), 'utf8');
   assert.ok(landingJs.includes('escapeHtml(ex.tab)'), 'landing.js must escape showcase tab labels');
+}
+
+// 9. Syntax highlighter parity with `crates/zed-syntax/src/token.rs` & `zed.tmLanguage.json`.
+{
+  const reserved = [
+    'as', 'asc', 'break', 'desc', 'div', 'else', 'emit', 'false', 'for', 'grammar',
+    'if', 'import', 'in', 'initial', 'interface', 'into', 'is', 'law', 'local',
+    'loop', 'match', 'matching', 'mod', 'not', 'proof', 'return', 'struct', 'test',
+    'this', 'true', 'type', 'unordered', 'until', 'while', 'with', 'without',
+  ];
+  for (const kw of reserved) {
+    assert.ok(
+      highlightZed(kw).includes(`<span class="tok-kw">${kw}</span>`),
+      `highlightZed must highlight reserved keyword '${kw}'`,
+    );
+  }
+  assert.ok(!highlightZed('pub').includes('tok-kw'), "'pub' is not a Zed keyword");
+  for (const num of ['0b1010_01', '0o755', '0xDEAD_BEEFu32', '1.5f8e4m3fnuz', '2.0bf16', '3r']) {
+    assert.ok(
+      highlightZed(num).includes(`<span class="tok-num">${num}</span>`),
+      `highlightZed must highlight numeric literal '${num}'`,
+    );
+  }
+  for (const ty of ['char32', 'f8e8m0', 't1_58', 'i7', 'u24', 'i128', 'Never']) {
+    assert.ok(
+      highlightZed(ty).includes(`<span class="tok-type">${ty}</span>`),
+      `highlightZed must highlight type '${ty}'`,
+    );
+  }
+  assert.ok(highlightZed('//> probe').includes('tok-watch'), 'watch probe must highlight as tok-watch');
+  assert.equal(
+    highlightZed('/* outer /* inner */ outer */'),
+    '<span class="tok-comment">/* outer /* inner */ outer */</span>',
+    'nested block comments must highlight as a single comment span',
+  );
+  assert.ok(highlightZed('a ~plus~ b').includes('<span class="tok-op">~plus~</span>'));
+  assert.ok(highlightZed('"""multi\nline"""').includes('tok-string'));
+  assert.ok(highlightZed('a ++ b').includes('<span class="tok-op">++</span>'));
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');
