@@ -1,7 +1,9 @@
 //! Adversarial regression tests for Track 2 W7/W8 `zed-rt` audit findings.
 
+use zed_rt::frame_ring::{FrameRetention, FrameRingReleaseError};
 use zed_rt::{
-    MAX_HEARTBEAT_WORKERS, TileGridLayout, TileSpec, WavefrontError, parse_worker_count_str,
+    FrameRing, FrameRingError, MAX_HEARTBEAT_WORKERS, TileGridLayout, TileSpec, WavefrontError,
+    parse_worker_count_str,
 };
 
 /// R2: `parse_worker_count_str` must reject `+` prefix and saturate/clamp huge digit strings
@@ -42,5 +44,26 @@ fn r03_wavefront_diag_tile_row_range_empty_grid_no_panic() {
     assert!(
         lo > hi,
         "empty grid diagonal range must be empty (lo > hi), got ({lo}, {hi})"
+    );
+}
+
+/// R4: `From<FrameRingReleaseError> for WavefrontError` preserves the underlying ring error.
+#[test]
+fn r04_wavefront_error_from_frame_ring_release_error() {
+    let ring = FrameRing::new(FrameRetention::FixedRing(1), 1).expect("cap=1 ring");
+    let rel_err = FrameRingReleaseError {
+        ring: Box::new(ring),
+        error: FrameRingError::InvalidCapacity {
+            mode: "FixedRing",
+            cap: 0,
+        },
+    };
+    let wf_err = WavefrontError::from(rel_err);
+    assert_eq!(
+        wf_err,
+        WavefrontError::FrameRing(FrameRingError::InvalidCapacity {
+            mode: "FixedRing",
+            cap: 0,
+        })
     );
 }

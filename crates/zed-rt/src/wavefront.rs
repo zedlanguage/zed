@@ -37,7 +37,8 @@ pub use crate::wavefront_stencil::{
 pub use crate::wavefront_tile::{
     DEFAULT_TILE_COLS, DEFAULT_TILE_ROWS, TileBounds, TileGridLayout, TileSpec,
     TiledWavefrontResult, WAVEFRONT_DEFAULT_MAX_WORKERS, WAVEFRONT_MIN_WORK_QUANTUM,
-    edit_distance_serial_omin, edit_distance_tiled, edit_distance_tiled_boundaries,
+    edit_distance_serial_omin, edit_distance_serial_omin_i64, edit_distance_tiled,
+    edit_distance_tiled_boundaries, edit_distance_tiled_i64, edit_distance_tiled_i64_boundaries,
     edit_distance_tiled_with_sched, resolve_wavefront_workers, wavefront_tiled_2d_run,
 };
 pub use hyperplane::{
