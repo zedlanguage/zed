@@ -58,8 +58,6 @@ lo_status_to_atom(status: int) -> int
   }
 };
 
-// --- 1. Official BLAKE3-256 for Deterministic Trace Digests ---
-
 /// Returns the 8-word standard BLAKE3 initialization vector.
 local lo_b3_iv() -> Vec(int) = [
   1779033703,
@@ -213,8 +211,6 @@ lo_blake3_256(msg: Vec(int)) -> Vec(int) {
   }
 }
 
-// --- 2. Canonical Framed Trace Encoding & Exact Bit-for-Bit Differential Comparator ---
-
 /// Appends 32-bit integer [w] in little-endian byte order onto [buf].
 local lo_push_u32_le(buf: Vec(int), w: int) -> Vec(int) = buf
   .push(bitAnd(w, 255))
@@ -254,13 +250,18 @@ lo_trace_digest_blake3(
   fail_atoms: Vec(int),
 ) -> Vec(int) = lo_blake3_256(lo_encode_trace_bytes(exit_code, kinds, val_lo, val_hi, fail_atoms));
 
-/// Returns `true` iff 8-word digests [a] and [b] are identical.
+/// Constant-time 8-word `u32` digest equality check (never short-circuits on length-8 inputs).
 local lo_dig_eq(a: Vec(int), b: Vec(int)) -> bool = if a.len != 8 || b.len != 8 { false } else {
-  loop i {
-    initial .ok = true;
-    while i < 8 && ok;
-    ok' = lo_get(a, i, -1) == lo_get(b, i, -2);
-  }.ok
+  st = loop i {
+    initial .diff = 0;
+    initial .bad = 0;
+    while i < 8;
+    wa = lo_get(a, i, -1);
+    wb = lo_get(b, i, -1);
+    diff' = bitOr(diff, bitXor(wa, wb));
+    bad' = bitOr(bad, if wa is int[0..=4294967295] && wb is int[0..=4294967295] then 0 else 1);
+  };
+  st.diff == 0 && st.bad == 0
 };
 
 /// Constructs a failing [OracleVerdict] with zero digest word.
@@ -323,7 +324,7 @@ lo_compare_traces(
       } else if pk != rk {
         err' = -83;
         bad_i' = i;
-      } else if pf != rf || pk is int[2..=3] && pf <= 0 {
+      } else if pf != rf || pk is int[2..=3] && pf <= 0 || pk is int[0..=1] && pf != 0 {
         err' = -84;
         bad_i' = i;
       } else if pl != rl || ph != rh {
@@ -340,8 +341,6 @@ lo_compare_traces(
     }
   }
 }
-
-// --- 3. Pure-Zed Low-ZIR Reference Interpreter (Matching `native_x64`/`native_arm64` Opcodes) ---
 
 /// Returns the unsigned low 32-bit half of signed 64-bit two's-complement integer [x].
 local lo_i64_lo(x: int) -> int = if x >= 0 then bitAnd(x, lo_u32_mask()) else bitXor(
@@ -482,11 +481,13 @@ lo_self_check() -> int {
   v_eq = lo_compare_traces(0, ks, los, his, fas, 0, ks, los, his, fas, ev);
   v_neg0 = lo_compare_traces(0, [1], [0], [2147483648], [0], 0, [1], [0], [0], [0], ev);
   tr = lo_eval_low_zir_trace([1, 1, 2, 10], [0, 0, 0, 2], [0, 0, 1, 0], [0, 1, 0, 0], [17, 25]);
+  v_smug = lo_compare_traces(0, [0], [42], [0], [101], 0, [0], [42], [0], [101], ev);
   if v_eq.status == 0
     && v_neg0.status == -85
+    && v_smug.status == -84
     && tr.status == 0
     && lo_get(tr.val_lo, 3, 0) == 42 then 4 else -1
-}
+} test { () -> 4 }
 
 /// Entry point invoking [lo_self_check].
 main() -> int = lo_self_check();

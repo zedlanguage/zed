@@ -16,6 +16,20 @@ import contract_proof.{
 
 import crypto_digest.{all_valid_bytes, blake3_bytes, ct_bytes_eq, sha256_bytes};
 
+local ABC_PKG_V1 = 1;
+
+local ABC_SCHEMA_V2 = 2;
+
+local ABC_KIND_ELF = 1;
+
+local ABC_KIND_WASM = 2;
+
+local ABC_DIGEST_LEN = 32;
+
+local ABC_LF = 10;
+
+local ABC_CR = 13;
+
 /// Target binary format bound by an [AbcEnvelope] (`1` = ELF `\x7fELF`, `2` = WASM `\x00asm`).
 type ArtifactKind = int[1..=2];
 
@@ -125,8 +139,8 @@ verify_lean_axioms(axiom_lines: [int]) -> #ok(int) | #err(int) {
     initial .count = 0;
     initial .bad = -1;
     while i <= n && bad < 0;
-    if i == n || byte_at(axiom_lines, i) == 10 {
-      end_pos = if i > start && byte_at(axiom_lines, i - 1) == 13 then i - 1 else i;
+    if i == n || byte_at(axiom_lines, i) == ABC_LF {
+      end_pos = if i > start && byte_at(axiom_lines, i - 1) == ABC_CR then i - 1 else i;
       if end_pos > start {
         if is_whitelisted_axiom_slice(axiom_lines, start, end_pos) {
           count' = count + 1;
@@ -153,12 +167,12 @@ lookup_axiom_whitelist_o1(table: [int], code: int) -> int = if code >= 0 && code
 
 /// Validates binary target magic bytes: `\x7fELF` for kind `1` (ELF), `\x00asm` for kind `2` (WASM).
 local has_valid_artifact_magic(kind: int, bytes: [int]) -> bool {
-  if bytes.len < 4 { false } else if kind == 1 {
+  if bytes.len < 4 { false } else if kind == ABC_KIND_ELF {
     byte_at(bytes, 0) == 0x7F
       && byte_at(bytes, 1) == 0x45
       && byte_at(bytes, 2) == 0x4C
       && byte_at(bytes, 3) == 0x46
-  } else if kind == 2 {
+  } else if kind == ABC_KIND_WASM {
     byte_at(bytes, 0) == 0x00
       && byte_at(bytes, 1) == 0x61
       && byte_at(bytes, 2) == 0x73
@@ -215,9 +229,8 @@ seal_abc_envelope(
 /// Independently verifies [env] directly against supplied `.wasm`/ELF [artifact_bytes] and [pinned_wall_id],
 /// returning `#certified` or fail-closed `#declined`.
 verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [int]) -> AbcVerdict {
-  if env.pkg_version != 1 { #declined(#badPackageVersion) } else if env.schema_version != 2 {
-    #declined(#badSchemaVersion)
-  } else if !(env.artifact_kind is int[1..=2]) {
+  if env.pkg_version != ABC_PKG_V1 { #declined(#badPackageVersion) } else if env.schema_version
+    != ABC_SCHEMA_V2 { #declined(#badSchemaVersion) } else if !(env.artifact_kind is int[1..=2]) {
     #declined(#badArtifactKind)
   } else if !has_valid_artifact_magic(env.artifact_kind, artifact_bytes) || !all_valid_bytes(artifact_bytes) {
     #declined(#badArtifactMagic)
@@ -245,10 +258,10 @@ verify_abc_envelope(env: AbcEnvelope, artifact_bytes: [int], pinned_wall_id: [in
       || !ct_bytes_eq(recomputed, env.envelope_digest) { #declined(#envelopeDigestMismatch) } else {
       match verify_lean_axioms(env.axiom_lines) {
         #err(bad_idx) -> #declined(#forbiddenAxiom(bad_idx)),
-        #ok(ax_cnt) -> if env.expected_blake3.len != 32
+        #ok(ax_cnt) -> if env.expected_blake3.len != ABC_DIGEST_LEN
           || !ct_bytes_eq(blake3_bytes(artifact_bytes), env.expected_blake3) {
           #declined(#blake3Mismatch)
-        } else if env.expected_sha256.len != 32
+        } else if env.expected_sha256.len != ABC_DIGEST_LEN
           || !ct_bytes_eq(sha256_bytes(artifact_bytes), env.expected_sha256) {
           #declined(#sha256Mismatch)
         } else {
@@ -408,7 +421,7 @@ abc_cert_self_check() -> int {
   ok_o1 = lookup_axiom_whitelist_o1(build_axiom_table_o1(8), 2);
   if ok_elf + ok_wasm + bad_b + bad_w + bad_s + bad_ib + ok_t1 + ok_t2 + bad_cd + bad_ab + bad_seal + ok_o1
     == 12 { 909 } else { 0 }
-}
+} test { () -> 909 }
 
 /// Entry point returning `909` when all ABC & contract-scoped `zed.proof` checks pass.
 main() -> int = abc_cert_self_check();

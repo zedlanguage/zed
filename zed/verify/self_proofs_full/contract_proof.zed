@@ -7,6 +7,12 @@
 
 import crypto_digest.{all_valid_bytes, blake3_bytes, ct_bytes_eq};
 
+local CP_MIN_GRADE = 2;
+
+local CP_MAX_GRADE = 3;
+
+local CP_MAX_KVER = 2147483647;
+
 /// Verification grade (`0=Assumed`, `1=Checked`, `2=Proved`, `3=Axiom`).
 type ProofGrade = int[0..=3];
 
@@ -134,9 +140,9 @@ verify_caller_against_contract(
     || !all_valid_bytes(pub_cert.publication_seal)
     || !ct_bytes_eq(seal, pub_cert.publication_seal) {
     #declined(#contractSealMismatch)
-  } else if !(pub_cert.grade is int[2..=3]) {
+  } else if !(pub_cert.grade is int[CP_MIN_GRADE..=CP_MAX_GRADE]) {
     #declined(#contractGradeTooLow)
-  } else if !(pub_cert.kernel_version is int[1..=2147483647])
+  } else if !(pub_cert.kernel_version is int[1..=CP_MAX_KVER])
     || pub_cert.kernel_version != query.kernel_version {
     #declined(#contractKernelMismatch)
   } else if pub_cert.interface_sig_digest.len == 0
@@ -232,5 +238,7 @@ main() -> int {
     #declined(#contractSealMismatch) -> 1,
     _ -> 0,
   };
-  if ok1 + ok2 + bad + bad_kv + bad_u8 == 5 then 808 else 0
-}
+  bad_g0 = if verify_truss_flat(iface, dec, obl, 0, iface, dec, obl, blake3_bytes([1])) == -2 then 1 else 0;
+  bad_g1 = if verify_truss_flat(iface, dec, obl, 1, iface, dec, obl, blake3_bytes([1])) == -2 then 1 else 0;
+  if ok1 + ok2 + bad + bad_kv + bad_u8 + bad_g0 + bad_g1 == 7 then 808 else 0
+} test { () -> 808 }

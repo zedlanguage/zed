@@ -29,8 +29,6 @@ local rp_u32_rotr(x: int, r: int[0..=32]) -> int[0..=4294967295] {
   bitAnd(bitOr(shr(v, r), shl(v, 32 - r)), rp_u32_mask())
 }
 
-// --- 1. Official BLAKE3-256 (Single-Chunk + Multi-Chunk Merkle Tree) ---
-
 /// Returns the 8-word standard BLAKE3 initialization vector.
 local rp_b3_iv() -> Vec(int) = [
   1779033703,
@@ -184,16 +182,26 @@ rp_blake3_256(msg: Vec(int)) -> Vec(int) {
   }
 }
 
-/// Returns `true` iff 8-word digests [a] and [b] are identical.
-rp_digest_eq(a: Vec(int), b: Vec(int)) -> bool = if a.len != 8 || b.len != 8 { false } else {
-  loop i {
-    initial .ok = true;
-    while i < 8 && ok;
-    ok' = rp_get(a, i, -1) == rp_get(b, i, -2);
-  }.ok
-};
+/// Returns `true` iff every element in [v] is a valid unsigned byte (`0..=255`).
+local rp_all_u8(v: Vec(int)) -> bool = loop i {
+  initial .ok = true;
+  while i < v.len && ok;
+  ok' = rp_get(v, i, -1) is int[0..=255];
+}.ok;
 
-// --- 2. Case-Insensitive Exact `COMPILER_SYMBOL_DENYLIST` Scanner ---
+/// Constant-time 8-word `u32` digest equality check (never short-circuits on length-8 inputs).
+rp_digest_eq(a: Vec(int), b: Vec(int)) -> bool = if a.len != 8 || b.len != 8 { false } else {
+  st = loop i {
+    initial .diff = 0;
+    initial .bad = 0;
+    while i < 8;
+    wa = rp_get(a, i, -1);
+    wb = rp_get(b, i, -1);
+    diff' = bitOr(diff, bitXor(wa, wb));
+    bad' = bitOr(bad, if wa is int[0..=4294967295] && wb is int[0..=4294967295] then 0 else 1);
+  };
+  st.diff == 0 && st.bad == 0
+};
 
 /// Lowercases ASCII uppercase byte [b] (`A..=Z` -> `a..=z`).
 local rp_lower(b: int) -> int = if b is int[65..=90] then b + 32 else b;
@@ -236,7 +244,7 @@ local rp_is_denied_at(buf: Vec(int), pos: int, end_p: int) -> bool = match rp_lo
 /// Scans CSR-packed symbol table (`sym_off`, `sym_bytes`); returns checked symbol count or `-73` on leak
 /// (`-70` malformed).
 rp_check_symbols_clean(sym_off: Vec(int), sym_bytes: Vec(int)) -> int {
-  if sym_off.len == 0 { if sym_bytes.len == 0 then 0 else -70 } else {
+  if !rp_all_u8(sym_bytes) { -70 } else if sym_off.len == 0 { if sym_bytes.len == 0 then 0 else -70 } else {
     ns = sym_off.len - 1;
     if rp_get(sym_off, 0, -1) != 0 || rp_get(sym_off, ns, -1) != sym_bytes.len { -70 } else {
       st = loop s {
@@ -262,8 +270,6 @@ rp_check_symbols_clean(sym_off: Vec(int), sym_bytes: Vec(int)) -> int {
   }
 }
 
-// --- 3. Static Single-Binary Release Package & Container Verifier ---
-
 /// Validates ELF64 LE (`\x7fELF`) or Mach-O 64 magic in [hdr] and zero RPATH tags in [dyn_tags] (`-70` magic,
 /// `-72` rpath).
 rp_verify_container_header(hdr: Vec(int), dyn_tags: Vec(int)) -> int {
@@ -284,7 +290,7 @@ rp_verify_container_header(hdr: Vec(int), dyn_tags: Vec(int)) -> int {
         && rp_get(hdr, 1, 0) == 237
         && rp_get(hdr, 2, 0) == 250
         && rp_get(hdr, 3, 0) == 207);
-  if !is_elf64 && !is_macho64 { -70 } else {
+  if !rp_all_u8(hdr) || !is_elf64 && !is_macho64 { -70 } else {
     has_rpath = loop i {
       initial .bad = false;
       while i < dyn_tags.len && !bad;
@@ -338,6 +344,8 @@ rp_verify_release_pkg(
       ReleasePkgVerdict(status: -74, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)
     } else if !rp_digest_eq(artifact_dig, pin_dig) {
       ReleasePkgVerdict(status: -75, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)
+    } else if manifest_bytes.len == 0 || !rp_all_u8(manifest_bytes) {
+      ReleasePkgVerdict(status: -76, binary_size:, symbols_checked: d_ok + u_ok, digest_w0: 0)
     } else {
       actual_m = rp_blake3_256(manifest_bytes);
       st = if rp_digest_eq(actual_m, expected_manifest_dig) then 0 else -76;
@@ -350,8 +358,6 @@ rp_verify_release_pkg(
     }
   }
 }
-
-// --- 4. `O(1)` Zero-Allocation Manifest Digest & Symbol-Denylist Lookup (`ExpectZero`) ---
 
 /// Probes open-addressed manifest table (`tbl_keys`, `tbl_vals`) up to 8 linear steps (`-76` miss, `-70`
 /// overflow).
@@ -398,7 +404,7 @@ rp_o1_lookup_manifest_and_denylist(
     || deny_keys.len != mask + 1 { -70 } else {
     m_slot0 = bitAnd(bitXor(bitAnd(manifest_key, 268435455), 16777213) * 1000003 + 14695981, mask);
     m_val = rp_o1_probe_manifest(tbl_keys, tbl_vals, mask, m_slot0, manifest_key, 0);
-    if m_val <= 0 { m_val } else {
+    if m_val < 0 { m_val } else {
       d_slot0 = bitAnd(bitXor(bitAnd(sym_key, 268435455), 33554393) * 1000003 + 21990232, mask);
       d_chk = rp_o1_probe_deny(deny_keys, mask, d_slot0, sym_key, 0);
       if d_chk != 0 then d_chk else m_val
@@ -406,77 +412,52 @@ rp_o1_lookup_manifest_and_denylist(
   }
 }
 
-/// Verifies clean release package pass, compiler-symbol leak rejection (`-73`), and `>= 1 MB` rejection
-/// (`-71`); returns `3`.
-rp_self_check() -> int {
-  hdr = [127, 69, 76, 70, 2, 1, 1, 0];
-  dyn_ok: Vec(int) = [1, 5, 6];
-  sym_ok_b = [109, 97, 105, 110, 95, 101, 110, 116, 114, 121];
-  sym_ok_o = [0, 10];
-  sym_bad_b = [99, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116];
-  sym_bad_o = [0, 13];
+/// Invokes [rp_verify_release_pkg] with standard valid ELF64 fixture defaults for self-checks.
+local rp_check_fixture(sz: int, so: Vec(int), sb: Vec(int), m: Vec(int), mdig: Vec(int)) -> int {
   empty_v: Vec(int) = [];
+  rp_verify_release_pkg(
+    [127, 69, 76, 70, 2, 1, 1, 0],
+    [1, 5, 6],
+    0,
+    sz,
+    so,
+    sb,
+    [0],
+    empty_v,
+    0,
+    0,
+    0,
+    493,
+    8,
+    m,
+    mdig,
+    mdig,
+    mdig,
+  ).status
+}
+
+/// Verifies clean release package pass, compiler-symbol leak (`-73`), `>= 1 MB` (`-71`), and non-byte forgery
+/// rejections; returns `3`.
+rp_self_check() -> int {
+  sym_ok_b = [109, 97, 105, 110, 95, 101, 110, 116, 114, 121];
+  sym_bad_b = [99, 114, 97, 110, 101, 108, 105, 102, 116, 95, 106, 105, 116];
   manifest = [123, 34, 118, 34, 58, 49, 125];
   mdig = rp_blake3_256(manifest);
-  v_ok = rp_verify_release_pkg(
-    hdr,
-    dyn_ok,
-    0,
-    524288,
-    sym_ok_o,
-    sym_ok_b,
-    [0],
-    empty_v,
-    0,
-    0,
-    0,
-    493,
-    8,
-    manifest,
-    mdig,
-    mdig,
-    mdig,
-  );
-  v_leak = rp_verify_release_pkg(
-    hdr,
-    dyn_ok,
-    0,
-    524288,
-    sym_bad_o,
-    sym_bad_b,
-    [0],
-    empty_v,
-    0,
-    0,
-    0,
-    493,
-    8,
-    manifest,
-    mdig,
-    mdig,
-    mdig,
-  );
-  v_big = rp_verify_release_pkg(
-    hdr,
-    dyn_ok,
-    0,
-    1048576,
-    sym_ok_o,
-    sym_ok_b,
-    [0],
-    empty_v,
-    0,
-    0,
-    0,
-    493,
-    8,
-    manifest,
-    mdig,
-    mdig,
-    mdig,
-  );
-  if v_ok.status == 0 && v_leak.status == -73 && v_big.status == -71 then 3 else -1
-}
+  s_ok = rp_check_fixture(524288, [0, 10], sym_ok_b, manifest, mdig);
+  s_leak = rp_check_fixture(524288, [0, 13], sym_bad_b, manifest, mdig);
+  s_big = rp_check_fixture(1048576, [0, 10], sym_ok_b, manifest, mdig);
+  s_u8m = rp_check_fixture(524288, [0, 10], sym_ok_b, [379, 34, 118, 34, 58, 49, 125], mdig);
+  s_u8s = rp_check_symbols_clean([0, 9], [355, 114, 97, 110, 101, 108, 105, 102, 116]);
+  bad_d = rp_digest_eq([-1, 0, 0, 0, 0, 0, 0, 0], [-1, 0, 0, 0, 0, 0, 0, 0]);
+  o1_d = rp_o1_lookup_manifest_and_denylist([7, 7, 7, 7], [0, 0, 0, 0], [9, 9, 9, 9], 3, 7, 9);
+  if s_ok == 0
+    && s_leak == -73
+    && s_big == -71
+    && s_u8m == -76
+    && s_u8s == -70
+    && !bad_d
+    && o1_d == -73 then 3 else -1
+} test { () -> 3 }
 
 /// Entry point invoking [rp_self_check].
 main() -> int = rp_self_check();

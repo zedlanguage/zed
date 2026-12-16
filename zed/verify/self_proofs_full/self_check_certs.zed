@@ -143,7 +143,7 @@ local check_trace_tier3(t: TraceOrderInput) -> #ok | #err(SelfCertError) {
   }.nz;
   hp_bad = if dim < 0 { 0 } else if dim == 0 {
     if t.hp_deps.len == 0 && t.hp_normal.len == 0 then -1 else 0
-  } else if t.hp_normal.len != dim || !hp_nz || t.hp_deps.len mod dim != 0 { 0 } else {
+  } else if t.hp_normal.len != dim || !hp_nz || t.hp_deps.len == 0 || t.hp_deps.len mod dim != 0 { 0 } else {
     nvec = t.hp_deps.len div dim;
     loop v {
       initial .bad = -1;
@@ -419,7 +419,11 @@ local self_test_trace() -> int {
     #err(#traceRecViolation(0)) -> 1,
     _ -> 0,
   };
-  ok_to + bad_to + bad_neg_iso + bad_hp0 + bad_rec_iso
+  bad_hp_empty = match verify_trace_order_cert(base with { hp_deps = [] }) {
+    #err(#traceHyperplaneViolation(0)) -> 1,
+    _ -> 0,
+  };
+  ok_to + bad_to + bad_neg_iso + bad_hp0 + bad_rec_iso + bad_hp_empty
 }
 
 /// Self-test helper covering `@cryptosafe` non-interference, re-taint-after-wipe, and OOB rejections.
@@ -486,7 +490,7 @@ local self_test_crypto() -> int {
 
 /// Self-check verifying all 4 checker self-proof domains plus fail-closed tamper rejections.
 self_check_certs_self_test() -> int = if self_test_iv_and_rc() + self_test_trace() + self_test_crypto()
-  == 16 { 404 } else { 0 };
+  == 17 { 404 } else { 0 } test { () -> 404 }
 
 /// Entry point returning `404` when all 4 self-check certificate verifiers and negatives pass.
 main() -> int = self_check_certs_self_test();

@@ -242,13 +242,25 @@ local step_rc_vec(rc: [int], slot: int, next_val: int) -> [int] = if next_val >=
   && slot >= 0
   && slot < rc.len { rc.set(slot, next_val) else #outOfBounds -> [] } else { rc };
 
-/// Computes next RC value for one [RcOp] (`>= 0` updated count, `-10` unchanged reuse, `-1..-5` error codes).
-local eval_rc_next(op: RcOp, ns: int, cur: int) -> int = if op.slot < 0 || op.slot >= ns { -5 } else {
+local RC_REUSE_UNCHANGED = -10;
+
+local RC_ERR_OVERWRITE = -1;
+
+local RC_ERR_UAF = -2;
+
+local RC_ERR_DOUBLE_FREE = -3;
+
+local RC_ERR_ALIASED = -4;
+
+local RC_ERR_OOB = -5;
+
+/// Computes next RC value for one [RcOp] (`>= 0` updated count, `RC_REUSE_UNCHANGED`, or `RC_ERR_*`).
+local eval_rc_next(op: RcOp, ns: int, cur: int) -> int = if op.slot < 0 || op.slot >= ns { RC_ERR_OOB } else {
   match op.kind {
-    #rcAlloc -> if cur == 0 then 1 else -1,
-    #rcDup -> if cur >= 1 then cur + 1 else -2,
-    #rcDrop -> if cur >= 1 then cur - 1 else -3,
-    #rcReuse -> if cur == 1 then -10 else -4,
+    #rcAlloc -> if cur == 0 then 1 else RC_ERR_OVERWRITE,
+    #rcDup -> if cur >= 1 then cur + 1 else RC_ERR_UAF,
+    #rcDrop -> if cur >= 1 then cur - 1 else RC_ERR_DOUBLE_FREE,
+    #rcReuse -> if cur == 1 then RC_REUSE_UNCHANGED else RC_ERR_ALIASED,
   }
 };
 
@@ -286,14 +298,11 @@ verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
           allocs' = allocs + match op.kind { #rcAlloc -> 1, #rcDup -> 0, #rcDrop -> 0, #rcReuse -> 0 };
           dups' = dups + match op.kind { #rcDup -> 1, #rcAlloc -> 0, #rcDrop -> 0, #rcReuse -> 0 };
           drops' = drops + match op.kind { #rcDrop -> 1, #rcAlloc -> 0, #rcDup -> 0, #rcReuse -> 0 };
-        } else if next_val != -10 {
-          err' = match next_val {
-            -5 -> #err(#rcMalformed),
-            -1 -> #err(#rcLeakOrMismatch(op.slot)),
-            -2 -> #err(#rcUseAfterFree(i)),
-            -3 -> #err(#rcDoubleFree(i)),
-            _ -> #err(#rcAliasedReuse(i)),
-          };
+        } else if next_val != RC_REUSE_UNCHANGED {
+          err' = if next_val == RC_ERR_OOB { #err(#rcMalformed) } else if next_val == RC_ERR_OVERWRITE {
+            #err(#rcLeakOrMismatch(op.slot))
+          } else if next_val == RC_ERR_UAF { #err(#rcUseAfterFree(i)) } else if next_val
+            == RC_ERR_DOUBLE_FREE { #err(#rcDoubleFree(i)) } else { #err(#rcAliasedReuse(i)) };
         };
       };
       match sim.err {
@@ -414,4 +423,4 @@ main() -> int {
     #err(_) -> 0,
   };
   if ok_rc == 1 then 303 else 0
-}
+} test { () -> 303 }

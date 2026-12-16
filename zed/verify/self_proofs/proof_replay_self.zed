@@ -17,8 +17,61 @@ struct ProofWireHeader {
   bytes_consumed: int,
 }
 
+local PR_KIND_PROOF_ARTIFACT = 11;
+
+local PR_DIGEST_LEN = 32;
+
+local PR_MAX_ITEMS = 65536;
+
+local PR_MAX_DEPS = 4096;
+
+local PR_ERR_MALFORMED = -50;
+
+local PR_ERR_VERSION = -51;
+
+local PR_ERR_KIND = -52;
+
+local PR_ERR_KERNEL_VER = -53;
+
+local PR_ERR_WIT_ORDER = -54;
+
+local PR_ERR_WIT_DUP = -55;
+
+local PR_ERR_WIT_KIND = -56;
+
+local PR_ERR_DIGEST = -57;
+
+local PR_ERR_SUBJ_ORDER = -58;
+
+local PR_ERR_SUBJ_DUP = -59;
+
+local PR_ERR_CACHE_KEY = -60;
+
+local PR_ERR_MISSING_WIT = -61;
+
+local PR_ERR_ASSUMED = -62;
+
+local PR_ERR_PIN = -63;
+
+local PR_ERR_UNREF_WIT = -64;
+
+local PR_ERR_MISSING_SUBJ = -65;
+
+local PR_ERR_BODY = -66;
+
 /// Reads `v[idx]`, returning [def] on [#outOfBounds].
 local pr_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
+
+/// Returns `true` iff every element in `raw[start..<start + len]` is a valid unsigned byte (`0..=255`).
+local pr_bytes_ok(raw: Vec(int), start: int, len: int) -> bool = if start < 0
+  || len < 0
+  || start + len > raw.len { false } else {
+  loop k {
+    initial .ok = true;
+    while k < len && ok;
+    ok' = pr_get(raw, start + k, -1) is int[0..=255];
+  }.ok
+};
 
 /// Updates `v[idx]` to [val] with Perceus `RC=1` in-place reuse when [idx] is in range.
 local pr_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx >= 0 && idx < v.len {
@@ -81,35 +134,34 @@ local pr_bytes_eq32(raw: Vec(int), a: int, b: int) -> bool = loop k {
 local pr_skip_digest_list(raw: Vec(int), pos: int, max_items: int) -> int {
   cnt = pr_read_uvarint(raw, pos);
   if cnt.next_pos < 0 || cnt.val < 0 || cnt.val > max_items { -1 } else {
-    end_p = cnt.next_pos + cnt.val * 32;
-    if end_p > raw.len then -1 else end_p
+    span = cnt.val * PR_DIGEST_LEN;
+    if !pr_bytes_ok(raw, cnt.next_pos, span) then -1 else cnt.next_pos + span
   }
 }
 
 /// Validates [count] encoded subject entries starting at [start] in [raw] against [exp_kv].
 local pr_skip_subjects(raw: Vec(int), start: int, count: int, exp_kv: int) {
-  n = raw.len;
   lp = loop i {
     initial .p = start;
     initial .err = 0;
     while i < count && err == 0;
-    if p + 64 > n {
-      err' = -66;
-    } else if !pr_bytes_eq32(raw, p, p + 32) {
-      err' = -60;
+    if !pr_bytes_ok(raw, p, 64) {
+      err' = PR_ERR_BODY;
+    } else if !pr_bytes_eq32(raw, p, p + PR_DIGEST_LEN) {
+      err' = PR_ERR_CACHE_KEY;
     } else {
       skv = pr_read_uvarint(raw, p + 64);
       if skv.next_pos < 0 {
-        err' = -66;
+        err' = PR_ERR_BODY;
       } else if skv.val != exp_kv {
-        err' = -53;
+        err' = PR_ERR_KERNEL_VER;
       } else {
-        p1 = pr_skip_digest_list(raw, skv.next_pos, 4096);
-        p2 = if p1 < 0 then -1 else pr_skip_digest_list(raw, p1, 4096);
-        if p2 < 0 || p2 + 32 > n {
-          err' = -66;
+        p1 = pr_skip_digest_list(raw, skv.next_pos, PR_MAX_DEPS);
+        p2 = if p1 < 0 then -1 else pr_skip_digest_list(raw, p1, PR_MAX_DEPS);
+        if p2 < 0 || !pr_bytes_ok(raw, p2, PR_DIGEST_LEN) {
+          err' = PR_ERR_BODY;
         } else {
-          p' = p2 + 32;
+          p' = p2 + PR_DIGEST_LEN;
         };
       };
     };
@@ -120,21 +172,20 @@ local pr_skip_subjects(raw: Vec(int), start: int, count: int, exp_kv: int) {
 
 /// Validates [count] encoded witness entries starting at [start] in [raw].
 local pr_skip_witnesses(raw: Vec(int), start: int, count: int) {
-  n = raw.len;
   lp = loop i {
     initial .p = start;
     initial .err = 0;
     while i < count && err == 0;
-    if p + 33 > n {
-      err' = -66;
+    if !pr_bytes_ok(raw, p, PR_DIGEST_LEN + 1) {
+      err' = PR_ERR_BODY;
     } else {
-      ktag = pr_get(raw, p + 32, 0);
+      ktag = pr_get(raw, p + PR_DIGEST_LEN, 0);
       if !(ktag is int[1..=8]) {
-        err' = -56;
+        err' = PR_ERR_WIT_KIND;
       } else {
-        plen = pr_read_uvarint(raw, p + 33);
-        if plen.next_pos < 0 || plen.val < 0 || plen.next_pos + plen.val > n {
-          err' = -66;
+        plen = pr_read_uvarint(raw, p + PR_DIGEST_LEN + 1);
+        if plen.next_pos < 0 || !pr_bytes_ok(raw, plen.next_pos, plen.val) {
+          err' = PR_ERR_BODY;
         } else {
           p' = plen.next_pos + plen.val;
         };
@@ -145,6 +196,21 @@ local pr_skip_witnesses(raw: Vec(int), start: int, count: int) {
   .err = lp.err;
 }
 
+/// Constructs a [ProofWireHeader] error or final status record.
+local pr_wire_hdr(
+  status: int,
+  kernel_version: int,
+  subject_count: int,
+  witness_count: int,
+  bytes_consumed: int,
+) -> ProofWireHeader = ProofWireHeader(
+  status:,
+  kernel_version:,
+  subject_count:,
+  witness_count:,
+  bytes_consumed:,
+);
+
 /// Parses and structurally validates a binary `ZedProofArtifact` in [raw] (`ZEDVCERT`, ver `1`, kind `11`,
 /// exact EOF).
 ///
@@ -152,7 +218,7 @@ local pr_skip_witnesses(raw: Vec(int), start: int, count: int) {
 /// bad witness kind tag, `-60` non-canonical cache key, `-66` trailing bytes or malformed body.
 pr_decode_proof_wire(raw: Vec(int)) -> ProofWireHeader {
   n = raw.len;
-  if n < 13
+  bad_magic = n < 13
     || pr_get(raw, 0, 0) != 90
     || pr_get(raw, 1, 0) != 69
     || pr_get(raw, 2, 0) != 68
@@ -160,62 +226,25 @@ pr_decode_proof_wire(raw: Vec(int)) -> ProofWireHeader {
     || pr_get(raw, 4, 0) != 67
     || pr_get(raw, 5, 0) != 69
     || pr_get(raw, 6, 0) != 82
-    || pr_get(raw, 7, 0) != 84 {
-    ProofWireHeader(status: -50, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
-  } else if pr_get(raw, 8, 0) != 1 || pr_get(raw, 9, 0) != 0 {
-    ProofWireHeader(status: -51, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
-  } else if pr_get(raw, 10, 0) != 11 {
-    ProofWireHeader(status: -52, kernel_version: 0, subject_count: 0, witness_count: 0, bytes_consumed: 0)
-  } else {
+    || pr_get(raw, 7, 0) != 84;
+  if bad_magic { pr_wire_hdr(PR_ERR_MALFORMED, 0, 0, 0, 0) } else if pr_get(raw, 8, 0) != 1
+    || pr_get(raw, 9, 0) != 0 { pr_wire_hdr(PR_ERR_VERSION, 0, 0, 0, 0) } else if pr_get(raw, 10, 0)
+    != PR_KIND_PROOF_ARTIFACT { pr_wire_hdr(PR_ERR_KIND, 0, 0, 0, 0) } else {
     kv = pr_read_uvarint(raw, 11);
-    if kv.next_pos < 0 || kv.val != 1 {
-      ProofWireHeader(
-        status: -53,
-        kernel_version: kv.val,
-        subject_count: 0,
-        witness_count: 0,
-        bytes_consumed: 0,
-      )
-    } else {
+    if kv.next_pos < 0 || kv.val != 1 { pr_wire_hdr(PR_ERR_KERNEL_VER, kv.val, 0, 0, 0) } else {
       sc = pr_read_uvarint(raw, kv.next_pos);
-      if sc.next_pos < 0 || sc.val < 0 || sc.val > 65536 || sc.val * 99 > n - sc.next_pos {
-        ProofWireHeader(
-          status: -66,
-          kernel_version: kv.val,
-          subject_count: 0,
-          witness_count: 0,
-          bytes_consumed: 0,
-        )
+      if sc.next_pos < 0 || sc.val < 0 || sc.val > PR_MAX_ITEMS || sc.val * 99 > n - sc.next_pos {
+        pr_wire_hdr(PR_ERR_BODY, kv.val, 0, 0, 0)
       } else {
         sp = pr_skip_subjects(raw, sc.next_pos, sc.val, kv.val);
-        if sp.err != 0 {
-          ProofWireHeader(
-            status: sp.err,
-            kernel_version: kv.val,
-            subject_count: sc.val,
-            witness_count: 0,
-            bytes_consumed: sp.p,
-          )
-        } else {
+        if sp.err != 0 { pr_wire_hdr(sp.err, kv.val, sc.val, 0, sp.p) } else {
           wc = pr_read_uvarint(raw, sp.p);
-          if wc.next_pos < 0 || wc.val < 0 || wc.val > 65536 || wc.val * 34 > n - wc.next_pos {
-            ProofWireHeader(
-              status: -66,
-              kernel_version: kv.val,
-              subject_count: sc.val,
-              witness_count: 0,
-              bytes_consumed: sp.p,
-            )
+          if wc.next_pos < 0 || wc.val < 0 || wc.val > PR_MAX_ITEMS || wc.val * 34 > n - wc.next_pos {
+            pr_wire_hdr(PR_ERR_BODY, kv.val, sc.val, 0, sp.p)
           } else {
             wp = pr_skip_witnesses(raw, wc.next_pos, wc.val);
-            st = if wp.err != 0 then wp.err else if wp.p != n then -66 else 0;
-            ProofWireHeader(
-              status: st,
-              kernel_version: kv.val,
-              subject_count: sc.val,
-              witness_count: wc.val,
-              bytes_consumed: wp.p,
-            )
+            st = if wp.err != 0 then wp.err else if wp.p != n then PR_ERR_BODY else 0;
+            pr_wire_hdr(st, kv.val, sc.val, wc.val, wp.p)
           }
         }
       }
@@ -253,10 +282,14 @@ local pr_check_witnesses(
   wk = pr_get(wit_kind, i, 0);
   ord_e = if i > 0 {
     prev = pr_get(wit_id, i - 1, 0);
-    if wid == prev then -55 else if wid < prev then -54 else 0
+    if wid == prev then PR_ERR_WIT_DUP else if wid < prev then PR_ERR_WIT_ORDER else 0
   } else { 0 };
-  err' = if ord_e != 0 then ord_e else if !(wk is int[1..=8]) then -56 else if pr_get(wit_stored, i, 0)
-    != pr_get(wit_actual, i, 0) then -57 else 0;
+  err' = if ord_e != 0 then ord_e else if !(wk is int[1..=8]) then PR_ERR_WIT_KIND else if pr_get(
+    wit_stored,
+    i,
+    0,
+  )
+    != pr_get(wit_actual, i, 0) then PR_ERR_DIGEST else 0;
 }.err;
 
 /// Validates subject ordering, kernel version, canonical cache keys, witness references, grades, and
@@ -280,20 +313,20 @@ local pr_check_subjects(
     sid = pr_get(subj_id, i, 0);
     ord_e = if i > 0 {
       prev = pr_get(subj_id, i - 1, 0);
-      if sid == prev then -59 else if sid < prev then -58 else 0
+      if sid == prev then PR_ERR_SUBJ_DUP else if sid < prev then PR_ERR_SUBJ_ORDER else 0
     } else { 0 };
     if ord_e != 0 {
       err' = ord_e;
     } else if pr_get(subj_kver, i, -1) != exp_kver {
-      err' = -53;
+      err' = PR_ERR_KERNEL_VER;
     } else if pr_get(subj_oblig, i, -1) != sid {
-      err' = -60;
+      err' = PR_ERR_CACHE_KEY;
     } else {
       widx = pr_bsearch(wit_id, pr_get(subj_wit, i, -1));
       if widx < 0 {
-        err' = -61;
-      } else if pr_get(wit_grade, widx, 0) <= 0 {
-        err' = -62;
+        err' = PR_ERR_MISSING_WIT;
+      } else if !(pr_get(wit_grade, widx, 0) is int[1..=3]) {
+        err' = PR_ERR_ASSUMED;
       } else {
         refs' = pr_set(refs, widx, pr_get(refs, widx, 0) + 1);
       };
@@ -305,13 +338,13 @@ local pr_check_subjects(
       while w < nw && !bad;
       bad' = pr_get(s_chk.refs, w, 0) == 0;
     }.bad;
-    if has_unref { -64 } else {
+    if has_unref { PR_ERR_UNREF_WIT } else {
       has_miss = loop r {
         initial .miss = false;
         while r < exp_subjs.len && !miss;
         miss' = pr_bsearch(subj_id, pr_get(exp_subjs, r, -1)) < 0;
       }.miss;
-      if has_miss then -65 else ns
+      if has_miss then PR_ERR_MISSING_SUBJ else ns
     }
   }
 }
@@ -340,13 +373,15 @@ pr_verify_proof_bundle_replay(
 ) -> int {
   nw = wit_id.len;
   ns = subj_id.len;
-  if kernel_ver != exp_kver { -53 } else if artifact_dig != exp_pin_dig { -63 } else if wit_kind.len != nw
+  if exp_kver < 1 || kernel_ver != exp_kver { PR_ERR_KERNEL_VER } else if artifact_dig != exp_pin_dig {
+    PR_ERR_PIN
+  } else if wit_kind.len != nw
     || wit_stored.len != nw
     || wit_actual.len != nw
     || wit_grade.len != nw
     || subj_oblig.len != ns
     || subj_kver.len != ns
-    || subj_wit.len != ns { -50 } else {
+    || subj_wit.len != ns { PR_ERR_MALFORMED } else {
     w_err = pr_check_witnesses(wit_id, wit_kind, wit_stored, wit_actual);
     if w_err != 0 { w_err } else {
       pr_check_subjects(exp_kver, wit_id, wit_grade, subj_id, subj_oblig, subj_kver, subj_wit, exp_subjs)
@@ -391,8 +426,23 @@ pr_self_check() -> int {
     [10],
     [100],
   );
-  if hdr.status == 0 && ok == 2 && bad_smuggle == -64 then 2 else -1
-}
+  bad_w = loop i {
+    initial .b = [90, 69, 68, 86, 67, 69, 82, 84, 1, 0, 11, 1, 0, 1];
+    while i < 32;
+    b' = b.push(i);
+  }.b
+    .push(1)
+    .push(1)
+    .push(256);
+  bad_kver = pr_verify_proof_bundle_replay(0, 0, 7, 7, [1], [1], [5], [5], [2], [10], [10], [0], [1], [10]);
+  bad_grd = pr_verify_proof_bundle_replay(1, 1, 7, 7, [1], [1], [5], [5], [99], [10], [10], [1], [1], [10]);
+  if hdr.status == 0
+    && ok == 2
+    && bad_smuggle == PR_ERR_UNREF_WIT
+    && pr_decode_proof_wire(bad_w).status == PR_ERR_BODY
+    && bad_kver == PR_ERR_KERNEL_VER
+    && bad_grd == PR_ERR_ASSUMED then 2 else -1
+} test { () -> 2 }
 
 /// Entry point invoking [pr_self_check].
 main() -> int = pr_self_check();

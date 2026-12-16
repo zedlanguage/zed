@@ -479,8 +479,16 @@ crypto_digest_self_check() -> int {
   ok_b3 = get_i(b3_empty, 0) == 0xAF && get_i(b3_empty, 1) == 0x13 && get_i(b3_empty, 31) == 0x62;
   ok_sha0 = get_i(sha_empty, 0) == 0xE3 && get_i(sha_empty, 1) == 0xB0 && get_i(sha_empty, 31) == 0x55;
   ok_sha = get_i(sha_abc, 0) == 0xBA && get_i(sha_abc, 1) == 0x78 && get_i(sha_abc, 31) == 0xAD;
-  if ok_b3 && ok_sha0 && ok_sha && ct_bytes_eq(b3_empty, b3_empty) then 101 else 0
-}
+  dk_ok = !ct_bytes_eq(blake3_derive_key_bytes([65], [1, 2]), blake3_derive_key_bytes([66], [1, 2]));
+  u8_ok = all_valid_bytes([0, 255]) && !all_valid_bytes([-1]) && !all_valid_bytes([256]);
+  if ok_b3
+    && ok_sha0
+    && ok_sha
+    && ct_bytes_eq(b3_empty, b3_empty)
+    && !ct_bytes_eq(b3_empty, sha_empty)
+    && dk_ok
+    && u8_ok then 101 else 0
+} test { () -> 101 }
 
 /// Entry point returning `101` when all cryptographic digest vectors match bit-for-bit.
 main() -> int = crypto_digest_self_check();

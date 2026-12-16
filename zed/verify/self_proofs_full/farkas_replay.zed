@@ -475,9 +475,24 @@ farkas_replay_self_check() -> int {
   bad_om = verify_farkas_cert(p_om, [#premise(0), #premise(1), #omegaElim(1, 0, 0)]);
   bad_st = match bad_dag { #err(#stepRefOutOfRange(0, 0)) -> true, _ -> false }
     && match bad_om { #err(#omegaSignMismatch(2)) -> true, _ -> false };
+  c_neg = CombineSpec(w1: 1, r1: 0, w2: 1, r2: 0, divisor: -1);
+  r_nd = verify_farkas_cert(p_om, [#premise(0), #combine(c_neg)]);
+  r_pm = verify_farkas_cert(p_om, [#premise(0), #presburgerMod(0, 1)]);
+  r_mg = verify_farkas_cert(p_om, [#negatedGoal]);
+  bad_nd = match (r_nd, r_pm, r_mg) {
+    (#err(#nonPositiveDivisor(1)), #err(#nonPositiveDivisor(1)), #err(#missingGoal(0))) -> true,
+    _ -> false,
+  };
   ok_ch = replay_direct_status(build_farkas_chain_problem(16), build_farkas_chain_mults(16)) == 1;
-  if flat_ok && ok_om && ok_rat && bad_dir && bad_st && ok_ch && int_lcm_pos(-2, 4) == 0 then 707 else 0
-}
+  if flat_ok
+    && ok_om
+    && ok_rat
+    && bad_dir
+    && bad_st
+    && bad_nd
+    && ok_ch
+    && int_lcm_pos(-2, 4) == 0 then 707 else 0
+} test { () -> 707 }
 
 /// Entry point returning `707` when all positive and fail-closed replay checks pass.
 main() -> int = farkas_replay_self_check();
