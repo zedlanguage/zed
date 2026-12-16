@@ -227,7 +227,7 @@ lev_get(v: [int], i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
 
 /// Bounds-checked integer vector update returning [v] unchanged when [i] is out of range.
 lev_set(v: [int], i: int, val: int) -> [int] = if i < 0 || i >= v.len { v } else {
-  v.set(i, val) else #outOfBounds -> v
+  v.set(i, val) else #outOfBounds -> []
 };
 
 local lev_mix(h: int, x: int) -> int {

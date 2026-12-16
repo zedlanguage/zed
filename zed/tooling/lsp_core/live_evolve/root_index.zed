@@ -66,7 +66,9 @@ struct MigratePlanResult {
 
 ler_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-ler_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+ler_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> []
+};
 
 ler_dims_ok_5(d: int, a0: int, a1: int, a2: int, a3: int, a4: int) -> bool = a0 == d
   && a1 == d

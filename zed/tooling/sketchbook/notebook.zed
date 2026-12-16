@@ -69,7 +69,9 @@ struct NbZnbCheck { ok: bool, err: int, schema_ver: int, cell_count: int }
 
 nb_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-nb_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+nb_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> []
+};
 
 local nb_fill_cap(lim: int[0..=1048576], v: int) -> [int] = loop i {
   initial .out: [int] = [];

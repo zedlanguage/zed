@@ -209,8 +209,9 @@ verdict_cache_store(
     },
     ids -> {
       existing = bucket_find_exact(c.entries, ids, key);
-      if existing >= 0 {
-        next_entries = c.entries.set(existing, new_ent) else #outOfBounds -> c.entries;
+      if existing >= 0 && existing < c.entries.len {
+        empty_ents: [VerdictEntry] = [];
+        next_entries = c.entries.set(existing, new_ent) else #outOfBounds -> empty_ents;
         (c with { entries = next_entries }, true)
       } else {
         eid = c.entries.len;
@@ -274,8 +275,8 @@ local vc_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) ->
     cur = ks[slot] else #outOfBounds -> 0;
     place = cur == 0 || cur == key;
     if place {
-      ks' = ks.set(slot, key) else #outOfBounds -> ks;
-      vs' = vs.set(slot, val) else #outOfBounds -> vs;
+      ks' = if slot >= 0 && slot < ks.len { ks.set(slot, key) else #outOfBounds -> [] } else { ks };
+      vs' = if slot >= 0 && slot < vs.len { vs.set(slot, val) else #outOfBounds -> [] } else { vs };
     };
     slot' = bitAnd(slot + 1, mask);
     steps' = steps + 1;

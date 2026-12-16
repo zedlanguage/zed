@@ -180,15 +180,21 @@ rf_slot_set(s: FutamuraSession, slot_id: int, val: FutamuraSlot) -> Vec(Vec(Futa
   ci = slot_id div 32;
   empty_c: Vec(FutamuraSlot) = [];
   ch = s.slot_chunks[ci] else #outOfBounds -> empty_c;
-  ch1 = ch.set(slot_id mod 32, val) else #outOfBounds -> ch;
-  s.slot_chunks.set(ci, ch1) else #outOfBounds -> s.slot_chunks
+  si = slot_id mod 32;
+  ch1 = if si >= 0 && si < ch.len { ch.set(si, val) else #outOfBounds -> empty_c } else { ch };
+  empty_cs: Vec(Vec(FutamuraSlot)) = [];
+  if ci >= 0 && ci < s.slot_chunks.len { s.slot_chunks.set(ci, ch1) else #outOfBounds -> empty_cs } else {
+    s.slot_chunks
+  }
 }
 
 rf_get_i(v: Vec(int), i: int, fb: int) -> int = if i < 0 || i >= v.len { fb } else {
   v[i] else #outOfBounds -> fb
 };
 
-local rf_set_i(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
+local rf_set_i(v: Vec(int), i: int, val: int) -> Vec(int) = if i < 0 || i >= v.len { v } else {
+  v.set(i, val) else #outOfBounds -> []
+};
 
 rf_drain_retired(s: FutamuraSession, extra_retire: int) -> FutamuraSession {
   tot = s.retired_code_pages + extra_retire;

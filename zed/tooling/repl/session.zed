@@ -90,7 +90,9 @@ struct RsessCommitResult {
 
 rs_get(v: Vec(int), i: int, def: int) -> int = v[i] else #outOfBounds -> def;
 
-rs_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
+rs_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i < 0 || i >= v.len { v } else {
+  v.set(i, val) else #outOfBounds -> []
+};
 
 rs_pop(v: Vec(int)) -> RsPop = match v.pop() {
   (r, x) -> RsPop(rest: r, item: x),

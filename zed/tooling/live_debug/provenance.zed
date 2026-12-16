@@ -90,7 +90,7 @@ prov_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt }
 };
 
 prov_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 local prov_fill(n: int, v: int) -> [int] = loop {

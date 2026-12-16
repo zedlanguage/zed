@@ -396,8 +396,11 @@ shrink_list_by(xs: [int], fails: [int] -> bool) -> ShrinkListResult = if !fails(
     initial .steps = p2c[1];
     while i < cur.len;
     v = ts_get_i(cur, i, 0);
-    s = shrink_int_by(v, nv -> fails(cur.set(i, nv) else #outOfBounds -> cur));
-    cur' = cur.set(i, s.minimal) else #outOfBounds -> cur;
+    s = shrink_int_by(
+      v,
+      nv -> fails(if i >= 0 && i < cur.len { cur.set(i, nv) else #outOfBounds -> [] } else { cur }),
+    );
+    cur' = if i >= 0 && i < cur.len { cur.set(i, s.minimal) else #outOfBounds -> [] } else { cur };
     steps' = steps + s.steps;
     i' = i + 1;
   };

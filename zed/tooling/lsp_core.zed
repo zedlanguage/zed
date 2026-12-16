@@ -68,7 +68,7 @@ lsp_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } 
 };
 
 lsp_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 lsp_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } else {
@@ -76,19 +76,23 @@ lsp_byte(bs: Bytes, i: int) -> int[-1..=255] = if i < 0 || i >= bs.len { -1 } el
 };
 
 // --- 1. Strict JSON-RPC 2.0 Content-Length Frame Validator ---
+local LSP_CL = { #len -> 15, #min -> 20, #off -> 16, #sp -> 32, #z -> 48, #cr -> 13, #lf -> 10 };
+
 local lsp_is_cl_header_at(bs: Bytes, pos: int) -> bool {
   hdr = "content-length:";
   pos >= 0
-    && pos + 15 <= bs.len
+    && pos + LSP_CL[#len] <= bs.len
     && loop i {
       initial .ok = true;
-      while ok && i < 15;
+      while ok && i < LSP_CL[#len];
       b = lsp_byte(bs, pos + i);
-      ok' = (if b is int[65..=90] then b + 32 else b) == (hdr.byte_at(i) else #outOfBounds -> -2);
+      ok' = (if b is int[65..=90] then b + LSP_CL[#sp] else b) == (hdr.byte_at(i) else #outOfBounds -> -2);
     }.ok
 }
 
-lsp_has_cl_prefix(bs: Bytes) -> bool = bs.len >= 20 && lsp_is_cl_header_at(bs, 0) && lsp_byte(bs, 15) == 32;
+lsp_has_cl_prefix(bs: Bytes) -> bool = bs.len >= LSP_CL[#min]
+  && lsp_is_cl_header_at(bs, 0)
+  && lsp_byte(bs, LSP_CL[#len]) == LSP_CL[#sp];
 
 struct LspDigits { ok: bool, val: int, pos: int }
 
@@ -98,8 +102,8 @@ lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits {
     while pos < bs.len && !stop && !overflow;
     b = lsp_byte(bs, pos);
     is_d = b is int[48..=57];
-    nv = if is_d then acc * 10 + (b - 48) else acc;
-    ov = is_d && (nv > lsp_max_frame_bytes() || seen >= 16);
+    nv = if is_d then acc * 10 + (b - LSP_CL[#z]) else acc;
+    ov = is_d && (nv > lsp_max_frame_bytes() || seen >= LSP_CL[#off]);
     overflow' = ov;
     stop' = !is_d;
     if is_d && !ov {
@@ -118,14 +122,16 @@ lsp_scan_cl_digits(bs: Bytes, pos0: int, acc0: int, seen0: int) -> LspDigits {
 /// Validates `Content-Length: N\r\n[Header: val\r\n]*\r\n` framing and exact payload length (`<= 16 MiB`).
 lsp_parse_frame_header(bs: Bytes) -> LspFrameCheck {
   bad0 = LspFrameCheck(ok: false, err: jsonrpc_parse_error(), declared_len: 0, body_start: 0);
-  d = if lsp_has_cl_prefix(bs) then lsp_scan_cl_digits(bs, 16, 0, 0) else LspDigits(
+  d = if lsp_has_cl_prefix(bs) then lsp_scan_cl_digits(bs, LSP_CL[#off], 0, 0) else LspDigits(
     ok: false,
     val: 0,
     pos: 0,
   );
-  if !d.ok || d.val <= 0 || d.pos + 2 > bs.len || lsp_byte(bs, d.pos) != 13 || lsp_byte(bs, d.pos + 1) != 10 {
-    bad0
-  } else {
+  if !d.ok
+    || d.val <= 0
+    || d.pos + 2 > bs.len
+    || lsp_byte(bs, d.pos) != LSP_CL[#cr]
+    || lsp_byte(bs, d.pos + 1) != LSP_CL[#lf] { bad0 } else {
     lp = loop {
       initial .p, .done, .bad = (d.pos + 2, false, false);
       while !done && !bad;

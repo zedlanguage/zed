@@ -64,16 +64,60 @@ rpc_get_i(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt 
   xs[i] else #outOfBounds -> dflt
 };
 
+// Unboxed hot-path scalar constants for RPC digest mixing and RFC-8259 UTF-8 escaping.
+local RPC_HASH_MUL = 1315423911;
+
+local RPC_HASH_ADD = 2654435761;
+
+local RPC_HASH_SALT = 1000003;
+
+local RPC_HASH_PRIME = 1000000007;
+
+local RPC_ASCII_ZERO = 48;
+
+local RPC_HEX_A_OFF = 87;
+
+local RPC_BMP_MAX = 65535;
+
+local RPC_SUPP_BASE = 65536;
+
+local RPC_HI_SURR = 55296;
+
+local RPC_LO_SURR = 56320;
+
+local RPC_SURR_MOD = 1024;
+
+local RPC_REPL_CP = 65533;
+
+local RPC_ASCII_LIM = 128;
+
+local RPC_LEAD2 = 192;
+
+local RPC_LEAD3 = 224;
+
+local RPC_LEAD4 = 240;
+
+local RPC_CONT = 128;
+
+local RPC_SH2 = 64;
+
+local RPC_SH3 = 4096;
+
+local RPC_SH4 = 262144;
+
+local RPC_MIN3 = 2048;
+
+/// Deterministic 31-bit mixing hash combining two integers for repair digest checks.
 rpc_mix(a: int, b: int) -> int {
-  m = bitXor(a * 1315423911 + 2654435761, b + 1000003);
-  abs(bitXor(m, shr(abs(m), 13))) mod 1000000007
+  m = bitXor(a * RPC_HASH_MUL + RPC_HASH_ADD, b + RPC_HASH_SALT);
+  abs(bitXor(m, shr(abs(m), 13))) mod RPC_HASH_PRIME
 }
 
 // --- 1. Pure-Zed RFC-8259 JSON String & Number Formatting ---
-rpc_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(48 + d) else "9";
+rpc_digit(d: int) -> Utf8String = if d is int[0..=9] then from_codepoint(RPC_ASCII_ZERO + d) else "9";
 
 rpc_hex_nibble(n: int) -> Utf8String = if n is int[0..=15] then from_codepoint(
-  if n < 10 then 48 + n else 87 + n,
+  if n < 10 then RPC_ASCII_ZERO + n else RPC_HEX_A_OFF + n,
 ) else "f";
 
 rpc_nat_str(n: int, acc: Utf8String) -> Utf8String = if n < 10 then rpc_digit(n) ++ acc else rpc_nat_str(
@@ -101,40 +145,40 @@ rpc_ascii_byte(b: int) -> Utf8String = if b is int[32..=33, 35..=91, 93..=126] t
 ) else "?";
 
 local rpc_hex4(v: int) -> Utf8String = "\\u"
-  ++ rpc_hex_nibble(v div 4096 mod 16)
+  ++ rpc_hex_nibble(v div RPC_SH3 mod 16)
   ++ rpc_hex_nibble(v div 256 mod 16)
   ++ rpc_hex_nibble(v div 16 mod 16)
   ++ rpc_hex_nibble(v mod 16);
 
-local rpc_escape_cp(cp: int) -> Utf8String = if cp <= 65535 { rpc_hex4(cp) } else {
-  u = cp - 65536;
-  rpc_hex4(55296 + u div 1024) ++ rpc_hex4(56320 + u mod 1024)
+local rpc_escape_cp(cp: int) -> Utf8String = if cp <= RPC_BMP_MAX { rpc_hex4(cp) } else {
+  u = cp - RPC_SUPP_BASE;
+  rpc_hex4(RPC_HI_SURR + u div RPC_SURR_MOD) ++ rpc_hex4(RPC_LO_SURR + u mod RPC_SURR_MOD)
 };
 
 local rpc_utf8_at(bs: Bytes, i: int) -> (int, int) {
   n = bs.len;
   b0 = bs.get(i) else #outOfBounds -> 0;
-  if b0 < 128 { (b0, 1) } else if b0 is int[194..=223] && i + 1 < n {
+  if b0 < RPC_ASCII_LIM { (b0, 1) } else if b0 is int[194..=223] && i + 1 < n {
     b1 = bs.get(i + 1) else #outOfBounds -> 0;
-    if b1 is int[128..=191] then ((b0 - 192) * 64 + (b1 - 128), 2) else (65533, 1)
+    if b1 is int[128..=191] then ((b0 - RPC_LEAD2) * RPC_SH2 + (b1 - RPC_CONT), 2) else (RPC_REPL_CP, 1)
   } else if b0 is int[224..=239] && i + 2 < n {
     b1 = bs.get(i + 1) else #outOfBounds -> 0;
     b2 = bs.get(i + 2) else #outOfBounds -> 0;
-    cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128);
-    if b1 is int[128..=191] && b2 is int[128..=191] && cp >= 2048 && !(cp is int[55296..=57343]) then (
+    cp = (b0 - RPC_LEAD3) * RPC_SH3 + (b1 - RPC_CONT) * RPC_SH2 + (b2 - RPC_CONT);
+    if b1 is int[128..=191] && b2 is int[128..=191] && cp >= RPC_MIN3 && !(cp is int[55296..=57343]) then (
       cp,
       3,
-    ) else (65533, 1)
+    ) else (RPC_REPL_CP, 1)
   } else if b0 is int[240..=244] && i + 3 < n {
     b1 = bs.get(i + 1) else #outOfBounds -> 0;
     b2 = bs.get(i + 2) else #outOfBounds -> 0;
     b3 = bs.get(i + 3) else #outOfBounds -> 0;
-    cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+    cp = (b0 - RPC_LEAD4) * RPC_SH4 + (b1 - RPC_CONT) * RPC_SH3 + (b2 - RPC_CONT) * RPC_SH2 + (b3 - RPC_CONT);
     if b1 is int[128..=191]
       && b2 is int[128..=191]
       && b3 is int[128..=191]
-      && cp is int[65536..=1114111] then (cp, 4) else (65533, 1)
-  } else { (65533, 1) }
+      && cp is int[65536..=1114111] then (cp, 4) else (RPC_REPL_CP, 1)
+  } else { (RPC_REPL_CP, 1) }
 }
 
 /// RFC-8259 UTF-8 JSON string escaper: preserves printable ASCII and escapes controls, quotes, backslashes,

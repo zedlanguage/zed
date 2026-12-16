@@ -57,10 +57,18 @@ local cd_pow2(n: int) -> int = loop i {
   p' = p * 2;
 }.p;
 
+local CD_LIMITS = {
+  #ratio_floor -> 16384,
+  #i64_max -> 9223372036854775807,
+  #crc32_poly -> 3988292384,
+  #u32_max -> 4294967295,
+};
+
 local cd_check_out(in_len: int, out_len: int, max_out: int, max_ratio: int) -> int = if out_len < 0
-  || out_len > max_out { arc_cd_err_output_limit() } else if max_ratio > 0 && out_len > 16384 {
+  || out_len > max_out { arc_cd_err_output_limit() } else if max_ratio > 0
+  && out_len > CD_LIMITS[#ratio_floor] {
   denom = if in_len > 0 { in_len } else { 1 };
-  cap_d = 9223372036854775807 div max_ratio;
+  cap_d = CD_LIMITS[#i64_max] div max_ratio;
   if denom <= cap_d && out_len > denom * max_ratio { arc_cd_err_ratio() } else { 0 }
 } else { 0 };
 
@@ -74,17 +82,17 @@ arc_cd_crc32_ieee(data: Vec(int)) -> int {
     c = loop j {
       while j < 8;
       initial .v = i;
-      v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+      v' = if bitAnd(v, 1) != 0 { bitXor(CD_LIMITS[#crc32_poly], v div 2) } else { v div 2 };
     }.v;
     t' = t.push(c);
   }.t;
   raw = loop i {
     while i < data.len;
-    initial .crc = 4294967295;
+    initial .crc = CD_LIMITS[#u32_max];
     idx = bitAnd(bitXor(crc, cd_get(data, i, 0)), 255);
     crc' = bitXor(cd_get(tbl, idx, 0), crc div 256);
   }.crc;
-  bitXor(raw, 4294967295)
+  bitXor(raw, CD_LIMITS[#u32_max])
 }
 
 // --- 2. RFC 1951 DEFLATE BitReader & Canonical Huffman (with Kraft Check) ---

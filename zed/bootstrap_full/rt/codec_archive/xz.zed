@@ -67,6 +67,8 @@ local xz_pow128(k: int) -> int = loop i {
   p' = p * 128;
 }.p;
 
+local XZ_CRC = { #p32 -> 3988292384, #p64l -> 3615952706, #p64h -> 3379320725, #u32 -> 4294967295 };
+
 local xz_crc32(data: Vec(int)) -> int {
   tbl = loop i {
     while i < 256;
@@ -74,17 +76,17 @@ local xz_crc32(data: Vec(int)) -> int {
     c = loop j {
       while j < 8;
       initial .v = i;
-      v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+      v' = if bitAnd(v, 1) != 0 { bitXor(XZ_CRC[#p32], v div 2) } else { v div 2 };
     }.v;
     t' = t.push(c);
   }.t;
   raw = loop i {
     while i < data.len;
-    initial .crc = 4294967295;
+    initial .crc = XZ_CRC[#u32];
     idx = bitAnd(bitXor(crc, xz_get(data, i, 0)), 255);
     crc' = bitXor(xz_get(tbl, idx, 0), crc div 256);
   }.crc;
-  bitXor(raw, 4294967295)
+  bitXor(raw, XZ_CRC[#u32])
 }
 
 local xz_crc64(data: Vec(int)) -> ArcXzCrc64 {
@@ -99,15 +101,15 @@ local xz_crc64(data: Vec(int)) -> ArcXzCrc64 {
       odd = bitAnd(lo, 1) != 0;
       nlo = lo div 2 + bitAnd(hi, 1) * 2147483648;
       nhi = hi div 2;
-      lo' = if odd { bitXor(nlo, 3615952706) } else { nlo };
-      hi' = if odd { bitXor(nhi, 3379320725) } else { nhi };
+      lo' = if odd { bitXor(nlo, XZ_CRC[#p64l]) } else { nlo };
+      hi' = if odd { bitXor(nhi, XZ_CRC[#p64h]) } else { nhi };
     };
     tlo' = tlo.push(c.lo);
     thi' = thi.push(c.hi);
   };
   fin = loop i {
     while i < data.len;
-    initial .lo = 4294967295;
+    initial .lo = XZ_CRC[#u32];
     initial .hi = 4294967295;
     idx = bitAnd(bitXor(lo, xz_get(data, i, 0)), 255);
     slo = lo div 256 + bitAnd(hi, 255) * 16777216;

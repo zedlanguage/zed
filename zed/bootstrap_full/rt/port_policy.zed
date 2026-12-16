@@ -99,8 +99,10 @@ struct PpRing { slots: [int], head: int, len: int, policy: int, dropped: int, bl
 /// - [ring]: Updated [PpRing].
 struct PpRingPushOut { code: int, evicted: int, ring: PpRing }
 
+/// Saturating subtraction returning `max(a - b, 0)`.
 local pp_sat_sub(a: int, b: int) -> int = if a > b then a - b else 0;
 
+/// Bounds-checked integer vector update preserving Perceus `RC=1` in-place mutation.
 local pp_set_i(xs: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < xs.len then (xs.set(idx, v)
   else #outOfBounds -> []) else xs;
 

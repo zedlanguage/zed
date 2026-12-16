@@ -408,8 +408,8 @@ local md_insert_slot(keys: [int], vals: [int], mask: int, key: int, val: int) ->
     initial done = false;
     while !done && steps < 32;
     p = md_get_int(ks, slot, 0) == 0 || md_get_int(ks, slot, 0) == key;
-    ks' = if p { ks.set(slot, key) else #outOfBounds -> ks } else { ks };
-    vs' = if p { vs.set(slot, val) else #outOfBounds -> vs } else { vs };
+    ks' = if p && slot >= 0 && slot < ks.len { ks.set(slot, key) else #outOfBounds -> [] } else { ks };
+    vs' = if p && slot >= 0 && slot < vs.len { vs.set(slot, val) else #outOfBounds -> [] } else { vs };
     done' = p;
     slot' = bitAnd(slot + 1, mask);
   };

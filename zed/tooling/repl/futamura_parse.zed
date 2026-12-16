@@ -70,7 +70,9 @@ fp_byte(src: Bytes, pos: int) -> int[-1..=255] = src.get(pos) else #outOfBounds 
 
 fp_get(v: Vec(int), i: int, fb: int) -> int = v[i] else #outOfBounds -> fb;
 
-local fp_set(v: Vec(int), i: int, val: int) -> Vec(int) = v.set(i, val) else #outOfBounds -> v;
+local fp_set(v: Vec(int), i: int, val: int) -> Vec(int) = if i < 0 || i >= v.len { v } else {
+  v.set(i, val) else #outOfBounds -> []
+};
 
 local fp_bump(u: Vec(int), idx: int) -> Vec(int) = if idx < 0 then u else fp_set(
   u,

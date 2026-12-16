@@ -39,7 +39,7 @@ ldoc_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt }
 };
 
 ldoc_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 ldoc_mix(a: int, b: int) -> int {

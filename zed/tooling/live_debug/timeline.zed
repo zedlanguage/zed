@@ -64,7 +64,7 @@ tl_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } e
 };
 
 tl_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 local tl_ev(tag: int, path: [int], has_p: bool, pay: [int], w: int, m: int) -> TlPortEvent = TlPortEvent(

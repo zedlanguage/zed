@@ -78,7 +78,9 @@ local re_mod_p() -> int[1..] = 1000003;
 
 re_get(xs: [int], i: int, dflt: int) -> int = xs[i] else #outOfBounds -> dflt;
 
-re_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+re_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
+  xs.set(i, v) else #outOfBounds -> []
+};
 
 local re_fill(n: int, v: int) -> [int] = for i in 0..<n { v };
 

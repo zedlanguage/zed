@@ -86,7 +86,7 @@ local sq_vget(xs: Vec(int), i: int, dflt: int) -> int = if i < 0 || i >= xs.len 
 };
 
 local sq_vset(xs: Vec(int), i: int, v: int) -> Vec(int) = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 local sq_vfill(n: int, v: int) -> Vec(int) = loop i {

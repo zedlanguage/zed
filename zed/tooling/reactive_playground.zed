@@ -35,7 +35,9 @@ local struct PgIn { o: [int], a: [int], b: [int], v: [int], f: [int], c: [int], 
 
 local pg_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
 
-local pg_set(v: Vec(int), idx: int, val: int) -> Vec(int) = v.set(idx, val) else #outOfBounds -> v;
+local pg_set(v: Vec(int), idx: int, val: int) -> Vec(int) = if idx < 0 || idx >= v.len { v } else {
+  v.set(idx, val) else #outOfBounds -> []
+};
 
 local pg_persist(v: Vec(int)) -> Vec(int) = if v.len < 16 { v } else {
   p = pg_set(v, 0, pg_get(v, 0, 0));

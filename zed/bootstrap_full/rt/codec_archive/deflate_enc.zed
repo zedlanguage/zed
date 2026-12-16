@@ -12,6 +12,8 @@ local de_pow2(n: int) -> int = loop i {
   p' = p * 2;
 }.p;
 
+local DE_CRC32 = { #poly -> 3988292384, #u32_max -> 4294967295 };
+
 local de_crc32(data: Vec(int)) -> int {
   tbl = loop i {
     while i < 256;
@@ -19,17 +21,17 @@ local de_crc32(data: Vec(int)) -> int {
     c = loop j {
       while j < 8;
       initial .v = i;
-      v' = if bitAnd(v, 1) != 0 { bitXor(3988292384, v div 2) } else { v div 2 };
+      v' = if bitAnd(v, 1) != 0 { bitXor(DE_CRC32[#poly], v div 2) } else { v div 2 };
     }.v;
     t' = t.push(c);
   }.t;
   raw = loop i {
     while i < data.len;
-    initial .crc = 4294967295;
+    initial .crc = DE_CRC32[#u32_max];
     idx = bitAnd(bitXor(crc, de_get(data, i, 0)), 255);
     crc' = bitXor(de_get(tbl, idx, 0), crc div 256);
   }.crc;
-  bitXor(raw, 4294967295)
+  bitXor(raw, DE_CRC32[#u32_max])
 }
 
 local de_bw_write(bw: ArcCdBw, val: int, n: int) -> ArcCdBw {

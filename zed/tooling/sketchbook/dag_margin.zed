@@ -78,7 +78,7 @@ dagm_get_i(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt
 };
 
 dagm_set_i(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 dagm_get_b(xs: [bool], i: int, dflt: bool) -> bool = if i < 0 || i >= xs.len { dflt } else {
@@ -86,7 +86,7 @@ dagm_get_b(xs: [bool], i: int, dflt: bool) -> bool = if i < 0 || i >= xs.len { d
 };
 
 dagm_set_b(xs: [bool], i: int, v: bool) -> [bool] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 local dagm_fill_i_cap(lim: int[0..=1048576], v: int) -> [int] = loop i {

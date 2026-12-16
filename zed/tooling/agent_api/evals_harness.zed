@@ -105,7 +105,7 @@ evals_seen_get(xs: [int], i: int) -> int = if i < 0 || i >= xs.len { 0 } else {
 };
 
 evals_seen_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 /// Returns a fail-closed [EvalScorecard] for error code [err] and [total_tasks].

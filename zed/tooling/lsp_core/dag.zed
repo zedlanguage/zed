@@ -73,7 +73,7 @@ dag_get(xs: [int], i: int, dflt: int) -> int = if i < 0 || i >= xs.len { dflt } 
 };
 
 dag_set(xs: [int], i: int, v: int) -> [int] = if i < 0 || i >= xs.len { xs } else {
-  xs.set(i, v) else #outOfBounds -> xs
+  xs.set(i, v) else #outOfBounds -> []
 };
 
 local dag_make_persistent(xs: [int]) -> [int] = if xs.len < 16 { xs } else {
