@@ -206,7 +206,7 @@ fn heap_non_ptr_refcount_shared_budget_oom_and_memo_cross_heap() {
     let k2 = FactAddr::from_bytes([2u8; 32]);
     assert!(arena.insert(k1, pa, k1, 1).is_ok());
     let err = arena.insert(k2, pb, k2, 1);
-    assert!(matches!(err, Err((_, MemoError::HeapMismatch { .. }))));
+    assert!(matches!(err, Err((_, MemoError::HeapMismatch))));
     if let Err((pb_ret, _)) = err {
         pb_ret.release(&mut heap_b).expect("release pb");
     }

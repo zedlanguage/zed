@@ -258,6 +258,18 @@ pub unsafe extern "C" fn zed_rt_wavefront_grid_2d_run(
     }
 }
 
+fn stencil_sum_div_clamp(weights: [i64; 3], vals: [i64; 3], divisor: i64) -> i64 {
+    let mut terms = [
+        i128::from(weights[0]) * i128::from(vals[0]),
+        i128::from(weights[1]) * i128::from(vals[1]),
+        i128::from(weights[2]) * i128::from(vals[2]),
+    ];
+    terms.sort_unstable();
+    let sum = terms[0].saturating_add(terms[2]).saturating_add(terms[1]);
+    sum.div_euclid(i128::from(divisor))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 fn run_stencil_1d_steps(
     ring: &mut StencilRing1D,
     heap: &mut RtHeap,
@@ -281,13 +293,7 @@ fn run_stencil_1d_steps(
                 let l = row.get(i - 1).and_then(|x| x.as_int()).unwrap_or(0);
                 let c = row.get(i).and_then(|x| x.as_int()).unwrap_or(0);
                 let r = row.get(i + 1).and_then(|x| x.as_int()).unwrap_or(0);
-                let sum = i128::from(wl) * i128::from(l)
-                    + i128::from(wc) * i128::from(c)
-                    + i128::from(wr) * i128::from(r);
-                let q = sum
-                    .div_euclid(i128::from(divisor))
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                    as i64;
+                let q = stencil_sum_div_clamp([wl, wc, wr], [l, c, r], divisor);
                 CellOutcome::Ok(Word::int(q))
             },
         )?;

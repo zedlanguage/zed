@@ -90,7 +90,7 @@ impl RingLayout {
 
     /// Ring slot of in-domain `coords`.
     pub(crate) fn slot(&self, spec: &AffineWavefrontSpec, coords: &[usize]) -> usize {
-        let k = (spec.wave_in_domain(coords) - self.w_min) as usize % self.depth;
+        let k = (spec.wave_in_domain(coords).abs_diff(self.w_min) % self.depth as u64) as usize;
         let sub: usize = coords
             .iter()
             .zip(&self.sub_strides)

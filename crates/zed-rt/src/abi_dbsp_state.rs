@@ -66,8 +66,11 @@ impl SlidingWindowState {
         weight: i64,
     ) -> Result<Vec<ClosedWindow<i64, i64>>, DbspError> {
         let (first_start, last_start) = self.window_range_for(event_time)?;
+        let last_end = last_start
+            .checked_add(self.width)
+            .ok_or(DbspError::WindowTimeOverflow)?;
         if let Some(wm) = self.watermark
-            && last_start.saturating_add(self.width) <= wm
+            && last_end <= wm
         {
             return Err(DbspError::LateRejected {
                 event_time,
@@ -78,19 +81,21 @@ impl SlidingWindowState {
         let next_wm = self.watermark.map_or(event_time, |w| w.max(event_time));
         if weight != 0 {
             let delta = ZBatch::singleton(key, val, weight);
+            let mut staged = Vec::new();
             let mut cur = first_start;
             while cur <= last_start {
                 let end = cur
                     .checked_add(self.width)
                     .ok_or(DbspError::WindowTimeOverflow)?;
                 if self.watermark.is_none_or(|wm| end > wm) {
-                    insert_window_entry(&mut self.open, cur, &delta)?;
+                    staged.push((cur, stage_window_entry(&self.open, cur, &delta)?));
                 }
                 match cur.checked_add(self.slide) {
                     Some(n) => cur = n,
                     None => break,
                 }
             }
+            commit_staged_windows(&mut self.open, staged);
         }
         self.watermark = Some(next_wm);
         Ok(self.drain_closed_up_to(next_wm))
@@ -155,22 +160,30 @@ impl SlidingWindowState {
     }
 }
 
-fn insert_window_entry(
-    open: &mut BTreeMap<i64, ZArrangement<i64, i64>>,
+fn stage_window_entry(
+    open: &BTreeMap<i64, ZArrangement<i64, i64>>,
     start: i64,
     delta: &ZBatch<i64, i64>,
-) -> Result<(), ZSetError> {
-    if let Some(arr) = open.get_mut(&start) {
-        arr.integrate(delta)?;
+) -> Result<ZArrangement<i64, i64>, ZSetError> {
+    let mut arr = match open.get(&start) {
+        Some(existing) => existing.share()?,
+        None => ZArrangement::new(),
+    };
+    arr.integrate(delta)?;
+    Ok(arr)
+}
+
+fn commit_staged_windows(
+    open: &mut BTreeMap<i64, ZArrangement<i64, i64>>,
+    staged: Vec<(i64, ZArrangement<i64, i64>)>,
+) {
+    for (start, arr) in staged {
         if arr.is_empty() {
             let _ = open.remove(&start);
+        } else {
+            let _ = open.insert(start, arr);
         }
-    } else {
-        let mut arr = ZArrangement::new();
-        arr.integrate(delta)?;
-        let _ = open.insert(start, arr);
     }
-    Ok(())
 }
 
 /// Scoped hierarchical wave stamp handle state tracking `EnterScope` / `LeaveScope`

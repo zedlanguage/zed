@@ -383,8 +383,14 @@ pub unsafe extern "C" fn zed_rt_zset_count(
     handle: u64,
     out_weight: *mut i64,
 ) -> i32 {
-    // SAFETY: Caller supplies valid `ctx` and writable aligned `out_weight`.
-    let (Some(c), Some(dst)) = (unsafe { ctx_ref(ctx) }, unsafe { out_weight.as_mut() }) else {
+    let dst_opt = if out_weight.is_aligned() {
+        // SAFETY: Caller supplies writable aligned `out_weight` or null.
+        unsafe { out_weight.as_mut() }
+    } else {
+        None
+    };
+    // SAFETY: Caller supplies valid live `RtContext` or null.
+    let (Some(c), Some(dst)) = (unsafe { ctx_ref(ctx) }, dst_opt) else {
         return -1;
     };
     let Some(b) = c.dbsp_ref().and_then(|r| r.zset(handle)) else {

@@ -78,7 +78,7 @@ impl FailState {
         {
             None => Ok(()),
             Some((w, cell_idx, atom_id)) => Err(WavefrontError::FailureAtom {
-                wave: usize::try_from(w - w_min).unwrap_or(usize::MAX),
+                wave: usize::try_from(w.abs_diff(w_min)).unwrap_or(usize::MAX),
                 cell_idx,
                 atom_id,
             }),

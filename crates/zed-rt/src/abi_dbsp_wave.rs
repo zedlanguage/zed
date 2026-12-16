@@ -218,9 +218,11 @@ pub unsafe extern "C" fn zed_rt_dbsp_window_new(
     reason = "writing count into optional aligned caller-owned C-ABI out-pointer"
 )]
 unsafe fn write_usize(out: *mut usize, val: usize) {
-    // SAFETY: Caller guarantees non-null `out` is writable and aligned.
-    if let Some(dst) = unsafe { out.as_mut() } {
-        *dst = val;
+    if out.is_aligned() {
+        // SAFETY: Caller guarantees non-null aligned `out` is writable.
+        if let Some(dst) = unsafe { out.as_mut() } {
+            *dst = val;
+        }
     }
 }
 

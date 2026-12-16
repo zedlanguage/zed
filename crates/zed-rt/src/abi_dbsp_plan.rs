@@ -67,9 +67,11 @@ pub unsafe extern "C" fn zed_rt_dbsp_fix_step_reach_edges(
     let Ok((delta_out, iters)) = runner.step_with_edges(epoch, &seed, &edge) else {
         return 0;
     };
-    // SAFETY: Caller guarantees non-null `out_iters` is writable and aligned.
-    if let Some(dst) = unsafe { out_iters.as_mut() } {
-        *dst = iters;
+    if out_iters.is_aligned() {
+        // SAFETY: Caller guarantees non-null aligned `out_iters` is writable.
+        if let Some(dst) = unsafe { out_iters.as_mut() } {
+            *dst = iters;
+        }
     }
     reg.insert(DbspSlot::ZSet(delta_out))
 }

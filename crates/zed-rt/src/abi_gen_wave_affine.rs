@@ -70,9 +70,10 @@ impl CabiAffineKernel {
             )
         };
         for ((slot, &v), &f) in out.iter_mut().zip(&vals).zip(&fails).take(lanes) {
-            *slot = match u32::try_from(f) {
-                Ok(atom) => CellOutcome::FailAtom(atom),
-                Err(_) => CellOutcome::Ok(v),
+            *slot = if f >= 0 {
+                CellOutcome::FailAtom(u32::try_from(f).unwrap_or(u32::MAX))
+            } else {
+                CellOutcome::Ok(v)
             };
         }
     }
