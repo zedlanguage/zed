@@ -1,0 +1,187 @@
+//! Pure-Zed verification suite for `wasm_full` exact 64-bit `int` overflow promotion to Perceus-RC `S1BigInt`
+//! (`lower_bigint.zed`, `"env"` imports, `validate_core_module`, multi-function index shifting, and
+//! `@cryptosafe` zero-import isolation).
+
+import leb128.{get_byte, str_to_bytes};
+
+import lower.{lower_zir_module};
+
+import lower_ir.{
+  ZIR_CALL,
+  ZIR_I64_ADD,
+  ZIR_I64_DIV_S,
+  ZIR_I64_EQ,
+  ZIR_I64_GE_S,
+  ZIR_I64_GT_S,
+  ZIR_I64_LE_S,
+  ZIR_I64_LT_S,
+  ZIR_I64_MUL,
+  ZIR_I64_NE,
+  ZIR_I64_NEG,
+  ZIR_I64_REM_S,
+  ZIR_I64_SUB,
+  ZIR_INT_CHECKED,
+  ZIR_LOCAL_GET,
+  ZirFunc,
+  ZirModule,
+};
+
+import sections.{VAL_I32, VAL_I64, validate_core_module};
+
+/// Checks whether ASCII string [needle] occurs anywhere inside encoded Wasm byte buffer [hay].
+local wasm_has_str(hay: [int], needle: Utf8String) -> bool {
+  nb = str_to_bytes(needle);
+  if nb.len == 0 || nb.len > hay.len { false } else {
+    lim = hay.len - nb.len;
+    loop i {
+      initial .found = false;
+      while i <= lim && !found;
+      ok = loop j {
+        initial .m = true;
+        while j < nb.len && m;
+        if get_byte(hay, i + j, -1) != get_byte(nb, j, -2) {
+          m' = false;
+        };
+      }.m;
+      if ok {
+        found' = true;
+      };
+    }.found
+  }
+}
+
+/// Builds a 2-param `fn(a: i64, b: i64) -> ret` Low-ZIR function applying `(op, flag)`.
+local mk_bin_func(name: Utf8String, op: int, flag: int, ret_ty: int) -> ZirFunc = ZirFunc(
+  export_name: name,
+  param_types: [VAL_I64(), VAL_I64()],
+  ret_type: ret_ty,
+  local_types: [],
+  ops: [ZIR_LOCAL_GET, ZIR_LOCAL_GET, op],
+  arg0: [0, 1, 0],
+  arg1: [0, 0, flag],
+);
+
+/// Builds a 1-param `fn(a: i64) -> i64` Low-ZIR function applying `(ZIR_I64_NEG, flag)`.
+local mk_neg_func(name: Utf8String, flag: int) -> ZirFunc = ZirFunc(
+  export_name: name,
+  param_types: [VAL_I64()],
+  ret_type: VAL_I64(),
+  local_types: [],
+  ops: [ZIR_LOCAL_GET, ZIR_I64_NEG],
+  arg0: [0, 0],
+  arg1: [0, flag],
+);
+
+/// Lowers [m], validates the resulting Wasm binary via `validate_core_module`, and returns `(ok, bytes)`.
+local lower_and_validate(m: ZirModule) -> (bool, [int]) {
+  raw = lower_zir_module(m)
+    else (#cryptosafeViolation | #wasmGcRequired | #wasmInvalidBrTable | #wasmInvalidZirOp) -> [];
+  if raw.len == 0 { (false, []) } else {
+    ok = match validate_core_module(raw) {
+      (#wasmBadHeader | #wasmBadSection | #wasmBadOrder | #wasmTruncated | #wasmFuncCodeMismatch) -> false,
+      mv -> mv.func_count == m.funcs.len && mv.code_count == m.funcs.len,
+    };
+    (ok, raw)
+  }
+}
+
+/// Verifies all 7 checked 64-bit integer ops (`add`, `sub`, `mul`, `neg`, `div`, `mod`, `cmp`) lower to valid
+/// core Wasm32 binaries with exact `"env"` BigInt imports (`g_s1_bigint_active` + 7 slow helpers).
+test_wasm_checked_all_seven_ops() -> bool {
+  funcs = [
+    mk_bin_func("add", ZIR_I64_ADD, ZIR_INT_CHECKED, VAL_I64()),
+    mk_bin_func("sub", ZIR_I64_SUB, ZIR_INT_CHECKED, VAL_I64()),
+    mk_bin_func("mul", ZIR_I64_MUL, ZIR_INT_CHECKED, VAL_I64()),
+    mk_neg_func("neg", ZIR_INT_CHECKED),
+    mk_bin_func("div", ZIR_I64_DIV_S, ZIR_INT_CHECKED, VAL_I64()),
+    mk_bin_func("rem", ZIR_I64_REM_S, ZIR_INT_CHECKED, VAL_I64()),
+    mk_bin_func("eq", ZIR_I64_EQ, ZIR_INT_CHECKED, VAL_I32()),
+    mk_bin_func("ne", ZIR_I64_NE, ZIR_INT_CHECKED, VAL_I32()),
+    mk_bin_func("lt", ZIR_I64_LT_S, ZIR_INT_CHECKED, VAL_I32()),
+    mk_bin_func("gt", ZIR_I64_GT_S, ZIR_INT_CHECKED, VAL_I32()),
+    mk_bin_func("le", ZIR_I64_LE_S, ZIR_INT_CHECKED, VAL_I32()),
+    mk_bin_func("ge", ZIR_I64_GE_S, ZIR_INT_CHECKED, VAL_I32()),
+  ];
+  m = ZirModule(funcs:, use_gc: false, mem_pages: 0, data_bytes: [], br_tables: [], is_cryptosafe: false);
+  (ok, wasm) = lower_and_validate(m);
+  ok
+    && wasm_has_str(wasm, "g_s1_bigint_active")
+    && wasm_has_str(wasm, "s1_int_add_slow")
+    && wasm_has_str(wasm, "s1_int_sub_slow")
+    && wasm_has_str(wasm, "s1_int_mul_slow")
+    && wasm_has_str(wasm, "s1_int_neg_slow")
+    && wasm_has_str(wasm, "s1_int_div_slow")
+    && wasm_has_str(wasm, "s1_int_mod_slow")
+    && wasm_has_str(wasm, "s1_int_cmp_slow")
+}
+
+/// Verifies multi-function `ZIR_CALL` target index shifting (`+7` for imported BigInt helpers) validates.
+test_wasm_multifunc_call_index_shift() -> bool {
+  f_add = mk_bin_func("add", ZIR_I64_ADD, ZIR_INT_CHECKED, VAL_I64());
+  f_caller = ZirFunc(
+    export_name: "caller",
+    param_types: [VAL_I64(), VAL_I64()],
+    ret_type: VAL_I64(),
+    local_types: [],
+    ops: [ZIR_LOCAL_GET, ZIR_LOCAL_GET, ZIR_CALL],
+    arg0: [0, 1, 0],
+    arg1: [0, 0, 0],
+  );
+  m = ZirModule(
+    funcs: [f_add, f_caller],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: false,
+  );
+  (ok, wasm) = lower_and_validate(m);
+  ok && wasm_has_str(wasm, "s1_int_add_slow")
+}
+
+/// Verifies unchecked fast path (`arg1 == 0`) and `@cryptosafe` emit ZERO BigInt imports, and `@cryptosafe`
+/// rejects variable-time division fail-closed (`#cryptosafeViolation`).
+test_wasm_unchecked_and_cryptosafe() -> bool {
+  u_mod = ZirModule(
+    funcs: [mk_bin_func("add", ZIR_I64_ADD, 0, VAL_I64()), mk_neg_func("neg", 0)],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: false,
+  );
+  (u_ok, u_wasm) = lower_and_validate(u_mod);
+  cs_mod = ZirModule(
+    funcs: [mk_bin_func("add", ZIR_I64_ADD, ZIR_INT_CHECKED, VAL_I64()), mk_neg_func("neg", ZIR_INT_CHECKED)],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: true,
+  );
+  (cs_ok, cs_wasm) = lower_and_validate(cs_mod);
+  bad_cs = ZirModule(
+    funcs: [mk_bin_func("div", ZIR_I64_DIV_S, ZIR_INT_CHECKED, VAL_I64())],
+    use_gc: false,
+    mem_pages: 0,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: true,
+  );
+  is_cs_err = match lower_zir_module(bad_cs) { #cryptosafeViolation -> true, _ -> false };
+  u_ok
+    && !wasm_has_str(u_wasm, "g_s1_bigint_active")
+    && !wasm_has_str(u_wasm, "s1_int_add_slow")
+    && cs_ok
+    && !wasm_has_str(cs_wasm, "g_s1_bigint_active")
+    && is_cs_err
+} test {
+  test_wasm_checked_all_seven_ops() -> true,
+  test_wasm_multifunc_call_index_shift() -> true,
+  test_wasm_unchecked_and_cryptosafe() -> true,
+}
+
+/// Runnable entrypoint for 4-way differential parity (`zed-kernel == JIT == AOT`).
+main() -> int = if test_wasm_checked_all_seven_ops()
+  && test_wasm_multifunc_call_index_shift()
+  && test_wasm_unchecked_and_cryptosafe() { 0 } else { 1 };

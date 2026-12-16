@@ -42,8 +42,11 @@ A64_OP_ORR_IMM = 89;
 /// Canonical opcode ID for 64-bit `EOR Xd, Xn, #bitmask` (`90`).
 A64_OP_EOR_IMM = 90;
 
-/// Highest extended `arm64_full` opcode ID (`90` = `EOR_IMM`).
-A64_OP_CLEVER_MAX = 90;
+/// Canonical opcode ID for 64-bit `SMULH Xd, Xn, Xm` (`91`, signed high 64-bit multiply).
+A64_OP_SMULH = 91;
+
+/// Highest extended `arm64_full` opcode ID (`91` = `SMULH`).
+A64_OP_CLEVER_MAX = 91;
 
 /// Returns `true` iff [op] is a conditional compare (`CCMP`/`CCMN` imm or reg).
 a64_op_is_ccmp(op: int) -> bool = op >= A64_OP_CCMP_IMM && op <= A64_OP_CCMN_REG;
@@ -290,6 +293,17 @@ enc_clever_fields(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: i
               bitOr(bf(immr, 16, 6), bitOr(bf(imms, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
             ),
           ),
+        ),
+      )
+    }
+  } else if op == A64_OP_SMULH {
+    if !ok_r(rd) || !ok_r(rn) || !ok_r(rm) { -1 } else {
+      // `1_00_11011_010_Rm_0_11111_Rn_Rd`: `[30:21] == 218`, `Ra == 31`
+      bitOr(
+        bf(1, 31, 1),
+        bitOr(
+          bf(218, 21, 10),
+          bitOr(bf(rm, 16, 5), bitOr(bf(A64_REG_SP, 10, 5), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
         ),
       )
     }

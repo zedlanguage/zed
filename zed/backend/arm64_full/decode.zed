@@ -98,7 +98,7 @@ import consts.{
 
 import encode.{ArmInst, encode_inst, mk_inst};
 
-import encode_clever.{dec_clever_ccmp, dec_clever_log_imm};
+import encode_clever.{A64_OP_SMULH, dec_clever_ccmp, dec_clever_log_imm};
 
 import isa_tiers.{op_invalid, read_u32_le};
 
@@ -220,6 +220,8 @@ local dec_dp_reg(w: int) -> ArmInst {
     ra = ubits(w, 10, 5);
     op = if ra == A64_REG_ZR then A64_OP_MUL else A64_OP_MADD;
     mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), ra, 0, 0, 0)
+  } else if ubits(w, 21, 10) == 218 && ubits(w, 15, 1) == 0 && ubits(w, 10, 5) == A64_REG_ZR {
+    mk_inst(A64_OP_SMULH, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
   } else if ubits(w, 21, 10) == 214 {
     // Data-processing 2-source (`SDIV`/`UDIV`/`LSLV`/`LSRV`/`ASRV`)
     opc6 = ubits(w, 10, 6);

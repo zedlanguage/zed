@@ -12,6 +12,14 @@ import ir.{rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
 
 import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
 
+import lower_bigint.{
+  RT_SYM_BI_ACTIVE,
+  RT_SYM_BI_CMP,
+  RT_SYM_BI_COUNT,
+  append_bigint_strtab,
+  has_bigint_reloc,
+};
+
 import lower_step.{reloc_call26, reloc_jump26, reloc_page21, reloc_pageoff12, sym_rodata};
 
 local RT_SYM_EXT0 = 1004;
@@ -83,22 +91,7 @@ local push_fixed_sym_name(buf: [int], kind: int, underscore: bool) -> [int] {
     b1.push(114).push(116).push(95).push(97).push(108).push(108).push(111).push(99).push(0)
   } else if kind == FIXED_SYM_CLOSURE_NEW {
     // "rt_closure_new\0"
-    b1
-      .push(114)
-      .push(116)
-      .push(95)
-      .push(99)
-      .push(108)
-      .push(111)
-      .push(115)
-      .push(117)
-      .push(114)
-      .push(101)
-      .push(95)
-      .push(110)
-      .push(101)
-      .push(119)
-      .push(0)
+    append_i(b1, [114, 116, 95, 99, 108, 111, 115, 117, 114, 101, 95, 110, 101, 119, 0])
   } else {
     // "ext0\0"
     b1.push(101).push(120).push(116).push(48).push(0)
@@ -106,7 +99,7 @@ local push_fixed_sym_name(buf: [int], kind: int, underscore: bool) -> [int] {
 }
 
 /// Builds string table bytes and per-symbol string offsets for [fn_cnt] functions + 6 standard symbols.
-local build_strtab(fn_cnt: int, underscore: bool) -> {
+local build_strtab(fn_cnt: int, underscore: bool, has_bi: bool) -> {
   bytes: [int],
   fn_str_offs: [int],
   fix_str_offs: [int],
@@ -125,10 +118,11 @@ local build_strtab(fn_cnt: int, underscore: bool) -> {
     offs' = offs.push(buf.len);
     buf' = push_fixed_sym_name(buf, k, underscore);
   };
+  (b_all, f_all) = append_bigint_strtab(s2.buf, s2.offs, has_bi, underscore);
   {
-    .bytes = s2.buf;
+    .bytes = b_all;
     .fn_str_offs = s1.offs;
-    .fix_str_offs = s2.offs;
+    .fix_str_offs = f_all;
   }
 }
 
@@ -141,7 +135,8 @@ local resolve_sym_idx(sym_id: int, fn_cnt: int, base_idx: int) -> int = if sym_i
   == rt_sym_rc_dec() then base_idx + fn_cnt + 2 else if sym_id == rt_sym_alloc() then base_idx
   + fn_cnt
   + 3 else if sym_id == rt_sym_closure_new() then base_idx + fn_cnt + 4 else if sym_id
-  == RT_SYM_EXT0 then base_idx + fn_cnt + 5 else -1;
+  == RT_SYM_EXT0 then base_idx + fn_cnt + 5 else if sym_id >= RT_SYM_BI_ACTIVE
+  && sym_id <= RT_SYM_BI_CMP then base_idx + fn_cnt + 6 + (sym_id - RT_SYM_BI_ACTIVE) else -1;
 
 // --- 2. Shared Fail-Closed Input Validation ---
 
@@ -307,14 +302,15 @@ arm64_emit_elf64(
 ) { [] } else {
   shstr = elf_shstrtab();
   fn_cnt = fn_offs.len;
-  st = build_strtab(fn_cnt, false);
+  extra_bi = if has_bigint_reloc(reloc_syms) then RT_SYM_BI_COUNT else 0;
+  st = build_strtab(fn_cnt, false, extra_bi > 0);
   text_pad = (8 - code.len mod 8) mod 8;
   rodata_off = 64 + code.len + text_pad;
   rodata_pad = (8 - rodata.len mod 8) mod 8;
   rela_off = rodata_off + rodata.len + rodata_pad;
   rela_sz = reloc_offs.len * 24;
   sym_off = rela_off + rela_sz;
-  sym_sz = (1 + fn_cnt + 6) * 24;
+  sym_sz = (1 + fn_cnt + 6 + extra_bi) * 24;
   str_off = sym_off + sym_sz;
   shstr_off = str_off + st.bytes.len;
   shdr_pad = (8 - (shstr_off + shstr.len) mod 8) mod 8;
@@ -338,7 +334,7 @@ arm64_emit_elf64(
   }.out;
   b_s3 = loop k {
     initial .out = emit_elf_sym(b_s1, gi(st.fix_str_offs, 0, 0), 17, 2, 0, rodata.len);
-    while k < 5;
+    while k < 5 + extra_bi;
     out' = emit_elf_sym(out, gi(st.fix_str_offs, 1 + k, 0), 16, 0, 0, 0);
   }.out;
   b_sh = push_zeros(append_i(append_i(b_s3, st.bytes), shstr), shdr_pad);
@@ -442,8 +438,9 @@ arm64_emit_macho64(
 )
   || !macho_addends_valid(reloc_addends) { [] } else {
   fn_cnt = fn_offs.len;
-  st = build_strtab(fn_cnt, true);
-  sym_cnt = fn_cnt + 6;
+  extra_bi = if has_bigint_reloc(reloc_syms) then RT_SYM_BI_COUNT else 0;
+  st = build_strtab(fn_cnt, true, extra_bi > 0);
+  sym_cnt = fn_cnt + 6 + extra_bi;
   (rel_bytes, nreloc) = build_macho_relocs(fn_cnt, reloc_offs, reloc_kinds, reloc_syms, reloc_addends);
   // Header (32) + LC_SEGMENT_64 (72 + 2*80 = 232) + LC_SYMTAB (24) = 288 B
   text_off = 288;
@@ -491,7 +488,7 @@ arm64_emit_macho64(
   b_s2 = emit_nlist64(b_s1, gi(st.fix_str_offs, 0, 0), 15, 2, text_aligned);
   b_s3 = loop k {
     initial .out = b_s2;
-    while k < 5;
+    while k < 5 + extra_bi;
     out' = emit_nlist64(out, gi(st.fix_str_offs, 1 + k, 0), 1, 0, 0);
   }.out;
   append_i(b_s3, st.bytes)

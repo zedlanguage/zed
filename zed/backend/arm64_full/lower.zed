@@ -20,12 +20,15 @@ import ir_consts.{
   IR_PARAM,
   IR_RC_OP,
   IR_SELECT,
+  ir_op_is_checked_int,
   ir_op_is_val_inst,
 };
 
 import isa_tiers.{append_i, fill_i, gi, set_i};
 
 import lower_ctrl.{apply_fixups, build_rodata, emit_simple_op};
+
+import lower_bigint.{lower_checked_int_op};
 
 import lower_ops.{emit_fp_op, emit_int_alu, emit_intrin_op, emit_prologue};
 
@@ -217,9 +220,15 @@ arm64_compile_cfg_fn(fn: IrFunc) -> Arm64UnitImage = if validate_ir_func(fn) < 0
     op = gi(fn.ops, i, 0);
     if ir_op_is_val_inst(op) {
       im_i = gi(fn.imm, i, 0);
-      (ws_so, matched_so) = try_lower_arm64_superopt(ws, fn, ra, so, i);
-      ws' = if matched_so { ws_so } else {
-        lower_val_inst(ws, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0), im_i, param_stk)
+      if !fn.cryptosafe && ir_op_is_checked_int(op, im_i) {
+        (nw_bi, nr_bi) = lower_checked_int_op(ws, rb, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), im_i);
+        ws' = nw_bi;
+        rb' = nr_bi;
+      } else {
+        (ws_so, matched_so) = try_lower_arm64_superopt(ws, fn, ra, so, i);
+        ws' = if matched_so { ws_so } else {
+          lower_val_inst(ws, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0), im_i, param_stk)
+        };
       };
       if (op == IR_PARAM || op == IR_FPARAM) && im_i >= A64_ARG_REG_COUNT {
         param_stk' = param_stk + 1;

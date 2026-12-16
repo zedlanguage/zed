@@ -77,7 +77,7 @@ import encode_ext.{
   sbf,
 };
 
-import encode_clever.{A64_OP_CCMP_IMM, A64_OP_EOR_IMM, enc_clever_fields};
+import encode_clever.{A64_OP_CCMP_IMM, A64_OP_SMULH, enc_clever_fields};
 
 import isa_tiers.{gi, push_u32};
 
@@ -424,7 +424,7 @@ encode_inst(inst: ArmInst) -> int = if inst.op >= A64_OP_ADD_IMM
   inst.imm,
   inst.cond,
   inst.shift,
-) else if inst.op >= A64_OP_CCMP_IMM && inst.op <= A64_OP_EOR_IMM then enc_clever_fields(
+) else if inst.op >= A64_OP_CCMP_IMM && inst.op <= A64_OP_SMULH then enc_clever_fields(
   inst.op,
   inst.rd,
   inst.rn,

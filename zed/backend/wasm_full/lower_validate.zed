@@ -56,6 +56,7 @@ import lower_ir.{
   ZIR_I64_EXTEND_I32_U,
   ZIR_I64_GE_S,
   ZIR_I64_LOAD,
+  ZIR_I64_NEG,
   ZIR_I64_POPCNT,
   ZIR_I64_REM_S,
   ZIR_I64_ROTL,
@@ -329,7 +330,8 @@ local step_zv_val(st: ZvSt, op: int, a0: int, locs: [int], cs: bool) -> ZvSt {
     zv_push(s1, VAL_I64(), ts)
   } else if op >= ZIR_F64_ADD && op <= ZIR_F64_CANON_NAN { step_zv_f64(st, op, a0, locs) } else if op
     >= ZIR_I64_CLZ
-    && op <= ZIR_I64_POPCNT {
+    && op <= ZIR_I64_POPCNT
+    || op == ZIR_I64_NEG {
     (s1, _, ts) = zv_pop(st, VAL_I64());
     zv_push(s1, VAL_I64(), ts)
   } else if op == ZIR_I64_ROTL || op == ZIR_I64_ROTR {

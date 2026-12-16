@@ -451,6 +451,12 @@ ZIR_I64_ROTL = 95;
 /// Low-ZIR opcode: `i64.rotr` (`0x8A`).
 ZIR_I64_ROTR = 96;
 
+/// Low-ZIR opcode: 64-bit signed negation (`0 - x`, or overflow-checked `S1BigInt` neg when `arg1 == 1`).
+ZIR_I64_NEG = 97;
+
+/// Secondary operand flag (`arg1 == 1`) enabling exact 64-bit `int` overflow promotion to `S1BigInt`.
+ZIR_INT_CHECKED = 1;
+
 /// Maps zero-operand arithmetic/comparison/bitmanip Low-ZIR opcodes (`10..=52`, `92..=96`) to Wasm bytes.
 map_simple_core_op(op: int) -> int = if op == ZIR_I64_CLZ { WASM_OP_I64_CLZ } else if op == ZIR_I64_CTZ {
   WASM_OP_I64_CTZ

@@ -211,3 +211,21 @@ ir_op_is_i64_res(op: int) -> bool = ir_op_is_int_cmp(op)
   || op == IR_BITCAST_F2I
   || op == IR_INTRIN
   || op == IR_WIPE;
+
+/// Instruction `imm` flag enabling exact 64-bit `int` overflow promotion to Perceus-RC `S1BigInt`.
+IR_INT_CHECKED = 1;
+
+/// Instruction `imm` flag on `IR_SDIV` selecting checked signed remainder (`mod`) with `S1BigInt` promotion.
+IR_INT_CHECKED_MOD = 2;
+
+/// Returns `true` iff `(op, imm)` requests exact overflow-checked 64-bit `int` lowering.
+///
+/// ## Params
+/// - [op]: Low-ZIR opcode (`IR_ADD`, `IR_SUB`, `IR_MUL`, `IR_NEG`, `IR_SDIV`, or `IR_CMP_EQ..=IR_CMP_GT`).
+/// - [imm]: Instruction immediate flag (`IR_INT_CHECKED` or `IR_INT_CHECKED_MOD` for `IR_SDIV`).
+///
+/// ## Returns
+/// `true` iff [op] must be lowered through the `S1BigInt` overflow-checked fast/slow path.
+ir_op_is_checked_int(op: int, imm: int) -> bool = if imm == IR_INT_CHECKED {
+  op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_NEG || op == IR_SDIV || ir_op_is_int_cmp(op)
+} else { op == IR_SDIV && imm == IR_INT_CHECKED_MOD };

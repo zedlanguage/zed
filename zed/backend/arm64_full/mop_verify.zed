@@ -88,7 +88,7 @@ import decode.{decode_word};
 
 import encode.{ArmInst};
 
-import encode_clever.{A64_OP_AND_IMM, A64_OP_EOR_IMM, a64_op_is_ccmp, a64_op_is_ccmp_reg};
+import encode_clever.{A64_OP_AND_IMM, A64_OP_EOR_IMM, A64_OP_SMULH, a64_op_is_ccmp, a64_op_is_ccmp_reg};
 
 import isa_tiers.{fill_i, gi, set_i};
 
@@ -160,8 +160,10 @@ lower_arm_to_mops(inst: ArmInst) -> [MOp] {
     || op >= A64_OP_MUL && op <= A64_OP_ASRV
     || op >= A64_OP_BIC_REG && op <= A64_OP_EON_REG
     || op >= A64_OP_UBFX && op <= A64_OP_EXTR
-    || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM {
-    src2 = if op == A64_OP_UBFX || op == A64_OP_SBFX || op >= A64_OP_AND_IMM then MOP_REG_NONE else inst.rm;
+    || op >= A64_OP_AND_IMM && op <= A64_OP_SMULH {
+    src2 = if op == A64_OP_UBFX
+      || op == A64_OP_SBFX
+      || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM then MOP_REG_NONE else inst.rm;
     [mk_mop(MOP_ALU, inst.rd, inst.rn, src2, inst.imm, op)]
   } else if a64_op_is_ccmp(op) {
     [
@@ -208,24 +210,16 @@ local build_ext_branch_targets(words: [int]) -> [int] {
     op = inst.op;
     if a64_op_is_direct_branch(op) {
       tgt = pc + inst.imm div A64_INSN_BYTES;
-      is_g1 = op == A64_OP_CBNZ
-        && tgt == pc + 3
-        && pc + 2 < n
-        && decode_word(gi(words, pc + 2, -1)).op == A64_OP_BRK;
+      op2 = decode_word(gi(words, pc + 2, -1)).op;
+      op5 = decode_word(gi(words, pc + 5, -1)).op;
+      t_sdiv = tgt < n && decode_word(gi(words, tgt, -1)).op == A64_OP_SDIV;
+      is_g1 = op == A64_OP_CBNZ && tgt == pc + 3 && pc + 2 < n && op2 == A64_OP_BRK;
       is_g2 = op == A64_OP_CBNZ
         && tgt == pc + 2
         && pc + 1 < n
         && decode_word(gi(words, pc + 1, -1)).op == A64_OP_BRK;
-      is_g3 = op == A64_OP_B_COND
-        && tgt == pc + 6
-        && tgt < n
-        && decode_word(gi(words, pc + 5, -1)).op == A64_OP_BRK
-        && decode_word(gi(words, tgt, -1)).op == A64_OP_SDIV;
-      is_g4 = op == A64_OP_B_COND
-        && tgt == pc + 3
-        && tgt < n
-        && decode_word(gi(words, pc + 2, -1)).op == A64_OP_BRK
-        && decode_word(gi(words, tgt, -1)).op == A64_OP_SDIV;
+      is_g3 = op == A64_OP_B_COND && tgt == pc + 6 && t_sdiv && (op5 == A64_OP_BRK || op5 == A64_OP_B);
+      is_g4 = op == A64_OP_B_COND && tgt == pc + 3 && t_sdiv && (op2 == A64_OP_BRK || op2 == A64_OP_B);
       if tgt >= 0 && tgt < n && !(op == A64_OP_B && inst.imm == 0) && !is_g1 && !is_g2 && !is_g3 && !is_g4 {
         ext' = set_i(ext, tgt, 1);
       };
@@ -261,7 +255,7 @@ local has_div_guard_at(words: [int], ext_tgt: [int], pc: int, op: int, div_reg: 
       && w_bne2.op == A64_OP_B_COND
       && w_bne2.cond == A64_COND_NE
       && w_bne2.imm == 3 * A64_INSN_BYTES
-      && w_brk2.op == A64_OP_BRK
+      && (w_brk2.op == A64_OP_BRK || w_brk2.op == A64_OP_B)
   }
 } else {
   if pc < 2 || !no_ext_target_in(ext_tgt, pc - 1, pc) { false } else {

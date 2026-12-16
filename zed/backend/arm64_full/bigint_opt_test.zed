@@ -1,0 +1,297 @@
+//! Pure-Zed verification suite for `arm64_full` exact 64-bit `int` overflow promotion to Perceus-RC
+//! `S1BigInt` (`lower_bigint.zed`, `SMULH`, `Meets` div-guard, ELF64/Mach-O symbol materialization, and
+//! `@cryptosafe` zero-relocation isolation).
+
+import consts.{A64_OP_B, A64_OP_BRK, A64_TRAP_DIV_OVERFLOW, A64_TRAP_DIV_ZERO};
+
+import decode.{decode_bytes, roundtrip_ok};
+
+import encode.{encode_inst, mk_inst};
+
+import encode_clever.{A64_OP_SMULH};
+
+import ir.{IrFunc};
+
+import ir_consts.{
+  IR_ADD,
+  IR_CMP_EQ,
+  IR_CMP_GT,
+  IR_CMP_LE,
+  IR_CMP_LT,
+  IR_CMP_NE,
+  IR_INT_CHECKED,
+  IR_INT_CHECKED_MOD,
+  IR_MUL,
+  IR_NEG,
+  IR_PARAM,
+  IR_RET,
+  IR_SDIV,
+  IR_SUB,
+  VTY_I64,
+  VTY_VOID,
+};
+
+import isa_tiers.{gi, tier_armv8_4_dit};
+
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn};
+
+import lower_bigint.{
+  RT_SYM_BI_ACTIVE,
+  RT_SYM_BI_ADD,
+  RT_SYM_BI_CMP,
+  RT_SYM_BI_DIV,
+  RT_SYM_BI_MOD,
+  RT_SYM_BI_MUL,
+  RT_SYM_BI_NEG,
+  RT_SYM_BI_SUB,
+  has_bigint_reloc,
+};
+
+import mop_verify.{verify_meets_with_relocs};
+
+import obj_emit.{arm64_emit_elf64, arm64_emit_macho64};
+
+import regalloc.{arm64_regalloc_cfg};
+
+/// Checks whether ASCII substring [needle] occurs anywhere inside byte buffer [hay].
+local bytes_contain(hay: [int], needle: [int]) -> bool = if needle.len == 0 || needle.len > hay.len {
+  false
+} else {
+  lim = hay.len - needle.len;
+  loop i {
+    initial .found = false;
+    while i <= lim && !found;
+    ok = loop j {
+      initial .m = true;
+      while j < needle.len && m;
+      if gi(hay, i + j, -1) != gi(needle, j, -2) {
+        m' = false;
+      };
+    }.m;
+    if ok {
+      found' = true;
+    };
+  }.found
+};
+
+/// Returns `true` iff [syms] contains symbol ID [target].
+local has_sym(syms: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < syms.len && !found;
+  if gi(syms, i, -1) == target {
+    found' = true;
+  };
+}.found;
+
+/// Builds a 2-param `fn(a, b) -> a <op> b` CFG function with `imm` flag and `cryptosafe` mode.
+local mk_bin_fn(op: int, imm_flag: int, cryptosafe: bool) -> IrFunc = IrFunc(
+  num_blocks: 1,
+  ops: [IR_PARAM, IR_PARAM, op, IR_RET],
+  vty: [VTY_I64, VTY_I64, VTY_I64, VTY_VOID],
+  blk: [0, 0, 0, 0],
+  a0: [0, 0, 0, 2],
+  a1: [0, 0, 1, -1],
+  a2: [0, 0, 0, 0],
+  imm: [0, 1, imm_flag, 0],
+  aux: [0, 0, 0, 0],
+  is_secret: [0, 0, 0, 0],
+  call_args: [],
+  edge_start: [],
+  edge_len: [],
+  edge_dsts: [],
+  edge_srcs: [],
+  switch_targets: [],
+  rodata_words: [],
+  cryptosafe:,
+  host_feats: tier_armv8_4_dit(),
+  max_gpr: 16,
+  max_fp: 8,
+);
+
+/// Builds a 1-param `fn(a) -> -a` CFG function with `imm` flag and `cryptosafe` mode.
+local mk_neg_fn(imm_flag: int, cryptosafe: bool) -> IrFunc = IrFunc(
+  num_blocks: 1,
+  ops: [IR_PARAM, IR_NEG, IR_RET],
+  vty: [VTY_I64, VTY_I64, VTY_VOID],
+  blk: [0, 0, 0],
+  a0: [0, 0, 1],
+  a1: [0, 0, -1],
+  a2: [0, 0, 0],
+  imm: [0, imm_flag, 0],
+  aux: [0, 0, 0],
+  is_secret: [0, 0, 0],
+  call_args: [],
+  edge_start: [],
+  edge_len: [],
+  edge_dsts: [],
+  edge_srcs: [],
+  switch_targets: [],
+  rodata_words: [],
+  cryptosafe:,
+  host_feats: tier_armv8_4_dit(),
+  max_gpr: 16,
+  max_fp: 8,
+);
+
+/// Verifies compilation, decode cleanliness, `Meets` safety, and expected BigInt symbol relocations.
+local check_compiled_bi(fn: IrFunc, expect_sym: int) -> bool {
+  img = arm64_compile_cfg_fn(fn);
+  if img.status != 0 { false } else {
+    insts = decode_bytes(img.code);
+    all_dec = loop i {
+      initial .ok = insts.len == img.words.len;
+      while i < insts.len && ok;
+      inst = insts[i] else #outOfBounds -> mk_inst(-1, 0, 0, 0, 0, 0, 0, 0);
+      if inst.op < 0 {
+        ok' = false;
+      };
+    }.ok;
+    rep = verify_meets_with_relocs(img.words, img.reloc_offs);
+    all_dec
+      && rep.ok
+      && has_bigint_reloc(img.reloc_syms)
+      && has_sym(img.reloc_syms, RT_SYM_BI_ACTIVE)
+      && has_sym(img.reloc_syms, expect_sym)
+  }
+}
+
+/// Counts occurrences of opcode [target_op] (and optional `imm` when `match_imm >= 0`) in [img].
+local count_op(img: Arm64UnitImage, target_op: int, match_imm: int) -> int {
+  insts = decode_bytes(img.code);
+  loop i {
+    initial .cnt = 0;
+    while i < insts.len;
+    inst = insts[i] else #outOfBounds -> mk_inst(-1, 0, 0, 0, 0, 0, 0, 0);
+    if inst.op == target_op && (match_imm < 0 || inst.imm == match_imm) {
+      cnt' = cnt + 1;
+    };
+  }.cnt
+}
+
+/// Verifies `SMULH` exact encode/decode round-trip and fail-closed invalid register rejection.
+test_arm64_smulh_roundtrip() -> bool = roundtrip_ok(mk_inst(A64_OP_SMULH, 9, 16, 17, 0, 0, 0, 0))
+  && roundtrip_ok(mk_inst(A64_OP_SMULH, 0, 1, 2, 0, 0, 0, 0))
+  && roundtrip_ok(mk_inst(A64_OP_SMULH, 30, 29, 28, 0, 0, 0, 0))
+  && encode_inst(mk_inst(A64_OP_SMULH, 32, 16, 17, 0, 0, 0, 0)) == -1;
+
+/// Verifies all 7 checked 64-bit integer ops (`add`, `sub`, `mul`, `neg`, `div`, `mod`, `cmp`) compile, pass
+/// `verify_meets_with_relocs`, emit exact `S1BigInt` relocations, and never trap on `i64::MIN / -1`.
+test_arm64_checked_all_seven_ops() -> bool {
+  all_ok = check_compiled_bi(mk_bin_fn(IR_ADD, IR_INT_CHECKED, false), RT_SYM_BI_ADD)
+    && check_compiled_bi(mk_bin_fn(IR_SUB, IR_INT_CHECKED, false), RT_SYM_BI_SUB)
+    && check_compiled_bi(mk_bin_fn(IR_MUL, IR_INT_CHECKED, false), RT_SYM_BI_MUL)
+    && check_compiled_bi(mk_neg_fn(IR_INT_CHECKED, false), RT_SYM_BI_NEG)
+    && check_compiled_bi(mk_bin_fn(IR_SDIV, IR_INT_CHECKED, false), RT_SYM_BI_DIV)
+    && check_compiled_bi(mk_bin_fn(IR_SDIV, IR_INT_CHECKED_MOD, false), RT_SYM_BI_MOD)
+    && check_compiled_bi(mk_bin_fn(IR_CMP_EQ, IR_INT_CHECKED, false), RT_SYM_BI_CMP)
+    && check_compiled_bi(mk_bin_fn(IR_CMP_NE, IR_INT_CHECKED, false), RT_SYM_BI_CMP)
+    && check_compiled_bi(mk_bin_fn(IR_CMP_LT, IR_INT_CHECKED, false), RT_SYM_BI_CMP)
+    && check_compiled_bi(mk_bin_fn(IR_CMP_LE, IR_INT_CHECKED, false), RT_SYM_BI_CMP)
+    && check_compiled_bi(mk_bin_fn(IR_CMP_GT, IR_INT_CHECKED, false), RT_SYM_BI_CMP);
+  mul_img = arm64_compile_cfg_fn(mk_bin_fn(IR_MUL, IR_INT_CHECKED, false));
+  div_img = arm64_compile_cfg_fn(mk_bin_fn(IR_SDIV, IR_INT_CHECKED, false));
+  mod_img = arm64_compile_cfg_fn(mk_bin_fn(IR_SDIV, IR_INT_CHECKED_MOD, false));
+  all_ok
+    && count_op(mul_img, A64_OP_SMULH, -1) == 1
+    && count_op(div_img, A64_OP_BRK, A64_TRAP_DIV_ZERO) == 1
+    && count_op(div_img, A64_OP_BRK, A64_TRAP_DIV_OVERFLOW) == 0
+    && count_op(div_img, A64_OP_B, -1) >= 2
+    && count_op(mod_img, A64_OP_BRK, A64_TRAP_DIV_ZERO) == 1
+    && count_op(mod_img, A64_OP_BRK, A64_TRAP_DIV_OVERFLOW) == 0
+}
+
+/// Verifies unchecked (`imm == 0`) and `@cryptosafe` functions emit ZERO BigInt relocations or symbols.
+test_arm64_unchecked_and_cryptosafe() -> bool {
+  // "g_s1_bigint_active"
+  sym_active = [103, 95, 115, 49, 95, 98, 105, 103, 105, 110, 116, 95, 97, 99, 116, 105, 118, 101];
+  // "s1_int_add_slow"
+  sym_add = [115, 49, 95, 105, 110, 116, 95, 97, 100, 100, 95, 115, 108, 111, 119];
+  u_img = arm64_compile_cfg_fn(mk_bin_fn(IR_ADD, 0, false));
+  u_elf = arm64_emit_elf64(
+    u_img.code,
+    u_img.rodata,
+    [0],
+    [u_img.code.len],
+    u_img.reloc_offs,
+    u_img.reloc_kinds,
+    u_img.reloc_syms,
+    u_img.reloc_addends,
+  );
+  cs_img = arm64_compile_cfg_fn(mk_bin_fn(IR_ADD, IR_INT_CHECKED, true));
+  c_img = arm64_compile_cfg_fn(mk_bin_fn(IR_ADD, IR_INT_CHECKED, false));
+  c_elf = arm64_emit_elf64(
+    c_img.code,
+    c_img.rodata,
+    [0],
+    [c_img.code.len],
+    c_img.reloc_offs,
+    c_img.reloc_kinds,
+    c_img.reloc_syms,
+    c_img.reloc_addends,
+  );
+  c_mac = arm64_emit_macho64(
+    c_img.code,
+    c_img.rodata,
+    [0],
+    [c_img.code.len],
+    c_img.reloc_offs,
+    c_img.reloc_kinds,
+    c_img.reloc_syms,
+    c_img.reloc_addends,
+  );
+  u_img.status == 0
+    && !has_bigint_reloc(u_img.reloc_syms)
+    && u_elf.len > 64
+    && !bytes_contain(u_elf, sym_active)
+    && cs_img.status == 0
+    && !has_bigint_reloc(cs_img.reloc_syms)
+    && verify_meets_with_relocs(cs_img.words, cs_img.reloc_offs).ok
+    && c_elf.len > 64
+    && bytes_contain(c_elf, sym_active)
+    && bytes_contain(c_elf, sym_add)
+    && c_mac.len > 288
+    && bytes_contain(c_mac, sym_active)
+    && bytes_contain(c_mac, sym_add)
+}
+
+/// Verifies regalloc treats checked ops as call barriers so live values survive slow-path `BL`.
+test_arm64_regalloc_call_barrier() -> bool {
+  fn = IrFunc(
+    num_blocks: 1,
+    ops: [IR_PARAM, IR_PARAM, IR_ADD, IR_ADD, IR_RET],
+    vty: [VTY_I64, VTY_I64, VTY_I64, VTY_I64, VTY_VOID],
+    blk: [0, 0, 0, 0, 0],
+    a0: [0, 0, 0, 0, 3],
+    a1: [0, 0, 1, 2, -1],
+    a2: [0, 0, 0, 0, 0],
+    imm: [0, 1, IR_INT_CHECKED, 0, 0],
+    aux: [0, 0, 0, 0, 0],
+    is_secret: [0, 0, 0, 0, 0],
+    call_args: [],
+    edge_start: [],
+    edge_len: [],
+    edge_dsts: [],
+    edge_srcs: [],
+    switch_targets: [],
+    rodata_words: [],
+    cryptosafe: false,
+    host_feats: tier_armv8_4_dit(),
+    max_gpr: 16,
+    max_fp: 8,
+  );
+  ra = arm64_regalloc_cfg(fn);
+  p_a = gi(ra.vreg_phys, 0, -1);
+  img = arm64_compile_cfg_fn(fn);
+  (p_a < 0 || p_a >= 19) && img.status == 0 && verify_meets_with_relocs(img.words, img.reloc_offs).ok
+} test {
+  test_arm64_smulh_roundtrip() -> true,
+  test_arm64_checked_all_seven_ops() -> true,
+  test_arm64_unchecked_and_cryptosafe() -> true,
+  test_arm64_regalloc_call_barrier() -> true,
+}
+
+/// Runnable entrypoint for 4-way differential parity (`zed-kernel == JIT == AOT`).
+main() -> int = if test_arm64_smulh_roundtrip()
+  && test_arm64_checked_all_seven_ops()
+  && test_arm64_unchecked_and_cryptosafe()
+  && test_arm64_regalloc_call_barrier() { 0 } else { 1 };

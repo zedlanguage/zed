@@ -10,6 +10,7 @@ import consts.{A64_ARG_REG_COUNT, A64_CALLEE_SAVED_LO, A64_SIMD_CALLEE_LO, A64_S
 import ir.{IrFunc, ir_op_is_call, ir_op_is_fp_dst, ir_op_produces_val};
 
 import ir_consts.{
+  ir_op_is_checked_int,
   IR_ADD,
   IR_BLOCK_PARAM,
   IR_BR_IF,
@@ -146,7 +147,8 @@ local scan_block_meta(fn: IrFunc) -> {
     if op == IR_BLOCK_PARAM {
       blk_phi_end' = set_i(blk_phi_end, b, i);
     };
-    c_now = calls + (if ir_op_is_call(op) then 1 else 0);
+    is_bi = !fn.cryptosafe && ir_op_is_checked_int(op, gi(fn.imm, i, 0));
+    c_now = calls + (if ir_op_is_call(op) || is_bi then 1 else 0);
     calls' = c_now;
     call_pfx' = call_pfx.push(c_now);
     if op == IR_CALL_DIRECT || op == IR_CALL_INDIRECT {

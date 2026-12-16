@@ -107,6 +107,7 @@ import lower_ir.{
   ZIR_I64_CONST,
   ZIR_I64_DIV_S,
   ZIR_I64_LOAD,
+  ZIR_I64_NEG,
   ZIR_I64_REM_S,
   ZIR_I64_STORE,
   ZIR_I64_TRUNC_F64_S,
@@ -131,6 +132,9 @@ local F64_QNAN_B6 = 248;
 
 /// Canonical IEEE-754 quiet NaN (`0x7FF8_0000_0000_0000`) high-byte 7 (`0x7F`).
 local F64_QNAN_B7 = 127;
+
+/// Core WebAssembly `i64.mul` opcode byte (`0x7E` = `126`).
+local WASM_OP_I64_MUL = 126;
 
 /// Lowers one WasmGC Low-ZIR opcode (`ZIR_GC_STRUCT_NEW..=ZIR_GC_REF_CAST`) onto [buf], requiring `use_gc`.
 local lower_gc_op(buf: [int], op: int, a0: int, a1: int, use_gc: bool) -> [int]
@@ -185,6 +189,7 @@ local lower_ctrl_op(
   depth: int,
   num_funcs: int,
   ty_offset: int,
+  fn_offset: int,
 ) -> [int] | #cryptosafeViolation | #wasmInvalidBrTable | #wasmInvalidZirOp {
   if op == ZIR_BLOCK || op == ZIR_LOOP || op == ZIR_IF {
     if op == ZIR_IF && is_cryptosafe && a1 != 0 { #cryptosafeViolation } else if !is_valid_block_type(a0) {
@@ -203,7 +208,12 @@ local lower_ctrl_op(
   } else if op == ZIR_CALL || op == ZIR_RETURN_CALL || op == ZIR_CALL_INDIRECT {
     if a0 < 0 || a0 >= num_funcs { #wasmInvalidZirOp } else if op == ZIR_CALL_INDIRECT {
       push_uleb_unchecked(buf.push(WASM_OP_CALL_INDIRECT), ty_offset + a0).push(0)
-    } else { push_uleb_unchecked(buf.push(if op == ZIR_CALL then WASM_OP_CALL else WASM_OP_RETURN_CALL), a0) }
+    } else {
+      push_uleb_unchecked(
+        buf.push(if op == ZIR_CALL then WASM_OP_CALL else WASM_OP_RETURN_CALL),
+        fn_offset + a0,
+      )
+    }
   } else if op == ZIR_BR_TABLE {
     if is_cryptosafe { #cryptosafeViolation } else if a0 < 0 || a0 >= br_tables.len || a1 < 0 || a1 > depth {
       #wasmInvalidBrTable
@@ -254,13 +264,14 @@ lower_one_op(
   depth: int,
   num_funcs: int,
   num_locals: int,
+  fn_offset: int,
 ) -> [int] | LowerErr {
   if op >= ZIR_GC_STRUCT_NEW && op <= ZIR_GC_REF_CAST { lower_gc_op(buf, op, a0, a1, use_gc) } else if op
     >= ZIR_I64_LOAD
     && op <= ZIR_F64_STORE { lower_mem_op(buf, op, a0, has_mem, is_cryptosafe) } else if op >= ZIR_BLOCK
     && op <= ZIR_CALL_INDIRECT {
     ty_off = if use_gc then ZED_STD_GC_TYPE_COUNT else 0;
-    lower_ctrl_op(buf, op, a0, a1, br_tables, is_cryptosafe, depth, num_funcs, ty_off)
+    lower_ctrl_op(buf, op, a0, a1, br_tables, is_cryptosafe, depth, num_funcs, ty_off, fn_offset)
   } else if op == ZIR_I32_CONST || op == ZIR_I64_CONST {
     lo = if op == ZIR_I32_CONST then WASM_MIN_I32() else WASM_MIN_I64();
     hi = if op == ZIR_I32_CONST then WASM_MAX_I32() else WASM_MAX_I64();
@@ -291,6 +302,8 @@ lower_one_op(
       b2 = push_uleb_unchecked(b1.push(WASM_OP_LOCAL_GET), a0);
       push_uleb_unchecked(b2.push(WASM_OP_LOCAL_GET), a0).push(WASM_OP_F64_NE).push(WASM_OP_SELECT)
     }
+  } else if op == ZIR_I64_NEG {
+    push_sleb_unchecked(buf.push(WASM_OP_I64_CONST), -1).push(WASM_OP_I64_MUL)
   } else {
     ct_bad = is_cryptosafe
       && (op == ZIR_I64_DIV_S || op == ZIR_I64_REM_S || op >= ZIR_F64_ADD && op <= ZIR_I64_TRUNC_F64_S);

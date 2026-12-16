@@ -1,0 +1,313 @@
+//! Overflow-checked 64-bit `int` lowering to zero-GC Perceus-RC `S1BigInt` Wasm imports (`PortCaps = []`).
+//!
+//! Mirrors `zed/backend/x64_full/lower_bigint.zed` (Merge #391) and `zed/backend/arm64_full/lower_bigint.zed`
+//! for core WebAssembly (`wasm_full`):
+//! - Fast path executes pure Wasm32 `i64` arithmetic with exact signed-overflow guards and zero heap
+//!   allocation when `g_s1_bigint_active == 0` and no overflow occurs.
+//! - On signed 64-bit overflow, `i64::MIN div/mod (-1)` (never trapping!), or active `S1BigInt` mode
+//!   (`g_s1_bigint_active != 0`), invokes `"env"` imported helpers
+//!   `s1_int_{add,sub,mul,neg,div,mod,cmp}_slow`.
+//! - Modules without checked-int ops and `@cryptosafe` modules emit ZERO BigInt imports, ZERO extra types,
+//!   and ZERO scratch locals (bit-for-bit identical to unchecked lowering).
+
+import consts.{
+  WASM_EXT_GLOBAL,
+  WASM_MUT_VAR,
+  WASM_OP_CALL,
+  WASM_OP_ELSE,
+  WASM_OP_END,
+  WASM_OP_GLOBAL_GET,
+  WASM_OP_I32_CONST,
+  WASM_OP_I64_ADD,
+  WASM_OP_I64_CONST,
+  WASM_OP_I64_REM_S,
+  WASM_OP_I64_SUB,
+  WASM_OP_IF,
+  WASM_OP_LOCAL_GET,
+  WASM_OP_LOCAL_SET,
+  WASM_OP_LOCAL_TEE,
+  WASM_VAL_I32,
+  WASM_VAL_I64,
+};
+
+import leb128.{WASM_MIN_I64, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+
+import lower_ir.{
+  ZIR_I64_ADD,
+  ZIR_I64_DIV_S,
+  ZIR_I64_EQ,
+  ZIR_I64_GE_S,
+  ZIR_I64_GT_S,
+  ZIR_I64_LE_S,
+  ZIR_I64_LT_S,
+  ZIR_I64_MUL,
+  ZIR_I64_NE,
+  ZIR_I64_NEG,
+  ZIR_I64_REM_S,
+  ZIR_I64_SUB,
+  ZIR_INT_CHECKED,
+  ZirFunc,
+  map_simple_core_op,
+  zb_finish,
+  zb_new,
+};
+
+import sections.{BLOCK_VOID, emit_import_section, encode_func_import, encode_func_type, encode_wasm_name};
+
+// --- 1. Imported Function / Global Indices & ABI Constants ---
+
+/// Imported Wasm function index for `env.s1_int_add_slow` (`0`).
+WASM_BI_FN_ADD = 0;
+
+/// Imported Wasm function index for `env.s1_int_sub_slow` (`1`).
+WASM_BI_FN_SUB = 1;
+
+/// Imported Wasm function index for `env.s1_int_mul_slow` (`2`).
+WASM_BI_FN_MUL = 2;
+
+/// Imported Wasm function index for `env.s1_int_neg_slow` (`3`).
+WASM_BI_FN_NEG = 3;
+
+/// Imported Wasm function index for `env.s1_int_div_slow` (`4`).
+WASM_BI_FN_DIV = 4;
+
+/// Imported Wasm function index for `env.s1_int_mod_slow` (`5`).
+WASM_BI_FN_MOD = 5;
+
+/// Imported Wasm function index for `env.s1_int_cmp_slow` (`6`).
+WASM_BI_FN_CMP = 6;
+
+/// Number of imported BigInt helper functions (`7`), shifting defined function indices when active.
+WASM_BI_IMPORT_FN_COUNT = 7;
+
+/// Number of extra Type section entries emitted when BigInt imports are active (`3`).
+WASM_BI_EXTRA_TYPE_COUNT = 3;
+
+/// Number of scratch `i64` locals appended to each function containing checked-int ops (`3`).
+WASM_BI_SCRATCH_LOCALS = 3;
+
+/// Core Wasm opcode bytes used by checked 64-bit integer guards.
+local WASM_OP_I64_EQZ = 80;
+
+local WASM_OP_I64_EQ = 81;
+
+local WASM_OP_I64_NE = 82;
+
+local WASM_OP_I64_LT_S = 83;
+
+local WASM_OP_I32_AND = 113;
+
+local WASM_OP_I64_MUL = 126;
+
+local WASM_OP_I64_DIV_S = 127;
+
+local WASM_OP_I64_AND = 131;
+
+local WASM_OP_I64_XOR = 133;
+
+/// Imported Wasm global index for `env.g_s1_bigint_active` (`0`, mutable `i32`).
+local WASM_BI_GLOBAL_ACTIVE = 0;
+
+/// Canonical `s1_int_cmp_slow` ABI condition code for `==` (`4`).
+local ABI_CC_EQ = 4;
+
+/// Canonical `s1_int_cmp_slow` ABI condition code for `!=` (`5`).
+local ABI_CC_NE = 5;
+
+/// Canonical `s1_int_cmp_slow` ABI condition code for `<` (`12`).
+local ABI_CC_LT = 12;
+
+/// Canonical `s1_int_cmp_slow` ABI condition code for `>=` (`13`).
+local ABI_CC_GE = 13;
+
+/// Canonical `s1_int_cmp_slow` ABI condition code for `<=` (`14`).
+local ABI_CC_LE = 14;
+
+/// Canonical `s1_int_cmp_slow` ABI condition code for `>` (`15`).
+local ABI_CC_GT = 15;
+
+// --- 2. Detection & Type/Import Section Builders ---
+
+/// Returns `true` iff `(op, a1)` requests exact overflow-checked 64-bit `int` lowering.
+///
+/// ## Params
+/// - [op]: Low-ZIR opcode (`ZIR_I64_ADD`, `SUB`, `MUL`, `DIV_S`, `REM_S`, `NEG`, or `EQ..=GE_S`).
+/// - [a1]: Secondary immediate flag (`ZIR_INT_CHECKED = 1`).
+///
+/// ## Returns
+/// `true` iff [op] must be lowered through the `S1BigInt` overflow-checked fast/slow path.
+zir_op_is_checked_int(op: int, a1: int) -> bool = a1 == ZIR_INT_CHECKED
+  && (op == ZIR_I64_ADD
+    || op == ZIR_I64_SUB
+    || op == ZIR_I64_MUL
+    || op == ZIR_I64_DIV_S
+    || op == ZIR_I64_REM_S
+    || op == ZIR_I64_NEG
+    || op >= ZIR_I64_EQ && op <= ZIR_I64_GE_S);
+
+/// Returns `true` iff function [f] contains at least one overflow-checked 64-bit `int` instruction.
+func_has_checked_int(f: ZirFunc) -> bool = loop i {
+  initial .found = false;
+  while i < f.ops.len && !found;
+  if zir_op_is_checked_int(get_byte(f.ops, i, -1), get_byte(f.arg1, i, 0)) {
+    found' = true;
+  };
+}.found;
+
+/// Returns `true` iff any function in [funcs] contains an overflow-checked 64-bit `int` instruction.
+module_has_checked_int(funcs: [ZirFunc]) -> bool = loop i {
+  initial .found = false;
+  while i < funcs.len && !found;
+  f = funcs[i] else #outOfBounds -> zb_finish("", [], BLOCK_VOID(), [], zb_new());
+  if func_has_checked_int(f) {
+    found' = true;
+  };
+}.found;
+
+/// Encodes the 3 BigInt helper function signatures: `(i64,i64)->i64`, `(i64)->i64`, `(i64,i64,i32)->i32`.
+emit_bigint_type_entries() -> [int] {
+  t_bin = encode_func_type([WASM_VAL_I64, WASM_VAL_I64], [WASM_VAL_I64]);
+  t_un = encode_func_type([WASM_VAL_I64], [WASM_VAL_I64]);
+  t_cmp = encode_func_type([WASM_VAL_I64, WASM_VAL_I64, WASM_VAL_I32], [WASM_VAL_I32]);
+  append_bytes(append_bytes(t_bin, t_un), t_cmp)
+}
+
+/// Encodes the mutable `i32` global import `("env", "g_s1_bigint_active", (mut i32))`.
+local encode_bigint_active_global_import() -> [int] {
+  b0 = append_bytes(encode_wasm_name("env"), encode_wasm_name("g_s1_bigint_active"));
+  b0.push(WASM_EXT_GLOBAL).push(WASM_VAL_I32).push(WASM_MUT_VAR)
+}
+
+/// Emits the Wasm Import section (`2`) declaring all 7 `s1_int_*_slow` functions plus `g_s1_bigint_active`.
+///
+/// ## Params
+/// - [bi_ty_base]: Type index of the first BigInt signature (`(i64, i64) -> i64`).
+///
+/// ## Returns
+/// Complete framed Import section bytes (`8` imports from `"env"`).
+emit_bigint_import_section(bi_ty_base: int[0..]) -> [int] {
+  ty_bin = bi_ty_base;
+  ty_un = bi_ty_base + 1;
+  ty_cmp = bi_ty_base + 2;
+  e0 = encode_func_import("env", "s1_int_add_slow", ty_bin);
+  e1 = append_bytes(e0, encode_func_import("env", "s1_int_sub_slow", ty_bin));
+  e2 = append_bytes(e1, encode_func_import("env", "s1_int_mul_slow", ty_bin));
+  e3 = append_bytes(e2, encode_func_import("env", "s1_int_neg_slow", ty_un));
+  e4 = append_bytes(e3, encode_func_import("env", "s1_int_div_slow", ty_bin));
+  e5 = append_bytes(e4, encode_func_import("env", "s1_int_mod_slow", ty_bin));
+  e6 = append_bytes(e5, encode_func_import("env", "s1_int_cmp_slow", ty_cmp));
+  e7 = append_bytes(e6, encode_bigint_active_global_import());
+  emit_import_section(WASM_BI_IMPORT_FN_COUNT + 1, e7)
+}
+
+// --- 3. Exact Wasm32 Overflow-Checked Instruction Emitters ---
+
+local push_lget(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP_LOCAL_GET), idx);
+
+local push_lset(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP_LOCAL_SET), idx);
+
+local push_ltee(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP_LOCAL_TEE), idx);
+
+local push_call(buf: [int], fn_idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP_CALL), fn_idx);
+
+local push_i64c(buf: [int], v: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP_I64_CONST), v);
+
+local push_bi_active_if(buf: [int], res_ty: int) -> [int] = push_uleb_unchecked(
+  buf.push(WASM_OP_GLOBAL_GET),
+  WASM_BI_GLOBAL_ACTIVE,
+)
+  .push(WASM_OP_IF)
+  .push(res_ty);
+
+/// Emits checked `i64.add` or `i64.sub` using scratch locals `(sa, sb, sr)`.
+local lower_wasm_checked_add_sub(buf: [int], is_add: bool, sa: int, sb: int, sr: int) -> [int] {
+  slow_fn = if is_add then WASM_BI_FN_ADD else WASM_BI_FN_SUB;
+  wop = if is_add then WASM_OP_I64_ADD else WASM_OP_I64_SUB;
+  b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL_I64);
+  b1 = push_call(push_lget(push_lget(b0, sa), sb), slow_fn).push(WASM_OP_ELSE);
+  b2 = push_lset(push_lget(push_lget(b1, sa), sb).push(wop), sr);
+  // Overflow: add => ((sa ^ sr) & (sb ^ sr)) < 0; sub => ((sa ^ sb) & (sa ^ sr)) < 0.
+  lhs1 = if is_add then sr else sb;
+  rhs0 = if is_add then sb else sa;
+  b3 = push_lget(push_lget(b2, sa), lhs1).push(WASM_OP_I64_XOR);
+  b4 = push_lget(push_lget(b3, rhs0), sr).push(WASM_OP_I64_XOR).push(WASM_OP_I64_AND);
+  b5 = push_i64c(b4, 0).push(WASM_OP_I64_LT_S).push(WASM_OP_IF).push(WASM_VAL_I64);
+  b6 = push_call(push_lget(push_lget(b5, sa), sb), slow_fn).push(WASM_OP_ELSE);
+  push_lget(b6, sr).push(WASM_OP_END).push(WASM_OP_END)
+}
+
+/// Emits checked `i64.neg` (`0 - a`, promoting `i64::MIN` to `s1_int_neg_slow`).
+local lower_wasm_checked_neg(buf: [int], sa: int) -> [int] {
+  b0 = push_bi_active_if(push_lset(buf, sa), WASM_VAL_I64);
+  b1 = push_call(push_lget(b0, sa), WASM_BI_FN_NEG).push(WASM_OP_ELSE);
+  b2 = push_i64c(push_lget(b1, sa), WASM_MIN_I64()).push(WASM_OP_I64_EQ).push(WASM_OP_IF).push(WASM_VAL_I64);
+  b3 = push_call(push_lget(b2, sa), WASM_BI_FN_NEG).push(WASM_OP_ELSE);
+  push_lget(push_i64c(b3, 0), sa).push(WASM_OP_I64_SUB).push(WASM_OP_END).push(WASM_OP_END)
+}
+
+/// Emits checked `i64.div_s` or `i64.rem_s` promoting `i64::MIN / -1` to `s1_int_{div,mod}_slow` (no trap!).
+local lower_wasm_checked_div_mod(buf: [int], is_div: bool, sa: int, sb: int) -> [int] {
+  slow_fn = if is_div then WASM_BI_FN_DIV else WASM_BI_FN_MOD;
+  wop = if is_div then WASM_OP_I64_DIV_S else WASM_OP_I64_REM_S;
+  b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL_I64);
+  b1 = push_call(push_lget(push_lget(b0, sa), sb), slow_fn).push(WASM_OP_ELSE);
+  b2 = push_i64c(push_lget(b1, sb), -1).push(WASM_OP_I64_EQ);
+  b3 = push_i64c(push_lget(b2, sa), WASM_MIN_I64()).push(WASM_OP_I64_EQ).push(WASM_OP_I32_AND);
+  b4 = b3.push(WASM_OP_IF).push(WASM_VAL_I64);
+  b5 = push_call(push_lget(push_lget(b4, sa), sb), slow_fn).push(WASM_OP_ELSE);
+  push_lget(push_lget(b5, sa), sb).push(wop).push(WASM_OP_END).push(WASM_OP_END)
+}
+
+/// Emits checked `i64.mul` with exact trap-free overflow detection via `r / a != b`.
+local lower_wasm_checked_mul(buf: [int], sa: int, sb: int, sr: int) -> [int] {
+  b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL_I64);
+  b1 = push_call(push_lget(push_lget(b0, sa), sb), WASM_BI_FN_MUL).push(WASM_OP_ELSE);
+  // Guard `a == 0` -> 0 (prevents div-by-zero in `r / a`).
+  b2 = push_lget(b1, sa).push(WASM_OP_I64_EQZ).push(WASM_OP_IF).push(WASM_VAL_I64);
+  b3 = push_i64c(b2, 0).push(WASM_OP_ELSE);
+  // Guard `a == -1 && b == i64::MIN` -> slow path (prevents `r / a` trap).
+  b4 = push_i64c(push_lget(b3, sa), -1).push(WASM_OP_I64_EQ);
+  b5 = push_i64c(push_lget(b4, sb), WASM_MIN_I64()).push(WASM_OP_I64_EQ).push(WASM_OP_I32_AND);
+  b6 = b5.push(WASM_OP_IF).push(WASM_VAL_I64);
+  b7 = push_call(push_lget(push_lget(b6, sa), sb), WASM_BI_FN_MUL).push(WASM_OP_ELSE);
+  // Check `(a * b) / a != b`.
+  b8 = push_ltee(push_lget(push_lget(b7, sa), sb).push(WASM_OP_I64_MUL), sr);
+  b9 = push_lget(b8, sa).push(WASM_OP_I64_DIV_S);
+  b10 = push_lget(b9, sb).push(WASM_OP_I64_NE).push(WASM_OP_IF).push(WASM_VAL_I64);
+  b11 = push_call(push_lget(push_lget(b10, sa), sb), WASM_BI_FN_MUL).push(WASM_OP_ELSE);
+  push_lget(b11, sr).push(WASM_OP_END).push(WASM_OP_END).push(WASM_OP_END).push(WASM_OP_END)
+}
+
+/// Emits checked `i64.{eq,ne,lt_s,gt_s,le_s,ge_s}` dispatching to `s1_int_cmp_slow` when BigInt is active.
+local lower_wasm_checked_cmp(buf: [int], op: int, sa: int, sb: int) -> [int] {
+  abi_cc = if op == ZIR_I64_EQ then ABI_CC_EQ else if op == ZIR_I64_NE then ABI_CC_NE else if op
+    == ZIR_I64_LT_S then ABI_CC_LT else if op == ZIR_I64_GT_S then ABI_CC_GT else if op
+    == ZIR_I64_LE_S then ABI_CC_LE else ABI_CC_GE;
+  wop = map_simple_core_op(op);
+  b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL_I32);
+  b1 = push_sleb_unchecked(push_lget(push_lget(b0, sa), sb).push(WASM_OP_I32_CONST), abi_cc);
+  b2 = push_call(b1, WASM_BI_FN_CMP).push(WASM_OP_ELSE);
+  push_lget(push_lget(b2, sa), sb).push(wop).push(WASM_OP_END)
+}
+
+/// Lowers one overflow-checked 64-bit integer Low-ZIR op onto [buf] using scratch locals `scratch_base..+2`.
+///
+/// ## Params
+/// - [buf]: Destination Wasm instruction byte buffer.
+/// - [op]: Checked Low-ZIR opcode (`ZIR_I64_ADD`, `SUB`, `MUL`, `DIV_S`, `REM_S`, `NEG`, or `EQ..=GE_S`).
+/// - [scratch_base]: First of 3 reserved `i64` scratch local indices (`sa`, `sb`, `sr`).
+///
+/// ## Returns
+/// Extended Wasm instruction byte buffer.
+lower_wasm_checked_int_op(buf: [int], op: int, scratch_base: int) -> [int] {
+  sa = scratch_base;
+  sb = scratch_base + 1;
+  sr = scratch_base + 2;
+  if op == ZIR_I64_ADD || op == ZIR_I64_SUB {
+    lower_wasm_checked_add_sub(buf, op == ZIR_I64_ADD, sa, sb, sr)
+  } else if op == ZIR_I64_NEG { lower_wasm_checked_neg(buf, sa) } else if op == ZIR_I64_DIV_S
+    || op == ZIR_I64_REM_S { lower_wasm_checked_div_mod(buf, op == ZIR_I64_DIV_S, sa, sb) } else if op
+    == ZIR_I64_MUL { lower_wasm_checked_mul(buf, sa, sb, sr) } else {
+    lower_wasm_checked_cmp(buf, op, sa, sb)
+  }
+}
