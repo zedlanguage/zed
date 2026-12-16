@@ -185,8 +185,9 @@ unit_graph_lookup_path(g: UnitGraph, path: [SymId]) -> UnitId | #none = match g.
 unit_graph_add_import(g: UnitGraph, importer: UnitId, spec: ImportSpec) -> UnitGraph = if importer.raw >= 0
   && importer.raw < g.units.len {
   info = g.units[importer.raw] else #outOfBounds -> dummy_unit_info();
+  g0 = unit_graph_set(g, importer, dummy_unit_info());
   imps: [ImportSpec] = info.imports;
-  unit_graph_set(g, importer, info with { imports = imps.push(spec) })
+  unit_graph_set(g0, importer, info with { imports = imps.push(spec) })
 } else { g };
 
 /// Grants [capability] to [unit].
@@ -201,8 +202,9 @@ unit_graph_add_import(g: UnitGraph, importer: UnitId, spec: ImportSpec) -> UnitG
 unit_graph_grant_capability(g: UnitGraph, unit: UnitId, capability: SymId) -> UnitGraph = if unit.raw >= 0
   && unit.raw < g.units.len {
   info = g.units[unit.raw] else #outOfBounds -> dummy_unit_info();
+  g0 = unit_graph_set(g, unit, dummy_unit_info());
   unit_graph_set(
-    g,
+    g0,
     unit,
     info with { granted_capabilities = sym_set_insert(info.granted_capabilities, capability) },
   )
@@ -220,8 +222,9 @@ unit_graph_grant_capability(g: UnitGraph, unit: UnitId, capability: SymId) -> Un
 unit_graph_require_capability(g: UnitGraph, unit: UnitId, capability: SymId) -> UnitGraph = if unit.raw >= 0
   && unit.raw < g.units.len {
   info = g.units[unit.raw] else #outOfBounds -> dummy_unit_info();
+  g0 = unit_graph_set(g, unit, dummy_unit_info());
   unit_graph_set(
-    g,
+    g0,
     unit,
     info with { required_capabilities = sym_set_insert(info.required_capabilities, capability) },
   )

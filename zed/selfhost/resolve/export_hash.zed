@@ -201,12 +201,11 @@ local group_summaries(items: [ExportSummary]) -> ([GroupedSummary], Map(Utf8Stri
         idx_map' = idx_map.set(key, buckets.len);
         buckets' = buckets.push(GroupedSummary(name: item.name, kind: item.kind, digests: [item.digest]));
       },
-      pos -> {
+      pos -> if pos >= 0 && pos < buckets.len {
         cur: GroupedSummary = buckets[pos] else #outOfBounds -> dummy_g;
+        b0: [GroupedSummary] = buckets.set(pos, dummy_g) else #outOfBounds -> [];
         upd = cur with { digests = cur.digests.push(item.digest) };
-        buckets' = if pos >= 0 && pos < buckets.len { buckets.set(pos, upd) else #outOfBounds -> [] } else {
-          buckets
-        };
+        buckets' = b0.set(pos, upd) else #outOfBounds -> [];
       },
     };
   };

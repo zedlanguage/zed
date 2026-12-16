@@ -162,7 +162,9 @@ local str_arr_eq(a: [Utf8String], b: [Utf8String]) -> bool = a.len == b.len
   && loop i {
     initial .ok = true;
     while i < a.len && ok;
-    ok' = (a[i] else #outOfBounds -> "") == (b[i] else #outOfBounds -> "");
+    ai = a[i] else #outOfBounds -> "";
+    bi = b[i] else #outOfBounds -> "";
+    ok' = ai == bi;
   }.ok;
 
 /// Verifies [iface] unit counts, paths, source hashes, declaration spans, and bundle hash against [specs].

@@ -273,28 +273,26 @@ ctx_record_decl_def(ctx: WalkCtx, decl_id: int, def_id: DefId) -> WalkCtx {
   empty_ds: [DefId] = [];
   cur_list: [DefId] = ctx.decl_all_defs.get(decl_id) else #notFound -> empty_ds;
   // Deduplicate unit-local DefIds in `O(1)` using `recorded_decl_defs[def - base]`.
+  all0 = ctx.decl_all_defs.set(decl_id, empty_ds);
   if def_id.raw >= ctx.base_def_idx {
     rel = def_id.raw - ctx.base_def_idx;
     grown = grow_ints(ctx.recorded_decl_defs, rel, -1);
     if get_int(grown, rel, -1) == decl_id {
       ctx with {
         decl_defs = next_primary,
-        decl_all_defs = ctx.decl_all_defs.set(decl_id, cur_list),
+        decl_all_defs = all0.set(decl_id, cur_list),
         recorded_decl_defs = grown,
       }
     } else {
       ctx with {
         decl_defs = next_primary,
-        decl_all_defs = ctx.decl_all_defs.set(decl_id, cur_list.push(def_id)),
+        decl_all_defs = all0.set(decl_id, cur_list.push(def_id)),
         recorded_decl_defs = set_int_at(grown, rel, decl_id),
       }
     }
   } else {
     // Pre-existing (e.g. prelude) DefIds bypass unit-local dense dedup, matching Rust.
-    ctx with {
-      decl_defs = next_primary,
-      decl_all_defs = ctx.decl_all_defs.set(decl_id, cur_list.push(def_id)),
-    }
+    ctx with { decl_defs = next_primary, decl_all_defs = all0.set(decl_id, cur_list.push(def_id)) }
   }
 }
 

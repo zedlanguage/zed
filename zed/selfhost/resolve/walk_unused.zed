@@ -252,7 +252,8 @@ local ctx_mark_chain_read(ctx: WalkCtx, list_id: int, chain_len: int) -> WalkCtx
           if is_loc {
             // Active `local` overload halts prefix advance until body exits.
             plist: [(int, DefId)] = pend.get(list_id) else #notFound -> empty_p;
-            pend' = pend.set(list_id, plist.push((marked, def_id)));
+            pend0 = pend.set(list_id, empty_p);
+            pend' = pend0.set(list_id, plist.push((marked, def_id)));
             halted' = true;
           } else {
             // Public active overload is not MustRead; skip and continue.

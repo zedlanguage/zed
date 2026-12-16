@@ -114,12 +114,10 @@ env_define_unit_alias(env: LexicalEnv, alias: SymId, unit: UnitId, span: Span) -
         )
       }
     } else {
+      us0 = env.unit_stacks.set(alias.raw, empty_u);
       next_st = st.push(UnitAliasEntry(scope:, unit:, span:));
       #bindOk(
-        env with {
-          unit_stacks = env.unit_stacks.set(alias.raw, next_st),
-          trail = env.trail.push(#trailUnit(alias)),
-        },
+        env with { unit_stacks = us0.set(alias.raw, next_st), trail = env.trail.push(#trailUnit(alias)) },
       )
     }
   }
@@ -166,6 +164,8 @@ local push_selective_val_fresh(
   overloadable: bool,
 ) -> LexicalEnv {
   was_empty = st.len == 0;
+  empty_v: [ValEntry] = [];
+  vs0 = env.val_stacks.set(name.raw, empty_v);
   created = overload_new_list(env.overloads, def_id);
   next_st = st.push(val_entry_new(scope, created[1], created[2], overloadable));
   next_vis = if was_empty then sym_set_insert(env.visible_val_syms, name) else env.visible_val_syms;
@@ -174,7 +174,7 @@ local push_selective_val_fresh(
   };
   env with {
     overloads = created[0],
-    val_stacks = env.val_stacks.set(name.raw, next_st),
+    val_stacks = vs0.set(name.raw, next_st),
     trail = env.trail.push(#trailValue(name)),
     visible_val_syms = next_vis,
     pending_val_spelling = next_pending,
@@ -237,20 +237,22 @@ env_bind_selective_value(
               ambiguous: if keep_ov then top.ambiguous else true,
               cached_overload: -1,
             );
+            vs0 = env.val_stacks.set(name.raw, empty_v);
             next_st = st.set(top_idx, upd) else #outOfBounds -> [];
-            #bindOk(env with { overloads = app[0], val_stacks = env.val_stacks.set(name.raw, next_st) })
+            #bindOk(env with { overloads = app[0], val_stacks = vs0.set(name.raw, next_st) })
           },
         }
       } else if overloadable
         && top.overloadable
         && !top.ambiguous
         && can_merge_cross_scope_overloads(env.scopes, env.defs, env.overloads, top, scope) {
+        vs0 = env.val_stacks.set(name.raw, empty_v);
         app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
         next_st = st.push(val_entry_new(scope, app[1], app[2], true));
         #bindOk(
           env with {
             overloads = app[0],
-            val_stacks = env.val_stacks.set(name.raw, next_st),
+            val_stacks = vs0.set(name.raw, next_st),
             trail = env.trail.push(#trailValue(name)),
           },
         )
@@ -298,20 +300,23 @@ env_bind_selective_type(env: LexicalEnv, name: SymId, def_id: DefId) -> LexicalE
     top: TyEntry = st[top_idx] else #outOfBounds -> dummy_ty_entry();
     ambs: [DefId] = top.ambiguous_defs;
     if top.def.raw == def_id.raw || defs_contains(ambs, def_id) { env } else {
+      ts0 = env.ty_stacks.set(name.raw, empty_t);
+      st0: [TyEntry] = st.set(top_idx, dummy_ty_entry()) else #outOfBounds -> [];
       amb0: [DefId] = if ambs.len == 0 then [top.def] else ambs;
       upd = top with { ambiguous_defs = amb0.push(def_id) };
-      next_st = st.set(top_idx, upd) else #outOfBounds -> [];
-      env with { ty_stacks = env.ty_stacks.set(name.raw, next_st) }
+      next_st = st0.set(top_idx, upd) else #outOfBounds -> [];
+      env with { ty_stacks = ts0.set(name.raw, next_st) }
     }
   } else {
     was_empty = st.len == 0;
+    ts0 = env.ty_stacks.set(name.raw, empty_t);
     next_st = st.push(TyEntry(scope:, def: def_id, ambiguous_defs: []));
     next_vis = if was_empty then sym_set_insert(env.visible_ty_syms, name) else env.visible_ty_syms;
     next_pending = if was_empty && env.has_ty_spelling { env.pending_ty_spelling.push(name) } else {
       env.pending_ty_spelling
     };
     env with {
-      ty_stacks = env.ty_stacks.set(name.raw, next_st),
+      ty_stacks = ts0.set(name.raw, next_st),
       trail = env.trail.push(#trailType(name)),
       visible_ty_syms = next_vis,
       pending_ty_spelling = next_pending,

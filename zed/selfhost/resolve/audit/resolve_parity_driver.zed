@@ -1,0 +1,123 @@
+//! 4-way differential parity driver (`--interp == --opt off == --opt release == stripped AOT ELF`) for
+//! `zed/selfhost/resolve/**` (`PortCaps = []`, `live_objects() == 0`).
+
+import resolve.cycles.{canonical_import_cycles};
+
+import resolve.deps.intern.{SymId, interner_intern, interner_new};
+
+import resolve.model.{DefId, UnitId};
+
+import resolve.overload.{
+  overload_append_or_fork,
+  overload_interner_new,
+  overload_list_slice,
+  overload_new_list,
+};
+
+import resolve.pins.{pin_file_parse};
+
+import resolve.prelude.{
+  prelude_config_empty,
+  scope_stack_define,
+  scope_stack_push,
+  scope_stack_pop,
+  scope_stack_new,
+};
+
+import resolve.scopes.{env_define_type, env_define_value, lexical_env_with_prelude};
+
+import resolve.scopes_core.{env_enter_scope, env_exit_scope, env_lookup_type, env_lookup_value};
+
+import resolve.unit_exports.{
+  ImportSpec,
+  exports_add_local_value,
+  exports_add_public_func,
+  exports_add_public_method,
+  exports_lookup_public_value,
+  unit_exports_new,
+};
+
+import resolve.units.{unit_graph_add_import, unit_graph_add_unit, unit_graph_new, unit_graph_topo_order};
+
+import span.types.{BytePos, FileId, Span};
+
+/// Number of monotonic overload appends exercised by the parity driver.
+local DRIVER_OVERLOAD_N = 32;
+
+/// Number of unit-graph imports attached in the parity driver.
+local DRIVER_IMPORT_N = 16;
+
+/// Small synthetic span at byte offset [lo].
+local sp(lo: int) -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: lo), end: BytePos(raw: lo + 1));
+
+/// Computes a deterministic checksum across all upgraded `resolve` subsystems.
+///
+/// ## Returns
+/// Deterministic integer checksum matching across interp, pre-PE/post-PE JIT, and stripped AOT ELF.
+run_resolve_parity_checksum() -> int {
+  (it0, sa) = interner_intern(interner_new(), "unit_a");
+  (it1, sb) = interner_intern(it0, "unit_b");
+  (it2, sf) = interner_intern(it1, "fn_x");
+  // 1. Monotonic overload chain (RC=1)
+  (ov0, lid, l0) = overload_new_list(overload_interner_new(), DefId(raw: 0));
+  ov_done = loop i {
+    initial .ov = ov0;
+    initial .cid = lid;
+    initial .clen = l0;
+    while i < DRIVER_OVERLOAD_N - 1;
+    st = overload_append_or_fork(ov, cid, clen, DefId(raw: i + 1));
+    ov' = st[0];
+    cid' = st[1];
+    clen' = st[2];
+  };
+  c_ov = overload_list_slice(ov_done.ov, ov_done.cid, ov_done.clen).len;
+  // 2. Lexical scope shadowing + type/value namespace separation + unwind (RC=1)
+  env0 = lexical_env_with_prelude(prelude_config_empty());
+  (env1, _) = env_enter_scope(env0, #skUnit, UnitId(raw: 0), sp(0));
+  env2 = match env_define_type(env1, sf, #dkType, #visPublic, sp(1), true) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  env3 = match env_define_value(env2, sf, #dkValue, #visPublic, sp(2), true, false) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  (env4, _) = env_enter_scope(env3, #skBlock, UnitId(raw: 0), sp(3));
+  env5 = match env_define_value(env4, sf, #dkLocal, #visLocal, sp(4), false, false) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  env6 = env_exit_scope(env5);
+  c_ty = match env_lookup_type(env6, sf) { #none -> 0, _ -> 1 };
+  (_, lk_val) = env_lookup_value(env6, sf);
+  c_val = match lk_val { #resSingle(_) -> 1, _ -> 0 };
+  // 3. UnitExports privacy + UnitGraph imports + cycle detection
+  ex0 = exports_add_local_value(
+    exports_add_public_method(
+      exports_add_public_func(unit_exports_new(), sf, DefId(raw: 1)),
+      sf,
+      DefId(raw: 2),
+    ),
+    sb,
+  );
+  c_priv = match exports_lookup_public_value(ex0, sb) { #pubValPrivate -> 1, _ -> 0 };
+  (g0, ua) = unit_graph_add_unit(unit_graph_new(), [sa]);
+  (g1, ub) = unit_graph_add_unit(g0, [sb]);
+  g2 = loop i {
+    initial .g = g1;
+    while i < DRIVER_IMPORT_N;
+    g' = unit_graph_add_import(g, ua, ImportSpec(path: [sb], target: #impUnit(-1), pin: -1, span: sp(i)));
+  }.g;
+  g3 = unit_graph_add_import(g2, ub, ImportSpec(path: [sa], target: #impUnit(-1), pin: -1, span: sp(99)));
+  c_cyc = match unit_graph_topo_order(g3) { #topoOrderErr(es) -> es.len, _ -> 0 };
+  c_rep = canonical_import_cycles(g3, it2).len;
+  // 4. ScopeStack + pins malformed negative control
+  st0 = scope_stack_push(scope_stack_new());
+  st1 = match scope_stack_define(st0, sa) { #scopeErr(_) -> st0, pair -> pair[0] };
+  c_st = scope_stack_pop(st1).frames.len;
+  c_pin = match pin_file_parse(FileId(raw: 0), "git bad\n") { #pinsErr(es) -> es.len, _ -> 0 };
+  c_ov * 1000 + c_ty * 100 + c_val * 10 + c_priv + c_cyc + c_rep + c_st + c_pin
+}
+
+/// Entry point printing and returning the parity checksum.
+main() -> int = run_resolve_parity_checksum();

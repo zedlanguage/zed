@@ -280,7 +280,8 @@ local resolve_fallback_cap_entries(
     inp: UnitGrantInput = ctx.inputs[e.unit_idx] else #outOfBounds -> dummy_unit_grant_input();
     bk = encode_slots_key(cap_grantors_allow_key(grantors, inp.path));
     cur: [FallbackEntry] = m.get(bk) else #notFound -> empty_fe;
-    m' = m.set(bk, cur.push(e));
+    m0 = m.set(bk, empty_fe);
+    m' = m0.set(bk, cur.push(e));
   }.m;
   b_keys = sort_strs(buckets.keys());
   if b_keys.len > ctx.pkg_indices.len { resolve_fallback_per_pkg(ctx, cap, entries, violations) } else {
@@ -392,7 +393,8 @@ check_fallback_caps(
           } else if inp.is_dependency && ctx.dag.has_dep_manifest {
             key = capability_display(cu.capability);
             cur: [FallbackEntry] = cp.get(key) else #notFound -> empty_fe;
-            cp' = cp.set(key, cur.push(FallbackEntry(unit_idx: u_idx, decl_name: dname, span: cu.span)));
+            cp0 = cp.set(key, empty_fe);
+            cp' = cp0.set(key, cur.push(FallbackEntry(unit_idx: u_idx, decl_name: dname, span: cu.span)));
             ck' = ck.set(key, cu.capability);
           };
         };

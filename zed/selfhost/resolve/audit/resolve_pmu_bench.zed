@@ -1,0 +1,154 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `zed/selfhost/resolve/**`
+//! (`PortCaps = []`, executed via `zedc bench --require-pmu --dot-assign`).
+//!
+//! Proves `O(n)` linear scaling (`<= 9.0x` preferred, `< 10.5x` hard cap) after eliminating Perceus `RC=2`
+//! clones in `overload_append_or_fork`, `env_alloc_def`, `unit_graph_add_import`, and `scope_stack_define`,
+//! plus `O(1)` fast-path `ExpectZero` classifiers and fail-closed negative controls.
+
+import resolve.deps.intern.{SymId};
+
+import resolve.model.{DefId, DefKind, UnitId, def_kind_is_overloadable};
+
+import resolve.overload.{overload_append_or_fork, overload_interner_new, overload_new_list};
+
+import resolve.prelude.{prelude_config_empty, scope_stack_define, scope_stack_push, scope_stack_new};
+
+import resolve.scopes.{env_define_value, lexical_env_with_prelude};
+
+import resolve.scopes_core.{env_enter_scope, env_exit_scope};
+
+import resolve.unit_exports.{ImportSpec};
+
+import resolve.units.{unit_graph_add_import, unit_graph_add_unit, unit_graph_new};
+
+import span.types.{BytePos, FileId, Span};
+
+/// Small synthetic span at byte offset [lo].
+local sp(lo: int) -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: lo), end: BytePos(raw: lo + 1));
+
+/// Base symbol raw offset for distinct generated identifiers.
+local BENCH_SYM_BASE = 1000;
+
+/// Linear `O(n)` benchmark: monotonic overload chain appends via `overload_append_or_fork` (RC=1).
+///
+/// ## Params
+/// - [n]: Number of overloads appended to one chain.
+///
+/// ## Returns
+/// Final chain length (`n`).
+bench_alloc_overload_append(n: int) -> int {
+  (ov0, lid, l0) = overload_new_list(overload_interner_new(), DefId(raw: 0));
+  loop i {
+    initial .ov = ov0;
+    initial .cid = lid;
+    initial .clen = l0;
+    while i < n - 1;
+    step = overload_append_or_fork(ov, cid, clen, DefId(raw: i + 1));
+    ov' = step[0];
+    cid' = step[1];
+    clen' = step[2];
+  }.clen
+}
+
+/// Linear `O(n)` benchmark: defining `n` distinct values in a single scope and unwinding (RC=1).
+///
+/// ## Params
+/// - [n]: Number of definitions in the scope.
+///
+/// ## Returns
+/// Total allocated definition count.
+bench_alloc_scope_defs(n: int) -> int {
+  env0 = lexical_env_with_prelude(prelude_config_empty());
+  (env1, _) = env_enter_scope(env0, #skBlock, UnitId(raw: 0), sp(0));
+  env2 = loop i {
+    initial .e = env1;
+    while i < n;
+    e' = match env_define_value(e, SymId(raw: BENCH_SYM_BASE + i), #dkLocal, #visLocal, sp(i), false, false) {
+      #defOk(ne, _) -> ne,
+      #defErr(ne, _) -> ne,
+    };
+  }.e;
+  env3 = env_exit_scope(env2);
+  env3.defs.len
+}
+
+/// Linear `O(n)` benchmark: attaching `n` imports to a single unit via `unit_graph_add_import` (RC=1).
+///
+/// ## Params
+/// - [n]: Number of imports added.
+///
+/// ## Returns
+/// Number of registered units (`1`).
+bench_alloc_unit_graph_imports(n: int) -> int {
+  (g0, u0) = unit_graph_add_unit(unit_graph_new(), [SymId(raw: 1)]);
+  spec = ImportSpec(path: [SymId(raw: 2)], target: #impUnit(-1), pin: -1, span: sp(0));
+  g1 = loop i {
+    initial .g = g0;
+    while i < n;
+    g' = unit_graph_add_import(g, u0, spec);
+  }.g;
+  g1.units.len
+}
+
+/// Linear `O(n)` benchmark: `ScopeStack` binding definitions inside one frame (RC=1).
+///
+/// ## Params
+/// - [n]: Number of bindings defined in the frame.
+///
+/// ## Returns
+/// Next binding id (`n`).
+bench_alloc_scope_stack_define(n: int) -> int {
+  st0 = scope_stack_push(scope_stack_new());
+  loop i {
+    initial .st = st0;
+    while i < n;
+    st' = match scope_stack_define(st, SymId(raw: i)) { #scopeErr(_) -> st, pair -> pair[0] };
+  }.st.next_id
+}
+
+/// Constant-time `O(1)` zero-allocation fast-path classifier benchmark (`ExpectZero`).
+///
+/// ## Params
+/// - [n]: Unused scaling parameter proving `O(1)` invariance.
+///
+/// ## Returns
+/// `1` when facet matches, `0` otherwise.
+bench_o1_facet_classifier(n: int) -> int {
+  k: DefKind = if n mod 2 == 0 then #dkFunc else #dkValue;
+  if def_kind_is_overloadable(k) then 1 else 0
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+///
+/// ## Params
+/// - [n]: Input size.
+///
+/// ## Returns
+/// Accumulated checksum.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 7;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Entry point required by workspace loader. Fail-closed negative control (`ExpectZero`): intentionally
+/// allocates a heap array of size [n].
+///
+/// ## Params
+/// - [n]: Number of elements pushed onto the heap array.
+///
+/// ## Returns
+/// Length of the allocated array (`n`).
+bench_zero_neg_unexpected_alloc(n: int) -> int = loop i {
+  initial .xs: [int] = [];
+  while i < n;
+  xs' = xs.push(i);
+}.xs.len;
+
+/// Entry point required by workspace loader.
+main() -> int = bench_o1_facet_classifier(64);

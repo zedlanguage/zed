@@ -96,13 +96,14 @@ env_alloc_def(env: LexicalEnv, info: DefInfo) -> (LexicalEnv, DefId) {
   def_id = DefId(raw: env.defs.len);
   next_defs = env.defs.push(info);
   s_raw = info.scope.raw;
-  next_scopes = if s_raw >= 0 && s_raw < env.scopes.len {
+  if s_raw >= 0 && s_raw < env.scopes.len {
     sc: Scope = env.scopes[s_raw] else #outOfBounds -> dummy_scope();
+    scopes0: [Scope] = env.scopes.set(s_raw, dummy_scope()) else #outOfBounds -> [];
     sc_defs: [DefId] = sc.defs;
     updated = sc with { defs = sc_defs.push(def_id) };
-    env.scopes.set(s_raw, updated) else #outOfBounds -> []
-  } else { env.scopes };
-  (env with { defs = next_defs, scopes = next_scopes }, def_id)
+    next_scopes = scopes0.set(s_raw, updated) else #outOfBounds -> [];
+    (env with { defs = next_defs, scopes = next_scopes }, def_id)
+  } else { (env with { defs = next_defs }, def_id) }
 }
 
 /// Pushes a fresh lexical scope onto [env] in `O(1)`.
@@ -142,37 +143,41 @@ local unwind_trail_entry(env: LexicalEnv, entry: TrailEntry) -> LexicalEnv = mat
     #notFound -> env,
     st -> if st.len == 0 { env } else {
       empty_v: [ValEntry] = [];
+      vs0 = env.val_stacks.set(sym.raw, empty_v);
       (popped, _) = st.pop() else #empty -> (empty_v, val_entry_new(ScopeId(raw: 0), 0, 0, false));
       next_vis = if popped.len == 0 { sym_set_remove(env.visible_val_syms, sym) } else {
         env.visible_val_syms
       };
-      env with { val_stacks = env.val_stacks.set(sym.raw, popped), visible_val_syms = next_vis }
+      env with { val_stacks = vs0.set(sym.raw, popped), visible_val_syms = next_vis }
     },
   },
   #trailType(sym) -> match env.ty_stacks.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
       empty_t: [TyEntry] = [];
+      ts0 = env.ty_stacks.set(sym.raw, empty_t);
       (popped, _) = st.pop() else #empty -> (empty_t, dummy_ty_entry());
       next_vis = if popped.len == 0 { sym_set_remove(env.visible_ty_syms, sym) } else { env.visible_ty_syms };
-      env with { ty_stacks = env.ty_stacks.set(sym.raw, popped), visible_ty_syms = next_vis }
+      env with { ty_stacks = ts0.set(sym.raw, popped), visible_ty_syms = next_vis }
     },
   },
   #trailUnit(sym) -> match env.unit_stacks.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
       empty_u: [UnitAliasEntry] = [];
+      us0 = env.unit_stacks.set(sym.raw, empty_u);
       def_u = UnitAliasEntry(scope: ScopeId(raw: 0), unit: UnitId(raw: 0), span: span_synthetic());
       (popped, _) = st.pop() else #empty -> (empty_u, def_u);
-      env with { unit_stacks = env.unit_stacks.set(sym.raw, popped) }
+      env with { unit_stacks = us0.set(sym.raw, popped) }
     },
   },
   #trailMethod(sym) -> match env.methods_by_name.get(sym.raw) {
     #notFound -> env,
     st -> if st.len == 0 { env } else {
       empty_m: [(int, int)] = [];
+      ms0 = env.methods_by_name.set(sym.raw, empty_m);
       (popped, _) = st.pop() else #empty -> (empty_m, (-1, 0));
-      env with { methods_by_name = env.methods_by_name.set(sym.raw, popped) }
+      env with { methods_by_name = ms0.set(sym.raw, popped) }
     },
   },
 };
@@ -224,11 +229,13 @@ env_lookup_value(env: LexicalEnv, name: SymId) -> (LexicalEnv, Resolution | #non
     } else if entry.cached_overload >= 0 {
       (env, #resOverload(OverloadSetId(raw: entry.cached_overload)))
     } else {
+      empty_v: [ValEntry] = [];
+      vs0 = env.val_stacks.set(name.raw, empty_v);
       interned = overload_intern_prefix(env.overloads, name, entry.list_id, entry.len);
       ov_id = interned[1];
       next_entry = entry with { cached_overload = ov_id.raw };
       next_st = st.set(top_idx, next_entry) else #outOfBounds -> [];
-      next_env = env with { overloads = interned[0], val_stacks = env.val_stacks.set(name.raw, next_st) };
+      next_env = env with { overloads = interned[0], val_stacks = vs0.set(name.raw, next_st) };
       (next_env, #resOverload(ov_id))
     }
   },

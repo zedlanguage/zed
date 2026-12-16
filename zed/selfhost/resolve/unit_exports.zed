@@ -116,8 +116,9 @@ unit_exports_new() -> UnitExports = UnitExports(
 exports_add_public_value(ex: UnitExports, name: SymId, def_id: DefId) -> UnitExports {
   empty_l: [int] = [];
   cur: [int] = ex.values.get(name.raw) else #notFound -> empty_l;
+  vals0 = ex.values.set(name.raw, empty_l);
   next = sorted_insert_unique_int(cur, def_id.raw);
-  ex with { values = ex.values.set(name.raw, next) }
+  ex with { values = vals0.set(name.raw, next) }
 }
 
 /// Registers a publicly exported overloadable function definition [def_id] under [name].
@@ -147,8 +148,9 @@ exports_add_public_method(ex: UnitExports, name: SymId, def_id: DefId) -> UnitEx
   e1 = exports_add_public_func(ex, name, def_id);
   empty_l: [int] = [];
   cur: [int] = e1.methods.get(name.raw) else #notFound -> empty_l;
+  meths0 = e1.methods.set(name.raw, empty_l);
   next = sorted_insert_unique_int(cur, def_id.raw);
-  e1 with { method_defs = e1.method_defs.insert(def_id.raw), methods = e1.methods.set(name.raw, next) }
+  e1 with { method_defs = e1.method_defs.insert(def_id.raw), methods = meths0.set(name.raw, next) }
 }
 
 /// Returns `true` when [def_id] was exported as an overloadable function or method.

@@ -204,14 +204,15 @@ overload_append_or_fork(interner: OverloadInterner, list_id: int, cur_len: int, 
   chain: CandidateChain = interner.chains[list_id] else #outOfBounds -> dummy_chain();
   c_defs: [int] = chain.defs;
   c_hashes: [int] = chain.hashes;
-  // Fast path 1: monotonic tail append at the live end of the chain.
+  // Fast path 1: monotonic tail append at the live end of the chain (clear slot first for RC=1).
   if cur_len == c_defs.len && (c_defs.len == 0 || def_id.raw > get_int(c_defs, c_defs.len - 1, -1)) {
     prev = if c_hashes.len > 0 { get_int(c_hashes, c_hashes.len - 1, hash_seed()) } else { hash_seed() };
+    chains0 = set_chain_at(interner.chains, list_id, dummy_chain());
     next_c = CandidateChain(
       defs: c_defs.push(def_id.raw),
       hashes: c_hashes.push(mix_def_hash(prev, def_id.raw)),
     );
-    next_i = interner with { chains = set_chain_at(interner.chains, list_id, next_c) };
+    next_i = interner with { chains = set_chain_at(chains0, list_id, next_c) };
     (next_i, list_id, cur_len + 1)
   } else if cur_len < c_defs.len
     && get_int(c_defs, cur_len, -1) == def_id.raw

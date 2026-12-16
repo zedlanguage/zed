@@ -89,8 +89,9 @@ scope_stack_define(st: ScopeStack, name: SymId) -> (ScopeStack, BindingId)
   top = st.frames[top_idx] else #outOfBounds -> empty_m;
   if top.contains(name.raw) { #scopeErr(#errDuplicateBinding(name)) } else {
     id = BindingId(raw: st.next_id);
+    frames0: [Map(int, int)] = st.frames.set(top_idx, empty_m) else #outOfBounds -> [];
     updated_top = top.set(name.raw, id.raw);
-    next_frames = st.frames.set(top_idx, updated_top) else #outOfBounds -> [];
+    next_frames = frames0.set(top_idx, updated_top) else #outOfBounds -> [];
     (ScopeStack(frames: next_frames, next_id: st.next_id + 1), id)
   }
 };

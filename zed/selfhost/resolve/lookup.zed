@@ -352,7 +352,8 @@ resolve_workspace_with_prelude(
               #none -> g,
               info -> unit_graph_set(g, uid, info with { exports = ures.exports }),
             };
-            (g1, r[0], rmap.set(uid.raw, ures), all_errs ++ ures.errors)
+            next_errs = if ures.errors.len == 0 { all_errs } else { all_errs ++ ures.errors };
+            (g1, r[0], rmap.set(uid.raw, ures), next_errs)
           },
         };
         g' = step[0];

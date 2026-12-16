@@ -87,6 +87,7 @@ local has_unit_in_scope(env: LexicalEnv, name: SymId, scope: ScopeId) -> bool = 
 env_register_method(env: LexicalEnv, method_name: SymId, def_id: DefId) -> LexicalEnv {
   empty_m: [(int, int)] = [];
   st: [(int, int)] = env.methods_by_name.get(method_name.raw) else #notFound -> empty_m;
+  ms0 = env.methods_by_name.set(method_name.raw, empty_m);
   app = if st.len > 0 {
     prev = st[st.len - 1] else #outOfBounds -> (0, 0);
     overload_append_or_fork(env.overloads, prev[0], prev[1], def_id)
@@ -94,7 +95,7 @@ env_register_method(env: LexicalEnv, method_name: SymId, def_id: DefId) -> Lexic
   next_st = st.push((app[1], app[2]));
   env with {
     overloads = app[0],
-    methods_by_name = env.methods_by_name.set(method_name.raw, next_st),
+    methods_by_name = ms0.set(method_name.raw, next_st),
     trail = env.trail.push(#trailMethod(method_name)),
   }
 }
@@ -120,6 +121,8 @@ local push_fresh_value_entry(
   overloadable: bool,
 ) -> LexicalEnv {
   was_empty = st.len == 0;
+  empty_v: [ValEntry] = [];
+  vs0 = env.val_stacks.set(name.raw, empty_v);
   created = overload_new_list(env.overloads, def_id);
   next_st = st.push(val_entry_new(scope, created[1], created[2], overloadable));
   next_vis = if was_empty then sym_set_insert(env.visible_val_syms, name) else env.visible_val_syms;
@@ -128,7 +131,7 @@ local push_fresh_value_entry(
   };
   env with {
     overloads = created[0],
-    val_stacks = env.val_stacks.set(name.raw, next_st),
+    val_stacks = vs0.set(name.raw, next_st),
     trail = env.trail.push(#trailValue(name)),
     visible_val_syms = next_vis,
     pending_val_spelling = next_pending,
@@ -164,10 +167,11 @@ env_bind_existing_value(
       top = st[top_idx] else #outOfBounds -> val_entry_new(ScopeId(raw: -1), 0, 0, false);
       if top.scope.raw == scope.raw {
         if overloadable && top.overloadable && !top.ambiguous {
+          vs0 = env.val_stacks.set(name.raw, empty_v);
           app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
           upd = top with { list_id = app[1], len = app[2], cached_overload = -1 };
           next_st = st.set(top_idx, upd) else #outOfBounds -> [];
-          #bindOk(env with { overloads = app[0], val_stacks = env.val_stacks.set(name.raw, next_st) })
+          #bindOk(env with { overloads = app[0], val_stacks = vs0.set(name.raw, next_st) })
         } else {
           sl = overload_list_slice(env.overloads, top.list_id, top.len);
           first = if sl.len > 0 {
@@ -182,12 +186,13 @@ env_bind_existing_value(
         && top.overloadable
         && !top.ambiguous
         && can_merge_cross_scope_overloads(env.scopes, env.defs, env.overloads, top, scope) {
+        vs0 = env.val_stacks.set(name.raw, empty_v);
         app = overload_append_or_fork(env.overloads, top.list_id, top.len, def_id);
         next_st = st.push(val_entry_new(scope, app[1], app[2], true));
         #bindOk(
           env with {
             overloads = app[0],
-            val_stacks = env.val_stacks.set(name.raw, next_st),
+            val_stacks = vs0.set(name.raw, next_st),
             trail = env.trail.push(#trailValue(name)),
           },
         )
@@ -261,6 +266,7 @@ env_bind_existing_type(env: LexicalEnv, name: SymId, def_id: DefId, span: Span) 
     #bindErr(env, #errDuplicateDef(ErrDuplicateDef(name:, namespace: #nsType, first:, second: span)))
   } else {
     was_empty = st.len == 0;
+    ts0 = env.ty_stacks.set(name.raw, empty_t);
     next_st = st.push(TyEntry(scope:, def: def_id, ambiguous_defs: []));
     next_vis = if was_empty then sym_set_insert(env.visible_ty_syms, name) else env.visible_ty_syms;
     next_pending = if was_empty && env.has_ty_spelling { env.pending_ty_spelling.push(name) } else {
@@ -268,7 +274,7 @@ env_bind_existing_type(env: LexicalEnv, name: SymId, def_id: DefId, span: Span) 
     };
     #bindOk(
       env with {
-        ty_stacks = env.ty_stacks.set(name.raw, next_st),
+        ty_stacks = ts0.set(name.raw, next_st),
         trail = env.trail.push(#trailType(name)),
         visible_ty_syms = next_vis,
         pending_ty_spelling = next_pending,

@@ -205,9 +205,11 @@ alpha_bind(sc: AlphaScope, sym: SymId) -> (AlphaScope, int) {
   slot = sc.next_slot;
   // Match Rust `u32::saturating_add(1)` saturation at `0xFFFF_FFFF`.
   next_s = if slot < ALPHA_SLOT_MAX_U32 then slot + 1 else ALPHA_SLOT_MAX_U32;
-  cur_stk: [int] = sc.bindings.get(sym.raw) else #notFound -> [];
+  empty_s: [int] = [];
+  cur_stk: [int] = sc.bindings.get(sym.raw) else #notFound -> empty_s;
+  b0 = sc.bindings.set(sym.raw, empty_s);
   next_sc = sc with {
-    bindings = sc.bindings.set(sym.raw, cur_stk.push(slot)),
+    bindings = b0.set(sym.raw, cur_stk.push(slot)),
     trail = sc.trail.push(sym.raw),
     next_slot = next_s,
   };

@@ -185,8 +185,10 @@ build_reached_call_dag(
           ev = cn.unit.raw;
           if ev != eu && eu >= 0 && eu < unit_count && ev >= 0 && ev < unit_count && !cus.contains((eu, ev)) {
             cus' = cus.insert((eu, ev));
-            old_r: [int] = cua[eu] else #outOfBounds -> [];
-            cua' = cua.set(eu, old_r.push(ev)) else #outOfBounds -> [];
+            empty_r: [int] = [];
+            old_r: [int] = cua[eu] else #outOfBounds -> empty_r;
+            cua0: [[int]] = cua.set(eu, empty_r) else #outOfBounds -> [];
+            cua' = cua0.set(eu, old_r.push(ev)) else #outOfBounds -> [];
             cub' = digraph_add_edge(cub, eu, ev);
           };
         };

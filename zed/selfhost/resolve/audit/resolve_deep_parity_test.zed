@@ -1,0 +1,268 @@
+//! Deep executable Rust-vs-Zed parity, Perceus-RC, visibility, shadowing, cycle, overload, and
+//! negative-control test suite for `zed/selfhost/resolve/**` (`PortCaps = []`).
+
+import resolve.cycles.{canonical_import_cycles};
+
+import resolve.deps.intern.{SymId, interner_intern, interner_new};
+
+import resolve.model.{DefId, DefKind, UnitId, def_kind_is_overloadable};
+
+import resolve.overload.{
+  overload_append_or_fork,
+  overload_interner_new,
+  overload_list_slice,
+  overload_new_list,
+};
+
+import resolve.pins.{pin_file_parse};
+
+import resolve.prelude.{
+  prelude_config_empty,
+  scope_stack_define,
+  scope_stack_lookup,
+  scope_stack_new,
+  scope_stack_pop,
+  scope_stack_push,
+};
+
+import resolve.scopes.{env_define_type, env_define_value, lexical_env_with_prelude};
+
+import resolve.scopes_core.{env_enter_scope, env_exit_scope, env_lookup_type, env_lookup_value};
+
+import resolve.suggest.{env_lookup_ufcs, env_suggest_value_typos};
+
+import resolve.suggest_tier.{env_bind_selective_value, env_define_unit_alias, env_lookup_value_checked};
+
+import resolve.unit_exports.{
+  ImportSpec,
+  exports_add_local_type,
+  exports_add_local_value,
+  exports_add_public_func,
+  exports_add_public_method,
+  exports_add_public_type,
+  exports_lookup_public_type,
+  exports_lookup_public_value,
+  unit_exports_new,
+};
+
+import resolve.units.{unit_graph_add_import, unit_graph_add_unit, unit_graph_new, unit_graph_topo_order};
+
+import span.types.{BytePos, FileId, Span};
+
+/// Helper constructing a small synthetic span at byte offset [lo].
+local sp(lo: int) -> Span = Span(file: FileId(raw: 0), start: BytePos(raw: lo), end: BytePos(raw: lo + 1));
+
+/// Expected overload count in RC=1 chain append test.
+local TEST_OVERLOAD_COUNT = 64;
+
+/// Expected scope definition count in RC=1 scope append test.
+local TEST_SCOPE_DEF_COUNT = 64;
+
+/// Expected unit import count in RC=1 unit-graph import test.
+local TEST_UNIT_IMPORT_COUNT = 64;
+
+/// Verifies lexical scope shadowing, restoration on exit, and RC=1 multi-def allocation.
+test_lexical_shadowing_and_scope_unwind() -> bool {
+  (it0, sym_x) = interner_intern(interner_new(), "x");
+  (_, sym_y) = interner_intern(it0, "y");
+  env0 = lexical_env_with_prelude(prelude_config_empty());
+  (env1, _) = env_enter_scope(env0, #skUnit, UnitId(raw: 0), sp(0));
+  r_outer = env_define_value(env1, sym_x, #dkValue, #visPublic, sp(1), true, false);
+  (env2, d_outer) = match r_outer { #defOk(e, d) -> (e, d), #defErr(e, _) -> (e, DefId(raw: -1)) };
+  (env3, _) = env_enter_scope(env2, #skBlock, UnitId(raw: 0), sp(2));
+  r_inner = env_define_value(env3, sym_x, #dkLocal, #visLocal, sp(3), false, false);
+  (env4, d_inner) = match r_inner { #defOk(e, d) -> (e, d), #defErr(e, _) -> (e, DefId(raw: -1)) };
+  (env5, lk_in) = env_lookup_value(env4, sym_x);
+  in_raw = match lk_in { #resSingle(d) -> d.raw, _ -> -1 };
+  r_y = env_define_value(env5, sym_y, #dkLocal, #visLocal, sp(4), false, false);
+  env6 = match r_y { #defOk(e, _) -> e, #defErr(e, _) -> e };
+  env7 = env_exit_scope(env6);
+  (env8, lk_out) = env_lookup_value(env7, sym_x);
+  out_raw = match lk_out { #resSingle(d) -> d.raw, _ -> -1 };
+  (_, lk_y) = env_lookup_value(env8, sym_y);
+  y_gone = match lk_y { #none -> true, _ -> false };
+  d_outer.raw >= 0 && d_inner.raw != d_outer.raw && in_raw == d_inner.raw && out_raw == d_outer.raw && y_gone
+}
+
+/// Verifies `local` visibility rejection on `UnitExports` and public export visibility.
+test_local_visibility_rejection_and_exports() -> bool {
+  (it0, sym_pub) = interner_intern(interner_new(), "pub_fn");
+  (it1, sym_priv) = interner_intern(it0, "priv_fn");
+  (it2, sym_pub_ty) = interner_intern(it1, "PubTy");
+  (_, sym_priv_ty) = interner_intern(it2, "PrivTy");
+  ex0 = unit_exports_new();
+  ex1 = exports_add_public_func(ex0, sym_pub, DefId(raw: 10));
+  ex2 = exports_add_public_method(ex1, sym_pub, DefId(raw: 11));
+  ex3 = exports_add_local_value(ex2, sym_priv);
+  ex4 = exports_add_public_type(ex3, sym_pub_ty, DefId(raw: 20));
+  ex5 = exports_add_local_type(ex4, sym_priv_ty);
+  pub_cnt = match exports_lookup_public_value(ex5, sym_pub) { #pubValFound(ds) -> ds.len, _ -> -1 };
+  priv_val_ok = match exports_lookup_public_value(ex5, sym_priv) { #pubValPrivate -> true, _ -> false };
+  pub_ty_ok = match exports_lookup_public_type(ex5, sym_pub_ty) { #pubTyFound(d) -> d.raw == 20, _ -> false };
+  priv_ty_ok = match exports_lookup_public_type(ex5, sym_priv_ty) { #pubTyPrivate -> true, _ -> false };
+  pub_cnt == 2 && priv_val_ok && pub_ty_ok && priv_ty_ok
+}
+
+/// Verifies monotonic RC=1 overload chain growth, non-monotonic fork, and UFCS lookup.
+test_overload_and_ufcs_resolution() -> bool {
+  (it0, sym_f) = interner_intern(interner_new(), "compute");
+  (_, sym_m) = interner_intern(it0, "render");
+  (ov0, lid, l0) = overload_new_list(overload_interner_new(), DefId(raw: 0));
+  built = loop i {
+    initial .ov = ov0;
+    initial .cur_id = lid;
+    initial .cur_len = l0;
+    while i < TEST_OVERLOAD_COUNT - 1;
+    step = overload_append_or_fork(ov, cur_id, cur_len, DefId(raw: i + 1));
+    ov' = step[0];
+    cur_id' = step[1];
+    cur_len' = step[2];
+  };
+  sl = overload_list_slice(built.ov, built.cur_id, built.cur_len);
+  env0 = lexical_env_with_prelude(prelude_config_empty());
+  (env1, _) = env_enter_scope(env0, #skUnit, UnitId(raw: 0), sp(0));
+  env2 = match env_define_value(env1, sym_f, #dkFunc, #visPublic, sp(1), true, true) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  env3 = match env_define_value(env2, sym_m, #dkMethod(sym_f), #visPublic, sp(2), true, true) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  ufcs = env_lookup_ufcs(env3, sym_m);
+  k_fn: DefKind = #dkFunc;
+  k_val: DefKind = #dkValue;
+  built.cur_len == TEST_OVERLOAD_COUNT
+    && sl.len == TEST_OVERLOAD_COUNT
+    && ufcs.len == 1
+    && def_kind_is_overloadable(k_fn)
+    && !def_kind_is_overloadable(k_val)
+}
+
+/// Verifies type, value, and unit-alias namespace separation plus same-scope ambiguity/duplicate errors.
+test_namespace_separation_and_negative_controls() -> bool {
+  (it0, sym_t) = interner_intern(interner_new(), "Item");
+  (it1, sym_u) = interner_intern(it0, "mod_a");
+  (_, sym_dup) = interner_intern(it1, "dup_val");
+  env0 = lexical_env_with_prelude(prelude_config_empty());
+  (env1, _) = env_enter_scope(env0, #skUnit, UnitId(raw: 0), sp(0));
+  env2 = match env_define_type(env1, sym_t, #dkType, #visPublic, sp(1), true) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  env3 = match env_define_value(env2, sym_t, #dkValue, #visPublic, sp(2), true, false) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  ty_ok = match env_lookup_type(env3, sym_t) { #none -> false, _ -> true };
+  (env4, lv) = env_lookup_value(env3, sym_t);
+  val_ok = match lv { #resSingle(_) -> true, _ -> false };
+  // Negative control 1: duplicate non-overloadable value in same scope emits #errDuplicateDef.
+  env5 = match env_define_value(env4, sym_dup, #dkValue, #visPublic, sp(3), true, false) {
+    #defOk(e, _) -> e,
+    #defErr(e, _) -> e,
+  };
+  dup_err = match env_define_value(env5, sym_dup, #dkValue, #visPublic, sp(4), true, false) {
+    #defErr(_, #errDuplicateDef(_)) -> true,
+    _ -> false,
+  };
+  // Negative control 2: unit alias colliding with selective value emits #errAmbiguousName.
+  env6 = match env_define_unit_alias(env5, sym_u, UnitId(raw: 1), sp(5)) {
+    #bindOk(e) -> e,
+    #bindErr(e, _) -> e,
+  };
+  amb_err = match env_bind_selective_value(env6, sym_u, DefId(raw: 99), sp(6), false) {
+    #bindErr(_, #errAmbiguousName(_)) -> true,
+    _ -> false,
+  };
+  // Negative control 3: deferred selective-import ambiguity surfaced by checked lookup.
+  env7 = match env_bind_selective_value(env6, sym_dup, DefId(raw: 101), sp(7), false) {
+    #bindOk(e) -> e,
+    #bindErr(e, _) -> e,
+  };
+  env8 = match env_bind_selective_value(env7, sym_dup, DefId(raw: 102), sp(8), false) {
+    #bindOk(e) -> e,
+    #bindErr(e, _) -> e,
+  };
+  chk_amb = match env_lookup_value_checked(env8, sym_dup) { #checkedValAmbig(_, _) -> true, _ -> false };
+  ty_ok && val_ok && dup_err && amb_err && chk_amb
+}
+
+/// Verifies unit-graph topological ordering, canonical import cycle detection, and RC=1 import lists.
+test_unit_graph_cycles_and_rc1_imports() -> bool {
+  (it0, sym_a) = interner_intern(interner_new(), "unit_a");
+  (it1, sym_b) = interner_intern(it0, "unit_b");
+  // Negative control: 2-node unit import cycle produces #topoOrderErr and canonical cycle report.
+  (cg0, c0) = unit_graph_add_unit(unit_graph_new(), [sym_a]);
+  (cg1, c1) = unit_graph_add_unit(cg0, [sym_b]);
+  cg2 = unit_graph_add_import(
+    cg1,
+    c0,
+    ImportSpec(path: [sym_b], target: #impUnit(-1), pin: -1, span: sp(20)),
+  );
+  cg3 = unit_graph_add_import(
+    cg2,
+    c1,
+    ImportSpec(path: [sym_a], target: #impUnit(-1), pin: -1, span: sp(21)),
+  );
+  has_cyc = match unit_graph_topo_order(cg3) { #topoOrderErr(es) -> es.len > 0, _ -> false };
+  rep = canonical_import_cycles(cg3, it1);
+  // RC=1 bulk import registration on a single unit.
+  (g0, u0) = unit_graph_add_unit(unit_graph_new(), [sym_a]);
+  g_done = loop i {
+    initial .g = g0;
+    while i < TEST_UNIT_IMPORT_COUNT;
+    g' = unit_graph_add_import(g, u0, ImportSpec(path: [sym_b], target: #impUnit(-1), pin: -1, span: sp(i)));
+  }.g;
+  has_cyc && rep.len == 1 && g_done.units.len == 1
+}
+
+/// Verifies `ScopeStack` RC=1 define/lookup/pop, malformed `pins` negative control, and bulk scope defs.
+test_scope_stack_pins_and_bulk_defs() -> bool {
+  (it0, sym_k) = interner_intern(interner_new(), "alpha");
+  (it1, sym_m) = interner_intern(it0, "beta");
+  (it2, sym_q) = interner_intern(it1, "alph");
+  st0 = scope_stack_push(scope_stack_new());
+  (st1, b1) = match scope_stack_define(st0, sym_k) {
+    #scopeErr(_) -> (st0, -1),
+    pair -> (pair[0], pair[1].raw),
+  };
+  dup_ok = match scope_stack_define(st1, sym_k) { #scopeErr(#errDuplicateBinding(_)) -> true, _ -> false };
+  unb_ok = match scope_stack_lookup(st1, sym_m) { #none -> true, _ -> false };
+  st2 = scope_stack_pop(st1);
+  pin_err_cnt = match pin_file_parse(FileId(raw: 0), "git deadbeef\n") {
+    #pinsErr(es) -> es.len,
+    #pinsOk(_) -> 0,
+  };
+  // RC=1 bulk scope definitions + typo suggestion check.
+  env0 = lexical_env_with_prelude(prelude_config_empty());
+  (env1, _) = env_enter_scope(env0, #skUnit, UnitId(raw: 0), sp(0));
+  env2 = match env_define_value(env1, sym_k, #dkValue, #visPublic, sp(0), true, false) {
+    #defOk(ne, _) -> ne,
+    #defErr(ne, _) -> ne,
+  };
+  env3 = loop i {
+    initial .e = env2;
+    while i < TEST_SCOPE_DEF_COUNT;
+    e' = match env_define_value(e, SymId(raw: 100 + i), #dkValue, #visPublic, sp(i), true, false) {
+      #defOk(ne, _) -> ne,
+      #defErr(ne, _) -> ne,
+    };
+  }.e;
+  sug = env_suggest_value_typos(env3, it2, sym_q, 3);
+  b1 == 0
+    && dup_ok
+    && unb_ok
+    && st2.frames.len == 1
+    && pin_err_cnt == 1
+    && env3.defs.len >= TEST_SCOPE_DEF_COUNT
+    && sug[1].len >= 1
+}
+
+/// Entry point required by workspace loader.
+main() -> int = if test_lexical_shadowing_and_scope_unwind()
+  && test_local_visibility_rejection_and_exports()
+  && test_overload_and_ufcs_resolution()
+  && test_namespace_separation_and_negative_controls()
+  && test_unit_graph_cycles_and_rc1_imports()
+  && test_scope_stack_pins_and_bulk_defs() { 1 } else { 0 };

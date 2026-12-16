@@ -26,6 +26,8 @@ local PINS_LF = 10;
 
 local PINS_SPACE = 32;
 
+local PIN_LINE_FIELD_COUNT = 3;
+
 /// Creates an empty `PinFile`.
 ///
 /// ## Returns
@@ -114,7 +116,9 @@ local parse_pin_line(
     )
   } else {
     parts = str_split_byte(line, PINS_SPACE);
-    if parts.len != 3 { (seen, entries, errors.push(#pinErrMalformed(line_no, line_span, fmt_msg))) } else {
+    if parts.len != PIN_LINE_FIELD_COUNT {
+      (seen, entries, errors.push(#pinErrMalformed(line_no, line_span, fmt_msg)))
+    } else {
       kind_raw = parts[0] else #outOfBounds -> "";
       hex_raw = parts[1] else #outOfBounds -> "";
       key_raw = parts[2] else #outOfBounds -> "";
@@ -281,7 +285,7 @@ pin_file_get(pf: PinFile, kind: PinKind, key: Utf8String) -> PinEntry | #none {
       idx' = i;
     };
   }.idx;
-  if found >= 0 then (pf.entries[found] else #outOfBounds -> dummy_pin_entry()) else #none
+  if found >= 0 { pf.entries[found] else #outOfBounds -> dummy_pin_entry() } else { #none }
 }
 
 /// Sorts all entries of [pf] canonically by `(kind_str, key)`.

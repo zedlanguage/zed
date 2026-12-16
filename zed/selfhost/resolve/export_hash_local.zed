@@ -302,10 +302,11 @@ local group_local_decls(arena: AstArena, top_decls: [int]) -> (Map(int, int), [S
             ls' = ls.push(sym);
             ld' = ld.push([entry]);
           },
-          idx -> {
-            cur: [DeclEntry] = ld[idx] else #outOfBounds -> [];
-            updated = cur.push(entry);
-            ld' = if idx >= 0 && idx < ld.len { ld.set(idx, updated) else #outOfBounds -> [] } else { ld };
+          idx -> if idx >= 0 && idx < ld.len {
+            empty_de: [DeclEntry] = [];
+            cur: [DeclEntry] = ld[idx] else #outOfBounds -> empty_de;
+            ld0: [[DeclEntry]] = ld.set(idx, empty_de) else #outOfBounds -> [];
+            ld' = ld0.set(idx, cur.push(entry)) else #outOfBounds -> [];
           },
         };
       };

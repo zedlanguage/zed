@@ -329,7 +329,8 @@ cap_grantors_from_manifests(pkg_manifests: [PackageManifest], cap: Capability) -
         pfx = str_join(e.target, ".");
         lst: [int] = cur.get(pfx) else #notFound -> empty_l;
         if lst.len == 0 || get_int(lst, lst.len - 1, -1) != slot {
-          cur' = cur.set(pfx, lst.push(slot));
+          cur0 = cur.set(pfx, empty_l);
+          cur' = cur0.set(pfx, lst.push(slot));
         };
       };
     }.cur;
