@@ -115,7 +115,8 @@ impl LivePatchCap {
             && (!required.stdout || self.granted_caps.stdout)
             && (!required.stderr || self.granted_caps.stderr)
             && (!required.clock || self.granted_caps.clock)
-            && (!required.log || self.granted_caps.log);
+            && (!required.log || self.granted_caps.log)
+            && (!required.pmu || self.granted_caps.pmu);
         flags_ok
             && required.read_paths.is_subset(&self.granted_caps.read_paths)
             && required

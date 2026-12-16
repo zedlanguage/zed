@@ -69,8 +69,11 @@ impl PatchUndo {
         }
     }
 
-    /// Saves the first-touch pre-image of `slot` if not yet recorded.
+    /// Saves the first-touch pre-image of `slot` if not yet recorded (ignoring newly added slots).
     pub(crate) fn record_slot(&mut self, code: &LiveCodeTable, slot: FnSlotId) {
+        if self.added_slots.iter().any(|(s, _)| *s == slot) {
+            return;
+        }
         if let std::collections::btree_map::Entry::Vacant(v) = self.slot_pre.entry(slot)
             && let Some(cur) = code.slots.get(&slot)
         {
@@ -130,12 +133,12 @@ impl PatchUndo {
         heap: &mut RtHeap,
     ) -> Result<(), LivePatchError> {
         let mut first_err: Option<LivePatchError> = None;
+        for (slot, pre) in std::mem::take(&mut self.slot_pre) {
+            code.slots.insert(slot, pre);
+        }
         for (slot, name) in std::mem::take(&mut self.added_slots) {
             code.slots.remove(&slot);
             code.by_name.remove(&name);
-        }
-        for (slot, pre) in std::mem::take(&mut self.slot_pre) {
-            code.slots.insert(slot, pre);
         }
         for (name, slot) in std::mem::take(&mut self.removed_names) {
             code.by_name.insert(name, slot);
@@ -231,6 +234,7 @@ fn is_deny_all_caps(c: &PortCaps) -> bool {
         && !c.stderr
         && !c.clock
         && !c.log
+        && !c.pmu
         && c.read_paths.is_empty()
         && c.write_paths.is_empty()
         && c.net_connect.is_empty()

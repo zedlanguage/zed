@@ -133,7 +133,15 @@ fn mark_cryptosafe_nodes(module: &ZirModule, funcs: &[FuncId], spec: &mut WaveRo
             work.push(fdef.body);
         }
     }
+    let mut visited = vec![false; module.regions.len()];
     while let Some(rid) = work.pop() {
+        let Some(seen) = visited.get_mut(rid.0 as usize) else {
+            continue;
+        };
+        if *seen {
+            continue;
+        }
+        *seen = true;
         let Some(reg) = module.regions.get(rid) else {
             continue;
         };
@@ -266,8 +274,14 @@ fn apply_reactive_hoists(
     if hoist_plan.directives.is_empty() {
         return Ok((None, None));
     }
-    let outcome = hoist_invariant_subgraphs(module, &hoist_plan)
-        .map_err(|e| DriverError::Runtime(format!("reactive hoist pass failed: {e}")))?;
+    let outcome = match hoist_invariant_subgraphs(module, &hoist_plan) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(DriverError::Runtime(format!(
+                "reactive hoist pass failed: {e}"
+            )));
+        }
+    };
     let rep = outcome.report;
     let next = if rep.witnesses.is_empty() {
         None

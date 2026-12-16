@@ -226,12 +226,15 @@ local mark_cryptosafe_nodes(m: ZirModule, funcs: [FuncId], secret0: Set(int)) ->
     };
   }.stk;
   empty_r: [RegionId] = [];
+  vis0: Set(int) = Set();
   loop {
     initial stk = work0;
     initial .sec = secret0;
+    initial vis = vis0;
     while stk.len > 0;
     (rest, rid) = stk.pop() else #empty -> (empty_r, -1);
-    if rid >= 0 && rid < m.regions.len {
+    if rid >= 0 && rid < m.regions.len && !vis.contains(rid) {
+      vis' = vis.insert(rid);
       reg = m.regions[rid] else #outOfBounds -> def_region();
       inner = loop i {
         initial .s = sec;

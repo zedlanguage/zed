@@ -211,14 +211,14 @@ fn collect_tier1_osr_targets<'a>(
     Some(matched)
 }
 
-fn apply_tier1_osr(
+fn eval_tier1_osr_inits(
     heap: &mut RtHeap,
-    suffix: &mut [LiveFrame],
+    suffix: &[LiveFrame],
     targets: &[(&OsrTargetSpec, Digest, Epoch)],
     osr_init: Option<OsrInitFn<'_>>,
-    report: &mut LivePatchReport,
-) -> Result<(), LivePatchError> {
-    for (frame, &(target, next_alpha, next_epoch)) in suffix.iter_mut().zip(targets.iter()) {
+) -> Result<Vec<BTreeMap<String, OwnedWord>>, LivePatchError> {
+    let mut all_inits: Vec<BTreeMap<String, OwnedWord>> = Vec::with_capacity(suffix.len());
+    for (frame, &(target, _, _)) in suffix.iter().zip(targets.iter()) {
         let mut init_values = BTreeMap::new();
         for (name, spec) in &target.required_locals {
             if let OsrLocalSpec::NewPure { init_val, .. } = spec {
@@ -232,7 +232,7 @@ fn apply_tier1_osr(
                         init_values.insert(name.clone(), w);
                     }
                     Err(e) => {
-                        for (_, w) in init_values {
+                        for (_, w) in all_inits.into_iter().flatten().chain(init_values) {
                             let _ = release_word(heap, w);
                         }
                         return Err(e);
@@ -240,6 +240,22 @@ fn apply_tier1_osr(
                 }
             }
         }
+        all_inits.push(init_values);
+    }
+    Ok(all_inits)
+}
+
+fn apply_tier1_osr(
+    heap: &mut RtHeap,
+    suffix: &mut [LiveFrame],
+    targets: &[(&OsrTargetSpec, Digest, Epoch)],
+    osr_init: Option<OsrInitFn<'_>>,
+    report: &mut LivePatchReport,
+) -> Result<(), LivePatchError> {
+    let all_inits = eval_tier1_osr_inits(heap, suffix, targets, osr_init)?;
+    for ((frame, &(target, next_alpha, next_epoch)), mut init_values) in
+        suffix.iter_mut().zip(targets.iter()).zip(all_inits)
+    {
         let mut old_locals = std::mem::take(&mut frame.live_locals);
         let mut next_locals = BTreeMap::new();
         for (name, spec) in &target.required_locals {

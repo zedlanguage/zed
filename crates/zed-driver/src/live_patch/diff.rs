@@ -272,7 +272,21 @@ impl LiveCodeTable {
                 interface_seeds.extend(callers);
             }
         }
-        self.propagate_interface_cone(cap, &mut interface_seeds, None, &mut plan, undo)?;
+        let mut visited = plan.changed_slots.clone();
+        while let Some(caller_id) = interface_seeds.pop_front() {
+            if !visited.insert(caller_id) {
+                continue;
+            }
+            if let Some(cur) = self.slots.get(&caller_id).filter(|s| !s.tombstoned) {
+                return Err(LivePatchError::IntegrityViolation {
+                    reason: format!(
+                        "signature change requires cross-unit recompilation of caller `{}` ({caller_id:?})",
+                        cur.name
+                    ),
+                });
+            }
+        }
+        let _ = undo;
         Ok(plan)
     }
 }
@@ -291,12 +305,12 @@ fn empty_diff_plan() -> ReactiveDiffPlan {
 }
 
 pub(crate) fn rollback_code_only(code: &mut LiveCodeTable, undo: PatchUndo) {
+    for (slot, pre) in undo.slot_pre {
+        code.slots.insert(slot, pre);
+    }
     for (slot, name) in undo.added_slots {
         code.slots.remove(&slot);
         code.by_name.remove(&name);
-    }
-    for (slot, pre) in undo.slot_pre {
-        code.slots.insert(slot, pre);
     }
     for (name, slot) in undo.removed_names {
         code.by_name.insert(name, slot);

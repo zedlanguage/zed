@@ -93,7 +93,7 @@ pub(super) fn run_ad_opt_pass(
     module: &ZirModule,
     report: &mut MiddleEndReport,
 ) -> Result<Option<ZirModule>, DriverError> {
-    if module.ad_sites.is_empty() {
+    if module.ad_sites.is_empty() || !module.cryptosafe_funcs.is_empty() {
         return Ok(None);
     }
     let ad_cfg = if module.ad_sites.iter().any(|s| s.use_reals) {

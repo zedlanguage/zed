@@ -48,6 +48,7 @@ struct RetiredCodePage {
     patch_grant_id: u64,
     eval_grant_id: u64,
     prev_allow_native: bool,
+    prev_limits: StageLimits,
     revoked_by_grant: Option<u64>,
 }
 
@@ -265,6 +266,7 @@ impl LiveCodeTable {
         let old_patch_gid = entry.patch_grant_id;
         let old_eval_gid = entry.eval_grant_id;
         let old_allow_native = entry.allow_native_promotion;
+        let old_limits = entry.limits;
         let old_revoked = entry.revoked_by_grant;
         let old_page = std::mem::replace(&mut entry.code_page, next_page);
         let old_zir = std::mem::replace(&mut entry.zir_handle, next_zir);
@@ -292,6 +294,7 @@ impl LiveCodeTable {
             patch_grant_id: old_patch_gid,
             eval_grant_id: old_eval_gid,
             prev_allow_native: old_allow_native,
+            prev_limits: old_limits,
             revoked_by_grant: old_revoked,
         });
         Ok(new_ver)
@@ -317,6 +320,7 @@ impl LiveCodeTable {
         let old_patch_gid = entry.patch_grant_id;
         let old_eval_gid = entry.eval_grant_id;
         let old_allow_native = entry.allow_native_promotion;
+        let old_limits = entry.limits;
         let old_revoked = entry.revoked_by_grant;
         entry.removed = true;
         entry.epoch = next_epoch;
@@ -331,6 +335,7 @@ impl LiveCodeTable {
                 patch_grant_id: old_patch_gid,
                 eval_grant_id: old_eval_gid,
                 prev_allow_native: old_allow_native,
+                prev_limits: old_limits,
                 revoked_by_grant: old_revoked,
             });
         }
@@ -466,3 +471,6 @@ impl LiveCodeTable {
             .invoke_i64_zero_alloc(rt, arg)
     }
 }
+
+#[cfg(test)]
+mod audit_tests;

@@ -31,7 +31,10 @@ pub(super) fn discover_doc_sources(root: &Path) -> Result<Vec<DiscoveredSource>,
         return Err(io_err("path is neither a regular file nor a directory"));
     }
     let (manifests, zed_files) = walk_dir_tree(root)?;
-    let fallback_pkg = read_manifest_pkg_name(root).unwrap_or_else(|| default_pkg_name(root));
+    let fallback_pkg = manifests
+        .get(root)
+        .cloned()
+        .unwrap_or_else(|| default_pkg_name(root));
     let mut out = Vec::with_capacity(zed_files.len());
     for file in zed_files {
         let (pkg, base) = nearest_manifest_for(&file, root, &manifests, &fallback_pkg);
@@ -129,7 +132,12 @@ fn nearest_manifest_for<'a>(
 }
 
 fn read_manifest_pkg_name(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(dir.join("zed.manifest")).ok()?;
+    let path = dir.join("zed.manifest");
+    let md = fs::symlink_metadata(&path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
     for line in text.lines() {
         let trimmed = line.trim();
         let val = trimmed

@@ -383,11 +383,10 @@ fn optimize_residual_inner(
         MiddleEndLevel::Debug => OptStrategyMode::Debug,
         MiddleEndLevel::Release => OptStrategyMode::R7EGraphSpeed,
     };
-    let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
     if let Some(table) = unsupported_table(module) {
-        let _ = ad_cleaned;
         return run_unsupported_table_path(module, interner, table, level, report);
     }
+    let ad_cleaned = run_ad_opt_pass(module, &mut report)?;
     let schedule = validate_strategy_for_mode(mode, level, host_target_kind())?;
     let cfg = if schedule.run_fusion {
         PipelineOptConfig::release()
@@ -474,7 +473,7 @@ fn run_egraph_and_fusion_passes(
         (*opt, *rc) = (rf_mod, rf_rc);
     });
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
-    needs_rc |= zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
+    needs_rc |= allow_rec_transform && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let had_ddg = !opt.ddg_ranks.is_empty();
     needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;

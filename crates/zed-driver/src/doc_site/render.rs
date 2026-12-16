@@ -44,9 +44,7 @@ pub fn build_doc_site_from_workspace(
             rendered,
         });
     }
-    let assets_dir = out_dir.join("assets");
-    fs::create_dir_all(&assets_dir).map_err(io_err)?;
-
+    let assets_dir = ensure_confined_dir(out_dir, &["assets"])?;
     let mut files_written = Vec::new();
     write_site_file(&assets_dir.join("style.css"), STYLE_CSS, &mut files_written)?;
     write_site_file(&assets_dir.join("search.js"), SEARCH_JS, &mut files_written)?;
@@ -59,12 +57,11 @@ pub fn build_doc_site_from_workspace(
 
     let index_html = render_index_page(ws);
     write_site_file(&out_dir.join("index.html"), &index_html, &mut files_written)?;
-
     let mut total_items = 0usize;
     for m in &ws.modules {
         total_items += m.items.len();
-        let mod_dir = out_dir.join("modules").join(safe_path_segment(&m.pkg));
-        fs::create_dir_all(&mod_dir).map_err(io_err)?;
+        let pkg_seg = safe_path_segment(&m.pkg);
+        let mod_dir = ensure_confined_dir(out_dir, &["modules", &pkg_seg])?;
         let page_path = mod_dir.join(format!("{}.html", safe_path_segment(&m.mod_path)));
         let page_html = render_module_page(ws, m, config.syntax_mode);
         write_site_file(&page_path, &page_html, &mut files_written)?;
@@ -79,11 +76,34 @@ pub fn build_doc_site_from_workspace(
     })
 }
 
+fn ensure_confined_dir(root: &Path, segs: &[&str]) -> Result<PathBuf, DriverError> {
+    if fs::symlink_metadata(root).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err(io_err("refusing symlinked doc output root"));
+    }
+    fs::create_dir_all(root).map_err(io_err)?;
+    let mut cur = root.to_path_buf();
+    for seg in segs {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) if !md.file_type().is_symlink() && md.is_dir() => {}
+            Ok(_) => return Err(io_err("refusing symlink or non-dir in doc output")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&cur).map_err(io_err)?
+            }
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(cur)
+}
+
 fn write_site_file(
     path: &Path,
     content: &str,
     written: &mut Vec<PathBuf>,
 ) -> Result<(), DriverError> {
+    if fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err(io_err("refusing to overwrite symlink in doc output"));
+    }
     fs::write(path, content).map_err(io_err)?;
     written.push(path.to_path_buf());
     Ok(())

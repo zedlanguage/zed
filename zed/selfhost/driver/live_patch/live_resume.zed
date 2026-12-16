@@ -289,6 +289,28 @@ local tier_tag_code(tier: RecoveryTier) -> int = match tier {
   #tier3DeferToBoundary -> 4,
 };
 
+/// Unions slots implicitly removed from [unit_name] into [removed_set].
+local union_deleted_unit_slots(
+  prev_units: Utf8String ->? [int],
+  curr_units: Utf8String ->? [int],
+  unit_name: Utf8String,
+  removed_set: Set(int),
+) -> Set(int) {
+  empty_ids: [int] = [];
+  prev_u: [int] = match prev_units.get(unit_name) { #notFound -> empty_ids, xs -> xs };
+  curr_u: [int] = match curr_units.get(unit_name) { #notFound -> empty_ids, xs -> xs };
+  curr_set = loop i {
+    initial .s: Set(int) = Set();
+    while i < curr_u.len;
+    s' = match curr_u[i] { #outOfBounds -> s, sid -> s.insert(sid) };
+  }.s;
+  loop i {
+    initial .s = removed_set;
+    while i < prev_u.len;
+    s' = match prev_u[i] { #outOfBounds -> s, sid -> if curr_set.contains(sid) then s else s.insert(sid) };
+  }.s
+}
+
 /// Runs splice, reconciliation, and 4-tier recovery stages under one atomic transactional scope.
 local run_source_patch_stages(
   eng: WxLivePatchEngine,
@@ -308,6 +330,7 @@ local run_source_patch_stages(
       #err(e) -> #err(e),
       #ok(dp) -> {
         (e2, diff) = dp;
+        all_removed = union_deleted_unit_slots(eng.unit_slots, e2.unit_slots, emod.unit_name, removed_set);
         rep0 = live_patch_report_new(diff.checkpoint, #tier0ZeroRewind) with {
           cancelled_speculative_lanes = cancelled,
           alpha_cutoff_count = diff.alpha_cutoff.len + diff.downstream_alpha_cutoffs.len,
@@ -321,7 +344,7 @@ local run_source_patch_stages(
           e2.values,
           heap,
           diff,
-          removed_set,
+          all_removed,
           opts.schema_migrations,
           opts.new_capture_layouts,
           opts.new_handle_descriptors,
@@ -332,7 +355,7 @@ local run_source_patch_stages(
           #ok(rec5) -> {
             (v1, h1, rep1, stale_cl, incompat_sch) = rec5;
             rec_ctx = RecoveryContext(
-              changed_slots: diff.changed_slots.union(removed_set),
+              changed_slots: diff.changed_slots.union(all_removed),
               stale_closures: stale_cl,
               incompatible_schemas: incompat_sch,
               osr_targets: opts.osr_targets,

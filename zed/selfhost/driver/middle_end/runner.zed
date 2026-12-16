@@ -335,10 +335,10 @@ optimize_residual_inner(
     #meOff -> #ok(
       MiddleEndOutput(optimized: #none, report: base_rep with { skipped = "disabled" }, egraph_certs: []),
     ),
-    _ -> match me_guard.run_ad_opt_pass(m, base_rep) {
-      #err(e) -> #err(e),
-      #ok((ad_cleaned, rep_ad)) -> match me_guard.unsupported_table(m) {
-        #none -> {
+    _ -> match me_guard.unsupported_table(m) {
+      #none -> match me_guard.run_ad_opt_pass(m, base_rep) {
+        #err(e) -> #err(e),
+        #ok((ad_cleaned, rep_ad)) -> {
           mode: strat.OptStrategyMode = if level == #meDebug then #osmDebug else #osmR7EGraphSpeed;
           match strat.validate_strategy_for_mode(mode, level, strat.host_target_kind()) {
             #err(e) -> #err(e),
@@ -369,8 +369,8 @@ optimize_residual_inner(
             },
           }
         },
-        tbl_name -> handle_skipped_table(m, interner, ad_cleaned, tbl_name, level, rep_ad),
       },
+      tbl_name -> handle_skipped_table(m, interner, #none, tbl_name, level, base_rep),
     },
   }
 }

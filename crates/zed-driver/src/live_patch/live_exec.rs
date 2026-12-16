@@ -89,7 +89,10 @@ impl LivePatchEngine {
         let extracted = ExtractedSourceModule::extract_with_mode(cap, unit_name, new_source, mode)?;
         let mut undo = PatchUndo::new(&self.code);
         match self.apply_extracted_source_inner(cap, &extracted, Some(&mut undo)) {
-            Ok(plan) => Ok(plan),
+            Ok((plan, present_slots, _deleted)) => {
+                self.unit_slots.insert(extracted.unit_name, present_slots);
+                Ok(plan)
+            }
             Err(e) => {
                 rollback_code_only(&mut self.code, undo);
                 Err(e)
@@ -102,7 +105,14 @@ impl LivePatchEngine {
         cap: &LivePatchCap,
         extracted: &ExtractedSourceModule,
         mut undo: Option<&mut PatchUndo>,
-    ) -> Result<ReactiveDiffPlan, LivePatchError> {
+    ) -> Result<
+        (
+            ReactiveDiffPlan,
+            std::collections::BTreeSet<FnSlotId>,
+            Vec<FnSlotId>,
+        ),
+        LivePatchError,
+    > {
         let mut pending_edits = Vec::new();
         let mut new_callees = Vec::new();
         let mut present_slots = std::collections::BTreeSet::new();
@@ -134,8 +144,10 @@ impl LivePatchEngine {
             .map(|prev| prev.difference(&present_slots).copied().collect())
             .unwrap_or_default();
         for slot in &deleted_slots {
-            self.code
-                .tombstone_slot_deferred_with_undo(cap, *slot, undo.as_deref_mut())?;
+            if self.code.slots.get(slot).is_some_and(|s| !s.tombstoned) {
+                self.code
+                    .tombstone_slot_deferred_with_undo(cap, *slot, undo.as_deref_mut())?;
+            }
         }
         for (slot, cnames) in new_callees {
             let resolved = self.resolve_callee_slots(&cnames);
@@ -150,9 +162,7 @@ impl LivePatchEngine {
         let plan = self
             .code
             .apply_reactive_source_edits(cap, &edits, extracted, undo)?;
-        self.unit_slots
-            .insert(extracted.unit_name.clone(), present_slots);
-        Ok(plan)
+        Ok((plan, present_slots, deleted_slots))
     }
 
     /// Invokes a live compiled Zed slot natively through the embedded `live_eval::LiveCodeTable`.

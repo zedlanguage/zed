@@ -143,14 +143,16 @@ impl LivePatchEngine {
             cancelled_lanes,
             &mut undo,
         );
-        let mut report = match body_res {
-            Ok(rep) => rep,
+        let (mut report, present_slots) = match body_res {
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = undo.rollback(&mut self.code, &mut self.values, &mut rt.heap);
                 return Err(err);
             }
         };
         undo.commit(&mut rt.heap)?;
+        self.unit_slots
+            .insert(extracted.unit_name.clone(), present_slots);
         let reclaimed = self.code.drain_retired_pages();
         report.reclaimed_code_pages = reclaimed;
         report.old_versions_retained = self.code.retired_page_count();
@@ -212,9 +214,12 @@ impl LivePatchEngine {
         has_active_secret: bool,
         cancelled_lanes: usize,
         undo: &mut PatchUndo,
-    ) -> Result<LivePatchReport, LivePatchError> {
-        let removed_set = self.tombstone_removed_names(cap, extracted, opts.removed_names, undo)?;
-        let diff = self.apply_extracted_source_inner(cap, extracted, Some(undo))?;
+    ) -> Result<(LivePatchReport, BTreeSet<FnSlotId>), LivePatchError> {
+        let mut removed_set =
+            self.tombstone_removed_names(cap, extracted, opts.removed_names, undo)?;
+        let (diff, present_slots, deleted_slots) =
+            self.apply_extracted_source_inner(cap, extracted, Some(undo))?;
+        removed_set.extend(deleted_slots);
         let mut report = LivePatchReport::new(diff.checkpoint, RecoveryTier::Tier0ZeroRewind);
         report.cancelled_speculative_lanes = cancelled_lanes;
         report.alpha_cutoff_count = diff.alpha_cutoff.len() + diff.downstream_alpha_cutoffs.len();
@@ -262,7 +267,7 @@ impl LivePatchEngine {
         {
             report.values_reused_o1 = self.values.cell_count();
         }
-        Ok(report)
+        Ok((report, present_slots))
     }
 
     fn reconcile_source_values(

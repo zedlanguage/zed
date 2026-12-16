@@ -94,6 +94,7 @@ impl LiveCodeTable {
                         patch_grant_id: slot.patch_grant_id,
                         eval_grant_id: slot.eval_grant_id,
                         prev_allow_native: false,
+                        prev_limits: slot.limits,
                         revoked_by_grant: slot.revoked_by_grant,
                     });
                 }
@@ -320,6 +321,7 @@ impl LiveCodeTable {
             entry.patch_grant_id = retired.patch_grant_id;
             entry.eval_grant_id = retired.eval_grant_id;
             entry.allow_native_promotion = retired.prev_allow_native;
+            entry.limits = retired.prev_limits;
             entry.revoked_by_grant = retired.revoked_by_grant;
         }
         self.current_epoch = prev_table_epoch;

@@ -454,7 +454,7 @@ ad_opt_config_reals() -> AdOptConfig = AdOptConfig(mode: #adReals, prune_dead_ta
 /// `#ok((#none | #some(rewritten_module), updated_report))` or `#err(DriverError)`.
 run_ad_opt_pass(m: ZirModule, report: MiddleEndReport) -> #ok((#none | #some(ZirModule), MiddleEndReport))
   | #err(DriverError) {
-  if m.ad_sites.len == 0 { #ok((#none, report)) } else {
+  if m.ad_sites.len == 0 || m.cryptosafe_funcs.len > 0 { #ok((#none, report)) } else {
     any_reals = loop i {
       initial .hit = false;
       while i < m.ad_sites.len && !hit;

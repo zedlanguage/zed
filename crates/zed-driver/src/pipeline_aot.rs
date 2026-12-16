@@ -3,7 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -123,7 +124,38 @@ fn staging_output_path(dest: &Path) -> PathBuf {
     }
 }
 
+fn validate_aot_output_path(dest: &Path) -> Result<(), DriverError> {
+    if dest.as_os_str().is_empty() {
+        return Err(crate::io_err("AOT output path must be non-empty"));
+    }
+    if let Ok(md) = fs::symlink_metadata(dest) {
+        if md.file_type().is_symlink() {
+            return Err(crate::io_err(
+                "refusing to overwrite symlink AOT output path",
+            ));
+        }
+        if md.is_dir() {
+            return Err(crate::io_err("AOT output path is an existing directory"));
+        }
+    }
+    Ok(())
+}
+
 fn finalize_staged_executable(tmp_path: &Path, dest: &Path) -> Result<(), DriverError> {
+    if let Err(err) = validate_aot_output_path(dest) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(err);
+    }
+    match fs::symlink_metadata(tmp_path) {
+        Ok(md) if !md.file_type().is_symlink() && md.is_file() => {}
+        Ok(_) => {
+            let _ = fs::remove_file(tmp_path);
+            return Err(crate::io_err(
+                "refusing non-regular or symlinked AOT staging path",
+            ));
+        }
+        Err(err) => return Err(crate::io_err(err)),
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -143,7 +175,11 @@ fn finalize_staged_executable(tmp_path: &Path, dest: &Path) -> Result<(), Driver
 /// Links `obj` via LLVM LLD into a staging path, verifies standalone ELF hygiene
 /// (`< 1 MB` stripped), and atomically publishes `config.output_path`.
 pub fn link_aot_object(obj: &AotObject, config: &BuildConfig) -> Result<BuildOutput, DriverError> {
+    validate_aot_output_path(&config.output_path)?;
     let tmp_path = staging_output_path(&config.output_path);
+    if fs::symlink_metadata(&tmp_path).is_ok() {
+        return Err(crate::io_err("refusing pre-existing AOT staging path"));
+    }
     let link_cfg = LinkConfig {
         output_path: tmp_path.clone(),
         strip: config.strip,
@@ -196,6 +232,7 @@ fn try_build_minimal_static_elf(
     let bytes = emit_minimal_static_elf(&plan, arch);
     let max_bytes = crate::oracle::MAX_STANDALONE_AOT_BYTES.saturating_sub(1);
     check_standalone_elf(&bytes, COMPILER_SYMBOL_DENYLIST, Some(max_bytes))?;
+    validate_aot_output_path(&config.output_path)?;
     if let Some(parent) = config
         .output_path
         .parent()
@@ -204,7 +241,12 @@ fn try_build_minimal_static_elf(
         fs::create_dir_all(parent).map_err(crate::io_err)?;
     }
     let tmp_path = staging_output_path(&config.output_path);
-    if let Err(err) = fs::write(&tmp_path, &bytes) {
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .and_then(|mut f| f.write_all(&bytes));
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(crate::io_err(err));
     }
@@ -237,7 +279,8 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn staging_output_path_handles_bare_filename_and_missing_tmp() {
+    fn staging_output_path_handles_bare_filename_and_missing_tmp()
+    -> Result<(), Box<dyn std::error::Error>> {
         let p = staging_output_path(Path::new("bare_bin"));
         assert!(p.parent().is_none_or(|d| d.as_os_str().is_empty()));
         assert!(p.to_string_lossy().contains(".bare_bin.zedc-tmp-"));
@@ -246,11 +289,12 @@ mod tests {
             Path::new("/nonexistent_zed_staging_dir/dest_file"),
         );
         assert!(err.is_err());
-        if let Ok(mut u) = crate::compile_source(
-            "empty_cov.zed",
-            "main() -> int = 1;\n",
-            crate::CompileConfig::default(),
-        ) {
+        {
+            let mut u = crate::compile_source(
+                "empty_cov.zed",
+                "main() -> int = 1;\n",
+                crate::CompileConfig::default(),
+            )?;
             u.staged.elaborated = None;
             u.staged.residual = None;
             let cfg = crate::BuildConfig::new("/tmp/zed_never_written_cov_bin");
@@ -272,6 +316,7 @@ mod tests {
             };
             assert!(crate::oracle_cli::run_jit_with_cli_args(&u, &rc, &[], None).is_err());
         }
+        Ok(())
     }
 
     #[test]
@@ -311,17 +356,26 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_aot_error_and_unstripped_paths() {
+    fn pipeline_aot_error_and_unstripped_paths() -> Result<(), Box<dyn std::error::Error>> {
         let base = std::env::temp_dir().join(format!("zed_paot_cov_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir_dest = base.join("existing_dir");
         let _ = std::fs::create_dir_all(&dir_dest);
 
-        // 1. Rename failure onto an existing directory (root-safe EISDIR) cleans up tmp_path.
+        // 1. Existing directory dest and symlinked staging tmp_path both fail closed and clean up.
         let tmp_f = base.join("staged_tmp");
         let _ = std::fs::write(&tmp_f, b"x");
         assert!(finalize_staged_executable(&tmp_f, &dir_dest).is_err());
         assert!(!tmp_f.exists());
+        #[cfg(unix)]
+        {
+            let target = base.join("real_target");
+            let _ = std::fs::write(&target, b"keep");
+            let sym_tmp = base.join("sym_tmp");
+            let _ = std::os::unix::fs::symlink(&target, &sym_tmp);
+            assert!(finalize_staged_executable(&sym_tmp, &base.join("out_bin")).is_err());
+            assert_eq!(std::fs::read(&target).unwrap_or_default(), b"keep");
+        }
 
         // 2. link_aot_object fails closed on empty/invalid object bytes.
         let bad_obj = super::AotObject {
@@ -335,11 +389,12 @@ mod tests {
         );
 
         // 3. try_build_minimal_static_elf: strip=false returns None; dest=existing dir fails.
-        if let Ok(u) = crate::compile_source(
-            "min_cov.zed",
-            "main() -> int = 42;\n",
-            crate::CompileConfig::default(),
-        ) {
+        {
+            let u = crate::compile_source(
+                "min_cov.zed",
+                "main() -> int = 42;\n",
+                crate::CompileConfig::default(),
+            )?;
             let mut cfg_unstrip = super::BuildConfig::new(base.join("unstripped_bin"));
             cfg_unstrip.strip = false;
             assert!(matches!(
@@ -352,11 +407,12 @@ mod tests {
             assert!(super::build_aot(&u, &super::BuildConfig::new(&min_out)).is_ok());
             assert!(min_out.exists());
         }
-        if let Ok(u_nonmin) = crate::compile_source(
-            "nonmin_cov.zed",
-            "main(xs: [int]) -> int = xs.len;\n",
-            crate::CompileConfig::default(),
-        ) {
+        {
+            let u_nonmin = crate::compile_source(
+                "nonmin_cov.zed",
+                "main(xs: [int]) -> int = xs.len;\n",
+                crate::CompileConfig::default(),
+            )?;
             let cfg_nm = super::BuildConfig::new(base.join("nm_bin"));
             assert!(matches!(
                 super::try_build_minimal_static_elf(&u_nonmin, &cfg_nm),
@@ -364,8 +420,13 @@ mod tests {
             ));
         }
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "pipeline_aot_audit_tests.rs"]
+mod pipeline_aot_audit_tests;
 
 #[cfg(test)]
 #[path = "med_drv_internal_cov_tests.rs"]
