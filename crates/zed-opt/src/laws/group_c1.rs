@@ -225,6 +225,9 @@ pub(crate) fn apply_fix_fusion(
 ) {
     let rids: Vec<RegionId> = module.regions.iter_enumerated().map(|(r, _)| r).collect();
     for rid in rids {
+        if idx.is_cryptosafe_region(rid) {
+            continue;
+        }
         let nodes = module
             .regions
             .get(rid)
@@ -235,6 +238,8 @@ pub(crate) fn apply_fix_fusion(
             let (t1, t2) = (nodes[i], nodes[i + 1]);
             if !batch.is_dead(t1)
                 && !batch.is_dead(t2)
+                && !batch.is_protected(t1)
+                && !batch.is_protected(t2)
                 && let (Some(NodeKind::Theta { body: b1 }), Some(NodeKind::Theta { body: b2 })) = (
                     module.nodes.get(t1).map(|n| n.kind),
                     module.nodes.get(t2).map(|n| n.kind),

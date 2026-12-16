@@ -27,7 +27,7 @@ use zed_syntax::{
 const TC_GROUPS: usize = 8;
 
 /// Non-hygiene runtime differential test suites whose embedded Zed glues root reachability.
-const RUNTIME_TEST_SUITES: [&str; 10] = [
+const RUNTIME_TEST_SUITES: [&str; 11] = [
     "r8_selfhost_port_verify_proofs.rs",
     "r8_selfhost_port_verify_certs.rs",
     "r8_selfhost_port_verify_replay.rs",
@@ -38,6 +38,7 @@ const RUNTIME_TEST_SUITES: [&str; 10] = [
     "r8_selfhost_port_verify_fusion.rs",
     "r8_selfhost_port_verify_scaling.rs",
     "r10_wave_o2_contify_scc.rs",
+    "r10_wave_o30_licm_and_cryptosafe.rs",
 ];
 
 fn verify_src_dir() -> PathBuf {

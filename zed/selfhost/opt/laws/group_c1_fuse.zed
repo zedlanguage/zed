@@ -16,7 +16,7 @@ import opt.laws.group_c1.{facts_of, push_all_ints};
 
 import opt.laws.guards.{debug_filter_allows, is_pure_total_region};
 
-import opt.laws.index.{ModuleIndex, idx_const_of, idx_producer, prim_op_eq};
+import opt.laws.index.{ModuleIndex, idx_const_of, idx_is_cryptosafe_region, idx_producer, prim_op_eq};
 
 import opt.laws.index_batch.{
   RewriteBatch,
@@ -100,7 +100,9 @@ apply_fix_fusion(m: ZirModule, idx: ModuleIndex, config: LawConfig, batch: Rewri
     initial .cur_b = batch;
     while rid < n_regions;
     reg: Region = cur_m.regions[rid] else #outOfBounds -> default_region();
-    (m2, b2) = fuse_region(cur_m, idx, config, cur_b, rid, reg.nodes);
+    (m2, b2) = if idx_is_cryptosafe_region(idx, rid) { (cur_m, cur_b) } else {
+      fuse_region(cur_m, idx, config, cur_b, rid, reg.nodes)
+    };
     cur_m' = m2;
     cur_b' = b2;
   };

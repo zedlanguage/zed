@@ -158,3 +158,46 @@ fn p1_4_hoist_theta_in_gamma_jit_parity_and_conditional_refusals() -> TestRes {
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
+
+#[test]
+fn wave_o30_build_hoist_cert_covers_init_once_and_loop_invariant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fx = build_theta_in_gamma_fixture()?;
+    // 1. LoopInvariant certificate with multi-element non-zero trip loop & discharged sets.
+    let mut hp_li = HoistPlan::default();
+    hp_li.known_non_zero_trip_loops.insert(fx.n_th);
+    hp_li.known_non_zero_trip_loops.insert(fx.n_g0_add);
+    hp_li.discharged_fallible_nodes.insert(fx.n_inv);
+    hp_li.discharged_fallible_nodes.insert(fx.n_g0_add);
+    hp_li.directives.push(HoistDirective {
+        node: fx.n_inv,
+        kind: HoistKind::LoopInvariant {
+            target_depth: 0,
+            lazy_guarded: false,
+        },
+    });
+    let out_li = hoist_invariant_subgraphs(&fx.module, &hp_li)?;
+    let cert_li = zed_opt::hoist::build_hoist_cert(&fx.module, &out_li, &hp_li, &fx.interner)?;
+    let rep_li = zed_verify::verify_hoist_cert(&fx.module, &out_li.module, &cert_li, &fx.interner)?;
+    assert_eq!(rep_li.grade, zed_verify::Grade::Proved);
+
+    // 2. InitOnce certificate on a Unique-aliased invariant node hoisted out of Theta.
+    let mut unique_mod = fx.module.clone();
+    if let Some(&v) = unique_mod.node_outputs(fx.n_inv).and_then(|os| os.first())
+        && let Some(fact) = unique_mod.edge_facts.get_mut(v.0 as usize)
+    {
+        fact.alias = zed_zir::AliasClass::Unique;
+    }
+    let mut hp_io = HoistPlan::default();
+    hp_io.known_non_zero_trip_loops.insert(fx.n_th);
+    hp_io.directives.push(HoistDirective {
+        node: fx.n_inv,
+        kind: HoistKind::InitOnce,
+    });
+    let out_io = hoist_invariant_subgraphs(&unique_mod, &hp_io)?;
+    let cert_io = zed_opt::hoist::build_hoist_cert(&unique_mod, &out_io, &hp_io, &fx.interner)?;
+    let rep_io =
+        zed_verify::verify_hoist_cert(&unique_mod, &out_io.module, &cert_io, &fx.interner)?;
+    assert_eq!(rep_io.grade, zed_verify::Grade::Proved);
+    Ok(())
+}
