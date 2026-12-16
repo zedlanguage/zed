@@ -367,3 +367,13 @@ wavefront_tile_unroll_cols() -> int = 4;
 /// `#ok(distance)` or `#err(#invalidTileSize)`.
 edit_distance_tiled_i64_pure(a: [int], b: [int], spec: TileSpec) -> #ok(int)
   | #err(#invalidTileSize) = edit_distance_tiled_pure(a, b, spec);
+
+/// Returns the number of L1D-resident serial column-strip tiles (`ceil(m / tile_r) * ceil(n / tile_c)`)
+/// executed with zero extra heap allocation when `workers == 1` (`Wave O33`).
+///
+/// ## Params
+/// - [lay]: Validated [TileGridLayout].
+///
+/// ## Returns
+/// Total serial strip tile count.
+serial_strip_tile_count(lay: TileGridLayout) -> int = lay.ti_count * lay.tj_count;

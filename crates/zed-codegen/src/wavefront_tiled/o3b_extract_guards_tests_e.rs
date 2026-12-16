@@ -23,6 +23,7 @@ fn mk_ctx<'a>(
     zir: &'a zed_zir::ZirModule,
     opt: &'a ModuleOptPlan,
     obody_regs: &'a FastHashSet<RegionId>,
+    aliases: &'a FastHashMap<ValueId, ValueId>,
     vars: (ValueId, Option<ValueId>, Option<ValueId>, u32),
     extra_vals: &'a mut Vec<ValueId>,
 ) -> BodyLowerCtx<'a> {
@@ -31,6 +32,7 @@ fn mk_ctx<'a>(
         zir,
         opt,
         obody_regs,
+        aliases,
         i_val,
         j_val,
         prev_row,
@@ -164,10 +166,12 @@ fn extract_body_else_extra_reuse_and_prim_short_circuits() {
     let ob_regs: FastHashSet<_> = regs.into_iter().collect();
     let mut extras = vec![ps[0]];
     let env = FastHashMap::default();
+    let aliases = FastHashMap::default();
     let mut ctx = mk_ctx(
         &m,
         &opt,
         &ob_regs,
+        &aliases,
         (ip[0], Some(ip[1]), Some(ip[2]), 7),
         &mut extras,
     );
@@ -247,7 +251,15 @@ fn extract_body_gamma_short_circuits() {
     let ob_regs: FastHashSet<_> = regs.into_iter().collect();
     let mut extras = Vec::new();
     let env = FastHashMap::default();
-    let mut ctx = mk_ctx(&m, &opt, &ob_regs, (ip[0], None, None, 1), &mut extras);
+    let aliases = FastHashMap::default();
+    let mut ctx = mk_ctx(
+        &m,
+        &opt,
+        &ob_regs,
+        &aliases,
+        (ip[0], None, None, 1),
+        &mut extras,
+    );
     for v in bad_vals {
         assert!(ctx.lower_val(v, &env).is_none());
     }

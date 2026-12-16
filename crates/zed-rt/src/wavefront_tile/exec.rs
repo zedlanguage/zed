@@ -1,10 +1,5 @@
-//! Core safe `R x C` anti-diagonal parallel tiled wavefront executor and
+//! Safe `R x C` anti-diagonal parallel tiled wavefront executor and L1D-tiled
 //! zero-scheduler serial strip fast path (`#![forbid(unsafe_code)]`).
-//!
-//! Uses a single persistent [`HeartbeatScheduler`] driver swarm across all tile
-//! anti-diagonals with a lock-free packed `(diag, next_k)` `AtomicU64` work-claim
-//! state machine, eliminating inter-diagonal OS futex sleep/wake overhead while
-//! remaining 100% deadlock-free even if fewer than `workers` threads participate.
 
 #![forbid(unsafe_code)]
 
@@ -21,19 +16,8 @@ use crate::wavefront_tile::{
 const SPIN_BEFORE_YIELD: usize = 2048;
 
 /// Executes an `m x n` 2D `(1, 1)` hyperplane wavefront DP via `R x C` anti-diagonal
-/// parallel tiling over `sched` (when `m * n >= 65_536` and `sched.worker_count() > 1`),
-/// or purely serially in `O(n)` (`0` B extra heap when `n <= 256` or `last_row_out` is
-/// supplied) with zero scheduler/thread spawn below the quantum or when `workers <= 1`.
-///
-/// `eval_tile(bounds, row_buf, left_in, right_out)` receives:
-/// - `row_buf[0..=w]` pre-seeded with `D[r0][c0..=c1]` and writes `D[r1][c0+1..=c1]`
-///   into `row_buf[1..=w]`,
-/// - `left_in[0..h]` containing `D[r0+1..=r1][c0]`,
-/// - `right_out[0..h]` receiving `D[r0+1..=r1][c1]`.
-///
-/// On failure, `eval_tile` returns `Err((cell_idx, atom_id))`; deterministic
-/// lexicographically smallest `(wave, cell_idx, atom_id)` precedence is guaranteed
-/// across all worker counts.
+/// parallel tiling over `sched` or L1D-tiled serial strips (`0` B extra heap for small `n`).
+/// Guarantees deterministic lexicographically smallest `(wave, cell_idx, atom_id)` failure.
 #[expect(
     clippy::too_many_arguments,
     reason = "tiled 2D wavefront driver takes scheduler, dims, tile spec, boundaries, and kernel"
@@ -106,16 +90,55 @@ fn validate_boundary_slices(
     last_row_out: &Option<&mut [i64]>,
     last_col_out: &Option<&mut [i64]>,
 ) -> Result<(), WavefrontError> {
-    let rows = m + 1;
-    let cols = n + 1;
-    if top_row.len() != cols || left_col.len() != rows {
+    let (rows, cols) = (m + 1, n + 1);
+    if top_row.len() != cols
+        || left_col.len() != rows
+        || last_row_out.as_ref().is_some_and(|lr| lr.len() != cols)
+        || last_col_out.as_ref().is_some_and(|lc| lc.len() != rows)
+    {
         return Err(WavefrontError::InvalidGridDims { rows, cols });
     }
-    if last_row_out.as_ref().is_some_and(|lr| lr.len() != cols) {
-        return Err(WavefrontError::InvalidGridDims { rows, cols });
-    }
-    if last_col_out.as_ref().is_some_and(|lc| lc.len() != rows) {
-        return Err(WavefrontError::InvalidGridDims { rows, cols });
+    Ok(())
+}
+
+fn run_serial_strip_tiled<F>(
+    layout: TileGridLayout,
+    strip: (usize, usize, usize),
+    row_buf: &mut [i64],
+    left_slice: &[i64],
+    mut last_col_strip: Option<&mut [i64]>,
+    eval_tile: &F,
+) -> Result<(), (usize, u32)>
+where
+    F: Fn(TileBounds, &mut [i64], &[i64], &mut [i64]) -> Result<(), (usize, u32)>,
+{
+    let (r0, r1, ti) = strip;
+    let (h, n, col_step) = (r1 - r0, layout.n, layout.tile_c.max(1));
+    let (mut left_buf, mut right_buf) = ([0i64; STACK_ROW_CAP], [0i64; STACK_ROW_CAP]);
+    let (mut c0, mut tj, mut saved_top) = (0usize, 0usize, row_buf[0]);
+    while c0 < n {
+        let c1 = (c0 + col_step).min(n);
+        let next_saved = row_buf[c1];
+        row_buf[c0] = saved_top;
+        let bounds = TileBounds {
+            r0,
+            r1,
+            c0,
+            c1,
+            ti,
+            tj,
+        };
+        let left_in = if tj == 0 { left_slice } else { &left_buf[..h] };
+        let right_out: &mut [i64] = if c1 == n {
+            last_col_strip.as_deref_mut().unwrap_or(&mut right_buf[..h])
+        } else {
+            &mut right_buf[..h]
+        };
+        eval_tile(bounds, &mut row_buf[c0..=c1], left_in, right_out)?;
+        if c1 < n {
+            core::mem::swap(&mut left_buf, &mut right_buf);
+        }
+        (saved_top, c0, tj) = (next_saved, c1, tj + 1);
     }
     Ok(())
 }
@@ -147,40 +170,51 @@ where
         heap_row = top_row.to_vec();
         &mut heap_row
     };
+    let use_col_tiling = n > layout.tile_c && m > 1;
+    let strip_h = if use_col_tiling {
+        layout.tile_r.min(STACK_ROW_CAP)
+    } else {
+        STACK_ROW_CAP
+    };
     let mut stack_right = [0i64; STACK_ROW_CAP];
-    let mut r0 = 0usize;
-    let mut strip = 0usize;
+    let (mut r0, mut strip) = (0usize, 0usize);
     while r0 < m {
-        let r1 = (r0 + STACK_ROW_CAP).min(m);
+        let r1 = (r0 + strip_h).min(m);
         let h = r1 - r0;
-        let bounds = TileBounds {
-            r0,
-            r1,
-            c0: 0,
-            c1: n,
-            ti: strip,
-            tj: 0,
-        };
-        let right_slice: &mut [i64] = match last_col_out.as_deref_mut() {
-            Some(lc) => &mut lc[r0 + 1..=r1],
-            None => &mut stack_right[..h],
-        };
-        if let Err((cell_idx, atom_id)) =
+        let res = if use_col_tiling {
+            let lc_strip = last_col_out.as_deref_mut().map(|lc| &mut lc[r0 + 1..=r1]);
+            run_serial_strip_tiled(
+                layout,
+                (r0, r1, strip),
+                row_buf,
+                &left_col[r0 + 1..=r1],
+                lc_strip,
+                eval_tile,
+            )
+        } else {
+            let bounds = TileBounds {
+                r0,
+                r1,
+                c0: 0,
+                c1: n,
+                ti: strip,
+                tj: 0,
+            };
+            let right_slice: &mut [i64] = match last_col_out.as_deref_mut() {
+                Some(lc) => &mut lc[r0 + 1..=r1],
+                None => &mut stack_right[..h],
+            };
             eval_tile(bounds, row_buf, &left_col[r0 + 1..=r1], right_slice)
-        {
-            if layout.ti_count > 1 || layout.tj_count > 1 {
-                return Err(run_serial_antidiag_failure(
-                    layout,
-                    top_row,
-                    left_col,
-                    eval_tile,
-                    (cell_idx, atom_id),
-                ));
-            }
-            return Err(WavefrontError::FailureAtom {
-                wave: 0,
-                cell_idx,
-                atom_id,
+        };
+        if let Err(err) = res {
+            return Err(if layout.ti_count > 1 || layout.tj_count > 1 {
+                run_serial_antidiag_failure(layout, top_row, left_col, eval_tile, err)
+            } else {
+                WavefrontError::FailureAtom {
+                    wave: 0,
+                    cell_idx: err.0,
+                    atom_id: err.1,
+                }
             });
         }
         r0 = r1;
@@ -201,29 +235,21 @@ struct SwarmFrontier<'a> {
     diag_h_out: Vec<AtomicI64>,
     diag_v_out: Vec<AtomicI64>,
     corners: Vec<AtomicI64>,
-    /// Packed `(diag << 32) | next_k` claiming tiles on the active anti-diagonal.
     diag_state: AtomicU64,
-    /// Completed tile count on the active anti-diagonal (`0..=k_count`).
     done_in_diag: AtomicUsize,
-    /// Earliest `(wave, ti, cell_idx, atom_id)` failure recorded on the active diagonal.
     first_fail: Mutex<Option<(usize, usize, usize, u32)>>,
 }
 
 impl<'a> SwarmFrontier<'a> {
     fn new(layout: TileGridLayout, top_row: &[i64], left_col: &'a [i64]) -> Self {
-        let hb: Vec<AtomicI64> = top_row.iter().copied().map(AtomicI64::new).collect();
-        let vb: Vec<AtomicI64> = left_col.iter().copied().map(AtomicI64::new).collect();
-        let diag_h_out = (0..layout.n).map(|_| AtomicI64::new(0)).collect();
-        let diag_v_out = (0..layout.m).map(|_| AtomicI64::new(0)).collect();
-        let corners = (0..layout.tj_count).map(|_| AtomicI64::new(0)).collect();
         Self {
             layout,
             left_col,
-            hb,
-            vb,
-            diag_h_out,
-            diag_v_out,
-            corners,
+            hb: top_row.iter().copied().map(AtomicI64::new).collect(),
+            vb: left_col.iter().copied().map(AtomicI64::new).collect(),
+            diag_h_out: (0..layout.n).map(|_| AtomicI64::new(0)).collect(),
+            diag_v_out: (0..layout.m).map(|_| AtomicI64::new(0)).collect(),
+            corners: (0..layout.tj_count).map(|_| AtomicI64::new(0)).collect(),
             diag_state: AtomicU64::new(0),
             done_in_diag: AtomicUsize::new(0),
             first_fail: Mutex::new(None),
@@ -253,33 +279,37 @@ impl<'a> SwarmFrontier<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_some();
         if has_fail {
-            let done_state = (self.layout.diagonals as u64) << 32;
-            self.diag_state.store(done_state, Ordering::Release);
+            self.diag_state
+                .store((self.layout.diagonals as u64) << 32, Ordering::Release);
             return;
         }
         let (ti_lo, ti_hi) = self.layout.diag_tile_row_range(diag);
         for ti in ti_lo..=ti_hi {
             let tj = diag - ti;
-            let r0 = ti * self.layout.tile_r;
-            let r1 = (r0 + self.layout.tile_r).min(self.layout.m);
-            let c0 = tj * self.layout.tile_c;
-            let c1 = (c0 + self.layout.tile_c).min(self.layout.n);
+            let (r0, c0) = (ti * self.layout.tile_r, tj * self.layout.tile_c);
+            let (r1, c1) = (
+                (r0 + self.layout.tile_r).min(self.layout.m),
+                (c0 + self.layout.tile_c).min(self.layout.n),
+            );
             if tj + 1 < self.layout.tj_count {
-                let prev_corner = self.hb[c1].load(Ordering::Relaxed);
-                self.corners[tj + 1].store(prev_corner, Ordering::Relaxed);
+                self.corners[tj + 1].store(self.hb[c1].load(Ordering::Relaxed), Ordering::Relaxed);
             }
             for c in c0..c1 {
-                let v = self.diag_h_out[c].load(Ordering::Relaxed);
-                self.hb[c + 1].store(v, Ordering::Relaxed);
+                self.hb[c + 1].store(
+                    self.diag_h_out[c].load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
             }
             for r in r0..r1 {
-                let v = self.diag_v_out[r].load(Ordering::Relaxed);
-                self.vb[r + 1].store(v, Ordering::Relaxed);
+                self.vb[r + 1].store(
+                    self.diag_v_out[r].load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
             }
         }
         self.done_in_diag.store(0, Ordering::Relaxed);
-        let next_state = ((diag + 1) as u64) << 32;
-        self.diag_state.store(next_state, Ordering::Release);
+        self.diag_state
+            .store(((diag + 1) as u64) << 32, Ordering::Release);
     }
 
     fn run_tile_with_scratch<F>(
@@ -292,12 +322,12 @@ impl<'a> SwarmFrontier<'a> {
     ) where
         F: Fn(TileBounds, &mut [i64], &[i64], &mut [i64]) -> Result<(), (usize, u32)>,
     {
-        let r0 = ti * self.layout.tile_r;
-        let r1 = (r0 + self.layout.tile_r).min(self.layout.m);
-        let c0 = tj * self.layout.tile_c;
-        let c1 = (c0 + self.layout.tile_c).min(self.layout.n);
-        let w = c1 - c0;
-        let h = r1 - r0;
+        let (r0, c0) = (ti * self.layout.tile_r, tj * self.layout.tile_c);
+        let (r1, c1) = (
+            (r0 + self.layout.tile_r).min(self.layout.m),
+            (c0 + self.layout.tile_c).min(self.layout.n),
+        );
+        let (w, h) = (c1 - c0, r1 - r0);
         let row_buf = &mut scratch.row[..=w];
         let left_in = &mut scratch.left[..h];
         let right_out = &mut scratch.right[..h];

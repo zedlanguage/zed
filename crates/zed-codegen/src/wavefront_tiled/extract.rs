@@ -9,6 +9,12 @@ use zed_zir::{
 };
 
 use super::extract_body::BodyLowerCtx;
+#[cfg(test)]
+use super::extract_body::norm::unwrap_inner_theta_aliased;
+use super::extract_body::norm::{
+    collect_passthrough_aliases, match_inner_j_loop_aliased, match_zero_based_gamma_split,
+    resolve_alias,
+};
 use crate::loop_gen_body::{BodyInst, LoopBodyKind, LoopBodyProgram, compute_loop_body_digest};
 use crate::proof_opts::ModuleOptPlan;
 use crate::wavefront_tiled::unswitch::{SeqElemKind, WavefrontTileInputSpec};
@@ -27,9 +33,9 @@ pub struct SeqInputBinding {
 /// Verified declarative 2D `Ring2` hyperplane family ready for `W7` tiled dispatch.
 #[derive(Clone, Debug)]
 pub struct ExtractedWavefront2DFamily {
-    /// Outer `NodeKind::Theta` (`i in 1..=m`) replaced by the fast path.
+    /// Outer `NodeKind::Theta` (`i in 1..=m` or `0..=m`) replaced by the fast path.
     pub outer_theta: NodeId,
-    /// Nested inner `NodeKind::Theta` (`j in 1..=n`).
+    /// Nested inner `NodeKind::Theta` (`j in 1..=n` or `0..=n`).
     pub inner_theta: NodeId,
     /// Outer upper bound `m` (`i <= hi0_v`).
     pub hi0_v: ValueId,
@@ -43,6 +49,8 @@ pub struct ExtractedWavefront2DFamily {
     pub b_seq: Option<SeqInputBinding>,
     /// Loop-invariant captured scalar `i64`/`bool` values passed via `extras_ptr`.
     pub extra_vals: Vec<ValueId>,
+    /// Optional top-row boundary `D[0][j]` program (`params = [j, extras...]`) for zero-origin DPs.
+    pub row0_body: Option<LoopBodyProgram>,
     /// Verified left-column boundary `D[i][0]` program (`params = [i, extras...]`).
     pub col0_body: LoopBodyProgram,
     /// Verified 2D cell recurrence `D[r][c]` program (`params = [ca, cb, up, left, diag, r, c, extras...]`).
@@ -188,54 +196,15 @@ fn collect_nested_regions(zir: &ZirModule, root: RegionId) -> zed_hash::FastHash
     set
 }
 
+#[cfg(test)]
 pub(super) fn unwrap_inner_theta_and_pre(
     zir: &ZirModule,
     cur_after: ValueId,
 ) -> Option<(NodeId, ValueId, ValueId, Option<ValueId>)> {
-    let ValueOrigin::NodeOutput { node, index } = zir.values.get(cur_after)?.origin else {
-        return None;
-    };
-    match (zir.nodes.get(node)?.kind, index) {
-        (NodeKind::Gamma { branches }, 0) => {
-            let brs = zir.gamma_branches(branches)?;
-            let gins = zir.node_inputs(node)?;
-            if brs.len() != 2 || gins.len() != 2 {
-                return None;
-            }
-            let (_, PrimOp::Le, le_ins) = prim_node(zir, gins[0])? else {
-                return None;
-            };
-            if le_ins.len() != 2 || const_int(zir, le_ins[0]) != Some(1) {
-                return None;
-            }
-            let br_z = zir.regions.get(brs[0])?;
-            if br_z.params.len() != 1 || br_z.results.as_slice() != [br_z.params[0]] {
-                return None;
-            }
-            let br_r = zir.regions.get(brs[1])?;
-            if br_r.params.len() != 1 || br_r.results.len() != 1 {
-                return None;
-            }
-            let ValueOrigin::NodeOutput {
-                node: inner_nid,
-                index: 1,
-            } = zir.values.get(br_r.results[0])?.origin
-            else {
-                return None;
-            };
-            Some((inner_nid, gins[1], br_r.params[0], Some(le_ins[1])))
-        }
-        (NodeKind::Theta { .. }, 1) => {
-            let i_ins = zir.node_inputs(node)?;
-            if i_ins.len() != 2 {
-                return None;
-            }
-            Some((node, i_ins[1], i_ins[1], None))
-        }
-        _ => None,
-    }
+    unwrap_inner_theta_aliased(zir, cur_after, &mut FastHashMap::default())
 }
 
+#[cfg(test)]
 pub(super) fn match_inner_j_loop(
     zir: &ZirModule,
     cur_after: ValueId,
@@ -248,41 +217,7 @@ pub(super) fn match_inner_j_loop(
     ValueId,
     ValueId,
 )> {
-    let (inner_nid, cur_pre, expected_in1, guard_hi1) = unwrap_inner_theta_and_pre(zir, cur_after)?;
-    let NodeKind::Theta { body: ibody } = zir.nodes.get(inner_nid)?.kind else {
-        return None;
-    };
-    let i_ins = zir.node_inputs(inner_nid)?;
-    if i_ins.len() != 2 || const_int(zir, i_ins[0]) != Some(1) || i_ins[1] != expected_in1 {
-        return None;
-    }
-    let ireg = zir.regions.get(ibody)?;
-    if ireg.params.len() != 2 || ireg.results.len() != 3 {
-        return None;
-    }
-    let (p_j, p_cur) = (ireg.params[0], ireg.params[1]);
-    if !is_var_plus_one(zir, ireg.results[1], p_j) {
-        return None;
-    }
-    let (_, PrimOp::Le, cj_ins) = prim_node(zir, ireg.results[0])? else {
-        return None;
-    };
-    if cj_ins.len() != 2 || cj_ins[0] != ireg.results[1] {
-        return None;
-    }
-    let hi1_v = cj_ins[1];
-    if let Some(g_hi) = guard_hi1
-        && g_hi != hi1_v
-    {
-        return None;
-    }
-    let (_, PrimOp::ArraySet, set_ins) = prim_node(zir, ireg.results[2])? else {
-        return None;
-    };
-    if set_ins.len() != 3 || set_ins[0] != p_cur || set_ins[1] != p_j {
-        return None;
-    }
-    Some((inner_nid, ibody, cur_pre, hi1_v, p_j, p_cur, set_ins[2]))
+    match_inner_j_loop_aliased(zir, cur_after, 1, &mut FastHashMap::default())
 }
 
 fn try_extract_one(
@@ -295,14 +230,12 @@ fn try_extract_one(
     if !has_no_conflicting_wavefront_plan(zir, outer_nid) {
         return None;
     }
-    let o_ins = zir.node_inputs(outer_nid)?;
-    let o_outs = zir.node_outputs(outer_nid)?;
-    let needs_last_col = match (o_ins.len(), o_outs.len()) {
-        (3, 3) => false,
-        (4, 4) => true,
-        _ => return None,
-    };
-    if const_int(zir, o_ins[0]) != Some(1)
+    let (o_ins, o_outs) = (zir.node_inputs(outer_nid)?, zir.node_outputs(outer_nid)?);
+    if o_ins.len() != o_outs.len() || o_ins.len() < 3 {
+        return None;
+    }
+    let start_idx = const_int(zir, o_ins[0])?;
+    if (start_idx != 0 && start_idx != 1)
         || !is_array_of_int(zir, o_ins[1])
         || !is_array_of_int(zir, o_ins[2])
     {
@@ -310,6 +243,21 @@ fn try_extract_one(
     }
     let oreg = zir.regions.get(obody)?;
     if oreg.params.len() != o_ins.len() || oreg.results.len() != o_ins.len() + 1 {
+        return None;
+    }
+    let needs_last_col = o_ins.len() >= 4
+        && matches!(
+            prim_node(zir, oreg.results[4]),
+            Some((_, PrimOp::ArrayPush, _))
+        );
+    let mut aliases = FastHashMap::default();
+    if !collect_passthrough_aliases(
+        o_ins,
+        &oreg.params,
+        &oreg.results,
+        if needs_last_col { 4 } else { 3 },
+        &mut aliases,
+    ) {
         return None;
     }
     let (p_i, p_prev, p_cur) = (oreg.params[0], oreg.params[1], oreg.params[2]);
@@ -322,19 +270,28 @@ fn try_extract_one(
     if ci_ins.len() != 2 || ci_ins[0] != oreg.results[1] {
         return None;
     }
-    let hi0_v = ci_ins[1];
+    let hi0_v = resolve_alias(&aliases, ci_ins[1]);
     let cur_after = oreg.results[2];
-
     let (inner_nid, _ibody, cur_pre, hi1_v, p_j, inner_cur, rhs_val) =
-        match_inner_j_loop(zir, cur_after)?;
-    let (_, PrimOp::ArraySet, c0_ins) = prim_node(zir, cur_pre)? else {
-        return None;
+        match_inner_j_loop_aliased(zir, cur_after, start_idx, &mut aliases)?;
+    let (row0_val, col0_val, cell_val) = if start_idx == 1 {
+        let (_, PrimOp::ArraySet, c0_ins) = prim_node(zir, cur_pre)? else {
+            return None;
+        };
+        if c0_ins.len() != 3
+            || c0_ins[0] != p_cur
+            || const_int(zir, resolve_alias(&aliases, c0_ins[1])) != Some(0)
+        {
+            return None;
+        }
+        (None, c0_ins[2], rhs_val)
+    } else {
+        if needs_last_col || cur_pre != p_cur {
+            return None;
+        }
+        let (r0, c0, cell) = match_zero_based_gamma_split(zir, &mut aliases, rhs_val, p_i, p_j)?;
+        (Some(r0), c0, cell)
     };
-    if c0_ins.len() != 3 || c0_ins[0] != p_cur || const_int(zir, c0_ins[1]) != Some(0) {
-        return None;
-    }
-    let col0_val = c0_ins[2];
-
     if needs_last_col {
         let (_, PrimOp::ArrayPush, push_ins) = prim_node(zir, oreg.results[4])? else {
             return None;
@@ -345,35 +302,43 @@ fn try_extract_one(
         let (_, PrimOp::ArrayGet, get_ins) = prim_node(zir, push_ins[1])? else {
             return None;
         };
-        if get_ins.len() != 2 || get_ins[0] != cur_after || get_ins[1] != hi1_v {
+        if get_ins.len() != 2
+            || get_ins[0] != cur_after
+            || resolve_alias(&aliases, get_ins[1]) != hi1_v
+        {
             return None;
         }
     }
-
     build_family_programs(
         zir,
         opt,
         alpha,
+        &aliases,
         (outer_nid, inner_nid, obody),
         (hi0_v, hi1_v, needs_last_col),
         (p_i, p_j, p_prev, inner_cur),
-        (col0_val, rhs_val),
+        (row0_val, col0_val, cell_val),
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs extracted ZIR outer/inner loop descriptors into verified LoopBodyPrograms"
+)]
 fn build_family_programs(
     zir: &ZirModule,
     opt: &ModuleOptPlan,
     alpha: zed_hash::Digest,
+    aliases: &FastHashMap<ValueId, ValueId>,
     ids: (NodeId, NodeId, RegionId),
     dims: (ValueId, ValueId, bool),
     vars: (ValueId, ValueId, ValueId, ValueId),
-    exprs: (ValueId, ValueId),
+    exprs: (Option<ValueId>, ValueId, ValueId),
 ) -> Option<ExtractedWavefront2DFamily> {
     let (outer_nid, inner_nid, obody) = ids;
     let (hi0_v, hi1_v, needs_last_col) = dims;
     let (p_i, p_j, p_prev, inner_cur) = vars;
-    let (col0_val, rhs_val) = exprs;
+    let (row0_val, col0_val, rhs_val) = exprs;
     let obody_regs = collect_nested_regions(zir, obody);
     let mut extra_vals = Vec::new();
     let empty_env = FastHashMap::default();
@@ -381,6 +346,7 @@ fn build_family_programs(
         zir,
         opt,
         obody_regs: &obody_regs,
+        aliases,
         i_val: p_i,
         j_val: None,
         prev_row: None,
@@ -401,6 +367,7 @@ fn build_family_programs(
         zir,
         opt,
         obody_regs: &obody_regs,
+        aliases,
         i_val: p_i,
         j_val: Some(p_j),
         prev_row: Some(p_prev),
@@ -416,11 +383,44 @@ fn build_family_programs(
         dp_tainted: Vec::new(),
     };
     let cell_res = cell_ctx.lower_val(rhs_val, &empty_env)?;
-    let unboxed_proven = c0_unboxed && cell_ctx.unboxed_all;
-    if !unboxed_proven && cell_ctx.has_non_additive_dp_op {
+    let (a_seq, b_seq, cell_insts, cell_unboxed, has_non_add) = (
+        cell_ctx.a_seq,
+        cell_ctx.b_seq,
+        cell_ctx.insts,
+        cell_ctx.unboxed_all,
+        cell_ctx.has_non_additive_dp_op,
+    );
+    let (r0_unboxed, row0_body) = if let Some(rv) = row0_val {
+        let mut r0_ctx = BodyLowerCtx {
+            zir,
+            opt,
+            obody_regs: &obody_regs,
+            aliases,
+            i_val: p_j,
+            j_val: None,
+            prev_row: None,
+            cur_row: None,
+            base_params: 1,
+            a_seq: None,
+            b_seq: None,
+            extra_vals: &mut extra_vals,
+            insts: Vec::new(),
+            memo: FastHashMap::default(),
+            unboxed_all: true,
+            has_non_additive_dp_op: false,
+            dp_tainted: Vec::new(),
+        };
+        let r0_res = r0_ctx.lower_val(rv, &empty_env)?;
+        let (r0_u, r0_insts) = (r0_ctx.unboxed_all, r0_ctx.insts);
+        let prog = finish_body_prog(1 + extra_vals.len() as u32, r0_insts, r0_res, alpha)?;
+        (r0_u, Some(prog))
+    } else {
+        (true, None)
+    };
+    let unboxed_proven = c0_unboxed && cell_unboxed && r0_unboxed;
+    if !unboxed_proven && has_non_add {
         return None;
     }
-    let (a_seq, b_seq, cell_insts) = (cell_ctx.a_seq, cell_ctx.b_seq, cell_ctx.insts);
     let col0_body = finish_body_prog(1 + extra_vals.len() as u32, c0_insts, c0_res, alpha)?;
     let cell_body = finish_body_prog(7 + extra_vals.len() as u32, cell_insts, cell_res, alpha)?;
     Some(ExtractedWavefront2DFamily {
@@ -432,6 +432,7 @@ fn build_family_programs(
         a_seq,
         b_seq,
         extra_vals,
+        row0_body,
         col0_body,
         cell_body,
         unboxed_proven,

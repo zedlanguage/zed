@@ -7,19 +7,24 @@ use core::mem::{offset_of, size_of};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, InstBuilder, StackSlot, StackSlotData, StackSlotKind, Value, types,
+    Block, BlockArg, InstBuilder, MachMemFlags, StackSlot, StackSlotData, StackSlotKind, Value,
+    types,
 };
 use cranelift_module::{FuncId as ClifFuncId, Module};
 use zed_rt::abi::{
     WF_FAM_A_IS_U8, WF_FAM_B_IS_U8, WF_FAM_HAS_A, WF_FAM_HAS_A_DEFAULT, WF_FAM_HAS_B,
     WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs,
 };
+use zed_rt::{ObjTag, tag};
 use zed_zir::{NodeId, ValueId};
 
 use crate::CodegenError;
 use crate::abi_map::{
     SsaVal, ValRepr, box_to_word, convert_repr, jump_with_results, unbox_from_word,
 };
+use crate::loop_gen_body::LoopBodyProgram;
+use crate::loop_gen_body_ssa::{FailSink, emit_body_ssa};
+use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::wavefront_tiled::extract::ExtractedWavefront2DFamily;
 use crate::wavefront_tiled::unswitch::SeqElemKind;
@@ -62,8 +67,8 @@ fn store_word_slot<M: Module>(
     off: usize,
     val: SsaVal,
 ) {
-    let (tag, payload) = box_to_word(&mut fl.builder, val);
-    store_i64_slot(fl, slot, off, tag);
+    let (tag_v, payload) = box_to_word(&mut fl.builder, val);
+    store_i64_slot(fl, slot, off, tag_v);
     store_i64_slot(fl, slot, off + 8, payload);
 }
 
@@ -72,9 +77,9 @@ fn load_word_slot<M: Module>(
     slot: StackSlot,
     repr: ValRepr,
 ) -> SsaVal {
-    let tag = fl.builder.ins().stack_load(types::I64, types::I64, slot, 0);
+    let tag_v = fl.builder.ins().stack_load(types::I64, types::I64, slot, 0);
     let payload = fl.builder.ins().stack_load(types::I64, types::I64, slot, 8);
-    unbox_from_word(&mut fl.builder, repr, tag, payload)
+    unbox_from_word(&mut fl.builder, repr, tag_v, payload)
 }
 
 fn build_flags(fam: &ExtractedWavefront2DFamily) -> u64 {
@@ -106,9 +111,12 @@ fn build_flags(fam: &ExtractedWavefront2DFamily) -> u64 {
     flags
 }
 
-fn build_extras_ptr<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, extra_vals: &[ValueId]) -> Value {
+fn build_extras<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    extra_vals: &[ValueId],
+) -> (Value, Vec<Value>) {
     if extra_vals.is_empty() {
-        return fl.builder.ins().iconst(types::I64, 0);
+        return (fl.builder.ins().iconst(types::I64, 0), Vec::new());
     }
     let bytes = (extra_vals.len() * 8) as u32;
     let slot = fl.builder.create_sized_stack_slot(StackSlotData::new(
@@ -116,11 +124,108 @@ fn build_extras_ptr<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, extra_vals: &[V
         bytes,
         3,
     ));
+    let mut loaded = Vec::with_capacity(extra_vals.len());
     for (idx, &ev) in extra_vals.iter().enumerate() {
         let iv = as_i64(fl, ev);
         store_i64_slot(fl, slot, idx * 8, iv);
+        loaded.push(iv);
     }
-    fl.builder.ins().stack_addr(types::I64, slot, 0)
+    (fl.builder.ins().stack_addr(types::I64, slot, 0), loaded)
+}
+
+/// For zero-origin 2D DPs (`start_idx == 0`), initializes unique `FlatI64` `row0[0..=n]`
+/// inline with `row0_body(j, extras...)` before calling `wf_tiled_2d_family_run`.
+/// Branches to `fb_blk` without mutation if `m <= 0`, `n < 0`, or `row0` is not a unique
+/// `FlatI64` of length `>= n + 1`.
+fn emit_row0_init_guard<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    row0_prog: &LoopBodyProgram,
+    row0_val: SsaVal,
+    m_val: Value,
+    n_val: Value,
+    extras: &[Value],
+    fb_blk: Block,
+) {
+    let mf = MachMemFlags::trusted();
+    let (w_tag, w_ptr) = box_to_word(&mut fl.builder, row0_val);
+    let m_pos = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::SignedGreaterThan, m_val, 0);
+    let n_nn = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, n_val, 0);
+    let is_hp = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, w_tag, tag::HEAP_PTR as i64);
+    let non_null = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, w_ptr, 0);
+    let ok0 = fl.builder.ins().band(m_pos, n_nn);
+    let ok1 = fl.builder.ins().band(is_hp, non_null);
+    let ok_pre = fl.builder.ins().band(ok0, ok1);
+
+    let (hdr_chk, loop_hdr, loop_body, after_blk) = (
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+    );
+    fl.builder.ins().brif(ok_pre, hdr_chk, &[], fb_blk, &[]);
+
+    fl.builder.switch_to_block(hdr_chk);
+    fl.builder.seal_block(hdr_chk);
+    let rc = fl.builder.ins().load(types::I64, mf, w_ptr, FLAT_RC_OFF);
+    let otag = fl.builder.ins().uload8(types::I64, mf, w_ptr, FLAT_TAG_OFF);
+    let len = fl.builder.ins().uload32(mf, w_ptr, FLAT_LEN_OFF);
+    let rc1 = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
+    let is_flat = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, i64::from(ObjTag::FlatI64 as u8));
+    let len_ok = fl.builder.ins().icmp(IntCC::SignedGreaterThan, len, n_val);
+    let h0 = fl.builder.ins().band(rc1, is_flat);
+    let h_ok = fl.builder.ins().band(h0, len_ok);
+    let zero = fl.builder.ins().iconst(types::I64, 0);
+    let data_ptr = fl.builder.ins().iadd_imm_s(w_ptr, i64::from(FLAT_DATA_OFF));
+    fl.builder.append_block_param(loop_hdr, types::I64);
+    fl.builder.append_block_param(loop_hdr, types::I64);
+    fl.builder.ins().brif(
+        h_ok,
+        loop_hdr,
+        &[BlockArg::Value(zero), BlockArg::Value(data_ptr)],
+        fb_blk,
+        &[],
+    );
+
+    fl.builder.switch_to_block(loop_hdr);
+    let (j, ptr) = (
+        fl.builder.block_params(loop_hdr)[0],
+        fl.builder.block_params(loop_hdr)[1],
+    );
+    let cont = fl
+        .builder
+        .ins()
+        .icmp(IntCC::SignedLessThanOrEqual, j, n_val);
+    fl.builder.ins().brif(cont, loop_body, &[], after_blk, &[]);
+
+    fl.builder.switch_to_block(loop_body);
+    fl.builder.seal_block(loop_body);
+    let mut args = Vec::with_capacity(1 + extras.len());
+    args.push(j);
+    args.extend_from_slice(extras);
+    let val = emit_body_ssa(&mut fl.builder, row0_prog, &args, FailSink::None);
+    fl.builder.ins().store(mf, val, ptr, 0);
+    let next_j = fl.builder.ins().iadd_imm_s(j, 1);
+    let next_p = fl.builder.ins().iadd_imm_s(ptr, 8);
+    fl.builder.ins().jump(
+        loop_hdr,
+        &[BlockArg::Value(next_j), BlockArg::Value(next_p)],
+    );
+    fl.builder.seal_block(loop_hdr);
+
+    fl.builder.switch_to_block(after_blk);
+    fl.builder.seal_block(after_blk);
 }
 
 pub(crate) fn emit_wavefront_2d_fast_path<M: Module>(
@@ -135,7 +240,20 @@ pub(crate) fn emit_wavefront_2d_fast_path<M: Module>(
     let fam = &wf.extracted;
     let m_val = as_i64(fl, fam.hi0_v);
     let n_val = as_i64(fl, fam.hi1_v);
-    let extras_ptr = build_extras_ptr(fl, &fam.extra_vals);
+    let (extras_ptr, extras_vals) = build_extras(fl, &fam.extra_vals);
+    let (ok_blk, fb_blk) = (fl.builder.create_block(), fl.builder.create_block());
+
+    if let Some(row0_prog) = fam.row0_body.as_ref() {
+        emit_row0_init_guard(
+            fl,
+            row0_prog,
+            init_vals[1],
+            m_val,
+            n_val,
+            &extras_vals,
+            fb_blk,
+        );
+    }
 
     let out_row_slot =
         fl.builder
@@ -171,8 +289,6 @@ pub(crate) fn emit_wavefront_2d_fast_path<M: Module>(
     let call = fl.builder.ins().call(bridge_ref, &[fl.ctx_val, args_ptr]);
     let rc = fl.builder.inst_results(call)[0];
     let ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 0);
-
-    let (ok_blk, fb_blk) = (fl.builder.create_block(), fl.builder.create_block());
     fl.builder.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
 
     fl.builder.switch_to_block(ok_blk);
@@ -184,6 +300,9 @@ pub(crate) fn emit_wavefront_2d_fast_path<M: Module>(
     let mut fast_outs = vec![final_i, final_row, prev_row];
     if fam.needs_last_col {
         fast_outs.push(load_word_slot(fl, out_col_slot, out_reprs[3]));
+    }
+    for k in fast_outs.len()..out_reprs.len() {
+        fast_outs.push(convert_repr(&mut fl.builder, init_vals[k], out_reprs[k]));
     }
     jump_with_results(&mut fl.builder, exit_blk, &fast_outs, out_reprs);
 

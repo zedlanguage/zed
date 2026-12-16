@@ -305,7 +305,7 @@ fn extract_outer_o_ins_oreg_c0_and_needs_last_col_short_circuits() {
     });
     assert_rejected(&f.base, |m| set_in(m, f.c0_nid, 0, f.ops[1]));
     assert_rejected(&f.base, |m| {
-        m.regions.get_mut(f.ob).unwrap().results[4] = f.ops[3];
+        m.regions.get_mut(f.ob).unwrap().results[4] = f.ops[1];
     });
     assert_rejected(&f.base, |m| {
         m.nodes.get_mut(f.gp.lp_nid).unwrap().inputs = IdSpan::EMPTY;
@@ -315,4 +315,101 @@ fn extract_outer_o_ins_oreg_c0_and_needs_last_col_short_circuits() {
         m.nodes.get_mut(f.gp.lg_nid).unwrap().inputs = IdSpan::EMPTY;
     });
     assert_rejected(&f.base, |m| set_in(m, f.gp.lg_nid, 1, f.rps[3]));
+    assert_rejected(&f.base, |m| {
+        set_in(m, f.out_nid, 0, f.c0);
+        set_in(m, f.gp.in_nid, 0, f.c0);
+    });
+    assert_rejected(&f.base, |m| {
+        set_in(m, f.gp.g_nid, 0, f.ops[0]);
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.gp.lp_nid).unwrap().kind = zed_zir::NodeKind::Prim(zed_zir::PrimOp::Add);
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.ci_nid).unwrap().kind = zed_zir::NodeKind::Prim(zed_zir::PrimOp::Add);
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.c0_nid).unwrap().kind = zed_zir::NodeKind::Prim(zed_zir::PrimOp::Add);
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.gp.lg_nid).unwrap().kind = zed_zir::NodeKind::Prim(zed_zir::PrimOp::Add);
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.gp.g_cond_nid).unwrap().kind =
+            zed_zir::NodeKind::Prim(zed_zir::PrimOp::Add);
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.out_nid).unwrap().inputs = IdSpan {
+            start: 9999,
+            len: 2,
+        };
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.out_nid).unwrap().outputs = IdSpan {
+            start: 9999,
+            len: 2,
+        };
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.out_nid).unwrap().kind = zed_zir::NodeKind::Theta {
+            body: zed_zir::RegionId(9999),
+        };
+    });
+    assert_rejected(&f.base, |m| {
+        m.regions.get_mut(f.ob).unwrap().results[4] = zed_zir::ValueId(99999);
+    });
+    assert_rejected(&f.base, |m| {
+        set_in(m, f.c0_nid, 2, zed_zir::ValueId(99999));
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.gp.in_nid).unwrap().inputs = IdSpan {
+            start: 9999,
+            len: 2,
+        };
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.gp.in_nid).unwrap().kind = zed_zir::NodeKind::Theta {
+            body: zed_zir::RegionId(9999),
+        };
+    });
+    assert_rejected(&f.base, |m| {
+        m.nodes.get_mut(f.gp.g_nid).unwrap().inputs = IdSpan {
+            start: 9999,
+            len: 2,
+        };
+    });
+    assert_rejected(&f.base, |m| {
+        m.regions.get_mut(f.gp.br_r).unwrap().results[0] = zed_zir::ValueId(99999);
+    });
+    assert_rejected(&f.base, |m| {
+        let br_span = match m.nodes.get(f.gp.g_nid).unwrap().kind {
+            zed_zir::NodeKind::Gamma { branches } => branches,
+            _ => unreachable!(),
+        };
+        m.region_pool[br_span.start as usize] = zed_zir::RegionId(9999);
+    });
+    assert_rejected(&f.base, |m| {
+        let br_span = match m.nodes.get(f.gp.g_nid).unwrap().kind {
+            zed_zir::NodeKind::Gamma { branches } => branches,
+            _ => unreachable!(),
+        };
+        m.region_pool[br_span.start as usize + 1] = zed_zir::RegionId(9999);
+    });
+    let mut m_dup = f.base.clone();
+    let bad_nid = zed_zir::NodeId(m_dup.nodes.len() as u32);
+    let mut bad_node = *m_dup.nodes.get(f.gp.in_nid).unwrap();
+    bad_node.kind = zed_zir::NodeKind::Theta {
+        body: zed_zir::RegionId(9999),
+    };
+    m_dup.nodes.push(bad_node);
+    m_dup.regions.get_mut(f.ob).unwrap().nodes.push(f.gp.g_nid);
+    m_dup
+        .regions
+        .get_mut(f.ob)
+        .unwrap()
+        .nodes
+        .push(zed_zir::NodeId(9999));
+    m_dup.regions.get_mut(f.ob).unwrap().nodes.push(bad_nid);
+    let opt = analyze_module_opts(&m_dup, &ModuleRcPlan::default(), false);
+    assert!(!extract_wavefront_2d_families(&m_dup, &opt).is_empty());
 }

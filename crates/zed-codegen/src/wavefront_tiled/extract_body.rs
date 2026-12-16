@@ -11,14 +11,18 @@ use crate::loop_gen_body::{BodyBinOp, BodyInst, BodyUnOp, is_safe_const_divisor}
 use crate::proof_opts::ModuleOptPlan;
 use crate::wavefront_tiled::unswitch::SeqElemKind;
 
-use super::extract::{
-    SeqInputBinding, const_bool, const_int, is_array_of_int, is_var_minus_one, prim_node,
-};
+use super::extract::{SeqInputBinding, const_bool, const_int, is_array_of_int, prim_node};
+
+#[path = "extract_norm.rs"]
+pub(super) mod norm;
+
+use norm::{is_var_minus_one_aliased, resolve_alias, strip_sub_zero};
 
 pub(super) struct BodyLowerCtx<'a> {
     pub(super) zir: &'a ZirModule,
     pub(super) opt: &'a ModuleOptPlan,
     pub(super) obody_regs: &'a zed_hash::FastHashSet<RegionId>,
+    pub(super) aliases: &'a FastHashMap<ValueId, ValueId>,
     pub(super) i_val: ValueId,
     pub(super) j_val: Option<ValueId>,
     pub(super) prev_row: Option<ValueId>,
@@ -84,7 +88,7 @@ impl<'a> BodyLowerCtx<'a> {
             PrimOp::BytesGet => SeqElemKind::U8,
             _ => return None,
         };
-        if is_var_minus_one(self.zir, idx, self.i_val) {
+        if is_var_minus_one_aliased(self.zir, self.aliases, idx, self.i_val) {
             let bind = SeqInputBinding {
                 value: arr,
                 kind,
@@ -98,7 +102,7 @@ impl<'a> BodyLowerCtx<'a> {
             return Some(self.push(BodyInst::Param(0), false));
         }
         if let Some(jv) = self.j_val
-            && is_var_minus_one(self.zir, idx, jv)
+            && is_var_minus_one_aliased(self.zir, self.aliases, idx, jv)
         {
             let bind = SeqInputBinding {
                 value: arr,
@@ -128,10 +132,12 @@ impl<'a> BodyLowerCtx<'a> {
             return None;
         }
         let resolve = |v: ValueId| -> ValueId {
-            breg.params
+            let mapped = breg
+                .params
                 .iter()
                 .position(|&p| p == v)
-                .map_or(v, |idx| fwd_ins[idx])
+                .map_or(v, |idx| fwd_ins[idx]);
+            resolve_alias(self.aliases, mapped)
         };
         let (_, op, ins) = prim_node(self.zir, breg.results[0])?;
         if ins.len() != 2 || !matches!(op, PrimOp::ArrayGet | PrimOp::BytesGet) {
@@ -159,6 +165,7 @@ impl<'a> BodyLowerCtx<'a> {
         vid: ValueId,
         env: &FastHashMap<ValueId, u32>,
     ) -> Option<u32> {
+        let vid = resolve_alias(self.aliases, vid);
         if let Some(&s) = env.get(&vid) {
             return Some(s);
         }
@@ -221,20 +228,22 @@ impl<'a> BodyLowerCtx<'a> {
     ) -> Option<u32> {
         let ins = self.zir.node_inputs(nid)?;
         if matches!(op, PrimOp::ArrayGet | PrimOp::BytesGet) && ins.len() == 2 {
+            let arr_v = resolve_alias(self.aliases, ins[0]);
+            let idx_v = strip_sub_zero(self.zir, self.aliases, ins[1]);
             if op == PrimOp::ArrayGet
                 && let (Some(pr), Some(cr), Some(jv)) = (self.prev_row, self.cur_row, self.j_val)
             {
-                if ins[0] == pr && ins[1] == jv {
+                if arr_v == pr && idx_v == jv {
                     return Some(self.push(BodyInst::Param(2), true));
                 }
-                if ins[0] == cr && is_var_minus_one(self.zir, ins[1], jv) {
+                if arr_v == cr && is_var_minus_one_aliased(self.zir, self.aliases, idx_v, jv) {
                     return Some(self.push(BodyInst::Param(3), true));
                 }
-                if ins[0] == pr && is_var_minus_one(self.zir, ins[1], jv) {
+                if arr_v == pr && is_var_minus_one_aliased(self.zir, self.aliases, idx_v, jv) {
                     return Some(self.push(BodyInst::Param(4), true));
                 }
             }
-            return self.match_seq_get(ins[0], ins[1], op, None);
+            return self.match_seq_get(arr_v, idx_v, op, None);
         }
         let un = match op {
             PrimOp::Neg => Some(BodyUnOp::Neg),

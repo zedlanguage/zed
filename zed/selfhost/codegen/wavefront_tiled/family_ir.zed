@@ -20,3 +20,9 @@ struct WaveFamilyIrLayout { row_stride: int, ring_slots: int, elem_bytes: int }
 wave_family_ring_bytes(l: WaveFamilyIrLayout) -> int = if l.row_stride <= 0
   || l.ring_slots <= 0
   || l.elem_bytes <= 0 { 0 } else { l.row_stride * l.ring_slots * l.elem_bytes };
+
+/// Returns the pointer-stepped column-sweep unroll factor (`4`) for guard-free 2D family bodies.
+///
+/// ## Returns
+/// Constant `4`.
+wave_family_unroll_cols() -> int = 4;

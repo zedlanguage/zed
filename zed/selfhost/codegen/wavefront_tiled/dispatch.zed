@@ -24,3 +24,18 @@ should_dispatch_tiled_wave2d(s: TiledWaveDispatchSpec) -> bool = s.rows > 0
   && s.tile_cols > 0
   && s.rows >= s.tile_rows
   && s.cols >= s.tile_cols;
+
+/// Returns `true` when a zero-origin 2D DP can initialize unique `FlatI64` `row0[0..=n]` inline.
+///
+/// ## Params
+/// - [m]: Outer row bound `hi0`.
+/// - [n]: Inner column bound `hi1`.
+/// - [rc]: Reference count of the `row0` buffer.
+/// - [row_len]: Allocated length of the `row0` buffer.
+///
+/// ## Returns
+/// `true` iff `m > 0`, `n >= 0`, `rc == 1`, and `row_len > n`.
+can_init_row0_inline(m: int, n: int, rc: int, row_len: int) -> bool = m > 0
+  && n >= 0
+  && rc == 1
+  && row_len > n;

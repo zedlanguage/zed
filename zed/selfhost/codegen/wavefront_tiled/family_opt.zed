@@ -1,0 +1,21 @@
+//! General-purpose `LoopBodyProgram` local CSE, `left` critical-path `smin`/`smax` reassociation, and
+//! peephole SSA emission for 2D wavefront tile kernels.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/family_opt.rs
+
+/// Peephole and critical-path optimization summary for a wavefront cell body (`WaveBodyOptPlan`).
+///
+/// ## Fields
+/// - [has_guard_fail]: `true` when the cell body contains a `GuardFail` or trapping `Div`/`Mod`.
+/// - [dedup_insts]: `true` when local value numbering (CSE) deduplicated pure body slots.
+/// - [reassociated_left]: `true` when `Param(3)` (`left`) was moved to the outermost `smin`/`smax`.
+struct WaveBodyOptPlan { has_guard_fail: bool, dedup_insts: bool, reassociated_left: bool }
+
+/// Returns `true` when [p] is eligible for guard-free 4x unrolled column-sweep emission.
+///
+/// ## Params
+/// - [p]: [WaveBodyOptPlan] for the extracted cell recurrence.
+///
+/// ## Returns
+/// `true` iff `!p.has_guard_fail`.
+wave_body_can_fast_emit(p: WaveBodyOptPlan) -> bool = !p.has_guard_fail;

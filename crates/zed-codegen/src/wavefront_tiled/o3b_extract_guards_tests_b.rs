@@ -55,6 +55,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
         a_seq: None,
         b_seq: None,
         extra_vals: Vec::new(),
+        row0_body: None,
         col0_body: mk_prog(1, vec![BodyInst::Param(0)]),
         cell_body: mk_prog(7, vec![BodyInst::Param(2)]),
         unboxed_proven: true,
@@ -222,7 +223,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
     let (tb3, tp3) = b.create_region(RegionKind::ThetaBody, &p3).expect("tb3");
     b.set_region_results(tb3, &[le1_v, tp3[0], tp3[1], tp3[2]])
         .expect("tb3r");
-    let (_, t3_outs) = b
+    let (_, _t3_outs) = b
         .emit_theta(
             root,
             tb3,
@@ -309,14 +310,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
     let opt_dup = analyze_module_opts(&m_dup, &ModuleRcPlan::default(), false);
     let _ = extract_wavefront_2d_families(&m_dup, &opt_dup);
 
-    for v in [
-        g_non_le[0],
-        g_le2[0],
-        g_bad_z[0],
-        g_empty_r[0],
-        g_idx0_r[0],
-        t3_outs[1],
-    ] {
+    for v in [g_non_le[0], g_le2[0], g_bad_z[0], g_empty_r[0], g_idx0_r[0]] {
         assert!(unwrap_inner_theta_and_pre(&m, v).is_none());
     }
     assert!(match_inner_j_loop(&m, g_non_th[0]).is_none());
@@ -330,6 +324,7 @@ fn emit_family_and_extract_gamma_unwrap_guards() {
         zir: &m,
         opt: &opt,
         obody_regs: &ob_set,
+        aliases: &FastHashMap::default(),
         i_val: ps[0],
         j_val: Some(c2),
         prev_row: None,

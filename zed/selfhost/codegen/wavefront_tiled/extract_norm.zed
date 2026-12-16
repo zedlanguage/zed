@@ -1,0 +1,23 @@
+//! LICM pass-through parameter normalization, constant-expression folding, and zero-origin recursive-to-DP
+//! `Gamma` splitting for 2D wavefront extraction.
+//!
+//! Mirrors: crates/zed-codegen/src/wavefront_tiled/extract_norm.rs
+
+/// Constant-folding depth bound for `lag * stride` index expressions (`WaveExtractNormSpec`).
+///
+/// ## Fields
+/// - [max_alias_hops]: Maximum LICM pass-through alias resolution hops.
+/// - [max_const_depth]: Maximum recursion depth for constant `Add`/`Sub`/`Mul` folding.
+/// - [start_idx]: Starting loop origin (`0` for zero-origin recursive-to-DP, `1` for explicit DP).
+struct WaveExtractNormSpec { max_alias_hops: int, max_const_depth: int, start_idx: int }
+
+/// Returns `true` when [s] describes a valid 2D wavefront normalization configuration.
+///
+/// ## Params
+/// - [s]: Candidate [WaveExtractNormSpec].
+///
+/// ## Returns
+/// `true` iff alias hops and const-fold depth are positive and origin is `0` or `1`.
+valid_wave_extract_norm(s: WaveExtractNormSpec) -> bool = s.max_alias_hops > 0
+  && s.max_const_depth > 0
+  && (s.start_idx == 0 || s.start_idx == 1);
