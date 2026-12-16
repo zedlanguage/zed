@@ -1,5 +1,5 @@
-//! Inline Cranelift SSA fast paths for immutable `Bytes` (`ObjTag::BytesSlice` /
-//! `ObjTag::BytesBuf` + inline `SmallBytes`) indexing (`uload8`) and length reads.
+//! Inline Cranelift SSA fast paths for immutable `Bytes` (`SmallBytes` register
+//! extraction + `ObjTag::BytesSlice` / `ObjTag::BytesBuf` `uload8`) and length reads.
 //!
 //! Layout invariants (verified against [`zed_rt::RcHeader`] and
 //! [`zed_rt::heap_coll::BytesSliceBody`]):
@@ -13,7 +13,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
-use zed_rt::{ObjTag, tag};
+use zed_rt::{ObjTag, SMALL_INLINE_CAP, tag};
 use zed_zir::ValueId;
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
@@ -36,6 +36,7 @@ const _: () = {
     assert!(BYTES_SLICE_OFFSET_OFF == 40);
     assert!(BYTES_SLICE_LEN_OFF == 48);
     assert!(tag::SMALL_BYTES == 7);
+    assert!(SMALL_INLINE_CAP == 14);
 };
 
 fn emit_bytes_get_slow_word<M: Module>(
@@ -58,16 +59,65 @@ fn emit_bytes_get_slow_word<M: Module>(
     (r[0], r[1])
 }
 
-fn emit_bytes_slice_uload8<M: Module>(
+fn wrap_byte_out<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    byte: Value,
+    out_repr: ValRepr,
+) -> SsaVal {
+    if out_repr == ValRepr::UnboxedI64 {
+        SsaVal::I64(byte)
+    } else {
+        let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+        SsaVal::Word(int_tag, byte)
+    }
+}
+
+fn emit_small_bytes_extract<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     (ct, cp): (Value, Value),
-    idx_ok: Option<Value>,
     idx_reg: Value,
     out_repr: ValRepr,
     elide_bounds: bool,
     slow_blk: Block,
 ) -> SsaVal {
-    guard_heap_pre(&mut fl.builder, ct, idx_ok, slow_blk);
+    let sh8 = fl.builder.ins().ushr_imm_u(ct, 8);
+    let slen = fl.builder.ins().band_imm_u(sh8, 0xFF);
+    let cap_ok = fl.builder.ins().icmp_imm_u(
+        IntCC::UnsignedLessThanOrEqual,
+        slen,
+        SMALL_INLINE_CAP as i64,
+    );
+    guard_step(&mut fl.builder, cap_ok, slow_blk);
+    if !elide_bounds {
+        let in_b = fl
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_reg, slen);
+        guard_step(&mut fl.builder, in_b, slow_blk);
+    }
+    let in_tag = fl
+        .builder
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedLessThan, idx_reg, 6);
+    let word = fl.builder.ins().select(in_tag, ct, cp);
+    let off_hi = fl.builder.ins().iadd_imm_s(idx_reg, 2);
+    let off_lo = fl.builder.ins().iadd_imm_s(idx_reg, -6);
+    let byte_pos = fl.builder.ins().select(in_tag, off_hi, off_lo);
+    let bit_sh = fl.builder.ins().ishl_imm_u(byte_pos, 3);
+    let shifted = fl.builder.ins().ushr(word, bit_sh);
+    let byte = fl.builder.ins().band_imm_u(shifted, 0xFF);
+    wrap_byte_out(fl, byte, out_repr)
+}
+
+fn emit_bytes_slice_uload8<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (ct, cp): (Value, Value),
+    idx_reg: Value,
+    out_repr: ValRepr,
+    elide_bounds: bool,
+    slow_blk: Block,
+) -> SsaVal {
+    guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
     let mf = MachMemFlags::trusted();
     let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
     let is_slice = fl
@@ -106,16 +156,49 @@ fn emit_bytes_slice_uload8<M: Module>(
         .builder
         .ins()
         .uload8(types::I64, mf, byte_ptr, FLAT_DATA_OFF);
-    if out_repr == ValRepr::UnboxedI64 {
-        SsaVal::I64(byte)
-    } else {
-        let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
-        SsaVal::Word(int_tag, byte)
-    }
+    wrap_byte_out(fl, byte, out_repr)
 }
 
-/// Emits `PrimOp::BytesGet` with an inline `BytesSlice` -> `uload8` fast path
-/// (eliding bounds check when `elide_bounds == true`) and cold C-ABI fallback.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared fast-path dispatch helper"
+)]
+fn emit_bytes_get_inline<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    (ct, cp): (Value, Value),
+    idx_ok: Option<Value>,
+    idx_reg: Value,
+    out_repr: ValRepr,
+    elide_bounds: bool,
+    slow_blk: Block,
+    merge_blk: Block,
+) {
+    if let Some(ok) = idx_ok {
+        guard_step(&mut fl.builder, ok, slow_blk);
+    }
+    let (small_blk, heap_blk) = (fl.builder.create_block(), fl.builder.create_block());
+    let low = fl.builder.ins().band_imm_u(ct, 0xFF);
+    let is_small = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, low, tag::SMALL_BYTES as i64);
+    fl.builder
+        .ins()
+        .brif(is_small, small_blk, &[], heap_blk, &[]);
+
+    fl.builder.switch_to_block(small_blk);
+    fl.builder.seal_block(small_blk);
+    let sm_val = emit_small_bytes_extract(fl, (ct, cp), idx_reg, out_repr, elide_bounds, slow_blk);
+    jump_ssa(&mut fl.builder, merge_blk, sm_val);
+
+    fl.builder.switch_to_block(heap_blk);
+    fl.builder.seal_block(heap_blk);
+    let sl_val = emit_bytes_slice_uload8(fl, (ct, cp), idx_reg, out_repr, elide_bounds, slow_blk);
+    jump_ssa(&mut fl.builder, merge_blk, sl_val);
+}
+
+/// Emits `PrimOp::BytesGet` with inline `SmallBytes` register extraction and
+/// `BytesSlice` -> `uload8` fast paths, plus cold C-ABI fallback.
 pub(crate) fn emit_bytes_get_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
@@ -141,9 +224,16 @@ pub(crate) fn emit_bytes_get_fast<M: Module>(
         fl.builder.append_block_param(merge_blk, ty);
     }
 
-    let fast_val =
-        emit_bytes_slice_uload8(fl, (ct, cp), idx_ok, idx_reg, out_repr, elide, slow_blk);
-    jump_ssa(&mut fl.builder, merge_blk, fast_val);
+    emit_bytes_get_inline(
+        fl,
+        (ct, cp),
+        idx_ok,
+        idx_reg,
+        out_repr,
+        elide,
+        slow_blk,
+        merge_blk,
+    );
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -161,8 +251,8 @@ pub(crate) fn emit_bytes_get_fast<M: Module>(
     }
 }
 
-/// Emits fused `ElseHandle(BytesGet)` jumping directly to `merge_blk` on the
-/// `BytesSlice` `uload8` fast path with zero runtime call or atom-dispatch check.
+/// Emits fused `ElseHandle(BytesGet)` jumping directly to `merge_blk` on both
+/// `SmallBytes` and `BytesSlice` fast paths with zero runtime call or atom-dispatch check.
 pub(crate) fn emit_fused_bytes_get<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
@@ -199,9 +289,16 @@ pub(crate) fn emit_fused_bytes_get<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
 
-    let fast_val =
-        emit_bytes_slice_uload8(fl, (ct, cp), idx_ok, idx_reg, out_repr, elide, slow_blk);
-    jump_ssa(&mut fl.builder, merge_blk, fast_val);
+    emit_bytes_get_inline(
+        fl,
+        (ct, cp),
+        idx_ok,
+        idx_reg,
+        out_repr,
+        elide,
+        slow_blk,
+        merge_blk,
+    );
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
@@ -221,9 +318,8 @@ pub(crate) fn emit_bytes_len_fast<M: Module>(
     }
     let val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, val);
-    let heap_blk = fl.builder.create_block();
-    let slow_blk = fl.builder.create_block();
-    let merge_blk = fl.builder.create_block();
+    let (small_blk, heap_blk) = (fl.builder.create_block(), fl.builder.create_block());
+    let (slow_blk, merge_blk) = (fl.builder.create_block(), fl.builder.create_block());
     fl.builder.set_cold_block(slow_blk);
     let mut tys = Vec::with_capacity(2);
     out_repr.push_block_types(&mut tys);
@@ -236,7 +332,6 @@ pub(crate) fn emit_bytes_len_fast<M: Module>(
         .builder
         .ins()
         .icmp_imm_s(IntCC::Equal, low_byte, tag::SMALL_BYTES as i64);
-    let small_blk = fl.builder.create_block();
     fl.builder
         .ins()
         .brif(is_small, small_blk, &[], heap_blk, &[]);
@@ -245,11 +340,7 @@ pub(crate) fn emit_bytes_len_fast<M: Module>(
     fl.builder.seal_block(small_blk);
     let shifted = fl.builder.ins().ushr_imm_u(ct, 8);
     let sm_len = fl.builder.ins().band_imm_u(shifted, 0xff);
-    let sm_val = if out_repr == ValRepr::UnboxedI64 {
-        SsaVal::I64(sm_len)
-    } else {
-        SsaVal::Word(fl.builder.ins().iconst(types::I64, tag::INT as i64), sm_len)
-    };
+    let sm_val = wrap_byte_out(fl, sm_len, out_repr);
     jump_ssa(&mut fl.builder, merge_blk, sm_val);
 
     fl.builder.switch_to_block(heap_blk);
@@ -266,11 +357,7 @@ pub(crate) fn emit_bytes_len_fast<M: Module>(
         .builder
         .ins()
         .load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
-    let fast_val = if out_repr == ValRepr::UnboxedI64 {
-        SsaVal::I64(len)
-    } else {
-        SsaVal::Word(fl.builder.ins().iconst(types::I64, tag::INT as i64), len)
-    };
+    let fast_val = wrap_byte_out(fl, len, out_repr);
     jump_ssa(&mut fl.builder, merge_blk, fast_val);
 
     fl.builder.switch_to_block(slow_blk);

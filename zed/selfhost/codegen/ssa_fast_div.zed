@@ -215,3 +215,24 @@ emit_inline_euclid_mod_ir(f: IrFunc, a_reg: int, b_reg: int) -> (IrFunc, int) {
   (f3, adj) = ir_emit1(f2, "band", #i64, [r_mask, b_reg], 0, "");
   ir_emit1(f3, "iadd", #i64, [r, adj], 0, "")
 }
+
+/// Emits `RemBoundedId` (`0 <= lo && hi < d => a div d == 0, a mod d == a`) for constant `d > 0`.
+try_emit_bounded_const_div_mod_ir(f: IrFunc, op: #div | #mod, a: int, lo: int, hi: int, d: int) -> #none
+  | #some((IrFunc, int)) = if d <= 0 || lo < 0 || hi >= d { #none } else {
+  match op { #div -> #some(ir_iconst(f, #i64, 0)), #mod -> #some((f, a)) }
+};
+
+/// Classifies overflow-free `(Word, const i64)` / `(const i64, Word)` fast paths.
+classify_word_const_op(op: #add | #sub | #mul | #div | #mod, c: int, word_is_lhs: bool) -> #none
+  | #identity
+  | #zero
+  | #constDiv(int)
+  | #constMod(int) = match op {
+  #add -> if c == 0 then #identity else #none,
+  #sub -> if c == 0 && word_is_lhs then #identity else #none,
+  #mul -> if c == 1 { #identity } else if c == 0 { #zero } else { #none },
+  #div -> if !word_is_lhs { #none } else if c == 1 { #identity } else if c >= 2 || c <= -2 {
+    #constDiv(c)
+  } else { #none },
+  #mod -> if !word_is_lhs { #none } else if c == 1 { #zero } else if c >= 2 { #constMod(c) } else { #none },
+};

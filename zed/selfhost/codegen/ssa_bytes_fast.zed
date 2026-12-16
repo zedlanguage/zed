@@ -24,19 +24,53 @@ import rt.heap_tags.{obj_tag_bytes_slice};
 import rt.word_atoms.{tag_heap_ptr, tag_int, tag_small_bytes};
 
 /// Byte offset of `ObjTag` inside `RcHeader` (`8`).
-bytes_tag_off() -> int = 8;
+BYTES_TAG_OFF = 8;
 
 /// Byte offset of `BytesSliceBody.buf.payload` inside a `BytesSlice` object (`32`).
-bytes_slice_buf_payload_off() -> int = 32;
+BYTES_SLICE_BUF_PAYLOAD_OFF = 32;
 
 /// Byte offset of `BytesSliceBody.offset` inside a `BytesSlice` object (`40`).
-bytes_slice_offset_off() -> int = 40;
+BYTES_SLICE_OFFSET_OFF = 40;
 
 /// Byte offset of `BytesSliceBody.len` inside a `BytesSlice` object (`48`).
-bytes_slice_len_off() -> int = 48;
+BYTES_SLICE_LEN_OFF = 48;
 
 /// Byte offset of raw byte `0` inside a `BytesBuf` object (`24`).
-bytes_buf_data_off() -> int = 24;
+BYTES_BUF_DATA_OFF = 24;
+
+/// Maximum inline byte count carried by a `SmallBytes` word (`14`).
+SMALL_BYTES_MAX_CAP = 14;
+
+/// Count of inline bytes packed into the high bytes of `Word.tag` (`6`).
+SMALL_BYTES_TAG_SLOTS = 6;
+
+/// Starting byte index of inline data inside `Word.tag` (`2`).
+SMALL_BYTES_TAG_DATA_OFF = 2;
+
+/// Bit-shift to convert a byte offset into a bit offset (`3`, i.e. `* 8`).
+BITS_PER_BYTE_SHIFT = 3;
+
+/// Low-byte mask (`0xFF`) and 4-bit length mask (`0x0F`).
+BYTE_MASK = 255;
+
+SMALL_LEN_NIBBLE_MASK = 15;
+
+TAG_LEN_SHIFT = 8;
+
+/// Byte offset of `ObjTag` inside `RcHeader` (`8`).
+bytes_tag_off() -> int = BYTES_TAG_OFF;
+
+/// Byte offset of `BytesSliceBody.buf.payload` inside a `BytesSlice` object (`32`).
+bytes_slice_buf_payload_off() -> int = BYTES_SLICE_BUF_PAYLOAD_OFF;
+
+/// Byte offset of `BytesSliceBody.offset` inside a `BytesSlice` object (`40`).
+bytes_slice_offset_off() -> int = BYTES_SLICE_OFFSET_OFF;
+
+/// Byte offset of `BytesSliceBody.len` inside a `BytesSlice` object (`48`).
+bytes_slice_len_off() -> int = BYTES_SLICE_LEN_OFF;
+
+/// Byte offset of raw byte `0` inside a `BytesBuf` object (`24`).
+bytes_buf_data_off() -> int = BYTES_BUF_DATA_OFF;
 
 /// Emits the C-ABI slow fallback for `BytesGet`.
 local emit_bytes_get_slow(
@@ -54,8 +88,49 @@ local emit_bytes_get_slow(
   unbox_from_word_ir(f2, rs[0] else #outOfBounds -> 0, rs[1] else #outOfBounds -> 0, out_repr)
 }
 
-/// Emits `BytesGet` with an inline `BytesSlice` raw `uload8` fast path (eliding the bounds check when
-/// [elide_bounds] is `true`) and cold C-ABI fallback for `SmallBytes` or out-of-bounds.
+/// Wraps a loaded byte register into the target [out_repr] jump argument list.
+local wrap_byte_args(f: IrFunc, byte_v: int, out_repr: ValRepr) -> (IrFunc, [int]) = match out_repr {
+  #unboxedI64 -> (f, [byte_v]),
+  _ -> {
+    (ft, t_int) = ir_iconst(f, #i64, tag_int());
+    (ft, [t_int, byte_v])
+  },
+};
+
+/// Emits register-only `SmallBytes` byte extraction (`0..=14` inline bytes) into [merge_blk].
+local emit_small_bytes_get(
+  f: IrFunc,
+  bt: int,
+  bp: int,
+  idx_reg: int,
+  out_repr: ValRepr,
+  elide_bounds: bool,
+  merge_blk: int,
+) -> IrFunc {
+  (f1, sh8) = ir_emit1(f, "ushr_imm", #i64, [bt], TAG_LEN_SHIFT, "");
+  (f2, slen) = ir_emit1(f1, "band_imm", #i64, [sh8], BYTE_MASK, "");
+  (f3, cap_ok) = ir_emit1(f2, "icmp_imm", #i8, [slen], SMALL_BYTES_MAX_CAP, "ule");
+  (f4, ok) = if elide_bounds { (f3, cap_ok) } else {
+    (fa, in_b) = ir_emit1(f3, "icmp", #i8, [idx_reg, slen], 0, "ult");
+    ir_emit1(fa, "band", #i8, [cap_ok, in_b], 0, "")
+  };
+  (f5, extract_blk) = ir_create_block(f4);
+  f6 = ir_emit0(f5, "brif", #i8, [ok], extract_blk, "slow");
+  f7 = ir_seal_block(ir_switch_to_block(f6, extract_blk), extract_blk);
+  (f8, in_tag) = ir_emit1(f7, "icmp_imm", #i8, [idx_reg], SMALL_BYTES_TAG_SLOTS, "ult");
+  (f9, word_v) = ir_emit1(f8, "select", #i64, [in_tag, bt, bp], 0, "");
+  (f10, off_hi) = ir_emit1(f9, "iadd_imm", #i64, [idx_reg], SMALL_BYTES_TAG_DATA_OFF, "");
+  (f11, off_lo) = ir_emit1(f10, "iadd_imm", #i64, [idx_reg], -SMALL_BYTES_TAG_SLOTS, "");
+  (f12, byte_pos) = ir_emit1(f11, "select", #i64, [in_tag, off_hi, off_lo], 0, "");
+  (f13, bit_sh) = ir_emit1(f12, "ishl_imm", #i64, [byte_pos], BITS_PER_BYTE_SHIFT, "");
+  (f14, shifted) = ir_emit1(f13, "ushr", #i64, [word_v, bit_sh], 0, "");
+  (f15, byte_v) = ir_emit1(f14, "band_imm", #i64, [shifted], BYTE_MASK, "");
+  (f16, args) = wrap_byte_args(f15, byte_v, out_repr);
+  ir_emit0(f16, "jump", #i64, args, merge_blk, "")
+}
+
+/// Emits `BytesGet` with inline `SmallBytes` register extraction and `BytesSlice` raw `uload8` fast paths,
+/// plus cold C-ABI fallback for out-of-bounds or unexpected tags.
 emit_bytes_get_fast(
   f: IrFunc,
   ctx_reg: int,
@@ -72,49 +147,51 @@ emit_bytes_get_fast(
   if !is_fast_repr || idx_reg < 0 {
     emit_bytes_get_slow(f0, ctx_reg, atoms_reg, bt, bp, idx_sv, out_repr)
   } else {
-    (f1, check_blk) = ir_create_block(f0);
-    (f2, fast_blk) = ir_create_block(f1);
-    (f3, slow_blk) = ir_create_block(f2);
-    (f4, merge_blk) = ir_create_block(f3);
-    (f5, is_heap) = ir_emit1(f4, "icmp_imm", #i8, [bt], tag_heap_ptr(), "eq");
-    f6 = ir_emit0(f5, "brif", #i8, [is_heap], check_blk, "slow");
-    f7 = ir_seal_block(ir_switch_to_block(f6, check_blk), check_blk);
-    (f8, obj_tag) = ir_emit1(f7, "uload8", #i64, [bp], bytes_tag_off(), "");
-    (f9, is_slice) = ir_emit1(f8, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_slice(), "eq");
-    (f10, ok) = if elide_bounds { (f9, is_slice) } else {
-      (fa, len_r) = ir_emit1(f9, "load", #i64, [bp], bytes_slice_len_off(), "");
+    (f1, small_blk) = ir_create_block(f0);
+    (f2, heap_blk) = ir_create_block(f1);
+    (f3, check_blk) = ir_create_block(f2);
+    (f4, fast_blk) = ir_create_block(f3);
+    (f5, slow_blk) = ir_create_block(f4);
+    (f6, merge_blk) = ir_create_block(f5);
+    (f7, low_tag) = ir_emit1(f6, "band_imm", #i64, [bt], BYTE_MASK, "");
+    (f8, is_small) = ir_emit1(f7, "icmp_imm", #i8, [low_tag], tag_small_bytes(), "eq");
+    f9 = ir_emit0(f8, "brif", #i8, [is_small], small_blk, "heap");
+    f10 = ir_seal_block(ir_switch_to_block(f9, small_blk), small_blk);
+    f11 = emit_small_bytes_get(f10, bt, bp, idx_reg, out_repr, elide_bounds, merge_blk);
+    f12 = ir_seal_block(ir_switch_to_block(f11, heap_blk), heap_blk);
+    (f13, is_heap) = ir_emit1(f12, "icmp_imm", #i8, [bt], tag_heap_ptr(), "eq");
+    f14 = ir_emit0(f13, "brif", #i8, [is_heap], check_blk, "slow");
+    f15 = ir_seal_block(ir_switch_to_block(f14, check_blk), check_blk);
+    (f16, obj_tag) = ir_emit1(f15, "uload8", #i64, [bp], BYTES_TAG_OFF, "");
+    (f17, is_slice) = ir_emit1(f16, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_slice(), "eq");
+    (f18, ok) = if elide_bounds { (f17, is_slice) } else {
+      (fa, len_r) = ir_emit1(f17, "load", #i64, [bp], BYTES_SLICE_LEN_OFF, "");
       (fb, in_b) = ir_emit1(fa, "icmp", #i8, [idx_reg, len_r], 0, "ult");
       ir_emit1(fb, "band", #i8, [is_slice, in_b], 0, "")
     };
-    f11 = ir_emit0(f10, "brif", #i8, [ok], fast_blk, "slow");
-    f12 = ir_seal_block(ir_switch_to_block(f11, fast_blk), fast_blk);
-    (f13, buf_ptr) = ir_emit1(f12, "load", #i64, [bp], bytes_slice_buf_payload_off(), "");
-    (f14, slice_off) = ir_emit1(f13, "load", #i64, [bp], bytes_slice_offset_off(), "");
-    (f15, abs_off) = ir_emit1(f14, "iadd", #i64, [slice_off, idx_reg], 0, "");
-    (f16, elem_ptr) = ir_emit1(f15, "iadd", #i64, [buf_ptr, abs_off], 0, "");
-    (f17, byte_v) = ir_emit1(f16, "uload8", #i64, [elem_ptr], bytes_buf_data_off(), "");
-    (f18, fast_args) = match out_repr {
-      #unboxedI64 -> (f17, [byte_v]),
-      _ -> {
-        (ft, t_int) = ir_iconst(f17, #i64, tag_int());
-        (ft, [t_int, byte_v])
-      },
-    };
-    f19 = ir_emit0(f18, "jump", #i64, fast_args, merge_blk, "");
-    f20 = ir_seal_block(ir_switch_to_block(f19, slow_blk), slow_blk);
-    (f21, slow_sv) = emit_bytes_get_slow(f20, ctx_reg, atoms_reg, bt, bp, idx_sv, out_repr);
+    f19 = ir_emit0(f18, "brif", #i8, [ok], fast_blk, "slow");
+    f20 = ir_seal_block(ir_switch_to_block(f19, fast_blk), fast_blk);
+    (f21, buf_ptr) = ir_emit1(f20, "load", #i64, [bp], BYTES_SLICE_BUF_PAYLOAD_OFF, "");
+    (f22, slice_off) = ir_emit1(f21, "load", #i64, [bp], BYTES_SLICE_OFFSET_OFF, "");
+    (f23, abs_off) = ir_emit1(f22, "iadd", #i64, [slice_off, idx_reg], 0, "");
+    (f24, elem_ptr) = ir_emit1(f23, "iadd", #i64, [buf_ptr, abs_off], 0, "");
+    (f25, byte_v) = ir_emit1(f24, "uload8", #i64, [elem_ptr], BYTES_BUF_DATA_OFF, "");
+    (f26, fast_args) = wrap_byte_args(f25, byte_v, out_repr);
+    f27 = ir_emit0(f26, "jump", #i64, fast_args, merge_blk, "");
+    f28 = ir_seal_block(ir_switch_to_block(f27, slow_blk), slow_blk);
+    (f29, slow_sv) = emit_bytes_get_slow(f28, ctx_reg, atoms_reg, bt, bp, idx_sv, out_repr);
     slow_args = match slow_sv { #i64Reg(r) -> [r], #wordReg(t, p) -> [t, p], _ -> [] };
-    f22 = ir_emit0(f21, "jump", #i64, slow_args, merge_blk, "");
-    f23 = ir_seal_block(ir_switch_to_block(f22, merge_blk), merge_blk);
+    f30 = ir_emit0(f29, "jump", #i64, slow_args, merge_blk, "");
+    f31 = ir_seal_block(ir_switch_to_block(f30, merge_blk), merge_blk);
     match out_repr {
       #unboxedI64 -> {
-        (f24, p0) = ir_append_block_param(f23, merge_blk, #i64);
-        (f24, #i64Reg(p0))
+        (f32, p0) = ir_append_block_param(f31, merge_blk, #i64);
+        (f32, #i64Reg(p0))
       },
       _ -> {
-        (f24, pt) = ir_append_block_param(f23, merge_blk, #i64);
-        (f25, pp) = ir_append_block_param(f24, merge_blk, #i64);
-        (f25, #wordReg(pt, pp))
+        (f32, pt) = ir_append_block_param(f31, merge_blk, #i64);
+        (f33, pp) = ir_append_block_param(f32, merge_blk, #i64);
+        (f33, #wordReg(pt, pp))
       },
     }
   }
@@ -133,18 +210,18 @@ emit_bytes_len_fast(f: IrFunc, ctx_reg: int, atoms_reg: int, bytes_sv: SsaVal, o
   (f3, slice_blk) = ir_create_block(f2);
   (f4, slow_blk) = ir_create_block(f3);
   (f5, merge_blk) = ir_create_block(f4);
-  (f6, low_tag) = ir_emit1(f5, "band_imm", #i64, [bt], 255, "");
+  (f6, low_tag) = ir_emit1(f5, "band_imm", #i64, [bt], BYTE_MASK, "");
   (f7, is_small) = ir_emit1(f6, "icmp_imm", #i8, [low_tag], tag_small_bytes(), "eq");
   f8 = ir_emit0(f7, "brif", #i8, [is_small], small_blk, "heap");
   f9 = ir_seal_block(ir_switch_to_block(f8, small_blk), small_blk);
-  (f10, sh) = ir_emit1(f9, "ushr_imm", #i64, [bt], 8, "");
-  (f11, small_len) = ir_emit1(f10, "band_imm", #i64, [sh], 15, "");
+  (f10, sh) = ir_emit1(f9, "ushr_imm", #i64, [bt], TAG_LEN_SHIFT, "");
+  (f11, small_len) = ir_emit1(f10, "band_imm", #i64, [sh], SMALL_LEN_NIBBLE_MASK, "");
   f12 = ir_emit0(f11, "jump", #i64, [small_len], merge_blk, "");
   f13 = ir_seal_block(ir_switch_to_block(f12, heap_chk), heap_chk);
   (f14, is_heap) = ir_emit1(f13, "icmp_imm", #i8, [bt], tag_heap_ptr(), "eq");
   f15 = ir_emit0(f14, "brif", #i8, [is_heap], slice_blk, "slow");
   f16 = ir_seal_block(ir_switch_to_block(f15, slice_blk), slice_blk);
-  (f17, slice_len) = ir_emit1(f16, "load", #i64, [bp], bytes_slice_len_off(), "");
+  (f17, slice_len) = ir_emit1(f16, "load", #i64, [bp], BYTES_SLICE_LEN_OFF, "");
   f18 = ir_emit0(f17, "jump", #i64, [slice_len], merge_blk, "");
   f19 = ir_seal_block(ir_switch_to_block(f18, slow_blk), slow_blk);
   (f20, rs) = ir_emit_inst(f19, "call", #i64, [ctx_reg, atoms_reg, bt, bp], 0, "zed_jit_bytes_len", 2);

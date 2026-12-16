@@ -23,7 +23,7 @@ use crate::ssa_coll::{
 };
 use crate::ssa_fast_div::{
     emit_fast_i64_arith, resolve_const_i64, resolve_nonneg_i64, try_emit_i64_const_lhs,
-    try_emit_i64_const_rhs,
+    try_emit_i64_const_rhs, try_emit_word_const_fast,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::{emit_box_alloc_zeroed, emit_write_hole_slot};
@@ -33,6 +33,7 @@ use crate::ssa_prim_boxed::try_emit_boxed_int_fast;
 use crate::ssa_prim_boxed_f64 as pf64;
 use crate::ssa_prim_domain::{try_emit_domain_abs, try_emit_domain_shift};
 use crate::ssa_prim_euclid::{emit_i64_div_or_mod, try_emit_small_const, try_emit_small_word_eq};
+use crate::ssa_prim_f64 as sf64;
 use crate::ssa_restitute::has_dismantle_take;
 use crate::ssa_rt_compile::try_emit_r7_prim;
 
@@ -389,7 +390,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
             try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| boxed_int(fl))
         }
         [SsaVal::Word(_, _)] if f32_flag == 0 => {
-            crate::ssa_prim_f64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
+            sf64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
         }
         [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
             try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb)
@@ -399,7 +400,7 @@ fn try_emit_unboxed_fast_path<M: Module>(
                         .flatten()
                 })
                 .or_else(|| {
-                    crate::ssa_prim_f64::try_emit_boxed_word_pair(
+                    sf64::try_emit_boxed_word_pair(
                         fl, op, inputs, vals[0], vals[1], out_repr, f32_flag,
                     )
                 })
@@ -408,17 +409,19 @@ fn try_emit_unboxed_fast_path<M: Module>(
             if f32_flag == 0 =>
         {
             pf64::try_emit_word_or_f64_binop(fl, op, inputs, vals, out_repr).or_else(|| {
-                crate::ssa_prim_f64::try_emit_boxed_f64_fast(
-                    fl, op, inputs, vals[0], vals[1], out_repr,
-                )
+                pf64::try_emit_boxed_f64_fast(fl, op, inputs, vals[0], vals[1], out_repr)
             })
         }
         [SsaVal::I64(a), SsaVal::Word(_, _)] => {
-            try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow).or_else(|| boxed_int(fl))
+            try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow)
+                .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
+                .or_else(|| boxed_int(fl))
         }
         [SsaVal::I64(a), _] => try_emit_i64_const_rhs(fl, op, inputs, *a, opt.elide_overflow),
         [SsaVal::Word(_, _), SsaVal::I64(b)] => {
-            try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow).or_else(|| boxed_int(fl))
+            try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow)
+                .or_else(|| try_emit_word_const_fast(fl, op, inputs, vals, out_repr, f32_flag))
+                .or_else(|| boxed_int(fl))
         }
         [_, SsaVal::I64(b)] => try_emit_i64_const_lhs(fl, op, inputs, *b, opt.elide_overflow),
         [SsaVal::F32(a), SsaVal::F32(b)] => try_fast_float_binop(fl, op, *a, *b, SsaVal::F32),

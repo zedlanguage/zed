@@ -221,3 +221,218 @@ fn hoisted_str_views_match_reference_for_small_leaf_and_concat_strings() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn hoisted_rope_concat_flattens_nested_ropes_and_falls_back_when_oversized() -> TestRes {
+    let mut it = Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (s_f, k_f, acc_f) = (str_f(), int_f(100), int_f(1_000_000));
+    let fparams = [ps(&s_f), ps(&s_f), ps(&s_f), ps(&k_f)];
+    let (fid, rid, fp) = b.begin_function(it.intern("concat_loop"), &fparams, true, sp())?;
+    b.set_entry(fid);
+    let (_, z0) = b.emit_const(rid, ConstVal::Int(Int::from(0)), int_f(0), sp())?;
+    let (_, c12) = b.emit_prim(rid, PrimOp::Add, &[fp[0], fp[1]], s_f.clone(), sp())?;
+    let (_, c123) = b.emit_prim(rid, PrimOp::Add, &[c12, fp[2]], s_f.clone(), sp())?;
+    let (_, clen) = b.emit_prim(rid, PrimOp::StrByteLen, &[c123], int_f(10_000), sp())?;
+    let tb = build_loop_body(&mut b, &mut it, c12, fp[3], z0)?;
+    let facts = [s_f, k_f, acc_f.clone()];
+    let (_, outs) = b.emit_theta(rid, tb, &[c123, z0, z0], &facts, sp())?;
+    let (_, res) = b.emit_prim(rid, PrimOp::Add, &[outs[2], clen], acc_f, sp())?;
+    b.set_region_results(rid, &[res])?;
+    let m = b.finish();
+    let rc = plan_module_rc(&m)?;
+    let jit = JitModule::compile(&m, &rc, JitConfig::default())?;
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let p1 = ctx.heap.alloc_rope_str_owned("alpha-")?;
+    let p2 = ctx
+        .heap
+        .alloc_rope_str_owned("beta-long-heap-leaf-segment-")?;
+    let p3 = ctx.heap.alloc_rope_str_owned("gamma")?;
+    let kw = zed_rt::OwnedWord::int(40);
+    let out = jit.call_by_name_owned(it.intern("concat_loop"), &mut ctx, &[&p1, &p2, &p3, &kw])?;
+    let s12 = "alpha-beta-long-heap-leaf-segment-";
+    let s123 = "alpha-beta-long-heap-leaf-segment-gamma";
+    let at = |x: &[u8], i: usize| x.get(i).map_or(0, |&c| i64::from(c));
+    let loop_sum: i64 = (0..40)
+        .map(|i| {
+            at(s123.as_bytes(), i)
+                + at(s12.as_bytes(), i)
+                + at(s123.as_bytes(), 0)
+                + at(s12.as_bytes(), 0)
+        })
+        .sum();
+    assert_eq!(out.as_int(), Some(loop_sum + s123.len() as i64));
+    for w in [out, p1, p2, p3, kw] {
+        let _ = ctx.heap.release(w);
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+    Ok(())
+}
+
+#[test]
+fn fused_bytes_get_covers_small_bytes_and_word_idx_in_else_handle() {
+    use crate::{AtomTable, OptLevel};
+    use zed_num::Int;
+    use zed_rt::OwnedWord;
+    use zed_zir::{DomainSummary, IntInterval, ParamSpec, RegionKind, ZirType};
+
+    let (mut interner, mut mb, sp) = (Interner::new(), ModuleBuilder::new(), Span::synthetic());
+    let word_f = EdgeFact::typed(ZirType::Int);
+    let bytes_f = EdgeFact::typed(ZirType::Bytes);
+    let i64_f = EdgeFact::typed(ZirType::Int).with_domain(DomainSummary::from_interval(
+        IntInterval::closed(Int::from(0), Int::from(10)),
+    ));
+    let fname = interner.intern("cov_fused_bytes_get");
+    let (_, r, params) = mb
+        .begin_function(
+            fname,
+            &[
+                ParamSpec {
+                    name: Some(interner.intern("bs")),
+                    fact: bytes_f.clone(),
+                },
+                ParamSpec {
+                    name: Some(interner.intern("ii")),
+                    fact: i64_f.clone(),
+                },
+                ParamSpec {
+                    name: Some(interner.intern("wi")),
+                    fact: EdgeFact::unknown(),
+                },
+            ],
+            true,
+            sp,
+        )
+        .expect("begin");
+    let (bs, ii, wi) = (params[0], params[1], params[2]);
+
+    let (body1, bp1) = mb
+        .create_region(
+            RegionKind::ElseBody,
+            &[
+                ParamSpec::new(bytes_f.clone()),
+                ParamSpec::new(i64_f.clone()),
+            ],
+        )
+        .expect("body1");
+    let bg1 = mb
+        .emit_prim(
+            body1,
+            PrimOp::BytesGet,
+            &[bp1[0], bp1[1]],
+            word_f.clone(),
+            sp,
+        )
+        .expect("bg1")
+        .1;
+    mb.set_region_results(body1, &[bg1]).expect("b1 res");
+    let (def1, _) = mb
+        .create_region(
+            RegionKind::ElseHandler,
+            &[
+                ParamSpec::new(EdgeFact::unknown()),
+                ParamSpec::new(bytes_f.clone()),
+                ParamSpec::new(i64_f.clone()),
+            ],
+        )
+        .expect("def1");
+    let fb1 = mb
+        .emit_const(def1, ConstVal::Int(Int::from(99)), word_f.clone(), sp)
+        .expect("fb1")
+        .1;
+    mb.set_region_results(def1, &[fb1]).expect("d1 res");
+    let r1 = mb
+        .emit_else_handle(
+            r,
+            body1,
+            &[],
+            Some(def1),
+            &[bs, ii],
+            std::slice::from_ref(&word_f),
+            sp,
+        )
+        .expect("eh1")
+        .1[0];
+
+    let (body2, bp2) = mb
+        .create_region(
+            RegionKind::ElseBody,
+            &[
+                ParamSpec::new(bytes_f.clone()),
+                ParamSpec::new(EdgeFact::unknown()),
+            ],
+        )
+        .expect("body2");
+    let bg2 = mb
+        .emit_prim(
+            body2,
+            PrimOp::BytesGet,
+            &[bp2[0], bp2[1]],
+            word_f.clone(),
+            sp,
+        )
+        .expect("bg2")
+        .1;
+    mb.set_region_results(body2, &[bg2]).expect("b2 res");
+    let (def2, _) = mb
+        .create_region(
+            RegionKind::ElseHandler,
+            &[
+                ParamSpec::new(EdgeFact::unknown()),
+                ParamSpec::new(bytes_f.clone()),
+                ParamSpec::new(EdgeFact::unknown()),
+            ],
+        )
+        .expect("def2");
+    let fb2 = mb
+        .emit_const(def2, ConstVal::Int(Int::from(88)), word_f.clone(), sp)
+        .expect("fb2")
+        .1;
+    mb.set_region_results(def2, &[fb2]).expect("d2 res");
+    let r2 = mb
+        .emit_else_handle(
+            r,
+            body2,
+            &[],
+            Some(def2),
+            &[bs, wi],
+            std::slice::from_ref(&word_f),
+            sp,
+        )
+        .expect("eh2")
+        .1[0];
+
+    let sum = mb
+        .emit_prim(r, PrimOp::Add, &[r1, r2], word_f, sp)
+        .expect("add")
+        .1;
+    mb.set_region_results(r, &[sum]).expect("res");
+    let module = mb.finish();
+    let rc_plan = plan_module_rc(&module).expect("rc");
+    let jit = JitModule::compile(
+        &module,
+        &rc_plan,
+        JitConfig {
+            atoms: AtomTable::default(),
+            opt_level: OptLevel::Speed,
+            enable_proof_opts: true,
+        },
+    )
+    .expect("jit");
+    let mut ctx = RtContext::new(DEFAULT_STACK_LIMIT);
+    let bs_sm = ctx.heap.alloc_bytes_owned(b"hello").expect("bs");
+    let (i1, w1) = (OwnedWord::int(1), OwnedWord::int(4));
+    let o1 = jit
+        .call_by_name_owned(fname, &mut ctx, &[&bs_sm, &i1, &w1])
+        .expect("o1");
+    assert_eq!(o1.as_int(), Some(i64::from(b'e') + i64::from(b'o')));
+    let (i2, w2) = (OwnedWord::int(9), OwnedWord::bool(true));
+    let o2 = jit
+        .call_by_name_owned(fname, &mut ctx, &[&bs_sm, &i2, &w2])
+        .expect("o2");
+    assert_eq!(o2.as_int(), Some(99 + 88));
+    for v in [o1, o2, bs_sm, i1, w1, i2, w2] {
+        ctx.heap.release(v).expect("rel");
+    }
+    assert_eq!(ctx.heap.live_objects(), 0);
+}

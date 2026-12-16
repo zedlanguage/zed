@@ -1,7 +1,8 @@
-//! Constant-divisor Euclidean `FastDiv` (`div`/`mod`) and verified scalar `i64`
-//! `bv_peephole` SSA lowering (`Wave O1-A`).
+//! Constant-divisor Euclidean `FastDiv` (`div`/`mod`), `RemBoundedId`, and verified
+//! scalar/boxed `i64` `bv_peephole` SSA lowering (`Wave O1-A` + `Wave O26`).
 //!
 //! For any positive constant divisor `d > 0` and any signed `i64` dividend `a`:
+//! - `0 <= a < d` (domain-proved): `a div d == 0`, `a mod d == a` (`RemBoundedId`).
 //! - `d == 1`: `a div 1 == a`, `a mod 1 == 0`.
 //! - `d == 2^k` (`1 <= k <= 62`): `a div 2^k == a >>_s k`, `a mod 2^k == a & (2^k - 1)`.
 //! - General odd/composite `d >= 3`:
@@ -13,14 +14,18 @@
 
 #![forbid(unsafe_code)]
 
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::{BlockArg, InstBuilder, Value, types};
 use cranelift_module::Module;
+use zed_rt::tag;
 use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin};
 
-use crate::abi_map::SsaVal;
+use crate::abi_map::{SsaVal, ValRepr};
 use crate::proof_fold::{domain_i128_bounds, domain_singleton_i64};
 use crate::proof_opts::ConstScalar;
+use crate::ssa_coll::unbox_owned_word;
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_prim_boxed::call_prim_binary_raw;
 
 /// Resolves a compile-time `i64` constant for `vid` in `O(1)` from `NodeKind::Const`,
 /// `NodeOptInfo::const_fold`, or a singleton `EdgeFact` domain.
@@ -48,17 +53,47 @@ pub(crate) fn resolve_const_i64<M: Module>(
         .and_then(|f| f.domain.as_ref().and_then(domain_singleton_i64))
 }
 
-/// Returns `true` when `vid` is statically proved non-negative (`>= 0`) via
-/// constant value or `EdgeFact` domain lower bound.
-pub(crate) fn resolve_nonneg_i64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> bool {
+/// Resolves inclusive `i128` domain bounds `(lo, hi)` for `vid` from constants or `EdgeFact`.
+pub(crate) fn resolve_i64_bounds<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    vid: ValueId,
+) -> Option<(i128, i128)> {
     if let Some(k) = resolve_const_i64(fl, vid) {
-        return k >= 0;
+        return Some((i128::from(k), i128::from(k)));
     }
     fl.mctx
         .zir
         .edge_fact(vid)
         .and_then(|f| f.domain.as_ref().and_then(domain_i128_bounds))
-        .is_some_and(|(lo, _)| lo >= 0)
+}
+
+/// Returns `true` when `vid` is statically proved non-negative (`>= 0`) via
+/// constant value or `EdgeFact` domain lower bound.
+pub(crate) fn resolve_nonneg_i64<M: Module>(fl: &FuncLowerCtx<'_, '_, M>, vid: ValueId) -> bool {
+    resolve_i64_bounds(fl, vid).is_some_and(|(lo, _)| lo >= 0)
+}
+
+/// Emits `RemBoundedId` (`0 <= a < d => a mod d == a` and `a div d == 0`) when
+/// `EdgeFact` domain bounds prove `inputs[0] ∈ [0, d - 1]` for constant `d > 0`.
+pub(crate) fn try_emit_bounded_const_div_mod<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    a: Value,
+    d: i64,
+) -> Option<Value> {
+    if d <= 0 {
+        return None;
+    }
+    let (lo, hi) = resolve_i64_bounds(fl, *inputs.first()?)?;
+    if lo < 0 || hi >= i128::from(d) {
+        return None;
+    }
+    match op {
+        PrimOp::Div => Some(fl.builder.ins().iconst(types::I64, 0)),
+        PrimOp::Mod => Some(a),
+        _ => None,
+    }
 }
 
 /// Computes exact `(magic, shift)` for branchless Euclidean division by any
@@ -134,10 +169,6 @@ pub(crate) fn emit_i64_mul_const<M: Module>(
 /// Emits division-free Euclidean `a div d` for compile-time constant `d`
 /// (`d > 0`, `d <= -2` including `i64::MIN`, or `d == -1` when `i64::MIN / -1`
 /// is already guarded or elided).
-///
-/// Z3-proved Pass 5 identities across all `a ∈ [i64::MIN, i64::MAX]`:
-/// - `d == i64::MIN` (`-2^63`): `a.div_euclid(i64::MIN) == (a >>>_u 63)` (1 instruction).
-/// - `d <= -2` (`d != i64::MIN`): `a.div_euclid(d) == -a.div_euclid(-d)` (zero overflow).
 pub(crate) fn emit_const_euclid_div<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     a: Value,
@@ -248,10 +279,12 @@ pub(crate) fn try_emit_i64_const_rhs<M: Module>(
     let c = resolve_const_i64(fl, rhs_vid)?;
     let a_nonneg = inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
     match op {
-        PrimOp::Div if c > 0 || c <= -2 => {
-            emit_const_euclid_div(fl, a, c, a_nonneg).map(SsaVal::I64)
-        }
-        PrimOp::Mod if c > 0 => emit_const_euclid_mod_pos(fl, a, c, a_nonneg).map(SsaVal::I64),
+        PrimOp::Div if c > 0 || c <= -2 => try_emit_bounded_const_div_mod(fl, op, inputs, a, c)
+            .or_else(|| emit_const_euclid_div(fl, a, c, a_nonneg))
+            .map(SsaVal::I64),
+        PrimOp::Mod if c > 0 => try_emit_bounded_const_div_mod(fl, op, inputs, a, c)
+            .or_else(|| emit_const_euclid_mod_pos(fl, a, c, a_nonneg))
+            .map(SsaVal::I64),
         PrimOp::Add | PrimOp::Sub | PrimOp::Mul if elide_overflow => {
             let b = fl.builder.ins().iconst(types::I64, c);
             emit_fast_i64_arith(fl, op, inputs, a, b).map(SsaVal::I64)
@@ -276,6 +309,107 @@ pub(crate) fn try_emit_i64_const_lhs<M: Module>(
     let c = resolve_const_i64(fl, lhs_vid)?;
     let a = fl.builder.ins().iconst(types::I64, c);
     emit_fast_i64_arith(fl, op, inputs, a, b).map(SsaVal::I64)
+}
+
+#[derive(Clone, Copy)]
+enum WordConstFast {
+    Identity,
+    Zero,
+    ConstDiv(i64),
+    ConstMod(i64),
+}
+
+fn classify_word_const(op: PrimOp, c: i64, word_is_lhs: bool) -> Option<(WordConstFast, u32)> {
+    match (op, c, word_is_lhs) {
+        (PrimOp::Add, 0, _) => Some((WordConstFast::Identity, 1)),
+        (PrimOp::Sub, 0, true) => Some((WordConstFast::Identity, 2)),
+        (PrimOp::Mul, 1, _) => Some((WordConstFast::Identity, 3)),
+        (PrimOp::Mul, 0, _) => Some((WordConstFast::Zero, 3)),
+        (PrimOp::Div, 1, true) => Some((WordConstFast::Identity, 4)),
+        (PrimOp::Mod, 1, true) => Some((WordConstFast::Zero, 5)),
+        (PrimOp::Div, d, true) if d >= 2 || d <= -2 => Some((WordConstFast::ConstDiv(d), 4)),
+        (PrimOp::Mod, d, true) if d >= 2 => Some((WordConstFast::ConstMod(d), 5)),
+        _ => None,
+    }
+}
+
+/// Overflow-free `tag::INT` fast path for `(Word, const I64)` / `(const I64, Word)`:
+/// elides `Add`/`Sub` by `0`, `Mul` by `0`/`1`, `Div`/`Mod` by `1`, and lowers
+/// constant-divisor `Word div d` / `Word mod d` via division-free Euclidean magic.
+pub(crate) fn try_emit_word_const_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    inputs: &[ValueId],
+    vals: &[SsaVal],
+    out_repr: ValRepr,
+    f32_flag: u32,
+) -> Option<SsaVal> {
+    if f32_flag != 0 {
+        return None;
+    }
+    let (word_is_lhs, wt, wp, other_i64, c) = match vals {
+        [SsaVal::Word(wt, wp), SsaVal::I64(b)] => {
+            (true, *wt, *wp, *b, resolve_const_i64(fl, *inputs.get(1)?)?)
+        }
+        [SsaVal::I64(a), SsaVal::Word(wt, wp)] => (
+            false,
+            *wt,
+            *wp,
+            *a,
+            resolve_const_i64(fl, *inputs.first()?)?,
+        ),
+        _ => return None,
+    };
+    let (kind, opcode) = classify_word_const(op, c, word_is_lhs)?;
+    let (fast_blk, slow_blk, merge_blk) = (
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+    );
+    fl.builder.set_cold_block(slow_blk);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, types::I64);
+
+    let is_int = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::INT as i64);
+    fl.builder.ins().brif(is_int, fast_blk, &[], slow_blk, &[]);
+
+    fl.builder.switch_to_block(fast_blk);
+    fl.builder.seal_block(fast_blk);
+    let int_tag = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+    let a_nonneg = word_is_lhs && inputs.first().is_some_and(|&v| resolve_nonneg_i64(fl, v));
+    let fast_p = match kind {
+        WordConstFast::Identity => wp,
+        WordConstFast::Zero => fl.builder.ins().iconst(types::I64, 0),
+        WordConstFast::ConstDiv(d) => try_emit_bounded_const_div_mod(fl, op, inputs, wp, d)
+            .or_else(|| emit_const_euclid_div(fl, wp, d, a_nonneg))?,
+        WordConstFast::ConstMod(d) => try_emit_bounded_const_div_mod(fl, op, inputs, wp, d)
+            .or_else(|| emit_const_euclid_mod_pos(fl, wp, d, a_nonneg))?,
+    };
+    fl.builder.ins().jump(
+        merge_blk,
+        &[BlockArg::Value(int_tag), BlockArg::Value(fast_p)],
+    );
+
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let it_slow = fl.builder.ins().iconst(types::I64, tag::INT as i64);
+    let (at, ap, bt, bp) = if word_is_lhs {
+        (wt, wp, it_slow, other_i64)
+    } else {
+        (it_slow, other_i64, wt, wp)
+    };
+    let (rt, rp) = call_prim_binary_raw(fl, opcode, at, ap, bt, bp);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    Some(unbox_owned_word(fl, out_repr, ps[0], ps[1]))
 }
 
 #[cfg(test)]

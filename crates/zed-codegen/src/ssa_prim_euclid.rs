@@ -11,7 +11,9 @@ use zed_zir::{ConstVal, PrimOp, ValueId};
 
 use crate::abi_map::SsaVal;
 use crate::proof_opts::NodeOptInfo;
-use crate::ssa_fast_div::{emit_const_euclid_div, emit_const_euclid_mod_pos};
+use crate::ssa_fast_div::{
+    emit_const_euclid_div, emit_const_euclid_mod_pos, try_emit_bounded_const_div_mod,
+};
 use crate::ssa_flat_vec::{FLAT_LEN_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -265,6 +267,9 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
     match op {
         PrimOp::Div => {
             if let Some(d) = const_b {
+                if let Some(q) = try_emit_bounded_const_div_mod(fl, op, inputs, a, d) {
+                    return Some(SsaVal::I64(q));
+                }
                 if (d > 0 || d <= -2)
                     && let Some(q) = emit_const_euclid_div(fl, a, d, a_nonneg)
                 {
@@ -302,7 +307,8 @@ pub(crate) fn emit_i64_div_or_mod<M: Module>(
         PrimOp::Mod => {
             if let Some(d) = const_b
                 && d > 0
-                && let Some(r) = emit_const_euclid_mod_pos(fl, a, d, a_nonneg)
+                && let Some(r) = try_emit_bounded_const_div_mod(fl, op, inputs, a, d)
+                    .or_else(|| emit_const_euclid_mod_pos(fl, a, d, a_nonneg))
             {
                 return Some(SsaVal::I64(r));
             }
@@ -379,7 +385,6 @@ pub(crate) fn try_emit_small_word_eq<M: Module>(
     let slow_blk = fl.builder.create_block();
     fl.builder.set_cold_block(slow_blk);
     let merge_blk = fl.builder.create_block();
-    fl.builder.set_cold_block(slow_blk);
     fl.builder.append_block_param(merge_blk, types::I8);
     fl.builder.ins().brif(fast, fast_blk, &[], slow_blk, &[]);
 

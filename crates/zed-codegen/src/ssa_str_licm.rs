@@ -1,5 +1,5 @@
 //! Loop-invariant `Utf8String` byte-view hoisting (`LICM`) out of `Theta` loops
-//! (`Wave O25`).
+//! (`Wave O25` + `Wave O26` zero-allocation stack-slot `RopeConcat` flattening).
 //!
 //! When an immutable string is read via `StrByteAt` inside a `Theta` body (either
 //! through an invariant carried `body_params[k]` or a directly captured outer
@@ -8,8 +8,11 @@
 //! * `SmallString` (`0..=14` inline bytes): both `Word` registers are spilled to a
 //!   16-byte stack slot so the inline bytes become contiguous at `slot + 2`.
 //! * `HEAP_PTR -> ObjTag::RopeLeaf`: direct `sp + FLAT_DATA_OFF` with the `u32` length.
-//! * Anything else (`RopeConcat`, non-string): `(0, 0)`, so every `idx < byte_len`
-//!   check fails and the runtime slow path handles it exactly as before.
+//! * `HEAP_PTR -> ObjTag::RopeConcat` (when `flatten_rope` is enabled in a `Theta`
+//!   preheader and `total_bytes <= ROPE_FLAT_STACK_CAP`): iteratively DFS-flattened
+//!   into a stack-allocated buffer with zero heap allocation and zero RC traffic.
+//! * Anything else (oversized/deep `RopeConcat`, non-string): `(0, 0)`, so every
+//!   `idx < byte_len` check fails and the runtime slow path handles it unchanged.
 //!
 //! Inside the loop each `StrByteAt` becomes `icmp ult` + `iadd` + `uload8`.
 
@@ -32,6 +35,7 @@ use crate::ssa_flat_header_licm::{
 use crate::ssa_flat_push::extract_fused_index;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step, jump_ssa};
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_str_fast::emit_rope_concat_flatten;
 use crate::tail_lower::append_merge_params;
 
 /// Byte offset of inline `SmallString` data inside the spilled `(tag, payload)` slot.
@@ -164,14 +168,71 @@ pub(crate) fn collect_str_candidates(
     out
 }
 
+/// Copies `len` bytes from `src` to `dst` using an 8-byte unaligned word loop + byte tail.
+pub(crate) fn emit_copy_bytes(b: &mut FunctionBuilder<'_>, src: Value, dst: Value, len: Value) {
+    let uf = MachMemFlags::new().with_notrap();
+    let (w_hdr, w_body) = (b.create_block(), b.create_block());
+    let (b_hdr, b_body, copy_done) = (b.create_block(), b.create_block(), b.create_block());
+    for blk in [w_hdr, w_body, b_hdr, b_body, copy_done] {
+        b.set_cold_block(blk);
+    }
+    b.append_block_param(w_hdr, types::I64);
+    b.append_block_param(b_hdr, types::I64);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.ins().jump(w_hdr, &[zero.into()]);
+
+    b.switch_to_block(w_hdr);
+    let wi = b.block_params(w_hdr)[0];
+    let rem = b.ins().isub(len, wi);
+    let has_word = b
+        .ins()
+        .icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, rem, 8);
+    b.ins().brif(has_word, w_body, &[], b_hdr, &[wi.into()]);
+
+    b.switch_to_block(w_body);
+    b.seal_block(w_body);
+    let (ws, wd) = (b.ins().iadd(src, wi), b.ins().iadd(dst, wi));
+    let word = b.ins().load(types::I64, uf, ws, 0);
+    b.ins().store(uf, word, wd, 0);
+    let wi_next = b.ins().iadd_imm_s(wi, 8);
+    b.ins().jump(w_hdr, &[wi_next.into()]);
+    b.seal_block(w_hdr);
+
+    b.switch_to_block(b_hdr);
+    let bi = b.block_params(b_hdr)[0];
+    let has_byte = b.ins().icmp(IntCC::UnsignedLessThan, bi, len);
+    b.ins().brif(has_byte, b_body, &[], copy_done, &[]);
+
+    b.switch_to_block(b_body);
+    b.seal_block(b_body);
+    let (bs, bd) = (b.ins().iadd(src, bi), b.ins().iadd(dst, bi));
+    let byte = b.ins().uload8(types::I64, uf, bs, 0);
+    b.ins().istore8(uf, byte, bd, 0);
+    let bi_next = b.ins().iadd_imm_s(bi, 1);
+    b.ins().jump(b_hdr, &[bi_next.into()]);
+    b.seal_block(b_hdr);
+
+    b.switch_to_block(copy_done);
+    b.seal_block(copy_done);
+}
+
 /// Emits the `(data_ptr, byte_len)` view of the string `Word` `(st, sp)`.
-pub(crate) fn emit_str_view(b: &mut FunctionBuilder<'_>, st: Value, sp: Value) -> HoistedStrView {
+///
+/// When `flatten_rope` is `true` (loop-preheader LICM), `ObjTag::RopeConcat`
+/// strings up to `ROPE_FLAT_STACK_CAP` bytes are flattened into a stack buffer.
+pub(crate) fn emit_str_view(
+    b: &mut FunctionBuilder<'_>,
+    st: Value,
+    sp: Value,
+    flatten_rope: bool,
+) -> HoistedStrView {
     let done = b.create_block();
     b.append_block_param(done, types::I64);
     b.append_block_param(done, types::I64);
     let none = b.create_block();
     b.set_cold_block(none);
     let (small, heap) = (b.create_block(), b.create_block());
+    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
     let low = b.ins().band_imm_u(st, 0xFF);
     let is_small = b.ins().icmp_imm_s(IntCC::Equal, low, tag::SMALL_STR as i64);
     b.ins().brif(is_small, small, &[], heap, &[]);
@@ -186,7 +247,6 @@ pub(crate) fn emit_str_view(b: &mut FunctionBuilder<'_>, st: Value, sp: Value) -
         SMALL_INLINE_CAP as i64,
     );
     guard_step(b, cap_ok, none);
-    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
     b.ins().stack_store(types::I64, st, slot, 0);
     b.ins().stack_store(types::I64, sp, slot, 8);
     let sptr = b.ins().stack_addr(types::I64, slot, SMALL_STR_DATA_OFF);
@@ -201,10 +261,29 @@ pub(crate) fn emit_str_view(b: &mut FunctionBuilder<'_>, st: Value, sp: Value) -
     let is_leaf = b
         .ins()
         .icmp_imm_s(IntCC::Equal, otag, ObjTag::RopeLeaf as i64);
-    guard_step(b, is_leaf, none);
-    let rlen = b.ins().uload32(mf, sp, FLAT_LEN_OFF);
-    let dptr = b.ins().iadd_imm_s(sp, i64::from(FLAT_DATA_OFF));
-    b.ins().jump(done, &[dptr.into(), rlen.into()]);
+    if flatten_rope {
+        let (leaf_blk, concat_blk) = (b.create_block(), b.create_block());
+        b.set_cold_block(concat_blk);
+        b.ins().brif(is_leaf, leaf_blk, &[], concat_blk, &[]);
+        b.switch_to_block(leaf_blk);
+        b.seal_block(leaf_blk);
+        let rlen = b.ins().uload32(mf, sp, FLAT_LEN_OFF);
+        let dptr = b.ins().iadd_imm_s(sp, i64::from(FLAT_DATA_OFF));
+        b.ins().jump(done, &[dptr.into(), rlen.into()]);
+
+        b.switch_to_block(concat_blk);
+        b.seal_block(concat_blk);
+        let is_concat = b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, otag, ObjTag::RopeConcat as i64);
+        guard_step(b, is_concat, none);
+        emit_rope_concat_flatten(b, st, sp, slot, done, none);
+    } else {
+        guard_step(b, is_leaf, none);
+        let rlen = b.ins().uload32(mf, sp, FLAT_LEN_OFF);
+        let dptr = b.ins().iadd_imm_s(sp, i64::from(FLAT_DATA_OFF));
+        b.ins().jump(done, &[dptr.into(), rlen.into()]);
+    }
 
     b.switch_to_block(none);
     b.seal_block(none);
@@ -256,7 +335,7 @@ pub(crate) fn hoist_theta_strs<M: Module>(
         let view = if let Some(v) = fl.mctx.ext.hoisted_strs.get((st, sp)) {
             v
         } else {
-            let v = emit_str_view(&mut fl.builder, st, sp);
+            let v = emit_str_view(&mut fl.builder, st, sp, true);
             let prev = fl.mctx.ext.hoisted_strs.insert((st, sp), v);
             state.undo.push(((st, sp), prev));
             v
@@ -312,7 +391,7 @@ pub(crate) fn emit_fused_str_byte_at<M: Module>(
     }
     let view = match fl.mctx.ext.hoisted_strs.get((st, sp)) {
         Some(v) => v,
-        None => emit_str_view(&mut fl.builder, st, sp),
+        None => emit_str_view(&mut fl.builder, st, sp, false),
     };
     let byte = emit_str_view_load(&mut fl.builder, view, idx_reg, slow_blk);
     let fast = convert_repr(&mut fl.builder, SsaVal::I64(byte), out_repr);
