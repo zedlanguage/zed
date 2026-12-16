@@ -220,12 +220,12 @@ local place_new(slots: [FlatMapSlot], h: int, k: Word, v: Word) -> [FlatMapSlot]
     while !done;
     slot = arr[idx] else #outOfBounds -> flat_map_empty_slot();
     if slot.hash == 0 {
-      arr' = arr.set(idx, FlatMapSlot(hash: ch, key: ck, val: cv)) else #outOfBounds -> arr;
+      arr' = arr.set(idx, FlatMapSlot(hash: ch, key: ck, val: cv)) else #outOfBounds -> [];
       done' = true;
     } else {
       sd = flat_map_probe_dist(idx, slot.hash, mask);
       if cd > sd {
-        arr' = arr.set(idx, FlatMapSlot(hash: ch, key: ck, val: cv)) else #outOfBounds -> arr;
+        arr' = arr.set(idx, FlatMapSlot(hash: ch, key: ck, val: cv)) else #outOfBounds -> [];
         ch' = slot.hash;
         ck' = slot.key;
         cv' = slot.val;
@@ -295,14 +295,16 @@ flat_map_insert(tbl: FlatMapTable, key: Word, val: Word) -> FlatMapTable {
     }.hit
   };
   if existing >= 0 {
-    next = tbl.slots.set(existing, FlatMapSlot(hash: h, key:, val:)) else #outOfBounds -> tbl.slots;
-    FlatMapTable(slots: next, len: tbl.len)
+    n = tbl.len;
+    next = tbl.slots.set(existing, FlatMapSlot(hash: h, key:, val:)) else #outOfBounds -> [];
+    FlatMapTable(slots: next, len: n)
   } else {
     t1 = if tbl.slots.len == 0
       || (tbl.len + 1) * FLAT_MAP_LOAD_NUM > tbl.slots.len * FLAT_MAP_LOAD_DEN then flat_map_grow(
       tbl,
     ) else tbl;
-    FlatMapTable(slots: place_new(t1.slots, h, key, val), len: t1.len + 1)
+    n1 = t1.len;
+    FlatMapTable(slots: place_new(t1.slots, h, key, val), len: n1 + 1)
   }
 }
 
@@ -337,6 +339,7 @@ flat_map_remove(tbl: FlatMapTable, key: Word) -> FlatMapTable = if tbl.len == 0 
     };
   }.hit;
   if found < 0 { tbl } else {
+    n = tbl.len;
     shifted = loop {
       initial .arr = tbl.slots;
       initial hole = found;
@@ -345,13 +348,13 @@ flat_map_remove(tbl: FlatMapTable, key: Word) -> FlatMapTable = if tbl.len == 0 
       next = bitAnd(hole + 1, mask);
       ns = arr[next] else #outOfBounds -> flat_map_empty_slot();
       if ns.hash == 0 || flat_map_probe_dist(next, ns.hash, mask) == 0 {
-        arr' = arr.set(hole, flat_map_empty_slot()) else #outOfBounds -> arr;
+        arr' = arr.set(hole, flat_map_empty_slot()) else #outOfBounds -> [];
         done' = true;
       } else {
-        arr' = arr.set(hole, ns) else #outOfBounds -> arr;
+        arr' = arr.set(hole, ns) else #outOfBounds -> [];
         hole' = next;
       };
     }.arr;
-    FlatMapTable(slots: shifted, len: tbl.len - 1)
+    FlatMapTable(slots: shifted, len: n - 1)
   }
 };

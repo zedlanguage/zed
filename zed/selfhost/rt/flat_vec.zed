@@ -372,11 +372,11 @@ heap_flat_set(heap: RtHeap, old: Word, idx: int, val: Word) -> (RtHeap, Word) | 
     (addr, kind, slot) -> if idx < 0 || idx >= slot.hdr.len { rt_err_out_of_bounds(idx, slot.hdr.len) } else {
       match flat_bits_of(kind, val) {
         #some(b) -> if slot.hdr.refcount == 1 {
-          next_ints = slot.ints.set(idx, b) else #outOfBounds -> slot.ints;
+          next_ints = slot.ints.set(idx, b) else #outOfBounds -> [];
           h1 = heap_slot_set(heap, addr, slot with { ints = next_ints });
           (heap_bump_reuse_count(h1), old)
         } else {
-          copied = slot.ints.slice(0, slot.hdr.len).set(idx, b) else #outOfBounds -> slot.ints;
+          copied = slot.ints.slice(0, slot.hdr.len).set(idx, b) else #outOfBounds -> [];
           match heap_flat_alloc_bits(heap, kind, copied, slot.hdr.len) {
             #rtErr(e) -> #rtErr(e),
             (h1, fresh) -> (heap_release_live(h1, old), fresh),

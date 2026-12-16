@@ -114,9 +114,7 @@ heap_promote_rc_atomic(heap: RtHeap, w: Word) -> RtHeap | RtError = if word_is_s
                 initial .has_err = false;
                 initial .err_val = empty_rt_err();
                 while work.len > 0 && !has_err;
-                top_idx = work.len - 1;
-                addr = work[top_idx] else #outOfBounds -> 0;
-                rest = work.slice(0, top_idx);
+                (rest, addr) = work.pop() else #empty -> ([], 0);
                 match heap_slot_get(h, addr) {
                   #rtErr(e) -> {
                     has_err' = true;

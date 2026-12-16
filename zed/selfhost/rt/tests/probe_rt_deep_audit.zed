@@ -1,0 +1,131 @@
+//! Differential probe support for the Rust runtime oracle. This module has no production counterpart.
+
+import rt.dbsp_plan.{plan_builder_input, plan_builder_new, plan_builder_push};
+
+import rt.flat_slab.{flat_slab_new, flat_slab_pop_recycled};
+
+import rt.flat_vec.{heap_alloc_flat_i64, heap_flat_get, heap_flat_set};
+
+import rt.heap.{heap_new};
+
+import rt.heap_atomic.{heap_is_atomic_rc, heap_promote_rc_atomic};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.heap_tags.{obj_tag_flat_i64};
+
+import rt.interval_set.{merge_union_slices};
+
+import rt.iter_drop_raw.{intrusive_queue_new};
+
+import rt.map_fast.{flat_map_empty, flat_map_get, flat_map_insert, flat_map_remove};
+
+import rt.pair_slab.{pair_slab_alloc, pair_slab_dec_rc, pair_slab_inc_rc, pair_slab_new};
+
+import rt.pam.{pam_tree_new_size_only, pam_tree_to_entries};
+
+import rt.pam_node_budget.{pam_arena_with_node_bytes, pam_node_layout_bytes};
+
+import rt.pam_ord_api.{pam_tree_check_invariants, pam_tree_insert_budgeted};
+
+import rt.pam_types.{PamBudget};
+
+import rt.wavefront_tile.{TileSpec, edit_distance_tiled_pure};
+
+import rt.word.{word_as_int, word_int};
+
+/// Verifies Perceus RC=1 `map_fast` insert, update, grow, and backward-shift delete.
+local check_map_fast() -> int {
+  m1 = loop i {
+    initial .t = flat_map_empty();
+    while i < 40;
+    t' = flat_map_insert(t, word_int(i * 3 + 1), word_int(i * 10));
+  }.t;
+  m2 = flat_map_insert(m1, word_int(7), word_int(777));
+  m3 = loop i {
+    initial .t = m2;
+    while i < 20;
+    t' = flat_map_remove(t, word_int(i * 3 + 1));
+  }.t;
+  v_hit = match flat_map_get(m3, word_int(61)) { #none -> -1, w -> word_as_int(w) else #none -> -1 };
+  v_del = match flat_map_get(m3, word_int(7)) { #none -> 1, _ -> 0 };
+  if m3.len == 20 && v_hit == 200 && v_del == 1 then 1 else 0
+}
+
+/// Verifies Perceus RC=1 `pair_slab` alloc, inc_rc, shared dec_rc, and cascade reclamation.
+local check_pair_slab() -> int {
+  (s1, h1) = pair_slab_alloc(pair_slab_new(), 0, 0);
+  (s2, h2) = pair_slab_alloc(s1, h1, 0);
+  s3 = pair_slab_inc_rc(s2, h1);
+  s4 = pair_slab_dec_rc(s3, h2);
+  mid_live = s4.live_nodes;
+  s5 = pair_slab_dec_rc(s4, h1);
+  (s6, _h3) = pair_slab_alloc(s5, 0, 0);
+  if mid_live == 1 && s5.live_nodes == 0 && s6.total_reuses == 1 then 1 else 0
+}
+
+/// Verifies `flat_slab`, `flat_vec` RC=1 in-place set, and `heap_atomic` O(1) pop promotion.
+local check_flat_and_atomic() -> int {
+  h0 = heap_new();
+  (addr0, _sl1, _tq1) = flat_slab_pop_recycled(
+    h0,
+    flat_slab_new(),
+    obj_tag_flat_i64(),
+    4,
+    intrusive_queue_new(),
+  );
+  match heap_alloc_flat_i64(h0, [10, 20, 30, 40], 4) {
+    #rtErr(_) -> 0,
+    (h1, arr) -> match heap_flat_set(h1, arr, 2, word_int(99)) {
+      #rtErr(_) -> 0,
+      (h2, arr2) -> {
+        got = match heap_flat_get(h2, arr2, 2) { #rtErr(_) -> -1, w -> word_as_int(w) else #none -> -1 };
+        match heap_promote_rc_atomic(h2, arr2) {
+          #rtErr(_) -> 0,
+          h3 -> {
+            is_atom = match heap_is_atomic_rc(h3, arr2) { #rtErr(_) -> false, b -> b };
+            if addr0 == 0 && got == 99 && is_atom then 1 else 0
+          },
+        }
+      },
+    },
+  }
+}
+
+/// Verifies `wavefront_tile`, `dbsp_plan`, `interval_set`, and `pam` O(1) pop traversal.
+local check_wavefront_dbsp_interval_pam() -> int {
+  wf_ok = match edit_distance_tiled_pure([1, 2, 3, 4, 5], [1, 3, 4, 6, 5], TileSpec(tile_r: 2, tile_c: 2)) {
+    #ok(d) -> if d == 2 then 1 else 0,
+    #err(_) -> 0,
+  };
+  dbsp_ok = match plan_builder_input(plan_builder_new(), "in0") {
+    (b1, n0) -> match plan_builder_push(b1, #distinct(n0)) {
+      (_b2, n1) -> if n0 == 0 && n1 == 1 then 1 else 0,
+      _ -> 0,
+    },
+    _ -> 0,
+  };
+  iv = merge_union_slices([RtInterval(lo: 1, hi: 3), RtInterval(lo: 8, hi: 10)], [RtInterval(lo: 3, hi: 5)]);
+  iv_ok = if iv.len == 2 then 1 else 0;
+  pam_st = loop i {
+    initial .a = pam_arena_with_node_bytes(pam_node_layout_bytes());
+    initial .t = pam_tree_new_size_only();
+    initial .b = PamBudget(account_id: 1, has_limit: false, max_live_bytes: 0, unattached_reuses: 0);
+    while i < 24;
+    k = i * 11 mod 24;
+    (a2, b2, res) = pam_tree_insert_budgeted(a, t, #int(k), #int(k * 2), b);
+    a' = a2;
+    b' = b2;
+    t' = match res { #pamErr(_) -> t, t2 -> t2 };
+  };
+  entries = pam_tree_to_entries(pam_st.a, pam_st.t);
+  inv_ok = match pam_tree_check_invariants(pam_st.a, pam_st.t) { #ok -> 1, _ -> 0 };
+  pam_ok = if entries.len == 24 && inv_ok == 1 then 1 else 0;
+  wf_ok + dbsp_ok + iv_ok + pam_ok
+}
+
+/// Entry point returning `7` when all audited `zed/selfhost/rt/` invariants hold.
+main() -> int = check_map_fast()
+  + check_pair_slab()
+  + check_flat_and_atomic()
+  + check_wavefront_dbsp_interval_pam();

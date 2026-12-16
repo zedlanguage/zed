@@ -66,9 +66,9 @@ local get_bucket_queue(slab: FlatSlab, idx: int) -> IntrusiveDropQueue = if idx 
 
 /// Replaces bucket queue [idx] in [slab] with [q].
 local set_bucket_queue(slab: FlatSlab, idx: int, q: IntrusiveDropQueue) -> FlatSlab = if idx >= 0
-  && idx < slab.buckets.len {
-  FlatSlab(buckets: slab.buckets.set(idx, q) else #outOfBounds -> slab.buckets)
-} else { slab };
+  && idx < slab.buckets.len { FlatSlab(buckets: slab.buckets.set(idx, q) else #outOfBounds -> []) } else {
+  slab
+};
 
 /// Pops a recycled dead slot address matching `(tag, cap)` (`0` on miss) after budget checks pass.
 flat_slab_pop_recycled(heap: RtHeap, slab: FlatSlab, tag: int, cap: int, tuple2_free: IntrusiveDropQueue) -> (

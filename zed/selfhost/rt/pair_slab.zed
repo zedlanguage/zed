@@ -135,10 +135,14 @@ pair_slab_inc_rc(slab: PairSlabModel, raw: int) -> PairSlabModel = if niched_raw
   slab
 } else {
   idx = handle_to_slot(raw);
-  cur = slab.slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
-  if cur.rc <= 0 { slab } else {
-    slots = slab.slots.set(idx, cur with { rc = cur.rc + 1 }) else #outOfBounds -> slab.slots;
-    slab with { slots = slots }
+  match slab {
+    PairSlabModel(slots:, free_list:, live_nodes:, total_allocs:, total_reuses:) -> {
+      cur = slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
+      next_slots = if cur.rc <= 0 { slots } else {
+        slots.set(idx, cur with { rc = cur.rc + 1 }) else #outOfBounds -> []
+      };
+      PairSlabModel(slots: next_slots, free_list:, live_nodes:, total_allocs:, total_reuses:)
+    },
   }
 };
 
@@ -161,21 +165,29 @@ pair_slab_dec_rc(slab: PairSlabModel, raw: int) -> PairSlabModel = if niched_raw
     rest: [int] = rest_raw;
     (cur_slab', work') = if niched_raw_is_sentinel(item) { (cur_slab, rest) } else {
       idx = handle_to_slot(item);
-      slot = cur_slab.slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
-      if slot.rc <= 0 { (cur_slab, rest) } else if slot.rc > 1 {
-        slots = cur_slab.slots.set(idx, slot with { rc = slot.rc - 1 }) else #outOfBounds -> cur_slab.slots;
-        (cur_slab with { slots = slots }, rest)
-      } else {
-        dead = NichedNodeSlot(rc: 0, left: 0, right: 0);
-        slots = cur_slab.slots.set(idx, dead) else #outOfBounds -> cur_slab.slots;
-        next_slab = cur_slab with {
-          slots = slots,
-          free_list = cur_slab.free_list.push(idx),
-          live_nodes = cur_slab.live_nodes - 1,
-        };
-        w1 = if niched_raw_is_sentinel(slot.right) { rest } else { rest.push(slot.right) };
-        w2 = if niched_raw_is_sentinel(slot.left) { w1 } else { w1.push(slot.left) };
-        (next_slab, w2)
+      match cur_slab {
+        PairSlabModel(slots:, free_list:, live_nodes:, total_allocs:, total_reuses:) -> {
+          slot = slots[idx] else #outOfBounds -> NichedNodeSlot(rc: 0, left: 0, right: 0);
+          if slot.rc <= 0 {
+            (PairSlabModel(slots:, free_list:, live_nodes:, total_allocs:, total_reuses:), rest)
+          } else if slot.rc > 1 {
+            s1 = slots.set(idx, slot with { rc = slot.rc - 1 }) else #outOfBounds -> [];
+            (PairSlabModel(slots: s1, free_list:, live_nodes:, total_allocs:, total_reuses:), rest)
+          } else {
+            dead = NichedNodeSlot(rc: 0, left: 0, right: 0);
+            s1 = slots.set(idx, dead) else #outOfBounds -> [];
+            next_slab = PairSlabModel(
+              slots: s1,
+              free_list: free_list.push(idx),
+              live_nodes: live_nodes - 1,
+              total_allocs:,
+              total_reuses:,
+            );
+            w1 = if niched_raw_is_sentinel(slot.right) { rest } else { rest.push(slot.right) };
+            w2 = if niched_raw_is_sentinel(slot.left) { w1 } else { w1.push(slot.left) };
+            (next_slab, w2)
+          }
+        },
       }
     };
   }.cur_slab

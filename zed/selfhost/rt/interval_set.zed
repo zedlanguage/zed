@@ -209,7 +209,10 @@ merge_union_slices(a: [RtInterval], b: [RtInterval]) -> [RtInterval] {
         cur' = nxt;
       };
     };
-    if st.has_cur then st.out.push(st.cur) else st.out
+    if st.has_cur {
+      cur = st.cur;
+      st.out.push(cur)
+    } else { st.out }
   }
 }
 

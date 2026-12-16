@@ -186,7 +186,8 @@ local op_ok(b: DbspPlanBuilder, op: PlanOp) -> bool = match op {
 /// ## Returns
 /// `(next_builder, node)` or `#invalidPlan`.
 plan_builder_push(b: DbspPlanBuilder, op: PlanOp) -> (DbspPlanBuilder, int) | DbspError = if op_ok(b, op) {
-  (b with { ops = b.ops.push(op) }, b.ops.len)
+  node = b.ops.len;
+  (b with { ops = b.ops.push(op) }, node)
 } else { #invalidPlan };
 
 /// Declares a uniquely named input port.

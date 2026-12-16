@@ -288,10 +288,9 @@ pam_tree_to_entries(arena: PamArena, tree: PamTree) -> [(PamVal, PamVal)] {
       stack' = stack.push(cur);
       cur' = n.left;
     } else {
-      top_idx = stack.len - 1;
-      ptr = stack[top_idx] else #outOfBounds -> opt_node_none();
+      (next_stack, ptr) = stack.pop() else #empty -> ([], opt_node_none());
       n = node_ref(arena, ptr);
-      stack' = stack.slice(0, top_idx);
+      stack' = next_stack;
       out' = out.push((n.key, n.val));
       cur' = n.right;
     };
@@ -322,9 +321,8 @@ pam_tree_check_invariants_by(arena: PamArena, tree: PamTree, ord: PamOrdFn) -> #
         initial work: [int] = [tree.root];
         initial .msg = "";
         while work.len > 0 && msg == "";
-        top = work.len - 1;
-        ptr = work[top] else #outOfBounds -> opt_node_none();
-        rest = work.slice(0, top);
+        (rest_raw, ptr) = work.pop() else #empty -> ([], opt_node_none());
+        rest: [int] = rest_raw;
         n = node_ref(arena, ptr);
         ls = node_size(arena, n.left);
         rs = node_size(arena, n.right);

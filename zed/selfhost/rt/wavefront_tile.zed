@@ -233,12 +233,15 @@ local run_edit_tile_pure(
 ///
 /// ## Returns
 /// Updated array.
-local copy_range(dst: [int], start: int, src: [int]) -> [int] = loop i {
-  initial .cur = dst;
-  while i < src.len;
-  v = src[i] else #outOfBounds -> 0;
-  cur' = cur.set(start + i, v) else #outOfBounds -> cur;
-}.cur;
+local copy_range(dst: [int], start: int, src: [int]) -> [int] {
+  lim = if start < 0 || start >= dst.len then 0 else min(src.len, dst.len - start);
+  loop i {
+    initial .cur = dst;
+    while i < lim;
+    v = src[i] else #outOfBounds -> 0;
+    cur' = cur.set(start + i, v) else #outOfBounds -> [];
+  }.cur
+}
 
 /// Evaluates all tiles along anti-diagonal [diag] on active-frontier state `(hb, vb, corners)`.
 ///
@@ -280,7 +283,7 @@ local step_tiled_diagonal(
     (h_out, v_out) = run_edit_tile_pure(a, b, r0, r1, c0, c1, seed, l_in);
     c_next' = if tj + 1 < lay.tj_count {
       old_c = hb[c1] else #outOfBounds -> 0;
-      c_next.set(tj + 1, old_c) else #outOfBounds -> c_next
+      c_next.set(tj + 1, old_c) else #outOfBounds -> []
     } else { c_next };
     hb_next' = copy_range(hb_next, c0 + 1, h_out);
     vb_next' = copy_range(vb_next, r0 + 1, v_out);
