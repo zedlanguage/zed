@@ -413,17 +413,12 @@ local llvm_emit_one_op(
 local lt_decls() -> Utf8String = "declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)\n"
   ++ "declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)\n"
   ++ "declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)\n"
-  ++ "declare double @llvm.fma.f64(double, double, double)\n"
-  ++ "declare void @llvm.trap()\n"
-  ++ "declare i64 @zed.ozaki2.const_f64(i64)\n"
-  ++ "declare i64 @zed.ozaki2.add_f64(i64, i64)\n"
-  ++ "declare i64 @zed.ozaki2.mul_f64(i64, i64)\n"
-  ++ "declare i64 @zed.ozaki2.fma_f64(i64, i64, i64)\n"
-  ++ "declare void @zed.ozaki2.matmul_f64()\n"
-  ++ "declare void @zed.linalg.matmul_f64()\n"
+  ++ "declare double @llvm.fma.f64(double, double, double)\ndeclare void @llvm.trap()\n"
+  ++ "declare i64 @zed.ozaki2.const_f64(i64)\ndeclare i64 @zed.ozaki2.add_f64(i64, i64)\n"
+  ++ "declare i64 @zed.ozaki2.mul_f64(i64, i64)\ndeclare i64 @zed.ozaki2.fma_f64(i64, i64, i64)\n"
+  ++ "declare void @zed.ozaki2.matmul_f64()\ndeclare void @zed.linalg.matmul_f64()\n"
   ++ "declare i64 @zed.ct.select.spectre_guard(i64, i64, i64)\n"
-  ++ "declare i64 @zed.ct.wipe.barrier(i64)\n"
-  ++ "declare i64 @zed.scf.for_i64(i64, i64)\n";
+  ++ "declare i64 @zed.ct.wipe.barrier(i64)\ndeclare i64 @zed.scf.for_i64(i64, i64)\n";
 
 /// Emit typed SSA textual LLVM IR with checked integer arithmetic, Euclidean division, complete declarations,
 /// and trap block. Blocks HDL target `9` (`#targetBlocker`).

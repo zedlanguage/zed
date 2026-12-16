@@ -146,9 +146,9 @@ ozaki_cert_moduli_for(alphabet_id: int) -> [int] = if alphabet_id == OC_ALPHA_FP
 };
 
 /// Returns the certified maximum inner dimension `K_max` for [alphabet_id].
-ozaki_cert_kmax_for(alphabet_id: int) -> int = if alphabet_id == OC_ALPHA_FP4 then (OC_KMAX[#fp4]
-  else #notFound -> 0) else if alphabet_id == OC_ALPHA_FP8 then (OC_KMAX[#fp8]
-  else #notFound -> 0) else (OC_KMAX[#default] else #notFound -> 0);
+ozaki_cert_kmax_for(alphabet_id: int) -> int = if alphabet_id
+  == OC_ALPHA_FP4 then OC_KMAX[#fp4] else if alphabet_id
+  == OC_ALPHA_FP8 then OC_KMAX[#fp8] else OC_KMAX[#default];
 
 /// Returns the number of Ozaki II limbs `l` for [alphabet_id].
 ozaki_cert_limbs_for(alphabet_id: int) -> int = if alphabet_id == OC_ALPHA_INT8 then 1 else if alphabet_id
@@ -156,8 +156,8 @@ ozaki_cert_limbs_for(alphabet_id: int) -> int = if alphabet_id == OC_ALPHA_INT8 
 
 /// Returns the bilinear multiplication rank `R` for [alphabet_id].
 ozaki_cert_rank_for(alphabet_id: int) -> int = if alphabet_id == OC_ALPHA_INT8 then 1 else if alphabet_id
-  == OC_ALPHA_FP8 then (OC_RANK[#fp8] else #notFound -> 0) else if alphabet_id
-  == OC_ALPHA_FP6 then (OC_RANK[#fp6] else #notFound -> 0) else (OC_RANK[#fp4] else #notFound -> 0);
+  == OC_ALPHA_FP8 then OC_RANK[#fp8] else if alphabet_id
+  == OC_ALPHA_FP6 then OC_RANK[#fp6] else OC_RANK[#fp4];
 
 /// Returns the bilinear recombination denominator scale `D` for [alphabet_id].
 ozaki_cert_scale_for(alphabet_id: int) -> int = if alphabet_id == OC_ALPHA_FP6 then OC_SCALE_TOOM3 else 1;
@@ -287,13 +287,12 @@ ozaki_cert_compute_digest(
 local oc_max_modulus_for(alphabet_id: int) -> int = if alphabet_id
   == OC_ALPHA_FP4 then OC_MAX_MOD_FP4 else OC_MAX_MOD_DEFAULT;
 
-local oc_max_limb_for(a: int) -> int = if a == OC_ALPHA_INT8 then (OC_LIMB_MAX[#int8]
-  else #notFound -> 0) else if a == OC_ALPHA_FP8 then (OC_LIMB_MAX[#fp8] else #notFound -> 0) else if a
-  == OC_ALPHA_FP6 then (OC_LIMB_MAX[#fp6] else #notFound -> 0) else 2;
+local oc_max_limb_for(a: int) -> int = if a == OC_ALPHA_INT8 then OC_LIMB_MAX[#int8] else if a
+  == OC_ALPHA_FP8 then OC_LIMB_MAX[#fp8] else if a == OC_ALPHA_FP6 then OC_LIMB_MAX[#fp6] else 2;
 
-local oc_max_exact_int_for(a: int) -> int = if a == OC_ALPHA_INT8 then (OC_LIMB_MAX[#int8]
-  else #notFound -> 0) else if a == OC_ALPHA_FP8 then (OC_EXACT_MAX[#fp8] else #notFound -> 0) else if a
-  == OC_ALPHA_FP6 then (OC_EXACT_MAX[#fp6] else #notFound -> 0) else (OC_EXACT_MAX[#fp4] else #notFound -> 0);
+local oc_max_exact_int_for(a: int) -> int = if a == OC_ALPHA_INT8 then OC_LIMB_MAX[#int8] else if a
+  == OC_ALPHA_FP8 then OC_EXACT_MAX[#fp8] else if a
+  == OC_ALPHA_FP6 then OC_EXACT_MAX[#fp6] else OC_EXACT_MAX[#fp4];
 
 local oc_max_eval(dim_l: int, rank: int, fac: [int], max_limb: int) -> int = loop {
   initial r = 0;
