@@ -52,9 +52,9 @@ function parseFrames(buffer) {
       }
       const name = rawLine.slice(0, colon).trim().toLowerCase();
       if (name === "content-length") {
-        const parsed = Number.parseInt(rawLine.slice(colon + 1).trim(), 10);
-        if (Number.isInteger(parsed) && parsed >= 0) {
-          contentLen = parsed;
+        const rawVal = rawLine.slice(colon + 1).trim();
+        if (/^\d+$/.test(rawVal)) {
+          contentLen = Number.parseInt(rawVal, 10);
         }
       }
     }
@@ -113,9 +113,12 @@ class ZedLspClient {
     this.maxWidth = opts.maxWidth || DEFAULT_MAX_WIDTH;
     this.dotAssign = Boolean(opts.dotAssign);
     this.rootUri = opts.rootUri || null;
+    this.workspaceFolders = Array.isArray(opts.workspaceFolders) ? opts.workspaceFolders : null;
     this.onSpawnError = typeof opts.onSpawnError === "function" ? opts.onSpawnError : null;
     this.spawnWarned = false;
     this.openDocs = new Set();
+    this.docTexts = new Map();
+    this.docVersions = new Map();
     this.proc = null;
     this.nextId = 1;
     this.pending = new Map();
@@ -205,14 +208,11 @@ class ZedLspClient {
   }
 
   _rejectAll(err) {
-    for (const entry of this.pending.values()) {
-      entry.reject(err);
-    }
+    for (const entry of this.pending.values()) { entry.reject(err); }
     this.pending.clear();
-    this.proc = null;
-    this.initialized = false;
-    this.initPromise = null;
-    this.openDocs.clear();
+    this.proc = null; this.initialized = false; this.initPromise = null;
+    this.rxBuffer = Buffer.alloc(0);
+    this.openDocs.clear(); this.docTexts.clear(); this.docVersions.clear();
   }
 
   request(method, params) {
@@ -236,11 +236,11 @@ class ZedLspClient {
       return Promise.resolve(null);
     }
     if (!this.initPromise) {
-      this.initPromise = this.request("initialize", {
-        processId: process.pid,
-        rootUri: this.rootUri,
-        capabilities: {},
-      }).then(
+      const initParams = { processId: process.pid, rootUri: this.rootUri, capabilities: {} };
+      if (this.workspaceFolders && this.workspaceFolders.length > 0) {
+        initParams.workspaceFolders = this.workspaceFolders;
+      }
+      this.initPromise = this.request("initialize", initParams).then(
         (res) => {
           this.notify("initialized", {});
           this.initialized = true;
@@ -257,27 +257,28 @@ class ZedLspClient {
 
   didOpen(uri, text) {
     this.openDocs.add(uri);
-    this.notify("textDocument/didOpen", {
-      textDocument: { uri, languageId: "zed", version: 1, text },
-    });
+    this.docTexts.set(uri, text);
+    this.docVersions.set(uri, 1);
+    this.notify("textDocument/didOpen", { textDocument: { uri, languageId: "zed", version: 1, text } });
   }
 
   ensureOpen(uri, text) {
-    if (typeof text === "string" && !this.openDocs.has(uri)) {
-      this.didOpen(uri, text);
-    }
+    if (typeof text !== "string") { return; }
+    if (!this.openDocs.has(uri)) { this.didOpen(uri, text); }
+    else if (this.docTexts.get(uri) !== text) { this.didChange(uri, (this.docVersions.get(uri) || 1) + 1, text); }
   }
 
   didChange(uri, version, text) {
     this.openDocs.add(uri);
-    this.notify("textDocument/didChange", {
-      textDocument: { uri, version },
-      contentChanges: [{ text }],
-    });
+    this.docTexts.set(uri, text);
+    this.docVersions.set(uri, version);
+    this.notify("textDocument/didChange", { textDocument: { uri, version }, contentChanges: [{ text }] });
   }
 
   didClose(uri) {
     this.openDocs.delete(uri);
+    this.docTexts.delete(uri);
+    this.docVersions.delete(uri);
     this.notify("textDocument/didClose", { textDocument: { uri } });
   }
 

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Args;
 use zed_driver::{LivePatchCap, LspSessionConfig, LspWorkspaceSession, PortCaps};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_span::FileId;
 use zed_syntax::{CANON_LINE_WIDTH, SyntaxMode, format_source_canonical_with_mode};
 
@@ -26,7 +26,8 @@ use crate::lsp_session_rpc::{
 };
 pub(crate) use crate::lsp_workspace::reflow_comment_for_lsp;
 use crate::lsp_workspace::{
-    extract_workspace_roots, ident_at_lsp_pos, load_doc_on_demand, load_scoped_imports_for_doc,
+    extract_workspace_roots, flush_dirty_docs_into_session, ident_at_lsp_pos, load_doc_on_demand,
+    load_scoped_imports_for_doc,
 };
 
 /// CLI arguments for `zedc lsp`.
@@ -48,10 +49,8 @@ pub(crate) struct LspArgs {
 
 /// Runs `zedc lsp [--max-width 110] [--dot-assign] [--once]` over stdio.
 pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = stdin.lock();
-    let mut writer = stdout.lock();
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    let (mut reader, mut writer) = (stdin.lock(), stdout.lock());
     let mode = crate::syntax_mode_flag(args.dot_assign);
     let clean_exit = serve_lsp_io(
         &mut reader,
@@ -61,10 +60,11 @@ pub(crate) fn cmd_lsp(args: LspArgs) -> Result<String> {
         args.once,
         args.live_patch,
     )?;
-    if !clean_exit {
-        return Err(CliExitCode(1).into());
+    if clean_exit {
+        Ok(String::new())
+    } else {
+        Err(CliExitCode(1).into())
     }
-    Ok(String::new())
 }
 
 /// Stateful stdio JSON-RPC 2.0 LSP server.
@@ -72,6 +72,7 @@ pub struct LspServer {
     docs: FastHashMap<String, String>,
     workspace_roots: Vec<PathBuf>,
     doc_imports: FastHashMap<String, Vec<String>>,
+    dirty_uris: FastHashSet<String>,
     session: LspWorkspaceSession,
     default_max_width: usize,
     syntax_mode: SyntaxMode,
@@ -91,6 +92,7 @@ impl LspServer {
             docs: FastHashMap::default(),
             workspace_roots: Vec::new(),
             doc_imports: FastHashMap::default(),
+            dirty_uris: FastHashSet::default(),
             session: LspWorkspaceSession::new(cfg),
             default_max_width: default_max_width.max(20),
             syntax_mode,
@@ -134,19 +136,30 @@ impl LspServer {
             self.handle_notification(method, params);
             return None;
         };
+        if self.shutdown_requested {
+            return Some(json_rpc_error(&req_id, -32600, "server is shutting down"));
+        }
         if method == "shutdown" {
             self.shutdown_requested = true;
             return Some(json_rpc_null_result(&req_id));
         }
         if method == "initialize" {
-            for root in extract_workspace_roots(params) {
-                if !self.workspace_roots.contains(&root) {
-                    self.workspace_roots.push(root);
+            for r in extract_workspace_roots(params) {
+                if !self.workspace_roots.contains(&r) {
+                    self.workspace_roots.push(r);
                 }
             }
             return Some(self.build_initialize_response(&req_id));
         }
         self.ensure_request_doc_loaded(params);
+        flush_dirty_docs_into_session(
+            Self::request_doc_uri(params),
+            &mut self.dirty_uris,
+            &self.workspace_roots,
+            &mut self.docs,
+            &mut self.doc_imports,
+            &mut self.session,
+        );
         if let Some(resp) =
             dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
         {
@@ -181,6 +194,9 @@ impl LspServer {
     }
 
     fn handle_notification(&mut self, method: &str, params: Option<&JsonVal>) {
+        if self.shutdown_requested && method != "exit" {
+            return;
+        }
         match method {
             "initialized" => {}
             "exit" => self.exited = true,
@@ -206,6 +222,7 @@ impl LspServer {
                 {
                     self.docs.remove(uri);
                     self.doc_imports.remove(uri);
+                    self.dirty_uris.remove(uri);
                     let _ = self.session.close_unit(uri);
                 }
             }
@@ -213,12 +230,12 @@ impl LspServer {
         }
     }
 
-    fn request_doc_uri(params: Option<&JsonVal>) -> Option<&str> {
-        params
-            .and_then(|p| p.get("textDocument"))
-            .and_then(|td| td.get("uri"))
-            .and_then(JsonVal::as_str)
-            .or_else(|| params.and_then(|p| p.get("uri")).and_then(JsonVal::as_str))
+    fn request_doc_uri(p: Option<&JsonVal>) -> Option<&str> {
+        let p = p?;
+        p.get("textDocument")
+            .and_then(|t| t.get("uri"))
+            .or_else(|| p.get("uri"))?
+            .as_str()
     }
 
     fn ensure_request_doc_loaded(&mut self, params: Option<&JsonVal>) {
@@ -302,6 +319,7 @@ impl LspServer {
                 doc.push_str(new_text);
             }
         }
+        self.dirty_uris.insert(uri.to_owned());
     }
 
     fn dispatch_readonly_request(
@@ -329,9 +347,9 @@ impl LspServer {
         w.begin_field_obj("documentOnTypeFormattingProvider");
         w.field_str("firstTriggerCharacter", " ");
         w.begin_field_arr("moreTriggerCharacter");
-        for ch in ["\n", ".", ",", ";", ":", ")", "]", "}", "/"] {
-            w.str_val(ch);
-        }
+        ["\n", ".", ",", ";", ":", ")", "]", "}", "/"]
+            .iter()
+            .for_each(|c| w.str_val(c));
         w.end_arr();
         w.end_obj();
         w.begin_field_obj("experimental");
@@ -355,11 +373,9 @@ impl LspServer {
         if let Some(inline) = params.and_then(|p| p.get("text")).and_then(JsonVal::as_str) {
             return Some(inline);
         }
-        let uri = params
-            .and_then(|p| p.get("textDocument"))
-            .and_then(|td| td.get("uri"))
-            .and_then(JsonVal::as_str)?;
-        self.docs.get(uri).map(String::as_str)
+        self.docs
+            .get(Self::request_doc_uri(params)?)
+            .map(String::as_str)
     }
 
     fn handle_formatting(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
@@ -403,10 +419,7 @@ impl LspServer {
     }
 
     fn handle_on_type_formatting(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
-        let width = params
-            .and_then(|p| p.get("options"))
-            .and_then(|o| o.get("maxWidth"))
-            .and_then(JsonVal::as_usize);
+        let width = params.and_then(|p| p.get("options")?.get("maxWidth")?.as_usize());
         let (src, line, utf16_char, width) = match self.resolve_reflow_inputs(id, params, width) {
             Ok(v) => v,
             Err(resp) => return resp,
@@ -423,9 +436,7 @@ impl LspServer {
     }
 
     fn handle_reflow_comment(&self, id: &RpcId, params: Option<&JsonVal>) -> String {
-        let width = params
-            .and_then(|p| p.get("maxWidth"))
-            .and_then(JsonVal::as_usize);
+        let width = params.and_then(|p| p.get("maxWidth")?.as_usize());
         let (src, line, utf16_char, width) = match self.resolve_reflow_inputs(id, params, width) {
             Ok(v) => v,
             Err(resp) => return resp,

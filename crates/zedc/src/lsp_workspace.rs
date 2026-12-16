@@ -68,10 +68,11 @@ pub(crate) fn path_to_file_uri(path: &Path) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     out.push_str("file://");
     for ch in s.chars() {
-        if ch == ' ' {
-            out.push_str("%20");
-        } else {
-            out.push(ch);
+        match ch {
+            ' ' => out.push_str("%20"),
+            '#' => out.push_str("%23"),
+            '%' => out.push_str("%25"),
+            c => out.push(c),
         }
     }
     out
@@ -455,4 +456,36 @@ pub(crate) fn reflow_comment_for_lsp(
         cursor_line: edit.new_cursor_line,
         cursor_utf16_char,
     })
+}
+
+/// Flushes edited dirty document buffers into `session`, refreshes newly added `import`
+/// closures, and rebuilds `req_uri`'s cross-file overlay if any sibling buffer changed.
+pub(crate) fn flush_dirty_docs_into_session(
+    req_uri: Option<&str>,
+    dirty_uris: &mut FastHashSet<String>,
+    workspace_roots: &[PathBuf],
+    docs: &mut FastHashMap<String, String>,
+    doc_imports: &mut FastHashMap<String, Vec<String>>,
+    session: &mut zed_driver::LspWorkspaceSession,
+) {
+    if dirty_uris.is_empty() {
+        return;
+    }
+    let dirty: Vec<String> = dirty_uris.drain().collect();
+    let mut sibling_changed = false;
+    for d_uri in dirty {
+        if let Some(d_src) = docs.get(&d_uri).cloned() {
+            if d_src.contains("import ") {
+                let deps = load_scoped_imports_for_doc(&d_uri, &d_src, workspace_roots, docs);
+                doc_imports.insert(d_uri.clone(), deps);
+            }
+            let _ = session.apply_unit_edit(&d_uri, &d_src);
+            if req_uri.is_some_and(|r| r != d_uri) {
+                sibling_changed = true;
+            }
+        }
+    }
+    if sibling_changed && let Some(r_uri) = req_uri {
+        let _ = session.refresh_unit_overlay(r_uri);
+    }
 }

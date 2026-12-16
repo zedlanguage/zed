@@ -126,6 +126,32 @@ impl LspWorkspaceSession {
         self.by_uri.len()
     }
 
+    /// Borrows the latest in-memory source text of an open workspace unit.
+    #[must_use]
+    pub fn unit_source(&self, uri: &str) -> Option<&str> {
+        self.by_uri.get(uri).map(|&i| self.units[i].source.as_str())
+    }
+
+    /// Rebuilds the cross-file overlay span index of `uri` using current open unit buffers.
+    pub fn refresh_unit_overlay(&mut self, uri: &str) -> bool {
+        let Some(&idx) = self.by_uri.get(uri) else {
+            return false;
+        };
+        let src = self.units[idx].source.clone();
+        let Some((entries, cross_def_uris)) = cross_file::build_workspace_overlay_spans(
+            uri,
+            &src,
+            &self.units,
+            self.config.syntax_mode,
+            self.config.middle_end,
+        ) else {
+            return false;
+        };
+        self.units[idx].span_index = SpanLookupIndex::build(entries);
+        self.units[idx].cross_def_uris = cross_def_uris;
+        true
+    }
+
     /// Opens (or replaces) a workspace unit `uri` with explicit upstream `deps` URIs.
     pub fn open_unit(
         &mut self,

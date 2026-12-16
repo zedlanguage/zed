@@ -1,27 +1,31 @@
-//! Cross-file symbol resolution for [`super::LspWorkspaceSession`] hover and
-//! go-to-definition over already-loaded sibling `.zed` workspace units.
+//! Cross-file symbol resolution for [`super::LspWorkspaceSession`] hover and definition.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 use zed_hash::FastHashMap;
 use zed_span::FileId;
-use zed_syntax::SyntaxMode;
-use zed_syntax::ast::{Decl, ImportKind};
+use zed_syntax::{
+    SyntaxMode,
+    ast::{Decl, ImportKind},
+};
 
 use super::WorkspaceUnitSlot;
 use super::features::{
     self, LspHoverInfo, LspLocation, SpanFactEntry, def_kind_label,
     extract_failure_atoms_from_type_str, resolve_single_def,
 };
-use crate::MiddleEndLevel;
-use crate::live_patch::LivePatchEngine;
-use crate::pipeline::CompiledUnit;
-use crate::unit_link::compile_workspace_with_overlays;
-use crate::unit_link_map::{LinkedSpanMap, demangle_linker_text};
-use crate::workspace_loader::PackageConfig;
+use crate::{
+    MiddleEndLevel,
+    live_patch::LivePatchEngine,
+    pipeline::CompiledUnit,
+    unit_link::compile_workspace_with_overlays,
+    unit_link_map::{LinkedSpanMap, demangle_linker_text},
+    workspace_loader::PackageConfig,
+};
 
 enum ImportBinding {
     Selective(Vec<String>, String),
@@ -33,7 +37,6 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Extracts `(optional_qualifier, ident_name)` at `byte_off` in `source`.
 pub(super) fn ident_at_offset(source: &str, byte_off: usize) -> Option<(Option<&str>, &str)> {
     let bytes = source.as_bytes();
     if bytes.is_empty() {
@@ -174,7 +177,6 @@ fn resolve_target_symbol(
     None
 }
 
-/// Returns `true` when `local_entry` is absent, unresolved (`never`), or on an `import` line.
 pub(super) fn should_try_cross_file(
     local_entry: Option<&SpanFactEntry>,
     source: &str,
@@ -196,7 +198,6 @@ pub(super) fn should_try_cross_file(
     source[line_start..].trim_start().starts_with("import ")
 }
 
-/// Resolves cross-file hover info for an imported symbol at `(line, col)` in `units[current_idx]`.
 pub(super) fn resolve_cross_file_hover(
     units: &[WorkspaceUnitSlot],
     current_idx: usize,
@@ -212,7 +213,6 @@ pub(super) fn resolve_cross_file_hover(
     Some(info)
 }
 
-/// Resolves cross-file go-to-definition location for an imported symbol in `units[current_idx]`.
 pub(super) fn resolve_cross_file_definition(
     units: &[WorkspaceUnitSlot],
     current_idx: usize,
@@ -228,10 +228,9 @@ pub(super) fn resolve_cross_file_definition(
     })
 }
 
-fn foreign_sig(resolved: &zed_resolve::ResolvedUnit, def: zed_resolve::DefId) -> Option<String> {
-    resolved
-        .scope_graph()
-        .foreign_node(def)
+fn foreign_sig(r: &zed_resolve::ResolvedUnit, d: zed_resolve::DefId) -> Option<String> {
+    r.scope_graph()
+        .foreign_node(d)
         .map(|n| n.sig.format_signature())
 }
 
@@ -282,10 +281,7 @@ pub(super) fn collect_type_spans(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "compact SpanFactEntry constructor helper"
-)]
+#[expect(clippy::too_many_arguments, reason = "compact SpanFactEntry builder")]
 fn make_fact(
     sp: zed_span::Span,
     lc: zed_span::LineCol,
@@ -321,7 +317,14 @@ fn make_fact(
 fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let raw = rest.strip_prefix("localhost").unwrap_or(rest);
-    (!raw.is_empty()).then(|| PathBuf::from(raw.replace("%20", " ")))
+    let (b, mut out, mut i) = (raw.as_bytes(), Vec::with_capacity(raw.len()), 0);
+    while i < b.len() {
+        let hex = raw.get(i + 1..i + 3).filter(|_| b[i] == b'%');
+        let h = hex.and_then(|s| u8::from_str_radix(s, 16).ok());
+        out.push(h.unwrap_or(b[i]));
+        i += if h.is_some() { 3 } else { 1 };
+    }
+    (!raw.is_empty()).then(|| PathBuf::from(String::from_utf8_lossy(&out).into_owned()))
 }
 
 struct RemapCtx<'a> {
@@ -354,9 +357,16 @@ impl RemapCtx<'_> {
             && let Some(def_sf) = self.sources.get(def_orig.file)
         {
             if def_orig.file != self.entry_fid {
-                let target_uri = format!("file://{}", def_sf.name().replace(' ', "%20"));
+                let u = format!(
+                    "file://{}",
+                    def_sf
+                        .name()
+                        .replace('%', "%25")
+                        .replace(' ', "%20")
+                        .replace('#', "%23")
+                );
                 self.cross_def_uris
-                    .insert((orig_sp.start.0, orig_sp.end.0), target_uri);
+                    .insert((orig_sp.start.0, orig_sp.end.0), u);
             }
             (def_orig, def_sf.line_col(def_orig.start))
         } else {
@@ -440,9 +450,7 @@ impl RemapCtx<'_> {
 /// Remapped span facts and cross-file target URIs for a workspace overlay unit.
 pub(super) type OverlaySpanBundle = (Vec<SpanFactEntry>, FastHashMap<(u32, u32), String>);
 
-/// Compiles a `file://` unit with `compile_workspace_with_overlays` when it imports sibling
-/// modules on disk, returning remapped `SpanFactEntry` facts and cross-file target URIs via
-/// [`LinkedSpanMap`].
+/// Compiles a `file://` unit with workspace overlays, remapping cross-file spans via [`LinkedSpanMap`].
 pub(super) fn build_workspace_overlay_spans(
     uri: &str,
     source: &str,
@@ -450,13 +458,8 @@ pub(super) fn build_workspace_overlay_spans(
     syntax_mode: SyntaxMode,
     middle_end: MiddleEndLevel,
 ) -> Option<OverlaySpanBundle> {
-    if !source.contains("import ") {
-        return None;
-    }
-    let entry_path = uri_to_local_path(uri)?;
-    if !entry_path.is_file() {
-        return None;
-    }
+    let entry_path =
+        uri_to_local_path(uri).filter(|p| source.contains("import ") && p.is_file())?;
     let canon_entry = std::fs::canonicalize(&entry_path).unwrap_or(entry_path);
     let mut overlays: BTreeMap<PathBuf, String> = BTreeMap::new();
     for u in units {

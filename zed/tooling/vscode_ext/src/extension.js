@@ -170,21 +170,24 @@ function readConfig(vs) {
   };
 }
 
-function resolveRootUri(vs) {
+function resolveWorkspaceFolders(vs) {
   const folders = vs && vs.workspace && vs.workspace.workspaceFolders;
-  if (Array.isArray(folders) && folders.length > 0 && folders[0] && folders[0].uri) {
-    return folders[0].uri.toString();
-  }
-  return null;
+  if (!Array.isArray(folders) || folders.length === 0) { return []; }
+  return folders.filter((f) => f && f.uri).map((f, i) => ({
+    uri: f.uri.toString(),
+    name: f.name || `folder-${i}`,
+  }));
 }
 
 function getClient(vs) {
   const cfg = readConfig(vs);
   if (!activeClient) {
-    const rootUri = resolveRootUri(vs);
+    const workspaceFolders = resolveWorkspaceFolders(vs);
+    const rootUri = workspaceFolders.length > 0 ? workspaceFolders[0].uri : null;
     activeClient = new ZedLspClient(cfg.lspPath, {
       maxWidth: cfg.maxWidth,
       rootUri,
+      workspaceFolders,
       onSpawnError: (_err, bin) => {
         if (vs && vs.window && typeof vs.window.showWarningMessage === "function") {
           vs.window.showWarningMessage(
@@ -362,9 +365,8 @@ function activate(context, vscodeOverride) {
         clearTimeout(timersByUri.get(uri));
         timersByUri.delete(uri);
       }
-      if (doc.languageId === "zed" && activeClient) {
-        activeClient.didClose(uri);
-      }
+      if (activeDiagnostics && doc.uri && typeof activeDiagnostics.delete === "function") { activeDiagnostics.delete(doc.uri); }
+      if (doc.languageId === "zed" && activeClient) { activeClient.didClose(uri); }
     }),
     vs.workspace.onDidChangeTextDocument((event) => {
       const doc = event.document;
@@ -472,6 +474,7 @@ function deactivate() {
     activeMcp.close();
     activeMcp = null;
   }
+  if (activeDiagnostics && typeof activeDiagnostics.clear === "function") { activeDiagnostics.clear(); }
   activeDiagnostics = null;
   if (activeClient) {
     const client = activeClient;

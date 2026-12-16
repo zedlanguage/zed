@@ -237,9 +237,25 @@ fn handle_definition(
     let Some(loc) = session.goto_definition(&uri, line, col) else {
         return json_rpc_null_result(id);
     };
-    let target_src = docs.get(&loc.uri).map_or(src.as_str(), String::as_str);
-    let start_char = scalar_col_on_line_to_utf16(target_src, loc.line, loc.col);
-    let (end_line, end_char) = byte_offset_to_utf16_pos(target_src, loc.end_byte as usize);
+    let disk_src: Option<String>;
+    let target_src = if let Some(s) = docs.get(&loc.uri) {
+        Some(s.as_str())
+    } else if let Some(s) = session.unit_source(&loc.uri) {
+        Some(s)
+    } else if let Some(p) = crate::lsp_workspace::file_uri_to_path(&loc.uri) {
+        disk_src = std::fs::read_to_string(p).ok();
+        disk_src.as_deref()
+    } else {
+        None
+    };
+    let (start_char, end_line, end_char) = if let Some(tsrc) = target_src {
+        let sc = scalar_col_on_line_to_utf16(tsrc, loc.line, loc.col);
+        let (el, ec) = byte_offset_to_utf16_pos(tsrc, loc.end_byte as usize);
+        (sc, el.max(loc.line), if el < loc.line { sc } else { ec })
+    } else {
+        let span_len = loc.end_byte.saturating_sub(loc.start_byte) as usize;
+        (loc.col, loc.line, loc.col.saturating_add(span_len))
+    };
     let mut w = begin_rpc_response(220, id);
     w.begin_field_obj("result");
     w.field_str("uri", &loc.uri);
