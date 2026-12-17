@@ -12,6 +12,7 @@ use zed_zir::{
 
 use super::InterprocSroaStats;
 use super::analyze::InterprocSroaPlan;
+use super::multiret::expand_return_source;
 use super::scan::extract_canonical_field_vals;
 
 fn push_value_pool(module: &mut ZirModule, vals: &[ValueId]) -> IdSpan {
@@ -168,8 +169,9 @@ fn expand_func_returns(
             for (old_idx, &orig_res) in old_results.iter().enumerate() {
                 let slot = u32::try_from(old_idx).unwrap_or(u32::MAX);
                 if let Some(rp) = plan.return_plans.get(&(fid, slot)) {
-                    new_results.extend_from_slice(&rp.field_vals);
-                    maybe_dead_makes.push(rp.make_nid);
+                    let expanded =
+                        expand_return_source(module, &rp.source, &rp.field_facts, maybe_dead_makes);
+                    new_results.extend(expanded);
                     stats.returns_scalarized += 1;
                 } else {
                     new_results.push(orig_res);

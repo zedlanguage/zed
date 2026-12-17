@@ -29,7 +29,7 @@ pub(crate) struct ModuleScan {
     pub(crate) isolated: BitSet,
 }
 
-pub(crate) fn scan_module(module: &ZirModule) -> ModuleScan {
+pub(crate) fn scan_module(module: &ZirModule, closed_world: bool) -> ModuleScan {
     let (nf, nr) = (module.funcs.len(), module.regions.len());
     let mut in_crypto = vec![false; nr];
     let mut stack = Vec::with_capacity(nr);
@@ -73,31 +73,35 @@ pub(crate) fn scan_module(module: &ZirModule) -> ModuleScan {
         in_crypto,
         val_uses,
         calls_to,
-        isolated: compute_isolated(module),
+        isolated: compute_isolated(module, closed_world),
     }
 }
 
-fn compute_isolated(module: &ZirModule) -> BitSet {
-    let nf = module.funcs.len();
-    let mut mask = BitSet::with_capacity(nf);
+fn compute_isolated(module: &ZirModule, closed_world: bool) -> BitSet {
+    let mut mask = BitSet::with_capacity(module.funcs.len());
+    let cw = closed_world && module.entry.is_some();
     for (fid, func) in module.funcs.iter_enumerated() {
-        if func.exported || module.entry == Some(fid) {
+        if (!cw && func.exported) || module.entry == Some(fid) {
             mask.insert(fid.index());
         }
     }
-    for &fid in module.cryptosafe_funcs.iter().chain(&module.memoized_funcs) {
-        mask.insert(fid.index());
-    }
-    for tv in &module.tier_variants {
-        mask.insert(tv.base_func.index());
-        mask.insert(tv.variant_func.index());
-    }
-    for fid in module
-        .intrinsics
+    let extra = module
+        .cryptosafe_funcs
         .iter()
-        .map(|t| t.func)
+        .chain(&module.memoized_funcs)
+        .copied()
+        .chain(
+            module
+                .tier_variants
+                .iter()
+                .flat_map(|t| [t.base_func, t.variant_func]),
+        )
+        .chain(module.intrinsics.iter().map(|t| t.func))
         .chain(module.c_exports.iter().map(|c| c.func))
-    {
+        .chain(module.foreign_imports.iter().map(|f| f.func))
+        .chain(module.linalg_tags.iter().map(|l| l.func))
+        .chain(module.ad_sites.iter().flat_map(|a| [a.func, a.primal_func]));
+    for fid in extra {
         mask.insert(fid.index());
     }
     mask

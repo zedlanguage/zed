@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use thiserror::Error;
-use zed_ds::Id;
+use zed_ds::{BitSet, Id};
 use zed_hash::{Digest, Domain, FastHashSet, Hasher};
 use zed_intern::{Interner, SymId};
 use zed_zir::{
@@ -315,12 +315,29 @@ pub fn verify_interproc_sroa_cert(
     interner: &Interner,
     cert: &InterprocSroaCert,
 ) -> Result<InterprocSroaAuditReport, InterprocSroaCertError> {
+    verify_interproc_sroa_cert_with_mode(before, after, interner, cert, false)
+}
+
+/// Independently verifies `cert` against `(before, after)` in strictly `O(V + E)` time,
+/// optionally allowing closed-world non-`entry`, non-`@export("c")` module helpers when
+/// `closed_world` is `true` and `before.entry.is_some()`.
+///
+/// # Errors
+/// Returns [`InterprocSroaCertError`] fail-closed on any digest, isolation,
+/// arity, shape, or aggregate-escape violation.
+pub fn verify_interproc_sroa_cert_with_mode(
+    before: &ZirModule,
+    after: &ZirModule,
+    interner: &Interner,
+    cert: &InterprocSroaCert,
+    closed_world: bool,
+) -> Result<InterprocSroaAuditReport, InterprocSroaCertError> {
     validate_module(before)?;
     validate_module(after)?;
     verify_digests_and_header(before, after, interner, cert)?;
 
-    let before_idx = build_module_index(before);
-    let after_idx = build_module_index(after);
+    let before_idx = build_module_index(before, closed_world);
+    let after_idx = build_module_index(after, closed_world);
     let (param_map, return_map, param_cnt, return_cnt) =
         validate_and_index_entries(before, after, &before_idx, &after_idx, &cert.entries)?;
 
@@ -439,4 +456,34 @@ pub fn extract_shape_from_make(module: &ZirModule, make_nid: NodeId) -> Option<S
         }
         _ => None,
     }
+}
+
+pub(crate) fn compute_isolated_mask(module: &ZirModule, closed_world: bool) -> BitSet {
+    let mut mask = BitSet::with_capacity(module.funcs.len());
+    let cw = closed_world && module.entry.is_some();
+    for (fid, func) in module.funcs.iter_enumerated() {
+        if (!cw && func.exported) || module.entry == Some(fid) {
+            mask.insert(fid.index());
+        }
+    }
+    let extra = module
+        .cryptosafe_funcs
+        .iter()
+        .chain(&module.memoized_funcs)
+        .copied()
+        .chain(
+            module
+                .tier_variants
+                .iter()
+                .flat_map(|t| [t.base_func, t.variant_func]),
+        )
+        .chain(module.intrinsics.iter().map(|t| t.func))
+        .chain(module.c_exports.iter().map(|c| c.func))
+        .chain(module.foreign_imports.iter().map(|f| f.func))
+        .chain(module.linalg_tags.iter().map(|l| l.func))
+        .chain(module.ad_sites.iter().flat_map(|a| [a.func, a.primal_func]));
+    for fid in extra {
+        mask.insert(fid.index());
+    }
+    mask
 }

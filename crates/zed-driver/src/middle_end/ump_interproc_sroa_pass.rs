@@ -9,7 +9,9 @@ use zed_intern::Interner;
 use zed_opt::interproc_sroa::{
     InterprocSroaConfig, InterprocSroaError, InterprocSroaResult, sroa_interproc_aggregates,
 };
-use zed_verify::{InterprocSroaEntry, InterprocSroaEntryKind, verify_interproc_sroa_cert};
+use zed_verify::{
+    InterprocSroaEntry, InterprocSroaEntryKind, verify_interproc_sroa_cert_with_mode,
+};
 use zed_zir::{FuncId, ModuleRcPlan, NodeKind, RegionId, ZirModule};
 
 use super::MiddleEndReport;
@@ -71,6 +73,7 @@ pub fn run_ump_interproc_sroa_pass_with(
     // `CallConv::Tail` signatures stay within Cranelift's register-return ABI.
     let cfg = InterprocSroaConfig {
         max_fields: 3,
+        closed_world: opt.entry.is_some(),
         ..InterprocSroaConfig::release()
     };
     let out = match sroa_fn(&mut candidate, interner, &cfg) {
@@ -89,7 +92,13 @@ pub fn run_ump_interproc_sroa_pass_with(
             "ump interproc_sroa_cert missing for changed module".to_owned(),
         ));
     };
-    let cert_report = match verify_interproc_sroa_cert(opt, &candidate, interner, cert) {
+    let cert_report = match verify_interproc_sroa_cert_with_mode(
+        opt,
+        &candidate,
+        interner,
+        cert,
+        cfg.closed_world,
+    ) {
         Ok(r) => r,
         Err(e) => {
             return Err(DriverError::Runtime(format!(
@@ -145,7 +154,20 @@ fn region_contains_apply(module: &ZirModule, root: RegionId) -> bool {
             for &nid in &reg.nodes {
                 for node in module.nodes.get(nid).as_slice() {
                     match node.kind {
-                        NodeKind::Apply { .. } | NodeKind::ElseHandle { .. } => return true,
+                        NodeKind::Apply { .. } => return true,
+                        NodeKind::ElseHandle {
+                            body,
+                            arms,
+                            default_arm,
+                        } => {
+                            stack.push(body);
+                            for arm in module.else_arms(arms).unwrap_or(&[]) {
+                                stack.push(arm.handler);
+                            }
+                            if let Some(def) = default_arm {
+                                stack.push(def);
+                            }
+                        }
                         NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
                             stack.push(body);
                         }

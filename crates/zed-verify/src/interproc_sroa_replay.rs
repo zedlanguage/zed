@@ -11,7 +11,7 @@ use zed_zir::{
 
 use crate::interproc_sroa_check::{
     InterprocSroaCertError, InterprocSroaEntry, InterprocSroaEntryKind, SroaAggShape,
-    extract_const_scalar_key, extract_shape_from_make,
+    compute_isolated_mask, extract_const_scalar_key, extract_shape_from_make,
 };
 
 pub(crate) type SlotMap = FastHashMap<(FuncId, u32), SroaAggShape>;
@@ -28,7 +28,9 @@ pub(crate) struct ModuleIndex {
     pub(crate) isolated: BitSet,
 }
 
-pub(crate) fn build_module_index(module: &ZirModule) -> ModuleIndex {
+pub(crate) const MAX_RETURN_BRANCH_DEPTH: usize = 16;
+
+pub(crate) fn build_module_index(module: &ZirModule, closed_world: bool) -> ModuleIndex {
     let (nf, nr) = (module.funcs.len(), module.regions.len());
     let mut reg_owner = vec![FuncId(0); nr];
     let mut stack = Vec::with_capacity(nr);
@@ -71,34 +73,8 @@ pub(crate) fn build_module_index(module: &ZirModule) -> ModuleIndex {
     ModuleIndex {
         val_uses,
         calls_to,
-        isolated: compute_isolated_mask(module),
+        isolated: compute_isolated_mask(module, closed_world),
     }
-}
-
-fn compute_isolated_mask(module: &ZirModule) -> BitSet {
-    let nf = module.funcs.len();
-    let mut mask = BitSet::with_capacity(nf);
-    for (fid, func) in module.funcs.iter_enumerated() {
-        if func.exported || module.entry == Some(fid) {
-            mask.insert(fid.index());
-        }
-    }
-    for &fid in module.cryptosafe_funcs.iter().chain(&module.memoized_funcs) {
-        mask.insert(fid.index());
-    }
-    for tv in &module.tier_variants {
-        mask.insert(tv.base_func.index());
-        mask.insert(tv.variant_func.index());
-    }
-    for fid in module
-        .intrinsics
-        .iter()
-        .map(|t| t.func)
-        .chain(module.c_exports.iter().map(|c| c.func))
-    {
-        mask.insert(fid.index());
-    }
-    mask
 }
 
 fn push_child_regions(
@@ -165,13 +141,14 @@ pub(crate) fn validate_and_index_entries(
             });
         }
         let (dir_tag, slot, shape, is_ret) = match &entry.kind {
-            InterprocSroaEntryKind::Param { param_index, shape } => {
-                (0u8, *param_index, shape, false)
-            }
+            InterprocSroaEntryKind::Param {
+                param_index: i,
+                shape: s,
+            } => (0u8, *i, s, false),
             InterprocSroaEntryKind::Return {
-                result_index,
-                shape,
-            } => (1u8, *result_index, shape, true),
+                result_index: i,
+                shape: s,
+            } => (1u8, *i, s, true),
         };
         let key = (fid.0, dir_tag, slot);
         if prev_key.is_some_and(|p| key <= p) {
@@ -295,7 +272,9 @@ pub(crate) fn verify_param_entries(
                     .node_inputs(call_nid)
                     .and_then(|ins| ins.get(slot as usize))
                     .copied();
-                if arg.is_none_or(|v| !value_matches_shape(before, v, shape, Some(return_map))) {
+                if arg.is_none_or(|v| {
+                    !value_matches_shape(before, idx, v, shape, Some(return_map), 0)
+                }) {
                     return Err(InterprocSroaCertError::CallSiteMismatch {
                         caller,
                         callee: fid,
@@ -317,7 +296,7 @@ pub(crate) fn verify_return_entries(
     for (&(fid, slot), shape) in return_map {
         for body_reg in func_body(before, fid).as_slice() {
             let ret_vid = body_reg.results[slot as usize];
-            if !value_matches_shape(before, ret_vid, shape, None) {
+            if !value_matches_shape(before, idx, ret_vid, shape, None, 0) {
                 return Err(InterprocSroaCertError::CallSiteMismatch {
                     caller: fid,
                     callee: fid,
@@ -415,28 +394,84 @@ fn is_valid_projection(
     }
 }
 
+fn region_result_matches_shape(
+    module: &ZirModule,
+    idx: &ModuleIndex,
+    rid: RegionId,
+    out_idx: usize,
+    expected: &SroaAggShape,
+    depth: usize,
+) -> bool {
+    module
+        .regions
+        .get(rid)
+        .and_then(|r| r.results.get(out_idx).copied())
+        .is_some_and(|rv| {
+            module.values.get(rv).is_some_and(|d| d.region == rid)
+                && value_matches_shape(module, idx, rv, expected, None, depth + 1)
+        })
+}
+
 fn value_matches_shape(
     module: &ZirModule,
+    idx: &ModuleIndex,
     vid: ValueId,
     expected: &SroaAggShape,
     return_map: Option<&SlotMap>,
+    depth: usize,
 ) -> bool {
-    let Some(ValueOrigin::NodeOutput {
-        node: nid,
-        index: out_idx,
-    }) = module.values.get(vid).map(|d| d.origin)
+    if depth > MAX_RETURN_BRANCH_DEPTH {
+        return false;
+    }
+    let Some(ValueOrigin::NodeOutput { node: nid, index }) =
+        module.values.get(vid).map(|d| d.origin)
     else {
         return false;
     };
-    let Some(node) = module.nodes.get(nid) else {
+    let Some(kind) = module.nodes.get(nid).map(|n| n.kind) else {
         return false;
     };
-    if let Some(rmap) = return_map
-        && let NodeKind::Apply {
-            target: ApplyTarget::Direct(producer),
-        } = node.kind
+    if let (
+        Some(rmap),
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(p),
+        },
+    ) = (return_map, kind)
     {
-        return rmap.get(&(producer, out_idx)) == Some(expected);
+        return rmap.get(&(p, index)) == Some(expected);
     }
-    extract_shape_from_make(module, nid).as_ref() == Some(expected)
+    if extract_shape_from_make(module, nid).as_ref() == Some(expected) {
+        return true;
+    }
+    if return_map.is_some()
+        || matches!(expected, SroaAggShape::Map(_))
+        || !matches!(idx.val_uses[vid.index()].as_slice(), [ValUse::RegionResult])
+    {
+        return false;
+    }
+    let slot = index as usize;
+    match kind {
+        NodeKind::Gamma { branches } => module.gamma_branches(branches).is_some_and(|brs| {
+            !brs.is_empty()
+                && brs
+                    .iter()
+                    .all(|&br| region_result_matches_shape(module, idx, br, slot, expected, depth))
+        }),
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            region_result_matches_shape(module, idx, body, slot, expected, depth)
+                && module.else_arms(arms).is_some_and(|list| {
+                    list.iter().all(|a| {
+                        region_result_matches_shape(module, idx, a.handler, slot, expected, depth)
+                    })
+                })
+                && default_arm.is_none_or(|def| {
+                    region_result_matches_shape(module, idx, def, slot, expected, depth)
+                })
+        }
+        _ => false,
+    }
 }

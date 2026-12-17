@@ -157,7 +157,7 @@ pub use interproc_sroa_check::{
     InterprocSroaCertError, InterprocSroaEntry, InterprocSroaEntryKind, MAX_INTERPROC_SROA_FIELDS,
     MAX_INTERPROC_SROA_MAP_KEYS, SroaAggShape, SroaMapKey, build_interproc_sroa_cert,
     compute_interproc_sroa_cert_digest, extract_const_scalar_key, extract_shape_from_make,
-    verify_interproc_sroa_cert,
+    verify_interproc_sroa_cert, verify_interproc_sroa_cert_with_mode,
 };
 pub use law_replay::{
     DEFAULT_MAX_UNFOLD_NODES, LawReplayContext, LawReplayError, PortCommutePolicy, replay_law_cert,

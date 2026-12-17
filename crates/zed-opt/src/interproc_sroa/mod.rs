@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod analyze;
+mod multiret;
 mod rewrite;
 mod scan;
 
@@ -22,7 +23,7 @@ use thiserror::Error;
 use zed_intern::Interner;
 use zed_verify::{
     InterprocSroaAuditReport, InterprocSroaCert, InterprocSroaCertError, MAX_INTERPROC_SROA_FIELDS,
-    MAX_INTERPROC_SROA_MAP_KEYS, build_interproc_sroa_cert, verify_interproc_sroa_cert,
+    MAX_INTERPROC_SROA_MAP_KEYS, build_interproc_sroa_cert, verify_interproc_sroa_cert_with_mode,
 };
 use zed_zir::{ZirError, ZirModule, validate_module};
 
@@ -37,6 +38,9 @@ pub struct InterprocSroaConfig {
     pub max_map_keys: usize,
     /// When `true`, emit and independently verify an [`InterprocSroaCert`].
     pub certify: bool,
+    /// When `true` and `module.entry.is_some()`, non-entry, non-`@export("c")`
+    /// sibling-module helpers are eligible for closed-world SROA.
+    pub closed_world: bool,
 }
 
 impl InterprocSroaConfig {
@@ -48,6 +52,7 @@ impl InterprocSroaConfig {
             max_fields: MAX_INTERPROC_SROA_FIELDS,
             max_map_keys: MAX_INTERPROC_SROA_MAP_KEYS,
             certify: true,
+            closed_world: false,
         }
     }
 
@@ -59,6 +64,7 @@ impl InterprocSroaConfig {
             max_fields: MAX_INTERPROC_SROA_FIELDS,
             max_map_keys: MAX_INTERPROC_SROA_MAP_KEYS,
             certify: false,
+            closed_world: false,
         }
     }
 }
@@ -146,7 +152,14 @@ pub fn sroa_interproc_aggregates(
         let before_ref = before.as_ref().unwrap_or(module);
         let (c, a) = build_interproc_sroa_cert(before_ref, module, interner, plan.entries)
             .and_then(|c| {
-                verify_interproc_sroa_cert(before_ref, module, interner, &c).map(|a| (c, a))
+                verify_interproc_sroa_cert_with_mode(
+                    before_ref,
+                    module,
+                    interner,
+                    &c,
+                    cfg.closed_world,
+                )
+                .map(|a| (c, a))
             })?;
         (Some(c), Some(a))
     } else {

@@ -3,16 +3,18 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::{BitSet, Id};
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_verify::{
     InterprocSroaEntry, InterprocSroaEntryKind, MAX_INTERPROC_SROA_FIELDS,
     MAX_INTERPROC_SROA_MAP_KEYS, SroaAggShape, extract_const_scalar_key, extract_shape_from_make,
 };
 use zed_zir::{
-    ApplyTarget, EdgeFact, FuncId, NodeId, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule,
+    ApplyTarget, EdgeFact, FuncId, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin,
+    ZirModule,
 };
 
 use super::InterprocSroaConfig;
+use super::multiret::{ReturnSource, analyze_return_source};
 use super::scan::{
     ModuleScan, ValUse, extract_canonical_field_vals, merge_field_fact, projection_field_index,
     repr_conflict, scan_module, val_repr,
@@ -31,8 +33,7 @@ pub(crate) struct ParamPlan {
 #[derive(Clone)]
 pub(crate) struct ReturnPlan {
     pub(crate) shape: SroaAggShape,
-    pub(crate) make_nid: NodeId,
-    pub(crate) field_vals: Vec<ValueId>,
+    pub(crate) source: ReturnSource,
     pub(crate) field_facts: Vec<EdgeFact>,
     pub(crate) call_projs: FastHashMap<NodeId, Vec<(NodeId, ValueId, usize)>>,
 }
@@ -59,8 +60,7 @@ struct ParamCand {
 
 struct ReturnCand {
     shape: SroaAggShape,
-    make_nid: NodeId,
-    field_vals: Vec<ValueId>,
+    source: ReturnSource,
     field_facts: Vec<EdgeFact>,
     forwarded_to: Vec<(FuncId, u32)>,
     call_projs: FastHashMap<NodeId, Vec<(NodeId, ValueId, usize)>>,
@@ -70,7 +70,7 @@ pub(crate) fn analyze_interproc_sroa(
     module: &ZirModule,
     cfg: &InterprocSroaConfig,
 ) -> InterprocSroaPlan {
-    let scan = scan_module(module);
+    let scan = scan_module(module, cfg.closed_world);
     let max_fields = cfg.max_fields.min(MAX_INTERPROC_SROA_FIELDS);
     let max_map_keys = cfg.max_map_keys.min(MAX_INTERPROC_SROA_MAP_KEYS);
 
@@ -101,11 +101,21 @@ fn discover_return_cands(
         let Some(body) = module.regions.get(func.body) else {
             continue;
         };
+        let mut used_ctrls = FastHashSet::default();
         for (slot_idx, &ret_vid) in body.results.iter().enumerate() {
             let Ok(slot) = u32::try_from(slot_idx) else {
                 continue;
             };
-            if let Some(cand) = analyze_return_slot(module, scan, fid, slot, ret_vid, max_fields) {
+            if let Some(cand) = analyze_return_slot(
+                module,
+                scan,
+                fid,
+                func.body,
+                slot,
+                ret_vid,
+                max_fields,
+                &mut used_ctrls,
+            ) {
                 out.insert((fid, slot), cand);
             }
         }
@@ -113,28 +123,22 @@ fn discover_return_cands(
     out
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "return slot analysis threads module, scan, function, body, slot, value, cap, and control set"
+)]
 fn analyze_return_slot(
     module: &ZirModule,
     scan: &ModuleScan,
     fid: FuncId,
+    body_rid: RegionId,
     slot: u32,
     ret_vid: ValueId,
     max_fields: usize,
+    used_ctrls: &mut FastHashSet<NodeId>,
 ) -> Option<ReturnCand> {
-    let ValueOrigin::NodeOutput { node: make_nid, .. } =
-        module.values.as_slice()[ret_vid.index()].origin
-    else {
-        return None;
-    };
-    let shape = extract_shape_from_make(module, make_nid)?;
-    if matches!(shape, SroaAggShape::Map(_)) || shape.field_count() > max_fields {
-        return None;
-    }
-    let field_vals = extract_canonical_field_vals(module, make_nid, &shape);
-    let field_facts: Vec<EdgeFact> = field_vals
-        .iter()
-        .map(|&v| module.edge_fact(v).cloned().unwrap_or_default())
-        .collect();
+    let (shape, source, field_facts) =
+        analyze_return_source(module, scan, body_rid, ret_vid, max_fields, used_ctrls)?;
     let mut forwarded_to = Vec::new();
     let mut call_projs = FastHashMap::default();
     for &call_nid in &scan.calls_to[fid.index()] {
@@ -175,8 +179,7 @@ fn analyze_return_slot(
     }
     Some(ReturnCand {
         shape,
-        make_nid,
-        field_vals,
+        source,
         field_facts,
         forwarded_to,
         call_projs,
@@ -381,8 +384,7 @@ fn finalize_plans(
                 k,
                 ReturnPlan {
                     shape: rc.shape,
-                    make_nid: rc.make_nid,
-                    field_vals: rc.field_vals,
+                    source: rc.source,
                     field_facts: rc.field_facts,
                     call_projs: rc.call_projs,
                 },
