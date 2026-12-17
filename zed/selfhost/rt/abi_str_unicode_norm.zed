@@ -19,56 +19,33 @@ import rt.abi_str_unicode_norm_tables.{
 /// Unicode UAX #15 normalization form selector.
 type NormForm = #nfc | #nfd | #nfkc | #nfkd;
 
-/// First precomposed Hangul syllable (`U+AC00`).
-local HANGUL_S_BASE = 44032;
+/// Hangul algorithmic syllable decomposition and composition parameters (`U+AC00..=U+D7A3`).
+local HANGUL = {
+  #sBase -> 44032,
+  #lBase -> 4352,
+  #vBase -> 4449,
+  #tBase -> 4519,
+  #lCount -> 19,
+  #vCount -> 21,
+  #tCount -> 28,
+  #nCount -> 588,
+  #sCount -> 11172,
+};
 
-/// First Hangul leading jamo (`U+1100`).
-local HANGUL_L_BASE = 4352;
+/// Fullwidth ASCII compatibility range (`U+FF01..=U+FF5E`) and offset (`0xFEE0`).
+local FULLWIDTH = { #start -> 65281, #end -> 65374, #offset -> 65248 };
 
-/// First Hangul vowel jamo (`U+1161`).
-local HANGUL_V_BASE = 4449;
-
-/// Base for Hangul trailing jamo (`U+11A7`, offset by `1` for `t > 0`).
-local HANGUL_T_BASE = 4519;
-
-/// Number of Hangul leading jamo (`19`).
-local HANGUL_L_COUNT = 19;
-
-/// Number of Hangul vowel jamo (`21`).
-local HANGUL_V_COUNT = 21;
-
-/// Number of Hangul trailing jamo slots including none (`28`).
-local HANGUL_T_COUNT = 28;
-
-/// Number of vowel x trailing combinations per leading jamo (`21 * 28 = 588`).
-local HANGUL_N_COUNT = 588;
-
-/// Total number of precomposed Hangul syllables (`19 * 588 = 11172`).
-local HANGUL_S_COUNT = 11172;
-
-/// First fullwidth ASCII codepoint (`U+FF01`, `'!'`).
-local FULLWIDTH_START = 65281;
-
-/// Last fullwidth ASCII codepoint (`U+FF5E`, `'~'`).
-local FULLWIDTH_END = 65374;
-
-/// Offset subtracting fullwidth ASCII into printable ASCII (`0xFEE0`).
-local FULLWIDTH_OFFSET = 65248;
-
-/// Highest Unicode scalar below the surrogate range (`U+D7FF`).
+/// Highest Unicode scalar below the surrogate range (`U+D7FF`, refinement-checked).
 local UNICODE_PRE_SURROGATE_MAX = 55295;
 
-/// Lowest Unicode scalar above the surrogate range (`U+E000`).
+/// Lowest Unicode scalar above the surrogate range (`U+E000`, refinement-checked).
 local UNICODE_POST_SURROGATE_MIN = 57344;
 
-/// Highest valid Unicode scalar value (`U+10FFFF`).
+/// Highest valid Unicode scalar value (`U+10FFFF`, refinement-checked).
 local UNICODE_MAX_SCALAR = 1114111;
 
-/// Sentinel index indicating no active starter scalar during canonical composition.
-local NO_STARTER = -1;
-
-/// Minimum buffer length required for canonical composition pairs.
-local MIN_COMPOSE_LEN = 2;
+/// Canonical composition sentinel constants.
+local NORM_SENTINEL = { #noStarter -> -1, #minComposeLen -> 2 };
 
 /// Sets element [idx] of [xs] to [val] while preserving Perceus `RC=1` linearity.
 local arr_set_int(xs: [int], idx: int, val: int) -> [int] = match xs.set(idx, val) {
@@ -98,14 +75,16 @@ canonical_combining_class(cp: int) -> int = lookup_ccc(ccc_table(), cp);
 
 /// Recursively appends the canonical or compatibility decomposition of [cp] onto [out].
 local decompose_scalar(tbl: NormTables, cp: int, compat: bool, out: [int]) -> [int] {
-  if cp >= HANGUL_S_BASE && cp < HANGUL_S_BASE + HANGUL_S_COUNT {
-    s_idx = cp - HANGUL_S_BASE;
-    l = HANGUL_L_BASE + s_idx div HANGUL_N_COUNT;
-    v = HANGUL_V_BASE + s_idx mod HANGUL_N_COUNT div HANGUL_T_COUNT;
-    t = s_idx mod HANGUL_T_COUNT;
+  if cp >= HANGUL[#sBase] && cp < HANGUL[#sBase] + HANGUL[#sCount] {
+    s_idx = cp - HANGUL[#sBase];
+    l = HANGUL[#lBase] + s_idx div HANGUL[#nCount];
+    v = HANGUL[#vBase] + s_idx mod HANGUL[#nCount] div HANGUL[#tCount];
+    t = s_idx mod HANGUL[#tCount];
     out1 = out.push(l).push(v);
-    if t > 0 then out1.push(HANGUL_T_BASE + t) else out1
-  } else if compat && cp >= FULLWIDTH_START && cp <= FULLWIDTH_END { out.push(cp - FULLWIDTH_OFFSET) } else {
+    if t > 0 then out1.push(HANGUL[#tBase] + t) else out1
+  } else if compat && cp >= FULLWIDTH[#start] && cp <= FULLWIDTH[#end] {
+    out.push(cp - FULLWIDTH[#offset])
+  } else {
     match lookup_canon_decomp(tbl.canon_decomp, cp) {
       #none -> if compat {
         match lookup_compat_decomp(tbl.compat_decomp, cp) {
@@ -160,28 +139,28 @@ local bubble_mark_left(ccc_rows: [(int, int)], buf: [int], start_j: int, ccc: in
 
 /// Composes a `(starter, ch)` pair via algorithmic Hangul composition or `CANON_COMP`.
 local compose_pair(comp_rows: [(int, int, int)], starter: int, ch: int) -> int | #none {
-  if starter >= HANGUL_L_BASE
-    && starter < HANGUL_L_BASE + HANGUL_L_COUNT
-    && ch >= HANGUL_V_BASE
-    && ch < HANGUL_V_BASE + HANGUL_V_COUNT {
-    l_idx = starter - HANGUL_L_BASE;
-    v_idx = ch - HANGUL_V_BASE;
-    HANGUL_S_BASE + (l_idx * HANGUL_V_COUNT + v_idx) * HANGUL_T_COUNT
-  } else if starter >= HANGUL_S_BASE
-    && starter < HANGUL_S_BASE + HANGUL_S_COUNT
-    && (starter - HANGUL_S_BASE) mod HANGUL_T_COUNT == 0
-    && ch > HANGUL_T_BASE
-    && ch < HANGUL_T_BASE + HANGUL_T_COUNT { starter + (ch - HANGUL_T_BASE) } else {
+  if starter >= HANGUL[#lBase]
+    && starter < HANGUL[#lBase] + HANGUL[#lCount]
+    && ch >= HANGUL[#vBase]
+    && ch < HANGUL[#vBase] + HANGUL[#vCount] {
+    l_idx = starter - HANGUL[#lBase];
+    v_idx = ch - HANGUL[#vBase];
+    HANGUL[#sBase] + (l_idx * HANGUL[#vCount] + v_idx) * HANGUL[#tCount]
+  } else if starter >= HANGUL[#sBase]
+    && starter < HANGUL[#sBase] + HANGUL[#sCount]
+    && (starter - HANGUL[#sBase]) mod HANGUL[#tCount] == 0
+    && ch > HANGUL[#tBase]
+    && ch < HANGUL[#tBase] + HANGUL[#tCount] { starter + (ch - HANGUL[#tBase]) } else {
     lookup_canon_comp(comp_rows, starter, ch)
   }
 }
 
 /// Applies UAX #15 canonical composition in place, returning `(compacted_buf, new_len)`.
 local canonical_compose(tbl: NormTables, buf: [int]) -> ([int], int) {
-  if buf.len < MIN_COMPOSE_LEN { (buf, buf.len) } else {
+  if buf.len < NORM_SENTINEL[#minComposeLen] { (buf, buf.len) } else {
     first_cp = buf[0] else #outOfBounds -> 0;
     first_ccc = lookup_ccc(tbl.ccc, first_cp);
-    init_starter = if first_ccc == 0 then 0 else NO_STARTER;
+    init_starter = if first_ccc == 0 then 0 else NORM_SENTINEL[#noStarter];
     st = loop {
       initial .arr = buf;
       initial starter_idx = init_starter;

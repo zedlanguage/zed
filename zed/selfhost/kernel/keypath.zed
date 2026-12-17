@@ -124,13 +124,13 @@ key_step_show(va: ValArena, step: KeyStep, interner: StringInterner) -> Utf8Stri
   #rank(r) -> "@" ++ int_dec_str(r),
   #gen(t) -> "gen(" ++ int_dec_str(t) ++ ")",
   #wave(epoch, coords) -> {
-    body = loop i {
-      initial .out = "wave(" ++ int_dec_str(epoch);
+    parts = loop i {
+      initial .acc: [Utf8String] = ["wave(" ++ int_dec_str(epoch)];
       while i < coords.len;
       c = coords[i] else #outOfBounds -> 0;
-      out' = out ++ "," ++ int_dec_str(c);
-    }.out;
-    body ++ ")"
+      acc' = acc.push("," ++ int_dec_str(c));
+    }.acc;
+    parts.push(")").concat("")
   },
   #field(sym) -> "." ++ interner_resolve_or_empty(interner, sym),
   #siteRank(rank) -> "site(" ++ int_dec_str(rank) ++ ")",
@@ -381,14 +381,13 @@ keypath_derive_prng_seed(
 
 /// Formats [kp] in canonical diagnostic notation (`[]`, `[42, .x]`).
 keypath_show(va: ValArena, kp: KeyPath, interner: StringInterner) -> Utf8String {
-  inner = loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < kp.steps.len;
     step = kp.steps[i] else #outOfBounds -> #rank(0);
-    sep = if i > 0 then ", " else "";
-    out' = out ++ sep ++ key_step_show(va, step, interner);
-  }.out;
-  "[" ++ inner ++ "]"
+    acc' = acc.push(key_step_show(va, step, interner));
+  }.acc;
+  "[" ++ parts.concat(", ") ++ "]"
 }
 
 /// Content-addressed fact identity pairing a static node `Digest` with a dynamic [KeyPath].

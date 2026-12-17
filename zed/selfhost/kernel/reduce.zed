@@ -345,13 +345,13 @@ fold_f64_values(
 
 /// Folds `Value::Str` [values] linearly with [#concat].
 fold_concat_strings(va: ValArena, values: [ValId]) -> ValRes {
-  joined = loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < values.len;
     v = values[i] else #outOfBounds -> ValId(raw: 0);
-    out' = match val_get(va, v) { #str(s) -> out ++ s, _ -> out };
-  }.out;
-  (va1, sv) = val_str(va, joined);
+    acc' = match val_get(va, v) { #str(s) -> acc.push(s), _ -> acc };
+  }.acc;
+  (va1, sv) = val_str(va, parts.concat(""));
   #ok(va1, sv)
 }
 

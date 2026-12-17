@@ -15,63 +15,25 @@ import rt.word_atoms.{
 /// 4-byte wire magic prefix `"ZRPC"` (`[90, 82, 80, 67]`).
 ///
 /// ## Returns
-/// Wire protocol version (`2`).
-local RPC_VERSION = 2;
+/// RPC split wire protocol framing sizes, limits, and message kinds.
+local RPC_WIRE = {
+  #version -> 2,
+  #headerBytes -> 52,
+  #checksumBytes -> 32,
+  #maxPayloadBytes -> 16777216,
+  #kindResponse -> 2,
+  #kindError -> 3,
+  #bitsPerByte -> 8,
+  #byteMask -> 255,
+  #u16Bytes -> 2,
+  #u32Bytes -> 4,
+  #u64Bytes -> 8,
+  #maxRouteBytes -> 65535,
+  #domainBodyTag -> 9,
+};
 
-/// Fixed RPC frame header byte length (`52`).
-local RPC_HEADER_BYTES = 52;
-
-/// Trailing BLAKE3 checksum byte length (`32`).
-local RPC_CHECKSUM_BYTES = 32;
-
-/// Maximum RPC payload byte length (`16 MiB`).
-local RPC_MAX_PAYLOAD_BYTES = 16777216;
-
-/// RPC message kind: response (`2`).
-local RPC_KIND_RESPONSE = 2;
-
-/// RPC message kind: error (`3`).
-local RPC_KIND_ERROR = 3;
-
-/// Number of bits per byte (`8`) and low-byte mask (`0xFF`).
-local BITS_PER_BYTE = 8;
-
-/// Low-byte mask (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Wire integer widths: `u16` (`2`), `u32` (`4`), `u64` (`8`).
-local U16_BYTES = 2;
-
-/// Wire width of a 32-bit unsigned integer and 4-byte magic prefix (`4`).
-local U32_BYTES = 4;
-
-/// Wire width of a 64-bit unsigned integer (`8`).
-local U64_BYTES = 8;
-
-/// Maximum `u16` route-ID byte length (`65535`).
-local RPC_MAX_ROUTE_BYTES = 65535;
-
-/// Domain-framing body tag byte (`9`).
-local RPC_DOMAIN_BODY_TAG = 9;
-
-/// Header byte offsets: version (`4`), kind (`5`), route_len (`6`), payload_len (`8`), nonce (`12`), schema
-/// (`20`).
-local OFF_VERSION = 4;
-
-/// Header byte offset of the RPC kind field (`5`).
-local OFF_KIND = 5;
-
-/// Header byte offset of the big-endian `u16` route length (`6`).
-local OFF_ROUTE_LEN = 6;
-
-/// Header byte offset of the big-endian `u32` payload length (`8`).
-local OFF_PAYLOAD_LEN = 8;
-
-/// Header byte offset of the big-endian `u64` nonce (`12`).
-local OFF_NONCE = 12;
-
-/// Header byte offset of the 32-byte schema digest (`20`).
-local OFF_SCHEMA = 20;
+/// Byte offsets of fields inside the 52-byte RPC frame header.
+local RPC_OFF = { #version -> 4, #kind -> 5, #routeLen -> 6, #payloadLen -> 8, #nonce -> 12, #schema -> 20 };
 
 /// Byte array `[90, 82, 80, 67]`.
 rt_rpc_magic() -> [int] = [90, 82, 80, 67];
@@ -80,25 +42,25 @@ rt_rpc_magic() -> [int] = [90, 82, 80, 67];
 ///
 /// ## Returns
 /// Version byte `2`.
-rt_rpc_version() -> int = RPC_VERSION;
+rt_rpc_version() -> int = RPC_WIRE[#version];
 
 /// Fixed wire frame header byte length (`52` bytes).
 ///
 /// ## Returns
 /// Header size `52`.
-rt_rpc_header_bytes() -> int = RPC_HEADER_BYTES;
+rt_rpc_header_bytes() -> int = RPC_WIRE[#headerBytes];
 
 /// Trailing BLAKE3-256 frame integrity checksum length (`32` bytes).
 ///
 /// ## Returns
 /// Checksum size `32`.
-rt_rpc_checksum_bytes() -> int = RPC_CHECKSUM_BYTES;
+rt_rpc_checksum_bytes() -> int = RPC_WIRE[#checksumBytes];
 
 /// Global hard upper bound on RPC wire payload bytes (`16 MiB`).
 ///
 /// ## Returns
 /// `16777216`.
-rt_rpc_max_payload_bytes() -> int = RPC_MAX_PAYLOAD_BYTES;
+rt_rpc_max_payload_bytes() -> int = RPC_WIRE[#maxPayloadBytes];
 
 /// Request frame discriminant tag (`1`).
 ///
@@ -110,13 +72,13 @@ rt_rpc_kind_request() -> int = 1;
 ///
 /// ## Returns
 /// Discriminant `2`.
-rt_rpc_kind_response() -> int = RPC_KIND_RESPONSE;
+rt_rpc_kind_response() -> int = RPC_WIRE[#kindResponse];
 
 /// Error frame discriminant tag (`3`).
 ///
 /// ## Returns
 /// Discriminant `3`.
-rt_rpc_kind_error() -> int = RPC_KIND_ERROR;
+rt_rpc_kind_error() -> int = RPC_WIRE[#kindError];
 
 /// Decoded `ZRPC` v2 wire frame matching `RtRpcFrame`.
 ///
@@ -168,8 +130,8 @@ local push_be_bytes(buf: [int], val: int, n: int) -> [int] = loop i {
   initial .out = buf;
   while i < n;
   d = n - 1 - i;
-  shift = if d >= 0 then d * BITS_PER_BYTE else 0;
-  out' = out.push(bitAnd(shr(val, shift), BYTE_MASK));
+  shift = if d >= 0 then d * RPC_WIRE[#bitsPerByte] else 0;
+  out' = out.push(bitAnd(shr(val, shift), RPC_WIRE[#byteMask]));
 }.out;
 
 /// Appends every byte in [src] onto [dst] in `O(src.len)` without `.concat()`.
@@ -199,7 +161,7 @@ local read_be_uint(buf: [int], off: int, n: int) -> int = loop i {
   initial .acc = 0;
   while i < n;
   b = buf[off + i] else #outOfBounds -> 0;
-  acc' = bitOr(shl(acc, BITS_PER_BYTE), bitAnd(b, BYTE_MASK));
+  acc' = bitOr(shl(acc, RPC_WIRE[#bitsPerByte]), bitAnd(b, RPC_WIRE[#byteMask]));
 }.acc;
 
 /// Compares two byte slices [a] and [b] for exact equality.
@@ -247,9 +209,9 @@ local slice_bytes(buf: [int], start: int, end: int) -> [int] = loop i {
 /// 32-byte BLAKE3-256 checksum.
 rt_rpc_frame_checksum(body: [int]) -> [int] {
   dom = str_to_utf8_bytes("zed.driver.rpc_wire_frame.v1");
-  b0 = push_le_bytes([0], dom.len, U64_BYTES);
+  b0 = push_le_bytes([0], dom.len, RPC_WIRE[#u64Bytes]);
   b1 = append_bytes(b0, dom);
-  b2 = push_le_bytes(b1.push(RPC_DOMAIN_BODY_TAG), body.len, U64_BYTES);
+  b2 = push_le_bytes(b1.push(RPC_WIRE[#domainBodyTag]), body.len, RPC_WIRE[#u64Bytes]);
   b3 = append_bytes(b2, body);
   blake3_hash(b3)
 }
@@ -277,14 +239,14 @@ local is_valid_rpc_kind(kind: int) -> bool = kind is int[1..=3];
 rt_encode_rpc_frame(kind: int, nonce: int, schema_digest: [int], route_id: [int], payload: [int]) -> [int]
   | RtRpcError {
   if !is_valid_rpc_kind(kind)
-    || schema_digest.len != RPC_CHECKSUM_BYTES
+    || schema_digest.len != RPC_WIRE[#checksumBytes]
     || route_id.len == 0
-    || route_id.len > RPC_MAX_ROUTE_BYTES
+    || route_id.len > RPC_WIRE[#maxRouteBytes]
     || payload.len > rt_rpc_max_payload_bytes() { #malformedFrame } else {
     b0 = rt_rpc_magic().push(rt_rpc_version()).push(kind);
-    b1 = push_be_bytes(b0, route_id.len, U16_BYTES);
-    b2 = push_be_bytes(b1, payload.len, U32_BYTES);
-    b3 = push_be_bytes(b2, mask_u64(nonce), U64_BYTES);
+    b1 = push_be_bytes(b0, route_id.len, RPC_WIRE[#u16Bytes]);
+    b2 = push_be_bytes(b1, payload.len, RPC_WIRE[#u32Bytes]);
+    b3 = push_be_bytes(b2, mask_u64(nonce), RPC_WIRE[#u64Bytes]);
     b4 = append_bytes(b3, schema_digest);
     b5 = append_bytes(b4, route_id);
     body = append_bytes(b5, payload);
@@ -303,12 +265,12 @@ rt_encode_rpc_frame(kind: int, nonce: int, schema_digest: [int], route_id: [int]
 /// Decoded [RtRpcFrame] or `#malformedFrame`.
 rt_decode_rpc_frame(bytes: [int], max_payload: int) -> RtRpcFrame | RtRpcError {
   min_len = rt_rpc_header_bytes() + rt_rpc_checksum_bytes();
-  magic_ok = bytes.len >= min_len && bytes_eq(slice_bytes(bytes, 0, U32_BYTES), rt_rpc_magic());
-  ver = bytes[OFF_VERSION] else #outOfBounds -> -1;
-  kind = bytes[OFF_KIND] else #outOfBounds -> -1;
+  magic_ok = bytes.len >= min_len && bytes_eq(slice_bytes(bytes, 0, RPC_WIRE[#u32Bytes]), rt_rpc_magic());
+  ver = bytes[RPC_OFF[#version]] else #outOfBounds -> -1;
+  kind = bytes[RPC_OFF[#kind]] else #outOfBounds -> -1;
   if !magic_ok || ver != rt_rpc_version() || !is_valid_rpc_kind(kind) { #malformedFrame } else {
-    route_len = read_be_uint(bytes, OFF_ROUTE_LEN, U16_BYTES);
-    payload_len = read_be_uint(bytes, OFF_PAYLOAD_LEN, U32_BYTES);
+    route_len = read_be_uint(bytes, RPC_OFF[#routeLen], RPC_WIRE[#u16Bytes]);
+    payload_len = read_be_uint(bytes, RPC_OFF[#payloadLen], RPC_WIRE[#u32Bytes]);
     cap = if max_payload < rt_rpc_max_payload_bytes() then max_payload else rt_rpc_max_payload_bytes();
     route_end = rt_rpc_header_bytes() + route_len;
     body_end = route_end + payload_len;
@@ -319,9 +281,9 @@ rt_decode_rpc_frame(bytes: [int], max_payload: int) -> RtRpcFrame | RtRpcError {
       if !bytes_eq(stored, rt_rpc_frame_checksum(body)) { #malformedFrame } else {
         RtRpcFrame(
           kind:,
-          nonce: read_be_uint(bytes, OFF_NONCE, U64_BYTES),
-          schema_digest: slice_bytes(bytes, OFF_SCHEMA, RPC_HEADER_BYTES),
-          route_id: slice_bytes(bytes, RPC_HEADER_BYTES, route_end),
+          nonce: read_be_uint(bytes, RPC_OFF[#nonce], RPC_WIRE[#u64Bytes]),
+          schema_digest: slice_bytes(bytes, RPC_OFF[#schema], RPC_WIRE[#headerBytes]),
+          route_id: slice_bytes(bytes, RPC_WIRE[#headerBytes], route_end),
           payload: slice_bytes(bytes, route_end, body_end),
         )
       }

@@ -110,10 +110,9 @@ local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], pri
   it = if interner.has then interner.it else interner_new();
   st = loop {
     initial idx = 0;
-    initial .out = "[";
+    initial .parts: [Utf8String] = [];
     initial .ok = true;
     while ok && idx < pairs.len;
-    sep = if idx > 0 then ", " else "";
     kv = pairs[idx] else #outOfBounds -> ValId(raw: 0);
     arg = pairs[idx + 1] else #outOfBounds -> ValId(raw: 0);
     match val_get(va, kv) {
@@ -127,7 +126,7 @@ local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], pri
           == STEP_SEQ_KEY { "seq(" ++ int_dec_str(val_i64_or_zero(va, arg)) ++ ")" } else {
           format_value_diag(va, arg, it)
         };
-        out' = out ++ sep ++ piece;
+        parts' = parts.push(piece);
         idx' = idx + KP_PAIR_STRIDE;
       },
       _ -> {
@@ -135,7 +134,7 @@ local format_step_pairs(va: ValArena, interner: OptInterner, pairs: [ValId], pri
       },
     };
   };
-  if st.ok then #ok(text: st.out ++ "]") else #err(err: #typeMismatch(prim))
+  if st.ok then #ok(text: "[" ++ st.parts.concat(", ") ++ "]") else #err(err: #typeMismatch(prim))
 }
 
 /// Materializes slice `args[skip..]` via `materialize_value`.
@@ -284,14 +283,13 @@ local eval_keypath_shard(s: EvalSession, h: EvalHooks, args: [ValId]) -> EvalBre
 
 /// Formats a vector of path keys `[k0, k1, ...]` into `"[k0, k1, ...]"`.
 local format_val_path(va: ValArena, keys: [ValId], it: StringInterner) -> Utf8String {
-  body = loop i {
-    initial .out = "[";
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < keys.len;
-    sep = if i > 0 then ", " else "";
     k = keys[i] else #outOfBounds -> ValId(raw: 0);
-    out' = out ++ sep ++ format_value_diag(va, k, it);
-  }.out;
-  body ++ "]"
+    acc' = acc.push(format_value_diag(va, k, it));
+  }.acc;
+  "[" ++ parts.concat(", ") ++ "]"
 }
 
 /// Work frame for iterative nested family keypath enumeration.

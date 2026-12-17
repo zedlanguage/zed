@@ -62,7 +62,7 @@ lower_bytes_ctor(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | C
   }
 };
 
-/// Lowers persistent `[T]` array `slice`, `concat`, stream-stub, and HOF methods.
+/// Lowers persistent `[T]` array `slice`, `concat`, stream-view, and HOF methods.
 lower_arr_slice_or_ext(fn_cnt: int, em: Emit, ptr: int, ety: S1Type, method: Utf8String, avs: [LowerVal]) -> (
   Emit,
   LowerVal,

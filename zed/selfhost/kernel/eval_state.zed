@@ -112,7 +112,7 @@ struct EvalSession {
   port_sync: (ValArena, MemoryPorts, SymId, int, [ValId], [ValId], BuiltinAtoms) -> PortsValRes,
 }
 
-/// Default placeholder codec evaluator returning `#typeMismatch(#codecApply)`.
+/// Default fail-closed unregistered codec hook returning `#typeMismatch(#codecApply)`.
 local default_codec_eval(
   _va: ValArena,
   _op: int,
@@ -121,7 +121,7 @@ local default_codec_eval(
   _atoms: BuiltinAtoms,
 ) -> ValRes = #err(#typeMismatch(#codecApply));
 
-/// Default placeholder DBSP evaluator returning `#typeMismatch(#dbspApply)`.
+/// Default fail-closed unregistered DBSP hook returning `#typeMismatch(#dbspApply)`.
 local default_dbsp_eval(
   _va: ValArena,
   _op: int,
@@ -131,7 +131,7 @@ local default_dbsp_eval(
   _atoms: BuiltinAtoms,
 ) -> ValRes = #err(#typeMismatch(#dbspApply));
 
-/// Default placeholder grammar evaluator returning `#typeMismatch(#grammarParse)`.
+/// Default fail-closed unregistered grammar hook returning `#typeMismatch(#grammarParse)`.
 local default_grammar_eval(
   _va: ValArena,
   _op: int,
@@ -141,7 +141,7 @@ local default_grammar_eval(
   _atoms: BuiltinAtoms,
 ) -> ValRes = #err(#typeMismatch(#grammarParse));
 
-/// Default placeholder store evaluator returning `#typeMismatch(#storeOp)`.
+/// Default fail-closed unregistered store hook returning `#typeMismatch(#storeOp)`.
 local default_store_eval(
   _va: ValArena,
   _st: Map(Utf8String, ValId),
@@ -152,7 +152,7 @@ local default_store_eval(
   _it: OptInterner,
 ) -> StoreEvalRes = #err(#typeMismatch(#storeOp));
 
-/// Default placeholder synchronous port evaluator forwarding to `ports_sync`.
+/// Default synchronous port evaluator forwarding to `ports_sync`.
 local default_port_sync(
   va: ValArena,
   ports: MemoryPorts,

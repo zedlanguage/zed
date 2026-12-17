@@ -19,90 +19,51 @@ import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 /// - [idx]: 6-bit value (`0..=63`).
 ///
 /// ## Returns
-/// Number of uppercase letters in the Base64 alphabet (`'A'..='Z'`).
-local B64_UPPER_END = 26;
+/// RFC-4648 Base64 alphabet index thresholds and quantum group sizes.
+local B64_IDX = {
+  #upperEnd -> 26,
+  #lowerEnd -> 52,
+  #plus -> 62,
+  #slash -> 63,
+  #rawGroup -> 3,
+  #encGroup -> 4,
+};
 
-/// Index after lowercase letters in the Base64 alphabet (`'A'..='Z'`, `'a'..='z'`).
-local B64_LOWER_END = 52;
+/// ASCII byte codes used by RFC-4648 Base64 encoding and decoding.
+local B64_ASCII = {
+  #upperA -> 65,
+  #upperZ -> 90,
+  #lowerA -> 97,
+  #lowerZ -> 122,
+  #digit0 -> 48,
+  #digit9 -> 57,
+  #plus -> 43,
+  #slash -> 47,
+  #eq -> 61,
+};
 
-/// Index of `'+'` in the Base64 alphabet (`'0'..='9'` end at 61).
-local B64_PLUS_IDX = 62;
-
-/// Index of `'/'` in the Base64 alphabet.
-local B64_SLASH_IDX = 63;
-
-/// ASCII code of `'A'` and `'Z'`.
-local ASCII_UPPER_A = 65;
-
-/// ASCII code of `'Z'`.
-local ASCII_UPPER_Z = 90;
-
-/// ASCII code of `'a'`.
-local ASCII_LOWER_A = 97;
-
-/// ASCII code of `'z'`.
-local ASCII_LOWER_Z = 122;
-
-/// ASCII code of `'0'`.
-local ASCII_DIGIT_0 = 48;
-
-/// ASCII code of `'9'`.
-local ASCII_DIGIT_9 = 57;
-
-/// ASCII code of `'+'`.
-local ASCII_PLUS = 43;
-
-/// ASCII code of `'/'`.
-local ASCII_SLASH = 47;
-
-/// ASCII code of Base64 padding `'='`.
-local ASCII_EQ = 61;
-
-/// Number of raw input bytes per Base64 quantum.
-local B64_RAW_GROUP = 3;
-
-/// Number of encoded ASCII characters per Base64 quantum.
-local B64_ENC_GROUP = 4;
-
-/// Low-byte mask (`0xFF`).
-local BYTE_MASK = 255;
-
-/// 6-bit Base64 sextet mask (`0x3F`).
-local B64_SEXTET_MASK = 63;
-
-/// Low 4-bit mask (`0x0F`).
-local NIBBLE_MASK = 15;
-
-/// Low 2-bit mask (`0x03`).
-local TWO_BIT_MASK = 3;
-
-/// Bit shifts for Base64 24-bit quantum packing and unpacking.
-local SHIFT_18 = 18;
-
-/// Bit shift of the high byte in a 24-bit Base64 quantum (`16`).
-local SHIFT_16 = 16;
-
-/// Bit shift of the second sextet (`12`).
-local SHIFT_12 = 12;
-
-/// Bit shift of the middle byte in a 24-bit Base64 quantum (`8`).
-local SHIFT_8 = 8;
-
-/// Bit shift of the third sextet (`6`).
-local SHIFT_6 = 6;
-
-/// Bit shift of one nibble (`4`).
-local SHIFT_4 = 4;
+/// Bit masks and shifts for Base64 24-bit quantum packing and unpacking.
+local B64_BITS = {
+  #byteMask -> 255,
+  #sextetMask -> 63,
+  #nibbleMask -> 15,
+  #twoBitMask -> 3,
+  #s18 -> 18,
+  #s16 -> 16,
+  #s12 -> 12,
+  #s8 -> 8,
+  #s6 -> 6,
+  #s4 -> 4,
+};
 
 /// Bit shift of two bits (`2`).
 local SHIFT_2 = 2;
 
 /// RFC-4648 base64 ASCII byte.
-local b64_char(idx: int) -> int = if idx < B64_UPPER_END { ASCII_UPPER_A + idx } else if idx < B64_LOWER_END {
-  ASCII_LOWER_A + (idx - B64_UPPER_END)
-} else if idx < B64_PLUS_IDX { ASCII_DIGIT_0 + (idx - B64_LOWER_END) } else if idx == B64_PLUS_IDX {
-  ASCII_PLUS
-} else { ASCII_SLASH };
+local b64_char(idx: int) -> int = if idx < B64_IDX[#upperEnd] { B64_ASCII[#upperA] + idx } else if idx
+  < B64_IDX[#lowerEnd] { B64_ASCII[#lowerA] + (idx - B64_IDX[#upperEnd]) } else if idx < B64_IDX[#plus] {
+  B64_ASCII[#digit0] + (idx - B64_IDX[#lowerEnd])
+} else if idx == B64_IDX[#plus] { B64_ASCII[#plus] } else { B64_ASCII[#slash] };
 
 /// Decodes one RFC-4648 base64 alphabet ASCII byte into `0..=63`, or `-1` if invalid.
 ///
@@ -111,12 +72,15 @@ local b64_char(idx: int) -> int = if idx < B64_UPPER_END { ASCII_UPPER_A + idx }
 ///
 /// ## Returns
 /// Sextet `0..=63`, or `-1`.
-local b64_val(b: int) -> int = if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z { b - ASCII_UPPER_A } else if b
-  >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_Z { b - ASCII_LOWER_A + B64_UPPER_END } else if b >= ASCII_DIGIT_0
-  && b <= ASCII_DIGIT_9 { b - ASCII_DIGIT_0 + B64_LOWER_END } else if b == ASCII_PLUS {
-  B64_PLUS_IDX
-} else if b == ASCII_SLASH { B64_SLASH_IDX } else { -1 };
+local b64_val(b: int) -> int = if b >= B64_ASCII[#upperA] && b <= B64_ASCII[#upperZ] {
+  b - B64_ASCII[#upperA]
+} else if b >= B64_ASCII[#lowerA] && b <= B64_ASCII[#lowerZ] {
+  b - B64_ASCII[#lowerA] + B64_IDX[#upperEnd]
+} else if b >= B64_ASCII[#digit0] && b <= B64_ASCII[#digit9] {
+  b - B64_ASCII[#digit0] + B64_IDX[#lowerEnd]
+} else if b == B64_ASCII[#plus] { B64_IDX[#plus] } else if b == B64_ASCII[#slash] { B64_IDX[#slash] } else {
+  -1
+};
 
 /// Encodes raw bytes [input] into canonical padded RFC-4648 base64 appended to [out].
 ///
@@ -128,36 +92,36 @@ local b64_val(b: int) -> int = if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z { b -
 /// Pair `(updated_out, base64_bytes_written)`.
 encode_base64(input: [int], out: [int]) -> ([int], int) {
   n = input.len;
-  full = n div B64_RAW_GROUP;
+  full = n div B64_IDX[#rawGroup];
   o1 = loop i {
     initial .acc = out;
     while i < full;
-    b0 = bitAnd(input[i * B64_RAW_GROUP] else #outOfBounds -> 0, BYTE_MASK);
-    b1 = bitAnd(input[i * B64_RAW_GROUP + 1] else #outOfBounds -> 0, BYTE_MASK);
-    b2 = bitAnd(input[i * B64_RAW_GROUP + SHIFT_2] else #outOfBounds -> 0, BYTE_MASK);
-    t = bitOr(shl(b0, SHIFT_16), bitOr(shl(b1, SHIFT_8), b2));
+    b0 = bitAnd(input[i * B64_IDX[#rawGroup]] else #outOfBounds -> 0, B64_BITS[#byteMask]);
+    b1 = bitAnd(input[i * B64_IDX[#rawGroup] + 1] else #outOfBounds -> 0, B64_BITS[#byteMask]);
+    b2 = bitAnd(input[i * B64_IDX[#rawGroup] + SHIFT_2] else #outOfBounds -> 0, B64_BITS[#byteMask]);
+    t = bitOr(shl(b0, B64_BITS[#s16]), bitOr(shl(b1, B64_BITS[#s8]), b2));
     acc' = acc
-      .push(b64_char(bitAnd(shr(t, SHIFT_18), B64_SEXTET_MASK)))
-      .push(b64_char(bitAnd(shr(t, SHIFT_12), B64_SEXTET_MASK)))
-      .push(b64_char(bitAnd(shr(t, SHIFT_6), B64_SEXTET_MASK)))
-      .push(b64_char(bitAnd(t, B64_SEXTET_MASK)));
+      .push(b64_char(bitAnd(shr(t, B64_BITS[#s18]), B64_BITS[#sextetMask])))
+      .push(b64_char(bitAnd(shr(t, B64_BITS[#s12]), B64_BITS[#sextetMask])))
+      .push(b64_char(bitAnd(shr(t, B64_BITS[#s6]), B64_BITS[#sextetMask])))
+      .push(b64_char(bitAnd(t, B64_BITS[#sextetMask])));
   }.acc;
-  rem = n - full * B64_RAW_GROUP;
+  rem = n - full * B64_IDX[#rawGroup];
   o2 = if rem == 1 {
-    b0 = bitAnd(input[full * B64_RAW_GROUP] else #outOfBounds -> 0, BYTE_MASK);
+    b0 = bitAnd(input[full * B64_IDX[#rawGroup]] else #outOfBounds -> 0, B64_BITS[#byteMask]);
     o1
       .push(b64_char(shr(b0, SHIFT_2)))
-      .push(b64_char(shl(bitAnd(b0, TWO_BIT_MASK), SHIFT_4)))
-      .push(ASCII_EQ)
-      .push(ASCII_EQ)
+      .push(b64_char(shl(bitAnd(b0, B64_BITS[#twoBitMask]), B64_BITS[#s4])))
+      .push(B64_ASCII[#eq])
+      .push(B64_ASCII[#eq])
   } else if rem == SHIFT_2 {
-    b0 = bitAnd(input[full * B64_RAW_GROUP] else #outOfBounds -> 0, BYTE_MASK);
-    b1 = bitAnd(input[full * B64_RAW_GROUP + 1] else #outOfBounds -> 0, BYTE_MASK);
+    b0 = bitAnd(input[full * B64_IDX[#rawGroup]] else #outOfBounds -> 0, B64_BITS[#byteMask]);
+    b1 = bitAnd(input[full * B64_IDX[#rawGroup] + 1] else #outOfBounds -> 0, B64_BITS[#byteMask]);
     o1
       .push(b64_char(shr(b0, SHIFT_2)))
-      .push(b64_char(bitOr(shl(bitAnd(b0, TWO_BIT_MASK), SHIFT_4), shr(b1, SHIFT_4))))
-      .push(b64_char(shl(bitAnd(b1, NIBBLE_MASK), SHIFT_2)))
-      .push(ASCII_EQ)
+      .push(b64_char(bitOr(shl(bitAnd(b0, B64_BITS[#twoBitMask]), B64_BITS[#s4]), shr(b1, B64_BITS[#s4]))))
+      .push(b64_char(shl(bitAnd(b1, B64_BITS[#nibbleMask]), SHIFT_2)))
+      .push(B64_ASCII[#eq])
   } else { o1 };
   (o2, o2.len - out.len)
 }
@@ -191,7 +155,7 @@ base64_decoder_new(base_offset: int) -> Base64Decoder = Base64Decoder(
 base64_decoder_finish(d: Base64Decoder) -> (Base64Decoder, #ok | BinCodecError) = if d.failed {
   (d, bin_err_bad_encoding(d.consumed, "base64", "decoder latched after prior error"))
 } else if d.quad.len > 0 {
-  (d with { failed = true }, bin_err_truncated(d.quad_start, "base64", B64_ENC_GROUP, d.quad.len))
+  (d with { failed = true }, bin_err_truncated(d.quad_start, "base64", B64_IDX[#encGroup], d.quad.len))
 } else { (d, #ok) };
 
 /// Decodes one complete quantum starting at `q[off..<off + 4]` in Rust validation order without slicing.
@@ -199,29 +163,35 @@ local decode_quad_at(q: [int], off: int, at: int, out: [int]) -> ([int], bool) |
   a = b64_val(q[off] else #outOfBounds -> 0);
   b = b64_val(q[off + 1] else #outOfBounds -> 0);
   c2 = q[off + SHIFT_2] else #outOfBounds -> 0;
-  c3 = q[off + B64_RAW_GROUP] else #outOfBounds -> 0;
+  c3 = q[off + B64_IDX[#rawGroup]] else #outOfBounds -> 0;
   c = b64_val(c2);
   e = b64_val(c3);
-  first = bitOr(shl(a, SHIFT_2), shr(b, SHIFT_4));
-  second = bitOr(shl(bitAnd(b, NIBBLE_MASK), SHIFT_4), shr(c, SHIFT_2));
+  first = bitOr(shl(a, SHIFT_2), shr(b, B64_BITS[#s4]));
+  second = bitOr(shl(bitAnd(b, B64_BITS[#nibbleMask]), B64_BITS[#s4]), shr(c, SHIFT_2));
   if a < 0 || b < 0 {
     pos = if a < 0 then at else saturating_add_u64(at, 1);
     bin_err_bad_encoding(pos, "base64", "invalid base64 alphabet byte")
-  } else if c2 == ASCII_EQ {
-    if c3 != ASCII_EQ {
-      bin_err_bad_encoding(saturating_add_u64(at, B64_RAW_GROUP), "base64", "invalid base64 padding sequence")
-    } else if bitAnd(b, NIBBLE_MASK) != 0 {
+  } else if c2 == B64_ASCII[#eq] {
+    if c3 != B64_ASCII[#eq] {
+      bin_err_bad_encoding(
+        saturating_add_u64(at, B64_IDX[#rawGroup]),
+        "base64",
+        "invalid base64 padding sequence",
+      )
+    } else if bitAnd(b, B64_BITS[#nibbleMask]) != 0 {
       bin_err_bad_encoding(saturating_add_u64(at, 1), "base64", "non-canonical base64 trailing bits")
     } else { (out.push(first), true) }
   } else if c < 0 {
     bin_err_bad_encoding(saturating_add_u64(at, SHIFT_2), "base64", "invalid base64 alphabet byte")
-  } else if c3 == ASCII_EQ {
-    if bitAnd(c, TWO_BIT_MASK) != 0 {
+  } else if c3 == B64_ASCII[#eq] {
+    if bitAnd(c, B64_BITS[#twoBitMask]) != 0 {
       bin_err_bad_encoding(saturating_add_u64(at, SHIFT_2), "base64", "non-canonical base64 trailing bits")
     } else { (out.push(first).push(second), true) }
   } else if e < 0 {
-    bin_err_bad_encoding(saturating_add_u64(at, B64_RAW_GROUP), "base64", "invalid base64 alphabet byte")
-  } else { (out.push(first).push(second).push(bitOr(shl(bitAnd(c, TWO_BIT_MASK), SHIFT_6), e)), false) }
+    bin_err_bad_encoding(saturating_add_u64(at, B64_IDX[#rawGroup]), "base64", "invalid base64 alphabet byte")
+  } else {
+    (out.push(first).push(second).push(bitOr(shl(bitAnd(c, B64_BITS[#twoBitMask]), B64_BITS[#s6]), e)), false)
+  }
 }
 
 /// Returns `true` iff [status] is `#written(_)`.
@@ -243,7 +213,7 @@ base64_decoder_push_chunk(d: Base64Decoder, chunk: [int], has_heap: bool, heap: 
   if d.failed {
     (d, out, bin_err_bad_encoding(d.consumed, "base64", "decoder latched after prior error"))
   } else {
-    need = (d.quad.len + chunk.len) div B64_ENC_GROUP * B64_RAW_GROUP;
+    need = (d.quad.len + chunk.len) div B64_IDX[#encGroup] * B64_IDX[#rawGroup];
     match check_and_reserve(has_heap, heap, out.len, need, d.consumed, "base64") {
       true -> match d {
         Base64Decoder(quad: q0, quad_start: qs0, consumed: c0, saw_padding: sp0, failed: f0) -> {
@@ -265,7 +235,7 @@ base64_decoder_push_chunk(d: Base64Decoder, chunk: [int], has_heap: bool, heap: 
             } else {
               start = if quad.len == 0 then at else quad_start;
               q = quad.push(byte);
-              if q.len == B64_ENC_GROUP {
+              if q.len == B64_IDX[#encGroup] {
                 match decode_quad_at(q, 0, start, bytes) {
                   (buf, padded) -> {
                     bytes' = buf;
@@ -311,9 +281,9 @@ base64_decoder_push_chunk(d: Base64Decoder, chunk: [int], has_heap: bool, heap: 
 /// Decodes a complete buffer atomically, checking its encoded length before inspecting digits.
 decode_base64(input: [int], base: int, has_heap: bool, heap: RtHeap, out: [int]) -> ([int], int)
   | BinCodecError {
-  tail = input.len mod B64_ENC_GROUP;
+  tail = input.len mod B64_IDX[#encGroup];
   if tail != 0 {
-    bin_err_truncated(saturating_add_u64(base, input.len - tail), "base64", B64_ENC_GROUP, tail)
+    bin_err_truncated(saturating_add_u64(base, input.len - tail), "base64", B64_IDX[#encGroup], tail)
   } else {
     (_, buf, status) = base64_decoder_push_chunk(base64_decoder_new(base), input, has_heap, heap, out);
     match status { #ok -> (buf, buf.len - out.len), error -> error }
@@ -322,17 +292,17 @@ decode_base64(input: [int], base: int, has_heap: bool, heap: RtHeap, out: [int])
 
 /// Decodes into the supplied destination, preserving completed writes on the first error.
 decode_base64_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | BinCodecError) {
-  tail = input.len mod B64_ENC_GROUP;
+  tail = input.len mod B64_IDX[#encGroup];
   if tail != 0 {
-    (dst, bin_err_truncated(saturating_add_u64(base, input.len - tail), "base64", B64_ENC_GROUP, tail))
+    (dst, bin_err_truncated(saturating_add_u64(base, input.len - tail), "base64", B64_IDX[#encGroup], tail))
   } else {
     st = loop i {
       initial .out = dst;
       initial .written = 0;
       initial .padded = false;
       initial .status: #written(int) | BinCodecError = #written(0);
-      while i < input.len div B64_ENC_GROUP && is_b64_written(status);
-      pos = i * B64_ENC_GROUP;
+      while i < input.len div B64_IDX[#encGroup] && is_b64_written(status);
+      pos = i * B64_IDX[#encGroup];
       at = saturating_add_u64(base, pos);
       if padded {
         status' = bin_err_bad_encoding(at, "base64", "trailing data after base64 padding");

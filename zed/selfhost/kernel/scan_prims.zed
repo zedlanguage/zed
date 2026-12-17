@@ -61,53 +61,28 @@ SCAN_FLAG_HAS_INIT = 16;
 /// Bitmask flag allowing failure atoms to flow into the scan accumulator without short-circuiting.
 SCAN_FLAG_ALLOW_ATOM_ACC = 1024;
 
-/// Fast-op selector: user closure (`0`).
-FAST_OP_CLOSURE = 0;
-
 /// Fast-op selector: integer addition (`1`).
 FAST_OP_INT_ADD = 1;
 
-/// Fast-op selector: integer multiplication (`2`).
-FAST_OP_INT_MUL = 2;
-
-/// Fast-op selector: integer minimum (`3`).
-FAST_OP_INT_MIN = 3;
-
-/// Fast-op selector: integer maximum (`4`).
-FAST_OP_INT_MAX = 4;
-
-/// Fast-op selector: integer bitwise AND (`5`).
-FAST_OP_INT_BIT_AND = 5;
-
-/// Fast-op selector: integer bitwise OR (`6`).
-FAST_OP_INT_BIT_OR = 6;
-
-/// Fast-op selector: integer bitwise XOR (`7`).
-FAST_OP_INT_BIT_XOR = 7;
-
-/// Fast-op selector: boolean AND (`8`).
-FAST_OP_BOOL_AND = 8;
-
-/// Fast-op selector: boolean OR (`9`).
-FAST_OP_BOOL_OR = 9;
-
-/// Fast-op selector: boolean XOR (`10`).
-FAST_OP_BOOL_XOR = 10;
-
-/// Fast-op selector: IEEE float addition (`11`).
-FAST_OP_F64_ADD = 11;
-
-/// Fast-op selector: IEEE float multiplication (`12`).
-FAST_OP_F64_MUL = 12;
-
-/// Fast-op selector: IEEE float minimum (`13`).
-FAST_OP_F64_MIN = 13;
-
-/// Fast-op selector: IEEE float maximum (`14`).
-FAST_OP_F64_MAX = 14;
-
-/// Fast-op selector: string concatenation (`15`).
-FAST_OP_STR_CONCAT = 15;
+/// Prefix-scan built-in fast-op selector codes (`0..=15`).
+local SCAN_FAST_OP = {
+  #closure -> 0,
+  #intAdd -> 1,
+  #intMul -> 2,
+  #intMin -> 3,
+  #intMax -> 4,
+  #intBitAnd -> 5,
+  #intBitOr -> 6,
+  #intBitXor -> 7,
+  #boolAnd -> 8,
+  #boolOr -> 9,
+  #boolXor -> 10,
+  #f64Add -> 11,
+  #f64Mul -> 12,
+  #f64Min -> 13,
+  #f64Max -> 14,
+  #strConcat -> 15,
+};
 
 /// Decoded prefix-scan configuration flags (`scan_prims.rs::ScanCfg`).
 ///
@@ -204,20 +179,23 @@ eval_scan_fast_op(
   lhs: ValId,
   rhs: ValId,
   atoms: BuiltinAtoms,
-) -> ValRes = if fast_op == FAST_OP_INT_ADD || fast_op == FAST_OP_F64_ADD {
+) -> ValRes = if fast_op == FAST_OP_INT_ADD || fast_op == SCAN_FAST_OP[#f64Add] {
   eval_prim_scalar(va, #add, [lhs, rhs], atoms)
-} else if fast_op == FAST_OP_INT_MUL || fast_op == FAST_OP_F64_MUL {
+} else if fast_op == SCAN_FAST_OP[#intMul] || fast_op == SCAN_FAST_OP[#f64Mul] {
   eval_prim_scalar(va, #mul, [lhs, rhs], atoms)
-} else if fast_op == FAST_OP_INT_MIN || fast_op == FAST_OP_F64_MIN {
+} else if fast_op == SCAN_FAST_OP[#intMin] || fast_op == SCAN_FAST_OP[#f64Min] {
   eval_prim_scalar(va, #min, [lhs, rhs], atoms)
-} else if fast_op == FAST_OP_INT_MAX || fast_op == FAST_OP_F64_MAX {
+} else if fast_op == SCAN_FAST_OP[#intMax] || fast_op == SCAN_FAST_OP[#f64Max] {
   eval_prim_scalar(va, #max, [lhs, rhs], atoms)
-} else if fast_op == FAST_OP_INT_BIT_AND { eval_prim_scalar(va, #bitAnd, [lhs, rhs], atoms) } else if fast_op
-  == FAST_OP_INT_BIT_OR { eval_prim_scalar(va, #bitOr, [lhs, rhs], atoms) } else if fast_op
-  == FAST_OP_INT_BIT_XOR { eval_prim_scalar(va, #bitXor, [lhs, rhs], atoms) } else if fast_op
-  == FAST_OP_BOOL_AND { eval_prim_scalar(va, #and, [lhs, rhs], atoms) } else if fast_op == FAST_OP_BOOL_OR {
-  eval_prim_scalar(va, #or, [lhs, rhs], atoms)
-} else if fast_op == FAST_OP_BOOL_XOR {
+} else if fast_op == SCAN_FAST_OP[#intBitAnd] {
+  eval_prim_scalar(va, #bitAnd, [lhs, rhs], atoms)
+} else if fast_op == SCAN_FAST_OP[#intBitOr] {
+  eval_prim_scalar(va, #bitOr, [lhs, rhs], atoms)
+} else if fast_op == SCAN_FAST_OP[#intBitXor] {
+  eval_prim_scalar(va, #bitXor, [lhs, rhs], atoms)
+} else if fast_op == SCAN_FAST_OP[#boolAnd] { eval_prim_scalar(va, #and, [lhs, rhs], atoms) } else if fast_op
+  == SCAN_FAST_OP[#boolOr] { eval_prim_scalar(va, #or, [lhs, rhs], atoms) } else if fast_op
+  == SCAN_FAST_OP[#boolXor] {
   match val_get(va, lhs) {
     #bool(a) -> match val_get(va, rhs) {
       #bool(b) -> {
@@ -228,7 +206,7 @@ eval_scan_fast_op(
     },
     _ -> #err(#typeMismatch(#prefixScan)),
   }
-} else if fast_op == FAST_OP_STR_CONCAT { eval_prim_scalar(va, #concat, [lhs, rhs], atoms) } else {
+} else if fast_op == SCAN_FAST_OP[#strConcat] { eval_prim_scalar(va, #concat, [lhs, rhs], atoms) } else {
   #err(#typeMismatch(#prefixScan))
 };
 
@@ -242,7 +220,7 @@ apply_scan_step(
   atoms: BuiltinAtoms,
   step_cb: (ValArena, ValId, ValId, ValId) -> ValRes,
 ) -> ValRes = if !cfg.allow_atom_acc && val_is_atom(va, lhs) { #ok(va, lhs) } else if !cfg.allow_atom_acc
-  && val_is_atom(va, rhs) { #ok(va, rhs) } else if cfg.fast_op == FAST_OP_CLOSURE {
+  && val_is_atom(va, rhs) { #ok(va, rhs) } else if cfg.fast_op == SCAN_FAST_OP[#closure] {
   step_cb(va, step_fn, lhs, rhs)
 } else { eval_scan_fast_op(va, cfg.fast_op, lhs, rhs, atoms) };
 

@@ -215,30 +215,30 @@ validate_numeric_tuple_carrier(va: ValArena, prim: Prim, items: [ValId]) -> Carr
   }.w;
   st = loop {
     initial .work = init_w;
-    initial .sig = "T(";
+    initial .parts: [Utf8String] = ["T("];
     initial .ok = true;
     while work.len > 0 && ok;
     (rest, task) = work.pop() else #empty -> (empty_w, #mark(""));
     match task {
       #mark(s) -> {
-        sig' = sig ++ s;
+        parts' = parts.push(s);
         work' = rest;
       },
       #item(v) -> match val_get(va, v) {
         #int(_) -> {
-          sig' = sig ++ "I,";
+          parts' = parts.push("I,");
           work' = rest;
         },
         #rat(_) -> {
-          sig' = sig ++ "R,";
+          parts' = parts.push("R,");
           work' = rest;
         },
         #f64(_) -> {
-          sig' = sig ++ "F,";
+          parts' = parts.push("F,");
           work' = rest;
         },
         #tuple(sub) -> {
-          sig' = sig ++ "T(";
+          parts' = parts.push("T(");
           work' = loop i {
             initial .w = rest.push(#mark("),"));
             while i < sub.len;
@@ -253,7 +253,7 @@ validate_numeric_tuple_carrier(va: ValArena, prim: Prim, items: [ValId]) -> Carr
       },
     };
   };
-  if st.ok then #ok(#numericTuple(st.sig)) else #err(#typeMismatch(prim))
+  if st.ok then #ok(#numericTuple(st.parts.concat(""))) else #err(#typeMismatch(prim))
 }
 
 /// Validates that a non-atom value [val] belongs to a legal carrier for [prim].

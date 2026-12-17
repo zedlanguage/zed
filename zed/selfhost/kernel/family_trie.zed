@@ -64,20 +64,20 @@ local push_enc_vals_rev(xs: [ValId], work: [KeyEncWork], close_tok: Utf8String) 
 /// - [va]: [ValArena].
 /// - [vid]: [ValId].
 /// - [rest]: Array of [KeyEncWork].
-/// - [out]: `Utf8String`.
+/// - [parts]: Array of `Utf8String` output fragments.
 ///
 /// ## Returns
-/// `( [KeyEncWork], Utf8String, )` result.
-local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String) -> (
+/// `( [KeyEncWork], [Utf8String], )` result.
+local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], parts: [Utf8String]) -> (
   [KeyEncWork],
-  Utf8String,
+  [Utf8String],
 ) = match val_get(va, vid) {
   #atom(name, payload) -> (
     push_enc_vals_rev(payload, rest, ")"),
-    out ++ "A" ++ int_dec_str(name.raw) ++ "(" ++ int_dec_str(payload.len) ++ ":",
+    parts.push("A" ++ int_dec_str(name.raw) ++ "(" ++ int_dec_str(payload.len) ++ ":"),
   ),
-  #tuple(xs) -> (push_enc_vals_rev(xs, rest, ")"), out ++ "T(" ++ int_dec_str(xs.len) ++ ":"),
-  #keyPath(xs) -> (push_enc_vals_rev(xs, rest, ")"), out ++ "K(" ++ int_dec_str(xs.len) ++ ":"),
+  #tuple(xs) -> (push_enc_vals_rev(xs, rest, ")"), parts.push("T(" ++ int_dec_str(xs.len) ++ ":")),
+  #keyPath(xs) -> (push_enc_vals_rev(xs, rest, ")"), parts.push("K(" ++ int_dec_str(xs.len) ++ ":")),
   #record(fs) -> {
     dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
     w = loop i {
@@ -87,7 +87,7 @@ local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8S
       e = fs[idx] else #outOfBounds -> dr;
       st' = st.push(#lit(";")).push(#val(e.val)).push(#lit(int_dec_str(e.key.raw) ++ "="));
     }.st;
-    (w, out ++ "R{" ++ int_dec_str(fs.len) ++ ":")
+    (w, parts.push("R{" ++ int_dec_str(fs.len) ++ ":"))
   },
   #family(es) -> {
     df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
@@ -98,14 +98,14 @@ local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8S
       e = es[idx] else #outOfBounds -> df;
       st' = st.push(#lit(";")).push(#val(e.val)).push(#lit("->")).push(#val(e.key));
     }.st;
-    (w, out ++ "M{" ++ int_dec_str(es.len) ++ ":")
+    (w, parts.push("M{" ++ int_dec_str(es.len) ++ ":"))
   },
   #closure(cl) -> {
     dr = RecordEntry(key: SymId(raw: 0), val: ValId(raw: 0));
     ps = loop i {
-      initial .acc = out ++ "C(" ++ int_dec_str(cl.body.raw) ++ "|";
+      initial .acc = parts.push("C(" ++ int_dec_str(cl.body.raw) ++ "|");
       while i < cl.params.len;
-      acc' = acc ++ int_dec_str((cl.params[i] else #outOfBounds -> SymId(raw: 0)).raw) ++ ",";
+      acc' = acc.push(int_dec_str((cl.params[i] else #outOfBounds -> SymId(raw: 0)).raw) ++ ",");
     }.acc;
     w = loop i {
       initial .st = rest.push(#lit(")"));
@@ -114,9 +114,9 @@ local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8S
       e = cl.captures[idx] else #outOfBounds -> dr;
       st' = st.push(#lit(";")).push(#val(e.val)).push(#lit(int_dec_str(e.key.raw) ++ "="));
     }.st;
-    (w, ps ++ "|")
+    (w, ps.push("|"))
   },
-  _ -> (rest, out ++ "?"),
+  _ -> (rest, parts.push("?")),
 };
 
 /// Encodes one [ValId] step for [val_cache_key_compound].
@@ -125,29 +125,29 @@ local step_enc_compound(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8S
 /// - [va]: [ValArena].
 /// - [vid]: [ValId].
 /// - [rest]: Array of [KeyEncWork].
-/// - [out]: `Utf8String`.
+/// - [parts]: Array of `Utf8String` output fragments.
 ///
 /// ## Returns
-/// `( [KeyEncWork], Utf8String, )` result.
-local step_enc_val(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String) -> (
+/// `( [KeyEncWork], [Utf8String], )` result.
+local step_enc_val(va: ValArena, vid: ValId, rest: [KeyEncWork], parts: [Utf8String]) -> (
   [KeyEncWork],
-  Utf8String,
+  [Utf8String],
 ) = match val_get(va, vid) {
-  #unit -> (rest, out ++ "U"),
-  #unboundKey -> (rest, out ++ "X"),
-  #bool(b) -> (rest, out ++ (if b then "B1" else "B0")),
-  #int(n) -> (rest, out ++ "I" ++ int_to_string(n)),
-  #rat(r) -> (rest, out ++ "Q" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r))),
-  #f64(f) -> (rest, out ++ "F" ++ int_dec_str(canon_f64_to_bits(f))),
-  #str(s) -> (rest, out ++ "S" ++ int_dec_str(s.byte_len) ++ ":" ++ s),
-  #lazy(fid) -> (rest, out ++ "L" ++ int_dec_str(fid.raw)),
+  #unit -> (rest, parts.push("U")),
+  #unboundKey -> (rest, parts.push("X")),
+  #bool(b) -> (rest, parts.push(if b then "B1" else "B0")),
+  #int(n) -> (rest, parts.push("I" ++ int_to_string(n))),
+  #rat(r) -> (rest, parts.push("Q" ++ int_to_string(rat_num(r)) ++ "/" ++ int_to_string(rat_den(r)))),
+  #f64(f) -> (rest, parts.push("F" ++ int_dec_str(canon_f64_to_bits(f)))),
+  #str(s) -> (rest, parts.push("S" ++ int_dec_str(s.byte_len) ++ ":" ++ s)),
+  #lazy(fid) -> (rest, parts.push("L" ++ int_dec_str(fid.raw))),
   #bytes(bs) -> {
-    s = loop i {
-      initial .acc = out ++ "Y" ++ int_dec_str(bs.len) ++ "[";
+    p = loop i {
+      initial .acc = parts.push("Y" ++ int_dec_str(bs.len) ++ "[");
       while i < bs.len;
-      acc' = acc ++ int_dec_str(bs[i] else #outOfBounds -> 0) ++ ",";
+      acc' = acc.push(int_dec_str(bs[i] else #outOfBounds -> 0) ++ ",");
     }.acc;
-    (rest, s ++ "]")
+    (rest, p.push("]"))
   },
   #range(r) -> {
     rs = match int_range_extensional_key(r) {
@@ -155,41 +155,42 @@ local step_enc_val(va: ValArena, vid: ValId, rest: [KeyEncWork], out: Utf8String
       #open(s) -> "RO" ++ int_to_string(s),
       #closed(s, l) -> "RC" ++ int_to_string(s) ++ ":" ++ int_to_string(l),
     };
-    (rest, out ++ rs)
+    (rest, parts.push(rs))
   },
   #intervalSet(ivs) -> {
     dc = ClosedI64(lo: 0, hi: 0);
-    s = loop i {
-      initial .acc = out ++ "V" ++ int_dec_str(ivs.len) ++ "[";
+    p = loop i {
+      initial .acc = parts.push("V" ++ int_dec_str(ivs.len) ++ "[");
       while i < ivs.len;
       iv = ivs[i] else #outOfBounds -> dc;
-      acc' = acc ++ int_dec_str(iv.lo) ++ ":" ++ int_dec_str(iv.hi) ++ ",";
+      acc' = acc.push(int_dec_str(iv.lo) ++ ":" ++ int_dec_str(iv.hi) ++ ",");
     }.acc;
-    (rest, s ++ "]")
+    (rest, p.push("]"))
   },
-  _ -> step_enc_compound(va, vid, rest, out),
+  _ -> step_enc_compound(va, vid, rest, parts),
 };
 
 /// Iteratively serializes any compound [ValId] into an exact injective string key.
 local val_cache_key_compound(va: ValArena, vid: ValId) -> Utf8String {
   empty_w: [KeyEncWork] = [];
-  loop {
+  parts = loop {
     initial .work: [KeyEncWork] = [#val(vid)];
-    initial .out = "";
+    initial .acc: [Utf8String] = [];
     while work.len > 0;
     (rest, item) = work.pop() else #empty -> (empty_w, #lit(""));
     match item {
       #lit(s) -> {
         work' = rest;
-        out' = out ++ s;
+        acc' = acc.push(s);
       },
       #val(v) -> {
-        (w1, o1) = step_enc_val(va, v, rest, out);
+        (w1, p1) = step_enc_val(va, v, rest, acc);
         work' = w1;
-        out' = o1;
+        acc' = p1;
       },
     };
-  }.out
+  }.acc;
+  parts.concat("")
 }
 
 /// Computes an exact injective structural cache key for [vid] matching `Value` `Eq`/`Hash` (`O(1)` fast path

@@ -10,83 +10,44 @@ import bytes_util.{align_pad, push_u64, push_zeros};
 
 import span.source_file.{utf8_byte_slice};
 
-/// ASCII double-quote byte (`'"'`).
-local ASCII_DQUOTE = 34;
+/// ASCII byte codes used by string escape decoding in `.rodata`.
+local RD_ASCII = {
+  #dquote -> 34,
+  #dollar -> 36,
+  #digit0 -> 48,
+  #digit9 -> 57,
+  #upperA -> 65,
+  #upperF -> 70,
+  #backslash -> 92,
+  #underscore -> 95,
+  #lowerA -> 97,
+  #lowerF -> 102,
+  #lowerN -> 110,
+  #lowerR -> 114,
+  #lowerT -> 116,
+  #lowerU -> 117,
+  #lowerX -> 120,
+  #lbrace -> 123,
+  #rbrace -> 125,
+};
 
-/// ASCII dollar-sign byte (`'$'`).
-local ASCII_DOLLAR = 36;
+/// Hexadecimal escape decoding offsets, escape length, and `.rodata` alignment.
+local RD_SPEC = { #hexUpperOff -> 55, #hexLowerOff -> 87, #hexEscLen -> 3, #alignBytes -> 8 };
 
-/// ASCII `'0'` byte.
-local ASCII_DIGIT_0 = 48;
-
-/// ASCII `'9'` byte.
-local ASCII_DIGIT_9 = 57;
-
-/// ASCII `'A'` byte.
-local ASCII_UPPER_A = 65;
-
-/// ASCII `'F'` byte.
-local ASCII_UPPER_F = 70;
-
-/// ASCII backslash byte (`'\\'`).
-local ASCII_BACKSLASH = 92;
-
-/// ASCII underscore byte (`'_'`).
-local ASCII_UNDERSCORE = 95;
-
-/// ASCII `'a'` byte.
-local ASCII_LOWER_A = 97;
-
-/// ASCII `'f'` byte.
-local ASCII_LOWER_F = 102;
-
-/// ASCII `'n'` escape byte.
-local ASCII_LOWER_N = 110;
-
-/// ASCII `'r'` escape byte.
-local ASCII_LOWER_R = 114;
-
-/// ASCII `'t'` escape byte.
-local ASCII_LOWER_T = 116;
-
-/// ASCII `'u'` escape byte.
-local ASCII_LOWER_U = 117;
-
-/// ASCII `'x'` escape byte.
-local ASCII_LOWER_X = 120;
-
-/// ASCII `'{'` byte.
-local ASCII_LBRACE = 123;
-
-/// ASCII `'}'` byte.
-local ASCII_RBRACE = 125;
-
-/// Offset converting ASCII `'A'..'F'` to hex value `10..15` (`65 - 10`).
-local HEX_UPPER_OFF = 55;
-
-/// Offset converting ASCII `'a'..'f'` to hex value `10..15` (`97 - 10`).
-local HEX_LOWER_OFF = 87;
-
-/// Hexadecimal radix (`16`).
+/// Hexadecimal radix (`16`, refinement-checked for `from_codepoint`).
 local HEX_RADIX = 16;
 
-/// Maximum single hexadecimal digit value (`15`).
+/// Maximum single hexadecimal digit value (`15`, refinement-checked for `from_codepoint`).
 local HEX_MAX_DIGIT = 15;
 
-/// Byte length of a `\xHH` escape body (`'x'` + 2 hex digits).
-local HEX_ESC_LEN = 3;
-
-/// Highest valid Unicode scalar value below the UTF-16 surrogate range (`U+D7FF`).
+/// Highest valid Unicode scalar value below the UTF-16 surrogate range (`U+D7FF`, refinement-checked).
 local UNICODE_PRE_SURROGATE_MAX = 55295;
 
-/// Lowest valid Unicode scalar value above the UTF-16 surrogate range (`U+E000`).
+/// Lowest valid Unicode scalar value above the UTF-16 surrogate range (`U+E000`, refinement-checked).
 local UNICODE_POST_SURROGATE_MIN = 57344;
 
-/// Maximum valid Unicode scalar value (`U+10FFFF`).
+/// Maximum valid Unicode scalar value (`U+10FFFF`, refinement-checked).
 local UNICODE_MAX_CP = 1114111;
-
-/// Required byte alignment for `.rodata` string and `u64` table entries.
-local RODATA_ALIGN_BYTES = 8;
 
 /// Deduplicated `.rodata` constant pool shared across all functions in a compilation unit.
 ///
@@ -102,15 +63,15 @@ struct RodataPool { bytes: [int], str_offs: Map(Utf8String, int) }
 rodata_pool_new() -> RodataPool = RodataPool(bytes: [], str_offs: Map());
 
 /// Decodes one ASCII hex digit byte [b] (`0-9`, `a-f`, `A-F`) or returns `-1`.
-local hex_val(b: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 then b - ASCII_DIGIT_0 else if b
-  >= ASCII_UPPER_A
-  && b <= ASCII_UPPER_F then b - HEX_UPPER_OFF else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F then b
-  - HEX_LOWER_OFF else -1;
+local hex_val(b: int) -> int = if b >= RD_ASCII[#digit0] && b <= RD_ASCII[#digit9] then b
+  - RD_ASCII[#digit0] else if b >= RD_ASCII[#upperA] && b <= RD_ASCII[#upperF] then b
+  - RD_SPEC[#hexUpperOff] else if b >= RD_ASCII[#lowerA] && b <= RD_ASCII[#lowerF] then b
+  - RD_SPEC[#hexLowerOff] else -1;
 
 /// Parses a `\u{...}` unicode escape starting at byte index [i] (just after `u`), returning
 /// `(decoded_char_str, next_idx)`.
 local decode_unicode_esc(raw: Utf8String, i: int, end: int) -> (Utf8String, int) {
-  if i >= end || (raw.byte_at(i) else #outOfBounds -> 0) != ASCII_LBRACE { ("u", i) } else {
+  if i >= end || (raw.byte_at(i) else #outOfBounds -> 0) != RD_ASCII[#lbrace] { ("u", i) } else {
     st = loop {
       initial .k = i + 1;
       initial .cp = 0;
@@ -119,10 +80,10 @@ local decode_unicode_esc(raw: Utf8String, i: int, end: int) -> (Utf8String, int)
       initial .done = false;
       while k < end && !done && ok;
       b = raw.byte_at(k) else #outOfBounds -> 0;
-      if b == ASCII_RBRACE {
+      if b == RD_ASCII[#rbrace] {
         k' = k + 1;
         done' = true;
-      } else if b == ASCII_UNDERSCORE {
+      } else if b == RD_ASCII[#underscore] {
         k' = k + 1;
       } else {
         h = hex_val(b);
@@ -150,17 +111,20 @@ local decode_unicode_esc(raw: Utf8String, i: int, end: int) -> (Utf8String, int)
 /// Decodes one backslash escape sequence starting at [esc_idx] (the byte immediately after `\`).
 local decode_one_escape(raw: Utf8String, esc_idx: int, end: int) -> (Utf8String, int) {
   b = raw.byte_at(esc_idx) else #outOfBounds -> 0;
-  if b == ASCII_LOWER_N { ("\n", esc_idx + 1) } else if b == ASCII_LOWER_R { ("\r", esc_idx + 1) } else if b
-    == ASCII_LOWER_T { ("\t", esc_idx + 1) } else if b == ASCII_BACKSLASH { ("\\", esc_idx + 1) } else if b
-    == ASCII_DQUOTE { ("\"", esc_idx + 1) } else if b == ASCII_DOLLAR { ("$", esc_idx + 1) } else if b
-    == ASCII_DIGIT_0 { (from_codepoint(0), esc_idx + 1) } else if b == ASCII_LOWER_U {
+  if b == RD_ASCII[#lowerN] { ("\n", esc_idx + 1) } else if b == RD_ASCII[#lowerR] {
+    ("\r", esc_idx + 1)
+  } else if b == RD_ASCII[#lowerT] { ("\t", esc_idx + 1) } else if b == RD_ASCII[#backslash] {
+    ("\\", esc_idx + 1)
+  } else if b == RD_ASCII[#dquote] { ("\"", esc_idx + 1) } else if b == RD_ASCII[#dollar] {
+    ("$", esc_idx + 1)
+  } else if b == RD_ASCII[#digit0] { (from_codepoint(0), esc_idx + 1) } else if b == RD_ASCII[#lowerU] {
     decode_unicode_esc(raw, esc_idx + 1, end)
-  } else if b == ASCII_LOWER_X && esc_idx + 2 < end {
+  } else if b == RD_ASCII[#lowerX] && esc_idx + 2 < end {
     h0 = hex_val(raw.byte_at(esc_idx + 1) else #outOfBounds -> 0);
     h1 = hex_val(raw.byte_at(esc_idx + 2) else #outOfBounds -> 0);
     if h0 >= 0 && h0 <= HEX_MAX_DIGIT && h1 >= 0 && h1 <= HEX_MAX_DIGIT then (
       from_codepoint(h0 * HEX_RADIX + h1),
-      esc_idx + HEX_ESC_LEN,
+      esc_idx + RD_SPEC[#hexEscLen],
     ) else ("x", esc_idx + 1)
   } else { (utf8_byte_slice(raw, esc_idx, esc_idx + 1) else #none -> "", esc_idx + 1) }
 }
@@ -208,15 +172,15 @@ join_str_chunks(chunks: [Utf8String]) -> Utf8String {
 decode_str_lit(raw: Utf8String) -> Utf8String {
   blen = raw.byte_len;
   has_q = blen >= 2
-    && (raw.byte_at(0) else #outOfBounds -> 0) == ASCII_DQUOTE
-    && (raw.byte_at(blen - 1) else #outOfBounds -> 0) == ASCII_DQUOTE;
+    && (raw.byte_at(0) else #outOfBounds -> 0) == RD_ASCII[#dquote]
+    && (raw.byte_at(blen - 1) else #outOfBounds -> 0) == RD_ASCII[#dquote];
   lo = if has_q then 1 else 0;
   hi = if has_q then blen - 1 else blen;
   first_bs = loop {
     initial .i = lo;
     initial .found = -1;
     while i < hi && found < 0;
-    if (raw.byte_at(i) else #outOfBounds -> 0) == ASCII_BACKSLASH {
+    if (raw.byte_at(i) else #outOfBounds -> 0) == RD_ASCII[#backslash] {
       found' = i;
     } else {
       i' = i + 1;
@@ -229,7 +193,7 @@ decode_str_lit(raw: Utf8String) -> Utf8String {
       initial .chunks: [Utf8String] = [];
       while i < hi;
       b = raw.byte_at(i) else #outOfBounds -> 0;
-      if b == ASCII_BACKSLASH && i + 1 < hi {
+      if b == RD_ASCII[#backslash] && i + 1 < hi {
         c1 = if i > seg then chunks.push(utf8_byte_slice(raw, seg, i) else #none -> "") else chunks;
         (rep, next_i) = decode_one_escape(raw, i + 1, hi);
         chunks' = c1.push(rep);
@@ -259,7 +223,7 @@ rodata_intern_str(pool: RodataPool, decoded: Utf8String) -> (RodataPool, int) = 
   decoded,
 ) {
   #notFound -> {
-    pad0 = align_pad(pool.bytes.len, RODATA_ALIGN_BYTES);
+    pad0 = align_pad(pool.bytes.len, RD_SPEC[#alignBytes]);
     b0 = push_zeros(pool.bytes, pad0);
     b_hdr = push_u64(push_u64(b0, -1), 0);
     off = b_hdr.len;
@@ -271,7 +235,7 @@ rodata_intern_str(pool: RodataPool, decoded: Utf8String) -> (RodataPool, int) = 
       cur' = cur.push(decoded.byte_at(i) else #outOfBounds -> 0);
     }.cur;
     b3 = b2.push(0);
-    pad1 = align_pad(b3.len, RODATA_ALIGN_BYTES);
+    pad1 = align_pad(b3.len, RD_SPEC[#alignBytes]);
     b4 = push_zeros(b3, pad1);
     (RodataPool(bytes: b4, str_offs: pool.str_offs.set(decoded, off)), off)
   },
@@ -301,7 +265,7 @@ rodata_intern_str_lit(pool: RodataPool, raw: Utf8String) -> (RodataPool, int) = 
 /// ## Returns
 /// Pair `(updated_pool, offset)` where `offset` is 8-byte aligned in `pool.bytes`.
 rodata_intern_u64s(pool: RodataPool, words: [int]) -> (RodataPool, int) {
-  pad0 = align_pad(pool.bytes.len, RODATA_ALIGN_BYTES);
+  pad0 = align_pad(pool.bytes.len, RD_SPEC[#alignBytes]);
   b0 = push_zeros(pool.bytes, pad0);
   off = b0.len;
   b1 = loop i {

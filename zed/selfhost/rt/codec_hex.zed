@@ -13,48 +13,30 @@ import rt.heap_raw.{RtHeap};
 
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 
-/// Decimal digit threshold in hexadecimal (`10`).
-local HEX_ALPHA_MIN = 10;
+/// ASCII byte bounds and offsets for hexadecimal digits (`0-9`, `a-f`, `A-F`).
+local HEX_ASCII = {
+  #digit0 -> 48,
+  #digit9 -> 57,
+  #lowerOffset -> 87,
+  #lowerA -> 97,
+  #lowerF -> 102,
+  #upperA -> 65,
+  #upperF -> 70,
+};
 
-/// ASCII code of `'0'`.
-local ASCII_DIGIT_0 = 48;
-
-/// ASCII code of `'9'`.
-local ASCII_DIGIT_9 = 57;
-
-/// ASCII offset for lowercase hex letters `'a' - 10` (`87`).
-local HEX_LOWER_OFFSET = 87;
-
-/// ASCII code of `'a'`.
-local ASCII_LOWER_A = 97;
-
-/// ASCII code of `'f'`.
-local ASCII_LOWER_F = 102;
-
-/// ASCII code of `'A'`.
-local ASCII_UPPER_A = 65;
-
-/// ASCII code of `'F'`.
-local ASCII_UPPER_F = 70;
-
-/// Low-byte mask (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Bit width of one hexadecimal nibble (`4`).
-local NIBBLE_BITS = 4;
-
-/// Low-nibble mask (`0x0F`).
-local NIBBLE_MASK = 15;
-
-/// Hexadecimal radix (`16`).
-local HEX_RADIX = 16;
-
-/// Number of hex characters per encoded byte (`2`).
-local HEX_CHARS_PER_BYTE = 2;
+/// Hexadecimal radix, nibble bit width, masks, and encoding stride.
+local HEX_SPEC = {
+  #alphaMin -> 10,
+  #byteMask -> 255,
+  #nibbleBits -> 4,
+  #nibbleMask -> 15,
+  #radix -> 16,
+  #charsPerByte -> 2,
+};
 
 /// Converts a 4-bit nibble (`0..=15`) into its canonical lowercase ASCII hex byte (`'0'..'9'` or `'a'..'f'`).
-local hex_nibble_ascii(nib: int) -> int = if nib < HEX_ALPHA_MIN then ASCII_DIGIT_0
-  + nib else HEX_LOWER_OFFSET + nib;
+local hex_nibble_ascii(nib: int) -> int = if nib < HEX_SPEC[#alphaMin] then HEX_ASCII[#digit0]
+  + nib else HEX_ASCII[#lowerOffset] + nib;
 
 /// Decodes an ASCII hex digit (`0-9`, `a-f`) or returns `-1` if invalid.
 ///
@@ -63,9 +45,9 @@ local hex_nibble_ascii(nib: int) -> int = if nib < HEX_ALPHA_MIN then ASCII_DIGI
 ///
 /// ## Returns
 /// Nibble `0..=15`, or `-1`.
-local hex_val(b: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 { b - ASCII_DIGIT_0 } else if b
-  >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_F { b - HEX_LOWER_OFFSET } else { -1 };
+local hex_val(b: int) -> int = if b >= HEX_ASCII[#digit0] && b <= HEX_ASCII[#digit9] {
+  b - HEX_ASCII[#digit0]
+} else if b >= HEX_ASCII[#lowerA] && b <= HEX_ASCII[#lowerF] { b - HEX_ASCII[#lowerOffset] } else { -1 };
 
 /// Encodes raw bytes [input] into canonical lowercase ASCII hex appended to [out].
 ///
@@ -76,21 +58,23 @@ local hex_val(b: int) -> int = if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 { b -
 /// ## Returns
 /// Pair `(updated_out, hex_bytes_written)`.
 encode_hex(input: [int], out: [int]) -> ([int], int) {
-  total = input.len * HEX_CHARS_PER_BYTE;
+  total = input.len * HEX_SPEC[#charsPerByte];
   res = if out.len == 0 {
     loop j {
       initial .acc: [int] = [];
       while j < total;
-      b = bitAnd(input[shr(j, 1)] else #outOfBounds -> 0, BYTE_MASK);
-      nib = if bitAnd(j, 1) == 0 then shr(b, NIBBLE_BITS) else bitAnd(b, NIBBLE_MASK);
+      b = bitAnd(input[shr(j, 1)] else #outOfBounds -> 0, HEX_SPEC[#byteMask]);
+      nib = if bitAnd(j, 1) == 0 then shr(b, HEX_SPEC[#nibbleBits]) else bitAnd(b, HEX_SPEC[#nibbleMask]);
       acc' = acc.push(hex_nibble_ascii(nib));
     }.acc
   } else {
     loop i {
       initial .acc = out;
       while i < input.len;
-      b = bitAnd(input[i] else #outOfBounds -> 0, BYTE_MASK);
-      acc' = acc.push(hex_nibble_ascii(shr(b, NIBBLE_BITS))).push(hex_nibble_ascii(bitAnd(b, NIBBLE_MASK)));
+      b = bitAnd(input[i] else #outOfBounds -> 0, HEX_SPEC[#byteMask]);
+      acc' = acc
+        .push(hex_nibble_ascii(shr(b, HEX_SPEC[#nibbleBits])))
+        .push(hex_nibble_ascii(bitAnd(b, HEX_SPEC[#nibbleMask])));
     }.acc
   };
   (res, total)
@@ -127,7 +111,7 @@ hex_decoder_finish(d: HexDecoder) -> (HexDecoder, #ok | BinCodecError) = if d.fa
 } else if d.has_pending {
   (
     d with { has_pending = false, failed = true },
-    bin_err_truncated(d.pending_offset, "hex", HEX_CHARS_PER_BYTE, 1),
+    bin_err_truncated(d.pending_offset, "hex", HEX_SPEC[#charsPerByte], 1),
   )
 } else { (d, #ok) };
 
@@ -140,7 +124,7 @@ hex_decoder_push_chunk(d: HexDecoder, chunk: [int], has_heap: bool, heap: RtHeap
   if d.failed {
     (d, out, bin_err_bad_encoding(d.consumed, "hex", "decoder latched after prior error"))
   } else {
-    need = (chunk.len + (if d.has_pending then 1 else 0)) div HEX_CHARS_PER_BYTE;
+    need = (chunk.len + (if d.has_pending then 1 else 0)) div HEX_SPEC[#charsPerByte];
     match check_and_reserve(has_heap, heap, out.len, need, d.consumed, "hex") {
       true -> {
         st = loop i {
@@ -153,13 +137,12 @@ hex_decoder_push_chunk(d: HexDecoder, chunk: [int], has_heap: bool, heap: RtHeap
           next = saturating_add_u64(at, 1);
           nib = hex_val(byte);
           if nib < 0 {
-            why = if byte >= ASCII_UPPER_A
-              && byte
-                <= ASCII_UPPER_F then "non-canonical uppercase hex digit" else "invalid hexadecimal byte";
+            is_upper = byte >= HEX_ASCII[#upperA] && byte <= HEX_ASCII[#upperF];
+            why = if is_upper then "non-canonical uppercase hex digit" else "invalid hexadecimal byte";
             status' = bin_err_bad_encoding(at, "hex", why);
             cur' = cur with { consumed = next, failed = true };
           } else if cur.has_pending {
-            bytes' = bytes.push(bitOr(shl(cur.pending_nibble, NIBBLE_BITS), nib));
+            bytes' = bytes.push(bitOr(shl(cur.pending_nibble, HEX_SPEC[#nibbleBits]), nib));
             cur' = cur with { consumed = next, has_pending = false };
           } else {
             cur' = cur with {
@@ -181,9 +164,9 @@ hex_decoder_push_chunk(d: HexDecoder, chunk: [int], has_heap: bool, heap: RtHeap
 /// Decodes a complete buffer atomically, checking its encoded length before inspecting digits.
 decode_hex(input: [int], base: int, has_heap: bool, heap: RtHeap, out: [int]) -> ([int], int)
   | BinCodecError {
-  tail = input.len mod HEX_CHARS_PER_BYTE;
+  tail = input.len mod HEX_SPEC[#charsPerByte];
   if tail != 0 {
-    bin_err_truncated(saturating_add_u64(base, input.len - tail), "hex", HEX_CHARS_PER_BYTE, tail)
+    bin_err_truncated(saturating_add_u64(base, input.len - tail), "hex", HEX_SPEC[#charsPerByte], tail)
   } else {
     (_, buf, status) = hex_decoder_push_chunk(hex_decoder_new(base), input, has_heap, heap, out);
     match status { #ok -> (buf, buf.len - out.len), error -> error }
@@ -202,17 +185,17 @@ local is_hex_written(done: #written(int) | BinCodecError) -> bool = match done {
 
 /// Decodes into the supplied destination, preserving completed writes on the first error.
 decode_hex_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | BinCodecError) {
-  tail = input.len mod HEX_CHARS_PER_BYTE;
+  tail = input.len mod HEX_SPEC[#charsPerByte];
   if tail != 0 {
-    (dst, bin_err_truncated(saturating_add_u64(base, input.len - tail), "hex", HEX_CHARS_PER_BYTE, tail))
-  } else if dst.len < input.len div HEX_CHARS_PER_BYTE {
+    (dst, bin_err_truncated(saturating_add_u64(base, input.len - tail), "hex", HEX_SPEC[#charsPerByte], tail))
+  } else if dst.len < input.len div HEX_SPEC[#charsPerByte] {
     (dst, bin_err_invalid_config("hex", "destination slice too small for decoded hex bytes"))
   } else {
     st = loop i {
       initial .out = dst;
       initial .done: #written(int) | BinCodecError = #written(0);
-      while i < input.len div HEX_CHARS_PER_BYTE && is_hex_written(done);
-      pos = i * HEX_CHARS_PER_BYTE;
+      while i < input.len div HEX_SPEC[#charsPerByte] && is_hex_written(done);
+      pos = i * HEX_SPEC[#charsPerByte];
       hi = input[pos] else #outOfBounds -> 0;
       lo = input[pos + 1] else #outOfBounds -> 0;
       h = hex_val(hi);
@@ -223,11 +206,12 @@ decode_hex_into(input: [int], base: int, dst: [int]) -> ([int], #written(int) | 
         done' = bin_err_bad_encoding(
           at,
           "hex",
-          if bad >= ASCII_UPPER_A
-            && bad <= ASCII_UPPER_F then "non-canonical uppercase hex digit" else "invalid hexadecimal byte",
+          if bad >= HEX_ASCII[#upperA]
+            && bad
+              <= HEX_ASCII[#upperF] then "non-canonical uppercase hex digit" else "invalid hexadecimal byte",
         );
       } else {
-        out' = out.set(i, h * HEX_RADIX + l) else #outOfBounds -> [];
+        out' = out.set(i, h * HEX_SPEC[#radix] + l) else #outOfBounds -> [];
         done' = #written(i + 1);
       };
     };

@@ -33,74 +33,31 @@ RC_TAG_IN = 7;
 /// Tagged `(tag, pay)` payload is RC iff `tag` is NOT in the `.rodata` tag list (`S1_PAIR_TAG_NOTIN`).
 RC_TAG_NOTIN = 8;
 
-/// `s1_box_pair_rc` encoding: payload is never RC.
-local PAIR_ENC_NONE = 0;
-
-/// `s1_box_pair_rc` encoding: payload is unconditionally RC.
-local PAIR_ENC_PTR = 2;
-
-/// `s1_box_pair_rc` encoding: payload is RC iff `tag == 0`.
-local PAIR_ENC_TAG_ZERO = 4;
-
-/// `s1_box_pair_rc` encoding: payload is RC iff `tag != 0`.
-local PAIR_ENC_TAG_NZ = 5;
-
-/// `s1_box_pair_rc` base encoding for single-tag RC (`6 + (tag << 4)`).
-local PAIR_ENC_TAG_EQ_BASE = 6;
-
-/// Multiplier (`1 << 4`) packing `aux_tag` into `s1_box_pair_rc` mode encoding.
-local PAIR_ENC_TAG_SHIFT = 16;
-
-/// `s1_rc_dup_tagged`/`s1_rc_drop_tagged` base encoding for single-tag RC (`2 + (tag << 2)`).
-local TAGGED_MODE_EQ_BASE = 2;
-
-/// Multiplier (`1 << 2`) packing `aux_tag` into `s1_rc_*_tagged` mode encoding.
-local TAGGED_MODE_SHIFT = 4;
-
 /// Maximum word count stored with an inline 48-bit RC mask before switching to a trailing bitmap.
 BOX_INLINE_MAX_WORDS = 48;
 
 /// Byte width of a single 64-bit machine word / slot.
 WORD_BYTES = 8;
 
-/// Bit width of one `u64` trailing RC bitmap word.
-local BITMAP_WORD_BITS = 64;
+/// `s1_box_pair_rc` and `s1_rc_*_tagged` encoding and trailing-bitmap word constants.
+local RC_ENC = {
+  #pairNone -> 0,
+  #pairPtr -> 2,
+  #pairTagZero -> 4,
+  #pairTagNz -> 5,
+  #pairTagEqBase -> 6,
+  #pairTagShift -> 16,
+  #taggedEqBase -> 2,
+  #taggedShift -> 4,
+  #bitmapBits -> 64,
+  #bitmapRound -> 63,
+};
 
-/// Rounding mask (`64 - 1`) for ceiling division into 64-bit RC bitmap words.
-local BITMAP_WORD_ROUND = 63;
+/// Runtime return RC modes (`scalar`, `ptr`, `tagZero`, `poly`, `int`).
+local RT_RET = { #scalar -> 0, #ptr -> 1, #tagZero -> 2, #poly -> 3, #int -> 4 };
 
-/// Runtime return RC mode: non-RC scalar.
-local RT_RET_SCALAR = 0;
-
-/// Runtime return RC mode: owned `RC_PTR` in `rax`.
-local RT_RET_PTR = 1;
-
-/// Runtime return RC mode: `IR_CALL_WORD` with `RC_TAG_ZERO` high word.
-local RT_RET_TAG_ZERO = 2;
-
-/// Runtime return RC mode: polymorphic element type.
-local RT_RET_POLY = 3;
-
-/// Runtime return RC mode: owned `RC_INT` (`i64` or `S1BigInt` handle) in `rax`.
-local RT_RET_INT = 4;
-
-/// Owned-argument bitmask: consumes argument 0.
-local OWN_ARG0 = 1;
-
-/// Owned-argument bitmask: consumes argument 1.
-local OWN_ARG1 = 2;
-
-/// Owned-argument bitmask: consumes arguments 0 and 1.
-local OWN_ARG0_1 = 3;
-
-/// Owned-argument bitmask: consumes arguments 0 and 2.
-local OWN_ARG0_2 = 5;
-
-/// Owned-argument bitmask: consumes arguments 0, 1, and 2.
-local OWN_ARG0_1_2 = 7;
-
-/// Owned-argument bitmask: consumes arguments 0 and 3.
-local OWN_ARG0_3 = 9;
+/// Runtime callee owned-argument bitmasks.
+local OWN_ARGS = { #a0 -> 1, #a1 -> 2, #a01 -> 3, #a02 -> 5, #a012 -> 7, #a03 -> 9 };
 
 /// Exact RC classification for the payload half of a 2-word `#tagged(tag, pay, ty)` value.
 ///
@@ -250,12 +207,12 @@ s1_tagged_rc_info(mod_env: ModuleEnv, ty: S1Type) -> TaggedRcInfo {
 /// ## Returns
 /// Encoded `rc_enc` integer argument for `s1_box_pair_rc`.
 s1_pair_enc_from_tagged(info: TaggedRcInfo) -> int = if info.kind == RC_NONE {
-  PAIR_ENC_NONE
-} else if info.kind == RC_PTR { PAIR_ENC_PTR } else if info.kind == RC_TAG_ZERO {
-  PAIR_ENC_TAG_ZERO
-} else if info.kind == RC_TAG_NZ { PAIR_ENC_TAG_NZ } else if info.kind == RC_TAG_EQ {
-  PAIR_ENC_TAG_EQ_BASE + info.aux_tag * PAIR_ENC_TAG_SHIFT
-} else { PAIR_ENC_NONE };
+  RC_ENC[#pairNone]
+} else if info.kind == RC_PTR { RC_ENC[#pairPtr] } else if info.kind == RC_TAG_ZERO {
+  RC_ENC[#pairTagZero]
+} else if info.kind == RC_TAG_NZ { RC_ENC[#pairTagNz] } else if info.kind == RC_TAG_EQ {
+  RC_ENC[#pairTagEqBase] + info.aux_tag * RC_ENC[#pairTagShift]
+} else { RC_ENC[#pairNone] };
 
 /// Computes `s1_rc_dup_tagged` / `s1_rc_drop_tagged` mode encoding (`0`, `1`, or `2 + (tag << 2)`).
 ///
@@ -267,7 +224,7 @@ s1_pair_enc_from_tagged(info: TaggedRcInfo) -> int = if info.kind == RC_NONE {
 /// Encoded `mode_enc` integer argument for `s1_rc_dup_tagged` / `s1_rc_drop_tagged`.
 s1_tagged_mode_enc(kind: int, aux_tag: int) -> int = if kind == RC_TAG_ZERO { 0 } else if kind == RC_TAG_NZ {
   1
-} else { TAGGED_MODE_EQ_BASE + aux_tag * TAGGED_MODE_SHIFT };
+} else { RC_ENC[#taggedEqBase] + aux_tag * RC_ENC[#taggedShift] };
 
 /// Computes the 48-bit inline RC pointer mask for a small box (`nwords <= 48`) from [rc_flags].
 ///
@@ -294,15 +251,15 @@ s1_box_mask48(rc_flags: [bool]) -> int = loop k {
 /// ## Returns
 /// Array of 64-bit bitmap words ready for `rodata_intern_u64s`.
 s1_box_big_bitmap(rc_flags: [bool]) -> [int] {
-  nw = (rc_flags.len + BITMAP_WORD_ROUND) / BITMAP_WORD_BITS;
+  nw = (rc_flags.len + RC_ENC[#bitmapRound]) / RC_ENC[#bitmapBits];
   loop w {
     initial .out: [int] = [];
     while w < nw;
     word = loop b {
       initial .acc = 0;
       initial .bit = 1;
-      while b < BITMAP_WORD_BITS;
-      idx = w * BITMAP_WORD_BITS + b;
+      while b < RC_ENC[#bitmapBits];
+      idx = w * RC_ENC[#bitmapBits] + b;
       if idx < rc_flags.len && (rc_flags[idx] else #outOfBounds -> false) {
         acc' = bitOr(acc, bit);
       };
@@ -428,33 +385,35 @@ local rt_returns_rc_ptr(nm: Utf8String) -> bool = nm == "s1_box_alloc"
 /// ## Returns
 /// [RtRcSig] describing return RC ownership and which arguments are consumed by [nm].
 rt_call_rc_sig(nm: Utf8String) -> RtRcSig {
-  ret_m = if rt_returns_rc_ptr(nm) { RT_RET_PTR } else if nm == "s1_str_from_bytes"
+  ret_m = if rt_returns_rc_ptr(nm) { RT_RET[#ptr] } else if nm == "s1_str_from_bytes"
     || nm == "s1_str_char_at"
     || nm == "s1_fs_read_file"
     || nm == "s1_fs_read_bytes"
     || nm == "s1_fs_read_dir"
     || nm == "s1_arr_set_checked"
     || nm == "s1_arr_set_checked_rc"
-    || nm == "s1_arr_pop_checked" { RT_RET_TAG_ZERO } else if nm == "s1_arr_get_unchecked"
+    || nm == "s1_arr_pop_checked" { RT_RET[#tagZero] } else if nm == "s1_arr_get_unchecked"
     || nm == "s1_arr_get_checked"
     || nm == "s1_map_get"
     || nm == "s1_arr_foldl"
     || nm == "s1_arr_reduce"
     || nm == "s1_coll_reduce"
-    || nm == "s1_arr_foldr" { RT_RET_POLY } else if nm == "s1_int_pow" { RT_RET_INT } else { RT_RET_SCALAR };
+    || nm == "s1_arr_foldr" { RT_RET[#poly] } else if nm == "s1_int_pow" { RT_RET[#int] } else {
+    RT_RET[#scalar]
+  };
   own_m = if nm == "s1_arr_push_rc"
     || nm == "zed_s1_arr_push"
     || nm == "s1_box_pair"
     || nm == "s1_box_pair_rc"
-    || nm == "s1_box_pair_taglist" { OWN_ARG0_1 } else if nm == "s1_arr_set_checked"
-    || nm == "s1_arr_set_checked_rc" { OWN_ARG0_2 } else if nm == "s1_arr_pop_checked"
+    || nm == "s1_box_pair_taglist" { OWN_ARGS[#a01] } else if nm == "s1_arr_set_checked"
+    || nm == "s1_arr_set_checked_rc" { OWN_ARGS[#a02] } else if nm == "s1_arr_pop_checked"
     || nm == "s1_map_remove"
     || nm == "s1_arr_from_words_rc"
     || nm == "s1_arr_from_words"
-    || nm == "s1_int_return_main" { OWN_ARG0 } else if nm == "s1_map_set_rc" || nm == "s1_map_set" {
-    OWN_ARG0_1_2
-  } else if nm == "s1_box_set" { OWN_ARG0_3 } else if nm == "s1_arr_foldl"
+    || nm == "s1_int_return_main" { OWN_ARGS[#a0] } else if nm == "s1_map_set_rc" || nm == "s1_map_set" {
+    OWN_ARGS[#a012]
+  } else if nm == "s1_box_set" { OWN_ARGS[#a03] } else if nm == "s1_arr_foldl"
     || nm == "s1_arr_scan_rc"
-    || nm == "s1_arr_scan" { OWN_ARG1 } else { 0 };
+    || nm == "s1_arr_scan" { OWN_ARGS[#a1] } else { 0 };
   RtRcSig(ret_mode: ret_m, owned_mask: own_m)
 }

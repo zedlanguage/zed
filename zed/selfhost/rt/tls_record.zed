@@ -7,89 +7,58 @@ import rt.word_atoms.{u64_max};
 /// TLS Alert content type (`21`).
 ///
 /// ## Returns
-/// TLS 1.3 content type: alert (`21`).
-local TLS_CT_ALERT = 21;
+/// TLS 1.3 RFC 8446 record content-type codes and legacy protocol version byte.
+local TLS_CT = { #alert -> 21, #handshake -> 22, #appData -> 23, #legacyVer -> 3 };
 
-/// TLS 1.3 content type: handshake (`22`).
-local TLS_CT_HANDSHAKE = 22;
+/// TLS 1.3 RFC 8446 record and AEAD payload size limits.
+local TLS_LIMIT = {
+  #maxPlaintext -> 16384,
+  #maxInner -> 16385,
+  #maxCiphertext -> 16640,
+  #maxAeadPayload -> 16401,
+  #minAeadPayload -> 17,
+};
 
-/// TLS 1.3 content type: application data (`23`).
-local TLS_CT_APP_DATA = 23;
-
-/// TLS legacy record protocol version byte (`0x03`, TLS 1.2 = `0x0303`).
-local TLS_LEGACY_VER_BYTE = 3;
-
-/// Maximum TLS 1.3 plaintext record length (`16384` bytes).
-local TLS_MAX_PLAINTEXT = 16384;
-
-/// Maximum TLS 1.3 inner plaintext length including content-type byte (`16385` bytes).
-local TLS_MAX_INNER = 16385;
-
-/// Maximum TLS 1.3 encrypted record length (`16640` bytes).
-local TLS_MAX_CIPHERTEXT = 16640;
-
-/// Maximum TLS 1.3 AEAD ciphertext payload length (`16385 + 16 = 16401` bytes).
-local TLS_MAX_AEAD_PAYLOAD = 16401;
-
-/// Minimum TLS 1.3 AEAD ciphertext payload length (`1 + 16 = 17` bytes).
-local TLS_MIN_AEAD_PAYLOAD = 17;
-
-/// TLS record header length in bytes (`5`).
-local TLS_HDR_BYTES = 5;
-
-/// AEAD nonce length in bytes (`12`) and static prefix bytes (`4`).
-local TLS_NONCE_BYTES = 12;
-
-/// Static IV prefix byte count before the 8-byte XORed sequence number (`4`).
-local TLS_NONCE_PREFIX_BYTES = 4;
-
-/// Last byte index of a 12-byte AEAD nonce (`11`).
-local TLS_NONCE_LAST_IDX = 11;
-
-/// AEAD authentication tag length in bytes (`16`).
-local TLS_TAG_BYTES = 16;
-
-/// Low-byte mask (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Number of bits per byte (`8`).
-local BITS_PER_BYTE = 8;
-
-/// Byte offsets of the legacy minor version and length bytes in the 5-byte TLS header.
-local HDR_VER_MINOR_IDX = 2;
-
-/// Byte offset of the high length byte in the 5-byte TLS header (`3`).
-local HDR_LEN_HI_IDX = 3;
-
-/// Byte offset of the low length byte in the 5-byte TLS header (`4`).
-local HDR_LEN_LO_IDX = 4;
+/// TLS 1.3 header layout offsets, AEAD nonce/tag sizes, and byte framing constants.
+local TLS_WIRE = {
+  #hdrBytes -> 5,
+  #nonceBytes -> 12,
+  #noncePrefix -> 4,
+  #nonceLastIdx -> 11,
+  #tagBytes -> 16,
+  #byteMask -> 255,
+  #bitsPerByte -> 8,
+  #hdrVerMinor -> 2,
+  #hdrLenHi -> 3,
+  #hdrLenLo -> 4,
+};
 
 /// `21`.
-tls_ct_alert() -> int = TLS_CT_ALERT;
+tls_ct_alert() -> int = TLS_CT[#alert];
 
 /// TLS Handshake content type (`22`).
 ///
 /// ## Returns
 /// `22`.
-tls_ct_handshake() -> int = TLS_CT_HANDSHAKE;
+tls_ct_handshake() -> int = TLS_CT[#handshake];
 
 /// TLS Application Data content type (`23`).
 ///
 /// ## Returns
 /// `23`.
-tls_ct_application_data() -> int = TLS_CT_APP_DATA;
+tls_ct_application_data() -> int = TLS_CT[#appData];
 
 /// Maximum RFC 8446 plaintext fragment length (`16384`).
 ///
 /// ## Returns
 /// `16384`.
-max_tls_plaintext() -> int = TLS_MAX_PLAINTEXT;
+max_tls_plaintext() -> int = TLS_LIMIT[#maxPlaintext];
 
 /// Maximum RFC 8446 encrypted ciphertext payload length (`16640`).
 ///
 /// ## Returns
 /// `16640`.
-max_tls_ciphertext() -> int = TLS_MAX_CIPHERTEXT;
+max_tls_ciphertext() -> int = TLS_LIMIT[#maxCiphertext];
 
 /// Fail-closed TLS 1.3 record layer error taxonomy (`TlsTcpError`).
 ///
@@ -148,12 +117,12 @@ tls_record_nonce(iv: [int], seq: int) -> [int] | TlsRecordError = if seq < 0 || 
 } else {
   loop i {
     initial .out: [int] = [];
-    while i < TLS_NONCE_BYTES;
-    iv_b = bitAnd(iv[i] else #outOfBounds -> 0, BYTE_MASK);
-    out' = if i < TLS_NONCE_PREFIX_BYTES { out.push(iv_b) } else {
-      d = TLS_NONCE_LAST_IDX - i;
-      sh = if d >= 0 then d * BITS_PER_BYTE else 0;
-      sb = bitAnd(shr(seq, sh), BYTE_MASK);
+    while i < TLS_WIRE[#nonceBytes];
+    iv_b = bitAnd(iv[i] else #outOfBounds -> 0, TLS_WIRE[#byteMask]);
+    out' = if i < TLS_WIRE[#noncePrefix] { out.push(iv_b) } else {
+      d = TLS_WIRE[#nonceLastIdx] - i;
+      sh = if d >= 0 then d * TLS_WIRE[#bitsPerByte] else 0;
+      sb = bitAnd(shr(seq, sh), TLS_WIRE[#byteMask]);
       out.push(bitXor(iv_b, sb))
     };
   }.out
@@ -170,7 +139,7 @@ tls_record_nonce(iv: [int], seq: int) -> [int] | TlsRecordError = if seq < 0 || 
 local append_bs(dst: [int], src: [int]) -> [int] = loop i {
   initial .out = dst;
   while i < src.len;
-  out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, BYTE_MASK));
+  out' = out.push(bitAnd(src[i] else #outOfBounds -> 0, TLS_WIRE[#byteMask]));
 }.out;
 
 /// Copies `[start, end)` from [buf].
@@ -185,7 +154,7 @@ local append_bs(dst: [int], src: [int]) -> [int] = loop i {
 local slice_bs(buf: [int], start: int, end: int) -> [int] = loop i {
   initial .out: [int] = [];
   while start + i < end;
-  out' = out.push(bitAnd(buf[start + i] else #outOfBounds -> 0, BYTE_MASK));
+  out' = out.push(bitAnd(buf[start + i] else #outOfBounds -> 0, TLS_WIRE[#byteMask]));
 }.out;
 
 /// Returns `true` iff [ct] is a valid TLS 1.3 inner content type (`21`, `22`, or `23`).
@@ -215,7 +184,7 @@ tls_seal_record(layer: TlsRecordLayer, inner_ct: int, plaintext: [int], pad_len:
   != tls_ct_application_data()
   && plaintext.len == 0 { #invalidRecord } else if pad_len < 0
   || plaintext.len > max_tls_plaintext()
-  || plaintext.len + 1 + pad_len > TLS_MAX_INNER { #recordOverflow } else {
+  || plaintext.len + 1 + pad_len > TLS_LIMIT[#maxInner] { #recordOverflow } else {
   match tls_record_nonce(layer.write_iv, layer.write_seq) {
     #sequenceOverflow -> #sequenceOverflow,
     #invalidRecord -> #invalidRecord,
@@ -228,13 +197,13 @@ tls_seal_record(layer: TlsRecordLayer, inner_ct: int, plaintext: [int], pad_len:
         while i < pad_len;
         out' = out.push(0);
       }.out;
-      wire_len = inner.len + TLS_TAG_BYTES;
+      wire_len = inner.len + TLS_WIRE[#tagBytes];
       hdr = [
-        TLS_CT_APP_DATA,
-        TLS_LEGACY_VER_BYTE,
-        TLS_LEGACY_VER_BYTE,
-        bitAnd(shr(wire_len, BITS_PER_BYTE), BYTE_MASK),
-        bitAnd(wire_len, BYTE_MASK),
+        TLS_CT[#appData],
+        TLS_CT[#legacyVer],
+        TLS_CT[#legacyVer],
+        bitAnd(shr(wire_len, TLS_WIRE[#bitsPerByte]), TLS_WIRE[#byteMask]),
+        bitAnd(wire_len, TLS_WIRE[#byteMask]),
       ];
       match chacha20_poly1305_seal(layer.write_key, nonce, hdr, inner) {
         #none -> #recordOverflow,
@@ -256,25 +225,26 @@ tls_seal_record(layer: TlsRecordLayer, inner_ct: int, plaintext: [int], pad_len:
 /// ## Returns
 /// `(updated_layer, inner_content_type, plaintext)` or fail-closed [TlsRecordError].
 tls_open_record(layer: TlsRecordLayer, frame: [int]) -> (TlsRecordLayer, int, [int])
-  | TlsRecordError = if frame.len < TLS_HDR_BYTES { #invalidRecord } else if (frame[0] else #outOfBounds -> 0)
-  != TLS_CT_APP_DATA
-  || (frame[1] else #outOfBounds -> 0) != TLS_LEGACY_VER_BYTE
-  || (frame[HDR_VER_MINOR_IDX] else #outOfBounds -> 0) != TLS_LEGACY_VER_BYTE { #invalidRecord } else {
-  hi = frame[HDR_LEN_HI_IDX] else #outOfBounds -> 0;
-  lo = frame[HDR_LEN_LO_IDX] else #outOfBounds -> 0;
-  n = bitOr(shl(hi, BITS_PER_BYTE), lo);
-  if n > max_tls_ciphertext() { #recordOverflow } else if frame.len != TLS_HDR_BYTES + n {
+  | TlsRecordError = if frame.len < TLS_WIRE[#hdrBytes] { #invalidRecord } else if (frame[0]
+  else #outOfBounds -> 0)
+  != TLS_CT[#appData]
+  || (frame[1] else #outOfBounds -> 0) != TLS_CT[#legacyVer]
+  || (frame[TLS_WIRE[#hdrVerMinor]] else #outOfBounds -> 0) != TLS_CT[#legacyVer] { #invalidRecord } else {
+  hi = frame[TLS_WIRE[#hdrLenHi]] else #outOfBounds -> 0;
+  lo = frame[TLS_WIRE[#hdrLenLo]] else #outOfBounds -> 0;
+  n = bitOr(shl(hi, TLS_WIRE[#bitsPerByte]), lo);
+  if n > max_tls_ciphertext() { #recordOverflow } else if frame.len != TLS_WIRE[#hdrBytes] + n {
     #invalidRecord
-  } else if n < TLS_MIN_AEAD_PAYLOAD || n > TLS_MAX_AEAD_PAYLOAD { #badRecordMac } else {
+  } else if n < TLS_LIMIT[#minAeadPayload] || n > TLS_LIMIT[#maxAeadPayload] { #badRecordMac } else {
     match tls_record_nonce(layer.read_iv, layer.read_seq) {
       #sequenceOverflow -> #sequenceOverflow,
       #invalidRecord -> #invalidRecord,
       #recordOverflow -> #recordOverflow,
       #badRecordMac -> #badRecordMac,
       nonce -> {
-        hdr = slice_bs(frame, 0, TLS_HDR_BYTES);
-        ct = slice_bs(frame, TLS_HDR_BYTES, TLS_HDR_BYTES + n - TLS_TAG_BYTES);
-        tag = slice_bs(frame, TLS_HDR_BYTES + n - TLS_TAG_BYTES, TLS_HDR_BYTES + n);
+        hdr = slice_bs(frame, 0, TLS_WIRE[#hdrBytes]);
+        ct = slice_bs(frame, TLS_WIRE[#hdrBytes], TLS_WIRE[#hdrBytes] + n - TLS_WIRE[#tagBytes]);
+        tag = slice_bs(frame, TLS_WIRE[#hdrBytes] + n - TLS_WIRE[#tagBytes], TLS_WIRE[#hdrBytes] + n);
         match chacha20_poly1305_open(layer.read_key, nonce, hdr, ct, tag) {
           #none -> #badRecordMac,
           inner -> {

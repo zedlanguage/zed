@@ -38,50 +38,25 @@ import stage1_driver.static_check.{run_unit_static_checks};
 
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, empty_fn_sig, err_backend, err_crypto};
 
-/// Maximum callee-saved GPRs allocated by `x64_full` register allocator.
-local RA_MAX_CALLEE_GPRS = 5;
+/// Register-allocator budget and ELF relocation slot constants.
+local COMP_SPEC = { #raMaxCalleeGprs -> 5, #raMaxCallerGprs -> 4, #raMaxXmms -> 13, #relocSlotBytes -> 4 };
 
-/// Maximum caller-saved GPRs allocated by `x64_full` register allocator.
-local RA_MAX_CALLER_GPRS = 4;
-
-/// Maximum XMM registers allocated by `x64_full` register allocator.
-local RA_MAX_XMMS = 13;
-
-/// Maximum unsigned 8-bit byte value (`0xFF`).
+/// Maximum unsigned 8-bit byte value (`0xFF`, refinement-checked for `[int[0..=255]]`).
 local U8_MAX = 255;
 
-/// Byte width of an x86-64 `rel32` relocation patch slot.
-local RELOC_SLOT_BYTES = 4;
+/// Negative benchmark status codes by compilation error phase.
+local COMP_ERR_CODE = {
+  #parse -> -1,
+  #check -> -2,
+  #lower -> -3,
+  #backend -> -4,
+  #crypto -> -5,
+  #format -> -6,
+  #importCycle -> -7,
+};
 
-/// Negative benchmark status code for `#parse` errors.
-local ERR_CODE_PARSE = -1;
-
-/// Negative benchmark status code for `#check` errors.
-local ERR_CODE_CHECK = -2;
-
-/// Negative benchmark status code for `#lower` errors.
-local ERR_CODE_LOWER = -3;
-
-/// Negative benchmark status code for `#backend` errors.
-local ERR_CODE_BACKEND = -4;
-
-/// Negative benchmark status code for `#crypto` errors.
-local ERR_CODE_CRYPTO = -5;
-
-/// Negative benchmark status code for `#format` errors.
-local ERR_CODE_FORMAT = -6;
-
-/// Negative benchmark status code for `#importCycle` errors.
-local ERR_CODE_IMPORT_CYCLE = -7;
-
-/// Deterministic probe key passed to `bench_o1_classify_probe` during self-check.
-local SELF_CHECK_PROBE_KEY = 7;
-
-/// Minimum expected ELF64 `.o` byte length for the self-check smoke module.
-local SELF_CHECK_MIN_ELF_BYTES = 256;
-
-/// Decimal shift multiplier packing `elf_len` above `o1` probe digest in `stage1_pure_self_check`.
-local SELF_CHECK_DIGEST_SCALE = 10000;
+/// Deterministic pure self-check smoke parameters.
+local SELF_CHECK_SPEC = { #probeKey -> 7, #minElfBytes -> 256, #digestScale -> 10000 };
 
 /// Result of draining lifted closures keeping `IrFunc` map, `ExtPool`, and `RodataPool` separated.
 local struct DrainOut { ir_m: Map(int, IrFunc), exts: ExtPool, rd: RodataPool }
@@ -227,9 +202,9 @@ local lower_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, Rod
 /// Compiles and independently verifies one lowered `IrFunc` via `x64_full`'s `compile_and_verify_fn`.
 local compile_one_verified(irf: IrFunc, sig: FnSig) -> UnitImage | CompileErr = match compile_and_verify_fn(
   irf,
-  RA_MAX_CALLEE_GPRS,
-  RA_MAX_CALLER_GPRS,
-  RA_MAX_XMMS,
+  COMP_SPEC[#raMaxCalleeGprs],
+  COMP_SPEC[#raMaxCallerGprs],
+  COMP_SPEC[#raMaxXmms],
   sig.init_sec_gpr,
   0,
 ) {
@@ -265,7 +240,7 @@ local validate_composed_relocs(comp: ComposedText, total_global_syms: int) -> bo
   roff = gi(comp.reloc_offs, i, -1);
   rsym = gi(comp.reloc_syms, i, -2);
   sym_ok = rsym >= RELOC_SYM_BI_MIN && rsym <= RELOC_SYM_RODATA || rsym >= 0 && rsym < total_global_syms;
-  if roff < 0 || roff + RELOC_SLOT_BYTES > comp.code.len || !sym_ok {
+  if roff < 0 || roff + COMP_SPEC[#relocSlotBytes] > comp.code.len || !sym_ok {
     ok' = false;
   };
 }.ok;
@@ -453,13 +428,13 @@ check_source(src: Utf8String) -> CheckSummary | CompileErr = check_workspace(
 /// Maps a [CompileErr] to a distinct negative integer status code for pure benchmark wrappers.
 local err_to_neg_code(err: CompileErr) -> int = match err {
   #err(d) -> match d.kind {
-    #parse -> ERR_CODE_PARSE,
-    #check -> ERR_CODE_CHECK,
-    #lower -> ERR_CODE_LOWER,
-    #backend -> ERR_CODE_BACKEND,
-    #crypto -> ERR_CODE_CRYPTO,
-    #format -> ERR_CODE_FORMAT,
-    #importCycle -> ERR_CODE_IMPORT_CYCLE,
+    #parse -> COMP_ERR_CODE[#parse],
+    #check -> COMP_ERR_CODE[#check],
+    #lower -> COMP_ERR_CODE[#lower],
+    #backend -> COMP_ERR_CODE[#backend],
+    #crypto -> COMP_ERR_CODE[#crypto],
+    #format -> COMP_ERR_CODE[#format],
+    #importCycle -> COMP_ERR_CODE[#importCycle],
   },
 };
 
@@ -485,6 +460,6 @@ bench_compile_workspace_elf_len(
 stage1_pure_self_check() -> int {
   src = "add2(a: int, b: int) -> int = a + b * 2;\nmain() -> int = add2(10, 16);\n";
   elf_len = bench_compile_source_elf_len(src);
-  o1 = bench_o1_classify_probe(SELF_CHECK_PROBE_KEY);
-  if elf_len > SELF_CHECK_MIN_ELF_BYTES then elf_len * SELF_CHECK_DIGEST_SCALE + o1 else -1
+  o1 = bench_o1_classify_probe(SELF_CHECK_SPEC[#probeKey]);
+  if elf_len > SELF_CHECK_SPEC[#minElfBytes] then elf_len * SELF_CHECK_SPEC[#digestScale] + o1 else -1
 }

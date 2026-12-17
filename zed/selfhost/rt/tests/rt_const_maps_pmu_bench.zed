@@ -1,0 +1,54 @@
+//! Pure-Zed unit tests and Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for upgraded `rt/` constant-map
+//! modules (`codec_base64`, `codec_hex`, `limits_parse`, `tls_record`, `rpc_split`).
+
+import rt.codec_base64.{decode_base64_into, encode_base64};
+
+import rt.codec_hex.{decode_hex_into, encode_hex};
+
+import rt.limits_parse.{bytes_from_text, nanos_from_text};
+
+import rt.rpc_split.{rt_rpc_checksum_bytes, rt_rpc_header_bytes, rt_rpc_version};
+
+import rt.tls_record.{max_tls_ciphertext, max_tls_plaintext, tls_ct_application_data};
+
+/// Deterministic byte generation parameters for codec benchmarks.
+local RT_BENCH_SPEC = { #byteMod -> 256, #stride -> 7 };
+
+/// Benchmarks `O(n)` Base64 + Hex encoding via upgraded `rt` total singleton-key constant maps.
+bench_alloc_rt_codecs(n: int[1..]) -> int {
+  raw = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i * RT_BENCH_SPEC[#stride] mod RT_BENCH_SPEC[#byteMod]);
+  }.out;
+  (_, b64_n) = encode_base64(raw, []);
+  (_, hex_n) = encode_hex(raw, []);
+  b64_n + hex_n
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) TLS and RPC constant-map accessors.
+bench_o1_rt_protocol_consts(n: int[0..]) -> int = max_tls_plaintext()
+  + max_tls_ciphertext()
+  + tls_ct_application_data()
+  + rt_rpc_header_bytes()
+  + rt_rpc_checksum_bytes()
+  + rt_rpc_version()
+  + n;
+
+/// Verifies exact behavioral parity of upgraded `rt` constant-map codecs and parsers.
+test_rt_upgraded_constant_maps_parity() -> bool {
+  raw = [104, 105, 33];
+  (b64, b64_len) = encode_base64(raw, []);
+  (dec_b64, b64_st) = decode_base64_into(b64, 0, [0, 0, 0]);
+  b64_ok = b64_len == 4 && match b64_st { #written(k) -> k == 3, _ -> false } && dec_b64 == raw;
+  (hx, hx_len) = encode_hex(raw, []);
+  (dec_hx, hx_st) = decode_hex_into(hx, 0, [0, 0, 0]);
+  hx_ok = hx_len == 6 && match hx_st { #written(k) -> k == 3, _ -> false } && dec_hx == raw;
+  lim_ok = match nanos_from_text("2ms") { #limitErr(_) -> false, n -> n == 2000000 }
+    && match bytes_from_text("4KiB") { #limitErr(_) -> false, b -> b == 4096 };
+  proto_ok = max_tls_plaintext() == 16384 && rt_rpc_header_bytes() == 52;
+  b64_ok && hx_ok && lim_ok && proto_ok
+}
+
+/// Runs all `rt` constant-map parity tests, returning `0` on full pass.
+main() -> int = if test_rt_upgraded_constant_maps_parity() then 0 else 1;

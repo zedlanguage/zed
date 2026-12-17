@@ -35,21 +35,6 @@ import kernel.value_types.{
 
 import num.error.{Ord, ord_is_eq, ord_is_lt};
 
-/// Three-region join policy: drop (`0`).
-POL_DROP = 0;
-
-/// Three-region join policy: keep (`1`).
-POL_KEEP = 1;
-
-/// Three-region join policy: assert empty (`2`).
-POL_ASSERT_EMPTY = 2;
-
-/// Absence placeholder atom tag `#none` (`1`).
-ABS_NONE = 1;
-
-/// Absence placeholder atom tag `#notFound` (`2`).
-ABS_NOT_FOUND = 2;
-
 /// `Join3` bitmask flag: custom handlers present (`1024`).
 JOIN3_FLAG_HAS_HANDLERS = 1024;
 
@@ -59,29 +44,23 @@ JOIN3_FLAG_LEFT_SEMI = 2048;
 /// Two-bit field mask for packed `join3` policy and absence codes.
 JOIN3_FIELD_MASK = 3;
 
-/// Bit shift of the `both_pol` 2-bit field in `join3` flags.
-JOIN3_BOTH_SHIFT = 2;
+/// Three-region join policy codes (`drop`, `keep`, `assertEmpty`).
+local JOIN_POL = { #drop -> 0, #keep -> 1, #assertEmpty -> 2 };
 
-/// Bit shift of the `right_pol` 2-bit field in `join3` flags.
-JOIN3_RIGHT_SHIFT = 4;
+/// Absence placeholder atom codes (`none`, `notFound`).
+local JOIN_ABS = { #none -> 1, #notFound -> 2 };
 
-/// Bit shift of the `left_abs` 2-bit field in `join3` flags.
-JOIN3_LEFT_ABS_SHIFT = 6;
-
-/// Bit shift of the `right_abs` 2-bit field in `join3` flags.
-JOIN3_RIGHT_ABS_SHIFT = 8;
-
-/// Base argument count for `join3` without handler closures (`left`, `right`, `flags`).
-JOIN3_BASE_ARITY = 3;
-
-/// Full argument count for `join3` with `on_left`, `on_both`, and `on_right` closures.
-JOIN3_HANDLER_ARITY = 6;
-
-/// Expected parameter count for `on_left` and `on_right` closures `(key, val)`.
-JOIN3_SIDE_HANDLER_PARAMS = 2;
-
-/// Expected parameter count for `on_both` closure `(key, left_val, right_val)`.
-JOIN3_BOTH_HANDLER_PARAMS = 3;
+/// Bit shifts and arity counts for packed `join3` operands and handlers.
+local JOIN3_SPEC = {
+  #bothShift -> 2,
+  #rightShift -> 4,
+  #leftAbsShift -> 6,
+  #rightAbsShift -> 8,
+  #baseArity -> 3,
+  #handlerArity -> 6,
+  #sideParams -> 2,
+  #bothParams -> 3,
+};
 
 /// Decoded `Join3` configuration (`join_prims.rs::Join3Cfg`).
 ///
@@ -106,10 +85,10 @@ struct Join3Cfg {
 /// Decodes a packed `Join3` [flags] word into [Join3Cfg].
 join3_cfg_decode(flags: int) -> Join3Cfg = Join3Cfg(
   left_pol: bitAnd(flags, JOIN3_FIELD_MASK),
-  both_pol: bitAnd(shr(flags, JOIN3_BOTH_SHIFT), JOIN3_FIELD_MASK),
-  right_pol: bitAnd(shr(flags, JOIN3_RIGHT_SHIFT), JOIN3_FIELD_MASK),
-  left_abs: bitAnd(shr(flags, JOIN3_LEFT_ABS_SHIFT), JOIN3_FIELD_MASK),
-  right_abs: bitAnd(shr(flags, JOIN3_RIGHT_ABS_SHIFT), JOIN3_FIELD_MASK),
+  both_pol: bitAnd(shr(flags, JOIN3_SPEC[#bothShift]), JOIN3_FIELD_MASK),
+  right_pol: bitAnd(shr(flags, JOIN3_SPEC[#rightShift]), JOIN3_FIELD_MASK),
+  left_abs: bitAnd(shr(flags, JOIN3_SPEC[#leftAbsShift]), JOIN3_FIELD_MASK),
+  right_abs: bitAnd(shr(flags, JOIN3_SPEC[#rightAbsShift]), JOIN3_FIELD_MASK),
   has_handlers: bitAnd(flags, JOIN3_FLAG_HAS_HANDLERS) != 0,
   left_semi: bitAnd(flags, JOIN3_FLAG_LEFT_SEMI) != 0,
 );
@@ -125,7 +104,7 @@ struct Join3Handlers { active: bool, on_left: ValId, on_both: ValId, on_right: V
 
 /// Returns the absence atom ([#notFound] or [#none]) for [abs_tag].
 absence_atom(va: ValArena, abs_tag: int, atoms: BuiltinAtoms) -> (ValArena, ValId) = if abs_tag
-  == ABS_NOT_FOUND { val_atom(va, atoms.not_found) } else { val_atom(va, atoms.none) };
+  == JOIN_ABS[#notFound] { val_atom(va, atoms.not_found) } else { val_atom(va, atoms.none) };
 
 /// Materializes and canonically sorts `[FamilyEntry]` for `Join3` / `JoinDiff`.
 sorted_entries_of(
@@ -150,15 +129,15 @@ emit_join3_left(
   call_cb: (CollStore, ValId, [ValId]) -> CollRes,
 ) -> CollRes = if handlers.active {
   two_arg = match val_get(store.vals, handlers.on_left) {
-    #closure(c) -> c.params.len == JOIN3_SIDE_HANDLER_PARAMS,
+    #closure(c) -> c.params.len == JOIN3_SPEC[#sideParams],
     _ -> false,
   };
   call_cb(store, handlers.on_left, if two_arg then [k, v_a] else [v_a])
-} else if cfg.both_pol == POL_KEEP {
+} else if cfg.both_pol == JOIN_POL[#keep] {
   (va1, abs_v) = absence_atom(store.vals, cfg.right_abs, atoms);
   (va2, tup) = val_tuple(va1, [v_a, abs_v]);
   coll_from_val_res(store, #ok(va2, tup))
-} else if cfg.right_pol == POL_KEEP && cfg.both_pol == POL_DROP {
+} else if cfg.right_pol == JOIN_POL[#keep] && cfg.both_pol == JOIN_POL[#drop] {
   (va1, av) = val_atom_payload(store.vals, atoms.left, [v_a]);
   coll_from_val_res(store, #ok(va1, av))
 } else { #ok(store, v_a) };
@@ -174,7 +153,7 @@ emit_join3_both(
   call_cb: (CollStore, ValId, [ValId]) -> CollRes,
 ) -> CollRes = if handlers.active {
   three_arg = match val_get(store.vals, handlers.on_both) {
-    #closure(c) -> c.params.len == JOIN3_BOTH_HANDLER_PARAMS,
+    #closure(c) -> c.params.len == JOIN3_SPEC[#bothParams],
     _ -> false,
   };
   call_cb(store, handlers.on_both, if three_arg then [k, v_a, v_b] else [v_a, v_b])
@@ -194,15 +173,15 @@ emit_join3_right(
   call_cb: (CollStore, ValId, [ValId]) -> CollRes,
 ) -> CollRes = if handlers.active {
   two_arg = match val_get(store.vals, handlers.on_right) {
-    #closure(c) -> c.params.len == JOIN3_SIDE_HANDLER_PARAMS,
+    #closure(c) -> c.params.len == JOIN3_SPEC[#sideParams],
     _ -> false,
   };
   call_cb(store, handlers.on_right, if two_arg then [k, v_b] else [v_b])
-} else if cfg.both_pol == POL_KEEP {
+} else if cfg.both_pol == JOIN_POL[#keep] {
   (va1, abs_v) = absence_atom(store.vals, cfg.left_abs, atoms);
   (va2, tup) = val_tuple(va1, [abs_v, v_b]);
   coll_from_val_res(store, #ok(va2, tup))
-} else if cfg.left_pol == POL_KEEP && cfg.both_pol == POL_DROP {
+} else if cfg.left_pol == JOIN_POL[#keep] && cfg.both_pol == JOIN_POL[#drop] {
   (va1, av) = val_atom_payload(store.vals, atoms.right, [v_b]);
   coll_from_val_res(store, #ok(va1, av))
 } else { #ok(store, v_b) };
@@ -227,9 +206,9 @@ step_join3_emit(
   key: ValId,
   has_handlers: bool,
   res: CollRes,
-) -> Join3MergeSt = if pol == POL_ASSERT_EMPTY {
+) -> Join3MergeSt = if pol == JOIN_POL[#assertEmpty] {
   Join3MergeSt(cur_s:, out:, err_slot:, assert_bad: true, has_err: false, err_v: #outOfFuel)
-} else if pol != POL_KEEP {
+} else if pol != JOIN_POL[#keep] {
   Join3MergeSt(cur_s:, out:, err_slot:, assert_bad:, has_err: false, err_v: #outOfFuel)
 } else {
   match res {
@@ -287,19 +266,19 @@ step_join3_pair(
   atoms: BuiltinAtoms,
   call_cb: (CollStore, ValId, [ValId]) -> CollRes,
 ) -> (Join3MergeSt, OptVal, OptVal, OptVal) = if ord_is_lt(ord) {
-  r: CollRes = if cfg.left_pol == POL_KEEP {
+  r: CollRes = if cfg.left_pol == JOIN_POL[#keep] {
     emit_join3_left(cur_s, el.key, el.val, cfg, handlers, atoms, call_cb)
   } else { #ok(cur_s, el.val) };
   nx = step_join3_emit(cur_s, out, err_l, assert_bad, cfg.left_pol, el.key, cfg.has_handlers, r);
   (nx, nx.err_slot, err_b, err_r)
 } else if ord_is_eq(ord) {
-  r: CollRes = if cfg.both_pol == POL_KEEP {
+  r: CollRes = if cfg.both_pol == JOIN_POL[#keep] {
     emit_join3_both(cur_s, el.key, el.val, er.val, cfg, handlers, call_cb)
   } else { #ok(cur_s, el.val) };
   nx = step_join3_emit(cur_s, out, err_b, assert_bad, cfg.both_pol, el.key, cfg.has_handlers, r);
   (nx, err_l, nx.err_slot, err_r)
 } else {
-  r: CollRes = if cfg.right_pol == POL_KEEP {
+  r: CollRes = if cfg.right_pol == JOIN_POL[#keep] {
     emit_join3_right(cur_s, er.key, er.val, cfg, handlers, atoms, call_cb)
   } else { #ok(cur_s, er.val) };
   nx = step_join3_emit(cur_s, out, err_r, assert_bad, cfg.right_pol, er.key, cfg.has_handlers, r);
@@ -389,21 +368,23 @@ eval_join3_with(
   call_cb: (CollStore, ValId, [ValId]) -> CollRes,
 ) -> CollRes {
   prim: Prim = #join3;
-  if args.len != JOIN3_BASE_ARITY && args.len != JOIN3_HANDLER_ARITY { #err(#typeMismatch(prim)) } else {
+  if args.len != JOIN3_SPEC[#baseArity] && args.len != JOIN3_SPEC[#handlerArity] {
+    #err(#typeMismatch(prim))
+  } else {
     lhs = args[0] else #outOfBounds -> ValId(raw: 0);
     rhs = args[1] else #outOfBounds -> ValId(raw: 0);
-    fv = args[JOIN3_SIDE_HANDLER_PARAMS] else #outOfBounds -> ValId(raw: 0);
+    fv = args[JOIN3_SPEC[#sideParams]] else #outOfBounds -> ValId(raw: 0);
     match expect_i64(store.vals, fv, prim) {
       #err(e) -> #err(e),
       #ok(flags) -> {
         cfg = join3_cfg_decode(flags);
-        if cfg.has_handlers && args.len != JOIN3_HANDLER_ARITY { #err(#typeMismatch(prim)) } else {
+        if cfg.has_handlers && args.len != JOIN3_SPEC[#handlerArity] { #err(#typeMismatch(prim)) } else {
           handlers = if cfg.has_handlers {
             Join3Handlers(
               active: true,
-              on_left: args[JOIN3_BASE_ARITY] else #outOfBounds -> ValId(raw: 0),
-              on_both: args[JOIN3_BASE_ARITY + 1] else #outOfBounds -> ValId(raw: 0),
-              on_right: args[JOIN3_BASE_ARITY + 2] else #outOfBounds -> ValId(raw: 0),
+              on_left: args[JOIN3_SPEC[#baseArity]] else #outOfBounds -> ValId(raw: 0),
+              on_both: args[JOIN3_SPEC[#baseArity] + 1] else #outOfBounds -> ValId(raw: 0),
+              on_right: args[JOIN3_SPEC[#baseArity] + 2] else #outOfBounds -> ValId(raw: 0),
             )
           } else {
             Join3Handlers(

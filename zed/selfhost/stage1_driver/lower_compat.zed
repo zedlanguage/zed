@@ -107,54 +107,30 @@ pad_default_args(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal]) -> (Emit, [
   }
 };
 
-/// ASCII horizontal tab byte (`'\t'`).
-local ASCII_TAB = 9;
-
-/// ASCII line-feed byte (`'\n'`).
-local ASCII_LF = 10;
-
-/// ASCII carriage-return byte (`'\r'`).
-local ASCII_CR = 13;
-
-/// ASCII space byte (`' '`).
-local ASCII_SPACE = 32;
-
-/// ASCII double-quote byte (`'"'`).
-local ASCII_DQUOTE = 34;
-
-/// ASCII `'0'` byte.
-local ASCII_DIGIT_0 = 48;
-
-/// ASCII `'9'` byte.
-local ASCII_DIGIT_9 = 57;
-
-/// ASCII colon byte (`':'`).
-local ASCII_COLON = 58;
-
-/// ASCII `'A'` byte.
-local ASCII_UPPER_A = 65;
-
-/// ASCII `'Z'` byte.
-local ASCII_UPPER_Z = 90;
-
-/// ASCII backslash byte (`'\\'`).
-local ASCII_BACKSLASH = 92;
-
-/// ASCII underscore byte (`'_'`).
-local ASCII_UNDERSCORE = 95;
-
-/// ASCII `'a'` byte.
-local ASCII_LOWER_A = 97;
-
-/// ASCII `'z'` byte.
-local ASCII_LOWER_Z = 122;
+/// ASCII byte codes for grammar field-name scanning.
+local G_ASCII = {
+  #tab -> 9,
+  #lf -> 10,
+  #cr -> 13,
+  #space -> 32,
+  #dquote -> 34,
+  #digit0 -> 48,
+  #digit9 -> 57,
+  #colon -> 58,
+  #upperA -> 65,
+  #upperZ -> 90,
+  #backslash -> 92,
+  #underscore -> 95,
+  #lowerA -> 97,
+  #lowerZ -> 122,
+};
 
 /// Returns `true` if ASCII byte [b] is an identifier start or continuation character (`a-z`, `A-Z`, `0-9`,
 /// `_`).
-local is_g_ident_byte(b: int) -> bool = b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z
-  || b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z
-  || b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9
-  || b == ASCII_UNDERSCORE;
+local is_g_ident_byte(b: int) -> bool = b >= G_ASCII[#lowerA] && b <= G_ASCII[#lowerZ]
+  || b >= G_ASCII[#upperA] && b <= G_ASCII[#upperZ]
+  || b >= G_ASCII[#digit0] && b <= G_ASCII[#digit9]
+  || b == G_ASCII[#underscore];
 
 /// Extracts declared field names (`ident:`) from a normalized `struct Name grammar { ... }` body string.
 extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
@@ -168,15 +144,15 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
     while i < n;
     b = body.byte_at(i) else #outOfBounds -> 0;
     if in_str {
-      if b == ASCII_BACKSLASH && i + 1 < n {
+      if b == G_ASCII[#backslash] && i + 1 < n {
         i' = i + 2;
       } else {
-        if b == ASCII_DQUOTE {
+        if b == G_ASCII[#dquote] {
           in_str' = false;
         };
         i' = i + 1;
       };
-    } else if b == ASCII_DQUOTE {
+    } else if b == G_ASCII[#dquote] {
       in_str' = true;
       tok_start' = -1;
       tok_end' = -1;
@@ -187,7 +163,7 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
         tok_end' = -1;
       };
       i' = i + 1;
-    } else if b == ASCII_COLON && tok_start >= 0 {
+    } else if b == G_ASCII[#colon] && tok_start >= 0 {
       te = if tok_end >= 0 then tok_end else i;
       if te > tok_start {
         nm = body.slice(tok_start, te);
@@ -198,7 +174,7 @@ extract_grammar_field_names(body: Utf8String) -> [Utf8String] {
       tok_start' = -1;
       tok_end' = -1;
       i' = i + 1;
-    } else if b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR {
+    } else if b == G_ASCII[#space] || b == G_ASCII[#tab] || b == G_ASCII[#lf] || b == G_ASCII[#cr] {
       if tok_start >= 0 && tok_end < 0 {
         tok_end' = i;
       };

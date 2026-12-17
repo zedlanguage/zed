@@ -1,0 +1,50 @@
+//! Standalone 4-way differential parity driver
+//! (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF`) exercising upgraded `kernel` (`O(n)`
+//! `.concat` loops) and `rt` (constant maps) paths.
+
+import intern.interner.{interner_new};
+
+import kernel.family_trie.{val_cache_key};
+
+import kernel.keypath.{keypath_from_steps, keypath_show};
+
+import kernel.keypath_diag.{format_value_diag};
+
+import kernel.lineage_key.{keypath_struct_key};
+
+import kernel.prim_str.{decode_utf8_strict};
+
+import kernel.reduce.{fold_concat_strings};
+
+import kernel.value_types.{val_arena_new, val_i64, val_str, val_tuple};
+
+import rt.rpc_split.{rt_rpc_checksum_bytes, rt_rpc_header_bytes, rt_rpc_version};
+
+import rt.tls_record.{max_tls_ciphertext, max_tls_plaintext, tls_ct_application_data};
+
+/// Executes upgraded `kernel` and `rt` paths and returns a deterministic integer checksum.
+main() -> int {
+  va0 = val_arena_new();
+  (va1, s0) = val_str(va0, "zed");
+  (va2, s1) = val_str(va1, "-");
+  (va3, s2) = val_str(va2, "selfhost");
+  it = interner_new();
+  n_fold = match fold_concat_strings(va3, [s0, s1, s2]) {
+    #ok(va4, vid) -> format_value_diag(va4, vid, it).byte_len,
+    _ -> 0,
+  };
+  n_utf8 = match decode_utf8_strict([122, 101, 100, 33]) { #ok(s) -> s.byte_len, _ -> 0 };
+  kp = keypath_from_steps([#rank(1), #gen(2), #wave(3, [4, 5])]);
+  n_kp = keypath_show(va3, kp, it).byte_len + keypath_struct_key(va3, kp).byte_len;
+  (va4, i0) = val_i64(va3, 10);
+  (va5, i1) = val_i64(va4, 20);
+  (va6, tup) = val_tuple(va5, [i0, i1]);
+  n_trie = val_cache_key(va6, tup).byte_len + format_value_diag(va6, tup, it).byte_len;
+  n_proto = max_tls_plaintext()
+    + max_tls_ciphertext()
+    + tls_ct_application_data()
+    + rt_rpc_header_bytes()
+    + rt_rpc_checksum_bytes()
+    + rt_rpc_version();
+  n_fold + n_utf8 + n_kp + n_trie + n_proto
+}

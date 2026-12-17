@@ -1,0 +1,26 @@
+//! Fail-closed negative controls for Core-0 Hardware-PMU `1x -> 8x` scaling (`PortCaps = []`).
+//!
+//! Both functions MUST fail under
+//! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --require-pmu --dot-assign`:
+//! - `bench_alloc_neg_quadratic_concat`: reproduces the pre-fix `O(n^2)` string `++` loop (`~64x` scaling)
+//! - `bench_o1_neg_unexpected_alloc`: allocates an `O(n)` buffer inside a `bench_o1_*` zero-alloc benchmark
+
+/// Negative control: quadratic `O(n^2)` string concatenation loop (must fail `< 10.5x` linear cap).
+bench_alloc_neg_quadratic_concat(n: int[1..]) -> int {
+  out = loop i {
+    initial .s = "";
+    while i < n;
+    s' = s ++ "abcd";
+  }.s;
+  out.byte_len
+}
+
+/// Negative control: unexpected `O(n)` heap allocation inside an `O(1)` zero-allocation benchmark.
+bench_o1_neg_unexpected_alloc(n: int[1..]) -> int {
+  xs = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(i);
+  }.acc;
+  xs.len
+}

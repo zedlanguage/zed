@@ -34,18 +34,21 @@ type DiagTask = #val(ValId) | #text(Utf8String) | #fieldPrefix(Utf8String);
 /// Pushes a joined diagnostic sequence `open e0, e1, ... close` onto [stack].
 ///
 /// ## Params
-/// - [out]: `Utf8String`.
+/// - [parts]: Array of `Utf8String` output fragments.
 /// - [open]: `Utf8String`.
 /// - [close]: `Utf8String`.
 /// - [items]: Array of [ValId].
 /// - [stack]: Array of [DiagTask].
 ///
 /// ## Returns
-/// `( Utf8String, [DiagTask], )` result.
-push_joined_diag(out: Utf8String, open: Utf8String, close: Utf8String, items: [ValId], stack: [DiagTask]) -> (
-  Utf8String,
-  [DiagTask],
-) {
+/// `( [Utf8String], [DiagTask], )` result.
+push_joined_diag(
+  parts: [Utf8String],
+  open: Utf8String,
+  close: Utf8String,
+  items: [ValId],
+  stack: [DiagTask],
+) -> ([Utf8String], [DiagTask]) {
   s0 = stack.push(#text(close));
   s1 = loop i {
     initial .st = s0;
@@ -55,36 +58,36 @@ push_joined_diag(out: Utf8String, open: Utf8String, close: Utf8String, items: [V
     s_v = st.push(#val(v));
     st' = if idx > 0 then s_v.push(#text(", ")) else s_v;
   }.st;
-  (out ++ open, s1)
+  (parts.push(open), s1)
 }
 
-/// Renders one `ValNode` onto the diagnostic output and worklist.
+/// Renders one `ValNode` onto the diagnostic output buffer and worklist.
 ///
 /// ## Params
 /// - [va]: [ValArena].
 /// - [vid]: [ValId].
 /// - [interner]: `StringInterner`.
-/// - [out]: `Utf8String`.
+/// - [parts]: Array of `Utf8String` output fragments.
 /// - [rest]: Array of [DiagTask].
 ///
 /// ## Returns
-/// `( Utf8String, [DiagTask], )` result.
-step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, out: Utf8String, rest: [DiagTask]) -> (
-  Utf8String,
+/// `( [Utf8String], [DiagTask], )` result.
+step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, parts: [Utf8String], rest: [DiagTask]) -> (
+  [Utf8String],
   [DiagTask],
 ) = match val_get(va, vid) {
-  #unit -> (out ++ "()", rest),
-  #bool(b) -> (out ++ (if b then "true" else "false"), rest),
-  #int(i) -> (out ++ int_to_string(i), rest),
-  #rat(r) -> (out ++ rat_to_string(r), rest),
-  #f64(f) -> (out ++ canon_f64_to_string(f), rest),
-  #str(s) -> (out ++ debug_escape_str(s), rest),
-  #bytes(bs) -> (out ++ "bytes(" ++ int_dec_str(bs.len) ++ ")", rest),
+  #unit -> (parts.push("()"), rest),
+  #bool(b) -> (parts.push(if b then "true" else "false"), rest),
+  #int(i) -> (parts.push(int_to_string(i)), rest),
+  #rat(r) -> (parts.push(rat_to_string(r)), rest),
+  #f64(f) -> (parts.push(canon_f64_to_string(f)), rest),
+  #str(s) -> (parts.push(debug_escape_str(s)), rest),
+  #bytes(bs) -> (parts.push("bytes(" ++ int_dec_str(bs.len) ++ ")"), rest),
   #atom(name, payload) -> {
-    o0 = out ++ "#" ++ interner_resolve_or_empty(interner, name);
-    if payload.len == 0 then (o0, rest) else push_joined_diag(o0, "(", ")", payload, rest)
+    p0 = parts.push("#" ++ interner_resolve_or_empty(interner, name));
+    if payload.len == 0 then (p0, rest) else push_joined_diag(p0, "(", ")", payload, rest)
   },
-  #tuple(xs) -> push_joined_diag(out, "(", ")", xs, rest),
+  #tuple(xs) -> push_joined_diag(parts, "(", ")", xs, rest),
   #record(fs) -> {
     ordered = sort_hash_sym_entries(fs, opt_interner_some(interner));
     d = HashNamedSym(has_name: false, name: "", sym: SymId(raw: 0), val: ValId(raw: 0));
@@ -96,22 +99,22 @@ step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, out: Utf8Strin
       st1 = st.push(#val(e.val)).push(#fieldPrefix(e.name));
       st' = if idx > 0 then st1.push(#text(", ")) else st1;
     }.st;
-    (out ++ "{", s1)
+    (parts.push("{"), s1)
   },
-  #keyPath(xs) -> push_joined_diag(out, "[", "]", xs, rest),
+  #keyPath(xs) -> push_joined_diag(parts, "[", "]", xs, rest),
   #range(r) -> {
     s_str = int_to_string(r.start);
     r_str = match r.end {
       #none -> s_str ++ "..",
       e -> if r.inclusive then s_str ++ "..=" ++ int_to_string(e) else s_str ++ "..<" ++ int_to_string(e),
     };
-    (out ++ r_str, rest)
+    (parts.push(r_str), rest)
   },
-  #intervalSet(ivs) -> (out ++ "IntervalSet(" ++ int_dec_str(ivs.len) ++ ")", rest),
-  #family(es) -> (out ++ "family(" ++ int_dec_str(es.len) ++ ")", rest),
-  #closure(cl) -> (out ++ "closure(t" ++ int_dec_str(cl.body.raw) ++ ")", rest),
-  #lazy(fid) -> (out ++ "lazy(f" ++ int_dec_str(fid.raw) ++ ")", rest),
-  #unboundKey -> (out ++ "<unbound>", rest),
+  #intervalSet(ivs) -> (parts.push("IntervalSet(" ++ int_dec_str(ivs.len) ++ ")"), rest),
+  #family(es) -> (parts.push("family(" ++ int_dec_str(es.len) ++ ")"), rest),
+  #closure(cl) -> (parts.push("closure(t" ++ int_dec_str(cl.body.raw) ++ ")"), rest),
+  #lazy(fid) -> (parts.push("lazy(f" ++ int_dec_str(fid.raw) ++ ")"), rest),
+  #unboundKey -> (parts.push("<unbound>"), rest),
 };
 
 /// Iteratively formats [root] for diagnostic provenance strings (`keypath_hash.rs::format_value_diag`).
@@ -125,25 +128,26 @@ step_diag_val(va: ValArena, vid: ValId, interner: StringInterner, out: Utf8Strin
 /// `Utf8String` result.
 format_value_diag(va: ValArena, root: ValId, interner: StringInterner) -> Utf8String {
   empty_d: [DiagTask] = [];
-  loop {
-    initial .out = "";
+  parts = loop {
+    initial .acc: [Utf8String] = [];
     initial .stack: [DiagTask] = [#val(root)];
     while stack.len > 0;
     (rest, task) = stack.pop() else #empty -> (empty_d, #text(""));
     match task {
       #text(s) -> {
-        out' = out ++ s;
+        acc' = acc.push(s);
         stack' = rest;
       },
       #fieldPrefix(nm) -> {
-        out' = out ++ nm ++ ": ";
+        acc' = acc.push(nm ++ ": ");
         stack' = rest;
       },
       #val(vid) -> {
-        (o1, s1) = step_diag_val(va, vid, interner, out, rest);
-        out' = o1;
+        (p1, s1) = step_diag_val(va, vid, interner, acc, rest);
+        acc' = p1;
         stack' = s1;
       },
     };
-  }.out
+  }.acc;
+  parts.concat("")
 }
