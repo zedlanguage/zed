@@ -159,12 +159,22 @@ pub fn edit_source(
 /// callers when inside a `zed.manifest` package), and atomically writes the
 /// canonical formatted `.zed` file(s) to disk unless `opts.dry_run` is set.
 pub fn edit_file(path: &Path, opts: &EditOptions) -> Result<EditOutput, DriverError> {
-    let canonical = fs::canonicalize(path).map_err(io_err)?;
-    if let Some(pkg_root) = discover_package_root(&canonical) {
+    if let Some(pkg_root) = discover_package_root(path) {
         return edit_package_file(path, &pkg_root, opts);
     }
+    if fs::symlink_metadata(path)
+        .map_err(io_err)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(io_err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink edit target `{}`", path.display()),
+        )));
+    }
+    let canonical = fs::canonicalize(path).map_err(io_err)?;
     let _lock = acquire_path_lock(&canonical)?;
-    let source = fs::read_to_string(&canonical).map_err(io_err)?;
+    let source = crate::workspace_fs::read_to_string_nofollow(&canonical).map_err(io_err)?;
     let name = path.display().to_string();
     let mut out = edit_source(&name, &source, opts)?;
     if !opts.dry_run {
@@ -222,4 +232,23 @@ pub fn render_edit(out: &EditOutput, json: bool) -> String {
     w.field_str("formatted", &out.formatted);
     w.end_obj();
     w.finish()
+}
+
+pub(crate) fn canonicalize_confined_edit_target(
+    path: &Path,
+    pkg_root: &Path,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), DriverError> {
+    let canon_path = fs::canonicalize(path).map_err(io_err)?;
+    let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
+    if !canon_path.starts_with(&canon_root) {
+        return Err(io_err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing edit target `{}` outside package root `{}`",
+                path.display(),
+                pkg_root.display()
+            ),
+        )));
+    }
+    Ok((canon_path, canon_root))
 }

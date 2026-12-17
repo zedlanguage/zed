@@ -105,13 +105,23 @@ fn write_temp_file(
     Ok(guard)
 }
 
+fn existing_regular_perms(path: &Path, meta: &fs::Metadata) -> Result<Permissions, DriverError> {
+    if meta.file_type().is_symlink() || meta.is_dir() {
+        return Err(io_err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing symlink or directory target `{}`", path.display()),
+        )));
+    }
+    Ok(meta.permissions())
+}
+
 /// Atomically writes `bytes` to `path` via an exclusively created bounded-length
 /// sibling temp file (`create_new(true)`), preserving existing permissions,
 /// flushing via `sync_all`, replacing via `fs::rename`, and removing the temp
 /// file on any failure.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), DriverError> {
-    let existing_perms = match fs::metadata(path) {
-        Ok(meta) => Some(meta.permissions()),
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) => Some(existing_regular_perms(path, &meta)?),
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(io_err(err)),
     };
@@ -179,7 +189,7 @@ where
 }
 
 fn stage_batch<'a>(files: &[(&'a Path, &[u8])]) -> Result<Vec<StagedWrite<'a>>, DriverError> {
-    stage_batch_with_meta(files, |p| fs::metadata(p))
+    stage_batch_with_meta(files, |p| fs::symlink_metadata(p))
 }
 
 fn stage_batch_with_meta<'a, M>(
@@ -196,7 +206,7 @@ where
         }
         let (backup, existing_perms) = match meta_fn(dest) {
             Ok(meta) => {
-                let perms = meta.permissions();
+                let perms = existing_regular_perms(dest, &meta)?;
                 let orig = fs::read(dest).map_err(io_err)?;
                 let bak = write_temp_file(dest, ".zedc-bak-", &orig, Some(perms.clone()))?;
                 (Some(bak), Some(perms))
@@ -456,7 +466,6 @@ mod tests {
         let third = tmp.dir.join("third.zed");
         fs::write(&existing, b"final_a\n").unwrap();
         fs::write(&third, b"final_c\n").unwrap();
-
         let mut pub_calls = 0usize;
         let double_err = atomic_write_batch_with_renames(
             &[
@@ -479,13 +488,8 @@ mod tests {
         assert!(msg.contains(".zedc-bak-"), "msg={msg}");
         let preserved_baks: Vec<PathBuf> = fs::read_dir(&tmp.dir)
             .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(".zedc-bak-"))
-            })
+            .filter_map(|e| Some(e.ok()?.path()))
+            .filter(|p| p.to_string_lossy().contains(".zedc-bak-"))
             .collect();
         assert_eq!(preserved_baks.len(), 1, "baks={preserved_baks:?}");
         assert_eq!(fs::read_to_string(&preserved_baks[0]).unwrap(), "final_a\n");

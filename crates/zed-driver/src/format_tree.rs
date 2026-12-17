@@ -171,8 +171,14 @@ pub fn format_source_verified(file_name: &str, source: &str) -> Result<FormatOut
 /// Skips hidden directories (starting with `.`) and build artifact directories
 /// (`build`, `target`), and never follows directory symlinks.
 pub fn discover_zed_files(root: &Path) -> Result<Vec<PathBuf>, DriverError> {
-    let meta = fs::metadata(root)
+    let meta = fs::symlink_metadata(root)
         .map_err(|err| DriverError::Io(format!("failed to inspect `{}`: {err}", root.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(DriverError::Io(format!(
+            "refusing symlink path `{}`",
+            root.display()
+        )));
+    }
     if meta.is_file() {
         return Ok(vec![root.to_path_buf()]);
     }
@@ -266,7 +272,7 @@ fn format_one_file<F>(
 where
     F: Fn(&str, &str) -> Result<FormatOutput, DriverError>,
 {
-    let source = match fs::read_to_string(file) {
+    let source = match crate::workspace_fs::read_to_string_nofollow(file) {
         Ok(text) => text,
         Err(err) => return FormatFileStatus::Failed(format!("failed to read file: {err}")),
     };
@@ -294,6 +300,31 @@ where
         Ok(()) => FormatFileStatus::Formatted,
         Err(err) => FormatFileStatus::Failed(format!("atomic write failed: {err}")),
     }
+}
+
+/// Reads a UTF-8 regular file with `O_NOFOLLOW` on Unix, rejecting symlinks and non-files.
+pub(crate) fn read_to_string_nofollow(path: &Path) -> std::io::Result<String> {
+    use std::io::{ErrorKind, Read as _};
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let nofollow = crate::pure_zed_be::private_dir::unix_o_nofollow();
+        if nofollow != 0 {
+            opts.custom_flags(nofollow);
+        }
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing non-regular file `{}`", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(text)
 }
 
 fn should_skip_dir(path: &Path) -> bool {

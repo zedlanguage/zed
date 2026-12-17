@@ -233,7 +233,7 @@ pub fn build_mock_port_host(
     let Some(path) = spec_path else {
         return Ok(host);
     };
-    let text = fs::read_to_string(path).map_err(io_err)?;
+    let text = crate::workspace_fs::read_to_string_nofollow(path).map_err(io_err)?;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {

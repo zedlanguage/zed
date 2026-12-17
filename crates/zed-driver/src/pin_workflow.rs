@@ -18,7 +18,7 @@ use crate::pin_ops::{
 };
 use crate::pin_ops_diamond::verify_hash_scoped_lockfile_entries;
 use crate::workspace_diags::{pin_mismatch_to_doc, pin_parse_error_to_doc};
-use crate::workspace_fs::atomic_write_file;
+use crate::workspace_fs::{atomic_write_file, read_confined_pkg_file};
 use crate::workspace_loader::{
     LoadedUnit, LoadedWorkspace, PackageConfig, discover_package_root, load_workspace_for_repin,
     load_workspace_from_file,
@@ -46,7 +46,11 @@ pub fn pin_workspace(
     check_blocking_workspace_errors(&ws)?;
 
     let pins_path = pkg_root.join("zed.pins");
-    let mut pin_file = load_existing_pins(&pins_path);
+    let old_pins_raw = read_confined_pins_opt(&pkg_root)?;
+    let mut pin_file = old_pins_raw
+        .as_deref()
+        .and_then(|text| PinFile::parse(FileId::SYNTHETIC, text).ok())
+        .unwrap_or_default();
     if check_only || (!repin && !ws.pin_mismatches.is_empty()) {
         return Ok(PinReport {
             pins_path,
@@ -61,7 +65,7 @@ pub fn pin_workspace(
     let updated_files = rewrite_inline_pins(&ws, &target_hashes, repin)?;
     refresh_pin_entries(&ws, &mut pin_file)?;
     let canonical_pins = pin_file.format_canonical();
-    let old_pins = fs::read_to_string(&pins_path).ok();
+    let old_pins = old_pins_raw;
     let pins_file_changed = old_pins.as_deref() != Some(canonical_pins.as_str());
     if pins_file_changed {
         atomic_write_file(&pins_path, canonical_pins.as_bytes())?;
@@ -228,6 +232,12 @@ pub(crate) fn record_missing_lockfile_pins(
 }
 
 fn resolve_pin_entry(entry_or_root: &Path) -> Result<(PathBuf, PathBuf), DriverError> {
+    if fs::symlink_metadata(entry_or_root).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing symlink pin target `{}`", entry_or_root.display()),
+        )));
+    }
     let abs = fs::canonicalize(entry_or_root).unwrap_or_else(|_| entry_or_root.to_path_buf());
     if abs.is_dir() {
         let root = discover_package_root(&abs).unwrap_or_else(|| abs.clone());
@@ -249,11 +259,14 @@ fn resolve_pin_entry(entry_or_root: &Path) -> Result<(PathBuf, PathBuf), DriverE
     }
 }
 
-fn load_existing_pins(pins_path: &Path) -> PinFile {
-    fs::read_to_string(pins_path)
-        .ok()
-        .and_then(|text| PinFile::parse(FileId::SYNTHETIC, &text).ok())
-        .unwrap_or_default()
+fn read_confined_pins_opt(pkg_root: &Path) -> Result<Option<String>, DriverError> {
+    let pins_path = pkg_root.join("zed.pins");
+    if let Err(err) = fs::symlink_metadata(&pins_path)
+        && err.kind() == std::io::ErrorKind::NotFound
+    {
+        return Ok(None);
+    }
+    read_confined_pkg_file(pkg_root, "zed.pins").map(|(_, text)| Some(text))
 }
 
 fn find_first_root_zed_file(root: &Path) -> Option<PathBuf> {

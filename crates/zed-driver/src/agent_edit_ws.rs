@@ -37,15 +37,14 @@ pub(crate) fn edit_package_file(
     pkg_root: &Path,
     opts: &EditOptions,
 ) -> Result<EditOutput, DriverError> {
-    let canon_path = fs::canonicalize(path).map_err(io_err)?;
-    let canon_root = fs::canonicalize(pkg_root).map_err(io_err)?;
+    let (canon_path, canon_root) =
+        crate::agent_edit::canonicalize_confined_edit_target(path, pkg_root)?;
     let mut pkg_files = discover_own_package_zed_files_checked(&canon_root)?;
     if !pkg_files.contains(&canon_path) {
         pkg_files.push(canon_path.clone());
     }
     let _locks = acquire_sorted_path_locks(&pkg_files)?;
-
-    let source = fs::read_to_string(&canon_path).map_err(io_err)?;
+    let source = crate::workspace_fs::read_to_string_nofollow(&canon_path).map_err(io_err)?;
     let old_hash = hash_source_hex(&source);
     let expected = opts.expect_hash.trim().to_ascii_lowercase();
     if old_hash != expected {

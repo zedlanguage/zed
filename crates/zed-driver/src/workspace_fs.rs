@@ -10,6 +10,7 @@ use zed_hash::{Domain, Hasher};
 use zed_resolve::{PackageManifest, is_valid_zed_name, parse_manifest};
 use zed_span::{FileId, SourceMap};
 
+pub(crate) use crate::format_tree::read_to_string_nofollow;
 use crate::pure_zed_be::private_dir::{open_lock_file_nofollow, resolve_default_private_dir};
 pub(crate) use crate::workspace_atomic::atomic_write_batch;
 pub use crate::workspace_atomic::atomic_write_file;
@@ -170,7 +171,7 @@ pub(crate) fn read_confined_pkg_file(
             ),
         )));
     }
-    let text = fs::read_to_string(&canon_file).map_err(io_err)?;
+    let text = read_to_string_nofollow(&canon_file).map_err(io_err)?;
     Ok((path, text))
 }
 
@@ -366,7 +367,12 @@ pub(crate) fn apply_non_overlapping_edits(
     let mut out = String::with_capacity(source.len().saturating_add(extra));
     let mut cursor = 0usize;
     for (s, e, rep) in edits {
-        if s < cursor {
+        if s < cursor
+            || s > e
+            || e > source.len()
+            || !source.is_char_boundary(s)
+            || !source.is_char_boundary(e)
+        {
             continue;
         }
         out.push_str(&source[cursor..s]);

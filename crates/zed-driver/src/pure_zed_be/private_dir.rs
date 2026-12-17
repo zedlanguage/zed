@@ -326,7 +326,7 @@ pub(crate) fn open_lock_file_nofollow(lock_path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
-const fn unix_o_nofollow() -> i32 {
+pub(crate) const fn unix_o_nofollow() -> i32 {
     #[cfg(all(
         target_os = "linux",
         any(
