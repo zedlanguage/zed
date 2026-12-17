@@ -1,0 +1,380 @@
+//! Opt-in zero-overhead runtime value and loop-stage tracing for [EvalSession].
+//!
+//! Disabled (`active = false`) by default so normal kernel execution pays zero allocation and zero per-step
+//! tracking cost.
+//!
+//! Mirrors: crates/zed-kernel/src/eval_trace.rs
+
+import intern.interner.{SymId};
+
+import kernel.error.{OptVal, opt_val_none, opt_val_some};
+
+import kernel.eval_hooks.{EvalBreakValRes, EvalHooks, call_materialize_value_with_mode};
+
+import kernel.eval_state.{EvalSession};
+
+import kernel.eval_types.{Frame};
+
+import kernel.family.{family_get};
+
+import kernel.fix_tx.{value_contains_fix_pending};
+
+import kernel.value_ord.{value_has_lazy};
+
+import kernel.value_types.{FamilyId, ValArena, ValId};
+
+/// Default maximum early stage snapshots retained per traced kernel variable.
+DEFAULT_MAX_TRACE_STAGES = 64;
+
+/// Bounded materialization fuel budget used by [take_value_trace].
+TRACE_MATERIALIZE_FUEL = 50000;
+
+/// Minimum retained early stage capacity enforced by [eval_value_trace_new].
+local MIN_TRACE_STAGES = 1;
+
+/// Unit step increment for sequential stage counters.
+local STEP_INC = 1;
+
+/// Initial counter value for empty traces.
+local ZERO_COUNT = 0;
+
+/// Sentinel zero raw identifier for fallback lookups.
+local ZERO_RAW = 0;
+
+/// Single step/iteration snapshot of a traced kernel binding or loop variable.
+///
+/// ## Fields
+/// - [step]: Zero-based sequential evaluation/iteration index (`0, 1, 2, ...`).
+/// - [value]: Evaluated runtime [ValId] at [step].
+struct StageValue { step: int, value: ValId }
+
+/// Accumulated evaluation history for one kernel [SymId].
+///
+/// ## Fields
+/// - [stages]: Early stage snapshots capped at `max_stages`.
+/// - [total_stages]: Total number of times this variable was bound or stepped during evaluation.
+/// - [last_value]: Final value observed (preserved even when `total_stages > max_stages`).
+struct VarValueTrace { stages: [StageValue], total_stages: int, last_value: OptVal }
+
+/// Optional [VarValueTrace] lookup result.
+///
+/// ## Fields
+/// - [valid]: Whether a trace entry was found.
+/// - [trace]: Recorded [VarValueTrace] when [valid] is `true`.
+struct OptVarValueTrace { valid: bool, trace: VarValueTrace }
+
+/// Opt-in runtime value and loop-stage trace recorded alongside [EvalSession].
+///
+/// ## Fields
+/// - [max_stages]: Maximum early stage snapshots retained per variable (`>= 1`).
+/// - [vars]: Recorded variable histories indexed by `SymId.raw`.
+struct EvalValueTrace { max_stages: int, vars: Map(int, VarValueTrace) }
+
+/// Optional [EvalValueTrace] wrapper mirroring `Option<Box<EvalValueTrace>>` on [EvalSession].
+///
+/// ## Fields
+/// - [active]: Whether opt-in runtime value tracing is enabled.
+/// - [trace]: Accumulated [EvalValueTrace] when [active] is `true`.
+struct OptEvalValueTrace { active: bool, trace: EvalValueTrace }
+
+/// Constructs an empty [VarValueTrace] with zero recorded stages.
+///
+/// ## Returns
+/// Empty [VarValueTrace].
+var_value_trace_empty() -> VarValueTrace = VarValueTrace(
+  stages: [],
+  total_stages: ZERO_COUNT,
+  last_value: opt_val_none(),
+);
+
+/// Records one observed [value] snapshot into [vt], retaining up to [max_stages] early stages while always
+/// incrementing `total_stages` and updating `last_value`.
+///
+/// ## Params
+/// - [vt]: Existing [VarValueTrace].
+/// - [value]: Observed runtime [ValId].
+/// - [max_stages]: Maximum early stage snapshots retained.
+///
+/// ## Returns
+/// Updated [VarValueTrace].
+var_value_trace_record(vt: VarValueTrace, value: ValId, max_stages: int) -> VarValueTrace {
+  step = vt.total_stages;
+  stages = vt.stages;
+  next_stages = if stages.len < max_stages { stages.push(StageValue(step:, value:)) } else { stages };
+  VarValueTrace(stages: next_stages, total_stages: step + STEP_INC, last_value: opt_val_some(value))
+}
+
+/// Returns early stage snapshots plus the final stage `(total_stages - 1)` appended when
+/// `total_stages > stages.len`.
+///
+/// ## Params
+/// - [vt]: Recorded [VarValueTrace].
+///
+/// ## Returns
+/// Ordered `[StageValue]` snapshot list including the final stage when truncated.
+var_value_trace_stages_with_final(vt: VarValueTrace) -> [StageValue] = if vt.total_stages > vt.stages.len
+  && vt.last_value.valid {
+  vt.stages.push(StageValue(step: vt.total_stages - STEP_INC, value: vt.last_value.val))
+} else { vt.stages };
+
+/// Creates an empty [EvalValueTrace] retaining up to `max(max_stages, 1)` early stages per variable.
+///
+/// ## Params
+/// - [max_stages]: Requested early stage retention cap.
+///
+/// ## Returns
+/// Fresh [EvalValueTrace].
+eval_value_trace_new(max_stages: int) -> EvalValueTrace {
+  cap = if max_stages < MIN_TRACE_STAGES { MIN_TRACE_STAGES } else { max_stages };
+  EvalValueTrace(max_stages: cap, vars: {})
+}
+
+/// Creates an empty [EvalValueTrace] using [DEFAULT_MAX_TRACE_STAGES].
+///
+/// ## Returns
+/// Default [EvalValueTrace].
+eval_value_trace_default() -> EvalValueTrace = eval_value_trace_new(DEFAULT_MAX_TRACE_STAGES);
+
+/// Returns the maximum early stage snapshot cap configured on [tr].
+///
+/// ## Params
+/// - [tr]: [EvalValueTrace].
+///
+/// ## Returns
+/// Configured `max_stages` cap.
+eval_value_trace_max_stages(tr: EvalValueTrace) -> int = tr.max_stages;
+
+/// Returns all traced variable histories indexed by `SymId.raw`.
+///
+/// ## Params
+/// - [tr]: [EvalValueTrace].
+///
+/// ## Returns
+/// Map from `SymId.raw` to [VarValueTrace].
+eval_value_trace_vars(tr: EvalValueTrace) -> Map(int, VarValueTrace) = tr.vars;
+
+/// Looks up the recorded [VarValueTrace] for [sym], if observed.
+///
+/// ## Params
+/// - [tr]: [EvalValueTrace].
+/// - [sym]: Traced variable [SymId].
+///
+/// ## Returns
+/// [OptVarValueTrace] indicating presence and recorded history.
+eval_value_trace_get(tr: EvalValueTrace, sym: SymId) -> OptVarValueTrace = match tr.vars.get(sym.raw) {
+  #notFound -> OptVarValueTrace(valid: false, trace: var_value_trace_empty()),
+  vt -> OptVarValueTrace(valid: true, trace: vt),
+};
+
+/// Records a single binding evaluation for [sym] into [tr], ignoring speculative definedness-`fix` pending
+/// sentinel values.
+///
+/// ## Params
+/// - [tr]: Existing [EvalValueTrace].
+/// - [va]: Value arena used to inspect [value] for pending sentinels.
+/// - [sym]: Variable [SymId].
+/// - [value]: Bound runtime [ValId].
+///
+/// ## Returns
+/// Updated [EvalValueTrace].
+eval_value_trace_record_bind(
+  tr: EvalValueTrace,
+  va: ValArena,
+  sym: SymId,
+  value: ValId,
+) -> EvalValueTrace = if value_contains_fix_pending(va, value) { tr } else {
+  cur = match tr.vars.get(sym.raw) { #notFound -> var_value_trace_empty(), vt -> vt };
+  next_vt = var_value_trace_record(cur, value, tr.max_stages);
+  tr with { vars = tr.vars.set(sym.raw, next_vt) }
+};
+
+/// Constructs a disabled [OptEvalValueTrace] paying zero tracking overhead.
+///
+/// ## Returns
+/// Disabled [OptEvalValueTrace].
+opt_eval_value_trace_none() -> OptEvalValueTrace = OptEvalValueTrace(
+  active: false,
+  trace: eval_value_trace_default(),
+);
+
+/// Enables opt-in runtime value tracing capped at `max(max_stages, 1)` early steps per variable
+/// (`with_value_trace`).
+///
+/// ## Params
+/// - [max_stages]: Requested early stage retention cap.
+///
+/// ## Returns
+/// Active [OptEvalValueTrace].
+with_value_trace(max_stages: int) -> OptEvalValueTrace = OptEvalValueTrace(
+  active: true,
+  trace: eval_value_trace_new(max_stages),
+);
+
+/// Records a binding event when [opt] tracing is active (`trace_var_bind`).
+///
+/// ## Params
+/// - [opt]: Active or disabled [OptEvalValueTrace].
+/// - [va]: Value arena for pending-sentinel inspection.
+/// - [sym]: Variable [SymId].
+/// - [val]: Bound runtime [ValId].
+///
+/// ## Returns
+/// Updated [OptEvalValueTrace].
+trace_var_bind(
+  opt: OptEvalValueTrace,
+  va: ValArena,
+  sym: SymId,
+  val: ValId,
+) -> OptEvalValueTrace = if !opt.active { opt } else {
+  opt with { trace = eval_value_trace_record_bind(opt.trace, va, sym, val) }
+};
+
+/// Records all `#restoreBind` bindings newly pushed in [added_frames] from [s]'s environment when [opt]
+/// tracing is active (`trace_restored_binds`).
+///
+/// ## Params
+/// - [opt]: Active or disabled [OptEvalValueTrace].
+/// - [s]: Active [EvalSession].
+/// - [added_frames]: Frames pushed by a match or destructuring bind.
+///
+/// ## Returns
+/// Updated [OptEvalValueTrace].
+trace_restored_binds(
+  opt: OptEvalValueTrace,
+  s: EvalSession,
+  added_frames: [Frame],
+) -> OptEvalValueTrace = if !opt.active { opt } else {
+  next_tr = loop i {
+    initial .tr = opt.trace;
+    while i < added_frames.len;
+    fr = added_frames[i] else #outOfBounds -> #restoreBind(SymId(raw: ZERO_RAW), opt_val_none());
+    tr' = match fr {
+      #restoreBind(name, _) -> match s.env.get(name.raw) {
+        #notFound -> tr,
+        val -> eval_value_trace_record_bind(tr, s.store.vals, name, val),
+      },
+      _ -> tr,
+    };
+  }.tr;
+  opt with { trace = next_tr }
+};
+
+/// Records a committed definedness-`fix` key/value pair for [fix_id] when [opt] tracing is active
+/// (`trace_definedness_commit`).
+///
+/// ## Params
+/// - [opt]: Active or disabled [OptEvalValueTrace].
+/// - [s]: Active [EvalSession].
+/// - [fix_id]: Committed definedness-fix [FamilyId].
+/// - [key]: Committed key [ValId].
+/// - [val]: Committed value [ValId].
+///
+/// ## Returns
+/// Updated [OptEvalValueTrace].
+trace_definedness_commit(
+  opt: OptEvalValueTrace,
+  s: EvalSession,
+  fix_id: FamilyId,
+  key: ValId,
+  val: ValId,
+) -> OptEvalValueTrace = if !opt.active { opt } else {
+  nd = family_get(s.families, fix_id);
+  if !nd.valid { opt } else {
+    match nd.node {
+      #definednessFix(self_var, key_var, _, _, _, _, _) -> {
+        tr1 = eval_value_trace_record_bind(opt.trace, s.store.vals, key_var, key);
+        tr2 = eval_value_trace_record_bind(tr1, s.store.vals, self_var, val);
+        opt with { trace = tr2 }
+      },
+      _ -> opt,
+    }
+  }
+};
+
+/// Materializes one recorded [ValId] using [mat_fn] if it contains a finite lazy handle, keeping the original
+/// value on any evaluation break.
+local materialize_opt_lazy(s: EvalSession, mat_fn: (EvalSession, ValId) -> EvalBreakValRes, val: ValId) -> (
+  EvalSession,
+  ValId,
+) = if value_has_lazy(s.store.vals, val) {
+  match mat_fn(s, val) { #ok(s1, mat) -> (s1, mat), #brk(s1, _) -> (s1, val) }
+} else { (s, val) };
+
+/// Materializes all lazy stage snapshots and `last_value` inside a single [VarValueTrace].
+local materialize_var_trace(
+  s: EvalSession,
+  mat_fn: (EvalSession, ValId) -> EvalBreakValRes,
+  vt: VarValueTrace,
+) -> (EvalSession, VarValueTrace) {
+  st_loop = loop i {
+    initial .ses = s;
+    initial .out: [StageValue] = [];
+    while i < vt.stages.len;
+    st = vt.stages[i] else #outOfBounds -> StageValue(step: ZERO_COUNT, value: ValId(raw: ZERO_RAW));
+    (ses1, mat_v) = materialize_opt_lazy(ses, mat_fn, st.value);
+    ses' = ses1;
+    out' = out.push(StageValue(step: st.step, value: mat_v));
+  };
+  (s_final, last_final) = if vt.last_value.valid {
+    (s2, mat_last) = materialize_opt_lazy(st_loop.ses, mat_fn, vt.last_value.val);
+    (s2, opt_val_some(mat_last))
+  } else { (st_loop.ses, vt.last_value) };
+  (s_final, vt with { stages = st_loop.out, last_value = last_final })
+}
+
+/// Extracts and materializes the recorded [EvalValueTrace] using [mat_fn] under [TRACE_MATERIALIZE_FUEL],
+/// restoring the session's original fuel budget afterwards.
+///
+/// ## Params
+/// - [s]: Active [EvalSession].
+/// - [mat_fn]: Deep finite-lazy materialization callback.
+/// - [opt]: Active or disabled [OptEvalValueTrace].
+///
+/// ## Returns
+/// Tuple `(restored_session, materialized_opt_trace)`.
+take_value_trace_with(
+  s: EvalSession,
+  mat_fn: (EvalSession, ValId) -> EvalBreakValRes,
+  opt: OptEvalValueTrace,
+) -> (EvalSession, OptEvalValueTrace) = if !opt.active { (s, opt) } else {
+  saved_has_fuel = s.has_fuel;
+  saved_fuel = s.fuel_left;
+  s_budget = s with { has_fuel = true, fuel_left = TRACE_MATERIALIZE_FUEL };
+  ks = opt.trace.vars.keys;
+  res = loop i {
+    initial .ses = s_budget;
+    initial .vars = opt.trace.vars;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> ZERO_RAW;
+    (ses1, vars1) = match vars.get(k) {
+      #notFound -> (ses, vars),
+      vt -> {
+        (ses_m, vt_m) = materialize_var_trace(ses, mat_fn, vt);
+        (ses_m, vars.set(k, vt_m))
+      },
+    };
+    ses' = ses1;
+    vars' = vars1;
+  };
+  s_restored = res.ses with { has_fuel = saved_has_fuel, fuel_left = saved_fuel };
+  (s_restored, OptEvalValueTrace(active: true, trace: opt.trace with { vars = res.vars }))
+};
+
+/// Extracts and materializes the recorded [EvalValueTrace] via [EvalHooks] under [TRACE_MATERIALIZE_FUEL],
+/// restoring the session's original fuel budget afterwards (`take_value_trace`).
+///
+/// ## Params
+/// - [s]: Active [EvalSession].
+/// - [h]: Cross-module [EvalHooks].
+/// - [opt]: Active or disabled [OptEvalValueTrace].
+///
+/// ## Returns
+/// Tuple `(restored_session, materialized_opt_trace)`.
+take_value_trace(s: EvalSession, h: EvalHooks, opt: OptEvalValueTrace) -> (
+  EvalSession,
+  OptEvalValueTrace,
+) = take_value_trace_with(
+  s,
+  (ses: EvalSession, v: ValId) -> call_materialize_value_with_mode(ses, h, v, true),
+  opt,
+);

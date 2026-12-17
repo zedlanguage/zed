@@ -1,0 +1,217 @@
+//! Pure-Zed unit tests for `zed/selfhost/kernel/eval_trace.zed` mirroring
+//! `crates/zed-kernel/src/eval_trace.rs`.
+
+import intern.interner.{SymId, interner_new};
+
+import kernel.error.{builtin_atoms_from_interner, opt_val_none};
+
+import kernel.eval_hooks.{EvalBreakValRes};
+
+import kernel.eval_state.{EvalSession, eval_session_new, session_alloc_val};
+
+import kernel.eval_trace.{
+  DEFAULT_MAX_TRACE_STAGES,
+  StageValue,
+  TRACE_MATERIALIZE_FUEL,
+  eval_value_trace_default,
+  eval_value_trace_get,
+  eval_value_trace_max_stages,
+  eval_value_trace_new,
+  eval_value_trace_record_bind,
+  eval_value_trace_vars,
+  opt_eval_value_trace_none,
+  take_value_trace_with,
+  trace_definedness_commit,
+  trace_restored_binds,
+  trace_var_bind,
+  var_value_trace_empty,
+  var_value_trace_record,
+  var_value_trace_stages_with_final,
+  with_value_trace,
+};
+
+import kernel.eval_types.{Frame, eval_config_default};
+
+import kernel.family.{family_alloc, opt_family_id_none};
+
+import kernel.fix_tx.{FIX_PENDING_SYM_RAW, session_fix_pending_atom};
+
+import kernel.port.{memory_ports_new};
+
+import kernel.term.{term_arena_new};
+
+import kernel.value_types.{FamilyId, TermId, ValId, val_alloc, val_arena_new, val_i64};
+
+/// Fallback stage value used for out-of-bounds guards.
+local FALLBACK_STAGE = StageValue(step: -1, value: ValId(raw: 0));
+
+/// Maximum early stage cap for truncation tests.
+local SMALL_CAP = 3;
+
+/// Total observations pushed in truncation tests.
+local TRUNC_TOTAL = 10;
+
+/// Sample fuel budget for fuel-restoration checks.
+local SAMPLE_FUEL = 1234;
+
+/// Verifies `VarValueTrace` early-stage capping, `total_stages`, `last_value`, and `stages_with_final`.
+test_var_value_trace_cap_and_stages_with_final() -> bool {
+  vt0 = var_value_trace_empty();
+  empty_ok = vt0.stages.len == 0
+    && vt0.total_stages == 0
+    && !vt0.last_value.valid
+    && var_value_trace_stages_with_final(vt0).len == 0;
+  vt_under = var_value_trace_record(
+    var_value_trace_record(vt0, ValId(raw: 10), SMALL_CAP),
+    ValId(raw: 20),
+    SMALL_CAP,
+  );
+  under_all = var_value_trace_stages_with_final(vt_under);
+  under_ok = vt_under.stages.len == 2
+    && vt_under.total_stages == 2
+    && under_all.len == 2
+    && vt_under.last_value.valid
+    && vt_under.last_value.val.raw == 20;
+  vt_over = loop i {
+    initial .vt = vt0;
+    while i < TRUNC_TOTAL;
+    vt' = var_value_trace_record(vt, ValId(raw: 100 + i), SMALL_CAP);
+  }.vt;
+  over_all = var_value_trace_stages_with_final(vt_over);
+  s0 = over_all[0] else #outOfBounds -> FALLBACK_STAGE;
+  s2 = over_all[2] else #outOfBounds -> FALLBACK_STAGE;
+  s_fin = over_all[3] else #outOfBounds -> FALLBACK_STAGE;
+  over_ok = vt_over.stages.len == SMALL_CAP
+    && vt_over.total_stages == TRUNC_TOTAL
+    && over_all.len == SMALL_CAP + 1
+    && s0.step == 0
+    && s0.value.raw == 100
+    && s2.step == 2
+    && s2.value.raw == 102
+    && s_fin.step == TRUNC_TOTAL - 1
+    && s_fin.value.raw == 109;
+  empty_ok && under_ok && over_ok
+}
+
+/// Verifies `eval_value_trace_new` minimum-1 clamping, `eval_value_trace_default`, and symbol lookups.
+test_eval_value_trace_new_default_and_lookup() -> bool {
+  tr_zero = eval_value_trace_new(0);
+  tr_neg = eval_value_trace_new(-7);
+  tr_def = eval_value_trace_default();
+  caps_ok = eval_value_trace_max_stages(tr_zero) == 1
+    && eval_value_trace_max_stages(tr_neg) == 1
+    && eval_value_trace_max_stages(tr_def) == DEFAULT_MAX_TRACE_STAGES
+    && TRACE_MATERIALIZE_FUEL == 50000;
+  sym_a = SymId(raw: 7);
+  miss = eval_value_trace_get(tr_def, sym_a);
+  (va1, v1) = val_i64(val_arena_new(), 42);
+  tr1 = eval_value_trace_record_bind(tr_def, va1, sym_a, v1);
+  hit = eval_value_trace_get(tr1, sym_a);
+  caps_ok
+    && !miss.valid
+    && hit.valid
+    && hit.trace.total_stages == 1
+    && eval_value_trace_vars(tr1).keys.len == 1
+}
+
+/// Verifies `eval_value_trace_record_bind` skips direct and nested `FIX_PENDING_SYM` sentinel values.
+test_record_bind_filters_fix_pending_sentinels() -> bool {
+  va0 = val_arena_new();
+  (va1, v_ok) = val_i64(va0, 99);
+  (va2, v_pend) = val_alloc(va1, #atom(SymId(raw: FIX_PENDING_SYM_RAW), []));
+  (va3, v_nested) = val_alloc(va2, #tuple([v_ok, v_pend]));
+  sym_x = SymId(raw: 11);
+  tr0 = eval_value_trace_new(4);
+  tr1 = eval_value_trace_record_bind(tr0, va3, sym_x, v_pend);
+  tr2 = eval_value_trace_record_bind(tr1, va3, sym_x, v_nested);
+  tr3 = eval_value_trace_record_bind(tr2, va3, sym_x, v_ok);
+  skipped_ok = !eval_value_trace_get(tr1, sym_x).valid && !eval_value_trace_get(tr2, sym_x).valid;
+  hit = eval_value_trace_get(tr3, sym_x);
+  skipped_ok && hit.valid && hit.trace.total_stages == 1 && hit.trace.last_value.val.raw == v_ok.raw
+}
+
+/// Verifies disabled no-op behavior and active `trace_var_bind`, `trace_restored_binds`, and
+/// `trace_definedness_commit` hooks on an [EvalSession].
+test_disabled_and_active_session_hooks() -> bool {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va1, v_a) = val_i64(val_arena_new(), 11);
+  (va2, v_b) = val_i64(va1, 22);
+  sym_a = SymId(raw: 1);
+  sym_b = SymId(raw: 2);
+  sym_k = SymId(raw: 3);
+  sym_s = SymId(raw: 4);
+  env0: Map(int, ValId) = {};
+  env1 = env0.set(sym_a.raw, v_a).set(sym_b.raw, v_b);
+  s0 = eval_session_new(term_arena_new(), va2, env1, memory_ports_new(), atoms, eval_config_default());
+  (s1, v_pend) = session_fix_pending_atom(s0);
+  (st1, fa1, fid) = family_alloc(
+    s1.store,
+    s1.families,
+    #definednessFix(sym_s, sym_k, opt_family_id_none(), TermId(raw: 0), {}, {}, #pull),
+  );
+  s2 = s1 with { store = st1, families = fa1 };
+  frames: [Frame] = [#restoreBind(sym_a, opt_val_none()), #restoreBind(SymId(raw: 999), opt_val_none())];
+
+  off0 = opt_eval_value_trace_none();
+  off1 = trace_var_bind(off0, s2.store.vals, sym_a, v_a);
+  off2 = trace_restored_binds(off1, s2, frames);
+  off3 = trace_definedness_commit(off2, s2, fid, v_a, v_b);
+  off_ok = !off3.active && off3.trace.vars.keys.len == 0;
+
+  on0 = with_value_trace(4);
+  on1 = trace_var_bind(on0, s2.store.vals, sym_a, v_pend);
+  on2 = trace_restored_binds(on1, s2, frames);
+  on3 = trace_definedness_commit(on2, s2, fid, v_a, v_b);
+  on4 = trace_definedness_commit(on3, s2, FamilyId(raw: 999), v_a, v_b);
+  ga = eval_value_trace_get(on4.trace, sym_a);
+  gk = eval_value_trace_get(on4.trace, sym_k);
+  gs = eval_value_trace_get(on4.trace, sym_s);
+  on_ok = ga.valid
+    && ga.trace.total_stages == 1
+    && ga.trace.last_value.val.raw == v_a.raw
+    && gk.valid
+    && gk.trace.total_stages == 1
+    && gk.trace.last_value.val.raw == v_a.raw
+    && gs.valid
+    && gs.trace.total_stages == 1
+    && gs.trace.last_value.val.raw == v_b.raw;
+  off_ok && on_ok
+}
+
+/// Stub materializer replacing any `#lazy` handle with `#bool(true)` while verifying fuel budget.
+local stub_materialize(s: EvalSession, _v: ValId) -> EvalBreakValRes {
+  (s1, mat) = session_alloc_val(s, #bool(s.has_fuel && s.fuel_left == TRACE_MATERIALIZE_FUEL));
+  #ok(s1, mat)
+}
+
+/// Verifies `take_value_trace_with` materializes lazy stages under `TRACE_MATERIALIZE_FUEL` and restores the
+/// session's original fuel budget.
+test_take_value_trace_restores_fuel() -> bool {
+  (_, atoms) = builtin_atoms_from_interner(interner_new());
+  (va1, v_lazy) = val_alloc(val_arena_new(), #lazy(FamilyId(raw: 0)));
+  empty_env: Map(int, ValId) = {};
+  s0 = eval_session_new(term_arena_new(), va1, empty_env, memory_ports_new(), atoms, eval_config_default());
+  s1 = s0 with { has_fuel = true, fuel_left = SAMPLE_FUEL };
+  opt0 = with_value_trace(4);
+  opt1 = trace_var_bind(opt0, s1.store.vals, SymId(raw: 5), v_lazy);
+  (s_after, opt_after) = take_value_trace_with(s1, stub_materialize, opt1);
+  hit = eval_value_trace_get(opt_after.trace, SymId(raw: 5));
+  s_after.has_fuel
+    && s_after.fuel_left == SAMPLE_FUEL
+    && opt_after.active
+    && hit.valid
+    && hit.trace.last_value.val.raw != v_lazy.raw
+}
+
+/// Runs all pure-Zed `kernel.eval_trace` unit tests, returning `0` on full pass or a non-zero test index.
+main() -> int {
+  if !test_var_value_trace_cap_and_stages_with_final() {
+    1
+  } else if !test_eval_value_trace_new_default_and_lookup() {
+    2
+  } else if !test_record_bind_filters_fix_pending_sentinels() {
+    3
+  } else if !test_disabled_and_active_session_hooks() { 4 } else if !test_take_value_trace_restores_fuel() {
+    5
+  } else { 0 }
+}
