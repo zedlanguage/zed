@@ -1,34 +1,7 @@
 //! Round-8 adversarial exploit probes (`ARM64-R8-1..4`) and worst-case `O(B log B)` Lengauer–Tarjan
 //! diamond-ladder & comb-DAG CFG benchmark builders for `zed/backend/arm64_full/` (`PortCaps = []`).
 
-import consts.{
-  A64_OP_ADD_IMM,
-  A64_OP_ADR,
-  A64_OP_ADRP,
-  A64_OP_B,
-  A64_OP_BL,
-  A64_OP_CBZ,
-  A64_OP_CSEL,
-  A64_OP_CSET,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_REG,
-  A64_OP_LDR_UOFF,
-  A64_OP_LDUR,
-  A64_OP_MOVZ,
-  A64_OP_MSR_DIT,
-  A64_OP_ORR_REG,
-  A64_OP_RET,
-  A64_OP_STP_OFF,
-  A64_OP_STP_PRE,
-  A64_OP_STR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_STUR,
-  A64_OP_SUB_IMM,
-  A64_REG_FP,
-  A64_REG_LR,
-  A64_REG_SP,
-};
+import consts.{A64_OP, A64_REG, CT_ERR, MEETS_ERR};
 
 import ct_verify.{verify_ct_dit, verify_ct_dit_with_relocs};
 
@@ -224,155 +197,187 @@ local verify_r8_ir_probes() -> int {
 }
 
 local verify_r8_ct_probes() -> int {
-  stp = encode_inst(mk_inst(A64_OP_STP_PRE, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, -32, 0, 0));
-  fp = encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_FP, A64_REG_SP, 0, 0, 0, 0, 0));
-  ldp = encode_inst(mk_inst(A64_OP_LDP_POST, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 32, 0, 0));
-  d1 = encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 1, 0, 0));
-  d0 = encode_inst(mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, 0, 0, 0));
-  ret = encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0));
-  bl0 = encode_inst(mk_inst(A64_OP_BL, 0, 0, 0, 0, 0, 0, 0));
+  stp = encode_inst(mk_inst(A64_OP[#stp_pre], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], -32, 0, 0));
+  fp = encode_inst(mk_inst(A64_OP[#add_imm], A64_REG[#fp], A64_REG[#sp], 0, 0, 0, 0, 0));
+  ldp = encode_inst(mk_inst(A64_OP[#ldp_post], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 32, 0, 0));
+  d1 = encode_inst(mk_inst(A64_OP[#msr_dit], 0, 0, 0, 0, 1, 0, 0));
+  d0 = encode_inst(mk_inst(A64_OP[#msr_dit], 0, 0, 0, 0, 0, 0, 0));
+  ret = encode_inst(mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0));
+  bl0 = encode_inst(mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0));
   // 0: Entry dirty `NZCV` read via `CSEL`.
   c0 = verify_ct_dit(
-    [stp, fp, d1, encode_inst(mk_inst(A64_OP_CSEL, 1, 2, 3, 0, 0, cond_eq(), 0)), d0, ldp, ret],
+    [stp, fp, d1, encode_inst(mk_inst(A64_OP[#csel], 1, 2, 3, 0, 0, cond_eq(), 0)), d0, ldp, ret],
     0,
   );
   // 1: Entry dirty `NZCV` read via `CSET`.
   c1 = verify_ct_dit(
-    [stp, fp, d1, encode_inst(mk_inst(A64_OP_CSET, 1, 0, 0, 0, 0, cond_eq(), 0)), d0, ldp, ret],
+    [stp, fp, d1, encode_inst(mk_inst(A64_OP[#cset], 1, 0, 0, 0, 0, cond_eq(), 0)), d0, ldp, ret],
     0,
   );
   // 2: Post-`BL` dirty `NZCV` read via `CSEL` (even after `MSR DIT, #1`).
   c2 = verify_ct_dit_with_relocs(
-    [stp, fp, d1, bl0, d1, encode_inst(mk_inst(A64_OP_CSEL, 1, 2, 3, 0, 0, cond_eq(), 0)), d0, ldp, ret],
+    [stp, fp, d1, bl0, d1, encode_inst(mk_inst(A64_OP[#csel], 1, 2, 3, 0, 0, cond_eq(), 0)), d0, ldp, ret],
     [12],
     0,
   );
   // 3: Post-`BL` missing `MSR DIT, #1` before secret-tainted ALU op.
   c3 = verify_ct_dit_with_relocs(
-    [stp, fp, d1, bl0, encode_inst(mk_inst(A64_OP_ADD_IMM, 1, 0, 0, 0, 1, 0, 0)), d0, ldp, ret],
+    [stp, fp, d1, bl0, encode_inst(mk_inst(A64_OP[#add_imm], 1, 0, 0, 0, 1, 0, 0)), d0, ldp, ret],
     [12],
     0,
   );
   // 4: `RET x0` secret-address indirect jump hijack!
-  c4 = verify_ct_dit([stp, fp, d1, d0, ldp, encode_inst(mk_inst(A64_OP_RET, 0, 0, 0, 0, 0, 0, 0))], 1);
+  c4 = verify_ct_dit([stp, fp, d1, d0, ldp, encode_inst(mk_inst(A64_OP[#ret], 0, 0, 0, 0, 0, 0, 0))], 1);
   // 5: Leaf `MOVZ x30, #42; RET x30` return-address hijack!
-  c5 = verify_ct_dit([d1, encode_inst(mk_inst(A64_OP_MOVZ, A64_REG_LR, 0, 0, 0, 42, 0, 0)), d0, ret], 0);
+  c5 = verify_ct_dit([d1, encode_inst(mk_inst(A64_OP[#movz], A64_REG[#lr], 0, 0, 0, 42, 0, 0)), d0, ret], 0);
   // 6: Saved `x30` slot overwrite (`STR x1, [sp, #8]`) in `@cryptosafe`.
   c6 = verify_ct_dit(
-    [stp, fp, d1, encode_inst(mk_inst(A64_OP_STR_UOFF, 1, A64_REG_SP, 0, 0, 8, 0, 0)), d0, ldp, ret],
+    [stp, fp, d1, encode_inst(mk_inst(A64_OP[#str_uoff], 1, A64_REG[#sp], 0, 0, 8, 0, 0)), d0, ldp, ret],
     0,
   );
   // 7: Saved `x29` slot read (`LDR x1, [sp, #0]`) in `@cryptosafe`.
   c7 = verify_ct_dit(
-    [stp, fp, d1, encode_inst(mk_inst(A64_OP_LDR_UOFF, 1, A64_REG_SP, 0, 0, 0, 0, 0)), d0, ldp, ret],
+    [stp, fp, d1, encode_inst(mk_inst(A64_OP[#ldr_uoff], 1, A64_REG[#sp], 0, 0, 0, 0, 0)), d0, ldp, ret],
     0,
   );
   // 8: Epilogue `STR xzr, [sp, #8]` clobbering saved `x30` before `LDP x29, x30`.
   c8 = verify_ct_dit(
-    [stp, fp, d1, encode_inst(mk_inst(A64_OP_STR_UOFF, A64_REG_SP, A64_REG_SP, 0, 0, 8, 0, 0)), d0, ldp, ret],
+    [
+      stp,
+      fp,
+      d1,
+      encode_inst(mk_inst(A64_OP[#str_uoff], A64_REG[#sp], A64_REG[#sp], 0, 0, 8, 0, 0)),
+      d0,
+      ldp,
+      ret,
+    ],
     0,
   );
   // 9: Unrelocated `B #0` fake external tail call rejected; relocated `B #0` accepted!
-  b_tail = encode_inst(mk_inst(A64_OP_B, 0, 0, 0, 0, 0, 0, 0));
+  b_tail = encode_inst(mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0));
   c9_bad = verify_ct_dit([stp, fp, d1, d0, ldp, b_tail], 0);
   c9_ok = verify_ct_dit_with_relocs([stp, fp, d1, d0, ldp, b_tail], [20], 0);
-  (if !c0.ok && c0.error_code == 4 then 1 else 0)
-    + (if !c1.ok && c1.error_code == 4 then 2 else 0)
-    + (if !c2.ok && c2.error_code == 4 then 4 else 0)
-    + (if !c3.ok && c3.error_code == 5 then 8 else 0)
-    + (if !c4.ok && c4.error_code == 3 then 16 else 0)
-    + (if !c5.ok && c5.error_code == 4 then 32 else 0)
-    + (if !c6.ok && c6.error_code == 4 then 64 else 0)
-    + (if !c7.ok && c7.error_code == 4 then 128 else 0)
-    + (if !c8.ok && c8.error_code == 4 then 256 else 0)
+  (if !c0.ok && c0.error_code == CT_ERR[#secret_addr] then 1 else 0)
+    + (if !c1.ok && c1.error_code == CT_ERR[#secret_addr] then 2 else 0)
+    + (if !c2.ok && c2.error_code == CT_ERR[#secret_addr] then 4 else 0)
+    + (if !c3.ok && c3.error_code == CT_ERR[#dit_frame] then 8 else 0)
+    + (if !c4.ok && c4.error_code == CT_ERR[#secret_ctrl] then 16 else 0)
+    + (if !c5.ok && c5.error_code == CT_ERR[#secret_addr] then 32 else 0)
+    + (if !c6.ok && c6.error_code == CT_ERR[#secret_addr] then 64 else 0)
+    + (if !c7.ok && c7.error_code == CT_ERR[#secret_addr] then 128 else 0)
+    + (if !c8.ok && c8.error_code == CT_ERR[#secret_addr] then 256 else 0)
     + (if !c9_bad.ok && c9_ok.ok then 512 else 0)
 }
 
 local verify_r8_meets_lo() -> int {
-  stp = encode_inst(mk_inst(A64_OP_STP_PRE, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, -32, 0, 0));
-  fp = encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_FP, A64_REG_SP, 0, 0, 0, 0, 0));
-  ldp = encode_inst(mk_inst(A64_OP_LDP_POST, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 32, 0, 0));
-  ret = encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0));
+  stp = encode_inst(mk_inst(A64_OP[#stp_pre], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], -32, 0, 0));
+  fp = encode_inst(mk_inst(A64_OP[#add_imm], A64_REG[#fp], A64_REG[#sp], 0, 0, 0, 0, 0));
+  ldp = encode_inst(mk_inst(A64_OP[#ldp_post], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 32, 0, 0));
+  ret = encode_inst(mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0));
   // 0: `STR x1, [sp, #8]` overwriting saved `x30` in `Meets`.
-  m0 = verify_meets([stp, fp, encode_inst(mk_inst(A64_OP_STR_UOFF, 1, A64_REG_SP, 0, 0, 8, 0, 0)), ldp, ret]);
+  m0 = verify_meets(
+    [stp, fp, encode_inst(mk_inst(A64_OP[#str_uoff], 1, A64_REG[#sp], 0, 0, 8, 0, 0)), ldp, ret],
+  );
   // 1: `LDR x1, [sp, #0]` and `LDR x1, [sp, #8]` reading saved `x29`/`x30` in `Meets`.
   m1a = verify_meets(
-    [stp, fp, encode_inst(mk_inst(A64_OP_LDR_UOFF, 1, A64_REG_SP, 0, 0, 0, 0, 0)), ldp, ret],
+    [stp, fp, encode_inst(mk_inst(A64_OP[#ldr_uoff], 1, A64_REG[#sp], 0, 0, 0, 0, 0)), ldp, ret],
   );
   m1b = verify_meets(
-    [stp, fp, encode_inst(mk_inst(A64_OP_LDR_UOFF, 1, A64_REG_SP, 0, 0, 8, 0, 0)), ldp, ret],
+    [stp, fp, encode_inst(mk_inst(A64_OP[#ldr_uoff], 1, A64_REG[#sp], 0, 0, 8, 0, 0)), ldp, ret],
   );
   // 2: `LDR x1, [x29, #0]` and `STR x1, [x29, #8]` in `Meets`.
   m2a = verify_meets(
-    [stp, fp, encode_inst(mk_inst(A64_OP_LDR_UOFF, 1, A64_REG_FP, 0, 0, 0, 0, 0)), ldp, ret],
+    [stp, fp, encode_inst(mk_inst(A64_OP[#ldr_uoff], 1, A64_REG[#fp], 0, 0, 0, 0, 0)), ldp, ret],
   );
   m2b = verify_meets(
-    [stp, fp, encode_inst(mk_inst(A64_OP_STR_UOFF, 1, A64_REG_FP, 0, 0, 8, 0, 0)), ldp, ret],
+    [stp, fp, encode_inst(mk_inst(A64_OP[#str_uoff], 1, A64_REG[#fp], 0, 0, 8, 0, 0)), ldp, ret],
   );
   // 3: Below-`SP` red-zone `LDUR x1, [sp, #-8]` and `STUR x1, [sp, #-8]`.
-  m3a = verify_meets([stp, fp, encode_inst(mk_inst(A64_OP_LDUR, 1, A64_REG_SP, 0, 0, -8, 0, 0)), ldp, ret]);
-  m3b = verify_meets([stp, fp, encode_inst(mk_inst(A64_OP_STUR, 1, A64_REG_SP, 0, 0, -8, 0, 0)), ldp, ret]);
+  m3a = verify_meets(
+    [stp, fp, encode_inst(mk_inst(A64_OP[#ldur], 1, A64_REG[#sp], 0, 0, -8, 0, 0)), ldp, ret],
+  );
+  m3b = verify_meets(
+    [stp, fp, encode_inst(mk_inst(A64_OP[#stur], 1, A64_REG[#sp], 0, 0, -8, 0, 0)), ldp, ret],
+  );
   // 4: Caller-frame overwrite `STR x1, [sp, #32]` (above local 32-byte frame).
   m4 = verify_meets(
-    [stp, fp, encode_inst(mk_inst(A64_OP_STR_UOFF, 1, A64_REG_SP, 0, 0, 32, 0, 0)), ldp, ret],
+    [stp, fp, encode_inst(mk_inst(A64_OP[#str_uoff], 1, A64_REG[#sp], 0, 0, 32, 0, 0)), ldp, ret],
   );
   // 5: Register-indexed `[sp, x2, LSL #3]` load & store.
-  m5a = verify_meets([stp, fp, encode_inst(mk_inst(A64_OP_LDR_REG, 1, A64_REG_SP, 2, 0, 0, 0, 0)), ldp, ret]);
-  m5b = verify_meets([stp, fp, encode_inst(mk_inst(A64_OP_STR_REG, 1, A64_REG_SP, 2, 0, 0, 0, 0)), ldp, ret]);
-  (if !m0.ok && m0.error_code == 3 then 1 else 0)
-    + (if !m1a.ok && !m1b.ok && m1a.error_code == 3 && m1b.error_code == 3 then 2 else 0)
-    + (if !m2a.ok && !m2b.ok && m2a.error_code == 3 && m2b.error_code == 3 then 4 else 0)
-    + (if !m3a.ok && !m3b.ok && m3a.error_code == 3 && m3b.error_code == 3 then 8 else 0)
-    + (if !m4.ok && m4.error_code == 3 then 16 else 0)
-    + (if !m5a.ok && !m5b.ok && m5a.error_code == 3 && m5b.error_code == 3 then 32 else 0)
+  m5a = verify_meets(
+    [stp, fp, encode_inst(mk_inst(A64_OP[#ldr_reg], 1, A64_REG[#sp], 2, 0, 0, 0, 0)), ldp, ret],
+  );
+  m5b = verify_meets(
+    [stp, fp, encode_inst(mk_inst(A64_OP[#str_reg], 1, A64_REG[#sp], 2, 0, 0, 0, 0)), ldp, ret],
+  );
+  (if !m0.ok && m0.error_code == MEETS_ERR[#frame] then 1 else 0)
+    + (if !m1a.ok
+      && !m1b.ok
+      && m1a.error_code == MEETS_ERR[#frame]
+      && m1b.error_code == MEETS_ERR[#frame] then 2 else 0)
+    + (if !m2a.ok
+      && !m2b.ok
+      && m2a.error_code == MEETS_ERR[#frame]
+      && m2b.error_code == MEETS_ERR[#frame] then 4 else 0)
+    + (if !m3a.ok
+      && !m3b.ok
+      && m3a.error_code == MEETS_ERR[#frame]
+      && m3b.error_code == MEETS_ERR[#frame] then 8 else 0)
+    + (if !m4.ok && m4.error_code == MEETS_ERR[#frame] then 16 else 0)
+    + (if !m5a.ok
+      && !m5b.ok
+      && m5a.error_code == MEETS_ERR[#frame]
+      && m5b.error_code == MEETS_ERR[#frame] then 32 else 0)
 }
 
 local verify_r8_meets_hi() -> int {
-  stp = encode_inst(mk_inst(A64_OP_STP_PRE, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, -32, 0, 0));
-  fp = encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_FP, A64_REG_SP, 0, 0, 0, 0, 0));
-  ldp = encode_inst(mk_inst(A64_OP_LDP_POST, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 32, 0, 0));
-  ret = encode_inst(mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0));
+  stp = encode_inst(mk_inst(A64_OP[#stp_pre], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], -32, 0, 0));
+  fp = encode_inst(mk_inst(A64_OP[#add_imm], A64_REG[#fp], A64_REG[#sp], 0, 0, 0, 0, 0));
+  ldp = encode_inst(mk_inst(A64_OP[#ldp_post], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 32, 0, 0));
+  ret = encode_inst(mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0));
   // 0: `SP`/`X29` pointer escape (`ADD x1, sp, #0` & `ORR x1, xzr, x29`) in `Meets`.
-  m6a = verify_meets([stp, fp, encode_inst(mk_inst(A64_OP_ADD_IMM, 1, A64_REG_SP, 0, 0, 0, 0, 0)), ldp, ret]);
+  m6a = verify_meets(
+    [stp, fp, encode_inst(mk_inst(A64_OP[#add_imm], 1, A64_REG[#sp], 0, 0, 0, 0, 0)), ldp, ret],
+  );
   m6b = verify_meets(
-    [stp, fp, encode_inst(mk_inst(A64_OP_ORR_REG, 1, A64_REG_SP, A64_REG_FP, 0, 0, 0, 0)), ldp, ret],
+    [stp, fp, encode_inst(mk_inst(A64_OP[#orr_reg], 1, A64_REG[#sp], A64_REG[#fp], 0, 0, 0, 0)), ldp, ret],
   );
   // 1: Leaf `MOVZ x30, #42; RET x30` AND `RET x1`.
-  m7a = verify_meets([encode_inst(mk_inst(A64_OP_MOVZ, A64_REG_LR, 0, 0, 0, 42, 0, 0)), ret]);
-  m7b = verify_meets([encode_inst(mk_inst(A64_OP_RET, 0, 1, 0, 0, 0, 0, 0))]);
+  m7a = verify_meets([encode_inst(mk_inst(A64_OP[#movz], A64_REG[#lr], 0, 0, 0, 42, 0, 0)), ret]);
+  m7b = verify_meets([encode_inst(mk_inst(A64_OP[#ret], 0, 1, 0, 0, 0, 0, 0))]);
   // 2: Unrelocated `ADRP` & `ADR` rejected without reloc; accepted WITH reloc!
-  adrp = encode_inst(mk_inst(A64_OP_ADRP, 16, 0, 0, 0, 0, 0, 0));
-  adr = encode_inst(mk_inst(A64_OP_ADR, 17, 0, 0, 0, 16, 0, 0));
+  adrp = encode_inst(mk_inst(A64_OP[#adrp], 16, 0, 0, 0, 0, 0, 0));
+  adr = encode_inst(mk_inst(A64_OP[#adr], 17, 0, 0, 0, 16, 0, 0));
   m8a = verify_meets([stp, fp, adrp, ldp, ret]);
   m8b = verify_meets([stp, fp, adr, ldp, ret]);
   m8_ok = verify_meets_with_relocs([stp, fp, adrp, ldp, ret], [8]);
   // 3: Unrelocated `B #0` & `BL #0` rejected without reloc; accepted WITH reloc!
-  b0 = encode_inst(mk_inst(A64_OP_B, 0, 0, 0, 0, 0, 0, 0));
-  bl0 = encode_inst(mk_inst(A64_OP_BL, 0, 0, 0, 0, 0, 0, 0));
+  b0 = encode_inst(mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0));
+  bl0 = encode_inst(mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0));
   m9a = verify_meets([stp, fp, ldp, b0]);
   m9b = verify_meets([stp, fp, bl0, ldp, ret]);
   m9_ok = verify_meets_with_relocs([stp, fp, bl0, ldp, ret], [8]);
   // 4: Wrong-offset epilogue `LDP_OFF x29, x30, [sp, #16]` when saved at `[sp, #0]`.
-  sub32 = encode_inst(mk_inst(A64_OP_SUB_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 32, 0, 0));
-  add32 = encode_inst(mk_inst(A64_OP_ADD_IMM, A64_REG_SP, A64_REG_SP, 0, 0, 32, 0, 0));
+  sub32 = encode_inst(mk_inst(A64_OP[#sub_imm], A64_REG[#sp], A64_REG[#sp], 0, 0, 32, 0, 0));
+  add32 = encode_inst(mk_inst(A64_OP[#add_imm], A64_REG[#sp], A64_REG[#sp], 0, 0, 32, 0, 0));
   m10 = verify_meets(
     [
       sub32,
-      encode_inst(mk_inst(A64_OP_STP_OFF, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 0, 0, 0)),
-      encode_inst(mk_inst(A64_OP_LDP_OFF, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 16, 0, 0)),
+      encode_inst(mk_inst(A64_OP[#stp_off], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 0, 0, 0)),
+      encode_inst(mk_inst(A64_OP[#ldp_off], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 16, 0, 0)),
       add32,
       ret,
     ],
   );
   // 5: Multi-exit `Meets` missing `(x29, x30)` restore on exit 2 (rejected) vs restoring on both (accepted).
-  cbz = encode_inst(mk_inst(A64_OP_CBZ, 0, 0, 0, 0, 12, 0, 0));
+  cbz = encode_inst(mk_inst(A64_OP[#cbz], 0, 0, 0, 0, 12, 0, 0));
   m11_bad = verify_meets([stp, fp, cbz, ldp, ret, add32, ret]);
   m11_ok = verify_meets([stp, fp, cbz, ldp, ret, ldp, ret]);
   (if !m6a.ok && !m6b.ok then 1 else 0)
     + (if !m7a.ok && !m7b.ok then 2 else 0)
     + (if !m8a.ok && !m8b.ok && m8_ok.ok then 4 else 0)
     + (if !m9a.ok && !m9b.ok && m9_ok.ok then 8 else 0)
-    + (if !m10.ok && m10.error_code == 3 then 16 else 0)
+    + (if !m10.ok && m10.error_code == MEETS_ERR[#frame] then 16 else 0)
     + (if !m11_bad.ok && m11_ok.ok then 32 else 0)
 }
 

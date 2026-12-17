@@ -113,37 +113,25 @@ emit_suite_macho64() -> [int] {
   )
 }
 
-local SUITE_WL_ABS_DIFF = 0;
-
-local SUITE_WL_FACT = 1;
-
-local SUITE_WL_FIB = 2;
-
-local SUITE_WL_CYCLE_SWAP = 3;
-
-local SUITE_WL_F64_HYPOT = 4;
-
-local SUITE_WL_TAIL_FACT = 5;
-
-local SUITE_WL_RODATA_SWITCH = 6;
-
-local SUITE_WL_CT_SELECT = 7;
-
-local SUITE_WL_GUARDED_SDIV = 8;
-
-local SUITE_WL_INTRINSICS = 9;
-
-local SUITE_WL_SUM10 = 10;
-
-local SUITE_WL_RC_WORD = 11;
-
-local SUITE_WL_ADV_DEAD_PHI = 12;
-
-local SUITE_WL_ADV_WORD_PAIR = 13;
-
-local SUITE_WL_ADV_FRAME512 = 14;
-
-local SUITE_WL_ADV_CS_TAIL2 = 15;
+/// Suite workload indices (`0..=15`).
+local SUITE_WL = {
+  #abs_diff -> 0,
+  #fact -> 1,
+  #fib -> 2,
+  #cycle_swap -> 3,
+  #f64_hypot -> 4,
+  #tail_fact -> 5,
+  #rodata_switch -> 6,
+  #ct_select -> 7,
+  #guarded_sdiv -> 8,
+  #intrinsics -> 9,
+  #sum10 -> 10,
+  #rc_word -> 11,
+  #adv_dead_phi -> 12,
+  #adv_word_pair -> 13,
+  #adv_frame512 -> 14,
+  #adv_cs_tail2 -> 15,
+};
 
 /// Compiles workload [id] (`0..=11`) and returns `[hdr0, code_len, rodata_len, ...code, ...rodata]`.
 ///
@@ -156,39 +144,41 @@ local SUITE_WL_ADV_CS_TAIL2 = 15;
 /// ## Returns
 /// Packed `[hdr0, code_len, rodata_len, ...code_bytes, ...rodata_bytes]` for oracle execution.
 emit_workload_bundle(id: int) -> [int] {
-  im = if id == SUITE_WL_ABS_DIFF then arm64_compile_cfg_fn(prog_gamma_abs_diff()) else if id
-    == SUITE_WL_FACT then arm64_compile_cfg_fn(prog_theta_fact()) else if id
-    == SUITE_WL_FIB then arm64_compile_cfg_fn(prog_theta_fib()) else if id
-    == SUITE_WL_CYCLE_SWAP then arm64_compile_cfg_fn(prog_theta_cycle_swap()) else if id
-    == SUITE_WL_F64_HYPOT then arm64_compile_cfg_fn(prog_f64_hypot()) else if id
-    == SUITE_WL_TAIL_FACT then arm64_compile_cfg_fn(prog_tail_fact()) else if id
-    == SUITE_WL_RODATA_SWITCH then arm64_compile_cfg_fn(prog_rodata_switch()) else if id
-    == SUITE_WL_CT_SELECT then arm64_compile_cfg_fn(prog_cryptosafe_select(1)) else if id
-    == SUITE_WL_GUARDED_SDIV then arm64_compile_cfg_fn(prog_guarded_sdiv()) else if id
-    == SUITE_WL_INTRINSICS then arm64_compile_cfg_fn(prog_intrinsics_combo()) else if id
-    == SUITE_WL_SUM10 then concat_unit_images(
+  im = if id == SUITE_WL[#abs_diff] then arm64_compile_cfg_fn(prog_gamma_abs_diff()) else if id
+    == SUITE_WL[#fact] then arm64_compile_cfg_fn(prog_theta_fact()) else if id
+    == SUITE_WL[#fib] then arm64_compile_cfg_fn(prog_theta_fib()) else if id
+    == SUITE_WL[#cycle_swap] then arm64_compile_cfg_fn(prog_theta_cycle_swap()) else if id
+    == SUITE_WL[#f64_hypot] then arm64_compile_cfg_fn(prog_f64_hypot()) else if id
+    == SUITE_WL[#tail_fact] then arm64_compile_cfg_fn(prog_tail_fact()) else if id
+    == SUITE_WL[#rodata_switch] then arm64_compile_cfg_fn(prog_rodata_switch()) else if id
+    == SUITE_WL[#ct_select] then arm64_compile_cfg_fn(prog_cryptosafe_select(1)) else if id
+    == SUITE_WL[#guarded_sdiv] then arm64_compile_cfg_fn(prog_guarded_sdiv()) else if id
+    == SUITE_WL[#intrinsics] then arm64_compile_cfg_fn(prog_intrinsics_combo()) else if id
+    == SUITE_WL[#sum10] then concat_unit_images(
     arm64_compile_cfg_fn(prog_sum10_callee()),
     arm64_compile_cfg_fn(prog_sum10_caller()),
-  ) else if id == SUITE_WL_RC_WORD then arm64_compile_cfg_fn(prog_rc_closure_word()) else if id
-    == SUITE_WL_ADV_DEAD_PHI then arm64_compile_cfg_fn(prog_adv_dead_phi()) else if id
-    == SUITE_WL_ADV_WORD_PAIR then arm64_compile_cfg_fn(prog_adv_word_pair_live()) else if id
-    == SUITE_WL_ADV_FRAME512 then arm64_compile_cfg_fn(prog_adv_frame512()) else concat_unit_images(
+  ) else if id == SUITE_WL[#rc_word] then arm64_compile_cfg_fn(prog_rc_closure_word()) else if id
+    == SUITE_WL[#adv_dead_phi] then arm64_compile_cfg_fn(prog_adv_dead_phi()) else if id
+    == SUITE_WL[#adv_word_pair] then arm64_compile_cfg_fn(prog_adv_word_pair_live()) else if id
+    == SUITE_WL[#adv_frame512] then arm64_compile_cfg_fn(prog_adv_frame512()) else concat_unit_images(
     arm64_compile_cfg_fn(prog_adv_cs_tail2(true)),
     arm64_compile_cfg_fn(prog_adv_cs_tail2(false)),
   );
-  code = if id == SUITE_WL_TAIL_FACT || id == SUITE_WL_ADV_CS_TAIL2 then arm64_patch_branch26(
+  code = if id == SUITE_WL[#tail_fact] || id == SUITE_WL[#adv_cs_tail2] then arm64_patch_branch26(
     im.code,
     gi(im.patch_offs, 0, 0),
     0,
     false,
-  ) else if id == SUITE_WL_SUM10 then arm64_patch_branch26(
+  ) else if id == SUITE_WL[#sum10] then arm64_patch_branch26(
     im.code,
     gi(im.patch_offs, 0, 0),
     0,
     true,
   ) else im.code;
-  hdr0 = if id == SUITE_WL_SUM10 then arm64_compile_cfg_fn(prog_sum10_callee()).code.len else if id
-    == SUITE_WL_ADV_CS_TAIL2 then arm64_compile_cfg_fn(prog_adv_cs_tail2(true)).code.len else im.rodata_base;
+  hdr0 = if id == SUITE_WL[#sum10] then arm64_compile_cfg_fn(prog_sum10_callee()).code.len else if id
+    == SUITE_WL[#adv_cs_tail2] then arm64_compile_cfg_fn(
+    prog_adv_cs_tail2(true),
+  ).code.len else im.rodata_base;
   b0 = [hdr0, code.len, im.rodata.len];
   b1 = loop k {
     initial .out = b0;

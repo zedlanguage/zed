@@ -1,204 +1,154 @@
 //! AArch64 ALU, scalar `f64` floating-point, and NEON/crypto intrinsic lowering helpers (`PortCaps = []`).
 
-import consts.{
-  A64_FP_SCRATCH0,
-  A64_FP_SCRATCH1,
-  A64_FP_SCRATCH2,
-  A64_HW_SHIFT_48,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADDV_8B,
-  A64_OP_ADD_REG,
-  A64_OP_AND_REG,
-  A64_OP_ASRV,
-  A64_OP_BRK,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CLZ_X,
-  A64_OP_CMP_IMM,
-  A64_OP_CMP_REG,
-  A64_OP_CNT_8B,
-  A64_OP_CSEL,
-  A64_OP_CSET,
-  A64_OP_EOR_REG,
-  A64_OP_FABS_D,
-  A64_OP_FADD_D,
-  A64_OP_FCMP_D,
-  A64_OP_FCVTZS_XD,
-  A64_OP_FMADD_D,
-  A64_OP_FMOV_DX,
-  A64_OP_FMOV_XD,
-  A64_OP_FSQRT_D,
-  A64_OP_LSLV,
-  A64_OP_LSRV,
-  A64_OP_MOVZ,
-  A64_OP_MUL,
-  A64_OP_NEG,
-  A64_OP_ORR_REG,
-  A64_OP_PMULL_1D,
-  A64_OP_RBIT_X,
-  A64_OP_REV_X,
-  A64_OP_SCVTF_DX,
-  A64_OP_SDIV,
-  A64_OP_SDOT_4S,
-  A64_OP_SUB_REG,
-  A64_OP_TBL_16B,
-  A64_OP_UMOV_W_B,
-  A64_REG_X0,
-  A64_REG_X16,
-  A64_REG_X17,
-  A64_REG_X8,
-  A64_REG_ZR,
-  A64_TRAP_DIV_OVERFLOW,
-  A64_TRAP_DIV_ZERO,
-};
+import consts.{A64_REG, A64_ENC, A64_OP};
 
 import encode.{ArmInst, encode_inst, mk_inst};
 
-import ir_consts.{
-  IR_ADD,
-  IR_AND,
-  IR_BITCAST_I2F,
-  IR_CMP_EQ,
-  IR_CMP_GT,
-  IR_CMP_LE,
-  IR_CMP_LT,
-  IR_CMP_NE,
-  IR_FABS,
-  IR_FADD,
-  IR_FCMP_EQ,
-  IR_FCMP_LT,
-  IR_FDIV,
-  IR_FMADD,
-  IR_FSQRT,
-  IR_FTOI,
-  IR_INTRIN_BSWAP,
-  IR_INTRIN_CLZ,
-  IR_INTRIN_CTZ,
-  IR_INTRIN_PMULL,
-  IR_INTRIN_POPCNT,
-  IR_INTRIN_SDOT,
-  IR_ITOF,
-  IR_MUL,
-  IR_NEG,
-  IR_OR,
-  IR_SDIV,
-  IR_SELECT,
-  IR_SHL,
-  IR_SHR,
-  IR_SUB,
-  IR_XOR,
-};
+import ir_consts.{IR_OP, IR_INTRIN_ID};
 
 import isa_tiers.{cond_eq, cond_gt, cond_le, cond_lt, cond_mi, cond_ne};
 
 import regalloc.{RegAllocResult};
 
-local A64_SIGN_BIT_HI16 = 32768;
-
-local DIV_GUARD_SKIP_ZERO = 12;
-
-local DIV_GUARD_SKIP_OVF = 24;
+/// Signed division overflow guard sign-bit and branch-skip offsets.
+local ALU_DIV = { #sign_bit_hi16 -> 32768, #skip_zero -> 12, #skip_ovf -> 24 };
 
 local ew(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));
 
 /// Emits the computed 10-word trap guard before `SDIV x16, x16, x17` (`divByZero` + `i64::MIN / -1`).
 local emit_div_guard(ws: [int]) -> [int] {
-  w0 = ew(ws, mk_inst(A64_OP_CBNZ, A64_REG_X17, 0, 0, 0, DIV_GUARD_SKIP_ZERO, 0, 0));
-  w1 = ew(w0, mk_inst(A64_OP_MOVZ, A64_REG_X0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0));
-  w2 = ew(w1, mk_inst(A64_OP_BRK, 0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0));
-  w3 = ew(w2, mk_inst(A64_OP_ADDS_IMM, A64_REG_X8, A64_REG_X17, 0, 0, 1, 0, 0));
-  w4 = ew(w3, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, DIV_GUARD_SKIP_OVF, cond_ne(), 0));
-  w5 = ew(w4, mk_inst(A64_OP_MOVZ, A64_REG_X8, 0, 0, 0, A64_SIGN_BIT_HI16, 0, A64_HW_SHIFT_48));
-  w6 = ew(w5, mk_inst(A64_OP_CMP_REG, A64_REG_ZR, A64_REG_X16, A64_REG_X8, 0, 0, 0, 0));
-  w7 = ew(w6, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, DIV_GUARD_SKIP_ZERO, cond_ne(), 0));
-  w8 = ew(w7, mk_inst(A64_OP_MOVZ, A64_REG_X0, 0, 0, 0, A64_TRAP_DIV_OVERFLOW, 0, 0));
-  ew(w8, mk_inst(A64_OP_BRK, 0, 0, 0, 0, A64_TRAP_DIV_OVERFLOW, 0, 0))
+  w0 = ew(ws, mk_inst(A64_OP[#cbnz], A64_REG[#x17], 0, 0, 0, ALU_DIV[#skip_zero], 0, 0));
+  w1 = ew(w0, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
+  w2 = ew(w1, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
+  w3 = ew(w2, mk_inst(A64_OP[#adds_imm], A64_REG[#x8], A64_REG[#x17], 0, 0, 1, 0, 0));
+  w4 = ew(w3, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, ALU_DIV[#skip_ovf], cond_ne(), 0));
+  w5 = ew(
+    w4,
+    mk_inst(A64_OP[#movz], A64_REG[#x8], 0, 0, 0, ALU_DIV[#sign_bit_hi16], 0, A64_ENC[#hw_shift_48]),
+  );
+  w6 = ew(w5, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x8], 0, 0, 0, 0));
+  w7 = ew(w6, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, ALU_DIV[#skip_zero], cond_ne(), 0));
+  w8 = ew(w7, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0));
+  ew(w8, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0))
 }
 
 /// Lowers the core instruction word(s) for a 64-bit integer ALU/compare/select op whose operands are
 /// pre-loaded in `x16`, `x17`, `x8`.
-emit_int_alu_body(w0: [int], op: int) -> [int] = if op == IR_NEG {
-  ew(w0, mk_inst(A64_OP_NEG, A64_REG_X16, A64_REG_ZR, A64_REG_X16, 0, 0, 0, 0))
-} else if op == IR_SELECT {
-  w1 = ew(w0, mk_inst(A64_OP_CMP_IMM, A64_REG_ZR, A64_REG_X16, 0, 0, 0, 0, 0));
-  ew(w1, mk_inst(A64_OP_CSEL, A64_REG_X16, A64_REG_X17, A64_REG_X8, 0, 0, cond_ne(), 0))
-} else if op >= IR_CMP_EQ && op <= IR_CMP_GT {
-  cc = if op == IR_CMP_EQ then cond_eq() else if op == IR_CMP_NE then cond_ne() else if op
-    == IR_CMP_LT then cond_lt() else if op == IR_CMP_LE then cond_le() else cond_gt();
+emit_int_alu_body(w0: [int], op: int) -> [int] = if op == IR_OP[#neg] {
+  ew(w0, mk_inst(A64_OP[#neg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0))
+} else if op == IR_OP[#select] {
+  w1 = ew(w0, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0, 0));
+  ew(w1, mk_inst(A64_OP[#csel], A64_REG[#x16], A64_REG[#x17], A64_REG[#x8], 0, 0, cond_ne(), 0))
+} else if op >= IR_OP[#cmp_eq] && op <= IR_OP[#cmp_gt] {
+  cc = if op == IR_OP[#cmp_eq] then cond_eq() else if op == IR_OP[#cmp_ne] then cond_ne() else if op
+    == IR_OP[#cmp_lt] then cond_lt() else if op == IR_OP[#cmp_le] then cond_le() else cond_gt();
   ew(
-    ew(w0, mk_inst(A64_OP_CMP_REG, A64_REG_ZR, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0)),
-    mk_inst(A64_OP_CSET, A64_REG_X16, 0, 0, 0, 0, cc, 0),
+    ew(w0, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0)),
+    mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, cc, 0),
   )
-} else if op == IR_SDIV {
-  ew(emit_div_guard(w0), mk_inst(A64_OP_SDIV, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0))
-} else if op == IR_MUL {
-  ew(w0, mk_inst(A64_OP_MUL, A64_REG_X16, A64_REG_X16, A64_REG_X17, A64_REG_ZR, 0, 0, 0))
+} else if op == IR_OP[#sdiv] {
+  ew(emit_div_guard(w0), mk_inst(A64_OP[#sdiv], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0))
+} else if op == IR_OP[#mul] {
+  ew(w0, mk_inst(A64_OP[#mul], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], A64_REG[#zr], 0, 0, 0))
 } else {
-  a_op = if op == IR_ADD then A64_OP_ADD_REG else if op == IR_SUB then A64_OP_SUB_REG else if op
-    == IR_AND then A64_OP_AND_REG else if op == IR_OR then A64_OP_ORR_REG else if op
-    == IR_XOR then A64_OP_EOR_REG else if op == IR_SHL then A64_OP_LSLV else if op
-    == IR_SHR then A64_OP_LSRV else A64_OP_ASRV;
-  ew(w0, mk_inst(a_op, A64_REG_X16, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0))
+  a_op = if op == IR_OP[#add] then A64_OP[#add_reg] else if op == IR_OP[#sub] then A64_OP[#sub_reg] else if op
+    == IR_OP[#and] then A64_OP[#and_reg] else if op == IR_OP[#or] then A64_OP[#orr_reg] else if op
+    == IR_OP[#xor] then A64_OP[#eor_reg] else if op == IR_OP[#shl] then A64_OP[#lslv] else if op
+    == IR_OP[#shr] then A64_OP[#lsrv] else A64_OP[#asrv];
+  ew(w0, mk_inst(a_op, A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0))
 };
 
 /// Lowers the core instruction word(s) for scalar `f64` ALU, `FSQRT`/`FMADD`/`FABS`, `FCMP`, and `X<->D`.
-emit_fp_op_body(w0: [int], op: int) -> [int] = if op >= IR_FADD && op <= IR_FDIV {
+emit_fp_op_body(w0: [int], op: int) -> [int] = if op >= IR_OP[#fadd] && op <= IR_OP[#fdiv] {
   ew(
     w0,
-    mk_inst(A64_OP_FADD_D + (op - IR_FADD), A64_FP_SCRATCH0, A64_FP_SCRATCH0, A64_FP_SCRATCH1, 0, 0, 0, 0),
+    mk_inst(
+      A64_OP[#fadd_d] + (op - IR_OP[#fadd]),
+      A64_REG[#fp_scratch0],
+      A64_REG[#fp_scratch0],
+      A64_REG[#fp_scratch1],
+      0,
+      0,
+      0,
+      0,
+    ),
   )
-} else if op == IR_FSQRT || op == IR_FABS {
-  a_op = if op == IR_FSQRT then A64_OP_FSQRT_D else A64_OP_FABS_D;
-  ew(w0, mk_inst(a_op, A64_FP_SCRATCH0, A64_FP_SCRATCH0, 0, 0, 0, 0, 0))
-} else if op == IR_FMADD {
-  ew(w0, mk_inst(A64_OP_FMADD_D, A64_FP_SCRATCH0, A64_FP_SCRATCH0, A64_FP_SCRATCH1, A64_FP_SCRATCH2, 0, 0, 0))
-} else if op == IR_FCMP_LT || op == IR_FCMP_EQ {
-  cc = if op == IR_FCMP_LT then cond_mi() else cond_eq();
+} else if op == IR_OP[#fsqrt] || op == IR_OP[#fabs] {
+  a_op = if op == IR_OP[#fsqrt] then A64_OP[#fsqrt_d] else A64_OP[#fabs_d];
+  ew(w0, mk_inst(a_op, A64_REG[#fp_scratch0], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0))
+} else if op == IR_OP[#fmadd] {
   ew(
-    ew(w0, mk_inst(A64_OP_FCMP_D, 0, A64_FP_SCRATCH0, A64_FP_SCRATCH1, 0, 0, 0, 0)),
-    mk_inst(A64_OP_CSET, A64_REG_X16, 0, 0, 0, 0, cc, 0),
+    w0,
+    mk_inst(
+      A64_OP[#fmadd_d],
+      A64_REG[#fp_scratch0],
+      A64_REG[#fp_scratch0],
+      A64_REG[#fp_scratch1],
+      A64_REG[#fp_scratch2],
+      0,
+      0,
+      0,
+    ),
   )
-} else if op == IR_ITOF || op == IR_BITCAST_I2F {
-  a_op = if op == IR_ITOF then A64_OP_SCVTF_DX else A64_OP_FMOV_DX;
-  ew(w0, mk_inst(a_op, A64_FP_SCRATCH0, A64_REG_X16, 0, 0, 0, 0, 0))
+} else if op == IR_OP[#fcmp_lt] || op == IR_OP[#fcmp_eq] {
+  cc = if op == IR_OP[#fcmp_lt] then cond_mi() else cond_eq();
+  ew(
+    ew(w0, mk_inst(A64_OP[#fcmp_d], 0, A64_REG[#fp_scratch0], A64_REG[#fp_scratch1], 0, 0, 0, 0)),
+    mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, cc, 0),
+  )
+} else if op == IR_OP[#itof] || op == IR_OP[#bitcast_i2f] {
+  a_op = if op == IR_OP[#itof] then A64_OP[#scvtf_dx] else A64_OP[#fmov_dx];
+  ew(w0, mk_inst(a_op, A64_REG[#fp_scratch0], A64_REG[#x16], 0, 0, 0, 0, 0))
 } else {
-  a_op = if op == IR_FTOI then A64_OP_FCVTZS_XD else A64_OP_FMOV_XD;
-  ew(w0, mk_inst(a_op, A64_REG_X16, A64_FP_SCRATCH0, 0, 0, 0, 0, 0))
+  a_op = if op == IR_OP[#ftoi] then A64_OP[#fcvtzs_xd] else A64_OP[#fmov_xd];
+  ew(w0, mk_inst(a_op, A64_REG[#x16], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0))
 };
 
 /// Lowers the core instruction word(s) for hardware bitwise, NEON, and ARMv8 Crypto intrinsics (`x16`/`x17`).
-emit_intrin_body(w0: [int], id: int) -> [int] = if id == IR_INTRIN_POPCNT {
-  a = ew(w0, mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH2, A64_REG_X16, 0, 0, 0, 0, 0));
-  b = ew(a, mk_inst(A64_OP_CNT_8B, A64_FP_SCRATCH2, A64_FP_SCRATCH2, 0, 0, 0, 0, 0));
-  c = ew(b, mk_inst(A64_OP_ADDV_8B, A64_FP_SCRATCH2, A64_FP_SCRATCH2, 0, 0, 0, 0, 0));
-  ew(c, mk_inst(A64_OP_UMOV_W_B, A64_REG_X16, A64_FP_SCRATCH2, 0, 0, 0, 0, 0))
-} else if id == IR_INTRIN_CLZ {
-  ew(w0, mk_inst(A64_OP_CLZ_X, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0, 0))
-} else if id == IR_INTRIN_CTZ {
+emit_intrin_body(w0: [int], id: int) -> [int] = if id == IR_INTRIN_ID[#popcnt] {
+  a = ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch2], A64_REG[#x16], 0, 0, 0, 0, 0));
+  b = ew(a, mk_inst(A64_OP[#cnt_8b], A64_REG[#fp_scratch2], A64_REG[#fp_scratch2], 0, 0, 0, 0, 0));
+  c = ew(b, mk_inst(A64_OP[#addv_8b], A64_REG[#fp_scratch2], A64_REG[#fp_scratch2], 0, 0, 0, 0, 0));
+  ew(c, mk_inst(A64_OP[#umov_w_b], A64_REG[#x16], A64_REG[#fp_scratch2], 0, 0, 0, 0, 0))
+} else if id == IR_INTRIN_ID[#clz] {
+  ew(w0, mk_inst(A64_OP[#clz_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0))
+} else if id == IR_INTRIN_ID[#ctz] {
   ew(
-    ew(w0, mk_inst(A64_OP_RBIT_X, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0, 0)),
-    mk_inst(A64_OP_CLZ_X, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0, 0),
+    ew(w0, mk_inst(A64_OP[#rbit_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0)),
+    mk_inst(A64_OP[#clz_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0),
   )
-} else if id == IR_INTRIN_BSWAP {
-  ew(w0, mk_inst(A64_OP_REV_X, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0, 0))
-} else if id == IR_INTRIN_SDOT {
-  b0 = ew(w0, mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH0, A64_REG_ZR, 0, 0, 0, 0, 0));
+} else if id == IR_INTRIN_ID[#bswap] {
+  ew(w0, mk_inst(A64_OP[#rev_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0))
+} else if id == IR_INTRIN_ID[#sdot] {
+  b0 = ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch0], A64_REG[#zr], 0, 0, 0, 0, 0));
   b1 = ew(
-    ew(b0, mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH1, A64_REG_X16, 0, 0, 0, 0, 0)),
-    mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH2, A64_REG_X17, 0, 0, 0, 0, 0),
+    ew(b0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch1], A64_REG[#x16], 0, 0, 0, 0, 0)),
+    mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch2], A64_REG[#x17], 0, 0, 0, 0, 0),
   );
   ew(
-    ew(b1, mk_inst(A64_OP_SDOT_4S, A64_FP_SCRATCH0, A64_FP_SCRATCH1, A64_FP_SCRATCH2, 0, 0, 0, 0)),
-    mk_inst(A64_OP_FMOV_XD, A64_REG_X16, A64_FP_SCRATCH0, 0, 0, 0, 0, 0),
+    ew(
+      b1,
+      mk_inst(
+        A64_OP[#sdot_4s],
+        A64_REG[#fp_scratch0],
+        A64_REG[#fp_scratch1],
+        A64_REG[#fp_scratch2],
+        0,
+        0,
+        0,
+        0,
+      ),
+    ),
+    mk_inst(A64_OP[#fmov_xd], A64_REG[#x16], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0),
   )
 } else {
   b = ew(
-    ew(w0, mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH0, A64_REG_X16, 0, 0, 0, 0, 0)),
-    mk_inst(A64_OP_FMOV_DX, A64_FP_SCRATCH1, A64_REG_X17, 0, 0, 0, 0, 0),
+    ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch0], A64_REG[#x16], 0, 0, 0, 0, 0)),
+    mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch1], A64_REG[#x17], 0, 0, 0, 0, 0),
   );
-  v_op = if id == IR_INTRIN_PMULL then A64_OP_PMULL_1D else A64_OP_TBL_16B;
+  v_op = if id == IR_INTRIN_ID[#pmull] then A64_OP[#pmull_1d] else A64_OP[#tbl_16b];
   ew(
-    ew(b, mk_inst(v_op, A64_FP_SCRATCH0, A64_FP_SCRATCH0, A64_FP_SCRATCH1, 0, 0, 0, 0)),
-    mk_inst(A64_OP_FMOV_XD, A64_REG_X16, A64_FP_SCRATCH0, 0, 0, 0, 0, 0),
+    ew(b, mk_inst(v_op, A64_REG[#fp_scratch0], A64_REG[#fp_scratch0], A64_REG[#fp_scratch1], 0, 0, 0, 0)),
+    mk_inst(A64_OP[#fmov_xd], A64_REG[#x16], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0),
   )
 };

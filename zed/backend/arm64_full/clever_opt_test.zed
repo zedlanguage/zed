@@ -10,8 +10,7 @@ import clever_opt.{
 };
 
 import clever_opt_ext.{
-  A64_NZCV_CLEAR,
-  A64_NZCV_Z_SET,
+  A64_CLEVER_OPT,
   arm64_analyze_store_to_load,
   arm64_lower_ccmp_and_chain,
   arm64_lower_ccmp_and_eq_regs,
@@ -22,64 +21,17 @@ import clever_opt_ext.{
   arm64_try_lower_bitwise_imm,
 };
 
-import consts.{
-  A64_COND_EQ,
-  A64_COND_GT,
-  A64_COND_LE,
-  A64_COND_NE,
-  A64_OP_ADDS_IMM,
-  A64_OP_AND_REG,
-  A64_OP_BRK,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CBZ,
-  A64_OP_CMP_IMM,
-  A64_OP_CMP_REG,
-  A64_OP_CSEL,
-  A64_OP_RET,
-  A64_OP_SUB_IMM,
-  A64_OP_UDIV,
-  A64_REG_X0,
-  A64_REG_X1,
-  A64_REG_X16,
-  A64_REG_X2,
-  A64_REG_ZR,
-};
+import consts.{A64_COND, A64_OP, A64_REG};
 
 import decode.{decode_word, roundtrip_ok};
 
 import encode.{encode_inst, mk_inst};
 
-import encode_clever.{
-  A64_COND_VS,
-  A64_OP_AND_IMM,
-  A64_OP_CCMN_IMM,
-  A64_OP_CCMN_REG,
-  A64_OP_CCMP_IMM,
-  A64_OP_CCMP_REG,
-  A64_OP_EOR_IMM,
-  A64_OP_ORR_IMM,
-  arm64_decode_bitmask_imm,
-  arm64_encode_bitmask_imm,
-};
+import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, arm64_decode_bitmask_imm, arm64_encode_bitmask_imm};
 
 import ir.{IrFunc, vty_i64, vty_void};
 
-import ir_consts.{
-  IR_ADD,
-  IR_BR_IF,
-  IR_CALL_DIRECT,
-  IR_CMP_LE,
-  IR_CONST_I64,
-  IR_JMP,
-  IR_LOAD_OFF,
-  IR_PARAM,
-  IR_RET,
-  IR_SDIV,
-  IR_STORE_OFF,
-  IR_SUB,
-  IR_WIPE,
-};
+import ir_consts.{IR_OP};
 
 import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, op_required_features};
 
@@ -100,23 +52,36 @@ local count_a64_op(words: [int], want_op: int) -> int = loop i {
 test_arm64_clever_codec_roundtrip_and_neg() -> bool {
   enc_ff = arm64_encode_bitmask_imm(255);
   enc_alt = arm64_encode_bitmask_imm(0x5555_5555_5555_5555);
-  r0 = roundtrip_ok(mk_inst(A64_OP_CCMP_IMM, 0, A64_REG_X0, 0, A64_NZCV_CLEAR, 1, A64_COND_EQ, 0));
-  r1 = roundtrip_ok(mk_inst(A64_OP_CCMP_REG, 0, A64_REG_X1, A64_REG_X2, A64_NZCV_Z_SET, 0, A64_COND_NE, 0));
-  r2 = roundtrip_ok(mk_inst(A64_OP_CCMN_IMM, 0, A64_REG_X2, 0, 15, 31, A64_COND_VS, 0));
-  r3 = roundtrip_ok(mk_inst(A64_OP_CCMN_REG, 0, A64_REG_X0, A64_REG_X1, 0, 0, A64_COND_GT, 0));
-  r4 = roundtrip_ok(mk_inst(A64_OP_AND_IMM, A64_REG_X0, A64_REG_X1, 0, 0, enc_ff, 0, 0));
-  r5 = roundtrip_ok(mk_inst(A64_OP_ORR_IMM, A64_REG_X2, A64_REG_X0, 0, 0, enc_alt, 0, 0));
-  r6 = roundtrip_ok(mk_inst(A64_OP_EOR_IMM, A64_REG_X1, A64_REG_X2, 0, 0, enc_ff, 0, 0));
+  r0 = roundtrip_ok(
+    mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x0], 0, A64_CLEVER_OPT[#nzcv_clear], 1, A64_COND[#eq], 0),
+  );
+  r1 = roundtrip_ok(
+    mk_inst(
+      A64_CLEVER_OP[#ccmp_reg],
+      0,
+      A64_REG[#x1],
+      A64_REG[#x2],
+      A64_CLEVER_OPT[#nzcv_z_set],
+      0,
+      A64_COND[#ne],
+      0,
+    ),
+  );
+  r2 = roundtrip_ok(mk_inst(A64_CLEVER_OP[#ccmn_imm], 0, A64_REG[#x2], 0, 15, 31, A64_CLEVER_COND[#vs], 0));
+  r3 = roundtrip_ok(mk_inst(A64_CLEVER_OP[#ccmn_reg], 0, A64_REG[#x0], A64_REG[#x1], 0, 0, A64_COND[#gt], 0));
+  r4 = roundtrip_ok(mk_inst(A64_CLEVER_OP[#and_imm], A64_REG[#x0], A64_REG[#x1], 0, 0, enc_ff, 0, 0));
+  r5 = roundtrip_ok(mk_inst(A64_CLEVER_OP[#orr_imm], A64_REG[#x2], A64_REG[#x0], 0, 0, enc_alt, 0, 0));
+  r6 = roundtrip_ok(mk_inst(A64_CLEVER_OP[#eor_imm], A64_REG[#x1], A64_REG[#x2], 0, 0, enc_ff, 0, 0));
   // Negative controls: invalid rd != 0 for CCMP, uimm5 > 31, nzcv > 15, cond > 14, invalid bitmask enc13.
-  n0 = encode_inst(mk_inst(A64_OP_CCMP_IMM, 1, A64_REG_X0, 0, 0, 1, A64_COND_EQ, 0)) == -1;
-  n1 = encode_inst(mk_inst(A64_OP_CCMP_IMM, 0, A64_REG_X0, 0, 0, 32, A64_COND_EQ, 0)) == -1;
-  n2 = encode_inst(mk_inst(A64_OP_CCMP_IMM, 0, A64_REG_X0, 0, 16, 1, A64_COND_EQ, 0)) == -1;
-  n3 = encode_inst(mk_inst(A64_OP_CCMP_IMM, 0, A64_REG_X0, 0, 0, 1, 15, 0)) == -1;
-  n4 = encode_inst(mk_inst(A64_OP_AND_IMM, A64_REG_X0, A64_REG_X1, 0, 0, 63, 0, 0)) == -1;
-  tiers_ok = op_required_features(A64_OP_CCMP_IMM) == 0
-    && op_required_features(A64_OP_EOR_IMM) == 0
-    && op_is_dit_whitelisted(A64_OP_CCMP_IMM)
-    && op_is_dit_whitelisted(A64_OP_AND_IMM);
+  n0 = encode_inst(mk_inst(A64_CLEVER_OP[#ccmp_imm], 1, A64_REG[#x0], 0, 0, 1, A64_COND[#eq], 0)) == -1;
+  n1 = encode_inst(mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x0], 0, 0, 32, A64_COND[#eq], 0)) == -1;
+  n2 = encode_inst(mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x0], 0, 16, 1, A64_COND[#eq], 0)) == -1;
+  n3 = encode_inst(mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x0], 0, 0, 1, 15, 0)) == -1;
+  n4 = encode_inst(mk_inst(A64_CLEVER_OP[#and_imm], A64_REG[#x0], A64_REG[#x1], 0, 0, 63, 0, 0)) == -1;
+  tiers_ok = op_required_features(A64_CLEVER_OP[#ccmp_imm]) == 0
+    && op_required_features(A64_CLEVER_OP[#eor_imm]) == 0
+    && op_is_dit_whitelisted(A64_CLEVER_OP[#ccmp_imm])
+    && op_is_dit_whitelisted(A64_CLEVER_OP[#and_imm]);
   r0 && r1 && r2 && r3 && r4 && r5 && r6 && n0 && n1 && n2 && n3 && n4 && tiers_ok
 }
 
@@ -161,11 +126,11 @@ test_arm64_bitmask_imm_codec() -> bool {
   neg1 = arm64_encode_bitmask_imm(shl(1, 64) - 1) == -1;
   neg2 = arm64_encode_bitmask_imm(5) == -1;
   neg3 = arm64_encode_bitmask_imm(0x1234_5678_9ABC_DEF0) == -1;
-  ok_lower = match arm64_try_lower_bitwise_imm(A64_OP_AND_IMM, A64_REG_X0, A64_REG_X1, 255) {
+  ok_lower = match arm64_try_lower_bitwise_imm(A64_CLEVER_OP[#and_imm], A64_REG[#x0], A64_REG[#x1], 255) {
     #notEncodable -> false,
-    w -> decode_word(w).op == A64_OP_AND_IMM,
+    w -> decode_word(w).op == A64_CLEVER_OP[#and_imm],
   };
-  neg_lower = match arm64_try_lower_bitwise_imm(A64_OP_AND_IMM, A64_REG_X0, A64_REG_X1, 5) {
+  neg_lower = match arm64_try_lower_bitwise_imm(A64_CLEVER_OP[#and_imm], A64_REG[#x0], A64_REG[#x1], 5) {
     #notEncodable -> true,
     _ -> false,
   };
@@ -174,40 +139,48 @@ test_arm64_bitmask_imm_codec() -> bool {
 
 /// Verifies `CCMP`/`CCMN` predicate-chain fusion (`||`, `&&`, masked) and 4-insn `div_s` overflow guard.
 test_arm64_ccmp_chains_and_div_s_guard() -> bool {
-  ok_or = match arm64_lower_ccmp_or_chain([], A64_REG_X0, [10, 13, 9], -1) {
+  ok_or = match arm64_lower_ccmp_or_chain([], A64_REG[#x0], [10, 13, 9], -1) {
     #invalidChain -> false,
-    ws -> ws.len == 3 && count_a64_op(ws, A64_OP_CMP_IMM) == 1 && count_a64_op(ws, A64_OP_CCMP_IMM) == 2,
+    ws -> ws.len == 3
+      && count_a64_op(ws, A64_OP[#cmp_imm]) == 1
+      && count_a64_op(ws, A64_CLEVER_OP[#ccmp_imm]) == 2,
   };
-  ok_masked = match arm64_lower_ccmp_or_chain([], A64_REG_X0, [1, 2, 3], 255) {
+  ok_masked = match arm64_lower_ccmp_or_chain([], A64_REG[#x0], [1, 2, 3], 255) {
     #invalidChain -> false,
     ws -> ws.len == 4
-      && decode_word(gi(ws, 0, -1)).op == A64_OP_AND_IMM
-      && count_a64_op(ws, A64_OP_CCMP_IMM) == 2,
+      && decode_word(gi(ws, 0, -1)).op == A64_CLEVER_OP[#and_imm]
+      && count_a64_op(ws, A64_CLEVER_OP[#ccmp_imm]) == 2,
   };
-  ok_and = match arm64_lower_ccmp_and_chain([], A64_REG_X0, [0, 1, 2]) {
+  ok_and = match arm64_lower_ccmp_and_chain([], A64_REG[#x0], [0, 1, 2]) {
     #invalidChain -> false,
-    ws -> ws.len == 3 && count_a64_op(ws, A64_OP_CCMP_IMM) == 2,
+    ws -> ws.len == 3 && count_a64_op(ws, A64_CLEVER_OP[#ccmp_imm]) == 2,
   };
-  ok_and_eq = match arm64_lower_ccmp_and_eq_regs([], [A64_REG_X0, A64_REG_X1], [7, 9]) {
+  ok_and_eq = match arm64_lower_ccmp_and_eq_regs([], [A64_REG[#x0], A64_REG[#x1]], [7, 9]) {
     #invalidChain -> false,
     ws -> ws.len == 2
-      && decode_word(gi(ws, 1, -1)).op == A64_OP_CCMP_IMM
-      && decode_word(gi(ws, 1, -1)).cond == A64_COND_EQ,
+      && decode_word(gi(ws, 1, -1)).op == A64_CLEVER_OP[#ccmp_imm]
+      && decode_word(gi(ws, 1, -1)).cond == A64_COND[#eq],
   };
-  neg_mask = match arm64_lower_ccmp_or_chain([], A64_REG_X0, [1, 2], 5) { #invalidChain -> true, _ -> false };
-  neg_u5 = match arm64_lower_ccmp_or_chain([], A64_REG_X0, [1, 32], -1) { #invalidChain -> true, _ -> false };
-  ok_div = match arm64_lower_div_s_guard_4insn([], A64_REG_X0, A64_REG_X1, 16, 20) {
+  neg_mask = match arm64_lower_ccmp_or_chain([], A64_REG[#x0], [1, 2], 5) {
+    #invalidChain -> true,
+    _ -> false,
+  };
+  neg_u5 = match arm64_lower_ccmp_or_chain([], A64_REG[#x0], [1, 32], -1) {
+    #invalidChain -> true,
+    _ -> false,
+  };
+  ok_div = match arm64_lower_div_s_guard_4insn([], A64_REG[#x0], A64_REG[#x1], 16, 20) {
     #invalidGuard -> false,
     ws -> ws.len == 4
-      && decode_word(gi(ws, 0, -1)).op == A64_OP_CBZ
-      && decode_word(gi(ws, 1, -1)).op == A64_OP_ADDS_IMM
-      && decode_word(gi(ws, 1, -1)).rd == A64_REG_ZR
-      && decode_word(gi(ws, 2, -1)).op == A64_OP_CCMP_IMM
-      && decode_word(gi(ws, 2, -1)).cond == A64_COND_EQ
-      && decode_word(gi(ws, 3, -1)).op == A64_OP_B_COND
-      && decode_word(gi(ws, 3, -1)).cond == A64_COND_VS,
+      && decode_word(gi(ws, 0, -1)).op == A64_OP[#cbz]
+      && decode_word(gi(ws, 1, -1)).op == A64_OP[#adds_imm]
+      && decode_word(gi(ws, 1, -1)).rd == A64_REG[#zr]
+      && decode_word(gi(ws, 2, -1)).op == A64_CLEVER_OP[#ccmp_imm]
+      && decode_word(gi(ws, 2, -1)).cond == A64_COND[#eq]
+      && decode_word(gi(ws, 3, -1)).op == A64_OP[#b_cond]
+      && decode_word(gi(ws, 3, -1)).cond == A64_CLEVER_COND[#vs],
   };
-  neg_div_misalign = match arm64_lower_div_s_guard_4insn([], A64_REG_X0, A64_REG_X1, 6, 20) {
+  neg_div_misalign = match arm64_lower_div_s_guard_4insn([], A64_REG[#x0], A64_REG[#x1], 6, 20) {
     #invalidGuard -> true,
     _ -> false,
   };
@@ -222,7 +195,16 @@ local mk_a64_shrink_fn(cryptosafe: bool, backedge: bool, param_idx: int) -> IrFu
   slow_b = if backedge then 0 else 2;
   base = mk_base_fn(
     3,
-    [IR_PARAM, IR_CONST_I64, IR_CMP_LE, IR_BR_IF, IR_CONST_I64, IR_RET, IR_ADD, IR_RET],
+    [
+      IR_OP[#param],
+      IR_OP[#const_i64],
+      IR_OP[#cmp_le],
+      IR_OP[#br_if],
+      IR_OP[#const_i64],
+      IR_OP[#ret],
+      IR_OP[#add],
+      IR_OP[#ret],
+    ],
     [i, i, i, v, i, v, i, v],
     [0, 0, 0, 0, 1, 1, 2, 2],
     [0, 0, 0, 2, 0, 4, 0, 6],
@@ -246,9 +228,9 @@ test_arm64_shrink_ifconv_urem_bounds_s2l() -> bool {
     p -> {
       ws = arm64_emit_early_return_prefix(p);
       ws.len >= 4
-        && decode_word(gi(ws, 0, -1)).op == A64_OP_CMP_IMM
-        && decode_word(gi(ws, 1, -1)).op == A64_OP_B_COND
-        && decode_word(gi(ws, ws.len - 1, -1)).op == A64_OP_RET
+        && decode_word(gi(ws, 0, -1)).op == A64_OP[#cmp_imm]
+        && decode_word(gi(ws, 1, -1)).op == A64_OP[#b_cond]
+        && decode_word(gi(ws, ws.len - 1, -1)).op == A64_OP[#ret]
     },
   };
   neg_sw_ct = match arm64_detect_early_return_prefix(mk_a64_shrink_fn(true, false, 0)) {
@@ -268,7 +250,7 @@ test_arm64_shrink_ifconv_urem_bounds_s2l() -> bool {
   e: [int] = [];
   if_fn = mk_base_fn(
     1,
-    [IR_PARAM, IR_PARAM, IR_CONST_I64, IR_ADD, IR_SUB, IR_SDIV, IR_RET],
+    [IR_OP[#param], IR_OP[#param], IR_OP[#const_i64], IR_OP[#add], IR_OP[#sub], IR_OP[#sdiv], IR_OP[#ret]],
     [i, i, i, i, i, i, v],
     fill_i(7, 0),
     [0, 0, 0, 0, 1, 0, 3],
@@ -285,7 +267,7 @@ test_arm64_shrink_ifconv_urem_bounds_s2l() -> bool {
   s1 = Arm64IfConvSpec(
     cmp_lhs: 0,
     cmp_rhs: 1,
-    cond: A64_COND_GT,
+    cond: A64_COND[#gt],
     then_start: 3,
     then_len: 1,
     then_val: 3,
@@ -298,56 +280,56 @@ test_arm64_shrink_ifconv_urem_bounds_s2l() -> bool {
   );
   ok_if1 = match arm64_lower_if_conv([], if_fn, ra, s1) {
     #notConvertible -> false,
-    ws -> count_a64_op(ws, A64_OP_CMP_REG) == 1
-      && count_a64_op(ws, A64_OP_CSEL) == 1
-      && count_a64_op(ws, A64_OP_B_COND) == 0,
+    ws -> count_a64_op(ws, A64_OP[#cmp_reg]) == 1
+      && count_a64_op(ws, A64_OP[#csel]) == 1
+      && count_a64_op(ws, A64_OP[#b_cond]) == 0,
   };
   s2_dual = s1 with { has_else = true, else_start = 4, else_len = 1, else_val = 4, dst_y = 1 };
   ok_if2 = match arm64_lower_if_conv([], if_fn, ra, s2_dual) {
     #notConvertible -> false,
-    ws -> count_a64_op(ws, A64_OP_CSEL) == 2 && count_a64_op(ws, A64_OP_B_COND) == 0,
+    ws -> count_a64_op(ws, A64_OP[#csel]) == 2 && count_a64_op(ws, A64_OP[#b_cond]) == 0,
   };
   neg_if_div = match arm64_lower_if_conv([], if_fn, ra, s1 with { then_start = 5, then_len = 1 }) {
     #notConvertible -> true,
     _ -> false,
   };
-  ok_urem = match arm64_lower_dyn_urem_pow2_fast([], A64_REG_X0, A64_REG_X1, A64_REG_X2) {
+  ok_urem = match arm64_lower_dyn_urem_pow2_fast([], A64_REG[#x0], A64_REG[#x1], A64_REG[#x2]) {
     #invalidReg -> false,
-    ws -> count_a64_op(ws, A64_OP_CBNZ) == 2
-      && count_a64_op(ws, A64_OP_AND_REG) == 2
-      && count_a64_op(ws, A64_OP_UDIV) == 1
-      && count_a64_op(ws, A64_OP_BRK) == 1,
+    ws -> count_a64_op(ws, A64_OP[#cbnz]) == 2
+      && count_a64_op(ws, A64_OP[#and_reg]) == 2
+      && count_a64_op(ws, A64_OP[#udiv]) == 1
+      && count_a64_op(ws, A64_OP[#brk]) == 1,
   };
-  ok_bnd = match arm64_lower_signed_bounds_guard_8([], A64_REG_X0, A64_REG_X1, true) {
+  ok_bnd = match arm64_lower_signed_bounds_guard_8([], A64_REG[#x0], A64_REG[#x1], true) {
     #unprovenNonNeg -> false,
     #invalidReg -> false,
     ws -> ws.len == 5
-      && count_a64_op(ws, A64_OP_SUB_IMM) == 1
-      && count_a64_op(ws, A64_OP_CMP_REG) == 1
-      && count_a64_op(ws, A64_OP_B_COND) == 1
-      && count_a64_op(ws, A64_OP_BRK) == 1,
+      && count_a64_op(ws, A64_OP[#sub_imm]) == 1
+      && count_a64_op(ws, A64_OP[#cmp_reg]) == 1
+      && count_a64_op(ws, A64_OP[#b_cond]) == 1
+      && count_a64_op(ws, A64_OP[#brk]) == 1,
   };
-  neg_bnd = match arm64_lower_signed_bounds_guard_8([], A64_REG_X0, A64_REG_X1, false) {
+  neg_bnd = match arm64_lower_signed_bounds_guard_8([], A64_REG[#x0], A64_REG[#x1], false) {
     #unprovenNonNeg -> true,
     _ -> false,
   };
-  neg_bnd_scr = match arm64_lower_signed_bounds_guard_8([], A64_REG_X16, A64_REG_X1, true) {
+  neg_bnd_scr = match arm64_lower_signed_bounds_guard_8([], A64_REG[#x16], A64_REG[#x1], true) {
     #invalidReg -> true,
     _ -> false,
   };
   s2l_fn = mk_base_fn(
     2,
     [
-      IR_PARAM,
-      IR_PARAM,
-      IR_STORE_OFF,
-      IR_LOAD_OFF,
-      IR_LOAD_OFF,
-      IR_CALL_DIRECT,
-      IR_LOAD_OFF,
-      IR_JMP,
-      IR_LOAD_OFF,
-      IR_RET,
+      IR_OP[#param],
+      IR_OP[#param],
+      IR_OP[#store_off],
+      IR_OP[#load_off],
+      IR_OP[#load_off],
+      IR_OP[#call_direct],
+      IR_OP[#load_off],
+      IR_OP[#jmp],
+      IR_OP[#load_off],
+      IR_OP[#ret],
     ],
     [i, i, v, i, i, i, i, v, i, v],
     [0, 0, 0, 0, 0, 0, 0, 0, 1, 1],
@@ -365,7 +347,7 @@ test_arm64_shrink_ifconv_urem_bounds_s2l() -> bool {
   ok_s2l = gi(fwd, 3, -2) == 1 && gi(fwd, 4, -2) == -1 && gi(fwd, 6, -2) == -1 && gi(fwd, 8, -2) == -1;
   wipe_fn = mk_base_fn(
     1,
-    [IR_PARAM, IR_PARAM, IR_STORE_OFF, IR_WIPE, IR_LOAD_OFF, IR_RET],
+    [IR_OP[#param], IR_OP[#param], IR_OP[#store_off], IR_OP[#wipe], IR_OP[#load_off], IR_OP[#ret]],
     [i, i, v, v, i, v],
     fill_i(6, 0),
     [0, 0, 0, 0, 0, 4],

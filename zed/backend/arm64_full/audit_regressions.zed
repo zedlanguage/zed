@@ -1,10 +1,10 @@
 //! Regression tests for ARM64 lowering soundness (`PortCaps = []`).
 
-import consts.{A64_OP_CSET};
+import consts.{A64_OP};
 
 import decode.{decode_word};
 
-import ir_consts.{IR_FCMP_EQ, IR_FCMP_LT};
+import ir_consts.{IR_OP};
 
 import isa_tiers.{cond_eq, cond_mi, gi};
 
@@ -32,13 +32,13 @@ local sample_ra() -> RegAllocResult = RegAllocResult(
 /// comparisons (`NZCV = 0011`) evaluate to `false` instead of `true` (`LT` tests `N != V`).
 test_arm64_fltt_nan_safe_cond_mi() -> bool {
   ra = sample_ra();
-  ws_lt = emit_fp_op([], ra, 2, IR_FCMP_LT, 0, 1, 0);
-  ws_eq = emit_fp_op([], ra, 2, IR_FCMP_EQ, 0, 1, 0);
+  ws_lt = emit_fp_op([], ra, 2, IR_OP[#fcmp_lt], 0, 1, 0);
+  ws_eq = emit_fp_op([], ra, 2, IR_OP[#fcmp_eq], 0, 1, 0);
   // Layout: [FMOV d29, d8], [FMOV d30, d9], [FCMP d29, d30], [CSET x16, cc], [MOV x19, x16].
   cset_lt = decode_word(gi(ws_lt, 3, 0));
   cset_eq = decode_word(gi(ws_eq, 3, 0));
-  cset_lt.op == A64_OP_CSET
+  cset_lt.op == A64_OP[#cset]
     && cset_lt.cond == cond_mi()
-    && cset_eq.op == A64_OP_CSET
+    && cset_eq.op == A64_OP[#cset]
     && cset_eq.cond == cond_eq()
 }

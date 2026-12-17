@@ -11,22 +11,7 @@
 //! - `unconditional_dismantle` -> bare `ldr x_dst, [x_agg, #field_off]` (`0` `rc == 1` check, `0` `inc_rc`).
 //! - Optional `ZED_RT_ASSERT_UNIQUE` debug-poison hook (`bl zed_rt_assert_unique`) when enabled.
 
-import consts.{
-  A64_INSN_BYTES,
-  A64_OP_B,
-  A64_OP_BL,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CMP_IMM,
-  A64_OP_LDR_UOFF,
-  A64_OP_MOVZ,
-  A64_OP_ORR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_SUB_IMM,
-  A64_REG_X0,
-  A64_REG_X16,
-  A64_REG_ZR,
-};
+import consts.{A64_ENC, A64_OP, A64_REG};
 
 import encode.{encode_inst, mk_inst};
 
@@ -36,56 +21,39 @@ import lower_step.{RelocBuf, reloc_call26};
 
 // --- 1. ABI, Logical Symbol, and Encoding Constants ---
 
-/// Logical relocation symbol ID for `zed_rt_drop_unique` (`1020`).
-RT_SYM_DROP_UNIQUE = 1020;
+/// UMP runtime symbol IDs (`1020..=1025`) and RC header byte offset.
+RT_SYM_UMP = {
+  #drop_unique -> 1020,
+  #drop_dynamic -> 1021,
+  #cow_clone -> 1022,
+  #inc_rc -> 1023,
+  #alloc -> 1024,
+  #assert_unique -> 1025,
+  #rc_header_off -> 0,
+};
 
-/// Logical relocation symbol ID for `zed_rt_drop_dynamic` (`1021`).
-RT_SYM_DROP_DYNAMIC = 1021;
+/// UMP drop-mode discriminants (`dynamic=0`, `unique=1`, `shared=2`).
+UMP_DROP = { #dynamic -> 0, #unique -> 1, #shared -> 2 };
 
-/// Logical relocation symbol ID for `zed_rt_cow_clone` (`1022`).
-RT_SYM_COW_CLONE = 1022;
+/// External ABI alias for dynamic drop mode.
+UMP_DROP_DYNAMIC = UMP_DROP[#dynamic];
 
-/// Logical relocation symbol ID for `zed_rt_inc_rc` (`1023`).
-RT_SYM_INC_RC = 1023;
+/// External ABI alias for unique drop mode.
+UMP_DROP_UNIQUE = UMP_DROP[#unique];
 
-/// Logical relocation symbol ID for `zed_rt_alloc` (`1024`).
-RT_SYM_ALLOC = 1024;
+/// External ABI alias for shared drop mode.
+UMP_DROP_SHARED = UMP_DROP[#shared];
 
-/// Logical relocation symbol ID for `zed_rt_assert_unique` (`1025`).
-RT_SYM_ASSERT_UNIQUE = 1025;
-
-/// Header byte offset of the Perceus reference count word (`0`).
-UMP_RC_HEADER_OFF = 0;
-
-/// Reference count decrement step (`1`).
-local RC_STEP_ONE = 1;
-
-/// Reference count uniqueness threshold (`1`).
-local RC_UNIQUE_ONE = 1;
-
-/// Maximum drop-mask slots supported per node/region (`62`).
-local MAX_DROP_MASK_SLOTS = 62;
-
-/// Drop cardinality tag: dynamic (`rc >= 1`, `0`).
-UMP_DROP_DYNAMIC = 0;
-
-/// Drop cardinality tag: certified `Unique` (`rc == 1`, `1`).
-UMP_DROP_UNIQUE = 1;
-
-/// Drop cardinality tag: certified `KnownShared` (`rc >= 2`, `2`).
-UMP_DROP_SHARED = 2;
-
-/// Byte offset (`12`, 3 words) to skip `mov x0, x_ptr; bl zed_rt_drop_dynamic` or `inc_rc`.
-local SKIP_CALL_2_WORDS = 12;
-
-/// Byte offset (`8`, 2 words) to skip a single-word `bl` when `x_ptr == x0`.
-local SKIP_CALL_1_WORD = 8;
-
-/// Byte offset (`8`, 2 words) to skip `mov x_dst, x_src` after `b`.
-local SKIP_REUSE_MOVE_BYTES = 8;
-
-/// Byte offset (`4`, 1 word) for zero-op branch target.
-local SKIP_ONE_WORD = 4;
+/// UMP RC step/uniqueness constants and inline branch-skip byte offsets.
+local UMP_ENC = {
+  #rc_step_one -> 1,
+  #rc_unique_one -> 1,
+  #max_drop_mask_slots -> 62,
+  #skip_call_2_words -> 12,
+  #skip_call_1_word -> 8,
+  #skip_reuse_move_bytes -> 8,
+  #skip_one_word -> 4,
+};
 
 // --- 2. Certified Plan & Lowering Output Structures ---
 
@@ -150,15 +118,17 @@ ump_node_dynamic() -> UmpNodeElision = UmpNodeElision(
 );
 
 /// Resolves a logical ARM64 UMP runtime symbol ID (`1020..=1025`) to its C ABI symbol name.
-ump_arm64_sym_name(sym: int) -> Utf8String = if sym == RT_SYM_DROP_UNIQUE { "zed_rt_drop_unique" } else if sym
-  == RT_SYM_DROP_DYNAMIC { "zed_rt_drop_dynamic" } else if sym == RT_SYM_COW_CLONE {
+ump_arm64_sym_name(sym: int) -> Utf8String = if sym == RT_SYM_UMP[#drop_unique] {
+  "zed_rt_drop_unique"
+} else if sym == RT_SYM_UMP[#drop_dynamic] { "zed_rt_drop_dynamic" } else if sym == RT_SYM_UMP[#cow_clone] {
   "zed_rt_cow_clone"
-} else if sym == RT_SYM_INC_RC { "zed_rt_inc_rc" } else if sym == RT_SYM_ALLOC { "zed_rt_alloc" } else if sym
-  == RT_SYM_ASSERT_UNIQUE { "zed_rt_assert_unique" } else { "" };
+} else if sym == RT_SYM_UMP[#inc_rc] { "zed_rt_inc_rc" } else if sym == RT_SYM_UMP[#alloc] {
+  "zed_rt_alloc"
+} else if sym == RT_SYM_UMP[#assert_unique] { "zed_rt_assert_unique" } else { "" };
 
 /// Returns `true` iff bit [idx] is set in [mask] (`0 <= idx < 62`).
 local mask_has_bit(mask: int, idx: int) -> bool = idx >= 0
-  && idx < MAX_DROP_MASK_SLOTS
+  && idx < UMP_ENC[#max_drop_mask_slots]
   && bitAnd(mask, shl(1, idx)) != 0;
 
 /// Classifies drop slot [idx], failing closed to [UMP_DROP_DYNAMIC] when [in_crypto] is `true`.
@@ -167,9 +137,9 @@ local classify_drop_kind(
   shared_mask: int,
   idx: int,
   in_crypto: bool,
-) -> int = if in_crypto { UMP_DROP_DYNAMIC } else if mask_has_bit(unique_mask, idx) {
-  UMP_DROP_UNIQUE
-} else if mask_has_bit(shared_mask, idx) { UMP_DROP_SHARED } else { UMP_DROP_DYNAMIC };
+) -> int = if in_crypto { UMP_DROP[#dynamic] } else if mask_has_bit(unique_mask, idx) {
+  UMP_DROP[#unique]
+} else if mask_has_bit(shared_mask, idx) { UMP_DROP[#shared] } else { UMP_DROP[#dynamic] };
 
 /// Encodes and appends one AArch64 instruction word to [words].
 local push_w(words: [int], op: int, rd: int, rn: int, rm: int, imm: int, cond: int) -> [int] {
@@ -179,13 +149,13 @@ local push_w(words: [int], op: int, rd: int, rn: int, rm: int, imm: int, cond: i
 
 /// Emits `mov rd, rm` (`orr rd, xzr, rm`) unless `rd == rm`.
 local push_mov(words: [int], rd: int, rm: int) -> [int] = if rd == rm { words } else {
-  push_w(words, A64_OP_ORR_REG, rd, A64_REG_ZR, rm, 0, 0)
+  push_w(words, A64_OP[#orr_reg], rd, A64_REG[#zr], rm, 0, 0)
 };
 
 /// Emits `bl sym` with a `CALL26` relocation record.
 local emit_bl_sym(o: UmpArm64Out, sym: int) -> UmpArm64Out {
-  off = o.words.len * A64_INSN_BYTES;
-  w1 = push_w(o.words, A64_OP_BL, 0, 0, 0, 0, 0);
+  off = o.words.len * A64_ENC[#insn_bytes];
+  w1 = push_w(o.words, A64_OP[#bl], 0, 0, 0, 0, 0);
   rb = o.relocs;
   rb1 = rb with {
     off = rb.off.push(off),
@@ -204,7 +174,7 @@ emit_arm64_assert_unique(
   ptr_reg: int,
   poison_assert: bool,
 ) -> UmpArm64Out = if !poison_assert { o } else {
-  o1 = emit_bl_sym(o with { words = push_mov(o.words, A64_REG_X0, ptr_reg) }, RT_SYM_ASSERT_UNIQUE);
+  o1 = emit_bl_sym(o with { words = push_mov(o.words, A64_REG[#x0], ptr_reg) }, RT_SYM_UMP[#assert_unique]);
   o1 with { assert_unique_calls = o1.assert_unique_calls + 1 }
 };
 
@@ -218,23 +188,23 @@ emit_arm64_drop(
   in_crypto: bool,
   poison_assert: bool,
 ) -> UmpArm64Out {
-  eff = if in_crypto then UMP_DROP_DYNAMIC else drop_kind;
-  if eff == UMP_DROP_UNIQUE {
+  eff = if in_crypto then UMP_DROP[#dynamic] else drop_kind;
+  if eff == UMP_DROP[#unique] {
     o0 = emit_arm64_assert_unique(o, ptr_reg, poison_assert);
-    o1 = emit_bl_sym(o0 with { words = push_mov(o0.words, A64_REG_X0, ptr_reg) }, RT_SYM_DROP_UNIQUE);
+    o1 = emit_bl_sym(o0 with { words = push_mov(o0.words, A64_REG[#x0], ptr_reg) }, RT_SYM_UMP[#drop_unique]);
     o1 with { unique_elisions = o1.unique_elisions + 1 }
-  } else if eff == UMP_DROP_SHARED {
-    w1 = push_w(o.words, A64_OP_LDR_UOFF, A64_REG_X16, ptr_reg, 0, UMP_RC_HEADER_OFF, 0);
-    w2 = push_w(w1, A64_OP_SUB_IMM, A64_REG_X16, A64_REG_X16, 0, RC_STEP_ONE, 0);
-    w3 = push_w(w2, A64_OP_STR_UOFF, A64_REG_X16, ptr_reg, 0, UMP_RC_HEADER_OFF, 0);
+  } else if eff == UMP_DROP[#shared] {
+    w1 = push_w(o.words, A64_OP[#ldr_uoff], A64_REG[#x16], ptr_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
+    w2 = push_w(w1, A64_OP[#sub_imm], A64_REG[#x16], A64_REG[#x16], 0, UMP_ENC[#rc_step_one], 0);
+    w3 = push_w(w2, A64_OP[#str_uoff], A64_REG[#x16], ptr_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
     o with { words = w3, shared_elisions = o.shared_elisions + 1 }
   } else {
-    w1 = push_w(o.words, A64_OP_LDR_UOFF, A64_REG_X16, ptr_reg, 0, UMP_RC_HEADER_OFF, 0);
-    w2 = push_w(w1, A64_OP_SUB_IMM, A64_REG_X16, A64_REG_X16, 0, RC_STEP_ONE, 0);
-    w3 = push_w(w2, A64_OP_STR_UOFF, A64_REG_X16, ptr_reg, 0, UMP_RC_HEADER_OFF, 0);
-    skip = if ptr_reg == A64_REG_X0 then SKIP_CALL_1_WORD else SKIP_CALL_2_WORDS;
-    w4 = push_w(w3, A64_OP_CBNZ, A64_REG_X16, 0, 0, skip, 0);
-    o1 = emit_bl_sym(o with { words = push_mov(w4, A64_REG_X0, ptr_reg) }, RT_SYM_DROP_DYNAMIC);
+    w1 = push_w(o.words, A64_OP[#ldr_uoff], A64_REG[#x16], ptr_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
+    w2 = push_w(w1, A64_OP[#sub_imm], A64_REG[#x16], A64_REG[#x16], 0, UMP_ENC[#rc_step_one], 0);
+    w3 = push_w(w2, A64_OP[#str_uoff], A64_REG[#x16], ptr_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
+    skip = if ptr_reg == A64_REG[#x0] then UMP_ENC[#skip_call_1_word] else UMP_ENC[#skip_call_2_words];
+    w4 = push_w(w3, A64_OP[#cbnz], A64_REG[#x16], 0, 0, skip, 0);
+    o1 = emit_bl_sym(o with { words = push_mov(w4, A64_REG[#x0], ptr_reg) }, RT_SYM_UMP[#drop_dynamic]);
     o1 with { cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
   }
 }
@@ -251,12 +221,12 @@ emit_arm64_cow_guard(
   o0 = emit_arm64_assert_unique(o, ptr_reg, poison_assert);
   o0 with { cow_elisions = o0.cow_elisions + 1 }
 } else {
-  w1 = push_w(o.words, A64_OP_LDR_UOFF, A64_REG_X16, ptr_reg, 0, UMP_RC_HEADER_OFF, 0);
-  w2 = push_w(w1, A64_OP_CMP_IMM, 0, A64_REG_X16, 0, RC_UNIQUE_ONE, 0);
-  slow_words = if ptr_reg == A64_REG_X0 then 1 else 3;
-  w3 = push_w(w2, A64_OP_B_COND, 0, 0, 0, (slow_words + 1) * A64_INSN_BYTES, cond_eq());
-  o1 = emit_bl_sym(o with { words = push_mov(w3, A64_REG_X0, ptr_reg) }, RT_SYM_COW_CLONE);
-  w4 = push_mov(o1.words, ptr_reg, A64_REG_X0);
+  w1 = push_w(o.words, A64_OP[#ldr_uoff], A64_REG[#x16], ptr_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
+  w2 = push_w(w1, A64_OP[#cmp_imm], 0, A64_REG[#x16], 0, UMP_ENC[#rc_unique_one], 0);
+  slow_words = if ptr_reg == A64_REG[#x0] then 1 else 3;
+  w3 = push_w(w2, A64_OP[#b_cond], 0, 0, 0, (slow_words + 1) * A64_ENC[#insn_bytes], cond_eq());
+  o1 = emit_bl_sym(o with { words = push_mov(w3, A64_REG[#x0], ptr_reg) }, RT_SYM_UMP[#cow_clone]);
+  w4 = push_mov(o1.words, ptr_reg, A64_REG[#x0]);
   o1 with { words = w4, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
 };
 
@@ -273,18 +243,18 @@ emit_arm64_try_reuse(
   o0 = emit_arm64_assert_unique(o, src_reg, poison_assert);
   o0 with { words = push_mov(o0.words, dst_reg, src_reg), reuse_elisions = o0.reuse_elisions + 1 }
 } else {
-  w1 = push_w(o.words, A64_OP_LDR_UOFF, A64_REG_X16, src_reg, 0, UMP_RC_HEADER_OFF, 0);
-  w2 = push_w(w1, A64_OP_CMP_IMM, 0, A64_REG_X16, 0, RC_UNIQUE_ONE, 0);
-  mov_in = if src_reg == A64_REG_X0 then 0 else 1;
-  mov_out = if dst_reg == A64_REG_X0 then 0 else 1;
-  skip_to_reuse = (mov_in + 3 + mov_out + 2) * A64_INSN_BYTES;
-  w3 = push_w(w2, A64_OP_B_COND, 0, 0, 0, skip_to_reuse, cond_eq());
-  o1 = emit_bl_sym(o with { words = push_mov(w3, A64_REG_X0, src_reg) }, RT_SYM_DROP_DYNAMIC);
-  w4 = push_w(o1.words, A64_OP_MOVZ, A64_REG_X0, 0, 0, alloc_bytes, 0);
-  o2 = emit_bl_sym(o1 with { words = w4 }, RT_SYM_ALLOC);
-  w5 = push_mov(o2.words, dst_reg, A64_REG_X0);
-  skip_done = if dst_reg == src_reg then SKIP_ONE_WORD else SKIP_REUSE_MOVE_BYTES;
-  w6 = push_w(w5, A64_OP_B, 0, 0, 0, skip_done, 0);
+  w1 = push_w(o.words, A64_OP[#ldr_uoff], A64_REG[#x16], src_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
+  w2 = push_w(w1, A64_OP[#cmp_imm], 0, A64_REG[#x16], 0, UMP_ENC[#rc_unique_one], 0);
+  mov_in = if src_reg == A64_REG[#x0] then 0 else 1;
+  mov_out = if dst_reg == A64_REG[#x0] then 0 else 1;
+  skip_to_reuse = (mov_in + 3 + mov_out + 2) * A64_ENC[#insn_bytes];
+  w3 = push_w(w2, A64_OP[#b_cond], 0, 0, 0, skip_to_reuse, cond_eq());
+  o1 = emit_bl_sym(o with { words = push_mov(w3, A64_REG[#x0], src_reg) }, RT_SYM_UMP[#drop_dynamic]);
+  w4 = push_w(o1.words, A64_OP[#movz], A64_REG[#x0], 0, 0, alloc_bytes, 0);
+  o2 = emit_bl_sym(o1 with { words = w4 }, RT_SYM_UMP[#alloc]);
+  w5 = push_mov(o2.words, dst_reg, A64_REG[#x0]);
+  skip_done = if dst_reg == src_reg then UMP_ENC[#skip_one_word] else UMP_ENC[#skip_reuse_move_bytes];
+  w6 = push_w(w5, A64_OP[#b], 0, 0, 0, skip_done, 0);
   w7 = push_mov(w6, dst_reg, src_reg);
   o2 with { words = w7, cmp_rc_count = o2.cmp_rc_count + 1, branch_count = o2.branch_count + 2 }
 };
@@ -300,15 +270,15 @@ emit_arm64_dismantle_take(
   poison_assert: bool,
 ) -> UmpArm64Out = if !in_crypto && plan.unconditional_dismantle {
   o0 = emit_arm64_assert_unique(o, agg_reg, poison_assert);
-  w1 = push_w(o0.words, A64_OP_LDR_UOFF, dst_reg, agg_reg, 0, field_off, 0);
+  w1 = push_w(o0.words, A64_OP[#ldr_uoff], dst_reg, agg_reg, 0, field_off, 0);
   o0 with { words = w1, dismantle_elisions = o0.dismantle_elisions + 1 }
 } else {
-  w1 = push_w(o.words, A64_OP_LDR_UOFF, dst_reg, agg_reg, 0, field_off, 0);
-  w2 = push_w(w1, A64_OP_LDR_UOFF, A64_REG_X16, agg_reg, 0, UMP_RC_HEADER_OFF, 0);
-  w3 = push_w(w2, A64_OP_CMP_IMM, 0, A64_REG_X16, 0, RC_UNIQUE_ONE, 0);
-  skip = if dst_reg == A64_REG_X0 then SKIP_CALL_1_WORD else SKIP_CALL_2_WORDS;
-  w4 = push_w(w3, A64_OP_B_COND, 0, 0, 0, skip, cond_eq());
-  o1 = emit_bl_sym(o with { words = push_mov(w4, A64_REG_X0, dst_reg) }, RT_SYM_INC_RC);
+  w1 = push_w(o.words, A64_OP[#ldr_uoff], dst_reg, agg_reg, 0, field_off, 0);
+  w2 = push_w(w1, A64_OP[#ldr_uoff], A64_REG[#x16], agg_reg, 0, RT_SYM_UMP[#rc_header_off], 0);
+  w3 = push_w(w2, A64_OP[#cmp_imm], 0, A64_REG[#x16], 0, UMP_ENC[#rc_unique_one], 0);
+  skip = if dst_reg == A64_REG[#x0] then UMP_ENC[#skip_call_1_word] else UMP_ENC[#skip_call_2_words];
+  w4 = push_w(w3, A64_OP[#b_cond], 0, 0, 0, skip, cond_eq());
+  o1 = emit_bl_sym(o with { words = push_mov(w4, A64_REG[#x0], dst_reg) }, RT_SYM_UMP[#inc_rc]);
   o1 with { cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
 };
 
@@ -326,7 +296,7 @@ local lower_arm64_drop_list(
   initial .cur = o;
   while k < regs.len;
   kind = classify_drop_kind(unique_mask, shared_mask, k, in_crypto);
-  cur' = emit_arm64_drop(cur, gi(regs, k, A64_REG_X0), kind, in_crypto, poison_assert);
+  cur' = emit_arm64_drop(cur, gi(regs, k, A64_REG[#x0]), kind, in_crypto, poison_assert);
 }.cur;
 
 /// Lowers all certified pre-op and post-op `RcOp::Drop` instructions for one ZIR node on AArch64.

@@ -5,56 +5,13 @@
 //! (`zed_rt_*`), `.rodata` pools, jump tables, and `@cryptosafe` `#secret` taint tracking with strictly
 //! `$O(V + E)$` iterative validation.
 
-import consts.{A64_ARG_REG_COUNT, A64_WORD_BYTES};
+import consts.{A64_REG, A64_ENC};
 
 import ir_cfg_dom.{build_cfg_dom};
 
 import ir_cfg_verify.{verify_cryptosafe_cfg, verify_ssa_types_and_dom};
 
-import ir_consts.{
-  IR_BITCAST_F2I,
-  IR_BITCAST_I2F,
-  IR_BLOCK_PARAM,
-  IR_BR_IF,
-  IR_CALL_DIRECT,
-  IR_CALL_INDIRECT,
-  IR_CONST_F64,
-  IR_FABS,
-  IR_FADD,
-  IR_FPARAM,
-  IR_INTRIN,
-  IR_INTRIN_BSWAP,
-  IR_INTRIN_CLZ,
-  IR_INTRIN_CTZ,
-  IR_INTRIN_PMULL,
-  IR_INTRIN_POPCNT,
-  IR_INTRIN_SDOT,
-  IR_INTRIN_TBL,
-  IR_ITOF,
-  IR_JMP,
-  IR_LOAD_OFF,
-  IR_MAX_FP_BUDGET,
-  IR_MAX_GPR_BUDGET,
-  IR_OP_MAX,
-  IR_PARAM,
-  IR_RC_CLOSURE_NEW,
-  IR_RC_DEC,
-  IR_RC_INC,
-  IR_RC_OP,
-  IR_RET,
-  IR_RODATA_LOAD,
-  IR_STORE_OFF,
-  IR_SWITCH,
-  IR_TAIL_CALL_DIRECT,
-  IR_TAIL_CALL_INDIRECT,
-  VTY_F64,
-  VTY_I64,
-  VTY_PTR,
-  VTY_VOID,
-  VTY_WORD_PAIR,
-  ir_op_is_any_call,
-  ir_op_is_fp_op,
-};
+import ir_consts.{IR_OP, IR_INTRIN_ID, IR_LIMIT, IR_RC, VTY, ir_op_is_any_call, ir_op_is_fp_op};
 
 import isa_tiers.{
   feat_crypto_pmull,
@@ -73,19 +30,19 @@ import phi_moves.{ir_op_uses_mask, propagate_ir_taint_o_ve};
 // --- 1. Value Type Constants (`0..=3`, `-1` for non-value ops) ---
 
 /// 64-bit integer value carried in a GPR (`0`).
-vty_i64() -> int = VTY_I64;
+vty_i64() -> int = VTY[#i64];
 
 /// 64-bit IEEE-754 floating-point value carried in `D0..D31` (`1`).
-vty_f64() -> int = VTY_F64;
+vty_f64() -> int = VTY[#f64];
 
 /// 64-bit heap, closure, or `.rodata` pointer carried in a GPR (`2`).
-vty_ptr() -> int = VTY_PTR;
+vty_ptr() -> int = VTY[#ptr];
 
 /// 16-byte tagged Zed `Word` `(tag, payload)` returned in `x0:x1` (`3`).
-vty_word_pair() -> int = VTY_WORD_PAIR;
+vty_word_pair() -> int = VTY[#word_pair];
 
 /// Non-value statement/terminator tag (`-1`).
-vty_void() -> int = VTY_VOID;
+vty_void() -> int = VTY[#void];
 
 // --- 2. Canonical External Perceus Runtime Symbol IDs (`1000..=1003`) ---
 
@@ -129,35 +86,40 @@ struct IrFunc {
 }
 
 /// Returns `true` iff IR opcode [op] is within the valid Low-ZIR range (`0..=50`).
-ir_op_valid(op: int) -> bool = op >= 0 && op <= IR_OP_MAX;
+ir_op_valid(op: int) -> bool = op >= 0 && op <= IR_OP[#max];
 
 /// Returns `true` iff IR opcode [op] produces an SSA value in a register or spill slot.
-ir_op_produces_val(op: int, imm: int) -> bool = op != IR_STORE_OFF
-  && op != IR_TAIL_CALL_DIRECT
-  && op != IR_TAIL_CALL_INDIRECT
-  && op < IR_JMP
-  && !(op == IR_RC_OP && (imm == IR_RC_INC || imm == IR_RC_DEC));
+ir_op_produces_val(op: int, imm: int) -> bool = op != IR_OP[#store_off]
+  && op != IR_OP[#tail_call_direct]
+  && op != IR_OP[#tail_call_indirect]
+  && op < IR_OP[#jmp]
+  && !(op == IR_OP[#rc_op] && (imm == IR_RC[#inc] || imm == IR_RC[#dec]));
 
 /// Returns `true` iff IR opcode [op] terminates its basic block.
-ir_op_is_term(op: int) -> bool = op == IR_TAIL_CALL_DIRECT || op == IR_TAIL_CALL_INDIRECT || op >= IR_JMP;
+ir_op_is_term(op: int) -> bool = op == IR_OP[#tail_call_direct]
+  || op == IR_OP[#tail_call_indirect]
+  || op >= IR_OP[#jmp];
 
 /// Returns `true` iff IR opcode [op] executes a C-ABI call clobbering caller-saved registers.
-ir_op_is_call(op: int) -> bool = op == IR_CALL_DIRECT || op == IR_CALL_INDIRECT || op == IR_RC_OP;
+ir_op_is_call(op: int) -> bool = op == IR_OP[#call_direct]
+  || op == IR_OP[#call_indirect]
+  || op == IR_OP[#rc_op];
 
 /// Returns `true` iff IR opcode [op] produces a floating-point `D`-register value.
-ir_op_is_fp_dst(op: int, vt: int) -> bool = vt == VTY_F64
-  || op == IR_CONST_F64
-  || op == IR_FPARAM
-  || op >= IR_FADD && op <= IR_FABS
-  || op == IR_ITOF
-  || op == IR_BITCAST_I2F;
+ir_op_is_fp_dst(op: int, vt: int) -> bool = vt == VTY[#f64]
+  || op == IR_OP[#const_f64]
+  || op == IR_OP[#fparam]
+  || op >= IR_OP[#fadd] && op <= IR_OP[#fabs]
+  || op == IR_OP[#itof]
+  || op == IR_OP[#bitcast_i2f];
 
 /// Checks whether an intrinsic ID [id] is supported under [host_feats] and [cryptosafe].
-ir_intrin_allowed(id: int, host_feats: int, cryptosafe: bool) -> bool = if id == IR_INTRIN_POPCNT
-  || id == IR_INTRIN_TBL then !cryptosafe && tier_has_features(host_feats, feat_neon()) else if id
-  == IR_INTRIN_PMULL then !cryptosafe && tier_has_features(host_feats, feat_crypto_pmull()) else if id
-  == IR_INTRIN_SDOT then !cryptosafe && tier_has_features(host_feats, feat_dotprod()) else id >= IR_INTRIN_CLZ
-  && id <= IR_INTRIN_BSWAP;
+ir_intrin_allowed(id: int, host_feats: int, cryptosafe: bool) -> bool = if id == IR_INTRIN_ID[#popcnt]
+  || id == IR_INTRIN_ID[#tbl] then !cryptosafe && tier_has_features(host_feats, feat_neon()) else if id
+  == IR_INTRIN_ID[#pmull] then !cryptosafe && tier_has_features(host_feats, feat_crypto_pmull()) else if id
+  == IR_INTRIN_ID[#sdot] then !cryptosafe && tier_has_features(host_feats, feat_dotprod()) else id
+  >= IR_INTRIN_ID[#clz]
+  && id <= IR_INTRIN_ID[#bswap];
 
 /// Checks whether [fn] has structurally valid parallel array lengths and edge/table slices.
 local check_shapes(fn: IrFunc) -> bool {
@@ -175,9 +137,9 @@ local check_shapes(fn: IrFunc) -> bool {
     && fn.edge_start.len == fn.edge_len.len
     && fn.edge_dsts.len == fn.edge_srcs.len
     && fn.max_gpr >= 0
-    && fn.max_gpr <= IR_MAX_GPR_BUDGET
+    && fn.max_gpr <= IR_LIMIT[#max_gpr_budget]
     && fn.max_fp >= 0
-    && fn.max_fp <= IR_MAX_FP_BUDGET;
+    && fn.max_fp <= IR_LIMIT[#max_fp_budget];
   if !basic_ok { false } else {
     edge_ok = loop e {
       initial .ok = true;
@@ -214,7 +176,7 @@ local check_edge_raw(fn: IrFunc, eid: int, target_blk: int, cur_i: int, dst_mark
     src = gi(fn.edge_srcs, st + k, -1);
     d_ok = dst >= 0
       && dst < fn.ops.len
-      && gi(fn.ops, dst, -1) == IR_BLOCK_PARAM
+      && gi(fn.ops, dst, -1) == IR_OP[#block_param]
       && gi(fn.blk, dst, -1) == target_blk
       && gi(dm, dst, -1) != stamp;
     s_ok = src >= 0 && src < cur_i && ir_op_produces_val(gi(fn.ops, src, -1), gi(fn.imm, src, 0));
@@ -227,11 +189,14 @@ local check_edge_raw(fn: IrFunc, eid: int, target_blk: int, cur_i: int, dst_mark
   (res.ok, res.dm)
 };
 
+/// Structural validation limits for call arguments, parameters, and scaled memory offsets.
+local IR_VALID = { #max_call_args -> 16, #max_param_idx -> 15, #max_off_imm -> 32760 };
+
 /// Checks call arguments `[start .. start + cnt)` for bounds and tail-call register-arg limit (`<= 8`).
 local check_call_args_struct(fn: IrFunc, start: int, cnt: int, cur_i: int, is_tail: bool) -> bool = if start
   < 0
   || cnt < 0
-  || cnt > 16
+  || cnt > IR_VALID[#max_call_args]
   || start + cnt > fn.call_args.len { false } else {
   st = loop k {
     initial .ok = true;
@@ -248,18 +213,20 @@ local check_call_args_struct(fn: IrFunc, start: int, cnt: int, cur_i: int, is_ta
       g_cnt' = g_cnt + 1;
     };
   };
-  st.ok && (!is_tail || st.g_cnt <= A64_ARG_REG_COUNT && st.f_cnt <= A64_ARG_REG_COUNT)
+  st.ok && (!is_tail || st.g_cnt <= A64_REG[#arg_count] && st.f_cnt <= A64_REG[#arg_count])
 };
 
 /// Checks scalar ISA feature, parameter, alignment, rodata, RC, and intrinsic bounds for [op].
 local check_inst_meta(host_feats: int, cryptosafe: bool, ro_len: int, op: int, im: int) -> bool {
-  is_fp = op == IR_CONST_F64 || op == IR_FPARAM || ir_op_is_fp_op(op);
+  is_fp = op == IR_OP[#const_f64] || op == IR_OP[#fparam] || ir_op_is_fp_op(op);
   !(is_fp && !tier_has_features(host_feats, feat_fp()))
-    && !((op == IR_PARAM || op == IR_FPARAM) && (im < 0 || im > 15))
-    && !((op == IR_LOAD_OFF || op == IR_STORE_OFF) && (im < 0 || im > 32760 || im mod A64_WORD_BYTES != 0))
-    && !(op == IR_RODATA_LOAD && (im < 0 || im mod A64_WORD_BYTES != 0 || im div A64_WORD_BYTES >= ro_len))
-    && !(op == IR_RC_OP && (im < IR_RC_INC || im > IR_RC_CLOSURE_NEW))
-    && !(op == IR_INTRIN && !ir_intrin_allowed(im, host_feats, cryptosafe))
+    && !((op == IR_OP[#param] || op == IR_OP[#fparam]) && (im < 0 || im > IR_VALID[#max_param_idx]))
+    && !((op == IR_OP[#load_off] || op == IR_OP[#store_off])
+      && (im < 0 || im > IR_VALID[#max_off_imm] || im mod A64_ENC[#word_bytes] != 0))
+    && !(op == IR_OP[#rodata_load]
+      && (im < 0 || im mod A64_ENC[#word_bytes] != 0 || im div A64_ENC[#word_bytes] >= ro_len))
+    && !(op == IR_OP[#rc_op] && (im < IR_RC[#inc] || im > IR_RC[#closure_new]))
+    && !(op == IR_OP[#intrin] && !ir_intrin_allowed(im, host_feats, cryptosafe))
 }
 
 /// Checks SSA operand bounds for instruction [i].
@@ -283,18 +250,18 @@ local check_term_struct(
   ax: int,
   forbid_b0: bool,
   dm: [int],
-) -> (bool, [int]) = if op == IR_JMP {
+) -> (bool, [int]) = if op == IR_OP[#jmp] {
   if u0 < 0 || u0 >= fn.num_blocks || forbid_b0 && u0 == 0 { (false, dm) } else {
     check_edge_raw(fn, im, u0, i, dm, i * 2)
   }
-} else if op == IR_BR_IF {
+} else if op == IR_OP[#br_if] {
   if u1 < 0 || u1 >= fn.num_blocks || u2 < 0 || u2 >= fn.num_blocks || forbid_b0 && (u1 == 0 || u2 == 0) {
     (false, dm)
   } else {
     (ok1, dm1) = check_edge_raw(fn, im, u1, i, dm, i * 2);
     if !ok1 { (false, dm1) } else { check_edge_raw(fn, ax, u2, i, dm1, i * 2 + 1) }
   }
-} else if op == IR_SWITCH {
+} else if op == IR_OP[#switch] {
   base_ok = u1 >= 0
     && u1 < fn.num_blocks
     && (!forbid_b0 || u1 != 0)
@@ -385,12 +352,18 @@ validate_ir_func(fn: IrFunc) -> int = if !check_shapes(fn) { -1 } else if fn.cry
     blk_ok = b >= 0
       && b < fn.num_blocks
       && (new_blk && b == cur_blk + 1 && blk_term || !new_blk && !blk_term);
-    param_ok = !(op == IR_PARAM || op == IR_FPARAM) || b == 0 && !seen_call;
+    param_ok = !(op == IR_OP[#param] || op == IR_OP[#fparam]) || b == 0 && !seen_call;
     ops_ok = check_ops_struct(fn, i, op, u0, u1, u2, im);
     meta_ok = check_inst_meta(fn.host_feats, fn.cryptosafe, ro_len, op, im);
     is_call = ir_op_is_any_call(op);
     cargs_ok = !is_call
-      || check_call_args_struct(fn, u2, u1, i, op == IR_TAIL_CALL_DIRECT || op == IR_TAIL_CALL_INDIRECT);
+      || check_call_args_struct(
+        fn,
+        u2,
+        u1,
+        i,
+        op == IR_OP[#tail_call_direct] || op == IR_OP[#tail_call_indirect],
+      );
     (term_ok, dm2) = check_term_struct(fn, i, op, u0, u1, u2, im, ax, has_param_b0, dm);
     step_ok = ir_op_valid(op) && blk_ok && param_ok && ops_ok && meta_ok && cargs_ok && term_ok;
     ok' = step_ok;
@@ -398,13 +371,13 @@ validate_ir_func(fn: IrFunc) -> int = if !check_shapes(fn) { -1 } else if fn.cry
     if step_ok {
       cur_blk' = b;
       blk_term' = ir_op_is_term(op);
-      if op == IR_PARAM || op == IR_FPARAM {
+      if op == IR_OP[#param] || op == IR_OP[#fparam] {
         has_param_b0' = true;
       };
       if ir_op_is_call(op) {
         seen_call' = true;
       };
-      if op == IR_RET || op == IR_TAIL_CALL_DIRECT || op == IR_TAIL_CALL_INDIRECT {
+      if op == IR_OP[#ret] || op == IR_OP[#tail_call_direct] || op == IR_OP[#tail_call_indirect] {
         has_ret' = true;
       };
     };

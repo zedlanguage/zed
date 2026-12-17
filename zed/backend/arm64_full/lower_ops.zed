@@ -2,73 +2,13 @@
 //! NEON/crypto intrinsics, memory/RC, AAPCS64 call/tail-call sequences, and parallel phi move emission
 //! (`PortCaps = []`).
 
-import consts.{
-  A64_ADD_IMM_SHIFT12,
-  A64_ARG_REG_COUNT,
-  A64_CALLEE_SAVED_LO,
-  A64_DIT_DISABLE,
-  A64_DIT_ENABLE,
-  A64_FP_SCRATCH0,
-  A64_FP_SCRATCH1,
-  A64_FP_SCRATCH2,
-  A64_HW_SHIFT_16,
-  A64_HW_SHIFT_32,
-  A64_HW_SHIFT_48,
-  A64_IMM12_MASK,
-  A64_OP_ADD_IMM,
-  A64_OP_EOR_REG,
-  A64_OP_FMOV_DD,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_D_UOFF,
-  A64_OP_LDR_UOFF,
-  A64_OP_MOVK,
-  A64_OP_MOVN,
-  A64_OP_MOVZ,
-  A64_OP_MSR_DIT,
-  A64_OP_ORR_REG,
-  A64_OP_RET,
-  A64_OP_STP_OFF,
-  A64_OP_STP_PRE,
-  A64_OP_STR_D_UOFF,
-  A64_OP_STR_UOFF,
-  A64_OP_SUB_IMM,
-  A64_REG_FP,
-  A64_REG_LR,
-  A64_REG_SP,
-  A64_REG_X16,
-  A64_REG_X17,
-  A64_REG_X18,
-  A64_REG_X8,
-  A64_REG_ZR,
-  A64_SIMD_CALLEE_LO,
-  A64_STP_OFF_MAX_IMM,
-  A64_STP_PRE_MAX_FRAME,
-  A64_WORD_BYTES,
-};
+import consts.{A64_ENC, A64_REG, A64_OP};
 
 import encode.{ArmInst, encode_inst, mk_inst};
 
 import ir.{IrFunc, ir_op_is_fp_dst, rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
 
-import ir_consts.{
-  IR_BITCAST_I2F,
-  IR_FABS,
-  IR_FADD,
-  IR_FCMP_EQ,
-  IR_FCMP_LT,
-  IR_FDIV,
-  IR_FMADD,
-  IR_FSQRT,
-  IR_INTRIN_PMULL,
-  IR_ITOF,
-  IR_NEG,
-  IR_RC_ALLOC,
-  IR_RC_DEC,
-  IR_RC_INC,
-  IR_SELECT,
-  LOC_SPILL_BASE,
-};
+import ir_consts.{IR_OP, IR_INTRIN_ID, IR_RC, IR_LIMIT};
 
 import isa_tiers.{gi};
 
@@ -78,46 +18,53 @@ import phi_moves.{resolve_parallel_moves};
 
 import regalloc.{RegAllocResult};
 
-local A64_IMM16_MASK = 65535;
+/// 16-bit unsigned immediate mask for `MOVZ`/`MOVK`.
+local OPS_MASK = { #imm16_mask -> 65535 };
 
 /// Encodes [inst] and appends the 32-bit machine word to [ws].
 emit_w(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));
 
 /// Materializes an arbitrary 64-bit signed or unsigned integer [imm] into GPR [rd].
 emit_mov_imm64(ws: [int], rd: int, imm: int) -> [int] {
-  c0 = bitAnd(imm, A64_IMM16_MASK);
-  c1 = bitAnd(shr(imm, A64_HW_SHIFT_16), A64_IMM16_MASK);
-  c2 = bitAnd(shr(imm, A64_HW_SHIFT_32), A64_IMM16_MASK);
-  c3 = bitAnd(shr(imm, A64_HW_SHIFT_48), A64_IMM16_MASK);
-  if imm < 0 && c1 == A64_IMM16_MASK && c2 == A64_IMM16_MASK && c3 == A64_IMM16_MASK {
-    emit_w(ws, mk_inst(A64_OP_MOVN, rd, 0, 0, 0, bitXor(c0, A64_IMM16_MASK), 0, 0))
+  c0 = bitAnd(imm, OPS_MASK[#imm16_mask]);
+  c1 = bitAnd(shr(imm, A64_ENC[#hw_shift_16]), OPS_MASK[#imm16_mask]);
+  c2 = bitAnd(shr(imm, A64_ENC[#hw_shift_32]), OPS_MASK[#imm16_mask]);
+  c3 = bitAnd(shr(imm, A64_ENC[#hw_shift_48]), OPS_MASK[#imm16_mask]);
+  if imm < 0 && c1 == OPS_MASK[#imm16_mask] && c2 == OPS_MASK[#imm16_mask] && c3 == OPS_MASK[#imm16_mask] {
+    emit_w(ws, mk_inst(A64_OP[#movn], rd, 0, 0, 0, bitXor(c0, OPS_MASK[#imm16_mask]), 0, 0))
   } else {
-    w0 = emit_w(ws, mk_inst(A64_OP_MOVZ, rd, 0, 0, 0, c0, 0, 0));
-    w1 = if c1 != 0 then emit_w(w0, mk_inst(A64_OP_MOVK, rd, 0, 0, 0, c1, 0, A64_HW_SHIFT_16)) else w0;
-    w2 = if c2 != 0 then emit_w(w1, mk_inst(A64_OP_MOVK, rd, 0, 0, 0, c2, 0, A64_HW_SHIFT_32)) else w1;
-    if c3 != 0 then emit_w(w2, mk_inst(A64_OP_MOVK, rd, 0, 0, 0, c3, 0, A64_HW_SHIFT_48)) else w2
+    w0 = emit_w(ws, mk_inst(A64_OP[#movz], rd, 0, 0, 0, c0, 0, 0));
+    w1 = if c1 != 0 then emit_w(
+      w0,
+      mk_inst(A64_OP[#movk], rd, 0, 0, 0, c1, 0, A64_ENC[#hw_shift_16]),
+    ) else w0;
+    w2 = if c2 != 0 then emit_w(
+      w1,
+      mk_inst(A64_OP[#movk], rd, 0, 0, 0, c2, 0, A64_ENC[#hw_shift_32]),
+    ) else w1;
+    if c3 != 0 then emit_w(w2, mk_inst(A64_OP[#movk], rd, 0, 0, 0, c3, 0, A64_ENC[#hw_shift_48])) else w2
   }
 }
 
 /// Emits `ADD`/`SUB` `sp, sp, #bytes` supporting arbitrary 24-bit stack adjustments.
 local emit_sp_adjust(ws: [int], is_sub: bool, bytes: int) -> [int] {
-  op = if is_sub then A64_OP_SUB_IMM else A64_OP_ADD_IMM;
-  hi = bitAnd(shr(bytes, A64_ADD_IMM_SHIFT12), A64_IMM12_MASK);
-  lo = bitAnd(bytes, A64_IMM12_MASK);
+  op = if is_sub then A64_OP[#sub_imm] else A64_OP[#add_imm];
+  hi = bitAnd(shr(bytes, A64_ENC[#add_imm_shift12]), A64_ENC[#imm12_mask]);
+  lo = bitAnd(bytes, A64_ENC[#imm12_mask]);
   w1 = if hi > 0 then emit_w(
     ws,
-    mk_inst(op, A64_REG_SP, A64_REG_SP, 0, 0, hi, 0, A64_ADD_IMM_SHIFT12),
+    mk_inst(op, A64_REG[#sp], A64_REG[#sp], 0, 0, hi, 0, A64_ENC[#add_imm_shift12]),
   ) else ws;
-  if lo > 0 then emit_w(w1, mk_inst(op, A64_REG_SP, A64_REG_SP, 0, 0, lo, 0, 0)) else w1
+  if lo > 0 then emit_w(w1, mk_inst(op, A64_REG[#sp], A64_REG[#sp], 0, 0, lo, 0, 0)) else w1
 }
 
 /// Emits `ADD rd, sp, #bytes` supporting arbitrary 24-bit non-negative frame offsets.
 local emit_add_sp_imm(ws: [int], rd: int, bytes: int) -> [int] {
-  hi = bitAnd(shr(bytes, A64_ADD_IMM_SHIFT12), A64_IMM12_MASK);
-  lo = bitAnd(bytes, A64_IMM12_MASK);
-  if hi == 0 { emit_w(ws, mk_inst(A64_OP_ADD_IMM, rd, A64_REG_SP, 0, 0, lo, 0, 0)) } else {
-    w1 = emit_w(ws, mk_inst(A64_OP_ADD_IMM, rd, A64_REG_SP, 0, 0, hi, 0, A64_ADD_IMM_SHIFT12));
-    if lo > 0 then emit_w(w1, mk_inst(A64_OP_ADD_IMM, rd, rd, 0, 0, lo, 0, 0)) else w1
+  hi = bitAnd(shr(bytes, A64_ENC[#add_imm_shift12]), A64_ENC[#imm12_mask]);
+  lo = bitAnd(bytes, A64_ENC[#imm12_mask]);
+  if hi == 0 { emit_w(ws, mk_inst(A64_OP[#add_imm], rd, A64_REG[#sp], 0, 0, lo, 0, 0)) } else {
+    w1 = emit_w(ws, mk_inst(A64_OP[#add_imm], rd, A64_REG[#sp], 0, 0, hi, 0, A64_ENC[#add_imm_shift12]));
+    if lo > 0 then emit_w(w1, mk_inst(A64_OP[#add_imm], rd, rd, 0, 0, lo, 0, 0)) else w1
   }
 }
 
@@ -127,12 +74,12 @@ emit_load_vreg(ws: [int], ra: RegAllocResult, vid: int, dst_reg: int) -> [int] {
   is_fp = gi(ra.vreg_is_fp, vid, 0) != 0;
   if phys >= 0 {
     if phys == dst_reg { ws } else if is_fp {
-      emit_w(ws, mk_inst(A64_OP_FMOV_DD, dst_reg, phys, 0, 0, 0, 0, 0))
-    } else { emit_w(ws, mk_inst(A64_OP_ORR_REG, dst_reg, A64_REG_ZR, phys, 0, 0, 0, 0)) }
+      emit_w(ws, mk_inst(A64_OP[#fmov_dd], dst_reg, phys, 0, 0, 0, 0, 0))
+    } else { emit_w(ws, mk_inst(A64_OP[#orr_reg], dst_reg, A64_REG[#zr], phys, 0, 0, 0, 0)) }
   } else {
-    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_WORD_BYTES;
-    op = if is_fp then A64_OP_LDR_D_UOFF else A64_OP_LDR_UOFF;
-    emit_w(ws, mk_inst(op, dst_reg, A64_REG_SP, 0, 0, off, 0, 0))
+    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_ENC[#word_bytes];
+    op = if is_fp then A64_OP[#ldr_d_uoff] else A64_OP[#ldr_uoff];
+    emit_w(ws, mk_inst(op, dst_reg, A64_REG[#sp], 0, 0, off, 0, 0))
   }
 }
 
@@ -142,52 +89,67 @@ emit_store_vreg(ws: [int], ra: RegAllocResult, vid: int, src_reg: int) -> [int] 
   is_fp = gi(ra.vreg_is_fp, vid, 0) != 0;
   if phys >= 0 {
     if phys == src_reg { ws } else if is_fp {
-      emit_w(ws, mk_inst(A64_OP_FMOV_DD, phys, src_reg, 0, 0, 0, 0, 0))
-    } else { emit_w(ws, mk_inst(A64_OP_ORR_REG, phys, A64_REG_ZR, src_reg, 0, 0, 0, 0)) }
+      emit_w(ws, mk_inst(A64_OP[#fmov_dd], phys, src_reg, 0, 0, 0, 0, 0))
+    } else { emit_w(ws, mk_inst(A64_OP[#orr_reg], phys, A64_REG[#zr], src_reg, 0, 0, 0, 0)) }
   } else {
-    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_WORD_BYTES;
-    op = if is_fp then A64_OP_STR_D_UOFF else A64_OP_STR_UOFF;
-    emit_w(ws, mk_inst(op, src_reg, A64_REG_SP, 0, 0, off, 0, 0))
+    off = ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * A64_ENC[#word_bytes];
+    op = if is_fp then A64_OP[#str_d_uoff] else A64_OP[#str_uoff];
+    emit_w(ws, mk_inst(op, src_reg, A64_REG[#sp], 0, 0, off, 0, 0))
   }
 }
 
 /// Emits the 16-byte-aligned AAPCS64 function prologue (`STP`/`ADD x29`, callee saves, `MSR DIT, #1`).
 emit_prologue(ws: [int], ra: RegAllocResult, cryptosafe: bool) -> [int] {
-  w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_STP_PRE_MAX_FRAME {
+  w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_ENC[#stp_pre_max_frame] {
     w_stp = emit_w(
       ws,
-      mk_inst(A64_OP_STP_PRE, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 0 - ra.frame_bytes, 0, 0),
+      mk_inst(A64_OP[#stp_pre], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 0 - ra.frame_bytes, 0, 0),
     );
-    emit_w(w_stp, mk_inst(A64_OP_ADD_IMM, A64_REG_FP, A64_REG_SP, 0, 0, 0, 0, 0))
+    emit_w(w_stp, mk_inst(A64_OP[#add_imm], A64_REG[#fp], A64_REG[#sp], 0, 0, 0, 0, 0))
   } else {
     w_sub = emit_sp_adjust(ws, true, ra.frame_bytes);
-    w_fp = if ra.fp_lr_off <= A64_STP_OFF_MAX_IMM {
-      emit_w(w_sub, mk_inst(A64_OP_STP_OFF, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, ra.fp_lr_off, 0, 0))
+    w_fp = if ra.fp_lr_off <= A64_ENC[#stp_off_max_imm] {
+      emit_w(
+        w_sub,
+        mk_inst(A64_OP[#stp_off], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], ra.fp_lr_off, 0, 0),
+      )
     } else {
-      w_a = emit_w(w_sub, mk_inst(A64_OP_STR_UOFF, A64_REG_FP, A64_REG_SP, 0, 0, ra.fp_lr_off, 0, 0));
-      emit_w(w_a, mk_inst(A64_OP_STR_UOFF, A64_REG_LR, A64_REG_SP, 0, 0, ra.fp_lr_off + A64_WORD_BYTES, 0, 0))
+      w_a = emit_w(w_sub, mk_inst(A64_OP[#str_uoff], A64_REG[#fp], A64_REG[#sp], 0, 0, ra.fp_lr_off, 0, 0));
+      emit_w(
+        w_a,
+        mk_inst(
+          A64_OP[#str_uoff],
+          A64_REG[#lr],
+          A64_REG[#sp],
+          0,
+          0,
+          ra.fp_lr_off + A64_ENC[#word_bytes],
+          0,
+          0,
+        ),
+      )
     };
-    emit_add_sp_imm(w_fp, A64_REG_FP, ra.fp_lr_off)
+    emit_add_sp_imm(w_fp, A64_REG[#fp], ra.fp_lr_off)
   };
   w1 = loop k {
     initial .out = w0;
     while k < ra.callee_gprs.len;
-    r = gi(ra.callee_gprs, k, A64_CALLEE_SAVED_LO);
+    r = gi(ra.callee_gprs, k, A64_REG[#callee_saved_lo]);
     out' = emit_w(
       out,
-      mk_inst(A64_OP_STR_UOFF, r, A64_REG_SP, 0, 0, ra.save_gpr_off + k * A64_WORD_BYTES, 0, 0),
+      mk_inst(A64_OP[#str_uoff], r, A64_REG[#sp], 0, 0, ra.save_gpr_off + k * A64_ENC[#word_bytes], 0, 0),
     );
   }.out;
   w2 = loop k {
     initial .out = w1;
     while k < ra.callee_fps.len;
-    r = gi(ra.callee_fps, k, A64_SIMD_CALLEE_LO);
+    r = gi(ra.callee_fps, k, A64_REG[#simd_callee_lo]);
     out' = emit_w(
       out,
-      mk_inst(A64_OP_STR_D_UOFF, r, A64_REG_SP, 0, 0, ra.save_fp_off + k * A64_WORD_BYTES, 0, 0),
+      mk_inst(A64_OP[#str_d_uoff], r, A64_REG[#sp], 0, 0, ra.save_fp_off + k * A64_ENC[#word_bytes], 0, 0),
     );
   }.out;
-  if cryptosafe then emit_w(w2, mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, A64_DIT_ENABLE, 0, 0)) else w2
+  if cryptosafe then emit_w(w2, mk_inst(A64_OP[#msr_dit], 0, 0, 0, 0, A64_ENC[#dit_enable], 0, 0)) else w2
 }
 
 /// Emits the AAPCS64 epilogue preserving the first [keep_gprs] argument/return registers (`x0..x{keep-1}`),
@@ -206,52 +168,73 @@ emit_epilogue_ex(
       while s < ra.spill_slots;
       out' = emit_w(
         out,
-        mk_inst(A64_OP_STR_UOFF, A64_REG_ZR, A64_REG_SP, 0, 0, ra.spill_base_off + s * A64_WORD_BYTES, 0, 0),
+        mk_inst(
+          A64_OP[#str_uoff],
+          A64_REG[#zr],
+          A64_REG[#sp],
+          0,
+          0,
+          ra.spill_base_off + s * A64_ENC[#word_bytes],
+          0,
+          0,
+        ),
       );
     }.out;
     w_sc = loop r {
       initial .out = w_sp;
-      while r < A64_REG_X18;
-      if r >= keep_gprs && r != A64_REG_X16 {
-        out' = emit_w(out, mk_inst(A64_OP_EOR_REG, r, r, r, 0, 0, 0, 0));
+      while r < A64_REG[#x18];
+      if r >= keep_gprs && r != A64_REG[#x16] {
+        out' = emit_w(out, mk_inst(A64_OP[#eor_reg], r, r, r, 0, 0, 0, 0));
       };
     }.out;
     w_sc2 = if scrub_x16 then emit_w(
       w_sc,
-      mk_inst(A64_OP_EOR_REG, A64_REG_X16, A64_REG_X16, A64_REG_X16, 0, 0, 0, 0),
+      mk_inst(A64_OP[#eor_reg], A64_REG[#x16], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0),
     ) else w_sc;
-    emit_w(w_sc2, mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, A64_DIT_DISABLE, 0, 0))
+    emit_w(w_sc2, mk_inst(A64_OP[#msr_dit], 0, 0, 0, 0, A64_ENC[#dit_disable], 0, 0))
   } else { ws };
   w1 = loop k {
     initial .out = w0;
     while k < ra.callee_fps.len;
-    r = gi(ra.callee_fps, k, A64_SIMD_CALLEE_LO);
+    r = gi(ra.callee_fps, k, A64_REG[#simd_callee_lo]);
     out' = emit_w(
       out,
-      mk_inst(A64_OP_LDR_D_UOFF, r, A64_REG_SP, 0, 0, ra.save_fp_off + k * A64_WORD_BYTES, 0, 0),
+      mk_inst(A64_OP[#ldr_d_uoff], r, A64_REG[#sp], 0, 0, ra.save_fp_off + k * A64_ENC[#word_bytes], 0, 0),
     );
   }.out;
   w2 = loop k {
     initial .out = w1;
     while k < ra.callee_gprs.len;
-    r = gi(ra.callee_gprs, k, A64_CALLEE_SAVED_LO);
+    r = gi(ra.callee_gprs, k, A64_REG[#callee_saved_lo]);
     out' = emit_w(
       out,
-      mk_inst(A64_OP_LDR_UOFF, r, A64_REG_SP, 0, 0, ra.save_gpr_off + k * A64_WORD_BYTES, 0, 0),
+      mk_inst(A64_OP[#ldr_uoff], r, A64_REG[#sp], 0, 0, ra.save_gpr_off + k * A64_ENC[#word_bytes], 0, 0),
     );
   }.out;
-  w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_STP_PRE_MAX_FRAME {
-    emit_w(w2, mk_inst(A64_OP_LDP_POST, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, ra.frame_bytes, 0, 0))
+  w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_ENC[#stp_pre_max_frame] {
+    emit_w(w2, mk_inst(A64_OP[#ldp_post], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], ra.frame_bytes, 0, 0))
   } else {
-    w_fp = if ra.fp_lr_off <= A64_STP_OFF_MAX_IMM {
-      emit_w(w2, mk_inst(A64_OP_LDP_OFF, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, ra.fp_lr_off, 0, 0))
+    w_fp = if ra.fp_lr_off <= A64_ENC[#stp_off_max_imm] {
+      emit_w(w2, mk_inst(A64_OP[#ldp_off], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], ra.fp_lr_off, 0, 0))
     } else {
-      w_a = emit_w(w2, mk_inst(A64_OP_LDR_UOFF, A64_REG_FP, A64_REG_SP, 0, 0, ra.fp_lr_off, 0, 0));
-      emit_w(w_a, mk_inst(A64_OP_LDR_UOFF, A64_REG_LR, A64_REG_SP, 0, 0, ra.fp_lr_off + A64_WORD_BYTES, 0, 0))
+      w_a = emit_w(w2, mk_inst(A64_OP[#ldr_uoff], A64_REG[#fp], A64_REG[#sp], 0, 0, ra.fp_lr_off, 0, 0));
+      emit_w(
+        w_a,
+        mk_inst(
+          A64_OP[#ldr_uoff],
+          A64_REG[#lr],
+          A64_REG[#sp],
+          0,
+          0,
+          ra.fp_lr_off + A64_ENC[#word_bytes],
+          0,
+          0,
+        ),
+      )
     };
     emit_sp_adjust(w_fp, false, ra.frame_bytes)
   };
-  if with_ret then emit_w(w3, mk_inst(A64_OP_RET, 0, A64_REG_LR, 0, 0, 0, 0, 0)) else w3
+  if with_ret then emit_w(w3, mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0)) else w3
 }
 
 /// Emits the AAPCS64 epilogue preserving `x0` (return scalar), with optional `RET`.
@@ -266,42 +249,42 @@ emit_epilogue(ws: [int], ra: RegAllocResult, cryptosafe: bool, with_ret: bool) -
 
 /// Lowers 64-bit integer ALU, bitwise, shifts, negate, comparisons, and branchless `CSEL`.
 emit_int_alu(ws: [int], ra: RegAllocResult, vid: int, op: int, u0: int, u1: int, u2: int) -> [int] {
-  w0 = if op == IR_NEG { emit_load_vreg(ws, ra, u0, A64_REG_X16) } else if op == IR_SELECT {
+  w0 = if op == IR_OP[#neg] { emit_load_vreg(ws, ra, u0, A64_REG[#x16]) } else if op == IR_OP[#select] {
     emit_load_vreg(
-      emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17),
+      emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]),
       ra,
       u2,
-      A64_REG_X8,
+      A64_REG[#x8],
     )
-  } else { emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17) };
-  emit_store_vreg(emit_int_alu_body(w0, op), ra, vid, A64_REG_X16)
+  } else { emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]) };
+  emit_store_vreg(emit_int_alu_body(w0, op), ra, vid, A64_REG[#x16])
 }
 
 /// Lowers scalar `f64` floating-point arithmetic, `FSQRT`/`FMADD`/`FABS`, `FCMP`, and `X<->D` ops.
 emit_fp_op(ws: [int], ra: RegAllocResult, vid: int, op: int, u0: int, u1: int, u2: int) -> [int] {
-  w0 = if op >= IR_FADD && op <= IR_FDIV || op == IR_FCMP_LT || op == IR_FCMP_EQ {
-    emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_FP_SCRATCH0), ra, u1, A64_FP_SCRATCH1)
-  } else if op == IR_FMADD {
+  w0 = if op >= IR_OP[#fadd] && op <= IR_OP[#fdiv] || op == IR_OP[#fcmp_lt] || op == IR_OP[#fcmp_eq] {
+    emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#fp_scratch0]), ra, u1, A64_REG[#fp_scratch1])
+  } else if op == IR_OP[#fmadd] {
     emit_load_vreg(
-      emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_FP_SCRATCH0), ra, u1, A64_FP_SCRATCH1),
+      emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#fp_scratch0]), ra, u1, A64_REG[#fp_scratch1]),
       ra,
       u2,
-      A64_FP_SCRATCH2,
+      A64_REG[#fp_scratch2],
     )
-  } else if op == IR_ITOF || op == IR_BITCAST_I2F { emit_load_vreg(ws, ra, u0, A64_REG_X16) } else {
-    emit_load_vreg(ws, ra, u0, A64_FP_SCRATCH0)
-  };
-  dst_reg = if op >= IR_FADD && op <= IR_FABS
-    || op == IR_ITOF
-    || op == IR_BITCAST_I2F then A64_FP_SCRATCH0 else A64_REG_X16;
+  } else if op == IR_OP[#itof] || op == IR_OP[#bitcast_i2f] {
+    emit_load_vreg(ws, ra, u0, A64_REG[#x16])
+  } else { emit_load_vreg(ws, ra, u0, A64_REG[#fp_scratch0]) };
+  dst_reg = if op >= IR_OP[#fadd] && op <= IR_OP[#fabs]
+    || op == IR_OP[#itof]
+    || op == IR_OP[#bitcast_i2f] then A64_REG[#fp_scratch0] else A64_REG[#x16];
   emit_store_vreg(emit_fp_op_body(w0, op), ra, vid, dst_reg)
 }
 
 /// Lowers hardware bitwise, NEON, and ARMv8 Crypto intrinsics (`IR_INTRIN`).
 emit_intrin_op(ws: [int], ra: RegAllocResult, vid: int, id: int, u0: int, u1: int) -> [int] {
-  w0 = emit_load_vreg(ws, ra, u0, A64_REG_X16);
-  w1 = if id >= IR_INTRIN_PMULL then emit_load_vreg(w0, ra, u1, A64_REG_X17) else w0;
-  emit_store_vreg(emit_intrin_body(w1, id), ra, vid, A64_REG_X16)
+  w0 = emit_load_vreg(ws, ra, u0, A64_REG[#x16]);
+  w1 = if id >= IR_INTRIN_ID[#pmull] then emit_load_vreg(w0, ra, u1, A64_REG[#x17]) else w0;
+  emit_store_vreg(emit_intrin_body(w1, id), ra, vid, A64_REG[#x16])
 }
 
 /// Marshals AAPCS64 call arguments (`x0..x7`, `d0..d7`, and `[sp + (k-8)*8]` stack args).
@@ -319,24 +302,33 @@ emit_marshal_call_args(
   while k < arg_cnt;
   v = gi(fn.call_args, arg_start + k, 0);
   is_fp = ir_op_is_fp_dst(gi(fn.ops, v, 0), gi(fn.vty, v, -1));
-  if !is_fp && g_idx < A64_ARG_REG_COUNT {
+  if !is_fp && g_idx < A64_REG[#arg_count] {
     out' = emit_load_vreg(out, ra, v, g_idx);
     g_idx' = g_idx + 1;
-  } else if is_fp && f_idx < A64_ARG_REG_COUNT {
+  } else if is_fp && f_idx < A64_REG[#arg_count] {
     out' = emit_load_vreg(out, ra, v, f_idx);
     f_idx' = f_idx + 1;
   } else if !is_fp {
-    w_ld = emit_load_vreg(out, ra, v, A64_REG_X16);
+    w_ld = emit_load_vreg(out, ra, v, A64_REG[#x16]);
     out' = emit_w(
       w_ld,
-      mk_inst(A64_OP_STR_UOFF, A64_REG_X16, A64_REG_SP, 0, 0, s_idx * A64_WORD_BYTES, 0, 0),
+      mk_inst(A64_OP[#str_uoff], A64_REG[#x16], A64_REG[#sp], 0, 0, s_idx * A64_ENC[#word_bytes], 0, 0),
     );
     s_idx' = s_idx + 1;
   } else {
-    w_ld = emit_load_vreg(out, ra, v, A64_FP_SCRATCH0);
+    w_ld = emit_load_vreg(out, ra, v, A64_REG[#fp_scratch0]);
     out' = emit_w(
       w_ld,
-      mk_inst(A64_OP_STR_D_UOFF, A64_FP_SCRATCH0, A64_REG_SP, 0, 0, s_idx * A64_WORD_BYTES, 0, 0),
+      mk_inst(
+        A64_OP[#str_d_uoff],
+        A64_REG[#fp_scratch0],
+        A64_REG[#sp],
+        0,
+        0,
+        s_idx * A64_ENC[#word_bytes],
+        0,
+        0,
+      ),
     );
     s_idx' = s_idx + 1;
   };
@@ -344,27 +336,30 @@ emit_marshal_call_args(
 
 /// Emits one resolved register/spill move `(dst <- src)` for [is_fp_bank].
 local emit_one_move(ws: [int], ra: RegAllocResult, dst: int, src: int, is_fp_bank: bool) -> [int] {
-  d_mem = dst >= LOC_SPILL_BASE;
-  s_mem = src >= LOC_SPILL_BASE;
-  d_off = if d_mem then ra.spill_base_off + (dst - LOC_SPILL_BASE) * A64_WORD_BYTES else 0;
-  s_off = if s_mem then ra.spill_base_off + (src - LOC_SPILL_BASE) * A64_WORD_BYTES else 0;
+  d_mem = dst >= IR_LIMIT[#loc_spill_base];
+  s_mem = src >= IR_LIMIT[#loc_spill_base];
+  d_off = if d_mem then ra.spill_base_off + (dst - IR_LIMIT[#loc_spill_base]) * A64_ENC[#word_bytes] else 0;
+  s_off = if s_mem then ra.spill_base_off + (src - IR_LIMIT[#loc_spill_base]) * A64_ENC[#word_bytes] else 0;
   if !is_fp_bank {
     if !d_mem && !s_mem {
-      emit_w(ws, mk_inst(A64_OP_ORR_REG, dst, A64_REG_ZR, src, 0, 0, 0, 0))
+      emit_w(ws, mk_inst(A64_OP[#orr_reg], dst, A64_REG[#zr], src, 0, 0, 0, 0))
     } else if !d_mem && s_mem {
-      emit_w(ws, mk_inst(A64_OP_LDR_UOFF, dst, A64_REG_SP, 0, 0, s_off, 0, 0))
+      emit_w(ws, mk_inst(A64_OP[#ldr_uoff], dst, A64_REG[#sp], 0, 0, s_off, 0, 0))
     } else if d_mem && !s_mem {
-      emit_w(ws, mk_inst(A64_OP_STR_UOFF, src, A64_REG_SP, 0, 0, d_off, 0, 0))
+      emit_w(ws, mk_inst(A64_OP[#str_uoff], src, A64_REG[#sp], 0, 0, d_off, 0, 0))
     } else {
-      w1 = emit_w(ws, mk_inst(A64_OP_LDR_UOFF, A64_REG_X17, A64_REG_SP, 0, 0, s_off, 0, 0));
-      emit_w(w1, mk_inst(A64_OP_STR_UOFF, A64_REG_X17, A64_REG_SP, 0, 0, d_off, 0, 0))
+      w1 = emit_w(ws, mk_inst(A64_OP[#ldr_uoff], A64_REG[#x17], A64_REG[#sp], 0, 0, s_off, 0, 0));
+      emit_w(w1, mk_inst(A64_OP[#str_uoff], A64_REG[#x17], A64_REG[#sp], 0, 0, d_off, 0, 0))
     }
   } else {
-    if !d_mem && !s_mem { emit_w(ws, mk_inst(A64_OP_FMOV_DD, dst, src, 0, 0, 0, 0, 0)) } else if !d_mem
-      && s_mem { emit_w(ws, mk_inst(A64_OP_LDR_D_UOFF, dst, A64_REG_SP, 0, 0, s_off, 0, 0)) } else if d_mem
-      && !s_mem { emit_w(ws, mk_inst(A64_OP_STR_D_UOFF, src, A64_REG_SP, 0, 0, d_off, 0, 0)) } else {
-      w1 = emit_w(ws, mk_inst(A64_OP_LDR_D_UOFF, A64_FP_SCRATCH1, A64_REG_SP, 0, 0, s_off, 0, 0));
-      emit_w(w1, mk_inst(A64_OP_STR_D_UOFF, A64_FP_SCRATCH1, A64_REG_SP, 0, 0, d_off, 0, 0))
+    if !d_mem && !s_mem { emit_w(ws, mk_inst(A64_OP[#fmov_dd], dst, src, 0, 0, 0, 0, 0)) } else if !d_mem
+      && s_mem {
+      emit_w(ws, mk_inst(A64_OP[#ldr_d_uoff], dst, A64_REG[#sp], 0, 0, s_off, 0, 0))
+    } else if d_mem && !s_mem {
+      emit_w(ws, mk_inst(A64_OP[#str_d_uoff], src, A64_REG[#sp], 0, 0, d_off, 0, 0))
+    } else {
+      w1 = emit_w(ws, mk_inst(A64_OP[#ldr_d_uoff], A64_REG[#fp_scratch1], A64_REG[#sp], 0, 0, s_off, 0, 0));
+      emit_w(w1, mk_inst(A64_OP[#str_d_uoff], A64_REG[#fp_scratch1], A64_REG[#sp], 0, 0, d_off, 0, 0))
     }
   }
 }
@@ -382,9 +377,9 @@ emit_edge_moves(ws: [int], fn: IrFunc, ra: RegAllocResult, eid: int) -> [int] = 
     while k < ln;
     dv = gi(fn.edge_dsts, st + k, 0);
     sv = gi(fn.edge_srcs, st + k, 0);
-    dl = if gi(ra.vreg_phys, dv, -1) >= 0 then gi(ra.vreg_phys, dv, 0) else LOC_SPILL_BASE
+    dl = if gi(ra.vreg_phys, dv, -1) >= 0 then gi(ra.vreg_phys, dv, 0) else IR_LIMIT[#loc_spill_base]
       + gi(ra.vreg_spill, dv, 0);
-    sl = if gi(ra.vreg_phys, sv, -1) >= 0 then gi(ra.vreg_phys, sv, 0) else LOC_SPILL_BASE
+    sl = if gi(ra.vreg_phys, sv, -1) >= 0 then gi(ra.vreg_phys, sv, 0) else IR_LIMIT[#loc_spill_base]
       + gi(ra.vreg_spill, sv, 0);
     if gi(ra.vreg_is_fp, dv, 0) != 0 {
       fd' = fd.push(dl);
@@ -410,6 +405,6 @@ emit_edge_moves(ws: [int], fn: IrFunc, ra: RegAllocResult, eid: int) -> [int] = 
 
 /// Maps an `IR_RC_OP` selector (`IR_RC_INC..IR_RC_CLOSURE_NEW`) to its canonical external `zed_rt_*` symbol
 /// ID.
-rc_kind_to_sym(rc_kind: int) -> int = if rc_kind == IR_RC_INC then rt_sym_rc_inc() else if rc_kind
-  == IR_RC_DEC then rt_sym_rc_dec() else if rc_kind
-  == IR_RC_ALLOC then rt_sym_alloc() else rt_sym_closure_new();
+rc_kind_to_sym(rc_kind: int) -> int = if rc_kind == IR_RC[#inc] then rt_sym_rc_inc() else if rc_kind
+  == IR_RC[#dec] then rt_sym_rc_dec() else if rc_kind
+  == IR_RC[#alloc] then rt_sym_alloc() else rt_sym_closure_new();

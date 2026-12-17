@@ -4,54 +4,47 @@
 //! target displacements fit, and monotonically widens out-of-range branches to 8-byte inverted-branch
 //! + `B imm26` (`±128 MiB`) trampolines until convergence.
 
-import consts.{A64_OP_B, A64_OP_B_COND, A64_OP_CBNZ, A64_OP_CBZ};
+import consts.{A64_OP, A64_ENC};
 
 import encode_ext.{bf, enc_ctrl_fields, in_signed, ok_r, sbf};
 
 import isa_tiers.{gi, set_i};
 
-/// Item kind: literal 32-bit instruction words stored in `raw_words` (`arg0 = count`, `arg1 = start`).
-A64_ITEM_WORDS = 0;
+/// Branch-relaxation item and branch kinds (`0..=8`).
+A64_ITEM = {
+  #words -> 0,
+  #pad -> 1,
+  #label -> 2,
+  #br_b -> 3,
+  #br_bcond -> 4,
+  #br_cbz -> 5,
+  #br_cbnz -> 6,
+  #br_tbz -> 7,
+  #br_tbnz -> 8,
+};
 
-/// Item kind: symbolic/NOP instruction span (`arg0 = word_count`, byte size `arg0 * 4`).
-A64_ITEM_PAD = 1;
+/// External ABI alias for raw instruction-word items.
+A64_ITEM_WORDS = A64_ITEM[#words];
 
-/// Item kind: branch target label (`arg0 = label_id`).
-A64_ITEM_LABEL = 2;
+/// External ABI alias for alignment-padding items.
+A64_ITEM_PAD = A64_ITEM[#pad];
 
-/// Item kind: unconditional `B imm26` (`arg0 = label_id`).
-A64_BR_B = 3;
+/// External ABI alias for label items.
+A64_ITEM_LABEL = A64_ITEM[#label];
 
-/// Item kind: conditional `B.cond imm19` (`arg0 = label_id`, `arg1 = cond 0..=13`).
-A64_BR_BCOND = 4;
+/// External ABI alias for conditional branch items.
+A64_BR_BCOND = A64_ITEM[#br_bcond];
 
-/// Item kind: `CBZ Xt, imm19` (`arg0 = label_id`, `arg1 = reg 0..=31`).
-A64_BR_CBZ = 5;
-
-/// Item kind: `CBNZ Xt, imm19` (`arg0 = label_id`, `arg1 = reg 0..=31`).
-A64_BR_CBNZ = 6;
-
-/// Item kind: `TBZ Xt, #bit, imm14` (`arg0 = label_id`, `arg1 = reg 0..=31`, `arg2 = bit 0..=63`).
-A64_BR_TBZ = 7;
-
-/// Item kind: `TBNZ Xt, #bit, imm14` (`arg0 = label_id`, `arg1 = reg 0..=31`, `arg2 = bit 0..=63`).
-A64_BR_TBNZ = 8;
-
-local A64_INSN_BYTES = 4;
-
-local A64_TRAMPOLINE_BYTES = 8;
-
-local A64_COND_MAX = 13;
-
-local A64_BIT_MAX = 63;
-
-local A64_IMM14_BITS = 14;
-
-local A64_IMM19_BITS = 19;
-
-local A64_IMM26_BITS = 26;
-
-local A64_TBZ_OPCODE = 27;
+/// Branch relaxation encoding widths, masks, and trampoline size.
+local BR_ENC = {
+  #trampoline_bytes -> 8,
+  #cond_max -> 13,
+  #bit_max -> 63,
+  #imm14_bits -> 14,
+  #imm19_bits -> 19,
+  #imm26_bits -> 26,
+  #tbz_opcode -> 27,
+};
 
 /// Input instruction/label/branch stream for AArch64 relaxation.
 struct A64BranchBuf { kinds: [int], arg0: [int], arg1: [int], arg2: [int], raw_words: [int], num_labels: int }
@@ -82,7 +75,7 @@ a64_bbuf_new(num_labels: int) -> A64BranchBuf = A64BranchBuf(
 
 /// Appends [word_count] 4-byte instruction slots (NOP span) to [buf].
 a64_bbuf_pad(buf: A64BranchBuf, word_count: int) -> A64BranchBuf = A64BranchBuf(
-  kinds: buf.kinds.push(A64_ITEM_PAD),
+  kinds: buf.kinds.push(A64_ITEM[#pad]),
   arg0: buf.arg0.push(word_count),
   arg1: buf.arg1.push(0),
   arg2: buf.arg2.push(0),
@@ -92,7 +85,7 @@ a64_bbuf_pad(buf: A64BranchBuf, word_count: int) -> A64BranchBuf = A64BranchBuf(
 
 /// Appends a label definition [lbl] at the current position.
 a64_bbuf_label(buf: A64BranchBuf, lbl: int) -> A64BranchBuf = A64BranchBuf(
-  kinds: buf.kinds.push(A64_ITEM_LABEL),
+  kinds: buf.kinds.push(A64_ITEM[#label]),
   arg0: buf.arg0.push(lbl),
   arg1: buf.arg1.push(0),
   arg2: buf.arg2.push(0),
@@ -102,7 +95,7 @@ a64_bbuf_label(buf: A64BranchBuf, lbl: int) -> A64BranchBuf = A64BranchBuf(
 
 /// Appends an unconditional `B` targeting [lbl].
 a64_bbuf_b(buf: A64BranchBuf, lbl: int) -> A64BranchBuf = A64BranchBuf(
-  kinds: buf.kinds.push(A64_BR_B),
+  kinds: buf.kinds.push(A64_ITEM[#br_b]),
   arg0: buf.arg0.push(lbl),
   arg1: buf.arg1.push(0),
   arg2: buf.arg2.push(0),
@@ -112,7 +105,7 @@ a64_bbuf_b(buf: A64BranchBuf, lbl: int) -> A64BranchBuf = A64BranchBuf(
 
 /// Appends a conditional `B.cond` ([cond] in `0..=13`) targeting [lbl].
 a64_bbuf_bcond(buf: A64BranchBuf, cond: int, lbl: int) -> A64BranchBuf = A64BranchBuf(
-  kinds: buf.kinds.push(A64_BR_BCOND),
+  kinds: buf.kinds.push(A64_ITEM[#br_bcond]),
   arg0: buf.arg0.push(lbl),
   arg1: buf.arg1.push(cond),
   arg2: buf.arg2.push(0),
@@ -122,7 +115,7 @@ a64_bbuf_bcond(buf: A64BranchBuf, cond: int, lbl: int) -> A64BranchBuf = A64Bran
 
 /// Appends `CBZ` ([is_nz] `false`) or `CBNZ` ([is_nz] `true`) on register [reg] targeting [lbl].
 a64_bbuf_cbz(buf: A64BranchBuf, is_nz: bool, reg: int, lbl: int) -> A64BranchBuf = A64BranchBuf(
-  kinds: buf.kinds.push(if is_nz then A64_BR_CBNZ else A64_BR_CBZ),
+  kinds: buf.kinds.push(if is_nz then A64_ITEM[#br_cbnz] else A64_ITEM[#br_cbz]),
   arg0: buf.arg0.push(lbl),
   arg1: buf.arg1.push(reg),
   arg2: buf.arg2.push(0),
@@ -132,7 +125,7 @@ a64_bbuf_cbz(buf: A64BranchBuf, is_nz: bool, reg: int, lbl: int) -> A64BranchBuf
 
 /// Appends `TBZ` ([is_nz] `false`) or `TBNZ` ([is_nz] `true`) on [reg] bit [bit] targeting [lbl].
 a64_bbuf_tbz(buf: A64BranchBuf, is_nz: bool, reg: int, bit: int, lbl: int) -> A64BranchBuf = A64BranchBuf(
-  kinds: buf.kinds.push(if is_nz then A64_BR_TBNZ else A64_BR_TBZ),
+  kinds: buf.kinds.push(if is_nz then A64_ITEM[#br_tbnz] else A64_ITEM[#br_tbz]),
   arg0: buf.arg0.push(lbl),
   arg1: buf.arg1.push(reg),
   arg2: buf.arg2.push(bit),
@@ -144,19 +137,22 @@ a64_bbuf_tbz(buf: A64BranchBuf, is_nz: bool, reg: int, bit: int, lbl: int) -> A6
 enc_tbz_word(is_nz: bool, reg: int, bit: int, disp: int) -> int {
   if !ok_r(reg)
     || bit < 0
-    || bit > A64_BIT_MAX
-    || disp mod A64_INSN_BYTES != 0
-    || !in_signed(disp div A64_INSN_BYTES, A64_IMM14_BITS) { -1 } else {
+    || bit > BR_ENC[#bit_max]
+    || disp mod A64_ENC[#insn_bytes] != 0
+    || !in_signed(disp div A64_ENC[#insn_bytes], BR_ENC[#imm14_bits]) { -1 } else {
     b5 = bit div 32 mod 2;
     b40 = bit mod 32;
     op = if is_nz then 1 else 0;
     bitOr(
       bf(b5, 31, 1),
       bitOr(
-        bf(A64_TBZ_OPCODE, 25, 6),
+        bf(BR_ENC[#tbz_opcode], 25, 6),
         bitOr(
           bf(op, 24, 1),
-          bitOr(bf(b40, 19, 5), bitOr(sbf(disp div A64_INSN_BYTES, 5, A64_IMM14_BITS), bf(reg, 0, 5))),
+          bitOr(
+            bf(b40, 19, 5),
+            bitOr(sbf(disp div A64_ENC[#insn_bytes], 5, BR_ENC[#imm14_bits]), bf(reg, 0, 5)),
+          ),
         ),
       ),
     )
@@ -171,20 +167,20 @@ local fill_int(n: int, v: int) -> [int] {
   }.out
 }
 
-local is_cond_br(k: int) -> bool = k >= A64_BR_BCOND && k <= A64_BR_TBNZ;
+local is_cond_br(k: int) -> bool = k >= A64_ITEM[#br_bcond] && k <= A64_ITEM[#br_tbnz];
 
-local item_byte_size(k: int, a0: int, is_lg: bool) -> int = if k == A64_ITEM_WORDS || k == A64_ITEM_PAD {
-  a0 * A64_INSN_BYTES
-} else if k == A64_ITEM_LABEL { 0 } else if k == A64_BR_B { A64_INSN_BYTES } else if is_lg {
-  A64_TRAMPOLINE_BYTES
-} else { A64_INSN_BYTES };
+local item_byte_size(k: int, a0: int, is_lg: bool) -> int = if k == A64_ITEM[#words] || k == A64_ITEM[#pad] {
+  a0 * A64_ENC[#insn_bytes]
+} else if k == A64_ITEM[#label] { 0 } else if k == A64_ITEM[#br_b] { A64_ENC[#insn_bytes] } else if is_lg {
+  BR_ENC[#trampoline_bytes]
+} else { A64_ENC[#insn_bytes] };
 
 local fits_compact(k: int, disp: int) -> bool {
-  if disp mod A64_INSN_BYTES != 0 { false } else if k == A64_BR_B {
-    in_signed(disp div A64_INSN_BYTES, A64_IMM26_BITS)
-  } else if k == A64_BR_TBZ || k == A64_BR_TBNZ { in_signed(disp div A64_INSN_BYTES, A64_IMM14_BITS) } else {
-    in_signed(disp div A64_INSN_BYTES, A64_IMM19_BITS)
-  }
+  if disp mod A64_ENC[#insn_bytes] != 0 { false } else if k == A64_ITEM[#br_b] {
+    in_signed(disp div A64_ENC[#insn_bytes], BR_ENC[#imm26_bits])
+  } else if k == A64_ITEM[#br_tbz] || k == A64_ITEM[#br_tbnz] {
+    in_signed(disp div A64_ENC[#insn_bytes], BR_ENC[#imm14_bits])
+  } else { in_signed(disp div A64_ENC[#insn_bytes], BR_ENC[#imm19_bits]) }
 }
 
 local compute_offsets(buf: A64BranchBuf, is_long: [int]) -> ([int], [int], int) {
@@ -197,7 +193,7 @@ local compute_offsets(buf: A64BranchBuf, is_long: [int]) -> ([int], [int], int) 
     k = gi(buf.kinds, i, 0);
     a0 = gi(buf.arg0, i, 0);
     ioffs' = ioffs.push(off);
-    loffs' = if k == A64_ITEM_LABEL && a0 >= 0 && a0 < buf.num_labels { set_i(loffs, a0, off) } else {
+    loffs' = if k == A64_ITEM[#label] && a0 >= 0 && a0 < buf.num_labels { set_i(loffs, a0, off) } else {
       loffs
     };
     off' = off + item_byte_size(k, a0, gi(is_long, i, 0) != 0);
@@ -216,21 +212,21 @@ local validate_buf(buf: A64BranchBuf) -> bool {
       a0 = gi(buf.arg0, i, 0);
       a1 = gi(buf.arg1, i, 0);
       a2 = gi(buf.arg2, i, 0);
-      if k == A64_ITEM_LABEL {
+      if k == A64_ITEM[#label] {
         ok' = a0 >= 0 && a0 < buf.num_labels && gi(seen, a0, 0) == 0;
         seen' = if ok' then set_i(seen, a0, 1) else seen;
-      } else if k == A64_ITEM_WORDS {
+      } else if k == A64_ITEM[#words] {
         ok' = a0 >= 0 && a1 >= 0 && a1 + a0 <= buf.raw_words.len;
-      } else if k == A64_ITEM_PAD {
+      } else if k == A64_ITEM[#pad] {
         ok' = a0 >= 0;
-      } else if k == A64_BR_B {
+      } else if k == A64_ITEM[#br_b] {
         ok' = a0 >= 0 && a0 < buf.num_labels;
-      } else if k == A64_BR_BCOND {
-        ok' = a0 >= 0 && a0 < buf.num_labels && a1 >= 0 && a1 <= A64_COND_MAX;
-      } else if k == A64_BR_CBZ || k == A64_BR_CBNZ {
+      } else if k == A64_ITEM[#br_bcond] {
+        ok' = a0 >= 0 && a0 < buf.num_labels && a1 >= 0 && a1 <= BR_ENC[#cond_max];
+      } else if k == A64_ITEM[#br_cbz] || k == A64_ITEM[#br_cbnz] {
         ok' = a0 >= 0 && a0 < buf.num_labels && ok_r(a1);
-      } else if k == A64_BR_TBZ || k == A64_BR_TBNZ {
-        ok' = a0 >= 0 && a0 < buf.num_labels && ok_r(a1) && a2 >= 0 && a2 <= A64_BIT_MAX;
+      } else if k == A64_ITEM[#br_tbz] || k == A64_ITEM[#br_tbnz] {
+        ok' = a0 >= 0 && a0 < buf.num_labels && ok_r(a1) && a2 >= 0 && a2 <= BR_ENC[#bit_max];
       } else {
         ok' = false;
       };
@@ -241,26 +237,26 @@ local validate_buf(buf: A64BranchBuf) -> bool {
         while i < n && all_def;
         k = gi(buf.kinds, i, 0);
         a0 = gi(buf.arg0, i, 0);
-        all_def' = if k >= A64_BR_B && k <= A64_BR_TBNZ then gi(st.seen, a0, 0) == 1 else true;
+        all_def' = if k >= A64_ITEM[#br_b] && k <= A64_ITEM[#br_tbnz] then gi(st.seen, a0, 0) == 1 else true;
       }.all_def
     }
   }
 }
 
-local enc_branch_compact(k: int, a1: int, a2: int, disp: int) -> int = if k == A64_BR_B {
-  enc_ctrl_fields(A64_OP_B, 0, 0, disp, 0)
-} else if k == A64_BR_BCOND { enc_ctrl_fields(A64_OP_B_COND, 0, 0, disp, a1) } else if k == A64_BR_CBZ {
-  enc_ctrl_fields(A64_OP_CBZ, a1, 0, disp, 0)
-} else if k == A64_BR_CBNZ { enc_ctrl_fields(A64_OP_CBNZ, a1, 0, disp, 0) } else {
-  enc_tbz_word(k == A64_BR_TBNZ, a1, a2, disp)
-};
+local enc_branch_compact(k: int, a1: int, a2: int, disp: int) -> int = if k == A64_ITEM[#br_b] {
+  enc_ctrl_fields(A64_OP[#b], 0, 0, disp, 0)
+} else if k == A64_ITEM[#br_bcond] { enc_ctrl_fields(A64_OP[#b_cond], 0, 0, disp, a1) } else if k
+  == A64_ITEM[#br_cbz] { enc_ctrl_fields(A64_OP[#cbz], a1, 0, disp, 0) } else if k == A64_ITEM[#br_cbnz] {
+  enc_ctrl_fields(A64_OP[#cbnz], a1, 0, disp, 0)
+} else { enc_tbz_word(k == A64_ITEM[#br_tbnz], a1, a2, disp) };
 
-local enc_branch_inv_skip8(k: int, a1: int, a2: int) -> int = if k == A64_BR_BCOND {
-  enc_ctrl_fields(A64_OP_B_COND, 0, 0, A64_TRAMPOLINE_BYTES, bitXor(a1, 1))
-} else if k == A64_BR_CBZ { enc_ctrl_fields(A64_OP_CBNZ, a1, 0, A64_TRAMPOLINE_BYTES, 0) } else if k
-  == A64_BR_CBNZ { enc_ctrl_fields(A64_OP_CBZ, a1, 0, A64_TRAMPOLINE_BYTES, 0) } else {
-  enc_tbz_word(k == A64_BR_TBZ, a1, a2, A64_TRAMPOLINE_BYTES)
-};
+local enc_branch_inv_skip8(k: int, a1: int, a2: int) -> int = if k == A64_ITEM[#br_bcond] {
+  enc_ctrl_fields(A64_OP[#b_cond], 0, 0, BR_ENC[#trampoline_bytes], bitXor(a1, 1))
+} else if k == A64_ITEM[#br_cbz] {
+  enc_ctrl_fields(A64_OP[#cbnz], a1, 0, BR_ENC[#trampoline_bytes], 0)
+} else if k == A64_ITEM[#br_cbnz] {
+  enc_ctrl_fields(A64_OP[#cbz], a1, 0, BR_ENC[#trampoline_bytes], 0)
+} else { enc_tbz_word(k == A64_ITEM[#br_tbz], a1, a2, BR_ENC[#trampoline_bytes]) };
 
 local emit_branches(
   buf: A64BranchBuf,
@@ -281,7 +277,7 @@ local emit_branches(
     initial .ok = true;
     while i < n && ok;
     k = gi(buf.kinds, i, 0);
-    if k >= A64_BR_B && k <= A64_BR_TBNZ {
+    if k >= A64_ITEM[#br_b] && k <= A64_ITEM[#br_tbnz] {
       a0 = gi(buf.arg0, i, 0);
       a1 = gi(buf.arg1, i, 0);
       a2 = gi(buf.arg2, i, 0);
@@ -294,10 +290,10 @@ local emit_branches(
         bws' = bws.push(w);
         blens' = blens.push(1);
         sc' = sc + (if is_cond_br(k) then 1 else 0);
-        saved' = saved + (if is_cond_br(k) then A64_INSN_BYTES else 0);
+        saved' = saved + (if is_cond_br(k) then A64_ENC[#insn_bytes] else 0);
       } else {
         w0 = enc_branch_inv_skip8(k, a1, a2);
-        w1 = enc_ctrl_fields(A64_OP_B, 0, 0, disp - A64_INSN_BYTES, 0);
+        w1 = enc_ctrl_fields(A64_OP[#b], 0, 0, disp - A64_ENC[#insn_bytes], 0);
         ok' = w0 >= 0 && w1 >= 0;
         bws' = bws.push(w0).push(w1);
         blens' = blens.push(2);
@@ -377,24 +373,23 @@ verify_a64_relaxed(buf: A64BranchBuf, res: A64RelaxResult) -> bool {
     while i < n && ok;
     k = gi(buf.kinds, i, 0);
     a0 = gi(buf.arg0, i, 0);
-    if k == A64_ITEM_WORDS || k == A64_ITEM_PAD {
+    if k == A64_ITEM[#words] || k == A64_ITEM[#pad] {
       off' = off + a0 * 4;
-    } else if k == A64_ITEM_LABEL {
+    } else if k == A64_ITEM[#label] {
       ok' = gi(res.label_offs, a0, -1) == off;
-    } else if k >= A64_BR_B && k <= A64_BR_TBNZ {
+    } else if k >= A64_ITEM[#br_b] && k <= A64_ITEM[#br_tbnz] {
       tgt = gi(res.label_offs, a0, -1);
       lg = gi(res.branch_is_long, i, 0) != 0;
       wi = gi(res.branch_word_offs, i, -1);
       w0 = gi(res.branch_words, wi, -1);
       if !lg {
-        disp = if k == A64_BR_B { decode_sbf(w0, 0, 26) * 4 } else if k == A64_BR_TBZ || k == A64_BR_TBNZ {
-          decode_sbf(w0, 5, 14) * 4
-        } else { decode_sbf(w0, 5, 19) * 4 };
+        disp = if k == A64_ITEM[#br_b] { decode_sbf(w0, 0, 26) * 4 } else if k == A64_ITEM[#br_tbz]
+          || k == A64_ITEM[#br_tbnz] { decode_sbf(w0, 5, 14) * 4 } else { decode_sbf(w0, 5, 19) * 4 };
         ok' = off + disp == tgt && gi(res.branch_word_lens, i, 0) == 1;
         off' = off + 4;
       } else {
         w1 = gi(res.branch_words, wi + 1, -1);
-        skip = if k == A64_BR_TBZ || k == A64_BR_TBNZ { decode_sbf(w0, 5, 14) * 4 } else {
+        skip = if k == A64_ITEM[#br_tbz] || k == A64_ITEM[#br_tbnz] { decode_sbf(w0, 5, 14) * 4 } else {
           decode_sbf(w0, 5, 19) * 4
         };
         b_disp = decode_sbf(w1, 0, 26) * 4;

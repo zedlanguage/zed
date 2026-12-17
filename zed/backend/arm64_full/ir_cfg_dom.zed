@@ -1,7 +1,7 @@
 //! Iterative `$O((B + E) \log B)` Lengauer–Tarjan immediate dominators, canonical reducible RPO layout
 //! verification, and Euler-tour `$O(1)` SSA dominance computation for `arm64_full` (`PortCaps = []`).
 
-import ir_consts.{IR_BLOCK_PARAM, IR_BR_IF, IR_JMP, IR_SWITCH};
+import ir_consts.{IR_OP};
 
 import isa_tiers.{fill_i, gi, set_i};
 
@@ -60,13 +60,13 @@ local add_term_cfg_edges(
   im: int,
   switch_targets: [int],
 ) -> CfgEdges {
-  if op == IR_JMP {
+  if op == IR_OP[#jmp] {
     if u0 < 0 || u0 >= nb { ce with { ok = false } } else { push_cfg_pair(ce, b, u0) }
-  } else if op == IR_BR_IF {
+  } else if op == IR_OP[#br_if] {
     if u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb { ce with { ok = false } } else {
       push_cfg_pair(push_cfg_pair(ce, b, u2), b, u1)
     }
-  } else if op == IR_SWITCH {
+  } else if op == IR_OP[#switch] {
     if u1 < 0 || u1 >= nb || u2 < 0 || im < 1 || u2 + im > switch_targets.len {
       ce with { ok = false }
     } else {
@@ -109,16 +109,16 @@ local build_cfg_graph(
         blk_start' = set_i(blk_start, b, i);
       };
       blk_end' = set_i(blk_end, b, i);
-      phi_ok = op != IR_BLOCK_PARAM || b != 0 && gi(seen_non_phi, b, 0) == 0;
+      phi_ok = op != IR_OP[#block_param] || b != 0 && gi(seen_non_phi, b, 0) == 0;
       if !phi_ok {
         ce' = ce with { ok = false };
       } else {
-        if op == IR_BLOCK_PARAM {
+        if op == IR_OP[#block_param] {
           bp_cnt' = set_i(bp_cnt, b, gi(bp_cnt, b, 0) + 1);
         } else {
           seen_non_phi' = set_i(seen_non_phi, b, 1);
         };
-        if op >= IR_JMP && op <= IR_SWITCH {
+        if op >= IR_OP[#jmp] && op <= IR_OP[#switch] {
           ce' = add_term_cfg_edges(
             ce,
             nb,

@@ -6,41 +6,29 @@
 //! arbitrary function counts plus canonical `zed_rt_*` runtime symbols (`zed_rt_rc_inc`, `zed_rt_rc_dec`,
 //! `zed_rt_alloc`, `zed_rt_closure_new`, `zed_ext0`).
 
-import consts.{A64_INSN_BYTES, A64_WORD_BYTES};
+import consts.{A64_ENC, OBJ_LIMIT};
 
 import ir.{rt_sym_alloc, rt_sym_closure_new, rt_sym_rc_dec, rt_sym_rc_inc};
 
 import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
 
-import lower_bigint.{
-  RT_SYM_BI_ACTIVE,
-  RT_SYM_BI_CMP,
-  RT_SYM_BI_COUNT,
-  append_bigint_strtab,
-  has_bigint_reloc,
-};
+import lower_bigint.{RT_SYM_BI, append_bigint_strtab, has_bigint_reloc};
 
 import lower_step.{reloc_call26, reloc_jump26, reloc_page21, reloc_pageoff12, sym_rodata};
 
-local RT_SYM_EXT0 = 1004;
-
-local FIXED_SYM_RODATA = 0;
-
-local FIXED_SYM_RC_INC = 1;
-
-local FIXED_SYM_RC_DEC = 2;
-
-local FIXED_SYM_ALLOC = 3;
-
-local FIXED_SYM_CLOSURE_NEW = 4;
-
-local ELF_R_AARCH64_CALL26 = 283;
-
-local ELF_R_AARCH64_JUMP26 = 282;
-
-local ELF_R_AARCH64_ADR_PREL_PG_HI21 = 275;
-
-local ELF_R_AARCH64_ADD_ABS_LO12_NC = 277;
+/// Fixed runtime symbol indices and ELF64 AArch64 relocation types.
+local OBJ_SYM = {
+  #rt_sym_ext0 -> 1004,
+  #rodata -> 0,
+  #rc_inc -> 1,
+  #rc_dec -> 2,
+  #alloc -> 3,
+  #closure_new -> 4,
+  #r_call26 -> 283,
+  #r_jump26 -> 282,
+  #r_adr_pg_hi21 -> 275,
+  #r_add_lo12_nc -> 277,
+};
 
 // --- 1. Dynamic ASCII Symbol-Table & Name Builders ---
 
@@ -77,19 +65,19 @@ local push_fixed_sym_name(buf: [int], kind: int, underscore: bool) -> [int] {
   b0 = if underscore then buf.push(95) else buf;
   // Common prefix "zed_" = [122, 101, 100, 95]
   b1 = b0.push(122).push(101).push(100).push(95);
-  if kind == FIXED_SYM_RODATA {
+  if kind == OBJ_SYM[#rodata] {
     // "rodata\0"
     b1.push(114).push(111).push(100).push(97).push(116).push(97).push(0)
-  } else if kind == FIXED_SYM_RC_INC {
+  } else if kind == OBJ_SYM[#rc_inc] {
     // "rt_rc_inc\0"
     b1.push(114).push(116).push(95).push(114).push(99).push(95).push(105).push(110).push(99).push(0)
-  } else if kind == FIXED_SYM_RC_DEC {
+  } else if kind == OBJ_SYM[#rc_dec] {
     // "rt_rc_dec\0"
     b1.push(114).push(116).push(95).push(114).push(99).push(95).push(100).push(101).push(99).push(0)
-  } else if kind == FIXED_SYM_ALLOC {
+  } else if kind == OBJ_SYM[#alloc] {
     // "rt_alloc\0"
     b1.push(114).push(116).push(95).push(97).push(108).push(108).push(111).push(99).push(0)
-  } else if kind == FIXED_SYM_CLOSURE_NEW {
+  } else if kind == OBJ_SYM[#closure_new] {
     // "rt_closure_new\0"
     append_i(b1, [114, 116, 95, 99, 108, 111, 115, 117, 114, 101, 95, 110, 101, 119, 0])
   } else {
@@ -114,7 +102,7 @@ local build_strtab(fn_cnt: int, underscore: bool, has_bi: bool) -> {
   s2 = loop k {
     initial .buf = s1.buf;
     initial .offs: [int] = [];
-    while k < 6;
+    while k < OBJ_LIMIT[#rel_sym_count];
     offs' = offs.push(buf.len);
     buf' = push_fixed_sym_name(buf, k, underscore);
   };
@@ -135,8 +123,8 @@ local resolve_sym_idx(sym_id: int, fn_cnt: int, base_idx: int) -> int = if sym_i
   == rt_sym_rc_dec() then base_idx + fn_cnt + 2 else if sym_id == rt_sym_alloc() then base_idx
   + fn_cnt
   + 3 else if sym_id == rt_sym_closure_new() then base_idx + fn_cnt + 4 else if sym_id
-  == RT_SYM_EXT0 then base_idx + fn_cnt + 5 else if sym_id >= RT_SYM_BI_ACTIVE
-  && sym_id <= RT_SYM_BI_CMP then base_idx + fn_cnt + 6 + (sym_id - RT_SYM_BI_ACTIVE) else -1;
+  == OBJ_SYM[#rt_sym_ext0] then base_idx + fn_cnt + 5 else if sym_id >= RT_SYM_BI[#active]
+  && sym_id <= RT_SYM_BI[#cmp] then base_idx + fn_cnt + 6 + (sym_id - RT_SYM_BI[#active]) else -1;
 
 // --- 2. Shared Fail-Closed Input Validation ---
 
@@ -155,7 +143,7 @@ local obj_inputs_valid(
   shapes_ok = fn_offs.len >= 1
     && fn_offs.len == fn_lens.len
     && code.len mod 4 == 0
-    && code.len >= 4
+    && code.len >= A64_ENC[#insn_bytes]
     && reloc_kinds.len == n_rel
     && reloc_syms.len == n_rel
     && reloc_addends.len == n_rel;
@@ -165,7 +153,11 @@ local obj_inputs_valid(
       while i < fn_offs.len && ok;
       o = gi(fn_offs, i, -1);
       l = gi(fn_lens, i, -1);
-      if o < 0 || l < 4 || o mod 4 != 0 || l mod 4 != 0 || o + l > code.len {
+      if o < 0
+        || l < A64_ENC[#insn_bytes]
+        || o mod A64_ENC[#insn_bytes] != 0
+        || l mod A64_ENC[#insn_bytes] != 0
+        || o + l > code.len {
         ok' = false;
       };
     }.ok;
@@ -179,7 +171,7 @@ local obj_inputs_valid(
         || ro + 4 > code.len
         || ro mod 4 != 0
         || rk < 1
-        || rk > 4
+        || rk > OBJ_LIMIT[#max_reloc_kind]
         || resolve_sym_idx(rs, fn_offs.len, 0) < 0 {
         ok' = false;
       };
@@ -188,7 +180,7 @@ local obj_inputs_valid(
       initial .ok = r_ok;
       while i < code.len && ok;
       b = gi(code, i, -1);
-      if b < 0 || b > 255 {
+      if b < 0 || b > OBJ_LIMIT[#max_byte] {
         ok' = false;
       };
     }.ok;
@@ -196,7 +188,7 @@ local obj_inputs_valid(
       initial .ok = c_ok;
       while i < rodata.len && ok;
       b = gi(rodata, i, -1);
-      if b < 0 || b > 255 {
+      if b < 0 || b > OBJ_LIMIT[#max_byte] {
         ok' = false;
       };
     }.ok
@@ -230,9 +222,9 @@ local emit_elf_sym(buf: [int], name_off: int, info: int, shndx: int, val: int, s
 );
 
 /// Maps internal relocation kind (`1..=4`) to exact ELF64 AArch64 `R_AARCH64_*` type number.
-local elf_aarch64_rtype(kind: int) -> int = if kind == reloc_call26() then ELF_R_AARCH64_CALL26 else if kind
-  == reloc_jump26() then ELF_R_AARCH64_JUMP26 else if kind
-  == reloc_page21() then ELF_R_AARCH64_ADR_PREL_PG_HI21 else ELF_R_AARCH64_ADD_ABS_LO12_NC;
+local elf_aarch64_rtype(kind: int) -> int = if kind == reloc_call26() then OBJ_SYM[#r_call26] else if kind
+  == reloc_jump26() then OBJ_SYM[#r_jump26] else if kind
+  == reloc_page21() then OBJ_SYM[#r_adr_pg_hi21] else OBJ_SYM[#r_add_lo12_nc];
 
 /// Builds the 68-byte ELF64 `.shstrtab` including `.note.GNU-stack` at offset `52`.
 local elf_shstrtab() -> [int] {
@@ -302,7 +294,7 @@ arm64_emit_elf64(
 ) { [] } else {
   shstr = elf_shstrtab();
   fn_cnt = fn_offs.len;
-  extra_bi = if has_bigint_reloc(reloc_syms) then RT_SYM_BI_COUNT else 0;
+  extra_bi = if has_bigint_reloc(reloc_syms) then RT_SYM_BI[#count] else 0;
   st = build_strtab(fn_cnt, false, extra_bi > 0);
   text_pad = (8 - code.len mod 8) mod 8;
   rodata_off = 64 + code.len + text_pad;
@@ -334,7 +326,7 @@ arm64_emit_elf64(
   }.out;
   b_s3 = loop k {
     initial .out = emit_elf_sym(b_s1, gi(st.fix_str_offs, 0, 0), 17, 2, 0, rodata.len);
-    while k < 5 + extra_bi;
+    while k < OBJ_LIMIT[#base_sym_count] + extra_bi;
     out' = emit_elf_sym(out, gi(st.fix_str_offs, 1 + k, 0), 16, 0, 0, 0);
   }.out;
   b_sh = push_zeros(append_i(append_i(b_s3, st.bytes), shstr), shdr_pad);
@@ -397,7 +389,7 @@ local macho_addends_valid(reloc_addends: [int]) -> bool = loop i {
   initial .ok = true;
   while i < reloc_addends.len && ok;
   add = gi(reloc_addends, i, 0);
-  if add < -8388608 || add > 8388607 {
+  if add < OBJ_LIMIT[#addend_min] || add > OBJ_LIMIT[#addend_max] {
     ok' = false;
   };
 }.ok;
@@ -438,7 +430,7 @@ arm64_emit_macho64(
 )
   || !macho_addends_valid(reloc_addends) { [] } else {
   fn_cnt = fn_offs.len;
-  extra_bi = if has_bigint_reloc(reloc_syms) then RT_SYM_BI_COUNT else 0;
+  extra_bi = if has_bigint_reloc(reloc_syms) then RT_SYM_BI[#count] else 0;
   st = build_strtab(fn_cnt, true, extra_bi > 0);
   sym_cnt = fn_cnt + 6 + extra_bi;
   (rel_bytes, nreloc) = build_macho_relocs(fn_cnt, reloc_offs, reloc_kinds, reloc_syms, reloc_addends);
@@ -488,7 +480,7 @@ arm64_emit_macho64(
   b_s2 = emit_nlist64(b_s1, gi(st.fix_str_offs, 0, 0), 15, 2, text_aligned);
   b_s3 = loop k {
     initial .out = b_s2;
-    while k < 5 + extra_bi;
+    while k < OBJ_LIMIT[#base_sym_count] + extra_bi;
     out' = emit_nlist64(out, gi(st.fix_str_offs, 1 + k, 0), 1, 0, 0);
   }.out;
   append_i(b_s3, st.bytes)

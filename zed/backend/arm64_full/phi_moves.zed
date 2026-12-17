@@ -5,33 +5,9 @@
 //! tracking, a ready-move stack, and a source-reader linked list, breaking register cycles cleanly via `x16`
 //! (GPR bank) or `d31` (FP bank) with zero recursion.
 
-import consts.{A64_FP_SCRATCH2, A64_REG_X16};
+import consts.{A64_REG};
 
-import ir_consts.{
-  IR_ADD,
-  IR_BR_IF,
-  IR_CALL_DIRECT,
-  IR_CALL_INDIRECT,
-  IR_CMP_EQ,
-  IR_FCMP_EQ,
-  IR_FCMP_LT,
-  IR_FDIV,
-  IR_FMADD,
-  IR_INTRIN,
-  IR_INTRIN_PMULL,
-  IR_INTRIN_TBL,
-  IR_LOAD_IDX,
-  IR_LOAD_OFF,
-  IR_MAKE_WORD_PAIR,
-  IR_RC_CLOSURE_NEW,
-  IR_RC_OP,
-  IR_SAR,
-  IR_SELECT,
-  IR_STORE_OFF,
-  IR_TAIL_CALL_INDIRECT,
-  IR_WIPE,
-  ir_op_is_any_call,
-};
+import ir_consts.{IR_OP, IR_INTRIN_ID, IR_RC, ir_op_is_any_call};
 
 import isa_tiers.{fill_i, gi, set_i};
 
@@ -104,7 +80,7 @@ local redirect_readers(
 
 /// Resolves simultaneous parallel assignments `(dsts[k] <- srcs[k])` into a sequential move list.
 resolve_parallel_moves(dsts: [int], srcs: [int], is_fp_bank: int) -> SeqMoves {
-  scratch = if is_fp_bank != 0 then A64_FP_SCRATCH2 else A64_REG_X16;
+  scratch = if is_fp_bank != 0 then A64_REG[#fp_scratch2] else A64_REG[#x16];
   init = loop k {
     initial .pd: [int] = [];
     initial .ps: [int] = [];
@@ -191,21 +167,21 @@ local add_taint_edge(head: [int], enext: [int], eto: [int], src: int, dst: int) 
 
 /// Returns `(uses_a0, uses_a1, uses_a2)` operand activity mask for Low-ZIR `(op, imm)`.
 ir_op_uses_mask(op: int, im: int) -> (bool, bool, bool) {
-  n0 = op >= IR_ADD && op <= IR_LOAD_IDX
-    || op == IR_CALL_INDIRECT
-    || op >= IR_TAIL_CALL_INDIRECT && op <= IR_WIPE
-    || op >= IR_BR_IF;
-  n1 = op >= IR_ADD && op <= IR_SAR
-    || op >= IR_CMP_EQ && op <= IR_FDIV
-    || op == IR_FMADD
-    || op == IR_FCMP_LT
-    || op == IR_FCMP_EQ
-    || op == IR_STORE_OFF
-    || op == IR_LOAD_IDX
-    || op == IR_MAKE_WORD_PAIR
-    || op == IR_RC_OP && im == IR_RC_CLOSURE_NEW
-    || op == IR_INTRIN && im >= IR_INTRIN_PMULL && im <= IR_INTRIN_TBL;
-  (n0, n1, op == IR_SELECT || op == IR_FMADD)
+  n0 = op >= IR_OP[#add] && op <= IR_OP[#load_idx]
+    || op == IR_OP[#call_indirect]
+    || op >= IR_OP[#tail_call_indirect] && op <= IR_OP[#wipe]
+    || op >= IR_OP[#br_if];
+  n1 = op >= IR_OP[#add] && op <= IR_OP[#sar]
+    || op >= IR_OP[#cmp_eq] && op <= IR_OP[#fdiv]
+    || op == IR_OP[#fmadd]
+    || op == IR_OP[#fcmp_lt]
+    || op == IR_OP[#fcmp_eq]
+    || op == IR_OP[#store_off]
+    || op == IR_OP[#load_idx]
+    || op == IR_OP[#make_word_pair]
+    || op == IR_OP[#rc_op] && im == IR_RC[#closure_new]
+    || op == IR_OP[#intrin] && im >= IR_INTRIN_ID[#pmull] && im <= IR_INTRIN_ID[#tbl];
+  (n0, n1, op == IR_OP[#select] || op == IR_OP[#fmadd])
 }
 
 /// Builds the `$O(V + E)` forward taint-dependency adjacency lists including virtual memory node `n`.
@@ -228,18 +204,17 @@ local build_taint_adj(
     while i < n;
     op = gi(ops, i, 0);
     im = gi(imm, i, 0);
-    if op != IR_WIPE {
+    if op != IR_OP[#wipe] {
       (n0, n1, n2) = ir_op_uses_mask(op, im);
       (h1, x1, t1) = if n0 then add_taint_edge(hd, nx, to, gi(a0, i, -1), i) else (hd, nx, to);
       (h2, x2, t2) = if n1 then add_taint_edge(h1, x1, t1, gi(a1, i, -1), i) else (h1, x1, t1);
       (h3, x3, t3) = if n2 then add_taint_edge(h2, x2, t2, gi(a2, i, -1), i) else (h2, x2, t2);
-      (hm1, xm1, tm1) = if op == IR_STORE_OFF {
+      (hm1, xm1, tm1) = if op == IR_OP[#store_off] {
         (ha, xa, ta) = add_taint_edge(h3, x3, t3, gi(a1, i, -1), n);
         add_taint_edge(ha, xa, ta, gi(a0, i, -1), n)
-      } else if op == IR_LOAD_OFF || op == IR_LOAD_IDX { add_taint_edge(h3, x3, t3, n, i) } else if op
-        == IR_CALL_DIRECT
-        || op == IR_CALL_INDIRECT
-        || op == IR_RC_OP {
+      } else if op == IR_OP[#load_off] || op == IR_OP[#load_idx] {
+        add_taint_edge(h3, x3, t3, n, i)
+      } else if op == IR_OP[#call_direct] || op == IR_OP[#call_indirect] || op == IR_OP[#rc_op] {
         (ha, xa, ta) = add_taint_edge(h3, x3, t3, i, n);
         add_taint_edge(ha, xa, ta, n, i)
       } else { (h3, x3, t3) };
@@ -253,7 +228,7 @@ local build_taint_adj(
           while k < u1;
           av = gi(call_args, u2 + k, -1);
           (nh, nx2, nt) = add_taint_edge(h, x, t, av, i);
-          (nh2, nx3, nt2) = if op == IR_CALL_DIRECT || op == IR_CALL_INDIRECT then add_taint_edge(
+          (nh2, nx3, nt2) = if op == IR_OP[#call_direct] || op == IR_OP[#call_indirect] then add_taint_edge(
             nh,
             nx2,
             nt,
@@ -306,7 +281,7 @@ propagate_ir_taint_o_ve(
     initial .taint = fill_i(num_nodes, 0);
     initial .wl: [int] = [];
     while i < n;
-    if gi(is_secret, i, 0) != 0 && gi(ops, i, 0) != IR_WIPE {
+    if gi(is_secret, i, 0) != 0 && gi(ops, i, 0) != IR_OP[#wipe] {
       taint' = set_i(taint, i, 1);
       wl' = wl.push(i);
     };
@@ -324,7 +299,7 @@ propagate_ir_taint_o_ve(
       initial .qt = wtop - 1;
       while e >= 0;
       v = gi(g2.to, e, -1);
-      is_wipe = v >= 0 && v < n && gi(ops, v, 0) == IR_WIPE;
+      is_wipe = v >= 0 && v < n && gi(ops, v, 0) == IR_OP[#wipe];
       if v >= 0 && v < num_nodes && gi(tt, v, 1) == 0 && !is_wipe {
         tt' = set_i(tt, v, 1);
         q' = if qt < q.len then set_i(q, qt, v) else q.push(v);

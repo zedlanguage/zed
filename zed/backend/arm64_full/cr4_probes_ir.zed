@@ -8,25 +8,19 @@ import lower.{arm64_compile_cfg_fn};
 
 import programs.{mk_base_fn};
 
-local CR4_IR_UNREACH_DEF = 0;
-
-local CR4_IR_NON_DOM_USE = 1;
-
-local CR4_IR_BAD_PHI_PRED = 2;
-
-local CR4_IR_BAD_FP_OP_I64 = 4;
-
-local CR4_IR_BAD_I64_OP_FP = 5;
-
-local CR4_IR_BAD_RET_TY = 7;
-
-local CR4_IR_BAD_SWITCH_TGT = 8;
-
-local CR4_IR_BAD_COND_TY = 9;
-
-local CR4_IR_SECRET_SHIFT = 11;
-
-local CR4_IR_SECRET_MEM_IDX = 12;
+/// CR4 negative IR probe selectors (`0..=12`).
+local CR4_IR = {
+  #unreach_def -> 0,
+  #non_dom_use -> 1,
+  #bad_phi_pred -> 2,
+  #bad_fp_op_i64 -> 4,
+  #bad_i64_op_fp -> 5,
+  #bad_ret_ty -> 7,
+  #bad_switch_tgt -> 8,
+  #bad_cond_ty -> 9,
+  #secret_shift -> 11,
+  #secret_mem_idx -> 12,
+};
 
 /// Builds CR4 adversarial IR probes `0..=3` (reachability, dominance, result type mismatch).
 local mk_cr4_ir_0(kind: int) -> IrFunc {
@@ -34,7 +28,7 @@ local mk_cr4_ir_0(kind: int) -> IrFunc {
   f = vty_f64();
   v = vty_void();
   e: [int] = [];
-  if kind == CR4_IR_UNREACH_DEF {
+  if kind == CR4_IR[#unreach_def] {
     mk_base_fn(
       3,
       [0, 47, 0, 47, 50],
@@ -50,7 +44,7 @@ local mk_cr4_ir_0(kind: int) -> IrFunc {
       e,
       e,
     )
-  } else if kind == CR4_IR_NON_DOM_USE {
+  } else if kind == CR4_IR[#non_dom_use] {
     mk_base_fn(
       3,
       [2, 48, 0, 50, 5, 50],
@@ -66,7 +60,7 @@ local mk_cr4_ir_0(kind: int) -> IrFunc {
       e,
       e,
     )
-  } else if kind == CR4_IR_BAD_PHI_PRED {
+  } else if kind == CR4_IR[#bad_phi_pred] {
     mk_base_fn(
       4,
       [2, 48, 0, 47, 47, 4, 50],
@@ -107,7 +101,7 @@ local mk_cr4_ir_1(kind: int) -> IrFunc {
   f = vty_f64();
   v = vty_void();
   e: [int] = [];
-  if kind == CR4_IR_BAD_FP_OP_I64 {
+  if kind == CR4_IR[#bad_fp_op_i64] {
     mk_base_fn(
       1,
       [2, 3, 22, 50],
@@ -123,7 +117,7 @@ local mk_cr4_ir_1(kind: int) -> IrFunc {
       e,
       e,
     )
-  } else if kind == CR4_IR_BAD_I64_OP_FP {
+  } else if kind == CR4_IR[#bad_i64_op_fp] {
     mk_base_fn(
       2,
       [2, 47, 4, 50],
@@ -147,7 +141,7 @@ local mk_cr4_ir_2(kind: int) -> IrFunc {
   i = vty_i64();
   v = vty_void();
   e: [int] = [];
-  if kind == CR4_IR_BAD_RET_TY {
+  if kind == CR4_IR[#bad_ret_ty] {
     mk_base_fn(
       2,
       [0, 47, 4, 50],
@@ -163,7 +157,7 @@ local mk_cr4_ir_2(kind: int) -> IrFunc {
       e,
       e,
     )
-  } else if kind == CR4_IR_BAD_SWITCH_TGT {
+  } else if kind == CR4_IR[#bad_switch_tgt] {
     b = mk_base_fn(
       3,
       [2, 49, 4, 50, 0, 50],
@@ -180,7 +174,7 @@ local mk_cr4_ir_2(kind: int) -> IrFunc {
       e,
     );
     b with { switch_targets = [1] }
-  } else if kind == CR4_IR_BAD_COND_TY {
+  } else if kind == CR4_IR[#bad_cond_ty] {
     b = mk_base_fn(
       2,
       [2, 40, 36, 48, 50],
@@ -223,7 +217,7 @@ local mk_cr4_ir_3(kind: int) -> IrFunc {
   i = vty_i64();
   v = vty_void();
   e: [int] = [];
-  if kind == CR4_IR_SECRET_SHIFT {
+  if kind == CR4_IR[#secret_shift] {
     b = mk_base_fn(
       1,
       [2, 2, 12, 46, 50],
@@ -240,7 +234,7 @@ local mk_cr4_ir_3(kind: int) -> IrFunc {
       e,
     );
     b with { is_secret = [0, 1, 0, 0, 0], cryptosafe = true }
-  } else if kind == CR4_IR_SECRET_MEM_IDX {
+  } else if kind == CR4_IR[#secret_mem_idx] {
     b = mk_base_fn(
       3,
       [2, 2, 48, 46, 50, 50],

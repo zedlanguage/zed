@@ -9,57 +9,13 @@
 //!   AAPCS64 arguments (`x0, x1[, x2]`).
 //! - Unchecked ops (`imm == 0`) and `@cryptosafe` functions never invoke this module (zero BigInt relocs).
 
-import consts.{
-  A64_HW_SHIFT_48,
-  A64_INSN_BYTES,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADDS_REG,
-  A64_OP_ADD_IMM,
-  A64_OP_ADRP,
-  A64_OP_ASRV,
-  A64_OP_B,
-  A64_OP_BL,
-  A64_OP_BRK,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CMP_REG,
-  A64_OP_CSET,
-  A64_OP_LDR_UOFF,
-  A64_OP_MOVZ,
-  A64_OP_MUL,
-  A64_OP_NOP,
-  A64_OP_ORR_REG,
-  A64_OP_SDIV,
-  A64_OP_SUBS_REG,
-  A64_OP_SUB_REG,
-  A64_REG_X0,
-  A64_REG_X1,
-  A64_REG_X16,
-  A64_REG_X17,
-  A64_REG_X2,
-  A64_REG_X8,
-  A64_REG_ZR,
-  A64_TRAP_DIV_ZERO,
-};
+import consts.{A64_ENC, A64_OP, A64_REG};
 
 import encode.{ArmInst, encode_inst, mk_inst};
 
-import encode_clever.{A64_COND_VS, A64_OP_SMULH};
+import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP};
 
-import ir_consts.{
-  IR_ADD,
-  IR_INT_CHECKED,
-  IR_INT_CHECKED_MOD,
-  IR_CMP_EQ,
-  IR_CMP_GT,
-  IR_CMP_LE,
-  IR_CMP_LT,
-  IR_CMP_NE,
-  IR_MUL,
-  IR_NEG,
-  IR_SDIV,
-  IR_SUB,
-};
+import ir_consts.{IR_OP, IR_LIMIT};
 
 import isa_tiers.{append_i, cond_eq, cond_gt, cond_le, cond_lt, cond_ne, gi};
 
@@ -71,64 +27,45 @@ import regalloc.{RegAllocResult};
 
 // --- 1. Checked-Int Flag & Logical Runtime Symbol IDs ---
 
-/// Logical relocation symbol ID for `g_s1_bigint_active` (`1005`).
-RT_SYM_BI_ACTIVE = 1005;
+/// BigInt overflow runtime symbol IDs (`1005..=1012`) and table count.
+RT_SYM_BI = {
+  #active -> 1005,
+  #add -> 1006,
+  #sub -> 1007,
+  #mul -> 1008,
+  #neg -> 1009,
+  #div -> 1010,
+  #mod -> 1011,
+  #cmp -> 1012,
+  #count -> 8,
+};
 
-/// Logical relocation symbol ID for `s1_int_add_slow` (`1006`).
-RT_SYM_BI_ADD = 1006;
+/// BigInt slow-path symbol table indices (`0=active, 1..=7=add..cmp`).
+local BI_OP_IDX = {
+  #active -> 0,
+  #add -> 1,
+  #sub -> 2,
+  #mul -> 3,
+  #neg -> 4,
+  #div -> 5,
+  #mod -> 6,
+  #cmp -> 7,
+};
 
-/// Logical relocation symbol ID for `s1_int_sub_slow` (`1007`).
-RT_SYM_BI_SUB = 1007;
-
-/// Logical relocation symbol ID for `s1_int_mul_slow` (`1008`).
-RT_SYM_BI_MUL = 1008;
-
-/// Logical relocation symbol ID for `s1_int_neg_slow` (`1009`).
-RT_SYM_BI_NEG = 1009;
-
-/// Logical relocation symbol ID for `s1_int_div_slow` (`1010`).
-RT_SYM_BI_DIV = 1010;
-
-/// Logical relocation symbol ID for `s1_int_mod_slow` (`1011`).
-RT_SYM_BI_MOD = 1011;
-
-/// Logical relocation symbol ID for `s1_int_cmp_slow` (`1012`).
-RT_SYM_BI_CMP = 1012;
-
-/// Total count of `S1BigInt` runtime symbols (`g_s1_bigint_active` + 7 slow helpers).
-RT_SYM_BI_COUNT = 8;
-
-/// Caller-saved GPR `x9` (`9`, free across checked-op call barriers).
-local A64_REG_X9 = 9;
-
-/// Caller-saved GPR `x10` (`10`, free across checked-op call barriers).
-local A64_REG_X10 = 10;
-
-/// Bit 63 (`0x8000` shifted left 48) for `i64::MIN` detection.
-local A64_SIGN_BIT_HI16 = 32768;
-
-/// Right-shift count (`63`) for sign-bit replication in 128-bit multiply overflow check.
-local A64_SIGN_SHIFT = 63;
-
-/// Canonical `s1_int_cmp_slow` ABI condition code for `==` (`CC_E = 4`).
-local ABI_CC_EQ = 4;
-
-/// Canonical `s1_int_cmp_slow` ABI condition code for `!=` (`CC_NE = 5`).
-local ABI_CC_NE = 5;
-
-/// Canonical `s1_int_cmp_slow` ABI condition code for `<` (`CC_L = 12`).
-local ABI_CC_LT = 12;
-
-/// Canonical `s1_int_cmp_slow` ABI condition code for `<=` (`CC_LE = 14`).
-local ABI_CC_LE = 14;
-
-/// Canonical `s1_int_cmp_slow` ABI condition code for `>` (`CC_G = 15`).
-local ABI_CC_GT = 15;
-
-/// Word offsets for checked-div guard (`CBNZ` skip zero = 3 words, `B.NE` skip ovf = 6 / 3 words).
-local DIV_SKIP_ZERO_BYTES = 12;
-
-local DIV_SKIP_OVF_BYTES = 24;
+/// BigInt lowering scratch registers, ABI condition codes, and div-guard offsets.
+local BI_ENC = {
+  #reg_x9 -> 9,
+  #reg_x10 -> 10,
+  #sign_bit_hi16 -> 32768,
+  #sign_shift -> 63,
+  #cc_eq -> 4,
+  #cc_ne -> 5,
+  #cc_lt -> 12,
+  #cc_le -> 14,
+  #cc_gt -> 15,
+  #div_skip_zero -> 12,
+  #div_skip_ovf -> 24,
+};
 
 // --- 2. Lazy Object-File Symbol Table Helpers (ELF64 & Mach-O 64) ---
 
@@ -143,7 +80,7 @@ has_bigint_reloc(reloc_syms: [int]) -> bool = loop i {
   initial .found = false;
   while i < reloc_syms.len && !found;
   s = gi(reloc_syms, i, -1);
-  if s >= RT_SYM_BI_ACTIVE && s <= RT_SYM_BI_CMP {
+  if s >= RT_SYM_BI[#active] && s <= RT_SYM_BI[#cmp] {
     found' = true;
   };
 }.found;
@@ -151,17 +88,17 @@ has_bigint_reloc(reloc_syms: [int]) -> bool = loop i {
 /// Appends null-terminated ASCII name for BigInt runtime symbol index `k` (`0..=7`) onto [buf].
 local push_bigint_sym_name(buf: [int], k: int, underscore: bool) -> [int] {
   b0 = if underscore then buf.push(95) else buf;
-  if k == 0 {
+  if k == BI_OP_IDX[#active] {
     // "g_s1_bigint_active\0"
     append_i(b0, [103, 95, 115, 49, 95, 98, 105, 103, 105, 110, 116, 95, 97, 99, 116, 105, 118, 101, 0])
   } else {
     // Prefix "s1_int_" + op + "_slow\0"
     b1 = append_i(b0, [115, 49, 95, 105, 110, 116, 95]);
-    mid = if k == 1 { [97, 100, 100] } else if k == 2 { [115, 117, 98] } else if k == 3 {
-      [109, 117, 108]
-    } else if k == 4 { [110, 101, 103] } else if k == 5 { [100, 105, 118] } else if k == 6 {
-      [109, 111, 100]
-    } else { [99, 109, 112] };
+    mid = if k == BI_OP_IDX[#add] { [97, 100, 100] } else if k == BI_OP_IDX[#sub] { [115, 117, 98] } else if k
+      == BI_OP_IDX[#mul] { [109, 117, 108] } else if k == BI_OP_IDX[#neg] { [110, 101, 103] } else if k
+      == BI_OP_IDX[#div] { [100, 105, 118] } else if k == BI_OP_IDX[#mod] { [109, 111, 100] } else {
+      [99, 109, 112]
+    };
     append_i(append_i(b1, mid), [95, 115, 108, 111, 119, 0])
   }
 }
@@ -185,7 +122,7 @@ append_bigint_strtab(buf: [int], fix_offs: [int], has_bi: bool, underscore: bool
   st = loop k {
     initial .b = buf;
     initial .offs = fix_offs;
-    while k < RT_SYM_BI_COUNT;
+    while k < RT_SYM_BI[#count];
     offs' = offs.push(b.len);
     b' = push_bigint_sym_name(b, k, underscore);
   };
@@ -206,14 +143,14 @@ local push_reloc(rb: RelocBuf, off: int, knd: int, sym: int, add: int) -> RelocB
 
 /// Emits 4 words checking `g_s1_bigint_active != 0` and branching forward by [skip_words] to slow path.
 local emit_check_bi_active(ws: [int], rb: RelocBuf, skip_words: int) -> ([int], RelocBuf) {
-  adrp_off = ws.len * A64_INSN_BYTES;
-  w0 = ew(ws, mk_inst(A64_OP_ADRP, A64_REG_X8, 0, 0, 0, 0, 0, 0));
-  rb0 = push_reloc(rb, adrp_off, reloc_page21(), RT_SYM_BI_ACTIVE, 0);
-  add_off = w0.len * A64_INSN_BYTES;
-  w1 = ew(w0, mk_inst(A64_OP_ADD_IMM, A64_REG_X8, A64_REG_X8, 0, 0, 0, 0, 0));
-  rb1 = push_reloc(rb0, add_off, reloc_pageoff12(), RT_SYM_BI_ACTIVE, 0);
-  w2 = ew(w1, mk_inst(A64_OP_LDR_UOFF, A64_REG_X8, A64_REG_X8, 0, 0, 0, 0, 0));
-  w3 = ew(w2, mk_inst(A64_OP_CBNZ, A64_REG_X8, 0, 0, 0, skip_words * A64_INSN_BYTES, 0, 0));
+  adrp_off = ws.len * A64_ENC[#insn_bytes];
+  w0 = ew(ws, mk_inst(A64_OP[#adrp], A64_REG[#x8], 0, 0, 0, 0, 0, 0));
+  rb0 = push_reloc(rb, adrp_off, reloc_page21(), RT_SYM_BI[#active], 0);
+  add_off = w0.len * A64_ENC[#insn_bytes];
+  w1 = ew(w0, mk_inst(A64_OP[#add_imm], A64_REG[#x8], A64_REG[#x8], 0, 0, 0, 0, 0));
+  rb1 = push_reloc(rb0, add_off, reloc_pageoff12(), RT_SYM_BI[#active], 0);
+  w2 = ew(w1, mk_inst(A64_OP[#ldr_uoff], A64_REG[#x8], A64_REG[#x8], 0, 0, 0, 0, 0));
+  w3 = ew(w2, mk_inst(A64_OP[#cbnz], A64_REG[#x8], 0, 0, 0, skip_words * A64_ENC[#insn_bytes], 0, 0));
   (w3, rb1)
 }
 
@@ -223,15 +160,15 @@ local emit_check_bi_active(ws: [int], rb: RelocBuf, skip_words: int) -> ([int], 
 /// Emits 3 words for arity 1 (`neg`), 4 words for arity 2 (`add/sub/mul/div/mod`), 5 words for arity 3
 /// (`cmp`).
 local emit_slow_call(ws: [int], rb: RelocBuf, arity: int, cc_abi: int, sym: int) -> ([int], RelocBuf) {
-  w0 = ew(ws, mk_inst(A64_OP_ORR_REG, A64_REG_X0, A64_REG_ZR, A64_REG_X16, 0, 0, 0, 0));
+  w0 = ew(ws, mk_inst(A64_OP[#orr_reg], A64_REG[#x0], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0));
   w1 = if arity >= 2 {
-    ew(w0, mk_inst(A64_OP_ORR_REG, A64_REG_X1, A64_REG_ZR, A64_REG_X17, 0, 0, 0, 0))
+    ew(w0, mk_inst(A64_OP[#orr_reg], A64_REG[#x1], A64_REG[#zr], A64_REG[#x17], 0, 0, 0, 0))
   } else { w0 };
-  w2 = if arity >= 3 { ew(w1, mk_inst(A64_OP_MOVZ, A64_REG_X2, 0, 0, 0, cc_abi, 0, 0)) } else { w1 };
-  bl_off = w2.len * A64_INSN_BYTES;
-  w3 = ew(w2, mk_inst(A64_OP_BL, 0, 0, 0, 0, 0, 0, 0));
+  w2 = if arity >= 3 { ew(w1, mk_inst(A64_OP[#movz], A64_REG[#x2], 0, 0, 0, cc_abi, 0, 0)) } else { w1 };
+  bl_off = w2.len * A64_ENC[#insn_bytes];
+  w3 = ew(w2, mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0));
   rb1 = push_reloc(rb, bl_off, reloc_call26(), sym, 0);
-  w4 = ew(w3, mk_inst(A64_OP_ORR_REG, A64_REG_X16, A64_REG_ZR, A64_REG_X0, 0, 0, 0, 0));
+  w4 = ew(w3, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x0], 0, 0, 0, 0));
   (w4, rb1)
 }
 
@@ -240,39 +177,39 @@ local lower_checked_alu(ws: [int], rb: RelocBuf, ra: RegAllocResult, i: int, op:
   [int],
   RelocBuf,
 ) {
-  is_neg = op == IR_NEG;
-  is_mul = op == IR_MUL;
-  w0 = emit_load_vreg(ws, ra, u0, A64_REG_X16);
-  w1 = if is_neg then w0 else emit_load_vreg(w0, ra, u1, A64_REG_X17);
+  is_neg = op == IR_OP[#neg];
+  is_mul = op == IR_OP[#mul];
+  w0 = emit_load_vreg(ws, ra, u0, A64_REG[#x16]);
+  w1 = if is_neg then w0 else emit_load_vreg(w0, ra, u1, A64_REG[#x17]);
   // Fast body word count: 8 words for MUL (MUL,SMULH,MOVZ,ASRV,CMP,B.NE,ORR,B), 4 words for ADD/SUB/NEG.
   fast_words = if is_mul then 8 else 4;
   (w2, rb1) = emit_check_bi_active(w1, rb, fast_words + 1);
   // Slow call word count: 3 words for arity 1 (`neg`), 4 words for arity 2 (`add/sub/mul`).
   slow_words = if is_neg then 3 else 4;
   w_fast = if is_mul {
-    m0 = ew(w2, mk_inst(A64_OP_MUL, A64_REG_X8, A64_REG_X16, A64_REG_X17, A64_REG_ZR, 0, 0, 0));
-    m1 = ew(m0, mk_inst(A64_OP_SMULH, A64_REG_X9, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0));
-    m2 = ew(m1, mk_inst(A64_OP_MOVZ, A64_REG_X10, 0, 0, 0, A64_SIGN_SHIFT, 0, 0));
-    m3 = ew(m2, mk_inst(A64_OP_ASRV, A64_REG_X10, A64_REG_X8, A64_REG_X10, 0, 0, 0, 0));
-    m4 = ew(m3, mk_inst(A64_OP_CMP_REG, A64_REG_ZR, A64_REG_X9, A64_REG_X10, 0, 0, 0, 0));
-    m5 = ew(m4, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, 3 * A64_INSN_BYTES, cond_ne(), 0));
-    m6 = ew(m5, mk_inst(A64_OP_ORR_REG, A64_REG_X16, A64_REG_ZR, A64_REG_X8, 0, 0, 0, 0));
-    ew(m6, mk_inst(A64_OP_B, 0, 0, 0, 0, (slow_words + 1) * A64_INSN_BYTES, 0, 0))
+    m0 = ew(w2, mk_inst(A64_OP[#mul], A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], A64_REG[#zr], 0, 0, 0));
+    m1 = ew(m0, mk_inst(A64_CLEVER_OP[#smulh], BI_ENC[#reg_x9], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+    m2 = ew(m1, mk_inst(A64_OP[#movz], BI_ENC[#reg_x10], 0, 0, 0, BI_ENC[#sign_shift], 0, 0));
+    m3 = ew(m2, mk_inst(A64_OP[#asrv], BI_ENC[#reg_x10], A64_REG[#x8], BI_ENC[#reg_x10], 0, 0, 0, 0));
+    m4 = ew(m3, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], BI_ENC[#reg_x9], BI_ENC[#reg_x10], 0, 0, 0, 0));
+    m5 = ew(m4, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 3 * A64_ENC[#insn_bytes], cond_ne(), 0));
+    m6 = ew(m5, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x8], 0, 0, 0, 0));
+    ew(m6, mk_inst(A64_OP[#b], 0, 0, 0, 0, (slow_words + 1) * A64_ENC[#insn_bytes], 0, 0))
   } else {
     a0 = if is_neg {
-      ew(w2, mk_inst(A64_OP_SUBS_REG, A64_REG_X8, A64_REG_ZR, A64_REG_X16, 0, 0, 0, 0))
+      ew(w2, mk_inst(A64_OP[#subs_reg], A64_REG[#x8], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0))
     } else {
-      alu_op = if op == IR_ADD then A64_OP_ADDS_REG else A64_OP_SUBS_REG;
-      ew(w2, mk_inst(alu_op, A64_REG_X8, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0))
+      alu_op = if op == IR_OP[#add] then A64_OP[#adds_reg] else A64_OP[#subs_reg];
+      ew(w2, mk_inst(alu_op, A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0))
     };
-    a1 = ew(a0, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, 3 * A64_INSN_BYTES, A64_COND_VS, 0));
-    a2 = ew(a1, mk_inst(A64_OP_ORR_REG, A64_REG_X16, A64_REG_ZR, A64_REG_X8, 0, 0, 0, 0));
-    ew(a2, mk_inst(A64_OP_B, 0, 0, 0, 0, (slow_words + 1) * A64_INSN_BYTES, 0, 0))
+    a1 = ew(a0, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 3 * A64_ENC[#insn_bytes], A64_CLEVER_COND[#vs], 0));
+    a2 = ew(a1, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x8], 0, 0, 0, 0));
+    ew(a2, mk_inst(A64_OP[#b], 0, 0, 0, 0, (slow_words + 1) * A64_ENC[#insn_bytes], 0, 0))
   };
-  sym = if is_neg then RT_SYM_BI_NEG else if op == IR_ADD then RT_SYM_BI_ADD else if op
-    == IR_SUB then RT_SYM_BI_SUB else RT_SYM_BI_MUL;
+  sym = if is_neg then RT_SYM_BI[#neg] else if op == IR_OP[#add] then RT_SYM_BI[#add] else if op
+    == IR_OP[#sub] then RT_SYM_BI[#sub] else RT_SYM_BI[#mul];
   (w_slow, rb2) = emit_slow_call(w_fast, rb1, if is_neg then 1 else 2, 0, sym);
-  (emit_store_vreg(w_slow, ra, i, A64_REG_X16), rb2)
+  (emit_store_vreg(w_slow, ra, i, A64_REG[#x16]), rb2)
 }
 
 /// Lowers checked `IR_SDIV` (`imm == 1` for `div`, `imm == 2` for `mod`), promoting `i64::MIN / -1` to
@@ -286,35 +223,38 @@ local lower_checked_div_mod(
   u1: int,
   is_mod: bool,
 ) -> ([int], RelocBuf) {
-  w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17);
+  w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
   // 10-word div guard + fast body (3 words for div, 4 words for mod).
   fast_words = if is_mod then 14 else 13;
   (w1, rb1) = emit_check_bi_active(w0, rb, fast_words + 1);
   // 10-word guard before SDIV: div-by-zero traps (BRK #101), i64::MIN / -1 branches to slow path.
-  g0 = ew(w1, mk_inst(A64_OP_CBNZ, A64_REG_X17, 0, 0, 0, DIV_SKIP_ZERO_BYTES, 0, 0));
-  g1 = ew(g0, mk_inst(A64_OP_MOVZ, A64_REG_X0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0));
-  g2 = ew(g1, mk_inst(A64_OP_BRK, 0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0));
-  g3 = ew(g2, mk_inst(A64_OP_ADDS_IMM, A64_REG_X8, A64_REG_X17, 0, 0, 1, 0, 0));
-  g4 = ew(g3, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, DIV_SKIP_OVF_BYTES, cond_ne(), 0));
-  g5 = ew(g4, mk_inst(A64_OP_MOVZ, A64_REG_X8, 0, 0, 0, A64_SIGN_BIT_HI16, 0, A64_HW_SHIFT_48));
-  g6 = ew(g5, mk_inst(A64_OP_CMP_REG, A64_REG_ZR, A64_REG_X16, A64_REG_X8, 0, 0, 0, 0));
-  g7 = ew(g6, mk_inst(A64_OP_B_COND, 0, 0, 0, 0, DIV_SKIP_ZERO_BYTES, cond_ne(), 0));
-  g8 = ew(g7, mk_inst(A64_OP_NOP, 0, 0, 0, 0, 0, 0, 0));
+  g0 = ew(w1, mk_inst(A64_OP[#cbnz], A64_REG[#x17], 0, 0, 0, BI_ENC[#div_skip_zero], 0, 0));
+  g1 = ew(g0, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
+  g2 = ew(g1, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
+  g3 = ew(g2, mk_inst(A64_OP[#adds_imm], A64_REG[#x8], A64_REG[#x17], 0, 0, 1, 0, 0));
+  g4 = ew(g3, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, BI_ENC[#div_skip_ovf], cond_ne(), 0));
+  g5 = ew(
+    g4,
+    mk_inst(A64_OP[#movz], A64_REG[#x8], 0, 0, 0, BI_ENC[#sign_bit_hi16], 0, A64_ENC[#hw_shift_48]),
+  );
+  g6 = ew(g5, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x8], 0, 0, 0, 0));
+  g7 = ew(g6, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, BI_ENC[#div_skip_zero], cond_ne(), 0));
+  g8 = ew(g7, mk_inst(A64_OP[#nop], 0, 0, 0, 0, 0, 0, 0));
   ovf_to_slow = if is_mod then 5 else 4;
-  g9 = ew(g8, mk_inst(A64_OP_B, 0, 0, 0, 0, ovf_to_slow * A64_INSN_BYTES, 0, 0));
+  g9 = ew(g8, mk_inst(A64_OP[#b], 0, 0, 0, 0, ovf_to_slow * A64_ENC[#insn_bytes], 0, 0));
   // Fast body: SDIV (+ MUL/SUB for mod) + B done (skips 4-word slow call).
-  d0 = ew(g9, mk_inst(A64_OP_SDIV, A64_REG_X8, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0));
+  d0 = ew(g9, mk_inst(A64_OP[#sdiv], A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
   d_end = if is_mod {
-    d1 = ew(d0, mk_inst(A64_OP_MUL, A64_REG_X9, A64_REG_X8, A64_REG_X17, A64_REG_ZR, 0, 0, 0));
-    d2 = ew(d1, mk_inst(A64_OP_SUB_REG, A64_REG_X16, A64_REG_X16, A64_REG_X9, 0, 0, 0, 0));
-    ew(d2, mk_inst(A64_OP_B, 0, 0, 0, 0, 5 * A64_INSN_BYTES, 0, 0))
+    d1 = ew(d0, mk_inst(A64_OP[#mul], BI_ENC[#reg_x9], A64_REG[#x8], A64_REG[#x17], A64_REG[#zr], 0, 0, 0));
+    d2 = ew(d1, mk_inst(A64_OP[#sub_reg], A64_REG[#x16], A64_REG[#x16], BI_ENC[#reg_x9], 0, 0, 0, 0));
+    ew(d2, mk_inst(A64_OP[#b], 0, 0, 0, 0, 5 * A64_ENC[#insn_bytes], 0, 0))
   } else {
-    d1 = ew(d0, mk_inst(A64_OP_ORR_REG, A64_REG_X16, A64_REG_ZR, A64_REG_X8, 0, 0, 0, 0));
-    ew(d1, mk_inst(A64_OP_B, 0, 0, 0, 0, 5 * A64_INSN_BYTES, 0, 0))
+    d1 = ew(d0, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x8], 0, 0, 0, 0));
+    ew(d1, mk_inst(A64_OP[#b], 0, 0, 0, 0, 5 * A64_ENC[#insn_bytes], 0, 0))
   };
-  sym = if is_mod then RT_SYM_BI_MOD else RT_SYM_BI_DIV;
+  sym = if is_mod then RT_SYM_BI[#mod] else RT_SYM_BI[#div];
   (w_slow, rb2) = emit_slow_call(d_end, rb1, 2, 0, sym);
-  (emit_store_vreg(w_slow, ra, i, A64_REG_X16), rb2)
+  (emit_store_vreg(w_slow, ra, i, A64_REG[#x16]), rb2)
 }
 
 /// Lowers checked `IR_CMP_EQ..=IR_CMP_GT` with `i64` fast path and `s1_int_cmp_slow` BigInt slow path.
@@ -322,19 +262,20 @@ local lower_checked_cmp(ws: [int], rb: RelocBuf, ra: RegAllocResult, i: int, op:
   [int],
   RelocBuf,
 ) {
-  w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG_X16), ra, u1, A64_REG_X17);
+  w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
   // Fast body: 3 words (CMP, CSET, B done).
   (w1, rb1) = emit_check_bi_active(w0, rb, 4);
-  a64_cc = if op == IR_CMP_EQ then cond_eq() else if op == IR_CMP_NE then cond_ne() else if op
-    == IR_CMP_LT then cond_lt() else if op == IR_CMP_LE then cond_le() else cond_gt();
-  abi_cc = if op == IR_CMP_EQ then ABI_CC_EQ else if op == IR_CMP_NE then ABI_CC_NE else if op
-    == IR_CMP_LT then ABI_CC_LT else if op == IR_CMP_LE then ABI_CC_LE else ABI_CC_GT;
-  c0 = ew(w1, mk_inst(A64_OP_CMP_REG, A64_REG_ZR, A64_REG_X16, A64_REG_X17, 0, 0, 0, 0));
-  c1 = ew(c0, mk_inst(A64_OP_CSET, A64_REG_X16, 0, 0, 0, 0, a64_cc, 0));
+  a64_cc = if op == IR_OP[#cmp_eq] then cond_eq() else if op == IR_OP[#cmp_ne] then cond_ne() else if op
+    == IR_OP[#cmp_lt] then cond_lt() else if op == IR_OP[#cmp_le] then cond_le() else cond_gt();
+  abi_cc = if op == IR_OP[#cmp_eq] then BI_ENC[#cc_eq] else if op
+    == IR_OP[#cmp_ne] then BI_ENC[#cc_ne] else if op == IR_OP[#cmp_lt] then BI_ENC[#cc_lt] else if op
+    == IR_OP[#cmp_le] then BI_ENC[#cc_le] else BI_ENC[#cc_gt];
+  c0 = ew(w1, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+  c1 = ew(c0, mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, a64_cc, 0));
   // Slow call is 5 words (ORR x0, ORR x1, MOVZ x2, BL, ORR x16).
-  c2 = ew(c1, mk_inst(A64_OP_B, 0, 0, 0, 0, 6 * A64_INSN_BYTES, 0, 0));
-  (w_slow, rb2) = emit_slow_call(c2, rb1, 3, abi_cc, RT_SYM_BI_CMP);
-  (emit_store_vreg(w_slow, ra, i, A64_REG_X16), rb2)
+  c2 = ew(c1, mk_inst(A64_OP[#b], 0, 0, 0, 0, 6 * A64_ENC[#insn_bytes], 0, 0));
+  (w_slow, rb2) = emit_slow_call(c2, rb1, 3, abi_cc, RT_SYM_BI[#cmp]);
+  (emit_store_vreg(w_slow, ra, i, A64_REG[#x16]), rb2)
 }
 
 /// Lowers one overflow-checked 64-bit integer instruction into AArch64 words and runtime relocations.
@@ -360,8 +301,8 @@ lower_checked_int_op(
   u0: int,
   u1: int,
   imm: int,
-) -> ([int], RelocBuf) = if op == IR_SDIV {
-  lower_checked_div_mod(ws, rb, ra, i, u0, u1, imm == IR_INT_CHECKED_MOD)
-} else if op >= IR_CMP_EQ && op <= IR_CMP_GT { lower_checked_cmp(ws, rb, ra, i, op, u0, u1) } else {
+) -> ([int], RelocBuf) = if op == IR_OP[#sdiv] {
+  lower_checked_div_mod(ws, rb, ra, i, u0, u1, imm == IR_LIMIT[#int_checked_mod])
+} else if op >= IR_OP[#cmp_eq] && op <= IR_OP[#cmp_gt] { lower_checked_cmp(ws, rb, ra, i, op, u0, u1) } else {
   lower_checked_alu(ws, rb, ra, i, op, u0, u1)
 };

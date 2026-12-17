@@ -5,64 +5,7 @@
 //! with strict operand range validation and zero opaque hex opcode tables. Paired with `decode.zed` to
 //! guarantee `decode_word(encode_inst(inst)) == inst`.
 
-import consts.{
-  A64_ADD_IMM_SHIFT12,
-  A64_MAX_SHIFT,
-  A64_COND_MAX_BRANCH,
-  A64_COND_MAX_INVERTIBLE,
-  A64_HW_SHIFT_0,
-  A64_HW_SHIFT_16,
-  A64_HW_SHIFT_32,
-  A64_HW_SHIFT_48,
-  A64_OP_ADD_IMM,
-  A64_OP_ADD_REG,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADDS_REG,
-  A64_OP_ADRP,
-  A64_OP_AND_REG,
-  A64_OP_ASRV,
-  A64_OP_B,
-  A64_OP_BIC_REG,
-  A64_OP_CLZ_X,
-  A64_OP_CMP_IMM,
-  A64_OP_CMP_REG,
-  A64_OP_CSEL,
-  A64_OP_CSET,
-  A64_OP_EXTR,
-  A64_OP_FADD_D,
-  A64_OP_FMOV_XD,
-  A64_OP_LDP_D_POST,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_D_UOFF,
-  A64_OP_LDR_REG,
-  A64_OP_LDR_UOFF,
-  A64_OP_LDUR,
-  A64_OP_LSLV,
-  A64_OP_LSRV,
-  A64_OP_MADD,
-  A64_OP_MOVN,
-  A64_OP_MOVZ,
-  A64_OP_MUL,
-  A64_OP_NEG,
-  A64_OP_NOP,
-  A64_OP_PMULL_1D,
-  A64_OP_SDIV,
-  A64_OP_STP_D_PRE,
-  A64_OP_STP_PRE,
-  A64_OP_STR_D_UOFF,
-  A64_OP_STR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_STUR,
-  A64_OP_SUB_IMM,
-  A64_OP_SUB_REG,
-  A64_OP_SUBS_IMM,
-  A64_OP_SUBS_REG,
-  A64_OP_UDIV,
-  A64_REG_SP,
-  A64_REG_ZR,
-  A64_WORD_BYTES,
-};
+import consts.{A64_ENC, A64_COND, A64_OP, A64_REG, DEC_MEM};
 
 import encode_ext.{
   bf,
@@ -77,7 +20,7 @@ import encode_ext.{
   sbf,
 };
 
-import encode_clever.{A64_OP_CCMP_IMM, A64_OP_SMULH, enc_clever_fields};
+import encode_clever.{A64_CLEVER_OP, enc_clever_fields};
 
 import isa_tiers.{gi, push_u32};
 
@@ -122,15 +65,15 @@ mk_inst(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift:
 /// Encodes `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP` immediate (`A64_OP_ADD_IMM..=A64_OP_CMP_IMM`).
 local enc_alu_imm(inst: ArmInst) -> int {
   op = inst.op;
-  is_sub = if op == A64_OP_SUB_IMM || op == A64_OP_SUBS_IMM || op == A64_OP_CMP_IMM then 1 else 0;
-  set_f = if op >= A64_OP_ADDS_IMM && op <= A64_OP_CMP_IMM then 1 else 0;
-  rd = if op == A64_OP_CMP_IMM then A64_REG_ZR else inst.rd;
-  rd_ok = if op == A64_OP_CMP_IMM then inst.rd == A64_REG_ZR else if op == A64_OP_SUBS_IMM then ok_r30(
+  is_sub = if op == A64_OP[#sub_imm] || op == A64_OP[#subs_imm] || op == A64_OP[#cmp_imm] then 1 else 0;
+  set_f = if op >= A64_OP[#adds_imm] && op <= A64_OP[#cmp_imm] then 1 else 0;
+  rd = if op == A64_OP[#cmp_imm] then A64_REG[#zr] else inst.rd;
+  rd_ok = if op == A64_OP[#cmp_imm] then inst.rd == A64_REG[#zr] else if op == A64_OP[#subs_imm] then ok_r30(
     inst.rd,
   ) else ok_r(inst.rd);
-  sh_ok = inst.shift == 0 || inst.shift == A64_ADD_IMM_SHIFT12;
+  sh_ok = inst.shift == 0 || inst.shift == A64_ENC[#add_imm_shift12];
   if !rd_ok || !ok_r(inst.rn) || !in_unsigned(inst.imm, 12) || !sh_ok { -1 } else {
-    sh = inst.shift div A64_ADD_IMM_SHIFT12;
+    sh = inst.shift div A64_ENC[#add_imm_shift12];
     bitOr(
       bf(1, 31, 1),
       bitOr(
@@ -150,18 +93,18 @@ local enc_alu_imm(inst: ArmInst) -> int {
 /// Encodes shifted-register `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP`/`NEG` (`A64_OP_ADD_REG..=A64_OP_NEG`).
 local enc_alu_reg(inst: ArmInst) -> int {
   op = inst.op;
-  is_sub = if op == A64_OP_SUB_REG || op >= A64_OP_SUBS_REG && op <= A64_OP_NEG then 1 else 0;
-  set_f = if op >= A64_OP_ADDS_REG && op <= A64_OP_CMP_REG then 1 else 0;
-  rd = if op == A64_OP_CMP_REG then A64_REG_ZR else inst.rd;
-  rn = if op == A64_OP_NEG then A64_REG_ZR else inst.rn;
-  rd_ok = if op == A64_OP_CMP_REG then inst.rd == A64_REG_ZR else if op == A64_OP_SUBS_REG then ok_r30(
+  is_sub = if op == A64_OP[#sub_reg] || op >= A64_OP[#subs_reg] && op <= A64_OP[#neg] then 1 else 0;
+  set_f = if op >= A64_OP[#adds_reg] && op <= A64_OP[#cmp_reg] then 1 else 0;
+  rd = if op == A64_OP[#cmp_reg] then A64_REG[#zr] else inst.rd;
+  rn = if op == A64_OP[#neg] then A64_REG[#zr] else inst.rn;
+  rd_ok = if op == A64_OP[#cmp_reg] then inst.rd == A64_REG[#zr] else if op == A64_OP[#subs_reg] then ok_r30(
     inst.rd,
   ) else ok_r(inst.rd);
-  rn_ok = if op == A64_OP_NEG then inst.rn == A64_REG_ZR else if op == A64_OP_SUB_REG then ok_r30(
+  rn_ok = if op == A64_OP[#neg] then inst.rn == A64_REG[#zr] else if op == A64_OP[#sub_reg] then ok_r30(
     inst.rn,
   ) else ok_r(inst.rn);
-  sh_ok = if op == A64_OP_ADD_REG || op == A64_OP_SUB_REG then inst.shift >= 0
-    && inst.shift <= A64_MAX_SHIFT else inst.shift == 0;
+  sh_ok = if op == A64_OP[#add_reg] || op == A64_OP[#sub_reg] then inst.shift >= 0
+    && inst.shift <= A64_ENC[#max_shift] else inst.shift == 0;
   if !rd_ok || !rn_ok || !ok_r(inst.rm) || !sh_ok { -1 } else {
     bitOr(
       bf(1, 31, 1),
@@ -183,9 +126,10 @@ local enc_alu_reg(inst: ArmInst) -> int {
 /// (`A64_OP_MUL..=A64_OP_ASRV`).
 local enc_mul_div_logic(inst: ArmInst) -> int {
   op = inst.op;
-  if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) { -1 } else if op == A64_OP_MUL || op == A64_OP_MADD {
-    ra = if op == A64_OP_MUL then A64_REG_ZR else inst.ra;
-    ra_ok = if op == A64_OP_MUL then inst.ra == A64_REG_ZR else ok_r30(inst.ra);
+  if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) { -1 } else if op == A64_OP[#mul]
+    || op == A64_OP[#madd] {
+    ra = if op == A64_OP[#mul] then A64_REG[#zr] else inst.ra;
+    ra_ok = if op == A64_OP[#mul] then inst.ra == A64_REG[#zr] else ok_r30(inst.ra);
     if !ra_ok { -1 } else {
       bitOr(
         bf(1, 31, 1),
@@ -195,9 +139,9 @@ local enc_mul_div_logic(inst: ArmInst) -> int {
         ),
       )
     }
-  } else if op == A64_OP_SDIV || op == A64_OP_UDIV || op >= A64_OP_LSLV && op <= A64_OP_ASRV {
-    opc6 = if op == A64_OP_SDIV then 3 else if op == A64_OP_UDIV then 2 else if op
-      == A64_OP_LSLV then 8 else if op == A64_OP_LSRV then 9 else 10;
+  } else if op == A64_OP[#sdiv] || op == A64_OP[#udiv] || op >= A64_OP[#lslv] && op <= A64_OP[#asrv] {
+    opc6 = if op == A64_OP[#sdiv] then 3 else if op == A64_OP[#udiv] then 2 else if op
+      == A64_OP[#lslv] then 8 else if op == A64_OP[#lsrv] then 9 else 10;
     bitOr(
       bf(1, 31, 1),
       bitOr(
@@ -209,7 +153,7 @@ local enc_mul_div_logic(inst: ArmInst) -> int {
     bitOr(
       bf(1, 31, 1),
       bitOr(
-        bf(op - A64_OP_AND_REG, 29, 2),
+        bf(op - A64_OP[#and_reg], 29, 2),
         bitOr(bf(10, 24, 5), bitOr(bf(inst.rm, 16, 5), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)))),
       ),
     )
@@ -219,12 +163,12 @@ local enc_mul_div_logic(inst: ArmInst) -> int {
 /// Encodes `CSEL`, `CSET`, `MOVZ`, `MOVK`, `MOVN`, `ADR`, `ADRP` (`A64_OP_CSEL..=A64_OP_ADRP`).
 local enc_sel_mov_adr(inst: ArmInst) -> int {
   op = inst.op;
-  if op == A64_OP_CSEL {
+  if op == A64_OP[#csel] {
     if !ok_r(inst.rd)
       || !ok_r(inst.rn)
       || !ok_r(inst.rm)
       || inst.cond < 0
-      || inst.cond > A64_COND_MAX_BRANCH { -1 } else {
+      || inst.cond > A64_COND[#max_branch] { -1 } else {
       bitOr(
         bf(1, 31, 1),
         bitOr(
@@ -233,27 +177,27 @@ local enc_sel_mov_adr(inst: ArmInst) -> int {
         ),
       )
     }
-  } else if op == A64_OP_CSET {
-    if !ok_r(inst.rd) || inst.cond < 0 || inst.cond > A64_COND_MAX_INVERTIBLE { -1 } else {
+  } else if op == A64_OP[#cset] {
+    if !ok_r(inst.rd) || inst.cond < 0 || inst.cond > A64_COND[#max_invertible] { -1 } else {
       inv_c = bitXor(inst.cond, 1);
       bitOr(
         bf(1, 31, 1),
         bitOr(
           bf(212, 21, 8),
           bitOr(
-            bf(A64_REG_ZR, 16, 5),
-            bitOr(bf(inv_c, 12, 4), bitOr(bf(1, 10, 2), bitOr(bf(A64_REG_ZR, 5, 5), bf(inst.rd, 0, 5)))),
+            bf(A64_REG[#zr], 16, 5),
+            bitOr(bf(inv_c, 12, 4), bitOr(bf(1, 10, 2), bitOr(bf(A64_REG[#zr], 5, 5), bf(inst.rd, 0, 5)))),
           ),
         ),
       )
     }
-  } else if op >= A64_OP_MOVZ && op <= A64_OP_MOVN {
-    hw_ok = inst.shift == A64_HW_SHIFT_0
-      || inst.shift == A64_HW_SHIFT_16
-      || inst.shift == A64_HW_SHIFT_32
-      || inst.shift == A64_HW_SHIFT_48;
+  } else if op >= A64_OP[#movz] && op <= A64_OP[#movn] {
+    hw_ok = inst.shift == A64_ENC[#hw_shift_0]
+      || inst.shift == A64_ENC[#hw_shift_16]
+      || inst.shift == A64_ENC[#hw_shift_32]
+      || inst.shift == A64_ENC[#hw_shift_48];
     if !ok_r(inst.rd) || !in_unsigned(inst.imm, 16) || !hw_ok { -1 } else {
-      opc = if op == A64_OP_MOVN then 0 else if op == A64_OP_MOVZ then 2 else 3;
+      opc = if op == A64_OP[#movn] then 0 else if op == A64_OP[#movz] then 2 else 3;
       bitOr(
         bf(1, 31, 1),
         bitOr(
@@ -270,38 +214,32 @@ local enc_sel_mov_adr(inst: ArmInst) -> int {
     immlo = bitAnd(u, 3);
     immhi = bitAnd(shr(u, 2), 524287);
     bitOr(
-      bf(if op == A64_OP_ADRP then 1 else 0, 31, 1),
+      bf(if op == A64_OP[#adrp] then 1 else 0, 31, 1),
       bitOr(bf(immlo, 29, 2), bitOr(bf(16, 24, 5), bitOr(bf(immhi, 5, 19), bf(inst.rd, 0, 5)))),
     )
   }
 }
 
-local A64_PAIR_MODE_POST = 1;
-
-local A64_PAIR_MODE_OFFSET = 2;
-
-local A64_PAIR_MODE_PRE = 3;
-
 /// Encodes pair load/store (`STP`/`LDP`, GPR & FP).
 local enc_mem_pair(inst: ArmInst) -> int {
   op = inst.op;
-  is_fp = if op == A64_OP_STP_D_PRE || op == A64_OP_LDP_D_POST then 1 else 0;
+  is_fp = if op == A64_OP[#stp_d_pre] || op == A64_OP[#ldp_d_post] then 1 else 0;
   opc = if is_fp == 1 then 1 else 2;
-  is_ld = if op == A64_OP_LDP_POST || op == A64_OP_LDP_OFF || op == A64_OP_LDP_D_POST then 1 else 0;
-  mode = if op == A64_OP_STP_PRE || op == A64_OP_STP_D_PRE then A64_PAIR_MODE_PRE else if op
-    == A64_OP_LDP_POST
-    || op == A64_OP_LDP_D_POST then A64_PAIR_MODE_POST else A64_PAIR_MODE_OFFSET;
+  is_ld = if op == A64_OP[#ldp_post] || op == A64_OP[#ldp_off] || op == A64_OP[#ldp_d_post] then 1 else 0;
+  mode = if op == A64_OP[#stp_pre] || op == A64_OP[#stp_d_pre] then DEC_MEM[#pair_pre] else if op
+    == A64_OP[#ldp_post]
+    || op == A64_OP[#ldp_d_post] then DEC_MEM[#pair_post] else DEC_MEM[#pair_offset];
   bad_pair = is_ld == 1 && inst.rd == inst.ra
     || is_fp == 0
-      && (mode == A64_PAIR_MODE_POST || mode == A64_PAIR_MODE_PRE)
-      && inst.rn != A64_REG_SP
+      && (mode == DEC_MEM[#pair_post] || mode == DEC_MEM[#pair_pre])
+      && inst.rn != A64_REG[#sp]
       && (inst.rd == inst.rn || inst.ra == inst.rn);
   if !ok_r(inst.rd)
     || !ok_r(inst.ra)
     || !ok_r(inst.rn)
     || bad_pair
-    || inst.imm mod A64_WORD_BYTES != 0
-    || !in_signed(inst.imm div A64_WORD_BYTES, 7) { -1 } else {
+    || inst.imm mod A64_ENC[#word_bytes] != 0
+    || !in_signed(inst.imm div A64_ENC[#word_bytes], 7) { -1 } else {
     bitOr(
       bf(opc, 30, 2),
       bitOr(
@@ -313,7 +251,7 @@ local enc_mem_pair(inst: ArmInst) -> int {
             bitOr(
               bf(is_ld, 22, 1),
               bitOr(
-                sbf(inst.imm div A64_WORD_BYTES, 15, 7),
+                sbf(inst.imm div A64_ENC[#word_bytes], 15, 7),
                 bitOr(bf(inst.ra, 10, 5), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5))),
               ),
             ),
@@ -327,13 +265,16 @@ local enc_mem_pair(inst: ArmInst) -> int {
 /// Encodes GPR & FP load/store unsigned offset, reg-indexed, unscaled, and pair ops.
 local enc_mem(inst: ArmInst) -> int {
   op = inst.op;
-  if op == A64_OP_LDR_UOFF || op == A64_OP_STR_UOFF || op == A64_OP_LDR_D_UOFF || op == A64_OP_STR_D_UOFF {
-    is_ld = if op == A64_OP_LDR_UOFF || op == A64_OP_LDR_D_UOFF then 1 else 0;
-    is_fp = if op == A64_OP_LDR_D_UOFF || op == A64_OP_STR_D_UOFF then 1 else 0;
+  if op == A64_OP[#ldr_uoff]
+    || op == A64_OP[#str_uoff]
+    || op == A64_OP[#ldr_d_uoff]
+    || op == A64_OP[#str_d_uoff] {
+    is_ld = if op == A64_OP[#ldr_uoff] || op == A64_OP[#ldr_d_uoff] then 1 else 0;
+    is_fp = if op == A64_OP[#ldr_d_uoff] || op == A64_OP[#str_d_uoff] then 1 else 0;
     if !ok_r(inst.rd)
       || !ok_r(inst.rn)
-      || inst.imm mod A64_WORD_BYTES != 0
-      || !in_unsigned(inst.imm div A64_WORD_BYTES, 12) { -1 } else {
+      || inst.imm mod A64_ENC[#word_bytes] != 0
+      || !in_unsigned(inst.imm div A64_ENC[#word_bytes], 12) { -1 } else {
       bitOr(
         bf(3, 30, 2),
         bitOr(
@@ -344,16 +285,19 @@ local enc_mem(inst: ArmInst) -> int {
               bf(1, 24, 2),
               bitOr(
                 bf(is_ld, 22, 2),
-                bitOr(bf(inst.imm div A64_WORD_BYTES, 10, 12), bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5))),
+                bitOr(
+                  bf(inst.imm div A64_ENC[#word_bytes], 10, 12),
+                  bitOr(bf(inst.rn, 5, 5), bf(inst.rd, 0, 5)),
+                ),
               ),
             ),
           ),
         ),
       )
     }
-  } else if op == A64_OP_LDR_REG || op == A64_OP_STR_REG {
+  } else if op == A64_OP[#ldr_reg] || op == A64_OP[#str_reg] {
     if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) { -1 } else {
-      is_ld = if op == A64_OP_LDR_REG then 1 else 0;
+      is_ld = if op == A64_OP[#ldr_reg] then 1 else 0;
       bitOr(
         bf(3, 30, 2),
         bitOr(
@@ -374,9 +318,9 @@ local enc_mem(inst: ArmInst) -> int {
         ),
       )
     }
-  } else if op == A64_OP_LDUR || op == A64_OP_STUR {
+  } else if op == A64_OP[#ldur] || op == A64_OP[#stur] {
     if !ok_r(inst.rd) || !ok_r(inst.rn) || !in_signed(inst.imm, 9) { -1 } else {
-      is_ld = if op == A64_OP_LDUR then 1 else 0;
+      is_ld = if op == A64_OP[#ldur] then 1 else 0;
       bitOr(
         bf(3, 30, 2),
         bitOr(
@@ -398,25 +342,32 @@ local enc_mem(inst: ArmInst) -> int {
 ///
 /// ## Returns
 /// Exact 32-bit unsigned word in `0..=4294967295`, or `-1` on invalid operands.
-encode_inst(inst: ArmInst) -> int = if inst.op >= A64_OP_ADD_IMM
-  && inst.op <= A64_OP_CMP_IMM then enc_alu_imm(inst) else if inst.op >= A64_OP_ADD_REG
-  && inst.op <= A64_OP_NEG then enc_alu_reg(inst) else if inst.op >= A64_OP_MUL
-  && inst.op <= A64_OP_ASRV then enc_mul_div_logic(inst) else if inst.op >= A64_OP_CSEL
-  && inst.op <= A64_OP_ADRP then enc_sel_mov_adr(inst) else if inst.op >= A64_OP_LDR_UOFF
-  && inst.op <= A64_OP_LDP_OFF
-  || inst.op >= A64_OP_LDR_D_UOFF && inst.op <= A64_OP_LDP_D_POST then enc_mem(inst) else if inst.op
-  >= A64_OP_FADD_D
-  && inst.op <= A64_OP_FMOV_XD then enc_fp_fields(inst.op, inst.rd, inst.rn, inst.rm, inst.ra) else if inst.op
-  >= A64_OP_CLZ_X
-  && inst.op <= A64_OP_PMULL_1D then enc_intrin_fields(inst.op, inst.rd, inst.rn, inst.rm) else if inst.op
-  >= A64_OP_B
-  && inst.op <= A64_OP_NOP then enc_ctrl_fields(
+encode_inst(inst: ArmInst) -> int = if inst.op >= A64_OP[#add_imm]
+  && inst.op <= A64_OP[#cmp_imm] then enc_alu_imm(inst) else if inst.op >= A64_OP[#add_reg]
+  && inst.op <= A64_OP[#neg] then enc_alu_reg(inst) else if inst.op >= A64_OP[#mul]
+  && inst.op <= A64_OP[#asrv] then enc_mul_div_logic(inst) else if inst.op >= A64_OP[#csel]
+  && inst.op <= A64_OP[#adrp] then enc_sel_mov_adr(inst) else if inst.op >= A64_OP[#ldr_uoff]
+  && inst.op <= A64_OP[#ldp_off]
+  || inst.op >= A64_OP[#ldr_d_uoff] && inst.op <= A64_OP[#ldp_d_post] then enc_mem(inst) else if inst.op
+  >= A64_OP[#fadd_d]
+  && inst.op <= A64_OP[#fmov_xd] then enc_fp_fields(
+  inst.op,
+  inst.rd,
+  inst.rn,
+  inst.rm,
+  inst.ra,
+) else if inst.op >= A64_OP[#clz_x] && inst.op <= A64_OP[#pmull_1d] then enc_intrin_fields(
+  inst.op,
+  inst.rd,
+  inst.rn,
+  inst.rm,
+) else if inst.op >= A64_OP[#b] && inst.op <= A64_OP[#nop] then enc_ctrl_fields(
   inst.op,
   inst.rd,
   inst.rn,
   inst.imm,
   inst.cond,
-) else if inst.op >= A64_OP_BIC_REG && inst.op <= A64_OP_EXTR then enc_superopt_fields(
+) else if inst.op >= A64_OP[#bic_reg] && inst.op <= A64_OP[#extr] then enc_superopt_fields(
   inst.op,
   inst.rd,
   inst.rn,
@@ -424,7 +375,7 @@ encode_inst(inst: ArmInst) -> int = if inst.op >= A64_OP_ADD_IMM
   inst.imm,
   inst.cond,
   inst.shift,
-) else if inst.op >= A64_OP_CCMP_IMM && inst.op <= A64_OP_SMULH then enc_clever_fields(
+) else if inst.op >= A64_CLEVER_OP[#ccmp_imm] && inst.op <= A64_CLEVER_OP[#smulh] then enc_clever_fields(
   inst.op,
   inst.rd,
   inst.rn,

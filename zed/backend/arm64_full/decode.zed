@@ -4,105 +4,15 @@
 //! `ArmInst` and rejects any reserved, unmodeled, or bit-flipped instruction word with `op = -1`
 //! (`op_invalid()`), proving `decode_word(encode_inst(inst)) == inst`.
 
-import consts.{
-  A64_ADD_IMM_SHIFT12,
-  A64_COND_MAX_BRANCH,
-  A64_COND_MAX_INVERTIBLE,
-  A64_DIT_DISABLE,
-  A64_DIT_ENABLE,
-  A64_HW_SHIFT_16,
-  A64_INSN_BYTES,
-  A64_OP_ADDV_8B,
-  A64_OP_ADD_IMM,
-  A64_OP_ADD_REG,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADDS_REG,
-  A64_OP_ADR,
-  A64_OP_ADRP,
-  A64_OP_AND_REG,
-  A64_OP_ASRV,
-  A64_OP_B,
-  A64_OP_BIC_REG,
-  A64_OP_BL,
-  A64_OP_BR,
-  A64_OP_BRK,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CBZ,
-  A64_OP_CLZ_X,
-  A64_OP_CMP_IMM,
-  A64_OP_CMP_REG,
-  A64_OP_CNT_8B,
-  A64_OP_CSEL,
-  A64_OP_CSET,
-  A64_OP_CSINC,
-  A64_OP_CSNEG,
-  A64_OP_EXTR,
-  A64_OP_FABS_D,
-  A64_OP_FADD_D,
-  A64_OP_FCMP_D,
-  A64_OP_FCVTZS_XD,
-  A64_OP_FDIV_D,
-  A64_OP_FMADD_D,
-  A64_OP_FMOV_DD,
-  A64_OP_FMOV_DX,
-  A64_OP_FMOV_XD,
-  A64_OP_FMUL_D,
-  A64_OP_FNEG_D,
-  A64_OP_FSQRT_D,
-  A64_OP_FSUB_D,
-  A64_OP_LDP_D_POST,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_D_UOFF,
-  A64_OP_LDR_REG,
-  A64_OP_LDR_UOFF,
-  A64_OP_LDUR,
-  A64_OP_LSLV,
-  A64_OP_LSRV,
-  A64_OP_MADD,
-  A64_OP_MOVK,
-  A64_OP_MOVN,
-  A64_OP_MOVZ,
-  A64_OP_MSR_DIT,
-  A64_OP_MUL,
-  A64_OP_NEG,
-  A64_OP_NOP,
-  A64_OP_PMULL_1D,
-  A64_OP_RBIT_X,
-  A64_OP_REV_X,
-  A64_OP_SBFX,
-  A64_OP_SCVTF_DX,
-  A64_OP_SDIV,
-  A64_OP_SDOT_4S,
-  A64_OP_STP_D_PRE,
-  A64_OP_STP_OFF,
-  A64_OP_STP_PRE,
-  A64_OP_STR_D_UOFF,
-  A64_OP_STR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_STUR,
-  A64_OP_SUB_IMM,
-  A64_OP_SUB_REG,
-  A64_OP_SUBS_IMM,
-  A64_OP_SUBS_REG,
-  A64_OP_TBL_16B,
-  A64_OP_UBFX,
-  A64_OP_UDIV,
-  A64_OP_UMOV_W_B,
-  A64_REG_LR,
-  A64_REG_SP,
-  A64_REG_ZR,
-  A64_WORD_BYTES,
-};
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG, DEC_CTRL, DEC_FP, DEC_IMM, DEC_MEM, DEC_NEON, DEC_REG};
 
 import encode.{ArmInst, encode_inst, mk_inst};
 
-import encode_clever.{A64_OP_SMULH, dec_clever_ccmp, dec_clever_log_imm};
+import encode_clever.{A64_CLEVER_OP, dec_clever_ccmp, dec_clever_log_imm};
 
 import isa_tiers.{op_invalid, read_u32_le};
 
-// --- 1. Unsigned & Signed Bitfield Extraction Primitives ---
+// --- 1. Architectural Bitfield Decode Tables & Primitives ---
 
 /// Extracts an unsigned [width]-bit field from [w] starting at bit [shift].
 local ubits(w: int, shift: int[0..=31], width: int[1..=31]) -> int = bitAnd(shr(w, shift), shl(1, width) - 1);
@@ -126,61 +36,64 @@ invalid_inst() -> ArmInst = mk_inst(op_invalid(), 0, 0, 0, 0, 0, 0, 0);
 local dec_dp_imm(w: int) -> ArmInst {
   op0 = ubits(w, 23, 3);
   if op0 == 0 || op0 == 1 {
-    // `ADR` (`bit31=0`) / `ADRP` (`bit31=1`): bits `[28:24] == 10000`
-    if ubits(w, 24, 5) != 16 { invalid_inst() } else {
+    if ubits(w, 24, 5) != DEC_IMM[#adr_fixed] { invalid_inst() } else {
       is_page = ubits(w, 31, 1);
       immlo = ubits(w, 29, 2);
       immhi = ubits(w, 5, 19);
       u = bitOr(shl(immhi, 2), immlo);
       half = shl(1, 20);
       imm = if u >= half then u - shl(1, 21) else u;
-      mk_inst(if is_page == 1 then A64_OP_ADRP else A64_OP_ADR, ubits(w, 0, 5), 0, 0, 0, imm, 0, 0)
+      mk_inst(if is_page == 1 then A64_OP[#adrp] else A64_OP[#adr], ubits(w, 0, 5), 0, 0, 0, imm, 0, 0)
     }
   } else if op0 == 2 {
-    // `ADD/SUB/ADDS/SUBS/CMP` immediate: `sf=1`, bits `[28:23] == 100010`
-    if ubits(w, 31, 1) != 1 || ubits(w, 23, 6) != 34 { invalid_inst() } else {
+    if ubits(w, 31, 1) != 1 || ubits(w, 23, 6) != DEC_IMM[#addsub_fixed] { invalid_inst() } else {
       is_sub = ubits(w, 30, 1);
       set_f = ubits(w, 29, 1);
       sh = ubits(w, 22, 1);
       imm12 = ubits(w, 10, 12);
       rn = ubits(w, 5, 5);
       rd = ubits(w, 0, 5);
-      op = if is_sub == 0 && set_f == 0 then A64_OP_ADD_IMM else if is_sub == 1
-        && set_f == 0 then A64_OP_SUB_IMM else if is_sub == 0 && set_f == 1 then A64_OP_ADDS_IMM else if rd
-        == A64_REG_ZR then A64_OP_CMP_IMM else A64_OP_SUBS_IMM;
-      mk_inst(op, rd, rn, 0, 0, imm12, 0, sh * A64_ADD_IMM_SHIFT12)
+      op = if is_sub == 0 && set_f == 0 then A64_OP[#add_imm] else if is_sub == 1
+        && set_f == 0 then A64_OP[#sub_imm] else if is_sub == 0
+        && set_f == 1 then A64_OP[#adds_imm] else if rd
+        == A64_REG[#zr] then A64_OP[#cmp_imm] else A64_OP[#subs_imm];
+      mk_inst(op, rd, rn, 0, 0, imm12, 0, sh * A64_ENC[#add_imm_shift12])
     }
-  } else if op0 == 4 {
+  } else if op0 == DEC_IMM[#op0_log_imm] {
     (op, rd, rn, enc13) = dec_clever_log_imm(w);
     if op < 0 then invalid_inst() else mk_inst(op, rd, rn, 0, 0, enc13, 0, 0)
-  } else if op0 == 5 {
-    // `MOVN=0`, `MOVZ=2`, `MOVK=3`: `sf=1`, bits `[28:23] == 100101`
+  } else if op0 == DEC_IMM[#op0_mov_wide] {
     opc = ubits(w, 29, 2);
-    if ubits(w, 31, 1) != 1 || ubits(w, 23, 6) != 37 || opc == 1 { invalid_inst() } else {
-      op = if opc == 0 then A64_OP_MOVN else if opc == 2 then A64_OP_MOVZ else A64_OP_MOVK;
-      mk_inst(op, ubits(w, 0, 5), 0, 0, 0, ubits(w, 5, 16), 0, ubits(w, 21, 2) * A64_HW_SHIFT_16)
+    if ubits(w, 31, 1) != 1 || ubits(w, 23, 6) != DEC_IMM[#mov_wide_fixed] || opc == 1 {
+      invalid_inst()
+    } else {
+      op = if opc == 0 then A64_OP[#movn] else if opc == 2 then A64_OP[#movz] else A64_OP[#movk];
+      mk_inst(op, ubits(w, 0, 5), 0, 0, 0, ubits(w, 5, 16), 0, ubits(w, 21, 2) * A64_ENC[#hw_shift_16])
     }
-  } else if op0 == 6 && ubits(w, 31, 1) == 1 && ubits(w, 23, 6) == 38 && ubits(w, 22, 1) == 1 {
+  } else if op0 == DEC_IMM[#op0_bitfield]
+    && ubits(w, 31, 1) == 1
+    && ubits(w, 23, 6) == DEC_IMM[#bitfield_fixed]
+    && ubits(w, 22, 1) == 1 {
     opc = ubits(w, 29, 2);
     immr = ubits(w, 16, 6);
     imms = ubits(w, 10, 6);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
-    if (opc == 0 || opc == 2) && imms >= immr && rn <= A64_REG_LR && rd <= A64_REG_LR {
-      mk_inst(if opc == 2 then A64_OP_UBFX else A64_OP_SBFX, rd, rn, 0, 0, immr, 0, imms - immr + 1)
+    if (opc == 0 || opc == 2) && imms >= immr && rn <= A64_REG[#lr] && rd <= A64_REG[#lr] {
+      mk_inst(if opc == 2 then A64_OP[#ubfx] else A64_OP[#sbfx], rd, rn, 0, 0, immr, 0, imms - immr + 1)
     } else { invalid_inst() }
-  } else if op0 == 7
+  } else if op0 == DEC_IMM[#op0_extract]
     && ubits(w, 31, 1) == 1
     && ubits(w, 29, 2) == 0
-    && ubits(w, 23, 6) == 39
+    && ubits(w, 23, 6) == DEC_IMM[#extract_fixed]
     && ubits(w, 22, 1) == 1
     && ubits(w, 21, 1) == 0 {
     rm = ubits(w, 16, 5);
     imms = ubits(w, 10, 6);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
-    if rd <= A64_REG_LR && rn <= A64_REG_LR && rm <= A64_REG_LR {
-      mk_inst(A64_OP_EXTR, rd, rn, rm, 0, 0, 0, imms)
+    if rd <= A64_REG[#lr] && rn <= A64_REG[#lr] && rm <= A64_REG[#lr] {
+      mk_inst(A64_OP[#extr], rd, rn, rm, 0, 0, 0, imms)
     } else { invalid_inst() }
   } else { invalid_inst() }
 }
@@ -188,22 +101,23 @@ local dec_dp_imm(w: int) -> ArmInst {
 /// Decodes 64-bit register ALU, logical, `MUL`/`MADD`, `SDIV`/`UDIV`, shifts, `CSEL`/`CSET`,
 /// `CLZ`/`RBIT`/`REV`.
 local dec_dp_reg(w: int) -> ArmInst {
-  if ubits(w, 31, 1) != 1 { invalid_inst() } else if ubits(w, 24, 5) == 11 && ubits(w, 21, 3) == 0 {
+  if ubits(w, 31, 1) != 1 { invalid_inst() } else if ubits(w, 24, 5) == DEC_REG[#addsub_tag]
+    && ubits(w, 21, 3) == 0 {
     is_sub = ubits(w, 30, 1);
     set_f = ubits(w, 29, 1);
     rm = ubits(w, 16, 5);
     sh = ubits(w, 10, 6);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
-    op = if is_sub == 0 && set_f == 0 then A64_OP_ADD_REG else if is_sub == 1
+    op = if is_sub == 0 && set_f == 0 then A64_OP[#add_reg] else if is_sub == 1
       && set_f == 0
-      && rn == A64_REG_ZR then A64_OP_NEG else if is_sub == 1 && set_f == 0 then A64_OP_SUB_REG else if is_sub
-      == 0
-      && set_f == 1 then A64_OP_ADDS_REG else if rd == A64_REG_ZR then A64_OP_CMP_REG else A64_OP_SUBS_REG;
-    if sh != 0 && op != A64_OP_ADD_REG && op != A64_OP_SUB_REG { invalid_inst() } else {
+      && rn == A64_REG[#zr] then A64_OP[#neg] else if is_sub == 1
+      && set_f == 0 then A64_OP[#sub_reg] else if is_sub == 0 && set_f == 1 then A64_OP[#adds_reg] else if rd
+      == A64_REG[#zr] then A64_OP[#cmp_reg] else A64_OP[#subs_reg];
+    if sh != 0 && op != A64_OP[#add_reg] && op != A64_OP[#sub_reg] { invalid_inst() } else {
       mk_inst(op, rd, rn, rm, 0, 0, 0, sh)
     }
-  } else if ubits(w, 24, 5) == 10 && ubits(w, 22, 2) == 0 {
+  } else if ubits(w, 24, 5) == DEC_REG[#logic_tag] && ubits(w, 22, 2) == 0 {
     opc = ubits(w, 29, 2);
     n_inv = ubits(w, 21, 1);
     sh = ubits(w, 10, 6);
@@ -211,86 +125,79 @@ local dec_dp_reg(w: int) -> ArmInst {
     rn = ubits(w, 5, 5);
     rm = ubits(w, 16, 5);
     if opc > 2 { invalid_inst() } else if n_inv == 0 && sh == 0 {
-      mk_inst(A64_OP_AND_REG + opc, rd, rn, rm, 0, 0, 0, 0)
-    } else if n_inv == 1 && rd <= A64_REG_LR && rn <= A64_REG_LR && rm <= A64_REG_LR {
-      mk_inst(A64_OP_BIC_REG + opc, rd, rn, rm, 0, 0, 0, sh)
+      mk_inst(A64_OP[#and_reg] + opc, rd, rn, rm, 0, 0, 0, 0)
+    } else if n_inv == 1 && rd <= A64_REG[#lr] && rn <= A64_REG[#lr] && rm <= A64_REG[#lr] {
+      mk_inst(A64_OP[#bic_reg] + opc, rd, rn, rm, 0, 0, 0, sh)
     } else { invalid_inst() }
-  } else if ubits(w, 21, 10) == 216 && ubits(w, 15, 1) == 0 {
-    // `MUL`/`MADD`: bits `[30:21] == 00_11011_000 == 216`, `o0=0`
+  } else if ubits(w, 21, 10) == DEC_REG[#madd_tag] && ubits(w, 15, 1) == 0 {
     ra = ubits(w, 10, 5);
-    op = if ra == A64_REG_ZR then A64_OP_MUL else A64_OP_MADD;
+    op = if ra == A64_REG[#zr] then A64_OP[#mul] else A64_OP[#madd];
     mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), ra, 0, 0, 0)
-  } else if ubits(w, 21, 10) == 218 && ubits(w, 15, 1) == 0 && ubits(w, 10, 5) == A64_REG_ZR {
-    mk_inst(A64_OP_SMULH, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
-  } else if ubits(w, 21, 10) == 214 {
-    // Data-processing 2-source (`SDIV`/`UDIV`/`LSLV`/`LSRV`/`ASRV`)
+  } else if ubits(w, 21, 10) == DEC_REG[#smulh_tag]
+    && ubits(w, 15, 1) == 0
+    && ubits(w, 10, 5) == A64_REG[#zr] {
+    mk_inst(A64_CLEVER_OP[#smulh], ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+  } else if ubits(w, 21, 10) == DEC_REG[#dp2_tag] {
     opc6 = ubits(w, 10, 6);
-    op = if opc6 == 3 then A64_OP_SDIV else if opc6 == 2 then A64_OP_UDIV else if opc6
-      == 8 then A64_OP_LSLV else if opc6 == 9 then A64_OP_LSRV else if opc6
-      == 10 then A64_OP_ASRV else op_invalid();
+    op = if opc6 == DEC_REG[#dp2_sdiv] then A64_OP[#sdiv] else if opc6
+      == DEC_REG[#dp2_udiv] then A64_OP[#udiv] else if opc6
+      == DEC_REG[#dp2_lslv] then A64_OP[#lslv] else if opc6
+      == DEC_REG[#dp2_lsrv] then A64_OP[#lsrv] else if opc6
+      == DEC_REG[#dp2_asrv] then A64_OP[#asrv] else op_invalid();
     if op < 0 { invalid_inst() } else {
       mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
     }
-  } else if ubits(w, 21, 10) == 726 && ubits(w, 16, 5) == 0 {
-    // Data-processing 1-source (`CLZ`/`RBIT`/`REV`): `1_1_0_11010110_00000` -> `[30:21] == 726`
+  } else if ubits(w, 21, 10) == DEC_REG[#dp1_tag] && ubits(w, 16, 5) == 0 {
     opc6 = ubits(w, 10, 6);
-    op = if opc6 == 4 then A64_OP_CLZ_X else if opc6 == 0 then A64_OP_RBIT_X else if opc6
-      == 3 then A64_OP_REV_X else op_invalid();
+    op = if opc6 == DEC_REG[#dp1_clz] then A64_OP[#clz_x] else if opc6
+      == DEC_REG[#dp1_rbit] then A64_OP[#rbit_x] else if opc6
+      == DEC_REG[#dp1_rev] then A64_OP[#rev_x] else op_invalid();
     if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
-  } else if ubits(w, 21, 8) == 210 && ubits(w, 29, 1) == 1 {
+  } else if ubits(w, 21, 8) == DEC_REG[#ccmp_tag] && ubits(w, 29, 1) == 1 {
     (op, rn, rm, ra, imm, cond) = dec_clever_ccmp(w);
     if op < 0 then invalid_inst() else mk_inst(op, 0, rn, rm, ra, imm, cond, 0)
-  } else if ubits(w, 21, 9) == 212 && ubits(w, 29, 1) == 0 {
-    // Conditional select (`CSEL` / `CSET` / `CSNEG` / `CSINC`)
+  } else if ubits(w, 21, 9) == DEC_REG[#csel_tag] && ubits(w, 29, 1) == 0 {
     op_b = ubits(w, 30, 1);
     o2 = ubits(w, 10, 2);
     cond = ubits(w, 12, 4);
     rm = ubits(w, 16, 5);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
-    if op_b == 0 && o2 == 0 && cond <= A64_COND_MAX_BRANCH {
-      mk_inst(A64_OP_CSEL, rd, rn, rm, 0, 0, cond, 0)
+    if op_b == 0 && o2 == 0 && cond <= A64_COND[#max_branch] {
+      mk_inst(A64_OP[#csel], rd, rn, rm, 0, 0, cond, 0)
     } else if op_b == 0
       && o2 == 1
-      && rn == A64_REG_ZR
-      && rm == A64_REG_ZR
-      && cond <= A64_COND_MAX_INVERTIBLE {
-      mk_inst(A64_OP_CSET, rd, 0, 0, 0, 0, bitXor(cond, 1), 0)
+      && rn == A64_REG[#zr]
+      && rm == A64_REG[#zr]
+      && cond <= A64_COND[#max_invertible] {
+      mk_inst(A64_OP[#cset], rd, 0, 0, 0, 0, bitXor(cond, 1), 0)
     } else if o2 == 1
-      && rd <= A64_REG_LR
-      && rn <= A64_REG_LR
-      && rm <= A64_REG_LR
-      && cond <= A64_COND_MAX_BRANCH {
-      mk_inst(if op_b == 1 then A64_OP_CSNEG else A64_OP_CSINC, rd, rn, rm, 0, 0, cond, 0)
+      && rd <= A64_REG[#lr]
+      && rn <= A64_REG[#lr]
+      && rm <= A64_REG[#lr]
+      && cond <= A64_COND[#max_branch] {
+      mk_inst(if op_b == 1 then A64_OP[#csneg] else A64_OP[#csinc], rd, rn, rm, 0, 0, cond, 0)
     } else { invalid_inst() }
   } else { invalid_inst() }
 }
 
-local A64_MEM_MODE_REG_OR_LIT = 0;
-
-local A64_MEM_MODE_UOFF = 1;
-
-local A64_PAIR_MODE_POST = 1;
-
-local A64_PAIR_MODE_OFFSET = 2;
-
-local A64_PAIR_MODE_PRE = 3;
-
 /// Decodes GPR & FP load/store unsigned offset, register-indexed, unscaled, and pair ops.
 local dec_mem(w: int) -> ArmInst {
   top5 = ubits(w, 27, 5);
-  if top5 == 31 {
+  if top5 == DEC_MEM[#single_top5] {
     is_fp = ubits(w, 26, 1);
     mode = ubits(w, 24, 2);
     opc = ubits(w, 22, 2);
-    if opc > 1 { invalid_inst() } else if mode == A64_MEM_MODE_UOFF {
-      op = if is_fp == 1 && opc == 1 then A64_OP_LDR_D_UOFF else if is_fp
-        == 1 then A64_OP_STR_D_UOFF else if opc == 1 then A64_OP_LDR_UOFF else A64_OP_STR_UOFF;
-      mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, ubits(w, 10, 12) * A64_WORD_BYTES, 0, 0)
-    } else if mode == A64_MEM_MODE_REG_OR_LIT && is_fp == 0 && ubits(w, 21, 1) == 1 && ubits(w, 10, 6) == 30 {
-      // `LDR/STR Xt, [Xn, Xm, LSL #3]`: `opt=011, S=1, 10` -> `[15:10] == 011110 == 30`
+    if opc > 1 { invalid_inst() } else if mode == DEC_MEM[#mode_uoff] {
+      op = if is_fp == 1 && opc == 1 then A64_OP[#ldr_d_uoff] else if is_fp
+        == 1 then A64_OP[#str_d_uoff] else if opc == 1 then A64_OP[#ldr_uoff] else A64_OP[#str_uoff];
+      mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, ubits(w, 10, 12) * A64_ENC[#word_bytes], 0, 0)
+    } else if mode == DEC_MEM[#mode_reg_or_lit]
+      && is_fp == 0
+      && ubits(w, 21, 1) == 1
+      && ubits(w, 10, 6) == DEC_MEM[#reg_lsl3_opt] {
       mk_inst(
-        if opc == 1 then A64_OP_LDR_REG else A64_OP_STR_REG,
+        if opc == 1 then A64_OP[#ldr_reg] else A64_OP[#str_reg],
         ubits(w, 0, 5),
         ubits(w, 5, 5),
         ubits(w, 16, 5),
@@ -299,9 +206,12 @@ local dec_mem(w: int) -> ArmInst {
         0,
         0,
       )
-    } else if mode == A64_MEM_MODE_REG_OR_LIT && is_fp == 0 && ubits(w, 21, 1) == 0 && ubits(w, 10, 2) == 0 {
+    } else if mode == DEC_MEM[#mode_reg_or_lit]
+      && is_fp == 0
+      && ubits(w, 21, 1) == 0
+      && ubits(w, 10, 2) == 0 {
       mk_inst(
-        if opc == 1 then A64_OP_LDUR else A64_OP_STUR,
+        if opc == 1 then A64_OP[#ldur] else A64_OP[#stur],
         ubits(w, 0, 5),
         ubits(w, 5, 5),
         0,
@@ -311,38 +221,38 @@ local dec_mem(w: int) -> ArmInst {
         0,
       )
     } else { invalid_inst() }
-  } else if ubits(w, 27, 3) == 5 {
+  } else if ubits(w, 27, 3) == DEC_MEM[#pair_top3] {
     opc = ubits(w, 30, 2);
     is_fp = ubits(w, 26, 1);
     mode = ubits(w, 23, 3);
     is_ld = ubits(w, 22, 1);
-    imm = sbits(w, 15, 7) * A64_WORD_BYTES;
+    imm = sbits(w, 15, 7) * A64_ENC[#word_bytes];
     ra = ubits(w, 10, 5);
     rn = ubits(w, 5, 5);
     rd = ubits(w, 0, 5);
     op = if is_fp == 0
       && opc == 2
-      && mode == A64_PAIR_MODE_PRE
-      && is_ld == 0 then A64_OP_STP_PRE else if is_fp == 0
+      && mode == DEC_MEM[#pair_pre]
+      && is_ld == 0 then A64_OP[#stp_pre] else if is_fp == 0
       && opc == 2
-      && mode == A64_PAIR_MODE_POST
-      && is_ld == 1 then A64_OP_LDP_POST else if is_fp == 0
+      && mode == DEC_MEM[#pair_post]
+      && is_ld == 1 then A64_OP[#ldp_post] else if is_fp == 0
       && opc == 2
-      && mode == A64_PAIR_MODE_OFFSET
-      && is_ld == 0 then A64_OP_STP_OFF else if is_fp == 0
+      && mode == DEC_MEM[#pair_offset]
+      && is_ld == 0 then A64_OP[#stp_off] else if is_fp == 0
       && opc == 2
-      && mode == A64_PAIR_MODE_OFFSET
-      && is_ld == 1 then A64_OP_LDP_OFF else if is_fp == 1
+      && mode == DEC_MEM[#pair_offset]
+      && is_ld == 1 then A64_OP[#ldp_off] else if is_fp == 1
       && opc == 1
-      && mode == A64_PAIR_MODE_PRE
-      && is_ld == 0 then A64_OP_STP_D_PRE else if is_fp == 1
+      && mode == DEC_MEM[#pair_pre]
+      && is_ld == 0 then A64_OP[#stp_d_pre] else if is_fp == 1
       && opc == 1
-      && mode == A64_PAIR_MODE_POST
-      && is_ld == 1 then A64_OP_LDP_D_POST else op_invalid();
+      && mode == DEC_MEM[#pair_post]
+      && is_ld == 1 then A64_OP[#ldp_d_post] else op_invalid();
     bad_pair = is_ld == 1 && rd == ra
       || is_fp == 0
-        && (mode == A64_PAIR_MODE_POST || mode == A64_PAIR_MODE_PRE)
-        && rn != A64_REG_SP
+        && (mode == DEC_MEM[#pair_post] || mode == DEC_MEM[#pair_pre])
+        && rn != A64_REG[#sp]
         && (rd == rn || ra == rn);
     if op < 0 || bad_pair { invalid_inst() } else { mk_inst(op, rd, rn, 0, ra, imm, 0, 0) }
   } else { invalid_inst() }
@@ -350,33 +260,38 @@ local dec_mem(w: int) -> ArmInst {
 
 /// Decodes scalar `f64` FP operations and NEON/Crypto intrinsics.
 local dec_fp_neon(w: int) -> ArmInst {
-  if ubits(w, 21, 11) == 243 && ubits(w, 10, 2) == 2 {
-    // Scalar `f64` 2-source (`000_11110_01_1 == 243`)
+  if ubits(w, 21, 11) == DEC_FP[#dp_tag] && ubits(w, 10, 2) == 2 {
     fop = ubits(w, 12, 4);
-    op = if fop == 2 then A64_OP_FADD_D else if fop == 3 then A64_OP_FSUB_D else if fop
-      == 0 then A64_OP_FMUL_D else if fop == 1 then A64_OP_FDIV_D else op_invalid();
+    op = if fop == DEC_FP[#fop_fadd] then A64_OP[#fadd_d] else if fop
+      == DEC_FP[#fop_fsub] then A64_OP[#fsub_d] else if fop
+      == DEC_FP[#fop_fmul] then A64_OP[#fmul_d] else if fop
+      == DEC_FP[#fop_fdiv] then A64_OP[#fdiv_d] else op_invalid();
     if op < 0 { invalid_inst() } else {
       mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
     }
-  } else if ubits(w, 21, 11) == 243 && ubits(w, 10, 5) == 16 && ubits(w, 19, 2) == 0 {
-    // Scalar `f64` 1-source (`FSQRT=3, FABS=1, FNEG=2, FMOV_DD=0`)
+  } else if ubits(w, 21, 11) == DEC_FP[#dp_tag]
+    && ubits(w, 10, 5) == DEC_FP[#unary_fixed]
+    && ubits(w, 19, 2) == 0 {
     uop = ubits(w, 15, 4);
-    op = if uop == 3 then A64_OP_FSQRT_D else if uop == 1 then A64_OP_FABS_D else if uop
-      == 2 then A64_OP_FNEG_D else if uop == 0 then A64_OP_FMOV_DD else op_invalid();
+    op = if uop == DEC_FP[#uop_fsqrt] then A64_OP[#fsqrt_d] else if uop
+      == DEC_FP[#uop_fabs] then A64_OP[#fabs_d] else if uop
+      == DEC_FP[#uop_fneg] then A64_OP[#fneg_d] else if uop
+      == DEC_FP[#uop_fmov] then A64_OP[#fmov_dd] else op_invalid();
     if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
-  } else if ubits(w, 21, 11) == 250 && ubits(w, 15, 1) == 0 {
-    // `FMADD Dd, Dn, Dm, Da` (`000_11111_01_0 == 250`)
-    mk_inst(A64_OP_FMADD_D, ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), ubits(w, 10, 5), 0, 0, 0)
-  } else if ubits(w, 21, 11) == 243 && ubits(w, 10, 6) == 8 && ubits(w, 0, 5) == 0 {
-    // `FCMP Dn, Dm`
-    mk_inst(A64_OP_FCMP_D, 0, ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
-  } else if ubits(w, 21, 11) == 1267 && ubits(w, 10, 6) == 0 {
-    // `X<->D` conversion/move (`1_00_11110_01_1 == 1267`)
+  } else if ubits(w, 21, 11) == DEC_FP[#fmadd_tag] && ubits(w, 15, 1) == 0 {
+    mk_inst(A64_OP[#fmadd_d], ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5), ubits(w, 10, 5), 0, 0, 0)
+  } else if ubits(w, 21, 11) == DEC_FP[#dp_tag]
+    && ubits(w, 10, 6) == DEC_FP[#fcmp_fixed]
+    && ubits(w, 0, 5) == 0 {
+    mk_inst(A64_OP[#fcmp_d], 0, ubits(w, 5, 5), ubits(w, 16, 5), 0, 0, 0, 0)
+  } else if ubits(w, 21, 11) == DEC_FP[#int_cvt_tag] && ubits(w, 10, 6) == 0 {
     rmode = ubits(w, 19, 2);
     cop = ubits(w, 16, 3);
-    op = if rmode == 0 && cop == 2 then A64_OP_SCVTF_DX else if rmode == 3
-      && cop == 0 then A64_OP_FCVTZS_XD else if rmode == 0 && cop == 7 then A64_OP_FMOV_DX else if rmode == 0
-      && cop == 6 then A64_OP_FMOV_XD else op_invalid();
+    op = if rmode == DEC_FP[#rmode_zero] && cop == DEC_FP[#cop_scvtf] then A64_OP[#scvtf_dx] else if rmode
+      == DEC_FP[#rmode_toward_zero]
+      && cop == DEC_FP[#cop_fcvtzs] then A64_OP[#fcvtzs_xd] else if rmode == DEC_FP[#rmode_zero]
+      && cop == DEC_FP[#cop_fmov_dx] then A64_OP[#fmov_dx] else if rmode == DEC_FP[#rmode_zero]
+      && cop == DEC_FP[#cop_fmov_xd] then A64_OP[#fmov_xd] else op_invalid();
     if op < 0 { invalid_inst() } else { mk_inst(op, ubits(w, 0, 5), ubits(w, 5, 5), 0, 0, 0, 0, 0) }
   } else { dec_neon_intrinsics(w) }
 }
@@ -386,50 +301,59 @@ local dec_neon_intrinsics(w: int) -> ArmInst {
   rd = ubits(w, 0, 5);
   rn = ubits(w, 5, 5);
   rm = ubits(w, 16, 5);
-  if ubits(w, 10, 22) == 231446 { mk_inst(A64_OP_CNT_8B, rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 10, 22)
-    == 232558 { mk_inst(A64_OP_ADDV_8B, rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 10, 22) == 229455 {
-    mk_inst(A64_OP_UMOV_W_B, rd, rn, 0, 0, 0, 0, 0)
-  } else if ubits(w, 21, 11) == 624 && ubits(w, 10, 6) == 0 {
-    mk_inst(A64_OP_TBL_16B, rd, rn, rm, 0, 0, 0, 0)
-  } else if ubits(w, 21, 11) == 628 && ubits(w, 10, 6) == 37 {
-    mk_inst(A64_OP_SDOT_4S, rd, rn, rm, 0, 0, 0, 0)
-  } else if ubits(w, 21, 11) == 119 && ubits(w, 10, 6) == 56 {
-    mk_inst(A64_OP_PMULL_1D, rd, rn, rm, 0, 0, 0, 0)
+  if ubits(w, 10, 22) == DEC_NEON[#cnt_8b] { mk_inst(A64_OP[#cnt_8b], rd, rn, 0, 0, 0, 0, 0) } else if ubits(
+    w,
+    10,
+    22,
+  )
+    == DEC_NEON[#addv_8b] { mk_inst(A64_OP[#addv_8b], rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 10, 22)
+    == DEC_NEON[#umov_w_b] { mk_inst(A64_OP[#umov_w_b], rd, rn, 0, 0, 0, 0, 0) } else if ubits(w, 21, 11)
+    == DEC_NEON[#tbl_tag]
+    && ubits(w, 10, 6) == 0 { mk_inst(A64_OP[#tbl_16b], rd, rn, rm, 0, 0, 0, 0) } else if ubits(w, 21, 11)
+    == DEC_NEON[#sdot_tag]
+    && ubits(w, 10, 6) == DEC_NEON[#sdot_op] {
+    mk_inst(A64_OP[#sdot_4s], rd, rn, rm, 0, 0, 0, 0)
+  } else if ubits(w, 21, 11) == DEC_NEON[#pmull_tag] && ubits(w, 10, 6) == DEC_NEON[#pmull_op] {
+    mk_inst(A64_OP[#pmull_1d], rd, rn, rm, 0, 0, 0, 0)
   } else { invalid_inst() }
 }
 
 /// Decodes branches, `CBZ`/`CBNZ`, `BR`/`BLR`/`RET`, `BRK`, `MSR DIT`, and `NOP`.
 local dec_ctrl_sys(w: int) -> ArmInst {
   top6 = ubits(w, 26, 6);
-  if top6 == 5 || top6 == 37 {
-    mk_inst(if top6 == 37 then A64_OP_BL else A64_OP_B, 0, 0, 0, 0, sbits(w, 0, 26) * A64_INSN_BYTES, 0, 0)
-  } else if ubits(w, 24, 8) == 84 && ubits(w, 4, 1) == 0 {
+  if top6 == DEC_CTRL[#b_top6] || top6 == DEC_CTRL[#bl_top6] {
+    mk_inst(
+      if top6 == DEC_CTRL[#bl_top6] then A64_OP[#bl] else A64_OP[#b],
+      0,
+      0,
+      0,
+      0,
+      sbits(w, 0, 26) * A64_ENC[#insn_bytes],
+      0,
+      0,
+    )
+  } else if ubits(w, 24, 8) == DEC_CTRL[#bcond_top8] && ubits(w, 4, 1) == 0 {
     cond = ubits(w, 0, 4);
-    if cond > A64_COND_MAX_BRANCH { invalid_inst() } else {
-      mk_inst(A64_OP_B_COND, 0, 0, 0, 0, sbits(w, 5, 19) * A64_INSN_BYTES, cond, 0)
+    if cond > A64_COND[#max_branch] { invalid_inst() } else {
+      mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, sbits(w, 5, 19) * A64_ENC[#insn_bytes], cond, 0)
     }
-  } else if ubits(w, 25, 7) == 90 {
-    // `CBZ` (`bit24=0`) / `CBNZ` (`bit24=1`): `1_011010 == 90`
-    op = if ubits(w, 24, 1) == 1 then A64_OP_CBNZ else A64_OP_CBZ;
-    mk_inst(op, ubits(w, 0, 5), 0, 0, 0, sbits(w, 5, 19) * A64_INSN_BYTES, 0, 0)
-  } else if ubits(w, 23, 9) == 428 && ubits(w, 10, 11) == 1984 && ubits(w, 0, 5) == 0 {
-    // `BR`/`BLR`/`RET`: `110101100 == 428`, `11111_000000 == 1984`
+  } else if ubits(w, 25, 7) == DEC_CTRL[#cbz_top7] {
+    op = if ubits(w, 24, 1) == 1 then A64_OP[#cbnz] else A64_OP[#cbz];
+    mk_inst(op, ubits(w, 0, 5), 0, 0, 0, sbits(w, 5, 19) * A64_ENC[#insn_bytes], 0, 0)
+  } else if ubits(w, 23, 9) == DEC_CTRL[#br_top9]
+    && ubits(w, 10, 11) == DEC_CTRL[#br_fixed]
+    && ubits(w, 0, 5) == 0 {
     opc = ubits(w, 21, 2);
-    if opc > 2 { invalid_inst() } else { mk_inst(A64_OP_BR + opc, 0, ubits(w, 5, 5), 0, 0, 0, 0, 0) }
-  } else if ubits(w, 21, 11) == 1697 && ubits(w, 0, 5) == 0 {
-    // `BRK #imm16`: `11010100_001 == 1697`
-    mk_inst(A64_OP_BRK, 0, 0, 0, 0, ubits(w, 5, 16), 0, 0)
-  } else if ubits(w, 12, 20) == 872500 && ubits(w, 0, 8) == 95 {
-    // `MSR DIT, #imm1`: `0xD5034x5F`
+    if opc > 2 { invalid_inst() } else { mk_inst(A64_OP[#br] + opc, 0, ubits(w, 5, 5), 0, 0, 0, 0, 0) }
+  } else if ubits(w, 21, 11) == DEC_CTRL[#brk_top11] && ubits(w, 0, 5) == 0 {
+    mk_inst(A64_OP[#brk], 0, 0, 0, 0, ubits(w, 5, 16), 0, 0)
+  } else if ubits(w, 12, 20) == DEC_CTRL[#msr_dit_hi20] && ubits(w, 0, 8) == DEC_CTRL[#msr_dit_lo8] {
     crm = ubits(w, 8, 4);
-    if crm != A64_DIT_DISABLE && crm != A64_DIT_ENABLE { invalid_inst() } else {
-      mk_inst(A64_OP_MSR_DIT, 0, 0, 0, 0, crm, 0, 0)
+    if crm != A64_ENC[#dit_disable] && crm != A64_ENC[#dit_enable] { invalid_inst() } else {
+      mk_inst(A64_OP[#msr_dit], 0, 0, 0, 0, crm, 0, 0)
     }
-  } else if w == A64_ENC_NOP { mk_inst(A64_OP_NOP, 0, 0, 0, 0, 0, 0, 0) } else { invalid_inst() }
+  } else if w == DEC_CTRL[#nop_word] { mk_inst(A64_OP[#nop], 0, 0, 0, 0, 0, 0, 0) } else { invalid_inst() }
 }
-
-/// Canonical AArch64 `NOP` encoding (`0xD503_201F`).
-local A64_ENC_NOP = 0xD503_201F;
 
 /// Decodes a 32-bit unsigned AArch64 instruction word [w] into its canonical `ArmInst`.
 ///
@@ -488,11 +412,11 @@ roundtrip_ok(inst: ArmInst) -> bool {
 ///
 /// ## Returns
 /// Decoded instruction list (empty if misaligned).
-decode_bytes(code: [int]) -> [ArmInst] = if code.len mod A64_INSN_BYTES != 0 { [] } else {
-  n = code.len div A64_INSN_BYTES;
+decode_bytes(code: [int]) -> [ArmInst] = if code.len mod A64_ENC[#insn_bytes] != 0 { [] } else {
+  n = code.len div A64_ENC[#insn_bytes];
   loop i {
     initial .out: [ArmInst] = [];
     while i < n;
-    out' = out.push(decode_word(read_u32_le(code, i * A64_INSN_BYTES)));
+    out' = out.push(decode_word(read_u32_le(code, i * A64_ENC[#insn_bytes])));
   }.out
 };

@@ -1,68 +1,7 @@
 //! Lean pure-Zed ARM64 (AArch64) full native backend facade, core self-check (`< 1 MB` AOT ELF), and
 //! hardware-PMU `1x -> 8x` scaling probes (`PortCaps = []`).
 
-import consts.{
-  A64_ADD_IMM_SHIFT12,
-  A64_COND_MAX_BRANCH,
-  A64_DIT_ENABLE,
-  A64_HW_SHIFT_16,
-  A64_INSN_BYTES,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADR,
-  A64_OP_ADRP,
-  A64_OP_ADDV_8B,
-  A64_OP_ASRV,
-  A64_OP_B,
-  A64_OP_BL,
-  A64_OP_BLR,
-  A64_OP_BRK,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CMP_IMM,
-  A64_OP_CMP_REG,
-  A64_OP_CSEL,
-  A64_OP_CSET,
-  A64_OP_FADD_D,
-  A64_OP_FCMP_D,
-  A64_OP_FDIV_D,
-  A64_OP_FMADD_D,
-  A64_OP_FMOV_DD,
-  A64_OP_FMOV_XD,
-  A64_OP_LDP_D_POST,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_D_UOFF,
-  A64_OP_LDR_REG,
-  A64_OP_MADD,
-  A64_OP_MOVN,
-  A64_OP_MSR_DIT,
-  A64_OP_MUL,
-  A64_OP_NEG,
-  A64_OP_NOP,
-  A64_OP_PMULL_1D,
-  A64_OP_RET,
-  A64_OP_STP_D_PRE,
-  A64_OP_STP_PRE,
-  A64_OP_STR_D_UOFF,
-  A64_OP_STR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_STUR,
-  A64_OP_SUBS_IMM,
-  A64_OP_SUBS_REG,
-  A64_OP_UMOV_W_B,
-  A64_REG_FP,
-  A64_REG_LR,
-  A64_REG_SP,
-  A64_REG_X0,
-  A64_REG_X1,
-  A64_REG_X16,
-  A64_REG_X2,
-  A64_REG_X3,
-  A64_REG_X4,
-  A64_REG_X8,
-  A64_REG_ZR,
-  A64_TRAP_DIV_ZERO,
-};
+import consts.{A64_ENC, A64_COND, A64_OP, A64_REG};
 
 import ct_verify.{verify_ct_dit};
 
@@ -72,7 +11,7 @@ import encode.{ArmInst, encode_inst, mk_inst};
 
 import ir.{IrFunc};
 
-import ir_consts.{IR_ADD, IR_FADD, IR_INTRIN_POPCNT};
+import ir_consts.{IR_OP, IR_INTRIN_ID};
 
 import isa_tiers.{cond_eq, cond_lt, cond_ne, gi, o1_isa_dit_probe};
 
@@ -96,67 +35,69 @@ import r8_probes.{bench_validate_dom_cfg, prog_bench_comb_cfg, prog_bench_diamon
 
 import regalloc.{RegAllocResult, arm64_regalloc_cfg};
 
-local A64_SAMPLE_OP_COUNT = A64_OP_NOP + 1;
+local A64_SAMPLE_OP_COUNT = A64_OP[#nop] + 1;
 
-local ELF_EM_AARCH64 = 183;
-
-local MACHO_MAGIC_B0 = 207;
+/// Expected ELF64 `EM_AARCH64` machine ID and Mach-O 64 magic byte 0.
+local OBJ_HDR = { #elf_em_aarch64 -> 183, #macho_magic_b0 -> 207 };
 
 /// Returns a canonical representative `ArmInst` for low opcodes (`A64_OP_ADD_IMM..=A64_OP_LDP_OFF`).
 local sample_inst_lo(op: int) -> ArmInst {
-  if op <= A64_OP_ADDS_IMM { mk_inst(op, A64_REG_X1, A64_REG_X2, 0, 0, 42, 0, 0) } else if op
-    == A64_OP_SUBS_IMM { mk_inst(op, A64_REG_X1, A64_REG_X2, 0, 0, 42, 0, A64_ADD_IMM_SHIFT12) } else if op
-    == A64_OP_CMP_IMM { mk_inst(op, A64_REG_ZR, A64_REG_X2, 0, 0, 42, 0, 0) } else if op <= A64_OP_SUBS_REG {
-    mk_inst(op, A64_REG_X1, A64_REG_X2, A64_REG_X3, 0, 0, 0, 0)
-  } else if op == A64_OP_CMP_REG { mk_inst(op, A64_REG_ZR, A64_REG_X2, A64_REG_X3, 0, 0, 0, 0) } else if op
-    == A64_OP_NEG { mk_inst(op, A64_REG_X1, A64_REG_ZR, A64_REG_X3, 0, 0, 0, 0) } else if op == A64_OP_MUL {
-    mk_inst(op, A64_REG_X1, A64_REG_X2, A64_REG_X3, A64_REG_ZR, 0, 0, 0)
-  } else if op == A64_OP_MADD {
-    mk_inst(op, A64_REG_X1, A64_REG_X2, A64_REG_X3, A64_REG_X4, 0, 0, 0)
-  } else if op <= A64_OP_ASRV { mk_inst(op, A64_REG_X1, A64_REG_X2, A64_REG_X3, 0, 0, 0, 0) } else if op
-    == A64_OP_CSEL { mk_inst(op, A64_REG_X1, A64_REG_X2, A64_REG_X3, 0, 0, cond_ne(), 0) } else if op
-    == A64_OP_CSET { mk_inst(op, A64_REG_X1, 0, 0, 0, 0, cond_eq(), 0) } else if op <= A64_OP_MOVN {
-    mk_inst(op, A64_REG_X1, 0, 0, 0, 4660, 0, A64_HW_SHIFT_16)
-  } else if op == A64_OP_ADR { mk_inst(op, A64_REG_X1, 0, 0, 0, -24, 0, 0) } else if op == A64_OP_ADRP {
-    mk_inst(op, A64_REG_X1, 0, 0, 0, 3, 0, 0)
-  } else if op <= A64_OP_STR_UOFF { mk_inst(op, A64_REG_X8, A64_REG_FP, 0, 0, 32, 0, 0) } else if op
-    <= A64_OP_STR_REG { mk_inst(op, A64_REG_X1, A64_REG_X2, A64_REG_X3, 0, 0, 0, 0) } else if op
-    <= A64_OP_STUR { mk_inst(op, A64_REG_X1, A64_REG_FP, 0, 0, -16, 0, 0) } else if op == A64_OP_STP_PRE {
-    mk_inst(op, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, -32, 0, 0)
-  } else if op == A64_OP_LDP_POST { mk_inst(op, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 32, 0, 0) } else {
-    mk_inst(op, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 16, 0, 0)
+  if op <= A64_OP[#adds_imm] { mk_inst(op, A64_REG[#x1], A64_REG[#x2], 0, 0, 42, 0, 0) } else if op
+    == A64_OP[#subs_imm] {
+    mk_inst(op, A64_REG[#x1], A64_REG[#x2], 0, 0, 42, 0, A64_ENC[#add_imm_shift12])
+  } else if op == A64_OP[#cmp_imm] { mk_inst(op, A64_REG[#zr], A64_REG[#x2], 0, 0, 42, 0, 0) } else if op
+    <= A64_OP[#subs_reg] { mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0) } else if op
+    == A64_OP[#cmp_reg] { mk_inst(op, A64_REG[#zr], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0) } else if op
+    == A64_OP[#neg] { mk_inst(op, A64_REG[#x1], A64_REG[#zr], A64_REG[#x3], 0, 0, 0, 0) } else if op
+    == A64_OP[#mul] {
+    mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], A64_REG[#zr], 0, 0, 0)
+  } else if op == A64_OP[#madd] {
+    mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], A64_REG[#x4], 0, 0, 0)
+  } else if op <= A64_OP[#asrv] {
+    mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0)
+  } else if op == A64_OP[#csel] {
+    mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, cond_ne(), 0)
+  } else if op == A64_OP[#cset] { mk_inst(op, A64_REG[#x1], 0, 0, 0, 0, cond_eq(), 0) } else if op
+    <= A64_OP[#movn] { mk_inst(op, A64_REG[#x1], 0, 0, 0, 4660, 0, A64_ENC[#hw_shift_16]) } else if op
+    == A64_OP[#adr] { mk_inst(op, A64_REG[#x1], 0, 0, 0, -24, 0, 0) } else if op == A64_OP[#adrp] {
+    mk_inst(op, A64_REG[#x1], 0, 0, 0, 3, 0, 0)
+  } else if op <= A64_OP[#str_uoff] { mk_inst(op, A64_REG[#x8], A64_REG[#fp], 0, 0, 32, 0, 0) } else if op
+    <= A64_OP[#str_reg] { mk_inst(op, A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0, 0) } else if op
+    <= A64_OP[#stur] { mk_inst(op, A64_REG[#x1], A64_REG[#fp], 0, 0, -16, 0, 0) } else if op
+    == A64_OP[#stp_pre] { mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], -32, 0, 0) } else if op
+    == A64_OP[#ldp_post] { mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 32, 0, 0) } else {
+    mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 16, 0, 0)
   }
 }
 
 /// Returns a canonical representative `ArmInst` for high opcodes (`A64_OP_FADD_D..=A64_OP_NOP`).
 local sample_inst_hi(op: int) -> ArmInst {
-  if op <= A64_OP_FDIV_D { mk_inst(op, A64_REG_X0, A64_REG_X1, A64_REG_X2, 0, 0, 0, 0) } else if op
-    <= A64_OP_FMOV_DD { mk_inst(op, A64_REG_X0, A64_REG_X1, 0, 0, 0, 0, 0) } else if op == A64_OP_FMADD_D {
-    mk_inst(op, A64_REG_X0, A64_REG_X1, A64_REG_X2, A64_REG_X3, 0, 0, 0)
-  } else if op == A64_OP_FCMP_D { mk_inst(op, 0, A64_REG_X1, A64_REG_X2, 0, 0, 0, 0) } else if op
-    <= A64_OP_FMOV_XD { mk_inst(op, A64_REG_X0, A64_REG_X1, 0, 0, 0, 0, 0) } else if op <= A64_OP_STR_D_UOFF {
-    mk_inst(op, A64_REG_X8, A64_REG_FP, 0, 0, 32, 0, 0)
-  } else if op == A64_OP_STP_D_PRE {
-    mk_inst(op, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, -32, 0, 0)
-  } else if op == A64_OP_LDP_D_POST {
-    mk_inst(op, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 32, 0, 0)
-  } else if op <= A64_OP_UMOV_W_B { mk_inst(op, A64_REG_X0, A64_REG_X1, 0, 0, 0, 0, 0) } else if op
-    <= A64_OP_PMULL_1D { mk_inst(op, A64_REG_X0, A64_REG_X1, A64_REG_X2, 0, 0, 0, 0) } else if op
-    <= A64_OP_BL { mk_inst(op, 0, 0, 0, 0, -16, 0, 0) } else if op == A64_OP_B_COND {
+  if op <= A64_OP[#fdiv_d] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], 0, 0, 0, 0) } else if op
+    <= A64_OP[#fmov_dd] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], 0, 0, 0, 0, 0) } else if op
+    == A64_OP[#fmadd_d] {
+    mk_inst(op, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], A64_REG[#x3], 0, 0, 0)
+  } else if op == A64_OP[#fcmp_d] { mk_inst(op, 0, A64_REG[#x1], A64_REG[#x2], 0, 0, 0, 0) } else if op
+    <= A64_OP[#fmov_xd] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], 0, 0, 0, 0, 0) } else if op
+    <= A64_OP[#str_d_uoff] { mk_inst(op, A64_REG[#x8], A64_REG[#fp], 0, 0, 32, 0, 0) } else if op
+    == A64_OP[#stp_d_pre] { mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], -32, 0, 0) } else if op
+    == A64_OP[#ldp_d_post] { mk_inst(op, A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 32, 0, 0) } else if op
+    <= A64_OP[#umov_w_b] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], 0, 0, 0, 0, 0) } else if op
+    <= A64_OP[#pmull_1d] { mk_inst(op, A64_REG[#x0], A64_REG[#x1], A64_REG[#x2], 0, 0, 0, 0) } else if op
+    <= A64_OP[#bl] { mk_inst(op, 0, 0, 0, 0, -16, 0, 0) } else if op == A64_OP[#b_cond] {
     mk_inst(op, 0, 0, 0, 0, 28, cond_lt(), 0)
-  } else if op <= A64_OP_CBNZ { mk_inst(op, A64_REG_X16, 0, 0, 0, 20, 0, 0) } else if op <= A64_OP_BLR {
-    mk_inst(op, 0, A64_REG_X16, 0, 0, 0, 0, 0)
-  } else if op == A64_OP_RET { mk_inst(op, 0, A64_REG_LR, 0, 0, 0, 0, 0) } else if op == A64_OP_BRK {
-    mk_inst(op, 0, 0, 0, 0, A64_TRAP_DIV_ZERO, 0, 0)
-  } else if op == A64_OP_MSR_DIT { mk_inst(op, 0, 0, 0, 0, A64_DIT_ENABLE, 0, 0) } else {
-    mk_inst(A64_OP_NOP, 0, 0, 0, 0, 0, 0, 0)
+  } else if op <= A64_OP[#cbnz] { mk_inst(op, A64_REG[#x16], 0, 0, 0, 20, 0, 0) } else if op <= A64_OP[#blr] {
+    mk_inst(op, 0, A64_REG[#x16], 0, 0, 0, 0, 0)
+  } else if op == A64_OP[#ret] { mk_inst(op, 0, A64_REG[#lr], 0, 0, 0, 0, 0) } else if op == A64_OP[#brk] {
+    mk_inst(op, 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0)
+  } else if op == A64_OP[#msr_dit] { mk_inst(op, 0, 0, 0, 0, A64_ENC[#dit_enable], 0, 0) } else {
+    mk_inst(A64_OP[#nop], 0, 0, 0, 0, 0, 0, 0)
   }
 }
 
 /// Returns a canonical representative `ArmInst` for opcode [op] (`0..=A64_OP_NOP`) for round-trip checking.
-sample_inst_for_op(op: int) -> ArmInst = if op <= A64_OP_LDP_OFF then sample_inst_lo(op) else sample_inst_hi(
+sample_inst_for_op(op: int) -> ArmInst = if op <= A64_OP[#ldp_off] then sample_inst_lo(
   op,
-);
+) else sample_inst_hi(op);
 
 /// Encodes all 76 canonical AArch64 opcodes into a 32-bit word array for external oracle checking.
 emit_all_76_sample_words() -> [int] = loop op {
@@ -176,8 +117,8 @@ verify_all_roundtrips() -> int {
   }.ok;
   c2 = loop cc {
     initial .ok = 0;
-    while cc < A64_COND_MAX_BRANCH;
-    if roundtrip_ok(mk_inst(A64_OP_B_COND, 0, 0, 0, 0, -24 + cc * A64_INSN_BYTES, cc, 0)) {
+    while cc < A64_COND[#max_branch];
+    if roundtrip_ok(mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, -24 + cc * A64_ENC[#insn_bytes], cc, 0)) {
       ok' = ok + 1;
     };
   }.ok;
@@ -253,7 +194,7 @@ bench_o1_isa_dit(n: int) -> int = o1_isa_dit_probe(n);
 /// (`Theta` factorial, zero-frame tail call, `@cryptosafe` DIT + forced spill), `Meets`, 1-bit `#secret` DIT
 /// trace verification, fail-closed rejection, hot-patching, and dual object emit.
 arm64_core_self_check() -> int {
-  rt_ok = if verify_all_roundtrips() == A64_SAMPLE_OP_COUNT + A64_COND_MAX_BRANCH then 1 else 0;
+  rt_ok = if verify_all_roundtrips() == A64_SAMPLE_OP_COUNT + A64_COND[#max_branch] then 1 else 0;
   im_fact = arm64_compile_cfg_fn(prog_theta_fact());
   im_cs = arm64_compile_cfg_fn(prog_cryptosafe_select(1));
   im_tail = arm64_compile_cfg_fn(prog_tail_fact());
@@ -290,9 +231,9 @@ arm64_core_self_check() -> int {
     im_fact.reloc_addends,
   );
   obj_ok = if elf.len > 256
-    && gi(elf, 18, 0) == ELF_EM_AARCH64
+    && gi(elf, 18, 0) == OBJ_HDR[#elf_em_aarch64]
     && mo.len > 256
-    && gi(mo, 0, 0) == MACHO_MAGIC_B0 then 1 else 0;
+    && gi(mo, 0, 0) == OBJ_HDR[#macho_magic_b0] then 1 else 0;
   flags = rt_ok * 100000 + meets_ok * 10000 + ct_ok * 1000 + neg_ok * 100 + patch_ok * 10 + obj_ok;
   flags * 10000 + elf.len + mo.len
 }
@@ -322,9 +263,9 @@ parity_lower_ops_probe() -> int {
     max_live: 6,
   );
   w0 = emit_prologue([], ra, false);
-  w1 = emit_int_alu(w0, ra, 2, IR_ADD, 0, 1, 0);
-  w2 = emit_fp_op(w1, ra, 5, IR_FADD, 3, 4, 0);
-  w3 = emit_intrin_op(w2, ra, 2, IR_INTRIN_POPCNT, 0, 0);
+  w1 = emit_int_alu(w0, ra, 2, IR_OP[#add], 0, 1, 0);
+  w2 = emit_fp_op(w1, ra, 5, IR_OP[#fadd], 3, 4, 0);
+  w3 = emit_intrin_op(w2, ra, 2, IR_INTRIN_ID[#popcnt], 0, 0);
   patched = arm64_patch_branch26([0, 0, 0, 148, 192, 3, 95, 214], 0, 32, true);
   w3.len * 100 + patched.len
 }

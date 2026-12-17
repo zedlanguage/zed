@@ -1,17 +1,7 @@
 //! Adversarial regression tests for `zed/backend/arm64_full/` `LDP`/`STP` CONSTRAINED UNPREDICTABLE encoding
 //! & decoding guards (ARMv8-A C6.2.153 / C6.2.288 / C7.2.177).
 
-import consts.{
-  A64_OP_LDP_D_POST,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_NOP,
-  A64_OP_STP_OFF,
-  A64_OP_STP_PRE,
-  A64_REG_FP,
-  A64_REG_LR,
-  A64_REG_SP,
-};
+import consts.{A64_OP, A64_REG};
 
 import decode.{decode_word};
 
@@ -31,13 +21,13 @@ local inst_eq(a: ArmInst, b: ArmInst) -> bool = a.op == b.op
 /// preserving legal `STP x1, x1` and standard `SP` frame pairs.
 test_arm64_pair_constrained_unpredictable_guards() -> bool {
   // Encoder must reject all CONSTRAINED UNPREDICTABLE forms (-1).
-  enc_rej = encode_inst(mk_inst(A64_OP_LDP_OFF, 1, A64_REG_SP, 0, 1, 16, 0, 0)) < 0
-    && encode_inst(mk_inst(A64_OP_LDP_POST, 2, A64_REG_SP, 0, 2, 16, 0, 0)) < 0
-    && encode_inst(mk_inst(A64_OP_LDP_D_POST, 0, A64_REG_FP, 0, 0, -16, 0, 0)) < 0
-    && encode_inst(mk_inst(A64_OP_LDP_POST, 5, 5, 0, 6, 16, 0, 0)) < 0
-    && encode_inst(mk_inst(A64_OP_LDP_POST, 6, 5, 0, 5, 16, 0, 0)) < 0
-    && encode_inst(mk_inst(A64_OP_STP_PRE, 5, 5, 0, 6, -16, 0, 0)) < 0
-    && encode_inst(mk_inst(A64_OP_STP_PRE, 6, 5, 0, 5, -16, 0, 0)) < 0;
+  enc_rej = encode_inst(mk_inst(A64_OP[#ldp_off], 1, A64_REG[#sp], 0, 1, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(A64_OP[#ldp_post], 2, A64_REG[#sp], 0, 2, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(A64_OP[#ldp_d_post], 0, A64_REG[#fp], 0, 0, -16, 0, 0)) < 0
+    && encode_inst(mk_inst(A64_OP[#ldp_post], 5, 5, 0, 6, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(A64_OP[#ldp_post], 6, 5, 0, 5, 16, 0, 0)) < 0
+    && encode_inst(mk_inst(A64_OP[#stp_pre], 5, 5, 0, 6, -16, 0, 0)) < 0
+    && encode_inst(mk_inst(A64_OP[#stp_pre], 6, 5, 0, 5, -16, 0, 0)) < 0;
   // Decoder must reject the raw architectural machine words for those same illegal forms. 0xa94107e1 = LDP
   // x1, x1, [sp, #16] 0x6cff03a0 = LDP d0, d0, [x29], #-16 0xa8c118a5 = LDP x5, x6, [x5], #16 0xa9bf18a5 =
   // STP x5, x6, [x5, #-16]!
@@ -48,16 +38,16 @@ test_arm64_pair_constrained_unpredictable_guards() -> bool {
   // Legal encodings must round-trip cleanly: STP x1, x1, [sp, #16], STP xzr, xzr, [sp, #16], STP x29, x30,
   // [sp, #-16]!, LDP x29, x30, [sp], #16, LDP d8, d9, [sp], #16.
   legal = [
-    mk_inst(A64_OP_STP_OFF, 1, A64_REG_SP, 0, 1, 16, 0, 0),
-    mk_inst(A64_OP_STP_OFF, A64_REG_SP, A64_REG_SP, 0, A64_REG_SP, 16, 0, 0),
-    mk_inst(A64_OP_STP_PRE, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, -16, 0, 0),
-    mk_inst(A64_OP_LDP_POST, A64_REG_FP, A64_REG_SP, 0, A64_REG_LR, 16, 0, 0),
-    mk_inst(A64_OP_LDP_D_POST, 8, A64_REG_SP, 0, 9, 16, 0, 0),
+    mk_inst(A64_OP[#stp_off], 1, A64_REG[#sp], 0, 1, 16, 0, 0),
+    mk_inst(A64_OP[#stp_off], A64_REG[#sp], A64_REG[#sp], 0, A64_REG[#sp], 16, 0, 0),
+    mk_inst(A64_OP[#stp_pre], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], -16, 0, 0),
+    mk_inst(A64_OP[#ldp_post], A64_REG[#fp], A64_REG[#sp], 0, A64_REG[#lr], 16, 0, 0),
+    mk_inst(A64_OP[#ldp_d_post], 8, A64_REG[#sp], 0, 9, 16, 0, 0),
   ];
   legal_ok = loop i {
     initial .ok = true;
     while i < legal.len && ok;
-    ins = legal[i] else #outOfBounds -> mk_inst(A64_OP_NOP, 0, 0, 0, 0, 0, 0, 0);
+    ins = legal[i] else #outOfBounds -> mk_inst(A64_OP[#nop], 0, 0, 0, 0, 0, 0, 0);
     w = encode_inst(ins);
     ok' = w >= 0 && inst_eq(decode_word(w), ins);
   }.ok;

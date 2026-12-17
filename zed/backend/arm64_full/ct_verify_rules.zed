@@ -2,56 +2,11 @@
 //! discipline helpers for the ARMv8.4-DIT `@cryptosafe` verifier (`PortCaps = []`).
 
 import consts.{
-  CT_ERR_SECRET_CTRL,
-  CT_ERR_SECRET_LEAK,
-  A64_NON_X0_GPR_MASK,
-  A64_ALL_GPR_MASK,
-  A64_DIT_DISABLE,
-  A64_DIT_ENABLE,
-  A64_OP_ADD_IMM,
-  A64_OP_ADD_REG,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADR,
-  A64_OP_ADRP,
-  A64_OP_B,
-  A64_OP_BIC_REG,
-  A64_OP_CLZ_X,
-  A64_OP_CMP_IMM,
-  A64_OP_CSEL,
-  A64_OP_CSET,
-  A64_OP_CSINC,
-  A64_OP_EOR_REG,
-  A64_OP_EXTR,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_REG,
-  A64_OP_LDR_UOFF,
-  A64_OP_LDUR,
-  A64_OP_MADD,
-  A64_OP_MSR_DIT,
-  A64_OP_NEG,
-  A64_OP_NOP,
-  A64_OP_RET,
-  A64_OP_REV_X,
-  A64_OP_STP_OFF,
-  A64_OP_STP_PRE,
-  A64_OP_STR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_STUR,
-  A64_OP_SUB_IMM,
-  A64_OP_SUBS_IMM,
-  A64_OP_SUBS_REG,
-  A64_REG_FP,
-  A64_REG_LR,
-  A64_REG_SP,
-  A64_WORD_BYTES,
-  CT_ERR_DIT_FRAME,
-  CT_ERR_SECRET_ADDR,
-  CT_OK,
-  FRAME_SAVED_BOTH,
-  FRAME_SAVED_FP,
-  FRAME_SAVED_LR,
-  FRAME_SAVED_NONE,
+  CT_ERR,
+  A64_REG,
+  A64_ENC,
+  A64_OP,
+  FRAME_SAVED,
   a64_is_callee_saved_gpr,
   a64_is_frame_or_sp,
   a64_is_frame_reg,
@@ -60,89 +15,95 @@ import consts.{
 
 import encode.{ArmInst};
 
-import encode_clever.{A64_OP_AND_IMM, A64_OP_EOR_IMM, a64_op_is_ccmp_reg};
+import encode_clever.{A64_CLEVER_OP, a64_op_is_ccmp_reg};
 
 import isa_tiers.{gi, set_i};
 
-reg_is_sec(taint_mask: int, r: int) -> bool = r >= 0 && r < A64_REG_SP && bitAnd(shr(taint_mask, r), 1) != 0;
+reg_is_sec(taint_mask: int, r: int) -> bool = r >= 0
+  && r < A64_REG[#sp]
+  && bitAnd(shr(taint_mask, r), 1) != 0;
 
-set_reg_sec(taint_mask: int, r: int, sec: bool) -> int = if r < 0 || r >= A64_REG_SP {
+set_reg_sec(taint_mask: int, r: int, sec: bool) -> int = if r < 0 || r >= A64_REG[#sp] {
   taint_mask
 } else if sec { bitOr(taint_mask, shl(1, r)) } else {
-  bitAnd(taint_mask, bitXor(A64_ALL_GPR_MASK, shl(1, r)))
+  bitAnd(taint_mask, bitXor(A64_REG[#all_gpr_mask], shl(1, r)))
 };
 
-local op_writes_rd(op: int) -> bool = op <= A64_OP_SUBS_IMM
-  || op >= A64_OP_ADD_REG && op <= A64_OP_SUBS_REG
-  || op >= A64_OP_NEG && op <= A64_OP_LDR_UOFF
-  || op == A64_OP_LDR_REG
-  || op == A64_OP_LDUR
-  || op == A64_OP_LDP_POST
-  || op == A64_OP_LDP_OFF
-  || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
-  || op >= A64_OP_BIC_REG && op <= A64_OP_EXTR
-  || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM;
+local op_writes_rd(op: int) -> bool = op <= A64_OP[#subs_imm]
+  || op >= A64_OP[#add_reg] && op <= A64_OP[#subs_reg]
+  || op >= A64_OP[#neg] && op <= A64_OP[#ldr_uoff]
+  || op == A64_OP[#ldr_reg]
+  || op == A64_OP[#ldur]
+  || op == A64_OP[#ldp_post]
+  || op == A64_OP[#ldp_off]
+  || op >= A64_OP[#clz_x] && op <= A64_OP[#rev_x]
+  || op >= A64_OP[#bic_reg] && op <= A64_OP[#extr]
+  || op >= A64_CLEVER_OP[#and_imm] && op <= A64_CLEVER_OP[#eor_imm];
 
 is_ct_prologue_op(inst: ArmInst, sp_d: int, fp_saved: int, fp_set: bool) -> bool {
   op = inst.op;
   scaled = a64_scaled_add_imm(inst.imm, inst.shift);
-  op == A64_OP_SUB_IMM && inst.rd == A64_REG_SP && inst.rn == A64_REG_SP && scaled > 0
-    || op == A64_OP_STP_PRE
-      && inst.rn == A64_REG_SP
-      && inst.rd == A64_REG_FP
-      && inst.ra == A64_REG_LR
+  op == A64_OP[#sub_imm] && inst.rd == A64_REG[#sp] && inst.rn == A64_REG[#sp] && scaled > 0
+    || op == A64_OP[#stp_pre]
+      && inst.rn == A64_REG[#sp]
+      && inst.rd == A64_REG[#fp]
+      && inst.ra == A64_REG[#lr]
       && inst.imm < 0
-      && fp_saved == FRAME_SAVED_NONE
-    || op == A64_OP_STP_OFF
-      && inst.rn == A64_REG_SP
-      && inst.rd == A64_REG_FP
-      && inst.ra == A64_REG_LR
+      && fp_saved == FRAME_SAVED[#none]
+    || op == A64_OP[#stp_off]
+      && inst.rn == A64_REG[#sp]
+      && inst.rd == A64_REG[#fp]
+      && inst.ra == A64_REG[#lr]
       && inst.imm >= 0
       && sp_d < 0
-      && fp_saved == FRAME_SAVED_NONE
-    || op == A64_OP_STR_UOFF && inst.rn == A64_REG_SP && a64_is_callee_saved_gpr(inst.rd) && sp_d < 0
-    || op == A64_OP_ADD_IMM && inst.rd == A64_REG_FP && inst.rn == A64_REG_SP && !fp_set && sp_d < 0
-    || op == A64_OP_MSR_DIT && inst.imm == A64_DIT_ENABLE
-    || op == A64_OP_NOP
+      && fp_saved == FRAME_SAVED[#none]
+    || op == A64_OP[#str_uoff] && inst.rn == A64_REG[#sp] && a64_is_callee_saved_gpr(inst.rd) && sp_d < 0
+    || op == A64_OP[#add_imm] && inst.rd == A64_REG[#fp] && inst.rn == A64_REG[#sp] && !fp_set && sp_d < 0
+    || op == A64_OP[#msr_dit] && inst.imm == A64_ENC[#dit_enable]
+    || op == A64_OP[#nop]
 }
 
 is_ct_epilogue_entry(inst: ArmInst) -> bool {
   op = inst.op;
   scaled = a64_scaled_add_imm(inst.imm, inst.shift);
-  op == A64_OP_ADD_IMM && inst.rd == A64_REG_SP && inst.rn == A64_REG_SP && scaled > 0
-    || op == A64_OP_LDP_POST
-      && inst.rn == A64_REG_SP
-      && inst.rd == A64_REG_FP
-      && inst.ra == A64_REG_LR
+  op == A64_OP[#add_imm] && inst.rd == A64_REG[#sp] && inst.rn == A64_REG[#sp] && scaled > 0
+    || op == A64_OP[#ldp_post]
+      && inst.rn == A64_REG[#sp]
+      && inst.rd == A64_REG[#fp]
+      && inst.ra == A64_REG[#lr]
       && inst.imm > 0
-    || op == A64_OP_LDP_OFF && inst.rn == A64_REG_SP && inst.rd == A64_REG_FP && inst.ra == A64_REG_LR
-    || op == A64_OP_LDR_UOFF && inst.rn == A64_REG_SP && a64_is_frame_reg(inst.rd)
+    || op == A64_OP[#ldp_off] && inst.rn == A64_REG[#sp] && inst.rd == A64_REG[#fp] && inst.ra == A64_REG[#lr]
+    || op == A64_OP[#ldr_uoff] && inst.rn == A64_REG[#sp] && a64_is_frame_reg(inst.rd)
 }
 
 is_ct_epilogue_allowed(inst: ArmInst, sp_d: int, fp_saved: int) -> bool {
   op = inst.op;
   scaled = a64_scaled_add_imm(inst.imm, inst.shift);
-  op == A64_OP_ADD_IMM && inst.rd == A64_REG_SP && inst.rn == A64_REG_SP && scaled > 0 && sp_d + scaled <= 0
-    || op == A64_OP_LDP_POST
-      && inst.rn == A64_REG_SP
-      && inst.rd == A64_REG_FP
-      && inst.ra == A64_REG_LR
+  op == A64_OP[#add_imm]
+    && inst.rd == A64_REG[#sp]
+    && inst.rn == A64_REG[#sp]
+    && scaled > 0
+    && sp_d + scaled <= 0
+    || op == A64_OP[#ldp_post]
+      && inst.rn == A64_REG[#sp]
+      && inst.rd == A64_REG[#fp]
+      && inst.ra == A64_REG[#lr]
       && inst.imm > 0
       && sp_d + inst.imm <= 0
-      && fp_saved == FRAME_SAVED_BOTH
-    || op == A64_OP_LDP_OFF
-      && inst.rn == A64_REG_SP
-      && inst.rd == A64_REG_FP
-      && inst.ra == A64_REG_LR
+      && fp_saved == FRAME_SAVED[#both]
+    || op == A64_OP[#ldp_off]
+      && inst.rn == A64_REG[#sp]
+      && inst.rd == A64_REG[#fp]
+      && inst.ra == A64_REG[#lr]
       && sp_d < 0
-      && fp_saved == FRAME_SAVED_BOTH
-    || op == A64_OP_LDR_UOFF && inst.rn == A64_REG_SP && a64_is_callee_saved_gpr(inst.rd) && sp_d < 0
-    || op == A64_OP_STR_UOFF && inst.rn == A64_REG_SP && inst.rd == A64_REG_SP && sp_d < 0
-    || op == A64_OP_EOR_REG && inst.rd == inst.rn && inst.rn == inst.rm && !a64_is_frame_or_sp(inst.rd)
-    || op == A64_OP_MSR_DIT && inst.imm == A64_DIT_DISABLE
-    || op == A64_OP_RET
-    || op == A64_OP_NOP
-    || op == A64_OP_B && sp_d == 0 && fp_saved == FRAME_SAVED_NONE
+      && fp_saved == FRAME_SAVED[#both]
+    || op == A64_OP[#ldr_uoff] && inst.rn == A64_REG[#sp] && a64_is_callee_saved_gpr(inst.rd) && sp_d < 0
+    || op == A64_OP[#str_uoff] && inst.rn == A64_REG[#sp] && inst.rd == A64_REG[#sp] && sp_d < 0
+    || op == A64_OP[#eor_reg] && inst.rd == inst.rn && inst.rn == inst.rm && !a64_is_frame_or_sp(inst.rd)
+    || op == A64_OP[#msr_dit] && inst.imm == A64_ENC[#dit_disable]
+    || op == A64_OP[#ret]
+    || op == A64_OP[#nop]
+    || op == A64_OP[#b] && sp_d == 0 && fp_saved == FRAME_SAVED[#none]
 }
 
 check_ct_sp_fp_aliasing(
@@ -157,45 +118,46 @@ check_ct_sp_fp_aliasing(
   op = inst.op;
   scaled = a64_scaled_add_imm(inst.imm, inst.shift);
   // 1. Forbid `ADR` completely and unrelocated `ADRP`.
-  if op == A64_OP_ADR || op == A64_OP_ADRP && !is_reloc_pc { CT_ERR_DIT_FRAME } else if (op == A64_OP_ADD_IMM
-    || op == A64_OP_SUB_IMM)
-    && inst.rd == A64_REG_SP {
-    if inst.rn != A64_REG_SP { CT_ERR_SECRET_ADDR } else if scaled <= 0 { CT_ERR_DIT_FRAME } else if op
-      == A64_OP_SUB_IMM
-      && (frame_locked || in_epilogue) { CT_ERR_DIT_FRAME } else if op == A64_OP_ADD_IMM
-      && sp_d + scaled > 0 { CT_ERR_DIT_FRAME } else { CT_OK }
-  } else if (op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM) && inst.rn == A64_REG_SP {
+  if op == A64_OP[#adr] || op == A64_OP[#adrp] && !is_reloc_pc { CT_ERR[#dit_frame] } else if (op
+    == A64_OP[#add_imm]
+    || op == A64_OP[#sub_imm])
+    && inst.rd == A64_REG[#sp] {
+    if inst.rn != A64_REG[#sp] { CT_ERR[#secret_addr] } else if scaled <= 0 { CT_ERR[#dit_frame] } else if op
+      == A64_OP[#sub_imm]
+      && (frame_locked || in_epilogue) { CT_ERR[#dit_frame] } else if op == A64_OP[#add_imm]
+      && sp_d + scaled > 0 { CT_ERR[#dit_frame] } else { CT_ERR[#ok] }
+  } else if (op == A64_OP[#add_imm] || op == A64_OP[#sub_imm]) && inst.rn == A64_REG[#sp] {
     // Only the single prologue `ADD x29, sp, #off` may read `SP` into a non-SP register.
-    ok_fp_init = op == A64_OP_ADD_IMM
-      && inst.rd == A64_REG_FP
+    ok_fp_init = op == A64_OP[#add_imm]
+      && inst.rd == A64_REG[#fp]
       && !frame_locked
       && !in_epilogue
       && !fp_set
       && sp_d < 0;
-    if ok_fp_init then CT_OK else CT_ERR_SECRET_ADDR
-  } else if (op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM)
-    && (a64_is_frame_reg(inst.rn) || a64_is_frame_reg(inst.rd)) { CT_ERR_SECRET_ADDR } else if op
-    >= A64_OP_ADDS_IMM
-    && op <= A64_OP_CMP_IMM {
+    if ok_fp_init then CT_ERR[#ok] else CT_ERR[#secret_addr]
+  } else if (op == A64_OP[#add_imm] || op == A64_OP[#sub_imm])
+    && (a64_is_frame_reg(inst.rn) || a64_is_frame_reg(inst.rd)) { CT_ERR[#secret_addr] } else if op
+    >= A64_OP[#adds_imm]
+    && op <= A64_OP[#cmp_imm] {
     // Forbid `ADDS`/`SUBS`/`CMP` immediate on `SP (31)`, `X29 (29)`, or `X30 (30)`.
-    if a64_is_frame_or_sp(inst.rn) || a64_is_frame_reg(inst.rd) then CT_ERR_SECRET_ADDR else CT_OK
-  } else if op >= A64_OP_ADD_REG && op <= A64_OP_CSEL
-    || op >= A64_OP_CLZ_X && op <= A64_OP_REV_X
-    || op >= A64_OP_BIC_REG && op <= A64_OP_EOR_IMM {
+    if a64_is_frame_or_sp(inst.rn) || a64_is_frame_reg(inst.rd) then CT_ERR[#secret_addr] else CT_ERR[#ok]
+  } else if op >= A64_OP[#add_reg] && op <= A64_OP[#csel]
+    || op >= A64_OP[#clz_x] && op <= A64_OP[#rev_x]
+    || op >= A64_OP[#bic_reg] && op <= A64_CLEVER_OP[#eor_imm] {
     // Register ALU/logic/mul/shift/CSEL/superopt/clever: forbid reading or writing `X29` or `X30`.
-    reads_rm = op <= A64_OP_CSEL
-      || op >= A64_OP_BIC_REG && op <= A64_OP_CSINC
-      || op == A64_OP_EXTR
+    reads_rm = op <= A64_OP[#csel]
+      || op >= A64_OP[#bic_reg] && op <= A64_OP[#csinc]
+      || op == A64_OP[#extr]
       || a64_op_is_ccmp_reg(op);
     reads_fp = a64_is_frame_reg(inst.rn)
       || reads_rm && a64_is_frame_reg(inst.rm)
-      || op == A64_OP_MADD && a64_is_frame_reg(inst.ra);
-    if reads_fp || op_writes_rd(op) && a64_is_frame_reg(inst.rd) then CT_ERR_SECRET_ADDR else CT_OK
-  } else if op >= A64_OP_CSET && op <= A64_OP_ADRP {
-    if a64_is_frame_reg(inst.rd) then CT_ERR_SECRET_ADDR else CT_OK
-  } else if op >= A64_OP_LDR_UOFF && op <= A64_OP_LDP_OFF {
+      || op == A64_OP[#madd] && a64_is_frame_reg(inst.ra);
+    if reads_fp || op_writes_rd(op) && a64_is_frame_reg(inst.rd) then CT_ERR[#secret_addr] else CT_ERR[#ok]
+  } else if op >= A64_OP[#cset] && op <= A64_OP[#adrp] {
+    if a64_is_frame_reg(inst.rd) then CT_ERR[#secret_addr] else CT_ERR[#ok]
+  } else if op >= A64_OP[#ldr_uoff] && op <= A64_OP[#ldp_off] {
     check_ct_mem_frame(inst, sp_d, fp_saved, frame_locked, in_epilogue)
-  } else { CT_OK }
+  } else { CT_ERR[#ok] }
 }
 
 /// Checks pair memory op (`STP`/`LDP`) frame/prologue/epilogue discipline in `@cryptosafe`.
@@ -207,34 +169,34 @@ local check_ct_mem_pair(
   in_epilogue: bool,
 ) -> int {
   op = inst.op;
-  is_fp_lr = inst.rd == A64_REG_FP && inst.ra == A64_REG_LR;
+  is_fp_lr = inst.rd == A64_REG[#fp] && inst.ra == A64_REG[#lr];
   has_fp_lr = a64_is_frame_reg(inst.rd) || a64_is_frame_reg(inst.ra);
-  if op == A64_OP_STP_PRE {
-    if inst.rn == A64_REG_SP
+  if op == A64_OP[#stp_pre] {
+    if inst.rn == A64_REG[#sp]
       && is_fp_lr
       && inst.imm < 0
       && !frame_locked
       && !in_epilogue
-      && fp_saved == FRAME_SAVED_NONE then CT_OK else CT_ERR_DIT_FRAME
-  } else if op == A64_OP_LDP_POST {
-    if inst.rn == A64_REG_SP
+      && fp_saved == FRAME_SAVED[#none] then CT_ERR[#ok] else CT_ERR[#dit_frame]
+  } else if op == A64_OP[#ldp_post] {
+    if inst.rn == A64_REG[#sp]
       && is_fp_lr
       && inst.imm > 0
       && sp_d + inst.imm <= 0
-      && fp_saved == FRAME_SAVED_BOTH then CT_OK else CT_ERR_DIT_FRAME
-  } else if op == A64_OP_STP_OFF {
-    if !has_fp_lr then CT_OK else if inst.rn == A64_REG_SP
+      && fp_saved == FRAME_SAVED[#both] then CT_ERR[#ok] else CT_ERR[#dit_frame]
+  } else if op == A64_OP[#stp_off] {
+    if !has_fp_lr then CT_ERR[#ok] else if inst.rn == A64_REG[#sp]
       && is_fp_lr
       && inst.imm >= 0
       && !frame_locked
       && !in_epilogue
       && sp_d < 0
-      && fp_saved == FRAME_SAVED_NONE then CT_OK else CT_ERR_DIT_FRAME
-  } else if !has_fp_lr { CT_OK } else if inst.rn == A64_REG_SP
+      && fp_saved == FRAME_SAVED[#none] then CT_ERR[#ok] else CT_ERR[#dit_frame]
+  } else if !has_fp_lr { CT_ERR[#ok] } else if inst.rn == A64_REG[#sp]
     && is_fp_lr
     && inst.imm >= 0
     && sp_d < 0
-    && fp_saved == FRAME_SAVED_BOTH { CT_OK } else { CT_ERR_DIT_FRAME }
+    && fp_saved == FRAME_SAVED[#both] { CT_ERR[#ok] } else { CT_ERR[#dit_frame] }
 }
 
 local check_ct_mem_frame(
@@ -247,60 +209,59 @@ local check_ct_mem_frame(
   op = inst.op;
   // Forbid ALL `[x29 + ...]` / `[x30 + ...]` loads/stores and indexed `[sp, xm, LSL #3]` or `x29`/`x30`.
   if a64_is_frame_reg(inst.rn)
-    || (op == A64_OP_LDR_REG || op == A64_OP_STR_REG)
-      && (inst.rn == A64_REG_SP || a64_is_frame_reg(inst.rm) || a64_is_frame_reg(inst.rd)) {
-    CT_ERR_SECRET_ADDR
-  } else if op >= A64_OP_STP_PRE && op <= A64_OP_LDP_OFF {
+    || (op == A64_OP[#ldr_reg] || op == A64_OP[#str_reg])
+      && (inst.rn == A64_REG[#sp] || a64_is_frame_reg(inst.rm) || a64_is_frame_reg(inst.rd)) {
+    CT_ERR[#secret_addr]
+  } else if op >= A64_OP[#stp_pre] && op <= A64_OP[#ldp_off] {
     check_ct_mem_pair(inst, sp_d, fp_saved, frame_locked, in_epilogue)
-  } else if op == A64_OP_STR_UOFF || op == A64_OP_STUR {
+  } else if op == A64_OP[#str_uoff] || op == A64_OP[#stur] {
     // `STR_UOFF`/`STUR`: storing `x29`/`x30` only allowed in prologue `[sp + off]` with `STR_UOFF`.
-    if inst.rd == A64_REG_FP {
-      ok_s = op == A64_OP_STR_UOFF
-        && inst.rn == A64_REG_SP
+    if inst.rd == A64_REG[#fp] {
+      ok_s = op == A64_OP[#str_uoff]
+        && inst.rn == A64_REG[#sp]
         && !frame_locked
         && !in_epilogue
         && sp_d < 0
-        && bitAnd(fp_saved, FRAME_SAVED_FP) == 0;
-      if ok_s then CT_OK else CT_ERR_DIT_FRAME
-    } else if inst.rd == A64_REG_LR {
-      ok_s = op == A64_OP_STR_UOFF
-        && inst.rn == A64_REG_SP
+        && bitAnd(fp_saved, FRAME_SAVED[#fp]) == 0;
+      if ok_s then CT_ERR[#ok] else CT_ERR[#dit_frame]
+    } else if inst.rd == A64_REG[#lr] {
+      ok_s = op == A64_OP[#str_uoff]
+        && inst.rn == A64_REG[#sp]
         && !frame_locked
         && !in_epilogue
         && sp_d < 0
-        && bitAnd(fp_saved, FRAME_SAVED_LR) == 0;
-      if ok_s then CT_OK else CT_ERR_DIT_FRAME
-    } else { CT_OK }
-  } else if op == A64_OP_LDR_UOFF || op == A64_OP_LDUR {
-    if inst.rd == A64_REG_FP {
-      ok_l = op == A64_OP_LDR_UOFF
-        && inst.rn == A64_REG_SP
+        && bitAnd(fp_saved, FRAME_SAVED[#lr]) == 0;
+      if ok_s then CT_ERR[#ok] else CT_ERR[#dit_frame]
+    } else { CT_ERR[#ok] }
+  } else if op == A64_OP[#ldr_uoff] || op == A64_OP[#ldur] {
+    if inst.rd == A64_REG[#fp] {
+      ok_l = op == A64_OP[#ldr_uoff]
+        && inst.rn == A64_REG[#sp]
         && sp_d < 0
-        && bitAnd(fp_saved, FRAME_SAVED_FP) != 0;
-      if ok_l then CT_OK else CT_ERR_DIT_FRAME
-    } else if inst.rd == A64_REG_LR {
-      ok_l = op == A64_OP_LDR_UOFF
-        && inst.rn == A64_REG_SP
+        && bitAnd(fp_saved, FRAME_SAVED[#fp]) != 0;
+      if ok_l then CT_ERR[#ok] else CT_ERR[#dit_frame]
+    } else if inst.rd == A64_REG[#lr] {
+      ok_l = op == A64_OP[#ldr_uoff]
+        && inst.rn == A64_REG[#sp]
         && sp_d < 0
-        && bitAnd(fp_saved, FRAME_SAVED_LR) != 0;
-      if ok_l then CT_OK else CT_ERR_DIT_FRAME
-    } else { CT_OK }
-  } else if a64_is_frame_reg(inst.rd) { CT_ERR_SECRET_ADDR } else { CT_OK }
+        && bitAnd(fp_saved, FRAME_SAVED[#lr]) != 0;
+      if ok_l then CT_ERR[#ok] else CT_ERR[#dit_frame]
+    } else { CT_ERR[#ok] }
+  } else if a64_is_frame_reg(inst.rd) { CT_ERR[#secret_addr] } else { CT_ERR[#ok] }
 }
 
 next_ct_fp_saved(inst: ArmInst, fp_saved: int) -> int {
   op = inst.op;
-  if inst.rn != A64_REG_SP { fp_saved } else if (op == A64_OP_STP_PRE || op == A64_OP_STP_OFF)
-    && inst.rd == A64_REG_FP
-    && inst.ra == A64_REG_LR { bitOr(fp_saved, FRAME_SAVED_BOTH) } else if (op == A64_OP_LDP_POST
-    || op == A64_OP_LDP_OFF)
-    && inst.rd == A64_REG_FP
-    && inst.ra == A64_REG_LR { FRAME_SAVED_NONE } else if op == A64_OP_STR_UOFF && inst.rd == A64_REG_FP {
-    bitOr(fp_saved, FRAME_SAVED_FP)
-  } else if op == A64_OP_STR_UOFF && inst.rd == A64_REG_LR { bitOr(fp_saved, FRAME_SAVED_LR) } else if op
-    == A64_OP_LDR_UOFF
-    && inst.rd == A64_REG_FP { bitAnd(fp_saved, FRAME_SAVED_LR) } else if op == A64_OP_LDR_UOFF
-    && inst.rd == A64_REG_LR { bitAnd(fp_saved, FRAME_SAVED_FP) } else { fp_saved }
+  if inst.rn != A64_REG[#sp] { fp_saved } else if (op == A64_OP[#stp_pre] || op == A64_OP[#stp_off])
+    && inst.rd == A64_REG[#fp]
+    && inst.ra == A64_REG[#lr] { bitOr(fp_saved, FRAME_SAVED[#both]) } else if (op == A64_OP[#ldp_post]
+    || op == A64_OP[#ldp_off])
+    && inst.rd == A64_REG[#fp]
+    && inst.ra == A64_REG[#lr] { FRAME_SAVED[#none] } else if op == A64_OP[#str_uoff]
+    && inst.rd == A64_REG[#fp] { bitOr(fp_saved, FRAME_SAVED[#fp]) } else if op == A64_OP[#str_uoff]
+    && inst.rd == A64_REG[#lr] { bitOr(fp_saved, FRAME_SAVED[#lr]) } else if op == A64_OP[#ldr_uoff]
+    && inst.rd == A64_REG[#fp] { bitAnd(fp_saved, FRAME_SAVED[#lr]) } else if op == A64_OP[#ldr_uoff]
+    && inst.rd == A64_REG[#lr] { bitAnd(fp_saved, FRAME_SAVED[#fp]) } else { fp_saved }
 }
 
 any_slot_tainted(slot_taint: [int]) -> bool = loop k {
@@ -313,7 +274,8 @@ any_slot_tainted(slot_taint: [int]) -> bool = loop k {
 
 canon_stack_slot(sp_d: int, imm: int) -> int {
   rel = sp_d + imm;
-  if imm >= 0 && rel < 0 && (0 - rel) mod A64_WORD_BYTES == 0 then (0 - rel) div A64_WORD_BYTES else -1
+  if imm >= 0 && rel < 0 && (0 - rel) mod A64_ENC[#word_bytes] == 0 then (0 - rel)
+    div A64_ENC[#word_bytes] else -1
 }
 
 local write_slot_dyn(xs: [int], slot: int, val: int) -> [int] = if slot < 0 { xs } else {
@@ -336,28 +298,32 @@ store_slot_sec(st: [int], ever: [int], ver: int, slot: int, sec: int) -> ([int],
 
 check_ct_single_slot(inst: ArmInst, fp_slot: int, lr_slot: int, slot: int) -> (int, int, int) {
   op = inst.op;
-  if op == A64_OP_STR_UOFF && inst.rd == A64_REG_FP {
-    if slot == lr_slot then (CT_ERR_SECRET_ADDR, fp_slot, lr_slot) else (CT_OK, slot, lr_slot)
-  } else if op == A64_OP_STR_UOFF && inst.rd == A64_REG_LR {
-    if slot == fp_slot then (CT_ERR_SECRET_ADDR, fp_slot, lr_slot) else (CT_OK, fp_slot, slot)
-  } else if op == A64_OP_LDR_UOFF && inst.rd == A64_REG_FP {
-    if slot != fp_slot then (CT_ERR_DIT_FRAME, fp_slot, lr_slot) else (CT_OK, -1, lr_slot)
-  } else if op == A64_OP_LDR_UOFF && inst.rd == A64_REG_LR {
-    if slot != lr_slot then (CT_ERR_DIT_FRAME, fp_slot, lr_slot) else (CT_OK, fp_slot, -1)
-  } else if slot == fp_slot || slot == lr_slot { (CT_ERR_SECRET_ADDR, fp_slot, lr_slot) } else {
-    (CT_OK, fp_slot, lr_slot)
+  if op == A64_OP[#str_uoff] && inst.rd == A64_REG[#fp] {
+    if slot == lr_slot then (CT_ERR[#secret_addr], fp_slot, lr_slot) else (CT_ERR[#ok], slot, lr_slot)
+  } else if op == A64_OP[#str_uoff] && inst.rd == A64_REG[#lr] {
+    if slot == fp_slot then (CT_ERR[#secret_addr], fp_slot, lr_slot) else (CT_ERR[#ok], fp_slot, slot)
+  } else if op == A64_OP[#ldr_uoff] && inst.rd == A64_REG[#fp] {
+    if slot != fp_slot then (CT_ERR[#dit_frame], fp_slot, lr_slot) else (CT_ERR[#ok], -1, lr_slot)
+  } else if op == A64_OP[#ldr_uoff] && inst.rd == A64_REG[#lr] {
+    if slot != lr_slot then (CT_ERR[#dit_frame], fp_slot, lr_slot) else (CT_ERR[#ok], fp_slot, -1)
+  } else if slot == fp_slot || slot == lr_slot { (CT_ERR[#secret_addr], fp_slot, lr_slot) } else {
+    (CT_ERR[#ok], fp_slot, lr_slot)
   }
 }
 
 check_ct_pair_slots(inst: ArmInst, fp_slot: int, lr_slot: int, sl0: int, sl1: int) -> (int, int, int) {
   op = inst.op;
-  is_save = (op == A64_OP_STP_PRE || op == A64_OP_STP_OFF) && inst.rd == A64_REG_FP && inst.ra == A64_REG_LR;
-  is_rest = (op == A64_OP_LDP_POST || op == A64_OP_LDP_OFF) && inst.rd == A64_REG_FP && inst.ra == A64_REG_LR;
-  if is_save { (CT_OK, sl0, sl1) } else if is_rest {
-    if sl0 != fp_slot || sl1 != lr_slot then (CT_ERR_DIT_FRAME, fp_slot, lr_slot) else (CT_OK, -1, -1)
+  is_save = (op == A64_OP[#stp_pre] || op == A64_OP[#stp_off])
+    && inst.rd == A64_REG[#fp]
+    && inst.ra == A64_REG[#lr];
+  is_rest = (op == A64_OP[#ldp_post] || op == A64_OP[#ldp_off])
+    && inst.rd == A64_REG[#fp]
+    && inst.ra == A64_REG[#lr];
+  if is_save { (CT_ERR[#ok], sl0, sl1) } else if is_rest {
+    if sl0 != fp_slot || sl1 != lr_slot then (CT_ERR[#dit_frame], fp_slot, lr_slot) else (CT_ERR[#ok], -1, -1)
   } else if sl0 == fp_slot || sl0 == lr_slot || sl1 == fp_slot || sl1 == lr_slot {
-    (CT_ERR_SECRET_ADDR, fp_slot, lr_slot)
-  } else { (CT_OK, fp_slot, lr_slot) }
+    (CT_ERR[#secret_addr], fp_slot, lr_slot)
+  } else { (CT_ERR[#ok], fp_slot, lr_slot) }
 }
 
 /// Computes the `@cryptosafe` exit error code for a `RET` instruction.
@@ -369,14 +335,18 @@ ct_ret_err(
   fp_saved: int,
   slot_tainted: bool,
   mem_sec: bool,
-) -> int = if rn != A64_REG_LR then if reg_is_sec(
+) -> int = if rn != A64_REG[#lr] then if reg_is_sec(
   reg_taint,
   rn,
-) then CT_ERR_SECRET_CTRL else CT_ERR_DIT_FRAME else if dit_on
+) then CT_ERR[#secret_ctrl] else CT_ERR[#dit_frame] else if dit_on
   || sp_d != 0
-  || fp_saved != FRAME_SAVED_NONE then CT_ERR_DIT_FRAME else if bitAnd(reg_taint, A64_NON_X0_GPR_MASK) != 0
+  || fp_saved != FRAME_SAVED[#none] then CT_ERR[#dit_frame] else if bitAnd(
+  reg_taint,
+  A64_REG[#non_x0_gpr_mask],
+)
+  != 0
   || slot_tainted
-  || mem_sec then CT_ERR_SECRET_LEAK else CT_OK;
+  || mem_sec then CT_ERR[#secret_leak] else CT_ERR[#ok];
 
 /// Computes the `@cryptosafe` exit error code for an external tail-branch `B`.
 ct_tail_err(
@@ -384,6 +354,6 @@ ct_tail_err(
   dit_on: bool,
   slot_tainted: bool,
   mem_sec: bool,
-) -> int = if dit_on then CT_ERR_DIT_FRAME else if bitAnd(reg_taint, A64_ALL_GPR_MASK) != 0
+) -> int = if dit_on then CT_ERR[#dit_frame] else if bitAnd(reg_taint, A64_REG[#all_gpr_mask]) != 0
   || slot_tainted
-  || mem_sec then CT_ERR_SECRET_LEAK else CT_OK;
+  || mem_sec then CT_ERR[#secret_leak] else CT_ERR[#ok];

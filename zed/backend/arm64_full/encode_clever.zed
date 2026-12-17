@@ -5,13 +5,13 @@
 //! `arm64_decode_bitmask_imm(arm64_encode_bitmask_imm(v)) == v` across all valid repeating patterns while
 //! failing closed (`-1` / `#invalidMask`) on invalid masks, registers, or condition codes.
 
-import consts.{A64_COND_MAX_BRANCH, A64_REG_LR, A64_REG_SP};
+import consts.{A64_COND, A64_REG};
 
 /// Validates a 5-bit AArch64 register index (`0..=31`).
-local ok_r(r: int) -> bool = r >= 0 && r <= A64_REG_SP;
+local ok_r(r: int) -> bool = r >= 0 && r <= A64_REG[#sp];
 
 /// Validates a general-purpose register index excluding `SP`/`XZR` (`0..=30`).
-local ok_r30(r: int) -> bool = r >= 0 && r <= A64_REG_LR;
+local ok_r30(r: int) -> bool = r >= 0 && r <= A64_REG[#lr];
 
 /// Checks whether [v] fits in an unsigned [bits]-bit field (`bits in 1..=16`).
 local in_unsigned(v: int, bits: int[1..=16]) -> bool = v >= 0 && v < shl(1, bits);
@@ -21,74 +21,39 @@ local bf(v: int, shift: int[0..=31], width: int[1..=31]) -> int = shl(bitAnd(v, 
 
 // --- 1. Extended Clever-Wasm AArch64 Opcode & Condition Constants (`84..=90`) ---
 
-/// Canonical opcode ID for 64-bit `CCMP Xn, #uimm5, #nzcv, cond` (`84`).
-A64_OP_CCMP_IMM = 84;
+/// Extended clever-lowering AArch64 opcode IDs (`84..=91`) and upper bound.
+A64_CLEVER_OP = {
+  #ccmp_imm -> 84,
+  #ccmp_reg -> 85,
+  #ccmn_imm -> 86,
+  #ccmn_reg -> 87,
+  #and_imm -> 88,
+  #orr_imm -> 89,
+  #eor_imm -> 90,
+  #smulh -> 91,
+  #max -> 91,
+};
 
-/// Canonical opcode ID for 64-bit `CCMP Xn, Xm, #nzcv, cond` (`85`).
-A64_OP_CCMP_REG = 85;
-
-/// Canonical opcode ID for 64-bit `CCMN Xn, #uimm5, #nzcv, cond` (`86`).
-A64_OP_CCMN_IMM = 86;
-
-/// Canonical opcode ID for 64-bit `CCMN Xn, Xm, #nzcv, cond` (`87`).
-A64_OP_CCMN_REG = 87;
-
-/// Canonical opcode ID for 64-bit `AND Xd, Xn, #bitmask` (`88`).
-A64_OP_AND_IMM = 88;
-
-/// Canonical opcode ID for 64-bit `ORR Xd, Xn, #bitmask` (`89`).
-A64_OP_ORR_IMM = 89;
-
-/// Canonical opcode ID for 64-bit `EOR Xd, Xn, #bitmask` (`90`).
-A64_OP_EOR_IMM = 90;
-
-/// Canonical opcode ID for 64-bit `SMULH Xd, Xn, Xm` (`91`, signed high 64-bit multiply).
-A64_OP_SMULH = 91;
-
-/// Highest extended `arm64_full` opcode ID (`91` = `SMULH`).
-A64_OP_CLEVER_MAX = 91;
+/// Additional AArch64 condition codes (`VS=6`, `VC=7`, `HI=8`, `LS=9`).
+A64_CLEVER_COND = { #vs -> 6, #vc -> 7, #hi -> 8, #ls -> 9 };
 
 /// Returns `true` iff [op] is a conditional compare (`CCMP`/`CCMN` imm or reg).
-a64_op_is_ccmp(op: int) -> bool = op >= A64_OP_CCMP_IMM && op <= A64_OP_CCMN_REG;
+a64_op_is_ccmp(op: int) -> bool = op >= A64_CLEVER_OP[#ccmp_imm] && op <= A64_CLEVER_OP[#ccmn_reg];
 
 /// Returns `true` iff [op] is a register-operand conditional compare (`CCMP_REG`/`CCMN_REG`).
-a64_op_is_ccmp_reg(op: int) -> bool = op == A64_OP_CCMP_REG || op == A64_OP_CCMN_REG;
+a64_op_is_ccmp_reg(op: int) -> bool = op == A64_CLEVER_OP[#ccmp_reg] || op == A64_CLEVER_OP[#ccmn_reg];
 
-/// AArch64 condition code `VS` (overflow flag `V == 1`, `6`).
-A64_COND_VS = 6;
-
-/// AArch64 condition code `VC` (overflow flag `V == 0`, `7`).
-A64_COND_VC = 7;
-
-/// AArch64 condition code `HI` (unsigned higher `C == 1 && Z == 0`, `8`).
-A64_COND_HI = 8;
-
-/// AArch64 condition code `LS` (unsigned lower or same `C == 0 || Z == 1`, `9`).
-A64_COND_LS = 9;
-
-/// Bit-width of 64-bit AArch64 GPRs (`64`).
-local BIT_W64 = 64;
-
-/// Bitmask for 6-bit `immr`/`imms` fields (`63`).
-local MASK_6B = 63;
-
-/// Bitmask for 13-bit packed `N:immr:imms` bitmask immediate (`8191`).
-local MASK_13B = 8191;
-
-/// Fixed `[28:21]` encoding tag for `CCMP`/`CCMN` (`11010010` = `210`).
-local CCMP_FIXED_28_21 = 210;
-
-/// Fixed `[28:23]` encoding tag for logical immediate (`100100` = `36`).
-local LOG_IMM_FIXED_28_23 = 36;
-
-/// `CCMP`/`CCMN` immediate selector in bits `[11:10]` (`10` = `2`).
-local CCMP_IMM_SEL = 2;
-
-/// Bit offset of `N` in packed 13-bit `N:immr:imms` (`12`).
-local PACK_N_SHIFT = 12;
-
-/// Bit offset of `immr` in packed 13-bit `N:immr:imms` (`6`).
-local PACK_IMMR_SHIFT = 6;
+/// Bitmask-immediate and `CCMP`/`CCMN` bitfield encoding constants.
+local CLEVER_ENC = {
+  #bit_w64 -> 64,
+  #mask_6b -> 63,
+  #mask_13b -> 8191,
+  #ccmp_fixed_28_21 -> 210,
+  #log_imm_fixed_28_23 -> 36,
+  #ccmp_imm_sel -> 2,
+  #pack_n_shift -> 12,
+  #pack_immr_shift -> 6,
+};
 
 // --- 2. Algorithmic ARM64 Logical Bitmask Immediate (`N:immr:imms`) Codec ---
 
@@ -99,12 +64,15 @@ local ubits_c(w: int, shift: int[0..=31], width: int[1..=31]) -> int = bitAnd(
 );
 
 /// Returns a bitmask with the lowest [k] bits set (`k in 1..=64`).
-local low_ones(k: int) -> int = if k <= 0 then 0 else if k >= BIT_W64 then shl(1, BIT_W64) - 1 else shl(1, k)
-  - 1;
+local low_ones(k: int) -> int = if k <= 0 then 0 else if k >= CLEVER_ENC[#bit_w64] then shl(
+  1,
+  CLEVER_ENC[#bit_w64],
+)
+  - 1 else shl(1, k) - 1;
 
 /// Rotates a [size]-bit unsigned element [elem] right by [r] bits (`size in {2,4,8,16,32,64}`).
 local ror_elem(elem: int, size: int, r: int) -> int {
-  if size < 2 || size > BIT_W64 || r < 0 { elem } else {
+  if size < 2 || size > CLEVER_ENC[#bit_w64] || r < 0 { elem } else {
     m = low_ones(size);
     v = bitAnd(elem, m);
     rot = r mod size;
@@ -121,7 +89,7 @@ local ror_elem(elem: int, size: int, r: int) -> int {
 local replicate_64(elem: int, size: int) -> int = loop {
   initial .acc = bitAnd(elem, low_ones(size));
   initial cur = size;
-  while cur < BIT_W64;
+  while cur < CLEVER_ENC[#bit_w64];
   if cur >= 0 {
     acc' = bitOr(acc, shl(acc, cur));
   };
@@ -139,7 +107,7 @@ local popcount_elem(elem: int, size: int) -> int = loop k {
 local min_repeat_size(val: int) -> int = loop {
   initial .sz = 2;
   initial .found = false;
-  while sz < BIT_W64 && !found;
+  while sz < CLEVER_ENC[#bit_w64] && !found;
   if replicate_64(bitAnd(val, low_ones(sz)), sz) == val {
     found' = true;
   } else {
@@ -172,17 +140,20 @@ local find_bitmask_rot(elem: int, size: int, ones: int) -> int {
 ///
 /// ## Returns
 /// Packed 13-bit `N:immr:imms` encoding in `0..=8191`, or `-1` if unencodable.
-arm64_encode_bitmask_imm(val: int) -> int = if val <= 0 || val >= low_ones(BIT_W64) { -1 } else {
+arm64_encode_bitmask_imm(val: int) -> int = if val <= 0 || val >= low_ones(CLEVER_ENC[#bit_w64]) { -1 } else {
   sz = min_repeat_size(val);
   elem = bitAnd(val, low_ones(sz));
   ones = popcount_elem(elem, sz);
   if ones <= 0 || ones >= sz { -1 } else {
     rot = find_bitmask_rot(elem, sz, ones);
     if rot < 0 { -1 } else {
-      n_bit = if sz == BIT_W64 then 1 else 0;
-      imms_hdr = if sz == BIT_W64 then 0 else bitAnd(bitXor(sz * 2 - 1, MASK_6B), MASK_6B);
+      n_bit = if sz == CLEVER_ENC[#bit_w64] then 1 else 0;
+      imms_hdr = if sz == CLEVER_ENC[#bit_w64] then 0 else bitAnd(
+        bitXor(sz * 2 - 1, CLEVER_ENC[#mask_6b]),
+        CLEVER_ENC[#mask_6b],
+      );
       imms = bitOr(imms_hdr, ones - 1);
-      bitOr(shl(n_bit, PACK_N_SHIFT), bitOr(shl(rot, PACK_IMMR_SHIFT), imms))
+      bitOr(shl(n_bit, CLEVER_ENC[#pack_n_shift]), bitOr(shl(rot, CLEVER_ENC[#pack_immr_shift]), imms))
     }
   }
 };
@@ -197,13 +168,13 @@ arm64_encode_bitmask_imm(val: int) -> int = if val <= 0 || val >= low_ones(BIT_W
 ///
 /// ## Returns
 /// Exact 64-bit bitmask value or `#invalidMask`.
-arm64_decode_bitmask_imm(enc13: int) -> int | #invalidMask = if enc13 < 0 || enc13 > MASK_13B {
+arm64_decode_bitmask_imm(enc13: int) -> int | #invalidMask = if enc13 < 0 || enc13 > CLEVER_ENC[#mask_13b] {
   #invalidMask
 } else {
-  n_bit = bitAnd(shr(enc13, PACK_N_SHIFT), 1);
-  immr = bitAnd(shr(enc13, PACK_IMMR_SHIFT), MASK_6B);
-  imms = bitAnd(enc13, MASK_6B);
-  sz = if n_bit == 1 then BIT_W64 else if bitAnd(imms, 32) == 0 then 32 else if bitAnd(imms, 16)
+  n_bit = bitAnd(shr(enc13, CLEVER_ENC[#pack_n_shift]), 1);
+  immr = bitAnd(shr(enc13, CLEVER_ENC[#pack_immr_shift]), CLEVER_ENC[#mask_6b]);
+  imms = bitAnd(enc13, CLEVER_ENC[#mask_6b]);
+  sz = if n_bit == 1 then CLEVER_ENC[#bit_w64] else if bitAnd(imms, 32) == 0 then 32 else if bitAnd(imms, 16)
     == 0 then 16 else if bitAnd(imms, 8) == 0 then 8 else if bitAnd(imms, 4) == 0 then 4 else if bitAnd(
     imms,
     2,
@@ -250,13 +221,13 @@ arm64_bitmask_enc_valid(enc13: int) -> bool = match arm64_decode_bitmask_imm(enc
 /// ## Returns
 /// Exact 32-bit unsigned AArch64 word, or `-1` on invalid operands.
 enc_clever_fields(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int) -> int {
-  if op >= A64_OP_CCMP_IMM && op <= A64_OP_CCMN_REG {
-    is_imm = op == A64_OP_CCMP_IMM || op == A64_OP_CCMN_IMM;
-    is_sub = if op == A64_OP_CCMP_IMM || op == A64_OP_CCMP_REG then 1 else 0;
+  if op >= A64_CLEVER_OP[#ccmp_imm] && op <= A64_CLEVER_OP[#ccmn_reg] {
+    is_imm = op == A64_CLEVER_OP[#ccmp_imm] || op == A64_CLEVER_OP[#ccmn_imm];
+    is_sub = if op == A64_CLEVER_OP[#ccmp_imm] || op == A64_CLEVER_OP[#ccmp_reg] then 1 else 0;
     op2_ok = if is_imm then in_unsigned(imm, 5) else ok_r30(rm);
     op2 = if is_imm then imm else rm;
-    sel = if is_imm then CCMP_IMM_SEL else 0;
-    if rd != 0 || !ok_r30(rn) || !op2_ok || !in_unsigned(ra, 4) || cond < 0 || cond > A64_COND_MAX_BRANCH {
+    sel = if is_imm then CLEVER_ENC[#ccmp_imm_sel] else 0;
+    if rd != 0 || !ok_r30(rn) || !op2_ok || !in_unsigned(ra, 4) || cond < 0 || cond > A64_COND[#max_branch] {
       -1
     } else {
       bitOr(
@@ -266,7 +237,7 @@ enc_clever_fields(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: i
           bitOr(
             bf(1, 29, 1),
             bitOr(
-              bf(CCMP_FIXED_28_21, 21, 8),
+              bf(CLEVER_ENC[#ccmp_fixed_28_21], 21, 8),
               bitOr(
                 bf(op2, 16, 5),
                 bitOr(bf(cond, 12, 4), bitOr(bf(sel, 10, 2), bitOr(bf(rn, 5, 5), bf(ra, 0, 4)))),
@@ -276,18 +247,18 @@ enc_clever_fields(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: i
         ),
       )
     }
-  } else if op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM {
+  } else if op >= A64_CLEVER_OP[#and_imm] && op <= A64_CLEVER_OP[#eor_imm] {
     if !ok_r(rd) || !ok_r30(rn) || !arm64_bitmask_enc_valid(imm) { -1 } else {
-      opc = op - A64_OP_AND_IMM;
-      n_bit = bitAnd(shr(imm, PACK_N_SHIFT), 1);
-      immr = bitAnd(shr(imm, PACK_IMMR_SHIFT), MASK_6B);
-      imms = bitAnd(imm, MASK_6B);
+      opc = op - A64_CLEVER_OP[#and_imm];
+      n_bit = bitAnd(shr(imm, CLEVER_ENC[#pack_n_shift]), 1);
+      immr = bitAnd(shr(imm, CLEVER_ENC[#pack_immr_shift]), CLEVER_ENC[#mask_6b]);
+      imms = bitAnd(imm, CLEVER_ENC[#mask_6b]);
       bitOr(
         bf(1, 31, 1),
         bitOr(
           bf(opc, 29, 2),
           bitOr(
-            bf(LOG_IMM_FIXED_28_23, 23, 6),
+            bf(CLEVER_ENC[#log_imm_fixed_28_23], 23, 6),
             bitOr(
               bf(n_bit, 22, 1),
               bitOr(bf(immr, 16, 6), bitOr(bf(imms, 10, 6), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
@@ -296,14 +267,14 @@ enc_clever_fields(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: i
         ),
       )
     }
-  } else if op == A64_OP_SMULH {
+  } else if op == A64_CLEVER_OP[#smulh] {
     if !ok_r(rd) || !ok_r(rn) || !ok_r(rm) { -1 } else {
       // `1_00_11011_010_Rm_0_11111_Rn_Rd`: `[30:21] == 218`, `Ra == 31`
       bitOr(
         bf(1, 31, 1),
         bitOr(
           bf(218, 21, 10),
-          bitOr(bf(rm, 16, 5), bitOr(bf(A64_REG_SP, 10, 5), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
+          bitOr(bf(rm, 16, 5), bitOr(bf(A64_REG[#sp], 10, 5), bitOr(bf(rn, 5, 5), bf(rd, 0, 5)))),
         ),
       )
     }
@@ -320,17 +291,20 @@ enc_clever_fields(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: i
 /// ## Returns
 /// Decoded `(op, rd, rn, enc13)` tuple, with `op == -1` on failure.
 dec_clever_log_imm(w: int) -> (int, int, int, int) {
-  if ubits_c(w, 31, 1) != 1 || ubits_c(w, 23, 6) != LOG_IMM_FIXED_28_23 { (-1, 0, 0, 0) } else {
+  if ubits_c(w, 31, 1) != 1 || ubits_c(w, 23, 6) != CLEVER_ENC[#log_imm_fixed_28_23] { (-1, 0, 0, 0) } else {
     opc = ubits_c(w, 29, 2);
     n_bit = ubits_c(w, 22, 1);
     immr = ubits_c(w, 16, 6);
     imms = ubits_c(w, 10, 6);
     rn = ubits_c(w, 5, 5);
     rd = ubits_c(w, 0, 5);
-    enc13 = bitOr(shl(n_bit, PACK_N_SHIFT), bitOr(shl(immr, PACK_IMMR_SHIFT), imms));
-    if opc > 2 || rn > A64_REG_LR || rd > A64_REG_SP || !arm64_bitmask_enc_valid(enc13) {
+    enc13 = bitOr(
+      shl(n_bit, CLEVER_ENC[#pack_n_shift]),
+      bitOr(shl(immr, CLEVER_ENC[#pack_immr_shift]), imms),
+    );
+    if opc > 2 || rn > A64_REG[#lr] || rd > A64_REG[#sp] || !arm64_bitmask_enc_valid(enc13) {
       (-1, 0, 0, 0)
-    } else { (A64_OP_AND_IMM + opc, rd, rn, enc13) }
+    } else { (A64_CLEVER_OP[#and_imm] + opc, rd, rn, enc13) }
   }
 }
 
@@ -346,7 +320,7 @@ dec_clever_log_imm(w: int) -> (int, int, int, int) {
 dec_clever_ccmp(w: int) -> (int, int, int, int, int, int) {
   if ubits_c(w, 31, 1) != 1
     || ubits_c(w, 29, 1) != 1
-    || ubits_c(w, 21, 8) != CCMP_FIXED_28_21
+    || ubits_c(w, 21, 8) != CLEVER_ENC[#ccmp_fixed_28_21]
     || ubits_c(w, 4, 1) != 0 { (-1, 0, 0, 0, 0, 0) } else {
     is_sub = ubits_c(w, 30, 1);
     op2 = ubits_c(w, 16, 5);
@@ -354,13 +328,13 @@ dec_clever_ccmp(w: int) -> (int, int, int, int, int, int) {
     sel = ubits_c(w, 10, 2);
     rn = ubits_c(w, 5, 5);
     nzcv = ubits_c(w, 0, 4);
-    if rn > A64_REG_LR || cond > A64_COND_MAX_BRANCH || sel != 0 && sel != CCMP_IMM_SEL {
+    if rn > A64_REG[#lr] || cond > A64_COND[#max_branch] || sel != 0 && sel != CLEVER_ENC[#ccmp_imm_sel] {
       (-1, 0, 0, 0, 0, 0)
-    } else if sel == CCMP_IMM_SEL {
-      op = if is_sub == 1 then A64_OP_CCMP_IMM else A64_OP_CCMN_IMM;
+    } else if sel == CLEVER_ENC[#ccmp_imm_sel] {
+      op = if is_sub == 1 then A64_CLEVER_OP[#ccmp_imm] else A64_CLEVER_OP[#ccmn_imm];
       (op, rn, 0, nzcv, op2, cond)
-    } else if op2 > A64_REG_LR { (-1, 0, 0, 0, 0, 0) } else {
-      op = if is_sub == 1 then A64_OP_CCMP_REG else A64_OP_CCMN_REG;
+    } else if op2 > A64_REG[#lr] { (-1, 0, 0, 0, 0, 0) } else {
+      op = if is_sub == 1 then A64_CLEVER_OP[#ccmp_reg] else A64_CLEVER_OP[#ccmn_reg];
       (op, rn, op2, nzcv, 0, cond)
     }
   }

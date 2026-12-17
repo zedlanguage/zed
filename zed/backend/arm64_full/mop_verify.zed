@@ -2,78 +2,15 @@
 //! safety verifier over decoded AArch64 machine code (`PortCaps = []`).
 
 import consts.{
-  A64_COND_NE,
-  A64_INSN_BYTES,
-  A64_OP_ADD_IMM,
-  A64_OP_ADD_REG,
-  A64_OP_ADDS_IMM,
-  A64_OP_ADDS_REG,
-  A64_OP_ADRP,
-  A64_OP_ASRV,
-  A64_OP_B,
-  A64_OP_BIC_REG,
-  A64_OP_BL,
-  A64_OP_BLR,
-  A64_OP_BR,
-  A64_OP_BRK,
-  A64_OP_B_COND,
-  A64_OP_CBNZ,
-  A64_OP_CBZ,
-  A64_OP_CLZ_X,
-  A64_OP_CMP_IMM,
-  A64_OP_CMP_REG,
-  A64_OP_CSET,
-  A64_OP_EON_REG,
-  A64_OP_EXTR,
-  A64_OP_FADD_D,
-  A64_OP_FMOV_XD,
-  A64_OP_LDP_D_POST,
-  A64_OP_LDP_OFF,
-  A64_OP_LDP_POST,
-  A64_OP_LDR_D_UOFF,
-  A64_OP_LDR_REG,
-  A64_OP_LDR_UOFF,
-  A64_OP_LDUR,
-  A64_OP_MOVK,
-  A64_OP_MOVZ,
-  A64_OP_MSR_DIT,
-  A64_OP_MUL,
-  A64_OP_NEG,
-  A64_OP_NOP,
-  A64_OP_PMULL_1D,
-  A64_OP_RET,
-  A64_OP_SBFX,
-  A64_OP_SDIV,
-  A64_OP_STP_D_PRE,
-  A64_OP_STP_OFF,
-  A64_OP_STP_PRE,
-  A64_OP_STR_D_UOFF,
-  A64_OP_STR_REG,
-  A64_OP_STR_UOFF,
-  A64_OP_STUR,
-  A64_OP_SUB_IMM,
-  A64_OP_SUB_REG,
-  A64_OP_UBFX,
-  A64_REG_LR,
-  FRAME_SAVED_NONE,
-  MEETS_ERR_CFG,
-  MEETS_ERR_DECODE,
-  MEETS_ERR_DIV,
-  MEETS_ERR_FRAME,
-  MEETS_ERR_SP,
-  MEETS_OK,
-  MEETS_PH_PROLOGUE,
-  MOP_ALU,
-  MOP_BRANCH,
-  MOP_CMP,
-  MOP_LOAD,
-  MOP_OTHER,
-  MOP_REG_FLAGS,
-  MOP_REG_NONE,
-  MOP_SELECT,
-  MOP_STORE,
-  MOP_SYS_CALL_RET,
-  MOP_TRAP,
+  A64_COND,
+  A64_ENC,
+  A64_OP,
+  A64_REG,
+  FRAME_SAVED,
+  MEETS_ERR,
+  MEETS_PH,
+  MOP_KIND,
+  MOP_REG,
   a64_op_is_cond_branch,
   a64_op_is_cond_select,
   a64_op_is_direct_branch,
@@ -88,7 +25,7 @@ import decode.{decode_word};
 
 import encode.{ArmInst};
 
-import encode_clever.{A64_OP_AND_IMM, A64_OP_EOR_IMM, A64_OP_SMULH, a64_op_is_ccmp, a64_op_is_ccmp_reg};
+import encode_clever.{A64_CLEVER_OP, a64_op_is_ccmp, a64_op_is_ccmp_reg};
 
 import isa_tiers.{fill_i, gi, set_i};
 
@@ -107,91 +44,94 @@ local mk_mop(kind: int, dst: int, src1: int, src2: int, imm: int, aux: int) -> M
 
 local lower_arm_mem_ctrl_mops(inst: ArmInst) -> [MOp] {
   op = inst.op;
-  if a64_op_is_gpr_single_load(op) || op == A64_OP_LDR_D_UOFF {
-    idx_r = if op == A64_OP_LDR_REG then inst.rm else MOP_REG_NONE;
-    [mk_mop(MOP_LOAD, inst.rd, inst.rn, idx_r, inst.imm, if op == A64_OP_LDR_D_UOFF then 1 else 0)]
-  } else if a64_op_is_gpr_single_store(op) || op == A64_OP_STR_D_UOFF {
-    idx_r = if op == A64_OP_STR_REG then inst.rm else MOP_REG_NONE;
-    [mk_mop(MOP_STORE, inst.rd, inst.rn, idx_r, inst.imm, if op == A64_OP_STR_D_UOFF then 1 else 0)]
-  } else if op == A64_OP_STP_PRE || op == A64_OP_STP_OFF || op == A64_OP_STP_D_PRE {
-    wb = if op == A64_OP_STP_PRE || op == A64_OP_STP_D_PRE then inst.imm else 0;
-    [mk_mop(MOP_STORE, inst.rd, inst.rn, inst.ra, inst.imm, wb)]
-  } else if op == A64_OP_LDP_POST || op == A64_OP_LDP_OFF || op == A64_OP_LDP_D_POST {
-    wb = if op == A64_OP_LDP_POST || op == A64_OP_LDP_D_POST then inst.imm else 0;
-    [mk_mop(MOP_LOAD, inst.rd, inst.rn, inst.ra, inst.imm, wb)]
-  } else if op >= A64_OP_FADD_D && op <= A64_OP_FMOV_XD || op >= A64_OP_CLZ_X && op <= A64_OP_PMULL_1D {
-    [mk_mop(MOP_OTHER, inst.rd, inst.rn, inst.rm, 0, op)]
-  } else if op == A64_OP_B {
-    [mk_mop(MOP_BRANCH, MOP_REG_NONE, MOP_REG_NONE, MOP_REG_NONE, inst.imm, 0)]
-  } else if op == A64_OP_BL {
-    [mk_mop(MOP_SYS_CALL_RET, A64_REG_LR, MOP_REG_NONE, MOP_REG_NONE, inst.imm, 2)]
-  } else if op == A64_OP_B_COND {
-    [mk_mop(MOP_BRANCH, MOP_REG_NONE, MOP_REG_FLAGS, MOP_REG_NONE, inst.imm, 1)]
-  } else if op == A64_OP_CBZ || op == A64_OP_CBNZ {
-    [mk_mop(MOP_BRANCH, MOP_REG_NONE, inst.rd, MOP_REG_NONE, inst.imm, 1)]
-  } else if op == A64_OP_BR || op == A64_OP_BLR {
-    if op == A64_OP_BLR { [mk_mop(MOP_SYS_CALL_RET, A64_REG_LR, inst.rn, MOP_REG_NONE, 0, 2)] } else {
-      [mk_mop(MOP_BRANCH, MOP_REG_NONE, inst.rn, MOP_REG_NONE, 0, 2)]
-    }
-  } else if op == A64_OP_RET {
-    [mk_mop(MOP_SYS_CALL_RET, MOP_REG_NONE, inst.rn, MOP_REG_NONE, 0, 3)]
-  } else if op == A64_OP_BRK {
-    [mk_mop(MOP_TRAP, MOP_REG_NONE, MOP_REG_NONE, MOP_REG_NONE, inst.imm, 1)]
-  } else if op == A64_OP_MSR_DIT {
-    [mk_mop(MOP_SYS_CALL_RET, MOP_REG_NONE, MOP_REG_NONE, MOP_REG_NONE, 0, inst.imm)]
-  } else { [mk_mop(MOP_OTHER, MOP_REG_NONE, MOP_REG_NONE, MOP_REG_NONE, 0, A64_OP_NOP)] }
+  if a64_op_is_gpr_single_load(op) || op == A64_OP[#ldr_d_uoff] {
+    idx_r = if op == A64_OP[#ldr_reg] then inst.rm else MOP_REG[#none];
+    [mk_mop(MOP_KIND[#load], inst.rd, inst.rn, idx_r, inst.imm, if op == A64_OP[#ldr_d_uoff] then 1 else 0)]
+  } else if a64_op_is_gpr_single_store(op) || op == A64_OP[#str_d_uoff] {
+    idx_r = if op == A64_OP[#str_reg] then inst.rm else MOP_REG[#none];
+    [mk_mop(MOP_KIND[#store], inst.rd, inst.rn, idx_r, inst.imm, if op == A64_OP[#str_d_uoff] then 1 else 0)]
+  } else if op == A64_OP[#stp_pre] || op == A64_OP[#stp_off] || op == A64_OP[#stp_d_pre] {
+    wb = if op == A64_OP[#stp_pre] || op == A64_OP[#stp_d_pre] then inst.imm else 0;
+    [mk_mop(MOP_KIND[#store], inst.rd, inst.rn, inst.ra, inst.imm, wb)]
+  } else if op == A64_OP[#ldp_post] || op == A64_OP[#ldp_off] || op == A64_OP[#ldp_d_post] {
+    wb = if op == A64_OP[#ldp_post] || op == A64_OP[#ldp_d_post] then inst.imm else 0;
+    [mk_mop(MOP_KIND[#load], inst.rd, inst.rn, inst.ra, inst.imm, wb)]
+  } else if op >= A64_OP[#fadd_d] && op <= A64_OP[#fmov_xd]
+    || op >= A64_OP[#clz_x] && op <= A64_OP[#pmull_1d] {
+    [mk_mop(MOP_KIND[#other], inst.rd, inst.rn, inst.rm, 0, op)]
+  } else if op == A64_OP[#b] {
+    [mk_mop(MOP_KIND[#branch], MOP_REG[#none], MOP_REG[#none], MOP_REG[#none], inst.imm, 0)]
+  } else if op == A64_OP[#bl] {
+    [mk_mop(MOP_KIND[#sys_call_ret], A64_REG[#lr], MOP_REG[#none], MOP_REG[#none], inst.imm, 2)]
+  } else if op == A64_OP[#b_cond] {
+    [mk_mop(MOP_KIND[#branch], MOP_REG[#none], MOP_REG[#flags], MOP_REG[#none], inst.imm, 1)]
+  } else if op == A64_OP[#cbz] || op == A64_OP[#cbnz] {
+    [mk_mop(MOP_KIND[#branch], MOP_REG[#none], inst.rd, MOP_REG[#none], inst.imm, 1)]
+  } else if op == A64_OP[#br] || op == A64_OP[#blr] {
+    if op == A64_OP[#blr] {
+      [mk_mop(MOP_KIND[#sys_call_ret], A64_REG[#lr], inst.rn, MOP_REG[#none], 0, 2)]
+    } else { [mk_mop(MOP_KIND[#branch], MOP_REG[#none], inst.rn, MOP_REG[#none], 0, 2)] }
+  } else if op == A64_OP[#ret] {
+    [mk_mop(MOP_KIND[#sys_call_ret], MOP_REG[#none], inst.rn, MOP_REG[#none], 0, 3)]
+  } else if op == A64_OP[#brk] {
+    [mk_mop(MOP_KIND[#trap], MOP_REG[#none], MOP_REG[#none], MOP_REG[#none], inst.imm, 1)]
+  } else if op == A64_OP[#msr_dit] {
+    [mk_mop(MOP_KIND[#sys_call_ret], MOP_REG[#none], MOP_REG[#none], MOP_REG[#none], 0, inst.imm)]
+  } else { [mk_mop(MOP_KIND[#other], MOP_REG[#none], MOP_REG[#none], MOP_REG[#none], 0, A64_OP[#nop])] }
 }
 
 lower_arm_to_mops(inst: ArmInst) -> [MOp] {
   op = inst.op;
-  if op < 0 { [] } else if op == A64_OP_ADD_IMM || op == A64_OP_SUB_IMM {
+  if op < 0 { [] } else if op == A64_OP[#add_imm] || op == A64_OP[#sub_imm] {
     scaled = a64_scaled_add_imm(inst.imm, inst.shift);
-    delta = if op == A64_OP_SUB_IMM then 0 - scaled else scaled;
-    [mk_mop(MOP_ALU, inst.rd, inst.rn, MOP_REG_NONE, delta, 0)]
-  } else if op >= A64_OP_ADDS_IMM && op <= A64_OP_CMP_IMM {
-    if op == A64_OP_CMP_IMM { [mk_mop(MOP_CMP, MOP_REG_NONE, inst.rn, MOP_REG_NONE, inst.imm, 0)] } else {
+    delta = if op == A64_OP[#sub_imm] then 0 - scaled else scaled;
+    [mk_mop(MOP_KIND[#alu], inst.rd, inst.rn, MOP_REG[#none], delta, 0)]
+  } else if op >= A64_OP[#adds_imm] && op <= A64_OP[#cmp_imm] {
+    if op == A64_OP[#cmp_imm] {
+      [mk_mop(MOP_KIND[#cmp], MOP_REG[#none], inst.rn, MOP_REG[#none], inst.imm, 0)]
+    } else {
       [
-        mk_mop(MOP_ALU, inst.rd, inst.rn, MOP_REG_NONE, inst.imm, 0),
-        mk_mop(MOP_CMP, MOP_REG_NONE, inst.rn, MOP_REG_NONE, inst.imm, 0),
+        mk_mop(MOP_KIND[#alu], inst.rd, inst.rn, MOP_REG[#none], inst.imm, 0),
+        mk_mop(MOP_KIND[#cmp], MOP_REG[#none], inst.rn, MOP_REG[#none], inst.imm, 0),
       ]
     }
-  } else if op == A64_OP_ADD_REG
-    || op == A64_OP_SUB_REG
-    || op >= A64_OP_MUL && op <= A64_OP_ASRV
-    || op >= A64_OP_BIC_REG && op <= A64_OP_EON_REG
-    || op >= A64_OP_UBFX && op <= A64_OP_EXTR
-    || op >= A64_OP_AND_IMM && op <= A64_OP_SMULH {
-    src2 = if op == A64_OP_UBFX
-      || op == A64_OP_SBFX
-      || op >= A64_OP_AND_IMM && op <= A64_OP_EOR_IMM then MOP_REG_NONE else inst.rm;
-    [mk_mop(MOP_ALU, inst.rd, inst.rn, src2, inst.imm, op)]
+  } else if op == A64_OP[#add_reg]
+    || op == A64_OP[#sub_reg]
+    || op >= A64_OP[#mul] && op <= A64_OP[#asrv]
+    || op >= A64_OP[#bic_reg] && op <= A64_OP[#eon_reg]
+    || op >= A64_OP[#ubfx] && op <= A64_OP[#extr]
+    || op >= A64_CLEVER_OP[#and_imm] && op <= A64_CLEVER_OP[#smulh] {
+    src2 = if op == A64_OP[#ubfx]
+      || op == A64_OP[#sbfx]
+      || op >= A64_CLEVER_OP[#and_imm] && op <= A64_CLEVER_OP[#eor_imm] then MOP_REG[#none] else inst.rm;
+    [mk_mop(MOP_KIND[#alu], inst.rd, inst.rn, src2, inst.imm, op)]
   } else if a64_op_is_ccmp(op) {
     [
       mk_mop(
-        MOP_CMP,
-        MOP_REG_NONE,
+        MOP_KIND[#cmp],
+        MOP_REG[#none],
         inst.rn,
-        if a64_op_is_ccmp_reg(op) then inst.rm else MOP_REG_NONE,
+        if a64_op_is_ccmp_reg(op) then inst.rm else MOP_REG[#none],
         inst.imm,
         inst.cond,
       ),
     ]
-  } else if op >= A64_OP_ADDS_REG && op <= A64_OP_CMP_REG {
-    if op == A64_OP_CMP_REG { [mk_mop(MOP_CMP, MOP_REG_NONE, inst.rn, inst.rm, 0, 0)] } else {
+  } else if op >= A64_OP[#adds_reg] && op <= A64_OP[#cmp_reg] {
+    if op == A64_OP[#cmp_reg] { [mk_mop(MOP_KIND[#cmp], MOP_REG[#none], inst.rn, inst.rm, 0, 0)] } else {
       [
-        mk_mop(MOP_ALU, inst.rd, inst.rn, inst.rm, 0, 0),
-        mk_mop(MOP_CMP, MOP_REG_NONE, inst.rn, inst.rm, 0, 0),
+        mk_mop(MOP_KIND[#alu], inst.rd, inst.rn, inst.rm, 0, 0),
+        mk_mop(MOP_KIND[#cmp], MOP_REG[#none], inst.rn, inst.rm, 0, 0),
       ]
     }
-  } else if op == A64_OP_NEG {
-    [mk_mop(MOP_ALU, inst.rd, inst.rm, MOP_REG_NONE, 0, 0)]
+  } else if op == A64_OP[#neg] {
+    [mk_mop(MOP_KIND[#alu], inst.rd, inst.rm, MOP_REG[#none], 0, 0)]
   } else if a64_op_is_cond_select(op) {
-    [mk_mop(MOP_SELECT, inst.rd, inst.rn, inst.rm, 0, inst.cond)]
-  } else if op == A64_OP_CSET {
-    [mk_mop(MOP_ALU, inst.rd, MOP_REG_FLAGS, MOP_REG_NONE, 0, inst.cond)]
-  } else if op >= A64_OP_MOVZ && op <= A64_OP_ADRP {
-    src = if op == A64_OP_MOVK then inst.rd else MOP_REG_NONE;
-    [mk_mop(MOP_ALU, inst.rd, src, MOP_REG_NONE, inst.imm, 0)]
+    [mk_mop(MOP_KIND[#select], inst.rd, inst.rn, inst.rm, 0, inst.cond)]
+  } else if op == A64_OP[#cset] {
+    [mk_mop(MOP_KIND[#alu], inst.rd, MOP_REG[#flags], MOP_REG[#none], 0, inst.cond)]
+  } else if op >= A64_OP[#movz] && op <= A64_OP[#adrp] {
+    src = if op == A64_OP[#movk] then inst.rd else MOP_REG[#none];
+    [mk_mop(MOP_KIND[#alu], inst.rd, src, MOP_REG[#none], inst.imm, 0)]
   } else { lower_arm_mem_ctrl_mops(inst) }
 }
 
@@ -209,18 +149,18 @@ local build_ext_branch_targets(words: [int]) -> [int] {
     inst = decode_word(gi(words, pc, -1));
     op = inst.op;
     if a64_op_is_direct_branch(op) {
-      tgt = pc + inst.imm div A64_INSN_BYTES;
+      tgt = pc + inst.imm div A64_ENC[#insn_bytes];
       op2 = decode_word(gi(words, pc + 2, -1)).op;
       op5 = decode_word(gi(words, pc + 5, -1)).op;
-      t_sdiv = tgt < n && decode_word(gi(words, tgt, -1)).op == A64_OP_SDIV;
-      is_g1 = op == A64_OP_CBNZ && tgt == pc + 3 && pc + 2 < n && op2 == A64_OP_BRK;
-      is_g2 = op == A64_OP_CBNZ
+      t_sdiv = tgt < n && decode_word(gi(words, tgt, -1)).op == A64_OP[#sdiv];
+      is_g1 = op == A64_OP[#cbnz] && tgt == pc + 3 && pc + 2 < n && op2 == A64_OP[#brk];
+      is_g2 = op == A64_OP[#cbnz]
         && tgt == pc + 2
         && pc + 1 < n
-        && decode_word(gi(words, pc + 1, -1)).op == A64_OP_BRK;
-      is_g3 = op == A64_OP_B_COND && tgt == pc + 6 && t_sdiv && (op5 == A64_OP_BRK || op5 == A64_OP_B);
-      is_g4 = op == A64_OP_B_COND && tgt == pc + 3 && t_sdiv && (op2 == A64_OP_BRK || op2 == A64_OP_B);
-      if tgt >= 0 && tgt < n && !(op == A64_OP_B && inst.imm == 0) && !is_g1 && !is_g2 && !is_g3 && !is_g4 {
+        && decode_word(gi(words, pc + 1, -1)).op == A64_OP[#brk];
+      is_g3 = op == A64_OP[#b_cond] && tgt == pc + 6 && t_sdiv && (op5 == A64_OP[#brk] || op5 == A64_OP[#b]);
+      is_g4 = op == A64_OP[#b_cond] && tgt == pc + 3 && t_sdiv && (op2 == A64_OP[#brk] || op2 == A64_OP[#b]);
+      if tgt >= 0 && tgt < n && !(op == A64_OP[#b] && inst.imm == 0) && !is_g1 && !is_g2 && !is_g3 && !is_g4 {
         ext' = set_i(ext, tgt, 1);
       };
     };
@@ -237,34 +177,50 @@ local no_ext_target_in(ext_tgt: [int], lo: int, hi: int) -> bool = loop {
   k' = k + 1;
 }.ok;
 
+/// Division-guard sequence window and skip-offset constants (`SDIV`/`UDIV`).
+local DIV_GUARD = {
+  #min_pc -> 10,
+  #cbnz_skip -> 3,
+  #bne1_skip -> 6,
+  #bne2_skip -> 3,
+  #udiv_min_pc -> 2,
+  #udiv_cbnz_skip -> 2,
+  #udiv_lookback -> 3,
+};
+
 local has_div_guard_at(words: [int], ext_tgt: [int], pc: int, op: int, div_reg: int) -> bool = if op
-  == A64_OP_SDIV {
-  if pc < 10 || !no_ext_target_in(ext_tgt, pc - 9, pc) { false } else {
+  == A64_OP[#sdiv] {
+  if pc < DIV_GUARD[#min_pc] || !no_ext_target_in(ext_tgt, pc - 9, pc) { false } else {
     w_cbnz = decode_word(gi(words, pc - 10, -1));
     w_brk1 = decode_word(gi(words, pc - 8, -1));
     w_bne1 = decode_word(gi(words, pc - 6, -1));
     w_bne2 = decode_word(gi(words, pc - 3, -1));
     w_brk2 = decode_word(gi(words, pc - 1, -1));
-    w_cbnz.op == A64_OP_CBNZ
+    w_cbnz.op == A64_OP[#cbnz]
       && w_cbnz.rd == div_reg
-      && w_cbnz.imm == 3 * A64_INSN_BYTES
-      && w_brk1.op == A64_OP_BRK
-      && w_bne1.op == A64_OP_B_COND
-      && w_bne1.cond == A64_COND_NE
-      && w_bne1.imm == 6 * A64_INSN_BYTES
-      && w_bne2.op == A64_OP_B_COND
-      && w_bne2.cond == A64_COND_NE
-      && w_bne2.imm == 3 * A64_INSN_BYTES
-      && (w_brk2.op == A64_OP_BRK || w_brk2.op == A64_OP_B)
+      && w_cbnz.imm == DIV_GUARD[#cbnz_skip] * A64_ENC[#insn_bytes]
+      && w_brk1.op == A64_OP[#brk]
+      && w_bne1.op == A64_OP[#b_cond]
+      && w_bne1.cond == A64_COND[#ne]
+      && w_bne1.imm == DIV_GUARD[#bne1_skip] * A64_ENC[#insn_bytes]
+      && w_bne2.op == A64_OP[#b_cond]
+      && w_bne2.cond == A64_COND[#ne]
+      && w_bne2.imm == DIV_GUARD[#bne2_skip] * A64_ENC[#insn_bytes]
+      && (w_brk2.op == A64_OP[#brk] || w_brk2.op == A64_OP[#b])
   }
 } else {
-  if pc < 2 || !no_ext_target_in(ext_tgt, pc - 1, pc) { false } else {
+  if pc < DIV_GUARD[#udiv_min_pc] || !no_ext_target_in(ext_tgt, pc - 1, pc) { false } else {
     w_brk = decode_word(gi(words, pc - 1, -1));
     w_c2 = decode_word(gi(words, pc - 2, -1));
-    w_c3 = if pc >= 3 then decode_word(gi(words, pc - 3, -1)) else w_c2;
-    w_brk.op == A64_OP_BRK
-      && (w_c2.op == A64_OP_CBNZ && w_c2.rd == div_reg && w_c2.imm == 2 * A64_INSN_BYTES
-        || pc >= 3 && w_c3.op == A64_OP_CBNZ && w_c3.rd == div_reg && w_c3.imm == 3 * A64_INSN_BYTES)
+    w_c3 = if pc >= DIV_GUARD[#udiv_lookback] then decode_word(gi(words, pc - 3, -1)) else w_c2;
+    w_brk.op == A64_OP[#brk]
+      && (w_c2.op == A64_OP[#cbnz]
+        && w_c2.rd == div_reg
+        && w_c2.imm == DIV_GUARD[#udiv_cbnz_skip] * A64_ENC[#insn_bytes]
+        || pc >= DIV_GUARD[#udiv_lookback]
+          && w_c3.op == A64_OP[#cbnz]
+          && w_c3.rd == div_reg
+          && w_c3.imm == DIV_GUARD[#cbnz_skip] * A64_ENC[#insn_bytes])
   }
 };
 
@@ -290,9 +246,9 @@ local next_unvisited(pc_state: [int], cursor: int) -> int = loop {
 
 local scan_all_decode_err(words: [int], err: int) -> int = loop i {
   initial .e = err;
-  while i < words.len && e == MEETS_OK;
+  while i < words.len && e == MEETS_ERR[#ok];
   if decode_word(gi(words, i, -1)).op < 0 {
-    e' = MEETS_ERR_DECODE;
+    e' = MEETS_ERR[#decode];
   };
 }.e;
 
@@ -305,9 +261,10 @@ local finish_meets(
   divs: int,
 ) -> MeetsReport {
   dec_err = scan_all_decode_err(words, err);
-  final_err = if dec_err != MEETS_OK then dec_err else if !saw_exit then MEETS_ERR_CFG else MEETS_OK;
+  final_err = if dec_err
+    != MEETS_ERR[#ok] then dec_err else if !saw_exit then MEETS_ERR[#cfg] else MEETS_ERR[#ok];
   MeetsReport(
-    ok: final_err == MEETS_OK,
+    ok: final_err == MEETS_ERR[#ok],
     error_code: final_err,
     mop_count: mops,
     max_frame_depth: max_depth,
@@ -333,10 +290,9 @@ local meets_inst_check(
   cur_pc: int,
   inst: ArmInst,
   ferr: int,
-) -> int = if inst.op < 0 then MEETS_ERR_DECODE else if ferr != MEETS_OK then ferr else if a64_op_is_div(
-  inst.op,
-)
-  && !has_div_guard_at(words, ext_tgt, cur_pc, inst.op, inst.rm) then MEETS_ERR_DIV else MEETS_OK;
+) -> int = if inst.op < 0 then MEETS_ERR[#decode] else if ferr
+  != MEETS_ERR[#ok] then ferr else if a64_op_is_div(inst.op)
+  && !has_div_guard_at(words, ext_tgt, cur_pc, inst.op, inst.rm) then MEETS_ERR[#div] else MEETS_ERR[#ok];
 
 local struct MeetsWl {
   pc_state: [int],
@@ -365,7 +321,7 @@ local step_meets_active(s: MeetsWl, words: [int], ext_tgt: [int], rel_set: Map(i
   inst = decode_word(gi(words, pc, -1));
   (sp_d, fp_s, fp_set, ph) = unpack_frame(s.cur_pk);
   (fp_sl, lr_sl) = unpack_slots(s.cur_sk);
-  is_rel = (rel_set.get(pc * A64_INSN_BYTES) else #notFound -> 0) != 0;
+  is_rel = (rel_set.get(pc * A64_ENC[#insn_bytes]) else #notFound -> 0) != 0;
   ms = step_meets_frame(inst, words, pc, is_rel, sp_d, fp_s, fp_set, ph, fp_sl, lr_sl);
   ie = meets_inst_check(words, ext_tgt, pc, inst, ms.err);
   s0 = s with {
@@ -373,24 +329,24 @@ local step_meets_active(s: MeetsWl, words: [int], ext_tgt: [int], rel_set: Map(i
     pc_slots = set_i(s.pc_slots, pc, s.cur_sk),
     err = ie,
   };
-  if ie != MEETS_OK { s0 } else {
+  if ie != MEETS_ERR[#ok] { s0 } else {
     op = inst.op;
     npk = pack_frame(ms.sp_d, ms.fp_s, ms.fp_set, ms.ph);
     nsk = pack_slots(ms.fp_slot, ms.lr_slot);
     md = if 0 - ms.sp_d > s0.max_depth then 0 - ms.sp_d else s0.max_depth;
     s1 = s0 with { mops = s0.mops + mop_count_of_inst(inst), max_depth = md };
-    is_tail_b = op == A64_OP_B
+    is_tail_b = op == A64_OP[#b]
       && ms.sp_d == 0
-      && ms.fp_s == FRAME_SAVED_NONE
-      && (is_rel || inst.imm != 0 && pc + inst.imm div A64_INSN_BYTES == 0);
-    if op == A64_OP_RET
-      || op == A64_OP_BRK
+      && ms.fp_s == FRAME_SAVED[#none]
+      && (is_rel || inst.imm != 0 && pc + inst.imm div A64_ENC[#insn_bytes] == 0);
+    if op == A64_OP[#ret]
+      || op == A64_OP[#brk]
       || is_tail_b
-      || op == A64_OP_BR && ms.sp_d == 0 && ms.fp_s == FRAME_SAVED_NONE {
-      s1 with { active = false, saw_exit = s1.saw_exit || op != A64_OP_BRK }
-    } else if op == A64_OP_B {
-      s1 with { cur_pc = pc + inst.imm div A64_INSN_BYTES, cur_pk = npk, cur_sk = nsk }
-    } else if op == A64_OP_BR {
+      || op == A64_OP[#br] && ms.sp_d == 0 && ms.fp_s == FRAME_SAVED[#none] {
+      s1 with { active = false, saw_exit = s1.saw_exit || op != A64_OP[#brk] }
+    } else if op == A64_OP[#b] {
+      s1 with { cur_pc = pc + inst.imm div A64_ENC[#insn_bytes], cur_pk = npk, cur_sk = nsk }
+    } else if op == A64_OP[#br] {
       s1 with { active = false, has_sw = true, sw_pk = npk, sw_sk = nsk }
     } else if a64_op_is_cond_branch(op) {
       (nwp, nwk, nws, nwt) = wl_push_triple(
@@ -398,7 +354,7 @@ local step_meets_active(s: MeetsWl, words: [int], ext_tgt: [int], rel_set: Map(i
         s1.wl_pk,
         s1.wl_sk,
         s1.wtop,
-        pc + inst.imm div A64_INSN_BYTES,
+        pc + inst.imm div A64_ENC[#insn_bytes],
         npk,
         nsk,
       );
@@ -423,7 +379,7 @@ local step_meets_active(s: MeetsWl, words: [int], ext_tgt: [int], rel_set: Map(i
 }
 
 verify_meets_with_relocs(words: [int], reloc_offs: [int]) -> MeetsReport = if words.len == 0 {
-  MeetsReport(ok: false, error_code: MEETS_ERR_CFG, mop_count: 0, max_frame_depth: 0, div_guarded_count: 0)
+  MeetsReport(ok: false, error_code: MEETS_ERR[#cfg], mop_count: 0, max_frame_depth: 0, div_guarded_count: 0)
 } else {
   n = words.len;
   ext_tgt = build_ext_branch_targets(words);
@@ -441,14 +397,14 @@ verify_meets_with_relocs(words: [int], reloc_offs: [int]) -> MeetsReport = if wo
     wl_sk: e,
     wtop: 0,
     cur_pc: 0,
-    cur_pk: pack_frame(0, FRAME_SAVED_NONE, 0, MEETS_PH_PROLOGUE),
+    cur_pk: pack_frame(0, FRAME_SAVED[#none], 0, MEETS_PH[#prologue]),
     cur_sk: pack_slots(-1, -1),
     active: true,
     has_sw: false,
     sw_pk: 0,
     sw_sk: 0,
     sw_scan: 0,
-    err: MEETS_OK,
+    err: MEETS_ERR[#ok],
     mops: 0,
     max_depth: 0,
     divs: 0,
@@ -456,7 +412,7 @@ verify_meets_with_relocs(words: [int], reloc_offs: [int]) -> MeetsReport = if wo
   );
   st = loop {
     initial .s = init;
-    while s.err == MEETS_OK && (s.active || s.wtop > 0 || s.has_sw);
+    while s.err == MEETS_ERR[#ok] && (s.active || s.wtop > 0 || s.has_sw);
     if !s.active && s.wtop > 0 {
       s' = s with {
         cur_pc = gi(s.wl_pc, s.wtop - 1, 0),
@@ -476,12 +432,12 @@ verify_meets_with_relocs(words: [int], reloc_offs: [int]) -> MeetsReport = if wo
         active = nx < n,
       };
     } else if s.cur_pc < 0 || s.cur_pc >= n {
-      s' = s with { err = MEETS_ERR_CFG };
+      s' = s with { err = MEETS_ERR[#cfg] };
     } else if gi(s.pc_state, s.cur_pc, 0) != 0 {
       prev = gi(s.pc_state, s.cur_pc, 0);
       pslot = gi(s.pc_slots, s.cur_pc, 0);
-      je = if prev == s.cur_pk && pslot == s.cur_sk then MEETS_OK else if prev div 32
-        != s.cur_pk div 32 then MEETS_ERR_SP else MEETS_ERR_FRAME;
+      je = if prev == s.cur_pk && pslot == s.cur_sk then MEETS_ERR[#ok] else if prev div 32
+        != s.cur_pk div 32 then MEETS_ERR[#sp] else MEETS_ERR[#frame];
       s' = s with { err = je, active = false };
     } else {
       s' = step_meets_active(s, words, ext_tgt, rel_set);
