@@ -37,6 +37,10 @@ import zir.ir.{Node, Region, ValueDef, ZirModule};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
+local set_region(xs: [Region], idx: int, v: Region) -> [Region] = if idx < 0 || idx >= xs.len { xs } else {
+  xs.set(idx, v) else #outOfBounds -> []
+};
+
 /// Appends one fresh parameter `ValueId` onto region [rid], returning `(m, new_param_vid)`.
 local append_region_param(m: ZirModule, rid: RegionId, fact: EdgeFact) -> (ZirModule, ValueId) {
   r = get_region_at(m, rid);
@@ -44,7 +48,9 @@ local append_region_param(m: ZirModule, rid: RegionId, fact: EdgeFact) -> (ZirMo
   vid = m.values.len;
   vdef = ValueDef(region: rid, origin: #regionParam(rid, pidx), name: #none);
   r2 = r with { params = r.params.push(vid) };
-  regs = m.regions.set(rid, r2) else #outOfBounds -> m.regions;
+  regs = if rid >= 0 && rid < m.regions.len { m.regions.set(rid, r2) else #outOfBounds -> [] } else {
+    m.regions
+  };
   m2 = m with { regions = regs, values = m.values.push(vdef), edge_facts = m.edge_facts.push(fact) };
   (m2, vid)
 }
@@ -64,7 +70,7 @@ local reindex_region_params(m: ZirModule, rid: RegionId) -> ZirModule {
     while i < r.params.len;
     pv = get_int(r.params, i, NO_IDX);
     vdef = ValueDef(region: rid, origin: #regionParam(rid, i), name: #none);
-    vs' = if pv >= 0 && pv < vs.len { vs.set(pv, vdef) else #outOfBounds -> vs } else { vs };
+    vs' = if pv >= 0 && pv < vs.len { vs.set(pv, vdef) else #outOfBounds -> [] } else { vs };
   }.vs;
   m with { values = vals }
 }
@@ -77,7 +83,7 @@ local reindex_node_outputs(m: ZirModule, nid: NodeId, outs: [ValueId]) -> ZirMod
     while i < outs.len;
     ov = get_int(outs, i, NO_IDX);
     vdef = ValueDef(region: nd.region, origin: #nodeOutput(nid, i), name: #none);
-    vs' = if ov >= 0 && ov < vs.len { vs.set(ov, vdef) else #outOfBounds -> vs } else { vs };
+    vs' = if ov >= 0 && ov < vs.len { vs.set(ov, vdef) else #outOfBounds -> [] } else { vs };
   }.vs;
   m with { values = vals }
 }
@@ -88,7 +94,9 @@ local set_node_io(m: ZirModule, nid: NodeId, ins: [ValueId], outs: [ValueId]) ->
   (m2, out_sp) = append_value_pool(m1, outs);
   nd = get_node_at(m2, nid);
   nd2 = nd with { inputs = in_sp, outputs = out_sp };
-  nodes = m2.nodes.set(nid, nd2) else #outOfBounds -> m2.nodes;
+  nodes = if nid >= 0 && nid < m2.nodes.len { m2.nodes.set(nid, nd2) else #outOfBounds -> [] } else {
+    m2.nodes
+  };
   reindex_node_outputs(m2 with { nodes = nodes }, nid, outs)
 }
 
@@ -258,9 +266,8 @@ local splice_filtered_consumers(
   // Set false_br.results = f_params and true_br.results = t_next (replacing old array output).
   fr = get_region_at(m_clean, prod.filter_false_br);
   tr = get_region_at(m_clean, prod.filter_true_br);
-  regs1 = m_clean.regions.set(prod.filter_false_br, fr with { results = f_st.f_params })
-    else #outOfBounds -> m_clean.regions;
-  regs2 = regs1.set(prod.filter_true_br, tr with { results = sp.t_next }) else #outOfBounds -> regs1;
+  regs1 = set_region(m_clean.regions, prod.filter_false_br, fr with { results = f_st.f_params });
+  regs2 = set_region(regs1, prod.filter_true_br, tr with { results = sp.t_next });
   m2 = m_clean with { regions = regs2 };
   (m3, new_gouts) = alloc_node_outputs(m2, prod.filter_gamma, slot_facts);
   m4 = set_node_io(m3, prod.filter_gamma, new_gins, new_gouts);
@@ -297,9 +304,10 @@ local rewrite_guard_gamma_outputs(
       while i < new_t_acc_outs.len;
       a' = a.push(get_int(new_t_acc_outs, i, NO_IDX));
     }.a;
-    regs_g1 = mg1.regions.set(g.br_zero, bz with { results = bz_res }) else #outOfBounds -> mg1.regions;
-    regs_g2 = regs_g1.set(g.br_run, br with { results = br_res }) else #outOfBounds -> regs_g1;
-    mg2 = set_node_io(mg1 with { regions = regs_g2 }, g.gamma_nid, node_ins(mg1, g.gamma_nid), kept_g_outs);
+    g_ins = node_ins(mg1, g.gamma_nid);
+    regs_g1 = set_region(mg1.regions, g.br_zero, bz with { results = bz_res });
+    regs_g2 = set_region(regs_g1, g.br_run, br with { results = br_res });
+    mg2 = set_node_io(mg1 with { regions = regs_g2 }, g.gamma_nid, g_ins, kept_g_outs);
     (mg2, new_g_outs)
   } else { (m, new_t_acc_outs) }
 }

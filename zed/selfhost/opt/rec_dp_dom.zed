@@ -19,7 +19,9 @@ max_dp_table_cells() -> int = 4194304;
 local dom_at(xs: [int], i: int, fb: int) -> int = xs[i] else #outOfBounds -> fb;
 
 /// Updates index `idx` of `xs` to `val` when in bounds.
-local dom_set(xs: [int], idx: int, val: int) -> [int] = xs.set(idx, val) else #outOfBounds -> xs;
+local dom_set(xs: [int], idx: int, val: int) -> [int] = if idx < 0 || idx >= xs.len { xs } else {
+  xs.set(idx, val) else #outOfBounds -> []
+};
 
 /// Allocates a list of `n` copies of `fill`.
 local fill_ints(n: int, fill: int) -> [int] = loop i {

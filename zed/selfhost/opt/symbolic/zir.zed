@@ -143,7 +143,8 @@ local lift_load_param(
           } else if spec.carrier != carrier {
             (arena, assumptions, 0, ref_unsupported_zir_node(nid, "LoadParam type disagrees with parameter"))
           } else {
-            upd = binder_spec_with_may_fail(spec, spec.may_fail || mf);
+            next_mf = spec.may_fail || mf;
+            upd = binder_spec_with_may_fail(spec, next_mf);
             a_next = binder_assumptions_set(assumptions, index, upd);
             (ar1, id) = sym_var(arena, index, carrier);
             (ar1, a_next, id, refusal_ok())

@@ -47,8 +47,12 @@ get_bool(bs: [bool], idx: int, def_v: bool) -> bool {
 
 /// Safely sets boolean at [idx] in [bs].
 local set_bool(bs: [bool], idx: int, v: bool) -> [bool] {
-  if idx < 0 || idx >= bs.len { bs } else { bs.set(idx, v) else #outOfBounds -> bs }
+  if idx < 0 || idx >= bs.len { bs } else { bs.set(idx, v) else #outOfBounds -> [] }
 }
+
+local set_int(xs: [int], idx: int, v: int) -> [int] = if idx < 0 || idx >= xs.len { xs } else {
+  xs.set(idx, v) else #outOfBounds -> []
+};
 
 /// Collects direct `#apply(#direct(fid))` callees of function [fid] in [m].
 local func_direct_callees(m: ZirModule, fid: FuncId) -> [FuncId] {
@@ -130,8 +134,8 @@ local run_tarjan_from(
     initial .f_node: [int] = [start];
     initial .f_pos: [int] = [0];
     initial .tarjan: [int] = [start];
-    initial .d_idx = idx.set(start, timer) else #outOfBounds -> idx;
-    initial .d_low = low.set(start, timer) else #outOfBounds -> low;
+    initial .d_idx = set_int(idx, start, timer);
+    initial .d_low = set_int(low, start, timer);
     initial .d_on = set_bool(on_st, start, true);
     initial .d_rec = rec;
     initial .d_ord = order;
@@ -144,7 +148,7 @@ local run_tarjan_from(
     nbrs = g[u] else #outOfBounds -> empty_e;
     if p < nbrs.len {
       v = get_int(nbrs, p, 0);
-      f_pos_step = f_pos.set(top, p + 1) else #outOfBounds -> f_pos;
+      f_pos_step = set_int(f_pos, top, p + 1);
       if v == u {
         f_pos' = f_pos_step;
         d_rec' = set_bool(d_rec, u, true);
@@ -152,15 +156,15 @@ local run_tarjan_from(
         f_node' = f_node.push(v);
         f_pos' = f_pos_step.push(0);
         tarjan' = tarjan.push(v);
-        d_idx' = d_idx.set(v, d_t) else #outOfBounds -> d_idx;
-        d_low' = d_low.set(v, d_t) else #outOfBounds -> d_low;
+        d_idx' = set_int(d_idx, v, d_t);
+        d_low' = set_int(d_low, v, d_t);
         d_on' = set_bool(d_on, v, true);
         d_t' = d_t + 1;
       } else if get_bool(d_on, v, false) {
         f_pos' = f_pos_step;
         lu = get_int(d_low, u, 0);
         iv = get_int(d_idx, v, 0);
-        d_low' = if iv < lu { d_low.set(u, iv) else #outOfBounds -> d_low } else { d_low };
+        d_low' = if iv < lu { set_int(d_low, u, iv) } else { d_low };
       } else {
         f_pos' = f_pos_step;
       };
@@ -171,7 +175,7 @@ local run_tarjan_from(
         par = get_int(f_node1, f_node1.len - 1, 0);
         lp = get_int(d_low, par, 0);
         lu = get_int(d_low, u, 0);
-        if lu < lp { d_low.set(par, lu) else #outOfBounds -> d_low } else { d_low }
+        if lu < lp { set_int(d_low, par, lu) } else { d_low }
       } else { d_low };
       if get_int(d_low1, u, 0) == get_int(d_idx, u, 0) {
         pop = pop_tarjan_scc(u, tarjan, d_on, d_rec, d_ord);
@@ -334,12 +338,12 @@ analyze_module_funcs(m: ZirModule, cfg: CrossFnFuseConfig) -> FuncAnalysis {
       cnt = check_pure_clonable_body(m, fdef.body, pb);
       if cnt >= 0 {
         pb' = set_bool(pb, fid, true);
-        nc' = nc.set(fid, cnt) else #outOfBounds -> nc;
+        nc' = set_int(nc, fid, cnt);
         if cnt <= cfg.max_callee_nodes {
           pc' = set_bool(pc, fid, true);
           (role, cparams) = classify_func_body_role(m, fdef.body, rs);
-          rs' = rs.set(fid, role) else #outOfBounds -> rs;
-          cp' = cp.set(fid, cparams) else #outOfBounds -> cp;
+          rs' = if fid >= 0 && fid < rs.len { rs.set(fid, role) else #outOfBounds -> [] } else { rs };
+          cp' = if fid >= 0 && fid < cp.len { cp.set(fid, cparams) else #outOfBounds -> [] } else { cp };
         };
       };
     };

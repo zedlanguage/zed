@@ -202,19 +202,23 @@ local prepare_cloned_kind(ctx: CloneCtx, kind: NodeKind, val_map: Map(int, int))
     (c1, #theta(nb))
   },
   #gamma(brs) -> {
-    (c1, sp) = clone_branch_list(ctx, region_slice_arr(ctx.module, brs), #gammaBranch, val_map);
+    br_arr = region_slice_arr(ctx.module, brs);
+    (c1, sp) = clone_branch_list(ctx, br_arr, #gammaBranch, val_map);
     (c1, #gamma(sp))
   },
   #parBool(op, fs, brs) -> {
-    (c1, sp) = clone_branch_list(ctx, region_slice_arr(ctx.module, brs), #parBoolBranch, val_map);
+    br_arr = region_slice_arr(ctx.module, brs);
+    (c1, sp) = clone_branch_list(ctx, br_arr, #parBoolBranch, val_map);
     (c1, #parBool(op, fs, sp))
   },
   #parFork(jm, fm, mask, brs) -> {
-    (c1, sp) = clone_branch_list(ctx, region_slice_arr(ctx.module, brs), #parForkBranch, val_map);
+    br_arr = region_slice_arr(ctx.module, brs);
+    (c1, sp) = clone_branch_list(ctx, br_arr, #parForkBranch, val_map);
     (c1, #parFork(jm, fm, mask, sp))
   },
   #dagSchedule(fm, chs, sidx) -> {
-    (c1, new_chunks) = clone_branch_list(ctx, region_slice_arr(ctx.module, chs), #dagChunk, val_map);
+    ch_arr = region_slice_arr(ctx.module, chs);
+    (c1, new_chunks) = clone_branch_list(ctx, ch_arr, #dagChunk, val_map);
     (m2, new_idx) = clone_dag_schedule_plan(c1.module, sidx, new_chunks);
     (c1 with { module = m2 }, #dagSchedule(fm, new_chunks, new_idx))
   },

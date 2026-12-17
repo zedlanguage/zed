@@ -28,8 +28,11 @@ type AffineWavefrontError = #zeroDims
   | #notUnimodular
   | #negativeSkew;
 
-/// Absolute value of an integer.
 local abs_i(x: int) -> int = if x < 0 { -x } else { x };
+
+local set_row(m: [[int]], i: int, r: [int]) -> [[int]] = if i < 0 || i >= m.len { m } else {
+  m.set(i, r) else #outOfBounds -> []
+};
 
 /// Non-negative greatest common divisor of two integers.
 gcd_int(a: int, b: int) -> int = loop {
@@ -41,10 +44,8 @@ gcd_int(a: int, b: int) -> int = loop {
   y' = r;
 }.x;
 
-/// Safe integer list read with fallback `0`.
 local at_i(xs: [int], idx: int) -> int = match xs[idx] { #outOfBounds -> 0, v -> v };
 
-/// Safe 2D integer row read with fallback `[]`.
 local at_row(m: [[int]], r: int) -> [int] = match m[r] { #outOfBounds -> [], row -> row };
 
 /// Exact integer dot product `a . b` (returns `0` on length mismatch).
@@ -72,14 +73,12 @@ is_primitive(v: [int]) -> bool = loop i {
 }.g
   == 1;
 
-/// Returns `true` iff every element of `v` is `0`.
 local is_zero_vec(v: [int]) -> bool = loop i {
   initial .z = true;
   while i < v.len && z;
   z' = at_i(v, i) == 0;
 }.z;
 
-/// Returns `true` iff every component of every dependence vector is `>= 0`.
 local all_deps_nonneg(deps: [[int]]) -> bool = loop i {
   initial .ok = true;
   while i < deps.len && ok;
@@ -92,7 +91,6 @@ local all_deps_nonneg(deps: [[int]]) -> bool = loop i {
   ok' = row_ok;
 }.ok;
 
-/// Builds the `dims x dims` identity matrix.
 local identity_mat(dims: int) -> [[int]] = loop r {
   initial .rows: [[int]] = [];
   while r < dims;
@@ -271,7 +269,7 @@ local unimodular_completion(normal: [int]) -> [[int]] {
       vj = at_i(vn, j);
       if j != piv && vj != 0 {
         q = vj div vp else #divByZero -> 0;
-        vn' = vn.set(j, vj - q * vp) else #outOfBounds -> vn;
+        vn' = if j >= 0 && j < vn.len { vn.set(j, vj - q * vp) else #outOfBounds -> [] } else { vn };
         src_row = at_row(wn, j);
         piv_row = at_row(wn, piv);
         new_piv = loop c {
@@ -279,7 +277,7 @@ local unimodular_completion(normal: [int]) -> [[int]] {
           while c < dims;
           out' = out.push(at_i(piv_row, c) + q * at_i(src_row, c));
         }.out;
-        wn' = wn.set(piv, new_piv) else #outOfBounds -> wn;
+        wn' = set_row(wn, piv, new_piv);
       }
     };
     v' = step.vn;
@@ -300,8 +298,8 @@ local unimodular_completion(normal: [int]) -> [[int]] {
         out' = out.push(-at_i(rl, c));
       }.out
     } else { rl };
-    w1 = st.winv.set(lead, r0) else #outOfBounds -> st.winv;
-    w1.set(0, top) else #outOfBounds -> w1
+    w1 = set_row(st.winv, lead, r0);
+    set_row(w1, 0, top)
   }
 }
 
@@ -358,8 +356,8 @@ determinant_int(m: [[int]]) -> int {
         a1 = if p == k { a } else {
           rk = at_row(a, k);
           rp = at_row(a, p);
-          t = a.set(k, rp) else #outOfBounds -> a;
-          t.set(p, rk) else #outOfBounds -> t
+          t = set_row(a, k, rp);
+          set_row(t, p, rk)
         };
         s1 = if p == k { sign } else { -sign };
         prow = at_row(a1, k);
@@ -378,7 +376,7 @@ determinant_int(m: [[int]]) -> int {
               };
               cs' = cs.push(val);
             }.cs;
-            mat' = mat.set(r, nrow) else #outOfBounds -> mat;
+            mat' = set_row(mat, r, nrow);
           }
         }.mat;
         a' = a2;

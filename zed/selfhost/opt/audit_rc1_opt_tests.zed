@@ -1,0 +1,79 @@
+//! Pure-Zed regression, parity, and hardware-PMU scaling tests for Perceus `RC=1` fixes in
+//! `zed/selfhost/opt/**`.
+//!
+//! Mirrors: crates/zed-opt/src/lib.rs (opt pass parity and Perceus `RC=1` regression suite).
+
+import opt.const_map_lower.{ConstMapEntry, dedup_const_map_entries, lookup_const_key};
+
+import opt.rec_dp_affine.{determinant_int, solve_affine_wavefront, verify_affine_wavefront_shape};
+
+/// Builds `n` constant-map entries with a fixed key modulus so `dedup_const_map_entries` exercises repeated
+/// in-place `RC=1` array updates (`entries.set(pos, e) else #outOfBounds -> []`).
+local build_dedup_workload(n: int) -> [ConstMapEntry] = loop i {
+  initial .entries: [ConstMapEntry] = [];
+  while i < n;
+  key_id = i mod 8;
+  entries' = entries.push(ConstMapEntry(key: #int(key_id), val_cid: i));
+}.entries;
+
+/// Verifies `dedup_const_map_entries` updates duplicate keys in place with last-write-wins semantics.
+test_const_map_dedup_rc1() -> bool {
+  raw = [
+    ConstMapEntry(key: #int(1), val_cid: 10),
+    ConstMapEntry(key: #int(2), val_cid: 20),
+    ConstMapEntry(key: #int(1), val_cid: 99),
+    ConstMapEntry(key: #int(3), val_cid: 30),
+  ];
+  dedup = dedup_const_map_entries(raw);
+  len_ok = dedup.len == 3;
+  v1_ok = match lookup_const_key(dedup, #int(1)) { #none -> false, v -> v == 99 };
+  v2_ok = match lookup_const_key(dedup, #int(2)) { #none -> false, v -> v == 20 };
+  v3_ok = match lookup_const_key(dedup, #int(3)) { #none -> false, v -> v == 30 };
+  len_ok && v1_ok && v2_ok && v3_ok
+}
+
+/// Verifies `dedup_const_map_entries` preserves insertion order across repeated overwrites.
+test_const_map_dedup_order_rc1() -> bool {
+  dedup = dedup_const_map_entries(build_dedup_workload(32));
+  len_ok = dedup.len == 8;
+  k0_ok = match lookup_const_key(dedup, #int(0)) { #none -> false, v -> v == 24 };
+  k7_ok = match lookup_const_key(dedup, #int(7)) { #none -> false, v -> v == 31 };
+  len_ok && k0_ok && k7_ok
+}
+
+/// Verifies `rec_dp_affine` unimodular determinant and 2D/3D wavefront synthesis under `RC=1` row updates.
+test_rec_dp_affine_rc1() -> bool {
+  det_ok = determinant_int([[1, 2], [3, 5]]) == -1
+    && determinant_int([[2, 0, 1], [1, 3, 0], [0, 1, 2]]) == 13;
+  deps2 = [[1, 0], [0, 1]];
+  wf2_ok = match solve_affine_wavefront(2, deps2) {
+    #ok(shape) -> match verify_affine_wavefront_shape(shape, deps2) { #ok(valid) -> valid, #err(_) -> false },
+    #err(_) -> false,
+  };
+  deps3 = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  wf3_ok = match solve_affine_wavefront(3, deps3) {
+    #ok(shape) -> match verify_affine_wavefront_shape(shape, deps3) { #ok(valid) -> valid, #err(_) -> false },
+    #err(_) -> false,
+  };
+  det_ok && wf2_ok && wf3_ok
+}
+
+/// Hardware-PMU `1x -> 8x` linear scaling benchmark for `dedup_const_map_entries` (`RC=1` in-place `.set`).
+bench_const_map_dedup_rc1(n: int) -> int {
+  entries = build_dedup_workload(n);
+  dedup_const_map_entries(entries).len
+}
+
+/// Hardware-PMU `1x -> 8x` linear scaling benchmark for `solve_affine_wavefront` (`RC=1` row updates).
+bench_rec_dp_affine_rc1(n: int) -> int {
+  deps = [[1, 0], [0, 1]];
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    delta = match solve_affine_wavefront(2, deps) {
+      #ok(shape) -> shape.min_wave_step + shape.max_wave_lag,
+      #err(_) -> 0,
+    };
+    acc' = acc + delta;
+  }.acc
+}

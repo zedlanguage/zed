@@ -253,8 +253,8 @@ local sort_cluster_nodes_by_pos(nids: [NodeId], region_nodes: [NodeId]) -> [Node
       px = pos_of.get(x) else #notFound -> region_nodes.len;
       py = pos_of.get(y) else #notFound -> region_nodes.len;
       a' = if px > py {
-        a1 = a.set(j, y) else #outOfBounds -> a;
-        a1.set(j + 1, x) else #outOfBounds -> a1
+        a1: [int] = if j >= 0 && j < a.len { a.set(j, y) else #outOfBounds -> [] } else { a };
+        if j + 1 >= 0 && j + 1 < a1.len { a1.set(j + 1, x) else #outOfBounds -> [] } else { a1 }
       } else { a };
     }.a;
   }.arr

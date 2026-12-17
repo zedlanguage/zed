@@ -188,12 +188,11 @@ local bridge_extracted_node(em: CertEmitter, eg: EGraph, extracted: ExtractedDag
   (src_cls, f_err) = eg_find_imm(eg, get_int(extracted.source_classes, i, -1));
   ext_node = extracted.nodes[i] else #outOfBounds -> extracted_node_empty();
   if !eg_err_is_ok(f_err) { (em, st, ce_err_egraph(f_err)) } else {
+    ext_ch = ext_node.children;
+    ext_tids = mapped_tids(ext_node, st.tids);
     (em1, ext_tid, e1) = em_intern(
       em,
-      cert_node_with_children(
-        extracted_as_enode(ext_node, ext_node.children),
-        mapped_tids(ext_node, st.tids),
-      ),
+      cert_node_with_children(extracted_as_enode(ext_node, ext_ch), ext_tids),
     );
     st1 = st with { tids = set_int(st.tids, i, ext_tid) };
     chosen = locate_extracted_enode(eg, src_cls, ext_node, extracted.source_classes);

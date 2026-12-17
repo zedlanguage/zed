@@ -223,13 +223,13 @@ rewrite_value_in_regions(m: ZirModule, regions: [RegionId], subst: int ->? Value
         old_v = get_int(p2, idx, NO_IDX);
         new_v = resolve_subst(subst, old_v);
         p2' = if new_v != old_v && idx >= 0 && idx < p2.len {
-          p2.set(idx, new_v) else #outOfBounds -> p2
+          p2.set(idx, new_v) else #outOfBounds -> []
         } else { p2 };
       }.p2;
     }.p;
     new_res = rewrite_val_list(r.results, subst);
     new_r = r with { results = new_res };
-    regs1 = if rid >= 0 && rid < regs.len { regs.set(rid, new_r) else #outOfBounds -> regs } else { regs };
+    regs1 = if rid >= 0 && rid < regs.len { regs.set(rid, new_r) else #outOfBounds -> [] } else { regs };
     vp' = vp1;
     regs' = regs1;
   };
@@ -246,7 +246,9 @@ remove_nodes_from_region(m: ZirModule, rid: RegionId, drop_nodes: [NodeId]) -> Z
       nid = get_int(r.nodes, i, NO_IDX);
       acc' = if contains_int(drop_nodes, nid) then acc else acc.push(nid);
     }.acc;
-    regs = m.regions.set(rid, r with { nodes = kept }) else #outOfBounds -> m.regions;
+    regs = if rid >= 0 && rid < m.regions.len {
+      m.regions.set(rid, r with { nodes = kept }) else #outOfBounds -> []
+    } else { m.regions };
     m with { regions = regs }
   }
 }
@@ -367,7 +369,7 @@ topo_reorder_region(m: ZirModule, rid: RegionId) -> ZirModule {
           while j < nbrs.len;
           v = get_int(nbrs, j, NO_IDX);
           nv = get_int(i2, v, 1) - 1;
-          i3 = i2.set(v, nv) else #outOfBounds -> i2;
+          i3 = if v >= 0 && v < i2.len { i2.set(v, nv) else #outOfBounds -> [] } else { i2 };
           q2' = if nv == 0 then q2.push(v) else q2;
           i2' = i3;
         };
@@ -377,7 +379,9 @@ topo_reorder_region(m: ZirModule, rid: RegionId) -> ZirModule {
         head' = head + 1;
       }.res;
       if ord.len != n { m } else {
-        regs = m.regions.set(rid, r with { nodes = ord }) else #outOfBounds -> m.regions;
+        regs = if rid >= 0 && rid < m.regions.len {
+          m.regions.set(rid, r with { nodes = ord }) else #outOfBounds -> []
+        } else { m.regions };
         m with { regions = regs }
       }
     }

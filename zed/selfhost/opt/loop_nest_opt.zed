@@ -150,7 +150,7 @@ eval_wrap_mod_sum(base: int, n: int, u: int) -> int | #divByZero {
     if u <= 0 {
       if u == 0 { #divByZero } else {
         loop j {
-          initial .acc: int = 0;
+          initial .acc = 0;
           while j < n;
           rem = (base + j) mod u else #divByZero -> 0;
           acc' = acc + rem;

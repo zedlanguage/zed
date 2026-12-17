@@ -257,7 +257,8 @@ em_chain_steps_capped(em: CertEmitter, lhs: int, rhs: int, ids: [int], max_len: 
 /// ## Fails
 /// `LimitExceeded("steps", ..)` when the `Chain` step cannot be pushed.
 em_chain_steps(em: CertEmitter, lhs: int, rhs: int, ids: [int]) -> (CertEmitter, int, CertEmitError) {
-  em_chain_steps_capped(em, lhs, rhs, ids, em.max_chain_len)
+  cap = em.max_chain_len;
+  em_chain_steps_capped(em, lhs, rhs, ids, cap)
 }
 
 /// Makes the final step prove `(init_tid, fin_tid)`, or clears all steps when they are equal

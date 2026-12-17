@@ -73,7 +73,6 @@ inline_small_empty_stats() -> InlineSmallStats = InlineSmallStats(
   skipped_budget: 0,
 );
 
-/// Builds an empty function summary value for out-of-bounds fallback.
 local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
   func_id: id,
   node_count: 0,
@@ -84,7 +83,6 @@ local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
   callees: [],
 );
 
-/// Increments the skip counter corresponding to `kind` (0=rec, 1=crypto, 2=impure, 3=large, 4=budget).
 local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = InlineSmallStats(
   inlined_calls: st.inlined_calls,
   inlined_in_theta: st.inlined_in_theta,
@@ -98,7 +96,6 @@ local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = InlineSmal
   skipped_budget: st.skipped_budget + (if kind == 4 then 1 else 0),
 );
 
-/// Records an inlined call site and any immediately folded tuple/record projections.
 local add_inlined(st: InlineSmallStats, site: InlineCallSite, fold: bool) -> InlineSmallStats {
   fg_t = if fold then site.tuple_gets else 0;
   fg_r = if fold then site.record_gets else 0;
@@ -139,7 +136,7 @@ local can_reach(funcs: [InlineFuncSummary], start: int, target: int) -> bool {
       stack' = rest;
       found' = false;
     } else {
-      vis1 = vis.set(cur, true) else #outOfBounds -> vis;
+      vis1 = if cur >= 0 && cur < vis.len { vis.set(cur, true) else #outOfBounds -> [] } else { vis };
       f = funcs[cur] else #outOfBounds -> empty_func_summary(cur);
       step = loop j {
         initial .st: [int] = rest;
@@ -227,7 +224,9 @@ inline_plan_sweep(
             } else {
               st' = add_inlined(st, site, cfg.fold_projections);
               mg' = mg + nc;
-              cg' = cg.set(site.caller_id, cur_cg + nc) else #outOfBounds -> cg;
+              cg' = if site.caller_id >= 0 && site.caller_id < cg.len {
+                cg.set(site.caller_id, cur_cg + nc) else #outOfBounds -> []
+              } else { cg };
             },
             #recursive -> {
               st' = add_skip(st, 0);
@@ -262,7 +261,7 @@ local mark_func_ids(mask: [bool], ids: [int]) -> [bool] = loop i {
   initial .acc = mask;
   while i < ids.len;
   fid = ids[i] else #outOfBounds -> -1;
-  acc' = if fid >= 0 && fid < acc.len then (acc.set(fid, true) else #outOfBounds -> acc) else acc;
+  acc' = if fid >= 0 && fid < acc.len then (acc.set(fid, true) else #outOfBounds -> []) else acc;
 }.acc;
 
 /// Builds the special-function exclusion mask mirroring Rust `build_special_func_mask` (never inline
@@ -283,8 +282,8 @@ inline_build_special_func_mask(t: SpecialFuncTables) -> [bool] {
     initial .acc = m6;
     while i < t.tier_variant_pairs.len;
     (bf, vf) = t.tier_variant_pairs[i] else #outOfBounds -> (-1, -1);
-    a1 = if bf >= 0 && bf < acc.len then (acc.set(bf, true) else #outOfBounds -> acc) else acc;
-    acc' = if vf >= 0 && vf < a1.len then (a1.set(vf, true) else #outOfBounds -> a1) else a1;
+    a1: [bool] = if bf >= 0 && bf < acc.len then (acc.set(bf, true) else #outOfBounds -> []) else acc;
+    acc' = if vf >= 0 && vf < a1.len then (a1.set(vf, true) else #outOfBounds -> []) else a1;
   }.acc
 }
 

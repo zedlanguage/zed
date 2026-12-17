@@ -152,7 +152,7 @@ dedup_const_map_entries(raw: [ConstMapEntry]) -> [ConstMapEntry] {
     };
     e = raw[i] else #outOfBounds -> ConstMapEntry(key: #int(0), val_cid: 0);
     idx = find_key_index(acc, e.key);
-    acc' = if idx >= 0 { acc.set(idx, e) else #outOfBounds -> acc } else { acc.push(e) };
+    acc' = if idx >= 0 && idx < acc.len { acc.set(idx, e) else #outOfBounds -> [] } else { acc.push(e) };
     i' = i + 1;
   }.acc
 }

@@ -223,7 +223,7 @@ local can_reach_func(funcs: [CrossFnSummary], start: int, target: int) -> bool {
       stack' = rest;
       found' = false;
     } else {
-      vis1 = vis.set(cur, true) else #outOfBounds -> vis;
+      vis1 = if cur >= 0 && cur < vis.len { vis.set(cur, true) else #outOfBounds -> [] } else { vis };
       f = funcs[cur] else #outOfBounds -> empty_summary(cur);
       step = loop j {
         initial .st: [int] = rest;
@@ -371,7 +371,9 @@ local run_enabled_fusion_sweep(
         calls = 1 + site.consumer_ids.len;
         st' = record_commit(st, calls, site.consumer_ids.len >= 2, site.is_range_source);
         mg' = mg + growth;
-        cg' = cg.set(site.caller_id, cur_cg + growth) else #outOfBounds -> cg;
+        cg' = if site.caller_id >= 0 && site.caller_id < cg.len {
+          cg.set(site.caller_id, cur_cg + growth) else #outOfBounds -> []
+        } else { cg };
       }
     }
   }.st

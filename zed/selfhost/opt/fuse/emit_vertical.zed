@@ -337,7 +337,8 @@ run_vertical_fusion_sweep(
   config: FuseConfig,
   batch: RewriteBatch,
 ) -> VerticalSweepOut {
-  s1 = sweep_theta_consumers(m, idx, view, target_builder, config, fill_bools(m.nodes.len, false), batch);
+  visited = fill_bools(m.nodes.len, false);
+  s1 = sweep_theta_consumers(m, idx, view, target_builder, config, visited, batch);
   s2 = loop i {
     initial .cm = s1.module;
     initial .cb = s1.batch;
