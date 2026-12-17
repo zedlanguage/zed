@@ -132,8 +132,7 @@ pub(super) fn collect_switch_chain_with(
     if !scrut_ok(first.scrut, first.kind) {
         return None;
     }
-    let mut total_keys = first.keys.len();
-    let mut cur_fwd: Vec<ValueId> = root_fwd.to_vec();
+    let (mut total_keys, mut cur_fwd) = (first.keys.len(), root_fwd.to_vec());
     let mut accum_aliases: Vec<(ValueId, ValueId)> = Vec::new();
     let mut arms = vec![SwitchArm {
         keys: first.keys,
@@ -144,8 +143,10 @@ pub(super) fn collect_switch_chain_with(
         suffix_rc: Vec::new(),
     }];
     let (mut accum_pre, mut accum_suf, mut cur_else) = (Vec::new(), Vec::new(), else0);
-
-    while skip::bind_else_aliases(ctx.zir, cur_else, &cur_fwd, &mut aliases) {
+    let mut seen_else = FastHashSet::default();
+    while seen_else.insert(cur_else)
+        && skip::bind_else_aliases(ctx.zir, cur_else, &cur_fwd, &mut aliases)
+    {
         let Some(step) =
             try_peel_else_region(ctx, cur_else, first.scrut, first.kind, out_len, &aliases)
         else {
@@ -160,9 +161,7 @@ pub(super) fn collect_switch_chain_with(
         skip::append_else_alias_pairs(ctx.zir, cur_else, &aliases, &mut accum_aliases);
         total_keys = total_keys.saturating_add(step.keys.len());
         accum_pre.extend_from_slice(&step.pre_rc);
-        let mut next_suf = step.suf_rc;
-        next_suf.extend_from_slice(&accum_suf);
-        accum_suf = next_suf;
+        accum_suf.splice(0..0, step.suf_rc);
         cur_fwd = step.fwd_vids;
         arms.push(SwitchArm {
             keys: step.keys,
@@ -174,7 +173,6 @@ pub(super) fn collect_switch_chain_with(
         });
         cur_else = step.next_else;
     }
-
     let is_ct = ctx.ct_scopes.map_or_else(
         || range::is_cryptosafe_switch_scope(ctx.zir, root_rid),
         |ct| ct.is_cryptosafe_switch(root_rid),
@@ -348,11 +346,14 @@ fn peel_close_guards<'a>(
     while let NodeKind::Gamma { branches } = cur_kind
         && cur_inputs.len() == 1
     {
+        if nodes.len() >= 64 {
+            return None;
+        }
         let tag_p = range::unwrap_close_guard(ctx, branches, cur_inputs[0])?;
         let next_nid = zir
             .values
             .get(tag_p)
-            .filter(|val| val.region == region)
+            .filter(|v| v.region == region)
             .and_then(def_node_of)?;
         cur_kind = zir.nodes.get(next_nid).map_or(NodeKind::Return, |n| n.kind);
         cur_inputs = zir.node_inputs(next_nid).unwrap_or(&[]);

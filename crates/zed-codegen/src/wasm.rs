@@ -144,12 +144,12 @@ fn is_wasi_fs_sync(
     let Some(&op_val) = inputs.get(1) else {
         return false;
     };
-    let ValueOrigin::NodeOutput { node: op_node, .. } =
-        zir.values.as_slice()[op_val.0 as usize].origin
+    let Some(ValueOrigin::NodeOutput { node: op_node, .. }) =
+        zir.values.get(op_val).map(|v| v.origin)
     else {
         return false;
     };
-    let NodeKind::Const(cid) = zir.nodes.as_slice()[op_node.0 as usize].kind else {
+    let Some(NodeKind::Const(cid)) = zir.nodes.get(op_node).map(|n| n.kind) else {
         return false;
     };
     match zir.const_val(cid) {

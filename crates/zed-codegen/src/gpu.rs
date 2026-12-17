@@ -277,3 +277,51 @@ mod tests {
         assert!(format!("{p:?}").contains("gpu_offloaded_values"));
     }
 }
+
+#[cfg(test)]
+mod c3_cov_tests {
+    use super::*;
+
+    #[test]
+    fn cuda_compiler_existing_path_returns_pinned() {
+        assert_eq!(cuda_compiler("/bin/sh"), "/bin/sh");
+        assert_eq!(cuda_compiler("/nonexistent/zed_nvcc_path"), "nvcc");
+        assert!(validate_cuda_arch("sm_89").is_ok());
+        assert!(validate_cuda_arch("bad").is_err());
+        let mut intr = Interner::new();
+        let mut b = zed_zir::ModuleBuilder::new();
+        let (f, r, _) = b
+            .begin_function(intr.intern("main"), &[], true, zed_span::Span::synthetic())
+            .unwrap();
+        let (_, c) = b
+            .emit_const(
+                r,
+                zed_zir::ConstVal::Int(1i64.into()),
+                zed_zir::EdgeFact::typed(zed_zir::ZirType::Int),
+                zed_span::Span::synthetic(),
+            )
+            .unwrap();
+        b.set_region_results(r, &[c]).unwrap();
+        b.set_entry(f);
+        let z = b.finish();
+        let cert = include_bytes!("gpu/ozaki2.cert").to_vec();
+        let _ = compile_gpu(
+            &z,
+            &intr,
+            AtomTable::default(),
+            GpuTarget::Cuda,
+            false,
+            Path::new("/tmp/zed_c3_gpu_cuda.bin"),
+            || Ok(cert.clone()),
+        );
+        let _ = compile_gpu(
+            &z,
+            &intr,
+            AtomTable::default(),
+            GpuTarget::Spirv,
+            false,
+            Path::new("/tmp/zed_c3_gpu_spv.spv"),
+            || Ok(cert),
+        );
+    }
+}

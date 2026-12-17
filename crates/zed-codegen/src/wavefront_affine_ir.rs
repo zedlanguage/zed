@@ -11,6 +11,8 @@ use cranelift_codegen::ir::{Function, InstBuilder, MachMemFlags, Type, Value, ty
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
+use crate::CodegenError;
+
 /// Lane combination rule of the strip kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AffineStripCombine {
@@ -60,6 +62,64 @@ pub(crate) struct StripKernelGeom {
     pub(crate) elem: AffineStripElem,
 }
 
+/// Checked row-major flat offset `sum_r d_r * stride_r` of dependence `dep`.
+pub(crate) fn checked_dep_offset(dims: &[usize], dep: &[i32]) -> Option<i64> {
+    let mut off = 0i128;
+    let mut stride = 1i128;
+    for (i, (&n, &x)) in dims.iter().zip(dep).rev().enumerate() {
+        let term = i128::from(x).checked_mul(stride)?;
+        off = off.checked_add(term)?;
+        if i + 1 < dims.len() {
+            stride = stride.checked_mul(i128::try_from(n).ok()?)?;
+        }
+    }
+    i64::try_from(off).ok()
+}
+
+/// Validates that all lane coordinates, ramp strides, volume byte offsets, and
+/// `dep_mask` bounds fit in the target lane width (`i32` for `I32X4`, `i64` for `I64X2`).
+fn bad_strip(why: &str) -> CodegenError {
+    CodegenError::Backend(format!("affine strip kernel: {why}"))
+}
+
+pub(crate) fn validate_strip_geom(
+    dims: &[usize],
+    step: &[i64],
+    deps: &[Vec<i32>],
+    volume: usize,
+    elem: AffineStripElem,
+) -> Result<(), CodegenError> {
+    if volume > (i64::MAX >> 3) as usize {
+        return Err(bad_strip("domain volume overflows i64 byte address range"));
+    }
+    let max_j = (elem.lanes() - 1) as i128;
+    let (min_lane, max_lane) = match elem {
+        AffineStripElem::I32X4 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+        AffineStripElem::I64X2 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+    };
+    for (&n, &v) in dims.iter().zip(step) {
+        let n128 = n as i128;
+        let ramp = max_j * i128::from(v);
+        let hi = (n128 - 1) + ramp.max(0);
+        if n128 > max_lane || ramp.min(0) < min_lane || hi > max_lane {
+            return Err(bad_strip(
+                "lane coordinates exceed SIMD element integer range",
+            ));
+        }
+    }
+    for dep in deps {
+        for (&n, &dk) in dims.iter().zip(dep) {
+            let lim = (n as i128 - 1) + i128::from(dk);
+            if lim < min_lane || lim > max_lane {
+                return Err(bad_strip(
+                    "dependence limit exceeds SIMD element integer range",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn trusted() -> MachMemFlags {
     MachMemFlags::trusted()
 }
@@ -89,7 +149,7 @@ fn splat_const(b: &mut FunctionBuilder<'_>, elem: AffineStripElem, v: i64) -> Va
 fn lane_ramp(b: &mut FunctionBuilder<'_>, elem: AffineStripElem, scale: i64) -> Value {
     let mut v = splat_const(b, elem, 0);
     for j in 1..elem.lanes() {
-        let c = lane_const(b, elem, j as i64 * scale);
+        let c = lane_const(b, elem, (j as i64).wrapping_mul(scale));
         v = b.ins().insertlane(v, c, j as u8);
     }
     v
@@ -120,7 +180,7 @@ fn dep_mask(b: &mut FunctionBuilder<'_>, g: &StripKernelGeom, k: usize, coords: 
                 b.ins().icmp(IntCC::SignedGreaterThanOrEqual, c, lim)
             }
             -1 => {
-                let lim = splat_const(b, g.elem, n as i64 - 1 + i64::from(dk));
+                let lim = splat_const(b, g.elem, (n as i64 - 1).wrapping_add(i64::from(dk)));
                 b.ins().icmp(IntCC::SignedLessThanOrEqual, c, lim)
             }
             _ => continue,

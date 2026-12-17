@@ -33,17 +33,13 @@ pub(crate) struct RegionBceFacts {
 
 impl RegionBceFacts {
     fn record_upper(&mut self, base: ValueId, arr: ValueId, margin: i64) {
-        self.upper_lt_len
-            .entry((base, arr))
-            .and_modify(|m| *m = (*m).max(margin))
-            .or_insert(margin);
+        let e = self.upper_lt_len.entry((base, arr)).or_insert(margin);
+        *e = (*e).max(margin);
     }
 
     fn record_lower(&mut self, base: ValueId, lo: i128) {
-        self.lower_ge
-            .entry(base)
-            .and_modify(|l| *l = (*l).max(lo))
-            .or_insert(lo);
+        let e = self.lower_ge.entry(base).or_insert(lo);
+        *e = (*e).max(lo);
     }
 }
 
@@ -112,13 +108,10 @@ impl BceContext {
             return;
         }
         let const_len = known_array_len.get(*arr).copied().flatten();
-        let const_ok = const_len.is_some_and(|len| {
-            v.known_bounds
-                .get(*idx)
-                .copied()
-                .flatten()
-                .is_some_and(|(lo, hi)| lo >= 0 && hi < len as i128)
-        });
+        let bounds = v.known_bounds.get(*idx).copied().flatten();
+        let const_ok = const_len
+            .zip(bounds)
+            .is_some_and(|(len, (lo, hi))| lo >= 0 && hi < len as i128);
         if const_ok || self.proves_in_bounds(v, rid, *arr, *idx) {
             info.elide_bounds = true;
             stats.elided_bounds_checks += 1;
@@ -297,7 +290,7 @@ impl BceContext {
         if let Some(&g_lo) = facts.lower_ge.get(&idx_base) {
             lo_opt = Some(lo_opt.map_or(g_lo, |prev| prev.max(g_lo)));
         }
-        lo_opt.is_some_and(|lo| lo + i128::from(idx_off) >= 0)
+        lo_opt.is_some_and(|lo| lo.checked_add(i128::from(idx_off)).is_some_and(|s| s >= 0))
     }
 
     fn extract_true_guard_facts(
@@ -462,11 +455,16 @@ fn find_base_case_margin(
 pub(crate) fn build_param_aliases(m: &ZirModule) -> Vec<Option<ValueId>> {
     let mut aliases = vec![None; m.values.len()];
     let map_params = |al: &mut [Option<ValueId>], rid: RegionId, fwd: &[ValueId]| {
-        if let Some(reg) = m.regions.get(rid) {
-            reg.params
-                .iter()
-                .zip(fwd)
-                .for_each(|(&p, &i)| al[p.index()] = Some(i));
+        for (&p, &i) in m
+            .regions
+            .get(rid)
+            .map_or(&[][..], |r| &r.params)
+            .iter()
+            .zip(fwd)
+        {
+            if let Some(s) = al.get_mut(p.index()) {
+                *s = Some(i);
+            }
         }
     };
     for (nid, node) in m.nodes.iter_enumerated() {
@@ -484,8 +482,9 @@ pub(crate) fn build_param_aliases(m: &ZirModule) -> Vec<Option<ValueId>> {
                     .get(node.region)
                     .and_then(|r| r.params.get(index as usize))
                     && let Some(&o) = m.node_outputs(nid).and_then(|os| os.first())
+                    && let Some(s) = aliases.get_mut(o.index())
                 {
-                    aliases[o.index()] = Some(p);
+                    *s = Some(p);
                 }
             }
             _ => {}

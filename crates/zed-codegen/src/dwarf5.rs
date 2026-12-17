@@ -97,7 +97,9 @@ impl Writer for ElfDwarfWriter {
         match address {
             Address::Constant(val) => self.write_udata(val, size),
             Address::Symbol { symbol, addend } => {
-                let offset = self.len() as u64;
+                let Ok(offset) = u64::try_from(self.len()) else {
+                    return Err(gimli::write::Error::OffsetOutOfBounds);
+                };
                 self.relocs.push(DwarfReloc {
                     offset,
                     target: DwarfRelocTarget::Sym(symbol),
@@ -115,12 +117,14 @@ impl Writer for ElfDwarfWriter {
         section: GimliSection,
         size: u8,
     ) -> gimli::write::Result<()> {
-        let offset = self.len() as u64;
+        let offset =
+            u64::try_from(self.len()).map_err(|_| gimli::write::Error::OffsetOutOfBounds)?;
+        let addend = i64::try_from(val).map_err(|_| gimli::write::Error::OffsetOutOfBounds)?;
         self.relocs.push(DwarfReloc {
             offset,
             target: DwarfRelocTarget::Section(section),
             size,
-            addend: val as i64,
+            addend,
         });
         self.write_udata(0, size)
     }
@@ -132,11 +136,13 @@ impl Writer for ElfDwarfWriter {
         section: GimliSection,
         size: u8,
     ) -> gimli::write::Result<()> {
+        let off = u64::try_from(offset).map_err(|_| gimli::write::Error::OffsetOutOfBounds)?;
+        let addend = i64::try_from(val).map_err(|_| gimli::write::Error::OffsetOutOfBounds)?;
         self.relocs.push(DwarfReloc {
-            offset: offset as u64,
+            offset: off,
             target: DwarfRelocTarget::Section(section),
             size,
-            addend: val as i64,
+            addend,
         });
         self.write_udata_at(offset, 0, size)
     }
@@ -328,7 +334,8 @@ fn emit_subprogram_and_lines(
     summary: &mut DwarfSummary,
 ) {
     let sub_id = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
-    let fname_id = dwarf.strings.add(fdbg.name.as_bytes());
+    let fname_clean = sanitize_dwarf_str(&fdbg.name, "<zed_fn>");
+    let fname_id = dwarf.strings.add(fname_clean.as_bytes());
     let sub = dwarf.unit.get_mut(sub_id);
     sub.set(gimli::DW_AT_name, AttributeValue::StringRef(fname_id));
     sub.set(
@@ -423,7 +430,7 @@ fn write_sections_to_object(
     let mut sec_syms: FastHashMap<GimliSection, SymbolId> = FastHashMap::default();
     let mut pending: Vec<(object::write::SectionId, Vec<DwarfReloc>)> = Vec::new();
 
-    sections.for_each(|sec_id, writer| -> Result<(), CodegenError> {
+    sections.for_each_mut(|sec_id, writer| -> Result<(), CodegenError> {
         let data = writer.buf.slice();
         if data.is_empty() {
             return Ok(());
@@ -436,13 +443,19 @@ fn write_sections_to_object(
         product.object.append_section_data(elf_sec, data, 1);
         let ssym = product.object.section_symbol(elf_sec);
         sec_syms.insert(sec_id, ssym);
-        pending.push((elf_sec, writer.relocs.clone()));
+        pending.push((elf_sec, std::mem::take(&mut writer.relocs)));
         Ok(())
     })?;
 
     for (elf_sec, relocs) in pending {
         for r in relocs {
             let symbol = resolve_reloc_symbol(r.target, sym_table, &sec_syms)?;
+            let Some(bit_size) = r.size.checked_mul(8) else {
+                return Err(CodegenError::Dwarf(format!(
+                    "invalid DWARF relocation width {}",
+                    r.size
+                )));
+            };
             product
                 .object
                 .add_relocation(
@@ -454,7 +467,7 @@ fn write_sections_to_object(
                         flags: RelocationFlags::Generic {
                             kind: RelocationKind::Absolute,
                             encoding: RelocationEncoding::Generic,
-                            size: r.size * 8,
+                            size: bit_size,
                         },
                     },
                 )
@@ -470,24 +483,12 @@ pub(crate) fn resolve_reloc_symbol(
     sec_syms: &FastHashMap<GimliSection, SymbolId>,
 ) -> Result<SymbolId, CodegenError> {
     match target {
-        DwarfRelocTarget::Sym(idx) => {
-            if let Some(&sym) = sym_table.get(idx) {
-                Ok(sym)
-            } else {
-                Err(CodegenError::Dwarf(format!(
-                    "missing DWARF symbol index {idx}"
-                )))
-            }
-        }
-        DwarfRelocTarget::Section(target_sec) => {
-            if let Some(&ssym) = sec_syms.get(&target_sec) {
-                Ok(ssym)
-            } else {
-                Err(CodegenError::Dwarf(format!(
-                    "missing target DWARF section {}",
-                    target_sec.name()
-                )))
-            }
-        }
+        DwarfRelocTarget::Sym(idx) => sym_table
+            .get(idx)
+            .copied()
+            .ok_or_else(|| CodegenError::Dwarf(format!("missing DWARF symbol index {idx}"))),
+        DwarfRelocTarget::Section(sec) => sec_syms.get(&sec).copied().ok_or_else(|| {
+            CodegenError::Dwarf(format!("missing target DWARF section {}", sec.name()))
+        }),
     }
 }

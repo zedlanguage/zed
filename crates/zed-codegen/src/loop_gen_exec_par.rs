@@ -107,8 +107,12 @@ pub fn exec_edit_distance_jit(
             reason: "kernel is not Skewed2DWavefront",
         });
     };
-    let (rows, cols) = (a.len() + 1, b.len() + 1);
-    let Some(total) = rows.checked_mul(cols) else {
+    let Some((rows, cols, total)) = a
+        .len()
+        .checked_add(1)
+        .zip(b.len().checked_add(1))
+        .and_then(|(r, c)| r.checked_mul(c).map(|t| (r, c, t)))
+    else {
         return Err(bad_spec("Wavefront2D grid dimensions overflow usize"));
     };
     let mut grid = vec![0i64; total];

@@ -62,6 +62,11 @@ pub fn declare_lambdas<M: Module>(
             body, param_count, ..
         } = node.kind
         {
+            if param_count > u32::from(u16::MAX) {
+                return Err(CodegenError::Backend(
+                    "lambda parameter count exceeds u16 arity limit".to_owned(),
+                ));
+            }
             let cap_count =
                 u32::try_from(zir.node_inputs(nid).map_or(0, <[ValueId]>::len)).unwrap_or(u32::MAX);
             let tail_sig = closure_tail_sig(clif, param_count as usize);

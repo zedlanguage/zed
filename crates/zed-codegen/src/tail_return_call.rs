@@ -52,7 +52,9 @@ pub(crate) fn init_borrowed_flags_from_mask(
 ) -> Vec<Value> {
     let mut flags = Vec::with_capacity(borrowed_meta.len());
     for &(param_idx, _) in borrowed_meta {
-        let flag = if let Some(mask) = tail_borrow_mask {
+        let flag = if let Some(mask) = tail_borrow_mask
+            && param_idx < 64
+        {
             let shifted = if param_idx == 0 {
                 mask
             } else {
@@ -373,14 +375,14 @@ fn build_next_borrow_mask<M: Module>(
     }
     let mut acc = fl.builder.ins().iconst(types::I64, 0);
     for &(t_idx, _) in target_borrowed {
-        let bit_i8 = compute_transfer_owned_flag(
-            fl,
-            inputs[t_idx],
-            next_args[t_idx],
-            caller_slots,
-            forwarded,
-            cleanups,
-        );
+        if t_idx >= 64 {
+            continue;
+        }
+        let (Some(&arg_vid), Some(&arg_val)) = (inputs.get(t_idx), next_args.get(t_idx)) else {
+            continue;
+        };
+        let bit_i8 =
+            compute_transfer_owned_flag(fl, arg_vid, arg_val, caller_slots, forwarded, cleanups);
         let bit_i64 = fl.builder.ins().uextend(types::I64, bit_i8);
         let placed = if t_idx == 0 {
             bit_i64
@@ -459,6 +461,9 @@ fn emit_fueled_direct_return_call<M: Module>(
     }
     if let Some(mask_val) = next_borrow_mask {
         for &(idx, pvid) in target_borrowed {
+            let Some(&arg_val) = (idx < 64).then(|| next_args.get(idx)).flatten() else {
+                continue;
+            };
             let bit = fl.builder.ins().iconst(types::I64, 1i64 << idx);
             let masked = fl.builder.ins().band(mask_val, bit);
             let is_set = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, masked, 0);
@@ -466,7 +471,7 @@ fn emit_fueled_direct_return_call<M: Module>(
             fl.builder.ins().brif(is_set, d_blk, &[], n_blk, &[]);
             fl.builder.switch_to_block(d_blk);
             fl.builder.seal_block(d_blk);
-            emit_dec_ssa_val(fl, pvid, next_args[idx]);
+            emit_dec_ssa_val(fl, pvid, arg_val);
             fl.builder.ins().jump(n_blk, &[]);
             fl.builder.switch_to_block(n_blk);
             fl.builder.seal_block(n_blk);

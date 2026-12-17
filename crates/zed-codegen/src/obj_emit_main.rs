@@ -104,7 +104,10 @@ fn encode_grant_table(
         bytes.push(b'M');
         bytes.extend_from_slice(&norm_limits.max_steps.unwrap_or(u64::MAX).to_le_bytes());
         bytes.extend_from_slice(&norm_limits.max_wall_ns.unwrap_or(u64::MAX).to_le_bytes());
-        let heap = norm_limits.max_heap_bytes.map_or(u64::MAX, |v| v as u64);
+        let heap = match norm_limits.max_heap_bytes {
+            Some(v) => u64::try_from(v).map_err(|_| CodegenError::UnencodableCaps)?,
+            None => u64::MAX,
+        };
         bytes.extend_from_slice(&heap.to_le_bytes());
     }
     let base = decode_port_caps(encode_port_caps(caps));
@@ -204,9 +207,11 @@ pub(crate) fn module_ports_stdout_stderr_only(zir: &ZirModule, names: Option<&In
     zir.nodes.iter_enumerated().all(|(_, n)| match n.kind {
         NodeKind::PortCall { port, op } => {
             op == zed_zir::PortOp::Push
-                && (port.0 == stderr_p
-                    || (port.0 != log_p
-                        && (stdout_p == u32::MAX || port.0 == stdout_p || port.0 == stdio_p)))
+                && ((stderr_p != u32::MAX && port.0 == stderr_p)
+                    || ((log_p == u32::MAX || port.0 != log_p)
+                        && (stdout_p == u32::MAX
+                            || port.0 == stdout_p
+                            || (stdio_p != u32::MAX && port.0 == stdio_p))))
         }
         _ => true,
     })
@@ -257,26 +262,7 @@ pub(crate) fn emit_main_shim<M: Module>(
         None
     };
     let run_sig = aot_run_sig(obj_mod);
-    // Select the narrowest C-ABI runner so `--gc-sections` drops unused port/argv/formatter baggage.
-    let caps_bits = encode_port_caps(&config.port_caps);
-    let slim_ret = config.output_mode != AotOutputMode::PrintResult || flags.ret_is_slim_scalar;
-    let stdout_only_ports =
-        !flags.uses_ports || flags.ports_stdout_stderr_only || (caps_bits & !(2 | 4)) == 0;
-    let needs_log_host =
-        flags.uses_ports && config.port_caps.log && !flags.ports_stdout_stderr_only;
-    let runner = if !grants.is_empty() || needs_log_host || flags.has_foreign_imports {
-        "zed_aot_run"
-    } else if cli_spec.is_some() || (flags.uses_ports && caps_bits != 0) {
-        if stdout_only_ports && slim_ret {
-            "zed_aot_run_stdout_imm"
-        } else {
-            "zed_aot_run_scalar"
-        }
-    } else if slim_ret {
-        "zed_aot_run_pure_imm"
-    } else {
-        "zed_aot_run_pure"
-    };
+    let runner = select_aot_runner(config, flags, cli_spec.is_some(), !grants.is_empty());
     let run_id = obj_mod.declare_function(runner, Linkage::Import, &run_sig)?;
 
     let main_sig = make_sig(obj_mod, &[types::I32, types::I64], &[types::I32]);
@@ -308,6 +294,34 @@ pub(crate) fn emit_main_shim<M: Module>(
     };
     obj_mod.clear_context(&mut ctx);
     Ok(dbg)
+}
+
+// Select the narrowest C-ABI runner so `--gc-sections` drops unused port/argv/formatter baggage.
+fn select_aot_runner(
+    config: &AotConfig,
+    flags: MainShimFlags,
+    has_cli_spec: bool,
+    has_grants: bool,
+) -> &'static str {
+    let caps_bits = encode_port_caps(&config.port_caps);
+    let slim_ret = config.output_mode != AotOutputMode::PrintResult || flags.ret_is_slim_scalar;
+    let stdout_only_ports =
+        !flags.uses_ports || flags.ports_stdout_stderr_only || (caps_bits & !(2 | 4)) == 0;
+    let needs_log_host =
+        flags.uses_ports && config.port_caps.log && !flags.ports_stdout_stderr_only;
+    if has_grants || needs_log_host || flags.has_foreign_imports {
+        "zed_aot_run"
+    } else if has_cli_spec || (flags.uses_ports && caps_bits != 0) {
+        if stdout_only_ports && slim_ret {
+            "zed_aot_run_stdout_imm"
+        } else {
+            "zed_aot_run_scalar"
+        }
+    } else if slim_ret {
+        "zed_aot_run_pure_imm"
+    } else {
+        "zed_aot_run_pure"
+    }
 }
 
 #[expect(

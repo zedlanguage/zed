@@ -145,7 +145,7 @@ pub fn analyze_module_opts(
     let aliases = if enabled {
         build_param_aliases(module)
     } else {
-        Vec::new()
+        Default::default()
     };
     let mut val_reprs = init_val_reprs(module, enabled, &forced_boxed, &aliases, &mut stats);
     for (nid, _) in module.nodes.iter_enumerated() {
@@ -166,13 +166,7 @@ pub fn analyze_module_opts(
             node_opts: &mut node_opts,
             stats: &mut stats,
         };
-        seed_value_facts(
-            module,
-            &forced_boxed,
-            &aliases,
-            &mut state.known_consts,
-            &mut state.known_bounds,
-        );
+        seed_value_facts(&mut state, &aliases);
         for &rid in &order {
             analyze_region(&mut state, rid);
         }
@@ -213,12 +207,10 @@ fn init_val_reprs(
         let is_state = module
             .edge_fact(vid)
             .is_some_and(|f| matches!(f.ty, ZirType::State(_)));
-        let repr = if is_forced {
+        let repr = if is_forced || (!is_state && !enabled) {
             ValRepr::BoxedWord
         } else if is_state {
             ValRepr::UnboxedUnit
-        } else if !enabled {
-            ValRepr::BoxedWord
         } else {
             let base = select_val_repr(module.edge_fact(vid));
             let fit = |(lo, hi)| lo >= i128::from(i64::MIN) && hi <= i128::from(i64::MAX);
@@ -318,17 +310,12 @@ fn select_val_repr(fact: Option<&EdgeFact>) -> ValRepr {
     }
 }
 
-fn seed_value_facts(
-    module: &ZirModule,
-    forced_boxed: &[bool],
-    aliases: &[Option<ValueId>],
-    known_consts: &mut DenseMap<ValueId, Option<ConstScalar>>,
-    known_bounds: &mut DenseMap<ValueId, Option<(i128, i128)>>,
-) {
-    for (vid, _) in module.values.iter_enumerated() {
+fn seed_value_facts(st: &mut RegionOptState<'_>, aliases: &[Option<ValueId>]) {
+    for (vid, _) in st.module.values.iter_enumerated() {
         let (mut c, mut b) = (None, None);
-        if !forced_boxed.get(vid.index()).copied().unwrap_or(false) {
-            if let Some(dom) = module
+        if !st.forced_boxed.get(vid.index()).copied().unwrap_or(false) {
+            if let Some(dom) = st
+                .module
                 .edge_fact(vid)
                 .filter(|f| f.purity == Purity::Pure && f.ty == ZirType::Int)
                 .and_then(|f| f.domain.as_ref())
@@ -336,10 +323,11 @@ fn seed_value_facts(
                 b = domain_i128_bounds(dom);
                 c = domain_singleton_i64(dom).map(ConstScalar::Int);
             }
-            b = b.or_else(|| value_i128_bounds_shallow(module, forced_boxed, aliases, vid, 0));
+            b = b
+                .or_else(|| value_i128_bounds_shallow(st.module, st.forced_boxed, aliases, vid, 0));
         }
-        known_consts.insert(vid, c);
-        known_bounds.insert(vid, b);
+        st.known_consts.insert(vid, c);
+        st.known_bounds.insert(vid, b);
     }
 }
 
@@ -420,7 +408,8 @@ fn is_pure_dce_eligible(m: &ZirModule, kind: NodeKind, outs: &[ValueId], uses: &
             NodeKind::Const(_) | NodeKind::Prim(_) | NodeKind::LoadParam { .. }
         )
         && outs.iter().all(|&v| {
-            uses[v.index()] == 0 && m.edge_fact(v).is_some_and(|f| f.purity == Purity::Pure)
+            uses.get(v.index()).copied() == Some(0)
+                && m.edge_fact(v).is_some_and(|f| f.purity == Purity::Pure)
         })
 }
 
@@ -464,12 +453,19 @@ fn analyze_prim_node(
     if is_tainted(out) || inputs.iter().any(|&v| is_tainted(v)) {
         return;
     }
-    if rc_free && let Some(folded) = try_fold_prim(op, inputs, &st.known_consts) {
+    let pure_one = rc_free
+        && outputs.len() == 1
+        && !matches!(op, PrimOp::WriteHoleSlot)
+        && st
+            .module
+            .edge_fact(out)
+            .is_some_and(|f| f.purity == Purity::Pure);
+    if pure_one && let Some(folded) = try_fold_prim(op, inputs, &st.known_consts) {
         info.const_fold = Some(folded);
         st.known_consts.insert(out, Some(folded));
         if let ConstScalar::Int(k) = folded {
-            let v = i128::from(k);
-            st.known_bounds.insert(out, Some((v, v)));
+            st.known_bounds
+                .insert(out, Some((i128::from(k), i128::from(k))));
         }
         inputs.iter().for_each(|&v| dec_use(st.use_counts, v));
         st.stats.const_folded += 1;
@@ -481,7 +477,7 @@ fn analyze_prim_node(
             .get(v)
             .is_some_and(|&r| r != ValRepr::BoxedWord)
     };
-    if rc_free && inputs.iter().all(unboxed) && (1..=2).contains(&inputs.len()) {
+    if pure_one && inputs.iter().all(unboxed) && (1..=2).contains(&inputs.len()) {
         let key = (op, inputs[0], inputs.get(1).copied());
         if let Some(&prev) = lvn.get(&key) {
             info.cse_alias = Some(prev);

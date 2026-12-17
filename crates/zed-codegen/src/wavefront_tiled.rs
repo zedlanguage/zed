@@ -205,7 +205,7 @@ pub fn decide_wavefront_2d_dispatch(
         };
     }
     let cells = m.checked_mul(n);
-    if cells.is_some_and(|c| c < policy.min_work_quantum) {
+    if m == 0 || n == 0 || cells.is_some_and(|c| c < policy.min_work_quantum) {
         return WavefrontDispatchDecision::InlineSerialRing2 {
             reason: SerialFallbackReason::SubQuantumDomain,
         };
@@ -281,8 +281,8 @@ pub fn detect_certified_wavefront_2d_thetas(zir: &ZirModule) -> Vec<CertifiedWav
             hyp_by_val.insert(entry.value, schedule_id);
         }
     }
-    let has_wf_plans = zir.theta_plans.iter().any(|p| p.wavefront.is_some());
-    if hyp_by_val.is_empty() && !has_wf_plans {
+    let wf_plan_by_span = index_wavefront_theta_plans(zir);
+    if hyp_by_val.is_empty() && wf_plan_by_span.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -307,7 +307,10 @@ pub fn detect_certified_wavefront_2d_thetas(zir: &ZirModule) -> Vec<CertifiedWav
                 normal: [1, 1],
                 theta_plan_index: plan_idx,
             });
-        } else if let Some((matched_idx, tv)) = find_theta_plan_wavefront(zir, nid) {
+        } else if let Some(span) = zir.node_span(nid)
+            && let Some(&matched_idx) = wf_plan_by_span.get(&span)
+            && let Some(&tv) = zir.node_outputs(nid).and_then(<[ValueId]>::first)
+        {
             out.push(CertifiedWavefront2DTheta {
                 outer_theta: nid,
                 inner_theta,
@@ -401,20 +404,29 @@ impl WavefrontTiled2DPlan {
     }
 }
 
+#[cfg(test)]
 fn find_theta_plan_wavefront(zir: &ZirModule, theta_nid: NodeId) -> Option<(usize, ValueId)> {
     let span = zir.node_span(theta_nid)?;
-    let idx = zir.theta_plans.iter().position(|p| {
-        p.span == span
-            && p.wavefront.as_ref().is_some_and(|w| {
-                w.normal == [1, 1]
-                    && !w.dependence_vectors.is_empty()
-                    && w.dependence_vectors
-                        .iter()
-                        .all(|d| matches!(d.as_slice(), [1, 0] | [0, 1] | [1, 1]))
-            })
-    })?;
+    let &idx = index_wavefront_theta_plans(zir).get(&span)?;
     let tv = *zir.node_outputs(theta_nid)?.first()?;
     Some((idx, tv))
+}
+
+fn index_wavefront_theta_plans(zir: &ZirModule) -> zed_hash::FastHashMap<zed_span::Span, usize> {
+    let mut by_span = zed_hash::FastHashMap::default();
+    for (idx, p) in zir.theta_plans.iter().enumerate() {
+        let ok = p.wavefront.as_ref().is_some_and(|w| {
+            w.normal == [1, 1]
+                && !w.dependence_vectors.is_empty()
+                && w.dependence_vectors
+                    .iter()
+                    .all(|d| matches!(d.as_slice(), [1, 0] | [0, 1] | [1, 1]))
+        });
+        if ok {
+            by_span.entry(p.span).or_insert(idx);
+        }
+    }
+    by_span
 }
 
 pub(crate) type WavefrontEmitOut = (

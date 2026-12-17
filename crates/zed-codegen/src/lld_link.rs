@@ -125,8 +125,7 @@ pub fn link_executable_with_native_libs_policy(
             .map_err(|e| link_err(e.to_string()))?;
     }
     let archive = ensure_runtime_archive(&config.archive)?;
-    let linked = link_with_archive(obj, config, &archive, native_libs)?;
-    verify_and_keep_linked_elf(linked)
+    link_with_archive(obj, config, &archive, native_libs)
 }
 
 #[cfg(test)]
@@ -196,7 +195,7 @@ fn link_with_archive(
     }
 
     let size_bytes = fs::metadata(&config.output_path).map_err(io_err)?.len();
-    Ok(LinkedBinary {
+    verify_and_keep_linked_elf(LinkedBinary {
         path: config.output_path.clone(),
         size_bytes,
         linker_used: config.linker,
@@ -248,7 +247,7 @@ pub(crate) fn create_temp_object(
 ) -> Result<TempObjGuard, CodegenError> {
     let parent = temp_parent_dir(output);
     let pid = std::process::id();
-    loop {
+    for _ in 0..10_000 {
         let seq = TMP_OBJ_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!("zed_link_tmp_{pid}_{seq}.o"));
         match OpenOptions::new()
@@ -265,6 +264,10 @@ pub(crate) fn create_temp_object(
             Err(err) => return Err(io_err(err)),
         }
     }
+    Err(io_err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "exhausted temporary object filename attempts",
+    )))
 }
 
 #[cfg(test)]

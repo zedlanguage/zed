@@ -1,12 +1,8 @@
 //! Automatic `d`-D tiled integer-affine hyperplane wavefront dispatch policy and native
 //! Cranelift SIMD-across-the-wavefront strip kernels (`Wave O22B`).
 //!
-//! [`decide_affine_wavefront_dispatch`] generalizes the 2D `[1, 1]` anti-diagonal
-//! decision to any `d >= 1` and any integer normal `n in Z^d`, returning the exact
-//! unimodular shear, tile extents, SIMD step `v in ker(n)`, strip width, and frontier
-//! ring width. [`compile_affine_wavefront_simd_strip_jit`] lowers `W` independent cells
-//! of one hyperplane into a single `I64X2` / `I32X4` vector pass that plugs directly
-//! into `zed_rt_wf_affine_nd_run` as its `WavefrontAffineStripCb`.
+//! Generalizes 2D `[1, 1]` wavefront dispatch to any `d >= 1` and integer normal `n in Z^d`,
+//! and lowers `W`-lane `I64X2`/`I32X4` strip kernels for `zed_rt_wf_affine_nd_run`.
 
 use cranelift_codegen::ir::types;
 use cranelift_jit::{JITBuilder, JITModule};
@@ -23,7 +19,9 @@ use zed_rt::{
 
 use crate::abi_map::make_sig;
 use crate::strategy::{TargetKind, target_profile};
-use crate::wavefront_affine_ir::{StripKernelGeom, build_affine_strip_ir};
+use crate::wavefront_affine_ir::{
+    StripKernelGeom, build_affine_strip_ir, checked_dep_offset, validate_strip_geom,
+};
 use crate::{CodegenError, OptLevel, backend_err, host_isa, host_isa_pic};
 
 pub use crate::wavefront_affine_ir::{AffineStripCombine, AffineStripElem};
@@ -227,18 +225,19 @@ impl AffineSimdStripKernelSpec {
             return Err(bad("cost_dep out of range"));
         }
         if self.elem == AffineStripElem::I32X4 && self.combine != AffineStripCombine::MinPlus {
-            return Err(bad(
-                "I32X4 lanes require MinPlus (wrapping sums need I64X2)",
-            ));
+            return Err(bad("I32X4 lanes require MinPlus"));
         }
         let step = solve_simd_step(spec.normal(), spec.strides())
             .map_err(backend_err)?
             .ok_or_else(|| bad("SIMD strips need d >= 2"))?;
-        let offsets = self
-            .deps
-            .iter()
-            .map(|dep| dep_offset(&self.dims, dep))
-            .collect();
+        validate_strip_geom(&self.dims, &step.step, &self.deps, spec.volume(), self.elem)?;
+        let mut offsets = Vec::with_capacity(self.deps.len());
+        for dep in &self.deps {
+            let Some(off) = checked_dep_offset(&self.dims, dep) else {
+                return Err(bad("dependence linear offset overflows i64"));
+            };
+            offsets.push(off);
+        }
         Ok(StripKernelGeom {
             dims: self.dims.clone(),
             step: step.step,
@@ -258,15 +257,20 @@ impl AffineSimdStripKernelSpec {
             dep.iter()
                 .zip(coords)
                 .zip(&self.dims)
-                .any(|((&dk, &c), &n)| !(0..n as i64).contains(&(c as i64 - i64::from(dk))))
+                .any(|((&dk, &c), &n)| {
+                    let p = i128::from(c as u64) - i128::from(dk);
+                    !(0..i128::from(n as u64)).contains(&p)
+                })
         });
         if boundary {
-            return coords.iter().map(|&c| c as i64).sum();
+            return coords.iter().fold(0i64, |a, &c| a.wrapping_add(c as i64));
         }
         let mut acc: Option<i64> = None;
         for (k, (dep, &w)) in self.deps.iter().zip(&self.weights).enumerate() {
-            let off = dep_offset(&self.dims, dep);
-            let nb = grid.get((flat as i64 - off) as usize).copied().unwrap_or(0);
+            let nb = checked_dep_offset(&self.dims, dep)
+                .and_then(|off| usize::try_from(i128::from(flat as u64) - i128::from(off)).ok())
+                .and_then(|idx| grid.get(idx).copied())
+                .unwrap_or(0);
             let extra = match self.cost_dep {
                 Some(ck) if ck == k => cost.get(flat).copied().unwrap_or(0),
                 _ => 0,
@@ -295,16 +299,6 @@ impl AffineSimdStripKernelSpec {
     }
 }
 
-/// Row-major flat offset `sum_r d_r * stride_r` of dependence `dep` (zero allocation).
-fn dep_offset(dims: &[usize], dep: &[i32]) -> i64 {
-    let (mut off, mut stride) = (0i64, 1i64);
-    for (&n, &x) in dims.iter().zip(dep).rev() {
-        off += i64::from(x) * stride;
-        stride *= n as i64;
-    }
-    off
-}
-
 fn define_strip<M: Module>(
     module: &mut M,
     spec: &AffineSimdStripKernelSpec,
@@ -317,12 +311,8 @@ fn define_strip<M: Module>(
     ctx.func.signature = sig;
     build_affine_strip_ir(&mut ctx.func, module.target_config(), geom);
     if let Some(out) = clif_out {
-        out.push_str(&format!(
-            "; {} ({:?}, W = {})\n",
-            spec.symbol,
-            spec.elem,
-            spec.elem.lanes()
-        ));
+        let (sym, elem, w) = (&spec.symbol, spec.elem, spec.elem.lanes());
+        out.push_str(&format!("; {sym} ({elem:?}, W = {w})\n"));
         out.push_str(&ctx.func.display().to_string());
     }
     module.define_function(fid, &mut ctx)?;
@@ -414,7 +404,14 @@ impl CompiledAffineStripKernel {
         min_work_quantum: usize,
         cost: &[i64],
     ) -> Result<Vec<i64>, WavefrontError> {
-        let volume: usize = self.spec.dims.iter().product();
+        let volume = self
+            .spec
+            .dims
+            .iter()
+            .try_fold(1usize, |a, &d| a.checked_mul(d))
+            .ok_or(WavefrontError::InvalidHyperplane {
+                reason: "affine domain volume overflows usize",
+            })?;
         if self.spec.cost_dep.is_some() && cost.len() != volume {
             return Err(WavefrontError::InvalidGridDims {
                 rows: volume,
@@ -423,13 +420,15 @@ impl CompiledAffineStripKernel {
         }
         let deps_flat: Vec<i32> = self.spec.deps.iter().flatten().copied().collect();
         let lanes = self.spec.elem.lanes() as u64;
-        let mut flags = (lanes << 8) | ((min_work_quantum as u64 & 0xFFFF_FFFF) << 16);
-        if simd {
-            flags |= WF_AFFINE_FLAG_SIMD;
-        }
-        if no_threads {
-            flags |= WF_AFFINE_FLAG_NO_THREADS;
-        }
+        let quantum_u32 = u32::try_from(min_work_quantum).unwrap_or(u32::MAX);
+        let flags = (lanes << 8)
+            | (u64::from(quantum_u32) << 16)
+            | if simd { WF_AFFINE_FLAG_SIMD } else { 0 }
+            | if no_threads {
+                WF_AFFINE_FLAG_NO_THREADS
+            } else {
+                0
+            };
         let mut grid = vec![0i64; volume];
         let (mut fail_w, mut fail_c) = (0usize, 0usize);
         #[expect(
@@ -484,14 +483,14 @@ mod rc_tests {
     #[test]
     fn decode_affine_run_rc_covers_ok_atom_and_invalid_hyperplane() {
         assert_eq!(decode_affine_run_rc(-1, vec![9], 0, 0).unwrap(), vec![9]);
-        assert!(matches!(
+        assert_eq!(
             decode_affine_run_rc(7, Vec::new(), 2, 5),
             Err(WavefrontError::FailureAtom {
                 wave: 2,
                 cell_idx: 5,
                 atom_id: 7
             })
-        ));
+        );
         assert!(matches!(
             decode_affine_run_rc(-2, Vec::new(), 0, 0),
             Err(WavefrontError::InvalidHyperplane { .. })

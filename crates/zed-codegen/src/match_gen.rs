@@ -92,7 +92,10 @@ fn should_use_br_table(slice: &[(i64, Block)]) -> Option<(i64, usize)> {
     }
     let lo = slice[0].0;
     let hi = slice[slice.len() - 1].0;
-    let span = (i128::from(hi) - i128::from(lo) + 1) as u128;
+    if hi < lo {
+        return None;
+    }
+    let span = u128::try_from(i128::from(hi) - i128::from(lo) + 1).ok()?;
     if span <= MAX_BR_TABLE_SPAN && (slice.len() * 4 >= span as usize || span <= 16) {
         Some((lo, span as usize))
     } else {
@@ -130,12 +133,15 @@ fn emit_br_table(
     );
     let mut table_calls = vec![default_call; span];
     for &(k, target) in slice {
-        let offset = (i128::from(k) - i128::from(lo)) as usize;
-        table_calls[offset] = BlockCall::new(
-            target,
-            std::iter::empty(),
-            &mut builder.func.dfg.value_lists,
-        );
+        if let Ok(offset) = usize::try_from(i128::from(k) - i128::from(lo))
+            && let Some(slot) = table_calls.get_mut(offset)
+        {
+            *slot = BlockCall::new(
+                target,
+                std::iter::empty(),
+                &mut builder.func.dfg.value_lists,
+            );
+        }
     }
     let jt = builder.create_jump_table(JumpTableData::new(default_call, &table_calls));
     builder.ins().br_table(idx32, jt);
@@ -175,7 +181,6 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
     let mut merge_blk: Option<Block> = None;
     let default_blk = fl.builder.create_block();
     let key_i64 = extract_switch_key(fl, plan.scrut, plan.kind, default_blk);
-
     let mut key_map: BTreeMap<i64, Block> = BTreeMap::new();
     let mut active_arms: Vec<(Block, &SwitchArm)> = Vec::with_capacity(plan.arms.len());
     for arm in &plan.arms {
@@ -190,10 +195,8 @@ pub(crate) fn try_emit_gamma_switch_chain<M: Module>(
             active_arms.push((blk, arm));
         }
     }
-
     let cases: Vec<(i64, Block)> = key_map.into_iter().collect();
     emit_switch_dispatch(&mut fl.builder, key_i64, &cases, default_blk);
-
     for (blk, arm) in active_arms {
         emit_switch_arm_block(
             fl,

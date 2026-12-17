@@ -54,6 +54,9 @@ impl UnionFind {
     }
 
     fn find(&mut self, mut x: usize) -> usize {
+        if x >= self.parent.len() {
+            return x;
+        }
         while self.parent[x] != x {
             let p = self.parent[x];
             self.parent[x] = self.parent[p];
@@ -63,6 +66,9 @@ impl UnionFind {
     }
 
     fn union(&mut self, a: usize, b: usize) {
+        if a >= self.parent.len() || b >= self.parent.len() {
+            return;
+        }
         let ra = self.find(a);
         let rb = self.find(b);
         if ra != rb {
@@ -101,12 +107,7 @@ pub(crate) fn promote_niched_pair_components(
     let mut uf = UnionFind::new(n);
     let mut disqualified = vec![false; n];
     let func_body_region = collect_func_bodies(module);
-    let rest_funcs = crate::ssa_restitute::collect_needed_restitute_funcs(module, rc_plan);
-    for (fid, fdef) in module.funcs.iter_enumerated() {
-        if rest_funcs.contains(&fid) {
-            disqualify_region_boundary(module, fdef.body, &mut disqualified);
-        }
-    }
+    disqualify_special_funcs(module, rc_plan, &mut disqualified);
     link_and_audit_nodes(
         module,
         rc_plan,
@@ -152,6 +153,20 @@ pub(crate) fn promote_niched_pair_components(
     promoted
 }
 
+fn disqualify_special_funcs(module: &ZirModule, rc_plan: &ModuleRcPlan, disqualified: &mut [bool]) {
+    let rest_funcs = crate::ssa_restitute::collect_needed_restitute_funcs(module, rc_plan);
+    for (fid, fdef) in module.funcs.iter_enumerated() {
+        if rest_funcs.contains(&fid)
+            || module.foreign_import_of(fid).is_some()
+            || module.intrinsic_of(fid).is_some()
+            || module.is_memoized_func(fid)
+            || module.c_exports.iter().any(|e| e.func == fid)
+        {
+            disqualify_region_boundary(module, fdef.body, disqualified);
+        }
+    }
+}
+
 fn is_compatible_boxed_type(ty: &ZirType, sentinel: u32) -> bool {
     match ty {
         ZirType::Unknown => true,
@@ -193,12 +208,8 @@ fn collect_func_bodies(module: &ZirModule) -> Vec<Option<FuncId>> {
 
 fn disqualify_region_boundary(module: &ZirModule, rid: RegionId, disqualified: &mut [bool]) {
     if let Some(reg) = module.regions.get(rid) {
-        for &p in &reg.params {
-            disqualified[p.index()] = true;
-        }
-        for &r in &reg.results {
-            disqualified[r.index()] = true;
-        }
+        mark_all(&reg.params, disqualified);
+        mark_all(&reg.results, disqualified);
     }
 }
 
@@ -305,8 +316,10 @@ fn link_gamma(
     uf: &mut UnionFind,
     disqualified: &mut [bool],
 ) {
-    if let Some(&pred) = inputs.first() {
-        disqualified[pred.index()] = true;
+    if let Some(&pred) = inputs.first()
+        && let Some(slot) = disqualified.get_mut(pred.index())
+    {
+        *slot = true;
     }
     let forwarded = inputs.get(1..).unwrap_or(&[]);
     for &br in branches {
@@ -331,7 +344,9 @@ fn link_gamma(
 
 fn disqualify_subregions(module: &ZirModule, kind: NodeKind, disqualified: &mut [bool]) {
     match kind {
-        NodeKind::Theta { body } => disqualify_region_boundary(module, body, disqualified),
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
+            disqualify_region_boundary(module, body, disqualified);
+        }
         NodeKind::ParBool { branches, .. }
         | NodeKind::ParFork { branches, .. }
         | NodeKind::DagSchedule {
@@ -361,10 +376,14 @@ fn disqualify_subregions(module: &ZirModule, kind: NodeKind, disqualified: &mut 
 fn audit_rc_ops(module: &ZirModule, rc_plan: &ModuleRcPlan, disqualified: &mut [bool]) {
     let check_op = |op: &RcOp, disqualified: &mut [bool]| match *op {
         RcOp::DropResidual { agg, .. } | RcOp::DismantleTake { agg, .. } => {
-            disqualified[agg.index()] = true;
+            if let Some(slot) = disqualified.get_mut(agg.index()) {
+                *slot = true;
+            }
         }
         RcOp::Restitute { value, .. } => {
-            disqualified[value.index()] = true;
+            if let Some(slot) = disqualified.get_mut(value.index()) {
+                *slot = true;
+            }
         }
         RcOp::Dup(_) | RcOp::Drop(_) | RcOp::TryReuse { .. } => {}
     };
@@ -392,6 +411,8 @@ fn audit_rc_ops(module: &ZirModule, rc_plan: &ModuleRcPlan, disqualified: &mut [
 
 fn mark_all(vids: &[ValueId], disqualified: &mut [bool]) {
     for &v in vids {
-        disqualified[v.index()] = true;
+        if let Some(slot) = disqualified.get_mut(v.index()) {
+            *slot = true;
+        }
     }
 }

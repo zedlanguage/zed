@@ -241,6 +241,9 @@ fn all_call_sites_non_escaping(
         return false;
     }
     calls.iter().all(|&call_nid| {
+        let Some(call_region) = zir.nodes.get(call_nid).map(|n| n.region) else {
+            return false;
+        };
         let Some(&[out_vid]) = zir.node_outputs(call_nid) else {
             return false;
         };
@@ -250,15 +253,21 @@ fn all_call_sites_non_escaping(
                 .get(&out_vid)
                 .into_iter()
                 .flatten()
-                .all(|&unid| match (kind, zir.nodes.get(unid).map(|n| n.kind)) {
-                    (ScalarPairKind::Tuple2, Some(NodeKind::Prim(PrimOp::TupleGet(idx)))) => {
-                        idx <= 1
-                    }
-                    (
-                        ScalarPairKind::Record2(f0, f1),
-                        Some(NodeKind::Prim(PrimOp::RecordGet(sym))),
-                    ) => sym == f0 || sym == f1,
-                    _ => false,
+                .all(|&unid| {
+                    let Some(unode) = zir.nodes.get(unid) else {
+                        return false;
+                    };
+                    unode.region == call_region
+                        && match (kind, unode.kind) {
+                            (ScalarPairKind::Tuple2, NodeKind::Prim(PrimOp::TupleGet(idx))) => {
+                                idx <= 1
+                            }
+                            (
+                                ScalarPairKind::Record2(f0, f1),
+                                NodeKind::Prim(PrimOp::RecordGet(sym)),
+                            ) => sym == f0 || sym == f1,
+                            _ => false,
+                        }
                 })
     })
 }

@@ -56,14 +56,19 @@ pub(crate) fn for_each_tainted_dag_result(
                 let tainted = match module.edge_fact(rvid).map(|ef| &ef.ty) {
                     None | Some(ZirType::Unknown | ZirType::Atom(_)) => true,
                     Some(ZirType::Union(arms)) => {
-                        let mut has_atom = false;
-                        for t in arms {
-                            if matches!(t, ZirType::Atom(_)) {
-                                has_atom = true;
-                                break;
+                        let mut stack: Vec<&ZirType> = arms.iter().collect();
+                        let mut has_taint = false;
+                        while let Some(t) = stack.pop() {
+                            match t {
+                                ZirType::Unknown | ZirType::Atom(_) => {
+                                    has_taint = true;
+                                    break;
+                                }
+                                ZirType::Union(nested) => stack.extend(nested.iter()),
+                                _ => {}
                             }
                         }
-                        has_atom
+                        has_taint
                     }
                     _ => false,
                 };

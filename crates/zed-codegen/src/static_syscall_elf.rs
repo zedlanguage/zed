@@ -40,19 +40,11 @@ impl StaticElfArch {
     /// Returns the host Linux architecture when compiled for Linux `x86_64` or `aarch64`.
     #[must_use]
     pub const fn host_linux() -> Option<Self> {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             Some(Self::X86_64)
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
             Some(Self::Aarch64)
-        }
-        #[cfg(not(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "aarch64"),
-        )))]
-        {
+        } else {
             None
         }
     }
@@ -154,8 +146,10 @@ pub fn detect_minimal_static_plan(
     let ret_val = extract_value_result(module, &reg.results)?;
     let ret_const = *consts.get(&ret_val)?;
     let exit_code = apply_return_protocol(ret_const, cli_entry, output_mode, &mut writes)?;
-    let total_bytes: usize = writes.iter().map(|w| w.bytes.len()).sum();
-    if total_bytes > MAX_STATIC_PAYLOAD_BYTES {
+    let total_bytes = writes
+        .iter()
+        .fold(0usize, |acc, w| acc.saturating_add(w.bytes.len()));
+    if total_bytes > MAX_STATIC_PAYLOAD_BYTES || writes.len() > MAX_STATIC_PAYLOAD_BYTES {
         return None;
     }
     Some(MinimalStaticPlan { writes, exit_code })
@@ -172,7 +166,9 @@ fn resolve_stdio_fd(port_id: u32, atoms: &AtomTable, caps: &PortCaps) -> Option<
     if atoms.log_port != u32::MAX && port_id == atoms.log_port {
         return None;
     }
-    if atoms.stdout_port == u32::MAX || port_id == atoms.stdout_port || port_id == atoms.stdio_port
+    if atoms.stdout_port == u32::MAX
+        || port_id == atoms.stdout_port
+        || (atoms.stdio_port != u32::MAX && port_id == atoms.stdio_port)
     {
         return caps.stdout.then_some(1);
     }
@@ -292,14 +288,32 @@ fn format_canonical_ascii_str(s: &str) -> Option<String> {
 /// and a non-executable `PT_GNU_STACK`.
 #[must_use]
 pub fn emit_minimal_static_elf(plan: &MinimalStaticPlan, arch: StaticElfArch) -> Vec<u8> {
+    try_emit_minimal_static_elf(plan, arch).unwrap_or_default()
+}
+
+fn try_emit_minimal_static_elf(plan: &MinimalStaticPlan, arch: StaticElfArch) -> Option<Vec<u8>> {
     let active: Vec<&StaticWrite> = plan
         .writes
         .iter()
-        .filter(|w| !w.bytes.is_empty() && u32::try_from(w.bytes.len()).is_ok())
+        .filter(|w| {
+            !w.bytes.is_empty()
+                && u32::try_from(w.bytes.len()).is_ok()
+                && (arch == StaticElfArch::X86_64 || u16::try_from(w.fd).is_ok())
+        })
         .collect();
+    let total_payload: usize = active
+        .iter()
+        .try_fold(0usize, |acc, w| acc.checked_add(w.bytes.len()))?;
+    if active.len() > MAX_STATIC_PAYLOAD_BYTES
+        || total_payload > MAX_STATIC_PAYLOAD_BYTES
+        || active.iter().any(|w| w.fd > u32::from(u16::MAX))
+    {
+        return None;
+    }
     let code_len = active.len() * arch.write_stub_bytes() + 12;
-    let rodata_off = CODE_FILE_OFF + code_len as u64;
-    let mut rodata = Vec::new();
+    let code_len_u64 = code_len as u64;
+    let rodata_off = CODE_FILE_OFF + code_len_u64;
+    let mut rodata = Vec::with_capacity(total_payload);
     let mut offsets = Vec::with_capacity(active.len());
     for w in &active {
         offsets.push((w.fd, rodata.len() as u64, w.bytes.len() as u32));
@@ -308,63 +322,74 @@ pub fn emit_minimal_static_elf(plan: &MinimalStaticPlan, arch: StaticElfArch) ->
     let load_end = rodata_off + rodata.len() as u64;
     let shstrtab = b"\0.text\0.rodata\0.shstrtab\0";
     let shstr_off = load_end;
-    let sh_off = align_up(shstr_off + shstrtab.len() as u64, 8);
+    let sh_off = (shstr_off + shstrtab.len() as u64 + 7) & !7;
+    let total_cap = (sh_off + 4 * 64) as usize;
 
-    let mut out = Vec::with_capacity((sh_off + 4 * 64) as usize);
+    let mut out = Vec::with_capacity(total_cap);
     emit_elf64_header(&mut out, arch, STATIC_ELF_BASE_VA + CODE_FILE_OFF, sh_off);
     emit_phdr(
         &mut out,
         1,
         5,
-        0,
-        STATIC_ELF_BASE_VA,
-        load_end,
-        load_end,
-        arch.page_align(),
+        [
+            0,
+            STATIC_ELF_BASE_VA,
+            STATIC_ELF_BASE_VA,
+            load_end,
+            load_end,
+            arch.page_align(),
+        ],
     );
-    emit_phdr(&mut out, 0x6474_e551, 6, 0, 0, 0, 0, 16);
+    emit_phdr(&mut out, 0x6474_e551, 6, [0, 0, 0, 0, 0, 16]);
     debug_assert_eq!(out.len() as u64, CODE_FILE_OFF);
-
     match arch {
         StaticElfArch::X86_64 => emit_x86_64_code(&mut out, &offsets, rodata_off, plan.exit_code),
         StaticElfArch::Aarch64 => emit_aarch64_code(&mut out, &offsets, rodata_off, plan.exit_code),
     }
     debug_assert_eq!(out.len() as u64, rodata_off);
-    out.extend_from_slice(&rodata);
+    emit_static_tail(
+        &mut out,
+        &rodata,
+        shstrtab,
+        [code_len_u64, rodata_off, shstr_off, sh_off],
+    )?;
+    Some(out)
+}
+
+fn emit_static_tail(
+    out: &mut Vec<u8>,
+    rodata: &[u8],
+    shstrtab: &[u8],
+    layout: [u64; 4],
+) -> Option<()> {
+    let [code_len, rodata_off, shstr_off, sh_off] = layout;
+    out.extend_from_slice(rodata);
     out.extend_from_slice(shstrtab);
-    while (out.len() as u64) < sh_off {
+    while u64::try_from(out.len()).ok()? < sh_off {
         out.push(0);
     }
-    emit_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0);
-    emit_shdr(
-        &mut out,
-        1,
-        1,
-        6,
-        STATIC_ELF_BASE_VA + CODE_FILE_OFF,
-        CODE_FILE_OFF,
-        code_len as u64,
-        16,
+    let rodata_va = STATIC_ELF_BASE_VA.checked_add(rodata_off)?;
+    let (rlen, slen) = (
+        u64::try_from(rodata.len()).ok()?,
+        u64::try_from(shstrtab.len()).ok()?,
     );
-    emit_shdr(
-        &mut out,
-        7,
-        1,
-        2,
-        STATIC_ELF_BASE_VA + rodata_off,
-        rodata_off,
-        rodata.len() as u64,
-        1,
-    );
-    emit_shdr(&mut out, 15, 3, 0, 0, shstr_off, shstrtab.len() as u64, 1);
-    out
+    let text_va = STATIC_ELF_BASE_VA + CODE_FILE_OFF;
+    for (name, ty, words, align) in [
+        (0u32, 0u32, [0, 0, 0, 0], 0),
+        (1, 1, [6, text_va, CODE_FILE_OFF, code_len], 16),
+        (7, 1, [2, rodata_va, rodata_off, rlen], 1),
+        (15, 3, [0, 0, shstr_off, slen], 1),
+    ] {
+        emit_shdr(out, name, ty, words, align);
+    }
+    Some(())
 }
 
 fn emit_x86_64_code(out: &mut Vec<u8>, writes: &[(u32, u64, u32)], rodata_off: u64, exit_code: u8) {
     for &(fd, rel_off, len) in writes {
         let cur_va = STATIC_ELF_BASE_VA + out.len() as u64;
         let payload_va = STATIC_ELF_BASE_VA + rodata_off + rel_off;
-        let disp = (payload_va as i64 - (cur_va as i64 + 7)) as i32;
+        let disp = (payload_va - (cur_va + 7)) as i32;
         out.extend_from_slice(&[0x4c, 0x8d, 0x25]);
         out.extend_from_slice(&disp.to_le_bytes());
         out.extend_from_slice(&[0x41, 0xbd]);
@@ -389,14 +414,15 @@ fn emit_aarch64_code(
     exit_code: u8,
 ) {
     for &(fd, rel_off, len) in writes {
-        let va = STATIC_ELF_BASE_VA + rodata_off + rel_off;
+        let va = (STATIC_ELF_BASE_VA + rodata_off + rel_off) as u32;
+        let fd_imm = fd;
         let words = [
-            0xd280_0013 | (((va & 0xffff) as u32) << 5),
-            0xf2a0_0013 | ((((va >> 16) & 0xffff) as u32) << 5),
+            0xd280_0013 | ((va & 0xffff) << 5),
+            0xf2a0_0013 | (((va >> 16) & 0xffff) << 5),
             0xd280_0014 | ((len & 0xffff) << 5),
             0xf2a0_0014 | (((len >> 16) & 0xffff) << 5),
             0xd280_0808,
-            0xd280_0000 | ((fd & 0xffff) << 5),
+            0xd280_0000 | (fd_imm << 5),
             0xaa13_03e1,
             0xaa14_03e2,
             0xd400_0001,
@@ -412,87 +438,47 @@ fn emit_aarch64_code(
             out.extend_from_slice(&w.to_le_bytes());
         }
     }
-    let epilogue = [
+    for w in [
         0xd280_0bc8,
         0xd280_0000 | (u32::from(exit_code) << 5),
         0xd400_0001,
-    ];
-    for w in epilogue {
+    ] {
         out.extend_from_slice(&w.to_le_bytes());
     }
 }
 
 fn emit_elf64_header(out: &mut Vec<u8>, arch: StaticElfArch, entry: u64, sh_off: u64) {
-    out.extend_from_slice(b"\x7fELF");
-    out.extend_from_slice(&[2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&arch.e_machine().to_le_bytes());
+    out.extend_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0");
+    for v in [2u16, arch.e_machine()] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out.extend_from_slice(&1u32.to_le_bytes());
-    out.extend_from_slice(&entry.to_le_bytes());
-    out.extend_from_slice(&64u64.to_le_bytes());
-    out.extend_from_slice(&sh_off.to_le_bytes());
+    for v in [entry, 64u64, sh_off] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
     out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&64u16.to_le_bytes());
-    out.extend_from_slice(&56u16.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&64u16.to_le_bytes());
-    out.extend_from_slice(&4u16.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes());
+    for v in [64u16, 56, 2, 64, 4, 3] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fields map 1-to-1 to ELF64 header spec"
-)]
-fn emit_phdr(
-    out: &mut Vec<u8>,
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
-) {
+fn emit_phdr(out: &mut Vec<u8>, p_type: u32, p_flags: u32, words: [u64; 6]) {
     out.extend_from_slice(&p_type.to_le_bytes());
     out.extend_from_slice(&p_flags.to_le_bytes());
-    out.extend_from_slice(&p_offset.to_le_bytes());
-    out.extend_from_slice(&p_vaddr.to_le_bytes());
-    out.extend_from_slice(&p_vaddr.to_le_bytes());
-    out.extend_from_slice(&p_filesz.to_le_bytes());
-    out.extend_from_slice(&p_memsz.to_le_bytes());
-    out.extend_from_slice(&p_align.to_le_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "fields map 1-to-1 to ELF64 header spec"
-)]
-fn emit_shdr(
-    out: &mut Vec<u8>,
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_addralign: u64,
-) {
+fn emit_shdr(out: &mut Vec<u8>, sh_name: u32, sh_type: u32, words: [u64; 4], align: u64) {
     out.extend_from_slice(&sh_name.to_le_bytes());
     out.extend_from_slice(&sh_type.to_le_bytes());
-    out.extend_from_slice(&sh_flags.to_le_bytes());
-    out.extend_from_slice(&sh_addr.to_le_bytes());
-    out.extend_from_slice(&sh_offset.to_le_bytes());
-    out.extend_from_slice(&sh_size.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&sh_addralign.to_le_bytes());
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
     out.extend_from_slice(&0u64.to_le_bytes());
-}
-
-const fn align_up(v: u64, align: u64) -> u64 {
-    let rem = v % align;
-    if rem == 0 { v } else { v + (align - rem) }
+    out.extend_from_slice(&align.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
 }
 
 #[cfg(test)]

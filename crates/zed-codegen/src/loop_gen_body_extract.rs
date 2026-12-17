@@ -84,7 +84,7 @@ impl<'a> BodyExtractor<'a> {
         param_count: usize,
         node_count: usize,
     ) -> Self {
-        let cap = param_count + node_count;
+        let cap = param_count.saturating_add(node_count);
         Self {
             module,
             opt,
@@ -115,6 +115,12 @@ impl<'a> BodyExtractor<'a> {
         idx
     }
 
+    fn set_slot(&mut self, vid: ValueId, slot: u32) {
+        if let Some(dst) = self.val_slots.get_mut(vid.index()) {
+            *dst = Some(slot);
+        }
+    }
+
     pub(crate) fn slot_of(&mut self, vid: ValueId) -> Result<u32, LoopGenError> {
         if let Some(s) = self.val_slots.get(vid.index()).copied().flatten() {
             return Ok(s);
@@ -129,7 +135,7 @@ impl<'a> BodyExtractor<'a> {
             && let Some(NodeKind::Const(cid)) = self.module.nodes.get(node).map(|n| n.kind)
         {
             let slot = self.lower_const(cid)?;
-            self.val_slots[vid.index()] = Some(slot);
+            self.set_slot(vid, slot);
             return Ok(slot);
         }
         let (ty, bounds) = match self.opt.repr(vid) {
@@ -146,7 +152,7 @@ impl<'a> BodyExtractor<'a> {
         self.next_param_idx += 1;
         let slot = self.push(BodyInst::Param(p), ty, bounds);
         self.captures.push(vid);
-        self.val_slots[vid.index()] = Some(slot);
+        self.set_slot(vid, slot);
         Ok(slot)
     }
 
@@ -222,17 +228,15 @@ impl<'a> BodyExtractor<'a> {
         frame: RegionFrame<'a>,
         regions: &mut Vec<RegionFrame<'a>>,
     ) -> Result<(), LoopGenError> {
-        if matches!(frame.yield_to, YieldTarget::Root) {
-            return Ok(());
-        }
-        let slot = self.slot_of(frame.result.unwrap_or(ValueId(0)))?;
         match frame.yield_to {
             YieldTarget::Root => Ok(()),
             YieldTarget::FailOut(out_vid) => {
-                self.val_slots[out_vid.index()] = Some(slot);
+                let slot = self.slot_of(frame.result.unwrap_or(ValueId(0)))?;
+                self.set_slot(out_vid, slot);
                 Ok(())
             }
             YieldTarget::SelectThen(sel) => {
+                let slot = self.slot_of(frame.result.unwrap_or(ValueId(0)))?;
                 self.bind_region_params(sel.br_false, &sel.forwarded);
                 let next = YieldTarget::SelectElse {
                     out_vid: sel.out_vid,
@@ -249,7 +253,7 @@ impl<'a> BodyExtractor<'a> {
                 prev_in_select,
                 then_val,
             } => {
-                let ev = slot;
+                let ev = self.slot_of(frame.result.unwrap_or(ValueId(0)))?;
                 self.in_select_branch = prev_in_select;
                 let ty = self.slot_types[then_val as usize];
                 if ty != self.slot_types[ev as usize] {
@@ -267,7 +271,8 @@ impl<'a> BodyExtractor<'a> {
                     then_val,
                     else_val: ev,
                 };
-                self.val_slots[out_vid.index()] = Some(self.push(inst, ty, nb));
+                let s = self.push(inst, ty, nb);
+                self.set_slot(out_vid, s);
                 Ok(())
             }
         }
@@ -306,11 +311,12 @@ impl<'a> BodyExtractor<'a> {
         }
         match node.kind {
             NodeKind::Const(cid) => {
-                self.val_slots[outputs[0].index()] = Some(self.lower_const(cid)?);
+                let s = self.lower_const(cid)?;
+                self.set_slot(outputs[0], s);
             }
             NodeKind::Prim(op) => {
                 let s = self.lower_prim(nid, op, &in_slots, allow_fail)?;
-                self.val_slots[outputs[0].index()] = Some(s);
+                self.set_slot(outputs[0], s);
             }
             NodeKind::Gamma { branches } => {
                 self.push_gamma(branches, &in_slots, outputs[0], allow_fail, regions)?;
@@ -443,7 +449,7 @@ impl<'a> BodyExtractor<'a> {
     fn bind_region_params(&mut self, rid: RegionId, forwarded: &[u32]) {
         if let Some(reg) = self.module.regions.get(rid) {
             for (&p, &slot) in reg.params.iter().zip(forwarded.iter()) {
-                self.val_slots[p.index()] = Some(slot);
+                self.set_slot(p, slot);
             }
         }
     }

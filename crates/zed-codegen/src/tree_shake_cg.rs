@@ -215,9 +215,12 @@ impl PreparedModule<'_> {
 pub(crate) fn count_contified_per_func(zir: &ZirModule, plan: &ContifyPlan) -> Vec<usize> {
     let mut counts = vec![0usize; zir.funcs.len()];
     for (fid, fdef) in zir.funcs.iter_enumerated() {
-        let mut stack = vec![fdef.body];
+        let (mut stack, mut seen) = (vec![fdef.body], zed_hash::FastHashSet::default());
         let mut count = 0usize;
         while let Some(rid) = stack.pop() {
+            if !seen.insert(rid) {
+                continue;
+            }
             let Some(reg) = zir.regions.get(rid) else {
                 continue;
             };

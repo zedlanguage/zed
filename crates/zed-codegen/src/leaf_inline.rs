@@ -1,7 +1,5 @@
 //! General small leaf-function ZIR inliner (`Wave O15`, `0` `unsafe`).
-//! Inlines tiny, non-recursive, straight-line leaf helper functions into their
-//! call sites during `prepare_module_for_codegen`, before Perceus RC planning
-//! and `proof_opts` unboxing / `FlatVec` LICM analysis.
+//! Inlines tiny leaf helpers into call sites during `prepare_module_for_codegen`.
 
 #![forbid(unsafe_code)]
 
@@ -97,12 +95,8 @@ fn collect_eligible_leaves(zir: &ZirModule) -> FastHashMap<FuncId, usize> {
     let mut blocked: FastHashSet<FuncId> = FastHashSet::default();
     blocked.extend(zir.memoized_funcs.iter().copied());
     blocked.extend(zir.cryptosafe_funcs.iter().copied());
-    for t in &zir.intrinsics {
-        blocked.insert(t.func);
-    }
-    for f in &zir.foreign_imports {
-        blocked.insert(f.func);
-    }
+    blocked.extend(zir.intrinsics.iter().map(|t| t.func));
+    blocked.extend(zir.foreign_imports.iter().map(|f| f.func));
     for e in &zir.c_exports {
         blocked.insert(e.func);
     }
@@ -191,8 +185,13 @@ const fn is_inlineable_prim(op: PrimOp) -> bool {
 
 fn collect_func_regions(zir: &ZirModule, root: RegionId) -> Vec<RegionId> {
     let mut stack = vec![root];
+    let mut visited = vec![false; zir.regions.len()];
     let mut out = Vec::new();
     while let Some(rid) = stack.pop() {
+        if visited.get(rid.index()).copied().unwrap_or(true) {
+            continue;
+        }
+        visited[rid.index()] = true;
         if let Some(reg) = zir.regions.get(rid) {
             out.push(rid);
             for &nid in &reg.nodes {
@@ -322,10 +321,14 @@ fn splice_leaf_call(
         n.kind = NodeKind::Const(unit_cid);
         n.inputs = IdSpan::EMPTY;
     }
-    let out_idx = call_outputs[0].index();
-    zir.edge_facts[out_idx].ty = zed_zir::ZirType::Unit;
-    zir.edge_facts[out_idx].domain = None;
-    zir.edge_facts[out_idx].alias = AliasClass::Unknown;
+    if let Some(fact) = call_outputs
+        .first()
+        .and_then(|v| zir.edge_facts.get_mut(v.index()))
+    {
+        fact.ty = zed_zir::ZirType::Unit;
+        fact.domain = None;
+        fact.alias = AliasClass::Unknown;
+    }
     spliced
 }
 
@@ -479,7 +482,11 @@ fn clone_value_def(
     origin: ValueOrigin,
 ) -> ValueId {
     let name = zir.values.get(old_vid).and_then(|d| d.name);
-    let mut fact = zir.edge_facts[old_vid.index()].clone();
+    let mut fact = zir
+        .edge_facts
+        .get(old_vid.index())
+        .cloned()
+        .unwrap_or_default();
     fact.alias = AliasClass::Unknown;
     let new_vid = zir.values.push(ValueDef {
         region,

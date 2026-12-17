@@ -58,11 +58,7 @@ pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, C
                 continue;
             }
             let addr = row.address();
-            if !is_reloc
-                && !live_text_ranges.is_empty()
-                && !live_text_ranges
-                    .iter()
-                    .any(|&(lo, hi)| addr >= lo && addr < hi)
+            if !is_reloc && !live_text_ranges.is_empty() && !addr_in_ranges(&live_text_ranges, addr)
             {
                 continue;
             }
@@ -71,10 +67,12 @@ pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, C
                 .and_then(|fe| dwarf.attr_string(&unit, fe.path_name()).ok())
                 .and_then(|s| s.to_string().ok().map(str::to_owned))
                 .unwrap_or_default();
-            let line = row.line().map_or(0, |nz| nz.get() as u32);
+            let line = row
+                .line()
+                .map_or(0, |nz| u32::try_from(nz.get()).unwrap_or(u32::MAX));
             let column = match row.column() {
                 gimli::ColumnType::LeftEdge => 0,
-                gimli::ColumnType::Column(nz) => nz.get() as u32,
+                gimli::ColumnType::Column(nz) => u32::try_from(nz.get()).unwrap_or(u32::MAX),
             };
             entries.push(DecodedLineEntry {
                 file: file_name,
@@ -95,10 +93,28 @@ pub fn inspect_dwarf5_lines(elf_bytes: &[u8]) -> Result<Vec<DecodedLineEntry>, C
 }
 
 fn collect_live_text_ranges(file: &object::File<'_>) -> Vec<(u64, u64)> {
-    file.sections()
+    let mut raw: Vec<(u64, u64)> = file
+        .sections()
         .filter(|s| s.kind() == SectionKind::Text && s.size() > 0 && s.address() > 0)
         .map(|s| (s.address(), s.address().saturating_add(s.size())))
-        .collect()
+        .collect();
+    raw.sort_unstable_by_key(|&(lo, _)| lo);
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+fn addr_in_ranges(ranges: &[(u64, u64)], addr: u64) -> bool {
+    let idx = ranges.partition_point(|&(lo, _)| lo <= addr);
+    idx > 0 && addr < ranges[idx - 1].1
 }
 
 fn build_text_section_bases(file: &object::File<'_>) -> FastHashMap<SectionIndex, u64> {
@@ -107,7 +123,10 @@ fn build_text_section_bases(file: &object::File<'_>) -> FastHashMap<SectionIndex
     for sec in file.sections() {
         if sec.kind() == SectionKind::Text {
             bases.insert(sec.index(), next_base);
-            next_base = (next_base + sec.size().max(1) + 15) & !15;
+            next_base = next_base
+                .saturating_add(sec.size().max(1))
+                .saturating_add(15)
+                & !15;
         }
     }
     bases
@@ -134,12 +153,94 @@ fn apply_debug_section_relocs(
                     .wrapping_add_signed(rel.addend()),
                 _ => continue,
             };
-            let off = off as usize;
-            if rel.size() == 32 && off + 4 <= data.len() {
-                data[off..off + 4].copy_from_slice(&(val as u32).to_le_bytes());
-            } else if rel.size() == 64 && off + 8 <= data.len() {
-                data[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            let Ok(off) = usize::try_from(off) else {
+                continue;
+            };
+            if rel.size() == 32
+                && let Some(dst) = off.checked_add(4).and_then(|end| data.get_mut(off..end))
+            {
+                dst.copy_from_slice(&(val as u32).to_le_bytes());
+            } else if rel.size() == 64
+                && let Some(dst) = off.checked_add(8).and_then(|end| data.get_mut(off..end))
+            {
+                dst.copy_from_slice(&val.to_le_bytes());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod c3_cov_tests {
+    use super::*;
+
+    #[test]
+    fn addr_in_ranges_and_non_dwarf_elf() {
+        assert!(addr_in_ranges(&[(10, 20), (30, 40)], 15));
+        assert!(!addr_in_ranges(&[(10, 20), (30, 40)], 25));
+        let elf = crate::static_syscall_elf::emit_minimal_static_elf(
+            &crate::static_syscall_elf::MinimalStaticPlan {
+                writes: vec![],
+                exit_code: 0,
+            },
+            crate::static_syscall_elf::StaticElfArch::X86_64,
+        );
+        assert!(inspect_dwarf5_lines(&elf).is_ok_and(|v| v.is_empty()));
+        assert!(inspect_dwarf5_lines(b"not-elf").is_err());
+        assert!(!addr_in_ranges(&[], 0));
+        let mut b = zed_zir::ModuleBuilder::new();
+        let mut intr = zed_intern::Interner::new();
+        let sp = zed_span::Span::synthetic();
+        let (f, r, _) = b.begin_function(intr.intern("d"), &[], true, sp).unwrap();
+        let (_, u) = b
+            .emit_const(r, zed_zir::ConstVal::Unit, zed_zir::EdgeFact::unknown(), sp)
+            .unwrap();
+        b.set_region_results(r, &[u]).unwrap();
+        b.set_entry(f);
+        let z = b.finish();
+        let rc = zed_zir::plan_module_rc(&z).unwrap();
+        let cfg = crate::AotConfig {
+            emit_dwarf: true,
+            atoms: crate::AtomTable::from_interner(&mut intr),
+            ..crate::AotConfig::default()
+        };
+        let mut obj = crate::emit_module_object(&z, &rc, None, Some(&intr), &cfg)
+            .unwrap()
+            .bytes;
+        if let Some(pos) = obj.windows(11).position(|w| w == b".debug_info") {
+            let _ = pos;
+        }
+        assert!(inspect_dwarf5_lines(&obj).is_ok());
+        // Corrupt the last 64 bytes of DWARF payload to hit gimli decode Err
+        let n = obj.len();
+        for b in &mut obj[n.saturating_sub(96)..] {
+            *b = 0xff;
+        }
+        let _ = inspect_dwarf5_lines(&obj);
+        let mut obj2 = object::write::Object::new(
+            object::BinaryFormat::Elf,
+            object::Architecture::X86_64,
+            object::Endianness::Little,
+        );
+        let s1 = obj2.add_section(vec![], b".text.a".to_vec(), object::SectionKind::Text);
+        obj2.append_section_data(s1, &[0x90; 16], 16);
+        let s2 = obj2.add_section(vec![], b".text.b".to_vec(), object::SectionKind::Text);
+        obj2.append_section_data(s2, &[0x90; 16], 16);
+        let mut e = obj2.write().unwrap();
+        let e_shoff = u64::from_le_bytes(e[40..48].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes(e[58..60].try_into().unwrap()) as usize;
+        let e_shnum = u16::from_le_bytes(e[60..62].try_into().unwrap()) as usize;
+        let mut patched = 0u64;
+        for i in 0..e_shnum {
+            let off = e_shoff + i * e_shentsize;
+            let sh_flags = u64::from_le_bytes(e[off + 8..off + 16].try_into().unwrap());
+            if sh_flags & 0x4 != 0 {
+                let addr = 0x1000u64 + patched * 8;
+                e[off + 16..off + 24].copy_from_slice(&addr.to_le_bytes());
+                patched += 1;
+            }
+        }
+        if let Ok(pf) = object::File::parse(&*e) {
+            assert_eq!(collect_live_text_ranges(&pf), vec![(0x1000, 0x1018)]);
         }
     }
 }

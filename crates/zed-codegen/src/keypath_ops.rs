@@ -258,3 +258,23 @@ fn emit_pack_ctx_only<M: Module>(
     let (ptr, len) = pack_words_to_slot(&mut fl.builder, &vals);
     call_unbox(fl, sym, &[fl.ctx_val, ptr, len], out_repr)
 }
+
+#[cfg(test)]
+mod c3_cov_tests {
+    use super::*;
+
+    #[test]
+    fn zir_coll_depth_union_set_and_range() {
+        let ty = ZirType::Union(vec![
+            ZirType::Set(Box::new(ZirType::Int)),
+            ZirType::Range(Box::new(ZirType::Int)),
+            ZirType::Atom(None),
+        ]);
+        assert_eq!(zir_coll_depth(&ty), 1);
+        let m = ZirType::Map(
+            Box::new(ZirType::Int),
+            Box::new(ZirType::Array(Box::new(ZirType::Unknown))),
+        );
+        assert_eq!(zir_coll_depth(&m), 2);
+    }
+}

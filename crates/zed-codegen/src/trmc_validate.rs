@@ -137,7 +137,12 @@ fn collect_theta_hole_facts(
     facts: &mut ThetaHoleFacts,
 ) -> Result<(), CodegenError> {
     let mut work = vec![theta_body];
+    let mut visited = FastHashSet::default();
+    let mut nested_children = Vec::new();
     while let Some(rid) = work.pop() {
+        if !visited.insert(rid) {
+            continue;
+        }
         let (params, nodes) = zir
             .regions
             .get(rid)
@@ -175,28 +180,48 @@ fn collect_theta_hole_facts(
                         work.push(br);
                     }
                 }
-                NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
-                    if region_has_hole_op(zir, body, None) {
-                        return Err(bad("nested Theta/Lambda cannot contain TRMC hole ops"));
-                    }
-                }
-                NodeKind::ElseHandle {
-                    body,
-                    arms,
-                    default_arm,
-                } => {
-                    let any_nested = region_has_hole_op(zir, body, None)
-                        || zir
-                            .else_arms(arms)
-                            .unwrap_or(&[])
-                            .iter()
-                            .any(|a| region_has_hole_op(zir, a.handler, None))
-                        || default_arm.is_some_and(|d| region_has_hole_op(zir, d, None));
-                    if any_nested {
-                        return Err(bad("ElseHandle cannot contain TRMC hole ops"));
-                    }
-                }
-                _ => {}
+                other => reject_nested_hole_ops(zir, other, &mut nested_children)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_nested_hole_ops(
+    zir: &ZirModule,
+    kind: NodeKind,
+    nested_children: &mut Vec<RegionId>,
+) -> Result<(), CodegenError> {
+    match kind {
+        NodeKind::Theta { body } | NodeKind::Lambda { body, .. } => {
+            if region_has_hole_op(zir, body, None) {
+                return Err(bad("nested Theta/Lambda cannot contain TRMC hole ops"));
+            }
+        }
+        NodeKind::ElseHandle {
+            body,
+            arms,
+            default_arm,
+        } => {
+            let any_nested = region_has_hole_op(zir, body, None)
+                || zir
+                    .else_arms(arms)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|a| region_has_hole_op(zir, a.handler, None))
+                || default_arm.is_some_and(|d| region_has_hole_op(zir, d, None));
+            if any_nested {
+                return Err(bad("ElseHandle cannot contain TRMC hole ops"));
+            }
+        }
+        other => {
+            nested_children.clear();
+            push_all_child_regions(zir, other, nested_children);
+            if nested_children
+                .iter()
+                .any(|&child| region_has_hole_op(zir, child, None))
+            {
+                return Err(bad("parallel/nested region cannot contain TRMC hole ops"));
             }
         }
     }
@@ -290,8 +315,12 @@ fn validate_write_hole(
 
 fn region_has_hole_op(zir: &ZirModule, root: RegionId, skip: Option<NodeId>) -> bool {
     let mut stack = vec![root];
+    let mut visited = FastHashSet::default();
     let mut children = Vec::new();
     while let Some(rid) = stack.pop() {
+        if !visited.insert(rid) {
+            continue;
+        }
         let nodes = zir.regions.get(rid).map_or(&[][..], |r| &r.nodes);
         for node in nodes
             .iter()

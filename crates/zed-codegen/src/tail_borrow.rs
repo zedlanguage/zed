@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
-use zed_hash::FastHashMap;
+use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
     ApplyTarget, FuncId, ModuleRcPlan, NodeId, NodeKind, OwnershipMode, RegionId, ValueId,
     ValueOrigin, ZirModule, ZirType,
@@ -125,7 +125,11 @@ fn mark_tail_callees_in_root(
     needs_mask: &mut [bool],
 ) {
     let mut work = vec![root_rid];
+    let mut visited = FastHashSet::default();
     while let Some(rid) = work.pop() {
+        if !visited.insert(rid) {
+            continue;
+        }
         let Some(rplan) = rc.region(rid) else {
             continue;
         };
@@ -384,8 +388,12 @@ fn collect_root_tail_args(
 ) {
     parent_node.clear();
     val_work.clear();
+    let mut visited = FastHashSet::default();
     reg_work.push(root_rid);
     while let Some(rid) = reg_work.pop() {
+        if !visited.insert(rid) {
+            continue;
+        }
         if let Some(reg) = zir.regions.get(rid) {
             for &nid in &reg.nodes {
                 if let Some(node) = zir.nodes.get(nid) {

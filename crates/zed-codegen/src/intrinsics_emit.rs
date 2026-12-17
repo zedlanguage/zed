@@ -15,11 +15,13 @@ use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
 use zed_ds::Id;
 use zed_rt::tag;
-use zed_zir::{ApplyTarget, FuncId, IntrinsicId, NodeId, NodeKind, ValueId, ZirModule};
+use zed_zir::{ApplyTarget, FuncId, IntrinsicId, NodeId, NodeKind, ValueId, ZirModule, cpu_feat};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, canonicalize_f32_ssa, canonicalize_f64_ssa, convert_repr};
-use crate::intrinsics::{TargetIntrinsicLowering, effective_intrinsic_lowering};
+use crate::intrinsics::{
+    TargetIntrinsicLowering, effective_intrinsic_lowering, effective_x86_64_tier_mask,
+};
 use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -113,25 +115,38 @@ enum ScalarArg {
     BoxedWord(Value, Value),
 }
 
+const ISA_FEAT_MAP: [(&str, u64); 16] = [
+    ("has_ssse3", cpu_feat::SSSE3),
+    ("has_sse41", cpu_feat::SSE41),
+    ("has_sse42", cpu_feat::SSE42),
+    ("has_popcnt", cpu_feat::POPCNT),
+    ("has_lzcnt", cpu_feat::LZCNT),
+    ("has_bmi1", cpu_feat::BMI1),
+    ("has_bmi2", cpu_feat::BMI2),
+    ("has_avx", cpu_feat::AVX),
+    ("has_avx2", cpu_feat::AVX2),
+    ("has_fma", cpu_feat::FMA),
+    ("has_avx512f", cpu_feat::AVX512F),
+    ("has_avx512dq", cpu_feat::AVX512DQ),
+    ("has_avx512vl", cpu_feat::AVX512VL),
+    ("has_avx512vbmi", cpu_feat::AVX512VBMI),
+    ("has_avx512bitalg", cpu_feat::AVX512BITALG),
+    ("has_avx512vnni", cpu_feat::AVX512VNNI),
+];
+
 fn isa_supports_req_mask(isa: &dyn cranelift_codegen::isa::TargetIsa, req_mask: u64) -> bool {
-    let has_flag = |flag_name: &str| {
-        isa.isa_flags()
-            .into_iter()
-            .any(|v| v.name == flag_name && v.as_bool() == Some(true))
-    };
-    use zed_zir::cpu_feat;
-    let check = |bit: u64, flag: &str| (req_mask & bit) == 0 || has_flag(flag);
-    check(cpu_feat::SSSE3, "has_ssse3")
-        && check(cpu_feat::SSE41, "has_sse41")
-        && check(cpu_feat::SSE42, "has_sse42")
-        && check(cpu_feat::POPCNT, "has_popcnt")
-        && check(cpu_feat::LZCNT, "has_lzcnt")
-        && check(cpu_feat::BMI1, "has_bmi1")
-        && check(cpu_feat::BMI2, "has_bmi2")
-        && check(cpu_feat::AVX, "has_avx")
-        && check(cpu_feat::AVX2, "has_avx2")
-        && check(cpu_feat::FMA, "has_fma")
-        && check(cpu_feat::AVX512F, "has_avx512f")
+    let (mut known, mut supported) = (0u64, 0u64);
+    for (_, bit) in ISA_FEAT_MAP {
+        known |= bit;
+    }
+    for v in isa.isa_flags() {
+        if v.as_bool() == Some(true)
+            && let Some(&(_, bit)) = ISA_FEAT_MAP.iter().find(|&&(n, _)| n == v.name)
+        {
+            supported |= bit;
+        }
+    }
+    ((req_mask & known) & !supported) == 0
 }
 
 fn effective_isa_supports_req_mask_idx(
@@ -147,7 +162,7 @@ fn effective_isa_supports_req_mask_idx(
         && cfg!(target_arch = "x86_64")
         && let Some(tier) = zir.cpu_tiers.get(tier_idx)
     {
-        return (tier.req_mask & req_mask) == req_mask;
+        return (effective_x86_64_tier_mask(tier.req_mask) & req_mask) == req_mask;
     }
     isa_supports_req_mask(base_isa, req_mask)
 }
@@ -312,7 +327,9 @@ pub(crate) fn try_emit_intrinsic_apply<M: Module>(
     };
     let caller_fid = fl.mctx.ext.active_func_id;
     let tier_idx = caller_fid.map_or(0, |f| fl.mctx.ext.tier_index.tier_of(f));
-    let in_cs = caller_fid.is_some_and(|f| fl.mctx.ext.tier_index.is_cryptosafe(f));
+    let in_cs = caller_fid.map_or(!fl.mctx.zir.cryptosafe_funcs.is_empty(), |f| {
+        fl.mctx.ext.tier_index.is_cryptosafe(f)
+    });
     if !caller_can_lower_natively_idx(fl.mctx.zir, fl.mctx.clif.isa(), tier_idx, in_cs, id) {
         return Ok(None);
     }

@@ -1,6 +1,8 @@
 //! Pure sequential reference evaluators for all four [`crate::loop_gen::LoopExecPlan`]
 //! strategies and body-bound [`LoopBodyProgram`] loops (`0` `unsafe`).
 
+use std::collections::VecDeque;
+
 use zed_rt::{CellOutcome, WavefrontError, edit_distance_memo_pull};
 
 use crate::loop_gen::LoopGenError;
@@ -59,21 +61,21 @@ pub fn eval_direct_ring_ref(
             reason: "DirectRing sentinel rows must have uniform width",
         });
     }
-    let mut history: Vec<Vec<i64>> = sentinels.to_vec();
+    let mut ring: VecDeque<Vec<i64>> = sentinels[sentinels.len() - k..].iter().cloned().collect();
     for step in 0..n_steps {
-        let len = history.len();
-        let p1 = &history[len - 1];
-        let pk = &history[len - k];
         let mut next = vec![0i64; vars];
-        for v in 0..vars {
-            next[v] = p1[v]
-                .wrapping_add(pk[v])
-                .wrapping_add(step as i64)
-                .wrapping_add((v + 1) as i64);
+        if let (Some(p1), Some(pk)) = (ring.back(), ring.front()) {
+            for v in 0..vars {
+                next[v] = p1[v]
+                    .wrapping_add(pk[v])
+                    .wrapping_add(step as i64)
+                    .wrapping_add((v + 1) as i64);
+            }
         }
-        history.push(next);
+        ring.pop_front();
+        ring.push_back(next);
     }
-    Ok(history[history.len() - 1].clone())
+    Ok(ring.pop_back().unwrap_or_default())
 }
 
 /// Pure reference evaluator for a body-bound ZIR `DirectRing` loop.
@@ -100,27 +102,27 @@ pub fn eval_direct_ring_body_ref(
             reason: "DirectRing sentinel rows must have uniform width",
         });
     }
-    let mut history: Vec<Vec<i64>> = sentinels.to_vec();
+    let mut ring: VecDeque<Vec<i64>> = sentinels[sentinels.len() - k..].iter().cloned().collect();
     for step in 0..n_steps {
-        let len = history.len();
-        let p1 = &history[len - 1];
-        let pk = &history[len - k];
         let mut next = vec![0i64; vars];
-        for v in 0..vars {
-            match eval_loop_body_ref(body, &[p1[v], pk[v], step as i64, v as i64])? {
-                CellOutcome::Ok(val) => next[v] = val,
-                CellOutcome::FailAtom(atom_id) => {
-                    return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
-                        wave: step,
-                        cell_idx: v,
-                        atom_id,
-                    }));
+        if let (Some(p1), Some(pk)) = (ring.back(), ring.front()) {
+            for v in 0..vars {
+                match eval_loop_body_ref(body, &[p1[v], pk[v], step as i64, v as i64])? {
+                    CellOutcome::Ok(val) => next[v] = val,
+                    CellOutcome::FailAtom(atom_id) => {
+                        return Err(LoopGenError::Wavefront(WavefrontError::FailureAtom {
+                            wave: step,
+                            cell_idx: v,
+                            atom_id,
+                        }));
+                    }
                 }
             }
         }
-        history.push(next);
+        ring.pop_front();
+        ring.push_back(next);
     }
-    Ok(history[history.len() - 1].clone())
+    Ok(ring.pop_back().unwrap_or_default())
 }
 
 /// Pure sequential reference evaluator for Corpus `#26` 1D heat-diffusion stencil
@@ -256,9 +258,17 @@ pub fn eval_wavefront_2d_body_ref(
             reason: "expected Wavefront2D LoopBodyProgram",
         });
     }
-    let rows = a.len() + 1;
-    let cols = b.len() + 1;
-    let mut grid = vec![0i64; rows * cols];
+    let Some((rows, cols, total)) = a
+        .len()
+        .checked_add(1)
+        .zip(b.len().checked_add(1))
+        .and_then(|(r, c)| r.checked_mul(c).map(|t| (r, c, t)))
+    else {
+        return Err(LoopGenError::InvalidSpec {
+            reason: "Wavefront2D grid dimensions overflow usize",
+        });
+    };
+    let mut grid = vec![0i64; total];
     for r in 0..rows {
         for c in 0..cols {
             grid[r * cols + c] = if r == 0 {
@@ -344,4 +354,45 @@ pub fn eval_parallel_patch_body_ref(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod c3_cov_tests {
+    use super::*;
+    use crate::loop_gen_body::{BodyInst, LoopBodyKind, LoopBodyProgram, compute_loop_body_digest};
+
+    #[test]
+    fn eval_body_ref_failure_atom_paths() {
+        let insts = vec![
+            BodyInst::ConstInt(1),
+            BodyInst::GuardFail {
+                cond: 0,
+                fail_on_true: true,
+                atom_id: 9,
+            },
+        ];
+        let zero = zed_hash::Digest([0; 32]);
+        let d2 = compute_loop_body_digest(LoopBodyKind::Wavefront2D, 5, &insts, 0, true, zero);
+        let b2 = LoopBodyProgram {
+            kind: LoopBodyKind::Wavefront2D,
+            param_count: 5,
+            insts: insts.clone(),
+            result_slot: 0,
+            has_guard_fail: true,
+            module_alpha_digest: zero,
+            digest: d2,
+        };
+        assert!(eval_wavefront_2d_body_ref(&b2, b"ab", b"cd").is_err());
+        let d1 = compute_loop_body_digest(LoopBodyKind::DirectRing, 1, &insts, 0, true, zero);
+        let b1 = LoopBodyProgram {
+            kind: LoopBodyKind::DirectRing,
+            param_count: 1,
+            insts,
+            result_slot: 0,
+            has_guard_fail: true,
+            module_alpha_digest: zero,
+            digest: d1,
+        };
+        assert!(eval_direct_ring_body_ref(&b1, &[vec![0]], 1, 2).is_err());
+    }
 }

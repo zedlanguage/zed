@@ -256,8 +256,10 @@ impl JitModule {
         // borrowed for the call; `call_func` returns one owned Word in `ctx.heap`.
         unsafe {
             let res = self.call_func(func, ctx, raw)?;
-            OwnedWord::from_raw_word(&ctx.heap, res)
-                .map_err(|e| CodegenError::Runtime(e.to_string()))
+            match OwnedWord::from_raw_word(&ctx.heap, res) {
+                Ok(w) => Ok(w),
+                Err(e) => Err(CodegenError::Runtime(e.to_string())),
+            }
         }
     }
 
@@ -307,7 +309,7 @@ impl JitModule {
         ctx: &mut RtContext,
         args: &[Word],
     ) -> Result<Word, CodegenError> {
-        let Some(&code_ptr) = self.wrappers.get(func) else {
+        let Some(&code_ptr) = self.wrappers.get(func).filter(|p| !p.is_null()) else {
             return Err(CodegenError::InvalidFuncId(func));
         };
         let modes = self.param_modes.get(func).map_or(&[][..], Vec::as_slice);
@@ -320,6 +322,13 @@ impl JitModule {
                 expected,
                 got,
             });
+        }
+        if specs.len() != modes.len() {
+            return Err(CodegenError::Backend(format!(
+                "parameter metadata mismatch for {func:?}: {} specs vs {} modes",
+                specs.len(),
+                modes.len()
+            )));
         }
         // Validate arguments and retain Owned parameters in one pass, rolling back
         // any prior retains on validation, closure-boundary, or retain failure.
@@ -334,10 +343,10 @@ impl JitModule {
                         let msg = "closure argument cannot cross safe JitModule boundary";
                         Err(CodegenError::Runtime(msg.to_owned()))
                     }
-                    Ok(()) if mode == OwnershipMode::Owned => ctx
-                        .heap
-                        .inc_rc(arg)
-                        .map_err(|e| CodegenError::Runtime(e.to_string())),
+                    Ok(()) if mode == OwnershipMode::Owned => match ctx.heap.inc_rc(arg) {
+                        Ok(()) => Ok(()),
+                        Err(e) => Err(CodegenError::Runtime(e.to_string())),
+                    },
                     Ok(()) => Ok(()),
                 };
                 if let Err(err) = step {
@@ -437,7 +446,11 @@ fn finalize_jit_module(
         .prepared
         .shake_remap()
         .map(|m| invert_func_remap(m, zir.funcs.len()));
-    let ext_id = |fid: FuncId| inv.as_ref().map_or(fid, |v| v[fid.0 as usize]);
+    let ext_id = |fid: FuncId| {
+        inv.as_ref()
+            .and_then(|v| v.get(fid.0 as usize).copied())
+            .unwrap_or(fid)
+    };
     let entry = zir.entry.map(ext_id);
     let (n, raw_flags) = (zir.funcs.len(), compute_func_closure_flags(zir));
     let mut wrappers = DenseMap::with_capacity(n);
@@ -453,7 +466,7 @@ fn finalize_jit_module(
             ext,
             build_param_expectations(zir, &prep.opt_plan, meta.body),
         );
-        func_closure_flags.insert(ext, raw_flags[fid.0 as usize]);
+        func_closure_flags.insert(ext, raw_flags.get(fid.0 as usize).copied().unwrap_or(0));
         names
             .entry(meta.name)
             .and_modify(|s| *s = None)

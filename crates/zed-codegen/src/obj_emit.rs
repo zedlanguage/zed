@@ -192,7 +192,8 @@ pub fn check_standalone_elf(
     max_bytes: Option<u64>,
 ) -> Result<ElfSectionSummary, CodegenError> {
     let file = object::File::parse(elf_bytes).map_err(backend_err)?;
-    let sum = summarize_parsed_elf(&file, elf_bytes.len() as u64);
+    let total_bytes = u64::try_from(elf_bytes.len()).map_err(backend_err)?;
+    let sum = summarize_parsed_elf(&file, total_bytes);
     if let Some(limit) = max_bytes
         && sum.total_bytes >= limit
     {
@@ -201,17 +202,16 @@ pub fn check_standalone_elf(
             sum.total_bytes, limit
         )));
     }
-    let mut hits = Vec::new();
-    for sym in file.symbols().chain(file.dynamic_symbols()) {
-        if let Ok(name) = sym.name()
-            && !name.is_empty()
-        {
-            let lower = name.to_ascii_lowercase();
-            if denylist.iter().any(|bad| lower.contains(bad)) {
-                hits.push(name.to_owned());
-            }
+    if matches!(file, object::File::Elf64(_) | object::File::Elf32(_)) {
+        let rpaths = crate::ffi_call::extract_elf_rpaths(elf_bytes).map_err(backend_err)?;
+        if !rpaths.is_empty() {
+            return Err(CodegenError::Backend(format!(
+                "standalone ELF leaked DT_RPATH/DT_RUNPATH entries: {}",
+                rpaths.join(", ")
+            )));
         }
     }
+    let hits = find_disallowed_in_file(&file, denylist);
     if !hits.is_empty() {
         return Err(CodegenError::Backend(format!(
             "disallowed symbols linked into standalone ELF: {}",
@@ -229,15 +229,17 @@ fn summarize_parsed_elf(file: &object::File<'_>, total_bytes: u64) -> ElfSection
     for sec in file.sections() {
         let len = sec.size();
         if sec.name().is_ok_and(|n| n.starts_with(".debug_")) {
-            sum.debug_bytes += len;
-            continue;
-        }
-        match sec.kind() {
-            SectionKind::Text => sum.text_bytes += len,
-            SectionKind::ReadOnlyData
-            | SectionKind::ReadOnlyDataWithRel
-            | SectionKind::ReadOnlyString => sum.rodata_bytes += len,
-            _ => {}
+            sum.debug_bytes = sum.debug_bytes.saturating_add(len);
+        } else {
+            match sec.kind() {
+                SectionKind::Text => sum.text_bytes = sum.text_bytes.saturating_add(len),
+                SectionKind::ReadOnlyData
+                | SectionKind::ReadOnlyDataWithRel
+                | SectionKind::ReadOnlyString => {
+                    sum.rodata_bytes = sum.rodata_bytes.saturating_add(len);
+                }
+                _ => {}
+            }
         }
     }
     for sym in file.symbols().chain(file.dynamic_symbols()) {
@@ -251,7 +253,8 @@ fn summarize_parsed_elf(file: &object::File<'_>, total_bytes: u64) -> ElfSection
 /// Summarizes code, read-only data, debug section sizes, and symbol count for an ELF image.
 pub fn inspect_elf_summary(elf_bytes: &[u8]) -> Result<ElfSectionSummary, CodegenError> {
     let file = object::File::parse(elf_bytes).map_err(backend_err)?;
-    Ok(summarize_parsed_elf(&file, elf_bytes.len() as u64))
+    let total_bytes = u64::try_from(elf_bytes.len()).map_err(backend_err)?;
+    Ok(summarize_parsed_elf(&file, total_bytes))
 }
 
 /// Returns every symbol in `elf_bytes` whose lowercase name contains any entry in
@@ -260,15 +263,24 @@ pub fn find_disallowed_symbols(
     elf_bytes: &[u8],
     disallowed_substrings: &[&str],
 ) -> Result<Vec<String>, CodegenError> {
-    let syms = list_elf_symbols(elf_bytes)?;
+    let file = object::File::parse(elf_bytes).map_err(backend_err)?;
+    Ok(find_disallowed_in_file(&file, disallowed_substrings))
+}
+
+fn find_disallowed_in_file(file: &object::File<'_>, denylist: &[&str]) -> Vec<String> {
+    let needles: Vec<String> = denylist.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut hits = Vec::new();
-    for sym in syms {
-        let lower = sym.to_ascii_lowercase();
-        if disallowed_substrings.iter().any(|bad| lower.contains(bad)) {
-            hits.push(sym);
+    for sym in file.symbols().chain(file.dynamic_symbols()) {
+        if let Ok(name) = sym.name()
+            && !name.is_empty()
+            && needles
+                .iter()
+                .any(|b| name.to_ascii_lowercase().contains(b.as_str()))
+        {
+            hits.push(name.to_owned());
         }
     }
-    Ok(hits)
+    hits
 }
 
 /// Verifies `rc_plan`, runs `proof-opts`, lowers `module` to a PIC Cranelift
@@ -447,6 +459,16 @@ fn emit_module_object_inner(
         &mut lowered,
     )?;
 
+    finish_object_product(obj_mod, opt_plan.stats, lowered, sources, config)
+}
+
+fn finish_object_product(
+    obj_mod: UnwindObjectModule,
+    opt_stats: OptStats,
+    lowered: crate::ssa_lower::LoweredModule,
+    sources: Option<&SourceMap>,
+    config: &AotConfig,
+) -> Result<(AotObject, crate::ssa_vec_backends::VecBackendSummary), CodegenError> {
     let (mut product, cie, unwinds) = obj_mod.finish();
     let debug_summary = emit_dwarf_if_enabled(
         &mut product,
@@ -460,7 +482,7 @@ fn emit_module_object_inner(
     Ok((
         AotObject {
             bytes,
-            opt_stats: opt_plan.stats,
+            opt_stats,
             debug_summary,
             share_stats: lowered.share_stats,
         },

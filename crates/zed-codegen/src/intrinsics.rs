@@ -405,37 +405,56 @@ fn build_host_isa_for_mask(
     }
 }
 
+/// Applies Cranelift's x86-64 feature implication chain (`ssse3 -> sse41 -> sse42 -> avx -> avx2 -> avx512f`).
+pub(crate) const fn effective_x86_64_tier_mask(mask: u64) -> u64 {
+    const fn sel(ok: bool, bits: u64) -> u64 {
+        if ok { bits } else { 0 }
+    }
+    let ssse3 = (mask & cpu_feat::SSSE3) == cpu_feat::SSSE3;
+    let sse41 = ssse3 && (mask & cpu_feat::SSE41) == cpu_feat::SSE41;
+    let sse42 = sse41 && (mask & cpu_feat::SSE42) == cpu_feat::SSE42;
+    let avx = sse42 && (mask & cpu_feat::AVX) == cpu_feat::AVX;
+    let avx2 = avx && (mask & cpu_feat::AVX2) == cpu_feat::AVX2;
+    let avx512f = avx2 && (mask & cpu_feat::AVX512F) == cpu_feat::AVX512F;
+    let avx512_sub = cpu_feat::AVX512DQ
+        | cpu_feat::AVX512VL
+        | cpu_feat::AVX512VBMI
+        | cpu_feat::AVX512BITALG
+        | cpu_feat::AVX512VNNI;
+    (mask & (cpu_feat::POPCNT | cpu_feat::LZCNT | cpu_feat::BMI1 | cpu_feat::BMI2))
+        | sel(ssse3, cpu_feat::SSSE3)
+        | sel(sse41, cpu_feat::SSE41)
+        | sel(sse42, cpu_feat::SSE42)
+        | sel(avx, cpu_feat::AVX | (mask & cpu_feat::FMA))
+        | sel(avx2, cpu_feat::AVX2)
+        | sel(avx512f, cpu_feat::AVX512F | (mask & avx512_sub))
+}
+
 #[cfg(target_arch = "x86_64")]
 fn apply_x86_64_mask_flags(
     isa_b: &mut cranelift_codegen::isa::Builder,
     mask: u64,
 ) -> Result<(), CodegenError> {
-    let has = |bit: u64| (mask & bit) == bit;
-    let ssse3 = has(cpu_feat::SSSE3);
-    let sse41 = ssse3 && has(cpu_feat::SSE41);
-    let sse42 = sse41 && has(cpu_feat::SSE42);
-    let avx = sse42 && has(cpu_feat::AVX);
-    let avx2 = avx && has(cpu_feat::AVX2);
-    let fma = avx && has(cpu_feat::FMA);
-    let avx512f = avx2 && has(cpu_feat::AVX512F);
+    let eff = effective_x86_64_tier_mask(mask);
+    let has = |bit: u64| (eff & bit) == bit;
     let flags: [(&str, bool); 17] = [
-        ("has_sse3", ssse3),
-        ("has_ssse3", ssse3),
-        ("has_sse41", sse41),
-        ("has_sse42", sse42),
+        ("has_sse3", has(cpu_feat::SSSE3)),
+        ("has_ssse3", has(cpu_feat::SSSE3)),
+        ("has_sse41", has(cpu_feat::SSE41)),
+        ("has_sse42", has(cpu_feat::SSE42)),
         ("has_popcnt", has(cpu_feat::POPCNT)),
         ("has_lzcnt", has(cpu_feat::LZCNT)),
         ("has_bmi1", has(cpu_feat::BMI1)),
         ("has_bmi2", has(cpu_feat::BMI2)),
-        ("has_avx", avx),
-        ("has_avx2", avx2),
-        ("has_fma", fma),
-        ("has_avx512f", avx512f),
-        ("has_avx512dq", avx512f && has(cpu_feat::AVX512DQ)),
-        ("has_avx512vl", avx512f && has(cpu_feat::AVX512VL)),
-        ("has_avx512vbmi", avx512f && has(cpu_feat::AVX512VBMI)),
-        ("has_avx512bitalg", avx512f && has(cpu_feat::AVX512BITALG)),
-        ("has_avx512vnni", avx512f && has(cpu_feat::AVX512VNNI)),
+        ("has_avx", has(cpu_feat::AVX)),
+        ("has_avx2", has(cpu_feat::AVX2)),
+        ("has_fma", has(cpu_feat::FMA)),
+        ("has_avx512f", has(cpu_feat::AVX512F)),
+        ("has_avx512dq", has(cpu_feat::AVX512DQ)),
+        ("has_avx512vl", has(cpu_feat::AVX512VL)),
+        ("has_avx512vbmi", has(cpu_feat::AVX512VBMI)),
+        ("has_avx512bitalg", has(cpu_feat::AVX512BITALG)),
+        ("has_avx512vnni", has(cpu_feat::AVX512VNNI)),
     ];
     for (name, enabled) in flags {
         isa_b

@@ -282,7 +282,11 @@ fn analyze_tail_calls_inner(
 impl TailAnalyzer<'_> {
     fn walk_tail_regions(&mut self, body_rid: RegionId) {
         let mut work = vec![body_rid];
+        let mut visited = FastHashSet::default();
         while let Some(rid) = work.pop() {
+            if !visited.insert(rid) {
+                continue;
+            }
             let Some(nid) = self.valid_tail_node(rid) else {
                 continue;
             };

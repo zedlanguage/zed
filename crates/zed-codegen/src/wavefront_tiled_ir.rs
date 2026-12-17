@@ -12,6 +12,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId as ClifFuncId, Module};
 
 const TRUSTED: MachMemFlags = MachMemFlags::trusted();
+const MAX_SAFE_DIM: i64 = i64::MAX >> 3;
 
 fn idx_addr(b: &mut FunctionBuilder<'_>, base: Value, idx: Value) -> Value {
     let off = b.ins().ishl_imm_u(idx, 3);
@@ -77,8 +78,28 @@ fn emit_guarded_copy_i64_loop(b: &mut FunctionBuilder<'_>, src: Value, dst: Valu
     b.seal_block(done_b);
 }
 
-fn emit_serial_n0(b: &mut FunctionBuilder<'_>, ps: &[Value], exit: Block, ok_val: Value) {
+fn emit_require_non_null(b: &mut FunctionBuilder<'_>, ptrs: &[Value], exit: Block, err_val: Value) {
+    let mut any_null = b.ins().icmp_imm_s(IntCC::Equal, ptrs[0], 0);
+    for &p in &ptrs[1..] {
+        let z = b.ins().icmp_imm_s(IntCC::Equal, p, 0);
+        any_null = b.ins().bor(any_null, z);
+    }
+    let ok_blk = b.create_block();
+    b.ins()
+        .brif(any_null, exit, &[BlockArg::Value(err_val)], ok_blk, &[]);
+    b.switch_to_block(ok_blk);
+    b.seal_block(ok_blk);
+}
+
+fn emit_serial_n0(
+    b: &mut FunctionBuilder<'_>,
+    ps: &[Value],
+    exit: Block,
+    ok_val: Value,
+    err_val: Value,
+) {
     let (m, left_col, last_row_out, last_col_out, result_out) = (ps[0], ps[3], ps[4], ps[5], ps[7]);
+    emit_require_non_null(b, &[left_col], exit, err_val);
     let zero = b.ins().iconst(types::I64, 0);
     let m_p1 = b.ins().iadd_imm_s(m, 1);
     let corner = load_i64(b, left_col, m);
@@ -94,9 +115,11 @@ fn emit_serial_work_call(
     ps: &[Value],
     exit: Block,
     ok_val: Value,
+    err_val: Value,
 ) {
     let (m, n, top_row, left_col, last_row_out) = (ps[0], ps[1], ps[2], ps[3], ps[4]);
     let (last_col_out, env_ptr, result_out, fail_cell_out) = (ps[5], ps[6], ps[7], ps[8]);
+    emit_require_non_null(b, &[top_row, left_col, last_row_out], exit, err_val);
     let zero = b.ins().iconst(types::I64, 0);
     let n_p1 = b.ins().iadd_imm_s(n, 1);
     emit_copy_i64_loop(b, top_row, last_row_out, n_p1);
@@ -119,7 +142,7 @@ fn emit_serial_work_call(
     ];
     let call = b.ins().call(tile_ref, &args);
     let rc = b.inst_results(call)[0];
-    let ok = b.ins().icmp_imm_s(IntCC::SignedLessThan, rc, 0);
+    let ok = b.ins().icmp_imm_s(IntCC::Equal, rc, -1);
     let ok_blk = b.create_block();
     b.ins().brif(ok, ok_blk, &[], exit, &[BlockArg::Value(rc)]);
     b.switch_to_block(ok_blk);
@@ -164,7 +187,15 @@ pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
         b.ins().icmp_imm_s(IntCC::Equal, m, i64::MAX),
         b.ins().icmp_imm_s(IntCC::Equal, n, i64::MAX),
     );
-    let (neg, maxd) = (b.ins().bor(m_neg, n_neg), b.ins().bor(m_max, n_max));
+    let (m_ovf, n_ovf) = (
+        b.ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, m, MAX_SAFE_DIM),
+        b.ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, n, MAX_SAFE_DIM),
+    );
+    let maxd_hi = b.ins().bor(m_max, n_max);
+    let maxd_ovf = b.ins().bor(m_ovf, n_ovf);
+    let (neg, maxd) = (b.ins().bor(m_neg, n_neg), b.ins().bor(maxd_hi, maxd_ovf));
     let bad = b.ins().bor(neg, maxd);
     b.ins()
         .brif(bad, exit, &[BlockArg::Value(err_val)], chk_m0, &[]);
@@ -177,6 +208,7 @@ pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
 
     b.switch_to_block(m0_blk);
     b.seal_block(m0_blk);
+    emit_require_non_null(&mut b, &[top_row], exit, err_val);
     emit_guarded_copy_i64_loop(&mut b, top_row, last_row_out, n_p1);
     let m0_corner = load_i64(&mut b, top_row, n);
     emit_guarded_store_idx(&mut b, last_col_out, zero, m0_corner);
@@ -190,11 +222,11 @@ pub(crate) fn build_wavefront_serial_ring2_ir<M: Module>(
 
     b.switch_to_block(n0_blk);
     b.seal_block(n0_blk);
-    emit_serial_n0(&mut b, &ps, exit, ok_val);
+    emit_serial_n0(&mut b, &ps, exit, ok_val, err_val);
 
     b.switch_to_block(work_blk);
     b.seal_block(work_blk);
-    emit_serial_work_call(&mut b, tile_ref, &ps, exit, ok_val);
+    emit_serial_work_call(&mut b, tile_ref, &ps, exit, ok_val, err_val);
 
     b.switch_to_block(exit);
     b.seal_block(exit);

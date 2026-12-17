@@ -9,6 +9,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MachMemFlags, Value, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
+use zed_hash::FastHashSet;
 use zed_rt::{abi, tag};
 use zed_zir::{
     ApplyTarget, ConstVal, FuncId, NodeId, NodeKind, RegionId, ValueId, ZirModule, ZirType,
@@ -86,16 +87,33 @@ impl FastMathOp {
 }
 
 struct FuncScan {
-    consts: Vec<u64>,
-    callees: Vec<FuncId>,
+    consts: FastHashSet<u64>,
+    unique_callees: Vec<FuncId>,
+    total_callees: usize,
+    self_calls: usize,
 }
 
+#[cfg(test)]
 fn scan_func_shape(zir: &ZirModule, body: RegionId) -> FuncScan {
+    scan_func_shape_with_self(zir, body, None)
+}
+
+fn scan_func_shape_with_self(
+    zir: &ZirModule,
+    body: RegionId,
+    self_fid: Option<FuncId>,
+) -> FuncScan {
     let mut stack = vec![body];
+    let mut visited = FastHashSet::default();
     let mut tmp = Vec::new();
-    let mut consts = Vec::new();
-    let mut callees = Vec::new();
+    let mut consts = FastHashSet::default();
+    let mut seen_callees = FastHashSet::default();
+    let mut unique_callees = Vec::new();
+    let (mut total_callees, mut self_calls) = (0usize, 0usize);
     while let Some(rid) = stack.pop() {
+        if !visited.insert(rid) {
+            continue;
+        }
         let Some(reg) = zir.regions.get(rid) else {
             continue;
         };
@@ -106,12 +124,19 @@ fn scan_func_shape(zir: &ZirModule, body: RegionId) -> FuncScan {
             match node.kind {
                 NodeKind::Const(cid) => {
                     if let Some(ConstVal::F64(f)) = zir.const_val(cid) {
-                        consts.push(f.get().to_bits());
+                        consts.insert(f.get().to_bits());
                     }
                 }
                 NodeKind::Apply {
                     target: ApplyTarget::Direct(callee),
-                } => callees.push(callee),
+                } => {
+                    total_callees += 1;
+                    if self_fid == Some(callee) {
+                        self_calls += 1;
+                    } else if seen_callees.insert(callee) {
+                        unique_callees.push(callee);
+                    }
+                }
                 _ => {}
             }
             tmp.clear();
@@ -119,20 +144,24 @@ fn scan_func_shape(zir: &ZirModule, body: RegionId) -> FuncScan {
             stack.extend(tmp.iter().copied());
         }
     }
-    FuncScan { consts, callees }
+    FuncScan {
+        consts,
+        unique_callees,
+        total_callees,
+        self_calls,
+    }
 }
 
 fn has_f64(scan: &FuncScan, v: f64) -> bool {
     scan.consts.contains(&v.to_bits())
 }
 
-fn any_callee_has_all(zir: &ZirModule, callees: &[FuncId], self_fid: FuncId, vals: &[f64]) -> bool {
+fn any_callee_has_all(zir: &ZirModule, callees: &[FuncId], vals: &[f64]) -> bool {
     callees.iter().any(|&c| {
-        c != self_fid
-            && zir.funcs.get(c).is_some_and(|fd| {
-                let s = scan_func_shape(zir, fd.body);
-                vals.iter().all(|&v| has_f64(&s, v))
-            })
+        zir.funcs.get(c).is_some_and(|fd| {
+            let s = scan_func_shape_with_self(zir, fd.body, None);
+            vals.iter().all(|&v| has_f64(&s, v))
+        })
     })
 }
 
@@ -152,24 +181,22 @@ pub(crate) fn classify_prelude_math_func(zir: &ZirModule, fid: FuncId) -> Option
     if !is_float(reg.params[0]) || !is_float(reg.results[0]) {
         return None;
     }
-    let scan = scan_func_shape(zir, fdef.body);
+    let scan = scan_func_shape_with_self(zir, fdef.body, Some(fid));
     if has_f64(&scan, 709.782_712_893_384)
         && has_f64(&scan, -745.133_219_101_941_2)
         && any_callee_has_all(
             zir,
-            &scan.callees,
-            fid,
+            &scan.unique_callees,
             &[11.090_354_888_959_125, 0.346_573_590_279_972_64],
         )
     {
         return Some(FastMathOp::Exp);
     }
-    if scan.callees.len() == 1
-        && !scan.callees.contains(&fid)
+    if scan.total_callees == 1
+        && scan.self_calls == 0
         && any_callee_has_all(
             zir,
-            &scan.callees,
-            fid,
+            &scan.unique_callees,
             &[
                 1.570_796_310_901_641_8,
                 1.589_325_471_229_585_7e-8,
@@ -187,23 +214,22 @@ pub(crate) fn classify_prelude_math_func(zir: &ZirModule, fid: FuncId) -> Option
     let is_trig = has_f64(&scan, core::f64::consts::FRAC_PI_2)
         && has_f64(&scan, core::f64::consts::PI)
         && has_f64(&scan, core::f64::consts::FRAC_PI_4)
-        && scan.callees.contains(&fid)
-        && any_callee_has_all(zir, &scan.callees, fid, &[core::f64::consts::TAU]);
+        && scan.self_calls > 0
+        && any_callee_has_all(zir, &scan.unique_callees, &[core::f64::consts::TAU]);
     if is_trig {
-        return match scan.callees.iter().filter(|&&c| c == fid).count() {
+        return match scan.self_calls {
             1 => Some(FastMathOp::Cos),
             2 => Some(FastMathOp::Sin),
             _ => None,
         };
     }
-    if scan.callees.len() == 1
-        && !scan.callees.contains(&fid)
+    if scan.total_callees == 1
+        && scan.self_calls == 0
         && has_f64(&scan, 0.0)
         && !has_f64(&scan, core::f64::consts::LN_2)
         && any_callee_has_all(
             zir,
-            &scan.callees,
-            fid,
+            &scan.unique_callees,
             &[
                 16_777_216.0,
                 core::f64::consts::SQRT_2,
@@ -269,7 +295,7 @@ pub(crate) fn classify_prelude_trig_cw_call(
     } else {
         return None;
     };
-    let scan = scan_func_shape(zir, fdef.body);
+    let scan = scan_func_shape_with_self(zir, fdef.body, None);
     let cw_ok = [
         1.570_796_310_901_641_8,
         1.589_325_471_229_585_7e-8,
@@ -294,9 +320,10 @@ pub(crate) fn try_emit_fast_math_apply<M: Module>(
         return Ok(None);
     }
     let caller_fid = fl.mctx.ext.active_func_id;
-    if caller_fid == Some(callee_fid)
-        || caller_fid.is_some_and(|f| fl.mctx.ext.tier_index.is_cryptosafe(f))
-    {
+    let in_cs = caller_fid.map_or(!fl.mctx.zir.cryptosafe_funcs.is_empty(), |f| {
+        fl.mctx.ext.tier_index.is_cryptosafe(f)
+    });
+    if caller_fid == Some(callee_fid) || in_cs {
         return Ok(None);
     }
     let op = if inputs.len() == 1 {
