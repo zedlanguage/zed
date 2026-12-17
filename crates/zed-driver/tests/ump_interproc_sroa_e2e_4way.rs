@@ -62,7 +62,13 @@ local make_pair_rec(a: int, b: int) -> { x: int, y: int, z: int } {
   p3 = p2 * 2 + (a + b);
   p4 = if p3 > 50 { p3 - 13 } else { p3 + 17 };
   p5 = p4 + p0 + p1;
-  { .x = p5; .y = p4; .z = p2; }
+  p6 = if p5 > 90 { p5 - 29 } else { p5 + 31 };
+  p7 = p6 * 3 + p4 - p2;
+  p8 = if p7 > 140 { p7 - 37 } else { p7 + 41 };
+  p9 = p8 + p6 + p3;
+  p10 = if p9 > 200 { p9 - 43 } else { p9 + 47 };
+  p11 = p10 + p7 + p5;
+  { .x = p11; .y = p10; .z = p8; }
 }
 
 local consume_rec(r: { x: int, y: int, z: int }, k: int) -> int {
@@ -71,7 +77,13 @@ local consume_rec(r: { x: int, y: int, z: int }, k: int) -> int {
   a2 = if a0 > a1 { a0 - a1 + 3 } else { a1 - a0 + 5 };
   a3 = a2 + r.x + r.y;
   a4 = if a3 > 100 { a3 - 19 } else { a3 + 23 };
-  a4 + r.z * 3 + k
+  a5 = a4 * 2 + r.z + k;
+  a6 = if a5 > 180 { a5 - 29 } else { a5 + 31 };
+  a7 = a6 + a3 + r.x;
+  a8 = if a7 > 260 { a7 - 37 } else { a7 + 41 };
+  a9 = a8 + a5 + r.y * 2;
+  a10 = if a9 > 340 { a9 - 43 } else { a9 + 47 };
+  a10 + r.z * 3 + k
 }
 
 local consume_tuple(t: (int, int, int), k: int) -> int {
@@ -81,7 +93,13 @@ local consume_tuple(t: (int, int, int), k: int) -> int {
   u2 = if u0 > u1 { u0 - u1 + 4 } else { u1 - u0 + 6 };
   u3 = u2 + t0 * 2 + t2;
   u4 = if u3 > 80 { u3 - 9 } else { u3 + 13 };
-  u4 + u1
+  u5 = u4 * 2 + t1 + k;
+  u6 = if u5 > 150 { u5 - 17 } else { u5 + 19 };
+  u7 = u6 + u3 + t0;
+  u8 = if u7 > 220 { u7 - 23 } else { u7 + 29 };
+  u9 = u8 + u5 + t2 * 2;
+  u10 = if u9 > 300 { u9 - 31 } else { u9 + 37 };
+  u10 + u1
 }
 
 run_chain_loop(n: int) -> int = loop i {

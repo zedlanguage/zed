@@ -61,7 +61,7 @@ pub struct MiddleEndPassCert {
     pub before_funcs: usize,
     /// Function count in `after`.
     pub after_funcs: usize,
-    /// Whether `before.entry.is_some() == after.entry.is_some()`.
+    /// Whether `before.entry == after.entry`.
     pub entry_preserved: bool,
     /// Number of pass-reported transformations applied.
     pub changes: usize,
@@ -160,7 +160,7 @@ pub fn certify_and_verify_middle_end_pass(
 ) -> Result<MiddleEndPassCert, DriverError> {
     let before_hash = module_structural_hash(before);
     let after_hash = module_structural_hash(after);
-    let entry_preserved = before.entry.is_some() == after.entry.is_some();
+    let entry_preserved = before.entry == after.entry;
     let mut cert = MiddleEndPassCert {
         pass,
         before_hash,
@@ -183,9 +183,18 @@ pub fn verify_middle_end_pass_cert(
     after: &ZirModule,
 ) -> Result<(), DriverError> {
     let name = cert.pass.as_str();
-    if !cert.entry_preserved || (before.entry.is_some() != after.entry.is_some()) {
+    if !cert.entry_preserved || (before.entry != after.entry) {
         return Err(DriverError::Runtime(format!(
             "middle-end pass `{name}` certificate failed: entry point not preserved"
+        )));
+    }
+    if before
+        .cryptosafe_funcs
+        .iter()
+        .any(|fid| !after.cryptosafe_funcs.contains(fid))
+    {
+        return Err(DriverError::Runtime(format!(
+            "middle-end pass `{name}` certificate failed: @cryptosafe tag dropped"
         )));
     }
     if cert.before_funcs != before.funcs.len() || cert.after_funcs != after.funcs.len() {

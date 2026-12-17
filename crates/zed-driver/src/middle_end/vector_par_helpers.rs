@@ -229,12 +229,9 @@ pub(super) fn summarize_tier_plans(module: &ZirModule, plans: &[TierVectorPlan])
         .count();
     let mut intr_rewrites = 0usize;
     for plan in plans {
-        let mut active_bits = 0u64;
-        for &id in &plan.active_intrinsics {
-            active_bits |= 1u64 << id.to_u16();
-        }
+        let active_set: FastHashSet<_> = plan.active_intrinsics.iter().copied().collect();
         for tag in &module.intrinsics {
-            if (active_bits & (1u64 << tag.id.to_u16())) != 0 {
+            if active_set.contains(&tag.id) {
                 intr_rewrites += 1;
             }
         }

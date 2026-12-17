@@ -56,7 +56,8 @@ fn guard_reactive_stream_and_rec_dp_ddg_paths_covered() {
 
     // 2. Recursive DP + loop with pre-populated DDG ranks hits `emit_module_ddg_ranks` in `run_rec_dp_pass`.
     let dp_src = "fib(n: int) -> int = if n <= 1 { n } else { fib(n - 1) + fib(n - 2) };\n\
-                  acc(n: int[0..=16]) -> int = (loop i { initial .s: int = 0; while i < n; s' = s + i; }).s;\n\
+                  acc(n: int[0..=16]) -> int = (loop i { initial .s: int = 0;\n\
+                  while i < n; s' = s + i; }).s;\n\
                   main() -> int = fib(10) + acc(8);\n";
     let dp_unit = compile_source_with_mode(
         "guard_dp_ddg.zed",

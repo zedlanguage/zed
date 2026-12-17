@@ -148,7 +148,7 @@ fn egraph_newton_wipe_selective_superior_and_boundary_error_paths() {
     cfg_tiny.converge.limits.max_nodes = 1;
     let _ = egraph_pass_with_config(&zir, &unit.interner, &cfg_tiny);
 
-    // Also test `snapshot_boundaries` & `splice_and_verify_boundaries` missing function / missing body / bad splice.
+    // Also test `snapshot_boundaries` & `splice_and_verify_boundaries` error paths.
     let empty_zir = ZirModule::default();
     let fake_fid = FuncId(99);
     assert!(
@@ -172,7 +172,7 @@ fn egraph_newton_wipe_selective_superior_and_boundary_error_paths() {
         }
     }
     let _ = egraph_pass_with_config(&no_res_zir, &unit.interner, &cfg_no_newton);
-    // Splice error on invalid empty ExtractedDag for existing FuncId(0) hits `splice_extracted_funcs_into_module` err (line 161)!
+    // Splice error on empty ExtractedDag for FuncId(0) hits splice error path.
     assert!(
         splice_and_verify_boundaries(&zir, &[(FuncId(0), empty_extracted_dag())], &unit.interner)
             .is_err()
@@ -410,4 +410,14 @@ fn snapshot_boundaries_rejects_empty_results_without_panic() {
         reg.results.clear();
     }
     assert!(snapshot_boundaries(&zir, &[(FuncId(0), empty_extracted_dag())]).is_err());
+}
+
+#[test]
+fn dense_class_idx_and_invalid_root_cover_error_paths() {
+    let mut eg = EGraph::default();
+    assert!(build_egraph_cost_system(&mut eg, EClassId(99), &DefaultCostModel::default()).is_err());
+    let cid = eg.add(ENode::Var(0)).expect("var");
+    assert!(dense_class_idx(&eg, &[], cid).is_err());
+    assert!(dense_class_idx(&eg, &[u32::MAX], cid).is_err());
+    assert_eq!(dense_class_idx(&eg, &[3], cid).ok(), Some(3));
 }

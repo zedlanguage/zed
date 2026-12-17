@@ -47,6 +47,15 @@ pub fn solve_egraph_newton_costs(
     }
 }
 
+fn dense_class_idx(eg: &EGraph, class_to_dense: &[u32], cid: EClassId) -> Result<u32, DriverError> {
+    let leader = eg.find_immutable(cid).map_err(egraph_err_val)?;
+    class_to_dense
+        .get(leader.0 as usize)
+        .copied()
+        .filter(|&d| d != u32::MAX)
+        .ok_or_else(|| egraph_err(&"eclass missing from dense cost map"))
+}
+
 fn build_egraph_cost_system(
     eg: &mut EGraph,
     root: EClassId,
@@ -64,8 +73,8 @@ fn build_egraph_cost_system(
             live_classes.push(cid);
         }
     }
-    let root_leader = eg.find_immutable(root).map_err(egraph_err_val)?;
-    let root_dense = class_to_dense[root_leader.0 as usize] as usize;
+    let root_dense_u32 = dense_class_idx(eg, &class_to_dense, root)?;
+    let root_dense = root_dense_u32 as usize;
     let num_live = live_classes.len();
 
     let mut live_has_wipe = vec![false; num_live];
@@ -75,27 +84,28 @@ fn build_egraph_cost_system(
 
     let mut sys = PolySystem::with_vars(num_live);
     let mut scratch_nids: Vec<ENodeId> = Vec::new();
+    let mut raw_children: Vec<EClassId> = Vec::new();
     for (dense, &cid) in live_classes.iter().enumerate() {
         let var = PolyVar(u32::try_from(dense).unwrap_or(u32::MAX));
         scratch_nids.clear();
         scratch_nids.extend_from_slice(eg.class_nodes(cid).map_err(egraph_err_val)?);
         for &nid in &scratch_nids {
             let canon = eg.node(nid).map_err(egraph_err_val)?;
-            if live_has_wipe[dense] && !canon.is_wipe() {
-                let mut child_wipe = false;
-                canon.for_each_child(|ch| {
-                    let cd = class_to_dense[ch.0 as usize] as usize;
-                    if live_has_wipe.get(cd).copied().unwrap_or(false) {
-                        child_wipe = true;
-                    }
-                });
-                if !child_wipe {
-                    continue;
+            raw_children.clear();
+            canon.for_each_child(|ch| raw_children.push(ch));
+            let mut child_vars = Vec::with_capacity(raw_children.len());
+            let mut child_wipe = false;
+            for &ch in &raw_children {
+                let cd = dense_class_idx(eg, &class_to_dense, ch)?;
+                if live_has_wipe.get(cd as usize).copied().unwrap_or(false) {
+                    child_wipe = true;
                 }
+                child_vars.push(PolyVar(cd));
+            }
+            if live_has_wipe[dense] && !canon.is_wipe() && !child_wipe {
+                continue;
             }
             let op_cost = model.op_cost(&canon);
-            let mut child_vars = Vec::new();
-            canon.for_each_child(|ch| child_vars.push(PolyVar(class_to_dense[ch.0 as usize])));
             sys.push_term(var, PolyTerm::new(TropicalU64::Finite(op_cost), child_vars))
                 .map_err(egraph_err_val)?;
         }

@@ -300,3 +300,52 @@ fn downgrade_conflicting_unique_in_place(module: &mut ZirModule) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zed_num::Int;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ModuleBuilder, PrimOp, RegionKind, ZirType};
+
+    #[test]
+    fn downgrade_conflicting_unique_in_place_clears_multi_use_unique() {
+        let sp = Span::synthetic();
+        let mut it = Interner::new();
+        let f_main = it.intern("main");
+        let fi = EdgeFact::typed(ZirType::Int);
+        let mut fa = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+        fa.alias = AliasClass::Unique;
+        let mut b = ModuleBuilder::new();
+        let (mr, _) = b.create_region(RegionKind::Function, &[]).expect("reg");
+        let (_, c1) = b
+            .emit_const(mr, ConstVal::Int(Int::from(7_i64)), fi.clone(), sp)
+            .expect("c");
+        let (_, arr) = b
+            .emit_prim(mr, PrimOp::ArrayMake, &[c1], fa.clone(), sp)
+            .expect("arr");
+        let (_, p1) = b
+            .emit_prim(mr, PrimOp::ArrayPush, &[arr, c1], fa.clone(), sp)
+            .expect("p1");
+        let (_, p2) = b
+            .emit_prim(mr, PrimOp::ArrayPush, &[arr, c1], fa, sp)
+            .expect("p2");
+        let (_, l1) = b
+            .emit_prim(mr, PrimOp::ArrayLen, &[p1], fi.clone(), sp)
+            .expect("l1");
+        let (_, l2) = b
+            .emit_prim(mr, PrimOp::ArrayLen, &[p2], fi.clone(), sp)
+            .expect("l2");
+        let (_, sum) = b
+            .emit_prim(mr, PrimOp::Add, &[l1, l2], fi, sp)
+            .expect("sum");
+        b.set_region_results(mr, &[sum]).expect("res");
+        let fid = b.add_function(f_main, mr, true, sp);
+        b.set_entry(fid.expect("fid"));
+        let mut m = b.finish();
+        assert!(!find_multi_use_unique_values(&m).is_empty());
+        downgrade_conflicting_unique_in_place(&mut m);
+        assert!(find_multi_use_unique_values(&m).is_empty());
+        assert!(validate_module(&m).is_ok());
+    }
+}
