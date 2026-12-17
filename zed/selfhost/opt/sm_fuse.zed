@@ -1,0 +1,187 @@
+//! Producer-Consumer State-Machine Product Co-Specialization (Law M4, UMP-5).
+//!
+//! Mirrors: crates/zed-opt/src/sm_fuse/mod.rs Mirrors: crates/zed-opt/src/sm_fuse/extract.rs Mirrors:
+//! crates/zed-opt/src/sm_fuse/extract_consumer.rs Mirrors: crates/zed-opt/src/sm_fuse/product.rs Mirrors:
+//! crates/zed-opt/src/sm_fuse/emit.rs Mirrors: crates/zed-opt/src/sm_fuse/emit_helpers.rs Mirrors:
+//! crates/zed-opt/src/sm_fuse/emit_zir.rs
+
+/// Default maximum ZIR node count for a producer or consumer callee to inline.
+DEFAULT_SM_FUSE_MAX_CALLEE_NODES = 256;
+
+/// Default maximum combined loop-carried state variables in a fused product.
+DEFAULT_MAX_PRODUCT_STATE_VARS = 16;
+
+/// Default maximum emission (`ArrayPush`) sites per producer step.
+DEFAULT_MAX_EMISSION_SITES_PER_STEP = 4;
+
+/// Default maximum module growth numerator (percent, 150 = 1.5x).
+DEFAULT_MAX_MODULE_GROWTH_PCT = 150;
+
+/// Minimum baseline node count floor for module growth checks.
+MIN_GROWTH_BASELINE_NODES = 128;
+
+/// Percentage denominator for module growth budget checks.
+PERCENT_BASE = 100;
+
+/// Maximum fixed-point fusion iterations per function.
+MAX_PASS_ITERS_PER_FUNC = 8;
+
+/// Configuration bounds for Law M4 state-machine product co-specialization.
+struct SmFuseConfig {
+  enabled: bool,
+  max_callee_nodes: int,
+  max_product_state_vars: int,
+  max_emission_sites_per_step: int,
+  max_module_growth_pct: int,
+}
+
+/// Default release configuration for [SmFuseConfig].
+sm_fuse_config_release() -> SmFuseConfig = {
+  enabled: true,
+  max_callee_nodes: DEFAULT_SM_FUSE_MAX_CALLEE_NODES,
+  max_product_state_vars: DEFAULT_MAX_PRODUCT_STATE_VARS,
+  max_emission_sites_per_step: DEFAULT_MAX_EMISSION_SITES_PER_STEP,
+  max_module_growth_pct: DEFAULT_MAX_MODULE_GROWTH_PCT,
+};
+
+/// Disabled configuration for [SmFuseConfig].
+sm_fuse_config_disabled() -> SmFuseConfig = {
+  enabled: false,
+  max_callee_nodes: DEFAULT_SM_FUSE_MAX_CALLEE_NODES,
+  max_product_state_vars: DEFAULT_MAX_PRODUCT_STATE_VARS,
+  max_emission_sites_per_step: DEFAULT_MAX_EMISSION_SITES_PER_STEP,
+  max_module_growth_pct: DEFAULT_MAX_MODULE_GROWTH_PCT,
+};
+
+/// Summary counters emitted by a Law M4 state-machine fusion pass.
+struct SmFuseStats {
+  intra_proc_fusions: int,
+  inter_proc_fusions: int,
+  early_exit_short_circuits: int,
+  rollbacks: int,
+}
+
+/// Constructs zeroed [SmFuseStats].
+sm_fuse_stats_empty() -> SmFuseStats = {
+  intra_proc_fusions: 0,
+  inter_proc_fusions: 0,
+  early_exit_short_circuits: 0,
+  rollbacks: 0,
+};
+
+/// Total committed intra- and inter-procedural state-machine fusions.
+sm_fuse_stats_total(s: SmFuseStats) -> int = s.intra_proc_fusions + s.inter_proc_fusions;
+
+/// Extracted producer state-machine summary for Law M4 eligibility.
+struct ProducerAutomatonSummary {
+  outer_node: int,
+  state_arity: int,
+  emission_sites: int,
+  proved_total: bool,
+  violates_isolation: bool,
+}
+
+/// Extracted consumer state-machine summary for Law M4 eligibility.
+struct ConsumerAutomatonSummary {
+  outer_node: int,
+  state_arity: int,
+  has_early_exit: bool,
+  mid_escapes: bool,
+  violates_isolation: bool,
+}
+
+/// Decision outcome for Law M4 candidate eligibility.
+type SmFuseDecision = #fuse(bool)
+  | #rejectDisabled
+  | #rejectIsolation
+  | #rejectEscaping
+  | #rejectEmissionBudget
+  | #rejectStateBudget
+  | #rejectGrowthBudget;
+
+/// Checks whether `post_nodes` exceeds `max_growth_pct` over `max(pre_nodes, MIN_GROWTH_BASELINE_NODES)`.
+exceeds_growth_budget(pre_nodes: int, post_nodes: int, max_growth_pct: int) -> bool = if pre_nodes <= 0 {
+  false
+} else {
+  base = if pre_nodes > MIN_GROWTH_BASELINE_NODES { pre_nodes } else { MIN_GROWTH_BASELINE_NODES };
+  post_nodes * PERCENT_BASE > base * max_growth_pct
+};
+
+/// Evaluates Law M4 product co-specialization eligibility and early-exit short-circuiting.
+evaluate_sm_fuse_candidate(
+  cfg: SmFuseConfig,
+  prod: ProducerAutomatonSummary,
+  cons: ConsumerAutomatonSummary,
+  pre_nodes: int,
+  est_post_nodes: int,
+) -> SmFuseDecision = if !cfg.enabled { #rejectDisabled } else if prod.violates_isolation
+  || cons.violates_isolation { #rejectIsolation } else if cons.mid_escapes {
+  #rejectEscaping
+} else if prod.emission_sites <= 0 || prod.emission_sites > cfg.max_emission_sites_per_step {
+  #rejectEmissionBudget
+} else {
+  early_slot = if cons.has_early_exit { 1 } else { 0 };
+  total_state = prod.state_arity + cons.state_arity + early_slot;
+  if total_state > cfg.max_product_state_vars { #rejectStateBudget } else if exceeds_growth_budget(
+    pre_nodes,
+    est_post_nodes,
+    cfg.max_module_growth_pct,
+  ) { #rejectGrowthBudget } else {
+    short_circuit = cons.has_early_exit && prod.proved_total;
+    #fuse(short_circuit)
+  }
+};
+
+/// Self-test verifying Law M4 budgets, isolation, escape, and totality-gated early-exit rules.
+test_sm_fuse_mirror() -> bool {
+  cfg = sm_fuse_config_release();
+  prod_total = {
+    outer_node: 10,
+    state_arity: 3,
+    emission_sites: 2,
+    proved_total: true,
+    violates_isolation: false,
+  };
+  prod_fallible = {
+    outer_node: 11,
+    state_arity: 3,
+    emission_sites: 1,
+    proved_total: false,
+    violates_isolation: false,
+  };
+  cons_early = {
+    outer_node: 20,
+    state_arity: 2,
+    has_early_exit: true,
+    mid_escapes: false,
+    violates_isolation: false,
+  };
+  cons_escape = {
+    outer_node: 21,
+    state_arity: 2,
+    has_early_exit: false,
+    mid_escapes: true,
+    violates_isolation: false,
+  };
+  ok1 = match evaluate_sm_fuse_candidate(cfg, prod_total, cons_early, 100, 140) {
+    #fuse(sc) -> sc,
+    _ -> false,
+  };
+  ok2 = match evaluate_sm_fuse_candidate(cfg, prod_fallible, cons_early, 100, 140) {
+    #fuse(sc) -> !sc,
+    _ -> false,
+  };
+  ok3 = match evaluate_sm_fuse_candidate(cfg, prod_total, cons_escape, 100, 140) {
+    #rejectEscaping -> true,
+    _ -> false,
+  };
+  ok4 = match evaluate_sm_fuse_candidate(sm_fuse_config_disabled(), prod_total, cons_early, 100, 140) {
+    #rejectDisabled -> true,
+    _ -> false,
+  };
+  ok5 = match evaluate_sm_fuse_candidate(cfg, prod_total, cons_early, 200, 350) {
+    #rejectGrowthBudget -> true,
+    _ -> false,
+  };
+  ok1 && ok2 && ok3 && ok4 && ok5
+}

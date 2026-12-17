@@ -11,6 +11,7 @@ pub mod pass_cert;
 pub mod reactive_pass;
 pub mod reactive_remarks;
 pub mod reuse_fuse_pass;
+mod sm_fuse_pass;
 pub mod strategy_driver;
 pub mod stream_fuse_pass;
 /// Certified UMP-3A inter-procedural SROA middle-end pass.
@@ -436,6 +437,7 @@ fn run_egraph_and_fusion_passes(
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
     let mut needs_rc =
         cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow_rec_transform, report)?;
+    needs_rc |= sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow_rec_transform)?;
     if allow_rec_transform {
         let inl = zed_opt::inline_small_helpers(opt, &zed_opt::InlineSmallConfig::default());
         report.inlined_small_helpers += inl.inlined_calls;

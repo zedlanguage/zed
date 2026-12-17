@@ -49,6 +49,7 @@ pub mod rc_spec_check;
 mod rc_spec_iso;
 pub mod rec_fuse_check;
 pub mod reuse_check;
+pub mod sm_fuse_check;
 pub mod sroa_check;
 pub mod sroa_check_codec;
 mod sroa_check_replay;
@@ -210,6 +211,10 @@ pub use rec_fuse_check::{
 pub use reuse_check::{
     REUSE_OPT_CERT_HASH_TAG, ReuseAuditReport, ReuseCheckError, ReuseOptCert,
     compute_reuse_opt_cert_digest, verify_reuse_opt_cert,
+};
+pub use sm_fuse_check::{
+    SM_FUSE_CERT_HASH_TAG, SmFuseAuditReport, SmFuseCert, SmFuseCertError, SmFuseCertSpec,
+    build_sm_fuse_cert, compute_sm_fuse_cert_digest, verify_sm_fuse_cert,
 };
 pub use sroa_check::{
     SROA_CERT_HASH_TAG, SroaAuditReport, SroaCert, SroaCheckError, SroaFoldedGet, SroaSiteCert,

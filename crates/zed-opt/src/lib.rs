@@ -71,6 +71,7 @@ mod inline_small_else;
 mod inline_small_tests;
 /// Forward `O(V + E)` integer-interval `EdgeFact` tightening (`Wave O21`).
 pub mod int_interval_prop;
+pub mod sm_fuse;
 pub use inline_small::{
     DEFAULT_MAX_GAMMA_PER_CALLEE, DEFAULT_MAX_INLINE_NODES, InlineSmallConfig, InlineSmallStats,
     inline_small_helpers,
@@ -289,6 +290,10 @@ pub use reuse::{
 pub use slp_vec::{
     MAX_SLP_LANES, MAX_SLP_TREE_DEPTH, SLP_VEC_PLAN_DOMAIN, SlpConfig, SlpCostBreakdown,
     SlpModulePlan, SlpOp, SlpTreePack, plan_strict_ieee_slp,
+};
+pub use sm_fuse::{
+    DEFAULT_MAX_EMISSION_SITES_PER_STEP, DEFAULT_MAX_MODULE_GROWTH, DEFAULT_MAX_PRODUCT_STATE_VARS,
+    DEFAULT_SM_FUSE_MAX_CALLEE_NODES, SmFuseConfig, SmFuseResult, SmFuseStats, fuse_state_machines,
 };
 pub use strategy::{
     ALL_CLASSICAL_PASSES, ALL_OPT_STAGES, AlgebraicRewriteKind, CANONICAL_OPT_COMPLEXITY_FLOOR,

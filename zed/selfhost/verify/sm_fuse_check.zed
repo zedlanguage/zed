@@ -1,0 +1,154 @@
+//! Independent tiny-TCB certificate verifier for Producer-Consumer State-Machine Product Co-Specialization
+//! (Law M4, UMP-5).
+//!
+//! Mirrors: crates/zed-verify/src/sm_fuse_check.rs Mirrors: crates/zed-verify/src/sm_fuse_check_ir.rs
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import verify.grade.{Grade};
+
+/// Domain-separation version tag for [SmFuseCert] BLAKE3 commitments.
+sm_fuse_cert_hash_tag() -> Utf8String = "zed.opt.sm_fuse_cert.v1";
+
+/// Input specification for computing or building an [SmFuseCert].
+struct SmFuseCertSpec {
+  pre_module_digest: Digest,
+  post_module_digest: Digest,
+  producer_loop_node: int,
+  consumer_loop_node: int,
+  producer_state_arity: int,
+  consumer_state_arity: int,
+  early_exit_short_circuit: bool,
+  producer_proved_total: bool,
+}
+
+/// Self-contained verifiable certificate binding a Law M4 fusion step.
+struct SmFuseCert {
+  pre_module_digest: Digest,
+  post_module_digest: Digest,
+  producer_loop_node: int,
+  consumer_loop_node: int,
+  producer_state_arity: int,
+  consumer_state_arity: int,
+  early_exit_short_circuit: bool,
+  producer_proved_total: bool,
+  cert_digest: Digest,
+}
+
+/// Verified audit report returned by [verify_sm_fuse_cert_summary].
+struct SmFuseAuditReport {
+  grade: Grade,
+  producer_loop_node: int,
+  consumer_loop_node: int,
+  early_exit_short_circuit: bool,
+  producer_proved_total: bool,
+  pre_collection_ops: int,
+  post_collection_ops: int,
+}
+
+/// Fail-closed error taxonomy for Law M4 certificate verification.
+type SmFuseCertError = #certDigestMismatch
+  | #preDigestMismatch
+  | #postDigestMismatch
+  | #invalidProducerNode(int)
+  | #invalidConsumerNode(int)
+  | #forbiddenIsolationBoundary
+  | #escapingIntermediateCollection
+  | #unsoundEarlyExitShortCircuit
+  | #intermediateNotEliminated(int, int);
+
+/// Independent module observations extracted from `(pre_module, post_module)`.
+struct SmFuseObservedState {
+  actual_pre_digest: Digest,
+  actual_post_digest: Digest,
+  producer_node_valid: bool,
+  consumer_node_valid: bool,
+  isolation_clean: bool,
+  intermediate_non_escaping: bool,
+  producer_strictly_total: bool,
+  pre_collection_ops: int,
+  post_collection_ops: int,
+}
+
+/// Encodes a boolean flag as a canonical single byte (`0` or `1`) for hashing.
+bool_to_byte(flag: bool) -> int = if flag { 1 } else { 0 };
+
+/// Computes the framed BLAKE3 commitment for an [SmFuseCertSpec].
+compute_sm_fuse_cert_digest(spec: SmFuseCertSpec) -> Digest {
+  h0 = hasher_new(#zir);
+  h1 = h0.write_str(sm_fuse_cert_hash_tag());
+  h2 = h1.write_bytes(spec.pre_module_digest.bytes);
+  h3 = h2.write_bytes(spec.post_module_digest.bytes);
+  h4 = h3.write_u32(spec.producer_loop_node);
+  h5 = h4.write_u32(spec.consumer_loop_node);
+  h6 = h5.write_u32(spec.producer_state_arity);
+  h7 = h6.write_u32(spec.consumer_state_arity);
+  h8 = h7.write_u8(bool_to_byte(spec.early_exit_short_circuit));
+  h9 = h8.write_u8(bool_to_byte(spec.producer_proved_total));
+  h9.finish()
+}
+
+/// Builds a cryptographically committed [SmFuseCert] from [SmFuseCertSpec].
+build_sm_fuse_cert(spec: SmFuseCertSpec) -> SmFuseCert = {
+  pre_module_digest: spec.pre_module_digest,
+  post_module_digest: spec.post_module_digest,
+  producer_loop_node: spec.producer_loop_node,
+  consumer_loop_node: spec.consumer_loop_node,
+  producer_state_arity: spec.producer_state_arity,
+  consumer_state_arity: spec.consumer_state_arity,
+  early_exit_short_circuit: spec.early_exit_short_circuit,
+  producer_proved_total: spec.producer_proved_total,
+  cert_digest: compute_sm_fuse_cert_digest(spec),
+};
+
+/// Extracts the [SmFuseCertSpec] body from an [SmFuseCert].
+sm_fuse_cert_spec(cert: SmFuseCert) -> SmFuseCertSpec = {
+  pre_module_digest: cert.pre_module_digest,
+  post_module_digest: cert.post_module_digest,
+  producer_loop_node: cert.producer_loop_node,
+  consumer_loop_node: cert.consumer_loop_node,
+  producer_state_arity: cert.producer_state_arity,
+  consumer_state_arity: cert.consumer_state_arity,
+  early_exit_short_circuit: cert.early_exit_short_circuit,
+  producer_proved_total: cert.producer_proved_total,
+};
+
+/// Verification outcome for [verify_sm_fuse_cert_summary].
+type SmFuseVerifyResult = #ok(SmFuseAuditReport) | #err(SmFuseCertError);
+
+/// Independently verifies [SmFuseCert] against observed module state (fail-closed).
+verify_sm_fuse_cert_summary(cert: SmFuseCert, obs: SmFuseObservedState) -> SmFuseVerifyResult {
+  expected_digest = compute_sm_fuse_cert_digest(sm_fuse_cert_spec(cert));
+  if !digest_eq(expected_digest, cert.cert_digest) { #err(#certDigestMismatch) } else if !digest_eq(
+    obs.actual_pre_digest,
+    cert.pre_module_digest,
+  ) { #err(#preDigestMismatch) } else if !digest_eq(obs.actual_post_digest, cert.post_module_digest) {
+    #err(#postDigestMismatch)
+  } else if !obs.producer_node_valid {
+    #err(#invalidProducerNode(cert.producer_loop_node))
+  } else if !obs.consumer_node_valid || cert.producer_loop_node == cert.consumer_loop_node {
+    #err(#invalidConsumerNode(cert.consumer_loop_node))
+  } else if !obs.isolation_clean {
+    #err(#forbiddenIsolationBoundary)
+  } else if !obs.intermediate_non_escaping {
+    #err(#escapingIntermediateCollection)
+  } else if cert.early_exit_short_circuit && (!cert.producer_proved_total || !obs.producer_strictly_total) {
+    #err(#unsoundEarlyExitShortCircuit)
+  } else if obs.post_collection_ops >= obs.pre_collection_ops {
+    #err(#intermediateNotEliminated(obs.pre_collection_ops, obs.post_collection_ops))
+  } else {
+    #ok(
+      {
+        grade: #proved,
+        producer_loop_node: cert.producer_loop_node,
+        consumer_loop_node: cert.consumer_loop_node,
+        early_exit_short_circuit: cert.early_exit_short_circuit,
+        producer_proved_total: cert.producer_proved_total,
+        pre_collection_ops: obs.pre_collection_ops,
+        post_collection_ops: obs.post_collection_ops,
+      },
+    )
+  }
+}
