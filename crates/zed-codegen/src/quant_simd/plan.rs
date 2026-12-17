@@ -151,13 +151,15 @@ pub struct QuantCodegenInspection {
     pub vcode: String,
     /// Compiled native machine-code size in bytes.
     pub code_bytes: usize,
-    /// `true` iff CLIF contains native 128-bit Cranelift integer SIMD types (`i8x16`/`i16x8`/`i32x4`/`i64x2`).
+    /// `true` iff CLIF contains native 128-bit Cranelift integer SIMD types
+    /// (`i8x16`/`i16x8`/`i32x4`/`i64x2`).
     pub uses_simd_types: bool,
     /// `true` iff CLIF contains `swizzle` dynamic 16-byte LUT lookup instructions.
     pub uses_swizzle_lut: bool,
     /// `true` iff CLIF contains `popcnt` instructions.
     pub uses_popcnt: bool,
-    /// `true` iff CLIF or `vcode` contains any floating-point instruction (must be `false` for all quant/fixed kernels).
+    /// `true` iff CLIF or `vcode` contains any floating-point instruction
+    /// (must be `false` for all quant/fixed kernels).
     pub has_fpu_op: bool,
     /// `true` iff CLIF or `vcode` contains any hardware integer division (`sdiv`/`udiv`/`idiv`).
     pub has_hw_div_op: bool,

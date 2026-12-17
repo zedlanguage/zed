@@ -49,8 +49,10 @@ fn pr(b: &mut ModuleBuilder, r: RegionId, op: PrimOp, ins: &[ValueId], f: EdgeFa
 
 fn compile_speed(m: &ZirModule) {
     let rc = plan_module_rc(m).expect("rc");
-    let mut cfg = JitConfig::default();
-    cfg.opt_level = OptLevel::Speed;
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        ..Default::default()
+    };
     let _jit = JitModule::compile(m, &rc, cfg).expect("jit speed");
 }
 
@@ -276,7 +278,8 @@ fn zir_view_else_helper_theta_and_scalar_rejections() {
     b.set_region_results(gr, &[er[0]]).unwrap();
     let get_fid = b.add_function(SymId(60), gr, false, sp()).unwrap();
 
-    // Main fn exercising Gamma param resolve, 1-hop array_read, theta_of through TupleGet, const_atom(int)->None
+    // Main fn exercising Gamma param resolve, 1-hop array_read, theta_of via TupleGet,
+    // and const_atom(int) -> None.
     let (fr, fp) = b
         .create_region(RegionKind::Function, &[ps(unk()), ps(int_f())])
         .unwrap();
@@ -393,7 +396,7 @@ fn ml_match_scalar_depth_and_gamma_edges() {
         .unwrap();
     b.set_region_results(g1, &[c1]).unwrap();
     let (_, gres) = b
-        .emit_gamma(h, cond, &[], &[g0, g1], &[ff.clone()], sp)
+        .emit_gamma(h, cond, &[], &[g0, g1], std::slice::from_ref(&ff), sp)
         .unwrap();
     b.set_region_results(h, &[gres[0]]).unwrap();
     let hfid = b.add_function(SymId(10), h, false, sp).unwrap();

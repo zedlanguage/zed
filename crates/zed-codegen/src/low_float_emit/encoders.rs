@@ -15,7 +15,8 @@ fn push_encode_ieee_core(out: &mut String, lang: ShaderLang) {
     let u = lang.u32_ty();
     let _ = writeln!(
         out,
-        "{q}{u} zed_encode_ieee_core({u} raw, {u} m_bits, int bias, {u} sign_shift, {u} max_e, {u} max_m, {u} pos_inf, {u} canon_nan, {u} flags) {{\n\
+        "{q}{u} zed_encode_ieee_core({u} raw, {u} m_bits, int bias, {u} sign_shift, \
+         {u} max_e, {u} max_m, {u} pos_inf, {u} canon_nan, {u} flags) {{\n\
   {u} sign = raw >> 31u; {u} sign_bit = sign << sign_shift; {u} abs_u = raw & 0x7FFFFFFFu;\n\
   bool has_inf = (flags & 1u) != 0u; bool has_nan = (flags & 2u) != 0u;\n\
   bool has_sz = (flags & 4u) != 0u; bool sat = (flags & 8u) != 0u;\n\

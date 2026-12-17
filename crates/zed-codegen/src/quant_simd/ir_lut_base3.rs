@@ -28,55 +28,89 @@ fn base3_interleave_mask(chunk: usize, phase: usize) -> [u8; 16] {
     m
 }
 
-fn emit_base3_80trit_step(
-    b: &mut FunctionBuilder<'_>,
-    w_vec: Value,
-    acts_base: Value,
+/// Overflow-safe chunk size (`200 * 80` trits): worst-case per-lane sum is
+/// `(16_000 / 4) * 1 * 128 = 512_000 << i32::MAX`.
+const BASE3_CHUNK_ELEMS: i64 = 16_000;
+
+struct Base3LoopConsts {
     lut_trit: Value,
-) -> Value {
+    v171: Value,
+    v3: Value,
+    sh9: Value,
+    zero_v: Value,
+    masks: [[Value; 5]; 5],
+}
+
+fn build_base3_loop_consts(b: &mut FunctionBuilder<'_>) -> Base3LoopConsts {
+    let mut trit_tbl = [0u8; 16];
+    trit_tbl[0] = (-1i8) as u8;
+    trit_tbl[1] = 0;
+    trit_tbl[2] = 1;
+    let lut_trit = emit_const_i8x16(b, trit_tbl);
     let c171 = b.ins().iconst(types::I16, 171);
     let v171 = b.ins().splat(types::I16X8, c171);
     let c3 = b.ins().iconst(types::I16, 3);
     let v3 = b.ins().splat(types::I16X8, c3);
     let sh9 = b.ins().iconst(types::I32, 9);
+    let z32 = b.ins().iconst(types::I32, 0);
+    let zero_v = b.ins().splat(types::I32X4, z32);
+    let mut masks = [[lut_trit; 5]; 5];
+    for (c, row) in masks.iter_mut().enumerate() {
+        for (phase, slot) in row.iter_mut().enumerate() {
+            *slot = emit_const_i8x16(b, base3_interleave_mask(c, phase));
+        }
+    }
+    Base3LoopConsts {
+        lut_trit,
+        v171,
+        v3,
+        sh9,
+        zero_v,
+        masks,
+    }
+}
+
+fn emit_base3_80trit_step(
+    b: &mut FunctionBuilder<'_>,
+    w_vec: Value,
+    acts_base: Value,
+    c: &Base3LoopConsts,
+    mut acc: Value,
+) -> Value {
     let mut cur_lo = b.ins().uwiden_low(w_vec);
     let mut cur_hi = b.ins().uwiden_high(w_vec);
     let mut trits = [w_vec; 5];
 
     for slot in &mut trits {
-        let m_lo = b.ins().imul(cur_lo, v171);
-        let q_lo = b.ins().ushr(m_lo, sh9);
-        let q3_lo = b.ins().imul(q_lo, v3);
+        let m_lo = b.ins().imul(cur_lo, c.v171);
+        let q_lo = b.ins().ushr(m_lo, c.sh9);
+        let q3_lo = b.ins().imul(q_lo, c.v3);
         let r_lo = b.ins().isub(cur_lo, q3_lo);
-        let m_hi = b.ins().imul(cur_hi, v171);
-        let q_hi = b.ins().ushr(m_hi, sh9);
-        let q3_hi = b.ins().imul(q_hi, v3);
+        let m_hi = b.ins().imul(cur_hi, c.v171);
+        let q_hi = b.ins().ushr(m_hi, c.sh9);
+        let q3_hi = b.ins().imul(q_hi, c.v3);
         let r_hi = b.ins().isub(cur_hi, q3_hi);
         let r_bytes = b.ins().snarrow(r_lo, r_hi);
-        *slot = b.ins().swizzle(lut_trit, r_bytes);
+        *slot = b.ins().swizzle(c.lut_trit, r_bytes);
         cur_lo = q_lo;
         cur_hi = q_hi;
     }
 
-    let z32 = b.ins().iconst(types::I32, 0);
-    let mut acc = b.ins().splat(types::I32X4, z32);
-    for c in 0..5usize {
-        let m0 = emit_const_i8x16(b, base3_interleave_mask(c, 0));
-        let mut chunk = b.ins().swizzle(trits[0], m0);
+    for (chunk_idx, mask_row) in c.masks.iter().enumerate() {
+        let mut chunk = b.ins().swizzle(trits[0], mask_row[0]);
         for (phase, &t_vec) in trits.iter().enumerate().skip(1) {
-            let mk = emit_const_i8x16(b, base3_interleave_mask(c, phase));
-            let part = b.ins().swizzle(t_vec, mk);
+            let part = b.ins().swizzle(t_vec, mask_row[phase]);
             chunk = b.ins().bor(chunk, part);
         }
         let a = b.ins().load(
             types::I8X16,
             quant_unaligned_mem(),
             acts_base,
-            (c * 16) as i32,
+            (chunk_idx * 16) as i32,
         );
         acc = emit_i8x16_dot_step_ss(b, chunk, a, acc);
     }
-    emit_hsum_i32x4_to_i64(b, acc, false)
+    acc
 }
 
 fn emit_base3_byte_lanes(
@@ -177,6 +211,80 @@ fn emit_base3_scalar_tail(
     acc_b
 }
 
+fn emit_base3_vec_loop(
+    b: &mut FunctionBuilder<'_>,
+    w_ptr: Value,
+    a_ptr: Value,
+    len: Value,
+    c: &Base3LoopConsts,
+) -> (Value, Value, Value) {
+    let zero = b.ins().iconst(types::I64, 0);
+    let chunk_hdr = b.create_block();
+    for _ in 0..3 {
+        b.append_block_param(chunk_hdr, types::I64);
+    }
+    let chunk_enter = b.create_block();
+    let vec_hdr = b.create_block();
+    b.append_block_param(vec_hdr, types::I64);
+    b.append_block_param(vec_hdr, types::I64);
+    b.append_block_param(vec_hdr, types::I32X4);
+    let vec_body = b.create_block();
+    let chunk_drain = b.create_block();
+    let tail_blk = b.create_block();
+
+    b.ins()
+        .jump(chunk_hdr, &[zero.into(), zero.into(), zero.into()]);
+
+    b.switch_to_block(chunk_hdr);
+    let bi = b.block_params(chunk_hdr)[0];
+    let ei = b.block_params(chunk_hdr)[1];
+    let acc_s = b.block_params(chunk_hdr)[2];
+    let next_chk = b.ins().iadd_imm_s(ei, 80);
+    let has_c = b.ins().icmp(IntCC::SignedLessThanOrEqual, next_chk, len);
+    b.ins().brif(has_c, chunk_enter, &[], tail_blk, &[]);
+
+    b.switch_to_block(chunk_enter);
+    let cand_end = b.ins().iadd_imm_s(ei, BASE3_CHUNK_ELEMS);
+    let use_cand = b.ins().icmp(IntCC::SignedLessThan, cand_end, len);
+    let chunk_end = b.ins().select(use_cand, cand_end, len);
+    b.ins()
+        .jump(vec_hdr, &[bi.into(), ei.into(), c.zero_v.into()]);
+    b.seal_block(chunk_enter);
+
+    b.switch_to_block(vec_hdr);
+    let bv = b.block_params(vec_hdr)[0];
+    let ev = b.block_params(vec_hdr)[1];
+    let acc_v = b.block_params(vec_hdr)[2];
+    let next_ev = b.ins().iadd_imm_s(ev, 80);
+    let has_v = b
+        .ins()
+        .icmp(IntCC::SignedLessThanOrEqual, next_ev, chunk_end);
+    b.ins().brif(has_v, vec_body, &[], chunk_drain, &[]);
+
+    b.switch_to_block(vec_body);
+    let pw = b.ins().iadd(w_ptr, bv);
+    let pa = b.ins().iadd(a_ptr, ev);
+    let w_vec = b.ins().load(types::I8X16, quant_unaligned_mem(), pw, 0);
+    let acc_next = emit_base3_80trit_step(b, w_vec, pa, c, acc_v);
+    let next_bv = b.ins().iadd_imm_s(bv, 16);
+    b.ins()
+        .jump(vec_hdr, &[next_bv.into(), next_ev.into(), acc_next.into()]);
+    b.seal_block(vec_body);
+    b.seal_block(vec_hdr);
+
+    b.switch_to_block(chunk_drain);
+    let delta = emit_hsum_i32x4_to_i64(b, acc_v, false);
+    let acc_s_next = b.ins().iadd(acc_s, delta);
+    b.ins()
+        .jump(chunk_hdr, &[bv.into(), ev.into(), acc_s_next.into()]);
+    b.seal_block(chunk_drain);
+    b.seal_block(chunk_hdr);
+
+    b.switch_to_block(tail_blk);
+    b.seal_block(tail_blk);
+    (bi, ei, acc_s)
+}
+
 /// Emits native 128-bit SIMD `#t1_58` ternary dot product (`TwoBit` 2.0-bit or
 /// `Base3FivePerByte` 1.6-bit using multiply-shift div-by-3 + `swizzle` LUT unpack).
 pub(crate) fn build_t1_58_dot_ir(
@@ -198,46 +306,10 @@ pub(crate) fn build_t1_58_dot_ir(
     let w_ptr = b.block_params(entry)[0];
     let a_ptr = b.block_params(entry)[1];
     let len = b.block_params(entry)[4];
-    let zero = b.ins().iconst(types::I64, 0);
-    let mut trit_tbl = [0u8; 16];
-    trit_tbl[0] = (-1i8) as u8;
-    trit_tbl[1] = 0;
-    trit_tbl[2] = 1;
-    let lut_trit = emit_const_i8x16(&mut b, trit_tbl);
+    let consts = build_base3_loop_consts(&mut b);
 
-    let vec_hdr = b.create_block();
-    for _ in 0..3 {
-        b.append_block_param(vec_hdr, types::I64);
-    }
-    let vec_body = b.create_block();
-    let tail_blk = b.create_block();
-
-    b.ins()
-        .jump(vec_hdr, &[zero.into(), zero.into(), zero.into()]);
-
-    b.switch_to_block(vec_hdr);
-    let bi = b.block_params(vec_hdr)[0];
-    let ei = b.block_params(vec_hdr)[1];
-    let acc_v = b.block_params(vec_hdr)[2];
-    let next_ei = b.ins().iadd_imm_s(ei, 80);
-    let has_v = b.ins().icmp(IntCC::SignedLessThanOrEqual, next_ei, len);
-    b.ins().brif(has_v, vec_body, &[], tail_blk, &[]);
-
-    b.switch_to_block(vec_body);
-    let pw = b.ins().iadd(w_ptr, bi);
-    let pa = b.ins().iadd(a_ptr, ei);
-    let w_vec = b.ins().load(types::I8X16, quant_unaligned_mem(), pw, 0);
-    let delta = emit_base3_80trit_step(&mut b, w_vec, pa, lut_trit);
-    let acc_next = b.ins().iadd(acc_v, delta);
-    let next_bi = b.ins().iadd_imm_s(bi, 16);
-    b.ins()
-        .jump(vec_hdr, &[next_bi.into(), next_ei.into(), acc_next.into()]);
-    b.seal_block(vec_body);
-    b.seal_block(vec_hdr);
-
-    b.switch_to_block(tail_blk);
-    b.seal_block(tail_blk);
-    let res = emit_base3_scalar_tail(&mut b, w_ptr, a_ptr, len, bi, ei, acc_v);
+    let (bi, ei, acc_s) = emit_base3_vec_loop(&mut b, w_ptr, a_ptr, len, &consts);
+    let res = emit_base3_scalar_tail(&mut b, w_ptr, a_ptr, len, bi, ei, acc_s);
     b.ins().return_(&[res]);
     b.finalize(target_cfg);
 }

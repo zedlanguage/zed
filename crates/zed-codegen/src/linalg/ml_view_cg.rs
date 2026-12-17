@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+
 use zed_intern::SymId;
 use zed_zir::intrinsics::IntrinsicId;
 use zed_zir::{
@@ -26,14 +28,60 @@ pub(crate) struct ThetaSlot {
     pub(crate) next: ValueId,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RegionParent {
+    Gamma(NodeId),
+    Theta(NodeId),
+}
+
 /// Compact read-only ZIR structural query helper.
 pub(crate) struct ZirView<'m> {
     pub(crate) m: &'m ZirModule,
+    region_parents: Option<HashMap<RegionId, RegionParent>>,
 }
 
 impl<'m> ZirView<'m> {
+    #[cfg(test)]
     pub(crate) const fn new(m: &'m ZirModule) -> Self {
-        Self { m }
+        Self {
+            m,
+            region_parents: None,
+        }
+    }
+
+    /// Builds a view with an `O(|root|)` region-parent index so `resolve`
+    /// executes in `O(1)` per hop instead of scanning the entire module.
+    pub(crate) fn for_region(m: &'m ZirModule, root: RegionId) -> Self {
+        let mut parents = HashMap::new();
+        let mut stack = vec![root];
+        while let Some(rid) = stack.pop() {
+            let Some(reg) = m.regions.get(rid) else {
+                continue;
+            };
+            for &nid in &reg.nodes {
+                let Some(node) = m.nodes.get(nid) else {
+                    continue;
+                };
+                match node.kind {
+                    NodeKind::Theta { body } => {
+                        parents.insert(body, RegionParent::Theta(nid));
+                        stack.push(body);
+                    }
+                    NodeKind::Gamma { branches } => {
+                        for &b in m.gamma_branches(branches).unwrap_or(&[]) {
+                            parents.insert(b, RegionParent::Gamma(nid));
+                            stack.push(b);
+                        }
+                    }
+                    NodeKind::ElseHandle { body, .. } => stack.push(body),
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            m,
+            region_parents: Some(parents),
+        }
     }
 
     pub(crate) fn producer(&self, v: ValueId) -> Option<NodeId> {
@@ -60,12 +108,43 @@ impl<'m> ZirView<'m> {
         v
     }
 
+    fn resolve_theta_pass(
+        &self,
+        nid: NodeId,
+        body: RegionId,
+        idx: usize,
+        param: ValueId,
+    ) -> Option<ValueId> {
+        let is_pass = self
+            .m
+            .regions
+            .get(body)
+            .and_then(|reg| reg.results.get(1 + idx))
+            .is_some_and(|&next| next == param);
+        is_pass
+            .then(|| {
+                self.m
+                    .node_inputs(nid)
+                    .and_then(|ins| ins.get(idx).copied())
+            })
+            .flatten()
+    }
+
     fn resolve_region_param(
         &self,
         target: RegionId,
         idx: usize,
         param: ValueId,
     ) -> Option<ValueId> {
+        if let Some(parents) = &self.region_parents {
+            return match parents.get(&target).copied()? {
+                RegionParent::Gamma(nid) => self
+                    .m
+                    .node_inputs(nid)
+                    .and_then(|ins| ins.get(1 + idx).copied()),
+                RegionParent::Theta(nid) => self.resolve_theta_pass(nid, target, idx, param),
+            };
+        }
         for (nid, node) in self.m.nodes.iter_enumerated() {
             match node.kind {
                 NodeKind::Gamma { branches }
@@ -80,19 +159,7 @@ impl<'m> ZirView<'m> {
                         .and_then(|ins| ins.get(1 + idx).copied());
                 }
                 NodeKind::Theta { body } if body == target => {
-                    let is_pass = self
-                        .m
-                        .regions
-                        .get(body)
-                        .and_then(|reg| reg.results.get(1 + idx))
-                        .is_some_and(|&next| next == param);
-                    return is_pass
-                        .then(|| {
-                            self.m
-                                .node_inputs(nid)
-                                .and_then(|ins| ins.get(idx).copied())
-                        })
-                        .flatten();
+                    return self.resolve_theta_pass(nid, body, idx, param);
                 }
                 _ => {}
             }

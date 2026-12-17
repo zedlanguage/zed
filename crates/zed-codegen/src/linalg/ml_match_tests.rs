@@ -72,8 +72,10 @@ fn finish_with_sqrt(b: ModuleBuilder, sqrt_fid: Option<FuncId>, entry: FuncId) -
 
 fn compile_speed(m: &ZirModule) {
     let rc = plan_module_rc(m).expect("rc");
-    let mut cfg = JitConfig::default();
-    cfg.opt_level = OptLevel::Speed;
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        ..Default::default()
+    };
     let _jit = JitModule::compile(m, &rc, cfg).expect("jit speed");
 }
 

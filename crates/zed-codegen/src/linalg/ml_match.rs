@@ -113,7 +113,7 @@ pub(crate) fn recognize_ml_kernel(zir: &ZirModule, fid: FuncId) -> Option<MlKern
         .regions
         .get(fdef.body)
         .filter(|r| r.results.len() == 1)?;
-    let v = ZirView::new(zir);
+    let v = ZirView::for_region(zir, fdef.body);
     if v.has_effects_or_indirect(fdef.body) {
         return None;
     }

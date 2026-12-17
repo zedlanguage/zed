@@ -45,10 +45,6 @@ fn cf(b: &mut ModuleBuilder, r: RegionId, v: f64) -> ValueId {
         .unwrap()
         .1
 }
-#[allow(dead_code)]
-fn ca(b: &mut ModuleBuilder, r: RegionId, s: SymId) -> ValueId {
-    b.emit_const(r, ConstVal::Atom(s), unk(), sp()).unwrap().1
-}
 fn pr(b: &mut ModuleBuilder, r: RegionId, op: PrimOp, ins: &[ValueId], f: EdgeFact) -> ValueId {
     b.emit_prim(r, op, ins, f, sp()).unwrap().1
 }
@@ -75,8 +71,10 @@ fn finish_with_sqrt(b: ModuleBuilder, sqrt_fid: Option<FuncId>, entry: FuncId) -
 
 fn compile_speed(m: &ZirModule) {
     let rc = plan_module_rc(m).expect("rc");
-    let mut cfg = JitConfig::default();
-    cfg.opt_level = OptLevel::Speed;
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        ..Default::default()
+    };
     let _jit = JitModule::compile(m, &rc, cfg).expect("jit speed");
 }
 

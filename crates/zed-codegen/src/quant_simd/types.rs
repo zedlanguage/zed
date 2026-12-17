@@ -314,7 +314,8 @@ pub enum QuantKernelOp {
     Int8WideDot {
         /// Sign combination (`SignedSigned`, `SignedUnsigned`, or `UnsignedUnsigned`).
         mode: Int8DotMode,
-        /// When `true`, requires `target_profile(target).has_vnni_sdot` (fail-closed `TargetBlocker` otherwise).
+        /// When `true`, requires `target_profile(target).has_vnni_sdot`
+        /// (fail-closed `TargetBlocker` otherwise).
         require_hw_vnni_sdot: bool,
     },
     /// Exact zero-FPU `Fixed(m, n)` SIMD elementwise arithmetic with unbiased ties-to-even shift rounding.

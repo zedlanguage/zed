@@ -34,7 +34,8 @@ pub struct PwlTable {
 /// Lowered operation encoded inside a validated [`ApproxMathPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ApproxMathOp {
-    /// Vectorized Remez minimax polynomial (Horner or Estrin) with optional domain-aware range-reduction elision.
+    /// Vectorized Remez minimax polynomial (Horner or Estrin) with optional
+    /// domain-aware range-reduction elision.
     RemezPoly {
         /// Target elementary function.
         func: RemezFuncKind,

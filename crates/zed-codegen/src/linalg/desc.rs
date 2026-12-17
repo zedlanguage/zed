@@ -125,7 +125,8 @@ pub enum LinalgLowerError {
     },
     /// Normative guard rejecting linear stride-stepping on a non-affine GF(2) XOR swizzle.
     #[error(
-        "linear stride-stepping forbidden on non-affine GF(2) XOR swizzle layout (width={width_bits} bits); use `SwizzleAddrMode::ExactAffineXor`"
+        "linear stride-stepping forbidden on non-affine GF(2) XOR swizzle layout \
+         (width={width_bits} bits); use `SwizzleAddrMode::ExactAffineXor`"
     )]
     NonAffineSwizzleStrideStep {
         /// Width in bits of the offending swizzle.
@@ -179,7 +180,8 @@ impl DenseMatDesc {
         }
     }
 
-    /// Contiguous column-major (`Fortran`/BLAS-order) matrix descriptor (`row_stride = 1`, `col_stride = rows`).
+    /// Contiguous column-major (`Fortran`/BLAS-order) matrix descriptor
+    /// (`row_stride = 1`, `col_stride = rows`).
     #[must_use]
     pub const fn col_major(rows: usize, cols: usize, elem: ScalarElemType) -> Self {
         Self {

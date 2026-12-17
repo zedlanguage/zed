@@ -49,8 +49,10 @@ fn pr(b: &mut ModuleBuilder, r: RegionId, op: PrimOp, ins: &[ValueId], f: EdgeFa
 
 fn compile_speed(m: &ZirModule) {
     let rc = plan_module_rc(m).expect("rc");
-    let mut cfg = JitConfig::default();
-    cfg.opt_level = OptLevel::Speed;
+    let cfg = JitConfig {
+        opt_level: OptLevel::Speed,
+        ..Default::default()
+    };
     let _jit = JitModule::compile(m, &rc, cfg).expect("jit speed");
 }
 
@@ -434,4 +436,55 @@ fn flat_linear_fwd_dw_dx_db_recognize_and_compile() {
         );
         compile_speed(&m);
     }
+}
+
+#[test]
+fn flat_linear_fwd_rejects_mismatched_bias_array() {
+    let mut b = ModuleBuilder::new();
+    let (fr, fp) = b
+        .create_region(RegionKind::Function, &[ps(unk()), ps(unk()), ps(unk())])
+        .unwrap();
+    let i0 = ci(&mut b, fr, 0);
+    let empty = pr(&mut b, fr, PrimOp::ArrayMake, &[], unk());
+    let (ob, op) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ps(int_f()), ps(unk()), ps(unk()), ps(unk()), ps(unk())],
+        )
+        .unwrap();
+    let (idx, oa, ox, ow, obias) = (op[0], op[1], op[2], op[3], op[4]);
+    let bound = ci(&mut b, ob, 8);
+    let ocond = pr(&mut b, ob, PrimOp::Lt, &[idx, bound], bool_f());
+    let s0 = cf(&mut b, ob, 0.0);
+    let k0 = ci(&mut b, ob, 0);
+    let (ib, ip) = b
+        .create_region(RegionKind::ThetaBody, &[ps(int_f()), ps(f64_f())])
+        .unwrap();
+    let c4 = ci(&mut b, ib, 4);
+    let icond = pr(&mut b, ib, PrimOp::Lt, &[ip[0], c4], bool_f());
+    let one = ci(&mut b, ib, 1);
+    let kn = pr(&mut b, ib, PrimOp::Add, &[ip[0], one], int_f());
+    let sn = pr(&mut b, ib, PrimOp::Add, &[ip[1], ip[1]], f64_f());
+    b.set_region_results(ib, &[icond, kn, sn]).unwrap();
+    let (_, ires) = b
+        .emit_theta(ob, ib, &[k0, s0], &[int_f(), f64_f()], sp())
+        .unwrap();
+    let oa_n = pr(&mut b, ob, PrimOp::ArrayPush, &[oa, ires[1]], unk());
+    let one_o = ci(&mut b, ob, 1);
+    let idx_n = pr(&mut b, ob, PrimOp::Add, &[idx, one_o], int_f());
+    b.set_region_results(ob, &[ocond, idx_n, oa_n, ox, ow, obias])
+        .unwrap();
+    let (_, ores) = b
+        .emit_theta(
+            fr,
+            ob,
+            &[i0, empty, fp[0], fp[1], fp[2]],
+            &[int_f(), unk(), unk(), unk(), unk()],
+            sp(),
+        )
+        .unwrap();
+    b.set_region_results(fr, &[ores[1]]).unwrap();
+    let fid = b.add_function(SymId(14), fr, true, sp()).unwrap();
+    let m = b.finish();
+    assert_eq!(recognize_ml_kernel(&m, fid), None);
 }

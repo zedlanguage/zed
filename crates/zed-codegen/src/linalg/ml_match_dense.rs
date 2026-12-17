@@ -42,7 +42,10 @@ fn match_product_bound(
     d1: DimVal,
     params: &[ValueId],
 ) -> bool {
-    let const_ok = matches!((d0, d1), (DimVal::Const(a), DimVal::Const(b)) if v.const_int(bound) == a.checked_mul(b));
+    let const_ok = matches!(
+        (d0, d1),
+        (DimVal::Const(a), DimVal::Const(b)) if v.const_int(bound) == a.checked_mul(b)
+    );
     const_ok
         || v.binary(bound, PrimOp::Mul)
             .and_then(|(l, r)| resolve_dim(v, l, params).zip(resolve_dim(v, r, params)))
@@ -91,7 +94,14 @@ fn is_mod_by(
     let mod_ok = v
         .binary(val, PrimOp::Mod)
         .is_some_and(|(a, b)| v.resolve(a) == idx && resolve_dim(v, b, params) == Some(stride));
-    let mask_ok = matches!(stride, DimVal::Const(c) if c > 0 && (c & (c - 1)) == 0 && v.binary(val, PrimOp::BitAnd).is_some_and(|(a, m)| v.resolve(a) == idx && v.const_int(m) == Some(c - 1)));
+    let mask_ok = matches!(
+        stride,
+        DimVal::Const(c)
+            if c > 0
+                && (c & (c - 1)) == 0
+                && v.binary(val, PrimOp::BitAnd)
+                    .is_some_and(|(a, m)| v.resolve(a) == idx && v.const_int(m) == Some(c - 1))
+    );
     mod_ok || mask_ok
 }
 
