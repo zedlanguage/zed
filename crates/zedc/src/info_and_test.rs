@@ -8,7 +8,7 @@ mod hardening_faults;
 mod hardening_render;
 pub(crate) mod harness;
 mod mutate_sites;
-mod property;
+pub(crate) mod property;
 mod runner;
 pub(crate) mod verdict;
 pub(crate) use hardening::HardeningOptions;

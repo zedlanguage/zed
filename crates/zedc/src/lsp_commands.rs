@@ -165,20 +165,13 @@ impl LspServer {
             &mut self.doc_imports,
             &mut self.session,
         );
-        if let Some(resp) =
-            dispatch_session_request(&mut self.session, &self.docs, &req_id, method, params)
-        {
+        if let Some(resp) = self.dispatch_session(&req_id, method, params) {
             if self.needs_cross_file_retry(method, params, &resp)
                 && self.open_scoped_import_deps(params)
             {
-                return dispatch_session_request(
-                    &mut self.session,
-                    &self.docs,
-                    &req_id,
-                    method,
-                    params,
-                )
-                .or(Some(resp));
+                return self
+                    .dispatch_session(&req_id, method, params)
+                    .or(Some(resp));
             }
             return Some(resp);
         }
@@ -250,6 +243,11 @@ impl LspServer {
             }
             _ => {}
         }
+    }
+
+    fn dispatch_session(&mut self, id: &RpcId, m: &str, p: Option<&JsonVal>) -> Option<String> {
+        let r = &self.workspace_roots;
+        dispatch_session_request(&mut self.session, &self.docs, r, id, m, p)
     }
 
     fn request_doc_uri(p: Option<&JsonVal>) -> Option<&str> {

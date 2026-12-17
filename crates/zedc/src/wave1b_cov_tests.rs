@@ -302,12 +302,19 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
         "zed/livePatch",
         "zed/fastDevLink",
     ] {
-        let resp =
-            dispatch_session_request(&mut sess, &docs, &RpcId::Num("1".to_owned()), meth, None);
+        let resp = dispatch_session_request(
+            &mut sess,
+            &docs,
+            &[],
+            &RpcId::Num("1".to_owned()),
+            meth,
+            None,
+        );
         assert!(resp.is_some(), "missing dispatch for {meth}");
     }
     assert!(
-        dispatch_session_request(&mut sess, &docs, &RpcId::Null, "unknown/method", None).is_none()
+        dispatch_session_request(&mut sess, &docs, &[], &RpcId::Null, "unknown/method", None)
+            .is_none()
     );
 
     let params = parse_json(&format!(
@@ -317,6 +324,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
     let wp = dispatch_session_request(
         &mut sess,
         &docs,
+        &[],
         &RpcId::Num("2".to_owned()),
         "zed/watchProbes",
         Some(&params),
@@ -326,6 +334,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
     let lp_miss = dispatch_session_request(
         &mut sess,
         &docs,
+        &[],
         &RpcId::Num("3".to_owned()),
         "zed/livePatch",
         Some(&params),
@@ -339,6 +348,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
     let lp_err = dispatch_session_request(
         &mut sess,
         &docs,
+        &[],
         &RpcId::Num("4".to_owned()),
         "zed/livePatch",
         Some(&lp_bad_fn),
@@ -348,6 +358,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
     let fdl = dispatch_session_request(
         &mut sess,
         &docs,
+        &[],
         &RpcId::Num("5".to_owned()),
         "zed/fastDevLink",
         Some(&params),
@@ -361,6 +372,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
     let lp_ok = dispatch_session_request(
         &mut sess,
         &docs,
+        &[],
         &RpcId::Num("6".to_owned()),
         "zed/livePatch",
         Some(&lp_ok_p),
@@ -370,6 +382,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
     let hov_ok = dispatch_session_request(
         &mut sess,
         &docs,
+        &[],
         &RpcId::Num("7".to_owned()),
         "textDocument/hover",
         Some(&params),
@@ -384,6 +397,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
         dispatch_session_request(
             &mut sess,
             &docs,
+            &[],
             &RpcId::Num("8".to_owned()),
             "textDocument/hover",
             Some(&far_pos),
@@ -395,6 +409,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
         dispatch_session_request(
             &mut sess,
             &docs,
+            &[],
             &RpcId::Num("9".to_owned()),
             "textDocument/definition",
             Some(&far_pos),
@@ -409,6 +424,7 @@ fn lsp_session_rpc_helpers_and_error_branches_cover_all_paths() {
         dispatch_session_request(
             &mut sess,
             &docs,
+            &[],
             &RpcId::Num("10".to_owned()),
             "zed/fastDevLink",
             Some(&broken_p),

@@ -298,3 +298,128 @@ fn cross_target_cli_fail_closed_and_s0_injection_guards() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pure_zed_cmd_fast_helpers_and_renderers() {
+    use super::*;
+    assert!(finish_run_output("hi\n".into(), "warn\n".into(), 0).unwrap() == "hi");
+    assert!(
+        finish_run_output("hi".into(), String::new(), 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(finish_run_output("out".into(), "err".into(), 2).is_err());
+
+    assert_eq!(resolve_pure_zed_target(false, None).unwrap(), "cpu");
+    assert_eq!(resolve_pure_zed_target(false, Some("gpu")).unwrap(), "gpu");
+    assert_eq!(resolve_pure_zed_target(true, None).unwrap(), "c-library");
+    assert_eq!(
+        resolve_pure_zed_target(true, Some("c_library")).unwrap(),
+        "c-library"
+    );
+    assert!(resolve_pure_zed_target(true, Some("gpu")).is_err());
+
+    let p = Path::new("/tmp/a.zed");
+    assert_eq!(
+        resolve_output_path(p, Path::new("/tmp/x"), None),
+        PathBuf::from("/tmp/x")
+    );
+    assert_eq!(
+        resolve_output_path(p, Path::new(""), Some("o")),
+        PathBuf::from("/tmp/a.o")
+    );
+    assert_eq!(
+        resolve_output_path(p, Path::new(""), None),
+        PathBuf::from("/tmp/a")
+    );
+    assert_eq!(
+        resolve_output_path(Path::new("/tmp/noext"), Path::new(""), None),
+        PathBuf::from("/tmp/noext.out")
+    );
+
+    assert!(render_emit_obj_output(p, "x86_64", "elf64", 10, 4, 1, true).contains("object"));
+    assert!(render_emit_obj_output(p, "x86_64", "elf64", 10, 4, 1, false).contains("emitted"));
+    assert!(render_clib_output(p, 10, 1, true).contains("c-library"));
+    assert!(render_clib_output(p, 10, 1, false).contains("c-library"));
+
+    let non_build = Cli::try_parse_from(["zedc", "targets"]).unwrap();
+    assert!(build_pure_zed_from_cli(&non_build).is_err());
+    assert!(run_pure_zed(&non_build).is_err());
+
+    let dir = scratch("pz_fast");
+    let src = write_sum_app(&dir);
+    let s = src.to_str().unwrap();
+    for argv in [
+        &[
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--debug-nan-origin",
+            s,
+        ][..],
+        &[
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--cpu-tiers",
+            "baseline",
+            s,
+        ][..],
+        &[
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--remarks",
+            "all",
+            s,
+        ][..],
+        &[
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--emit-obj",
+            "--c-library",
+            s,
+        ][..],
+        &[
+            "zedc",
+            "build",
+            "--backend",
+            "pure-zed",
+            "--target",
+            "gpu",
+            s,
+        ][..],
+        &[
+            "zedc",
+            "run",
+            "--backend",
+            "pure-zed",
+            "--debug-nan-origin",
+            s,
+        ][..],
+        &["zedc", "run", "--backend", "pure-zed", "--interp", s][..],
+        &["zedc", "run", "--backend", "pure-zed", "--target", "gpu", s][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert!(execute_target(cli).is_err(), "argv={argv:?}");
+    }
+    let exe_built = zed_driver::PureZedBuildOutput {
+        output_path: PathBuf::from("/tmp/app"),
+        size_bytes: 12345,
+        object_bytes: 6789,
+        text_bytes: 4096,
+        rodata_bytes: 512,
+        debug_bytes: 0,
+        stripped: true,
+        compiler_bin: PathBuf::from("/tmp/zed-pure-cc"),
+        compiler_origin: zed_driver::PureZedCompilerOrigin::CachedStage2,
+    };
+    assert!(render_exe_output(&exe_built, false).contains("built "));
+    assert!(render_exe_output(&exe_built, true).contains("\"pure-zed\""));
+    let _ = fs::remove_dir_all(&dir);
+}

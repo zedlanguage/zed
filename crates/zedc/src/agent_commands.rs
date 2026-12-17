@@ -226,9 +226,10 @@ pub(crate) fn cmd_query(args: QueryArgs) -> Result<String> {
     } else if args.duplicates {
         QueryMode::Duplicates
     } else {
-        bail!(
-            "specify one of --refs, --calls, --uses-port, --handle, --type, --by-hash, --duplicates, or --holes"
-        );
+        bail!(concat!(
+            "specify one of --refs, --calls, --uses-port, --handle, --type, ",
+            "--by-hash, --duplicates, --holes, or --relevant-laws"
+        ));
     };
     let out = query_file(&args.file, &mode)?;
     Ok(render_query(&out, args.json))

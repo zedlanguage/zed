@@ -14,6 +14,7 @@ use zed_driver::{
 };
 use zed_hash::Digest;
 use zed_intern::{Interner, SymId};
+use zed_span::Span;
 use zed_syntax::ast::{
     Annot, AstArena, BinOp as AstOp, Decl, DeclId, Expr, ExprId, Param, Type, UnaryOp,
 };
@@ -284,34 +285,7 @@ pub(super) fn collect_with_linear(
         if let Some(problem) =
             extract_contradiction_problem(ast, interner, params, annots, expr, member_bound)
         {
-            let witness =
-                match unit
-                    .proof_discharge
-                    .certificates
-                    .iter()
-                    .find_map(|ob| match &ob.cert {
-                        DischargedCert::FarkasContradiction { linear_witness, .. }
-                            if ob.span == rec.span && linear_witness.problem == problem =>
-                        {
-                            Some(linear_witness.clone())
-                        }
-                        _ => None,
-                    }) {
-                    Some(w) => w,
-                    None => {
-                        let OmegaVerdict::Proved { cert, .. } = prove_omega_contradiction(
-                            &problem.premises,
-                            &problem.domains,
-                            OmegaWorkBudget::DEFAULT,
-                        ) else {
-                            bail!("Farkas contradiction obligation has no checked certificate");
-                        };
-                        LinearWitness { problem, cert }
-                    }
-                };
-            if let Err(err) = verify_linear_certificate(&witness, true) {
-                bail!("verifying Farkas contradiction {}: {err}", rec.name);
-            }
+            let witness = resolve_linear_witness(unit, rec.span, &rec.name, problem)?;
             linear.insert(linear_witness_digest(&witness), witness);
             continue;
         }
@@ -433,29 +407,7 @@ fn lower_goals(
             ProofExpr::eq(var, ProofExpr::bool_lit(true)),
         ));
     }
-    let mut conclusions = Vec::new();
-    let mut stack = vec![target];
-    while let Some(node) = stack.pop() {
-        match &node {
-            ProofExpr::Binary {
-                op: BinOp::And,
-                lhs,
-                rhs,
-            } if !vars.is_empty() && bools.is_empty() => {
-                stack.push((**rhs).clone());
-                stack.push((**lhs).clone());
-            }
-            ProofExpr::Binary {
-                op: BinOp::Eq,
-                lhs,
-                rhs,
-            } if !vars.is_empty() && bools.is_empty() => {
-                conclusions.push(ProofExpr::le((**lhs).clone(), (**rhs).clone()));
-                conclusions.push(ProofExpr::le((**rhs).clone(), (**lhs).clone()));
-            }
-            _ => conclusions.push(node),
-        }
-    }
+    let conclusions = split_goal_conclusions(target, !vars.is_empty() && bools.is_empty());
     Ok(conclusions
         .into_iter()
         .map(|conclusion| {
@@ -473,6 +425,69 @@ fn lower_goals(
             }
         })
         .collect())
+}
+
+fn resolve_linear_witness(
+    unit: &CompiledUnit,
+    span: Span,
+    name: &str,
+    problem: zed_verify::LinearProblem,
+) -> Result<LinearWitness> {
+    let witness = match unit
+        .proof_discharge
+        .certificates
+        .iter()
+        .find_map(|ob| match &ob.cert {
+            DischargedCert::FarkasContradiction { linear_witness, .. }
+                if ob.span == span && linear_witness.problem == problem =>
+            {
+                Some(linear_witness.clone())
+            }
+            _ => None,
+        }) {
+        Some(w) => w,
+        None => {
+            let OmegaVerdict::Proved { cert, .. } = prove_omega_contradiction(
+                &problem.premises,
+                &problem.domains,
+                OmegaWorkBudget::DEFAULT,
+            ) else {
+                bail!("Farkas contradiction obligation has no checked certificate");
+            };
+            LinearWitness { problem, cert }
+        }
+    };
+    if let Err(err) = verify_linear_certificate(&witness, true) {
+        bail!("verifying Farkas contradiction {name}: {err}");
+    }
+    Ok(witness)
+}
+
+fn split_goal_conclusions(target: ProofExpr, split_int: bool) -> Vec<ProofExpr> {
+    let mut conclusions = Vec::new();
+    let mut stack = vec![target];
+    while let Some(node) = stack.pop() {
+        match &node {
+            ProofExpr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+            } if split_int => {
+                stack.push((**rhs).clone());
+                stack.push((**lhs).clone());
+            }
+            ProofExpr::Binary {
+                op: BinOp::Eq,
+                lhs,
+                rhs,
+            } if split_int => {
+                conclusions.push(ProofExpr::le((**lhs).clone(), (**rhs).clone()));
+                conclusions.push(ProofExpr::le((**rhs).clone(), (**lhs).clone()));
+            }
+            _ => conclusions.push(node),
+        }
+    }
+    conclusions
 }
 
 #[cfg(test)]

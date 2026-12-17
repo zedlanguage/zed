@@ -4,11 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::path::PathBuf;
+
 use zed_driver::{JsonWriter, LspWorkspaceSession, SEMANTIC_TOKEN_TYPES, WatchProbeStatus};
 
 use crate::lsp_json::{
     JsonVal, RpcId, line_span_at, scalar_col_to_utf16_col, utf16_col_to_scalar_col,
 };
+use crate::lsp_workspace as ws;
 
 pub(crate) fn extract_position(val: Option<&JsonVal>) -> Option<(usize, usize)> {
     let pos = val?;
@@ -108,13 +111,20 @@ pub(crate) fn write_live_evolve_experimental(w: &mut JsonWriter) {
 pub(crate) fn dispatch_session_request(
     session: &mut LspWorkspaceSession,
     docs: &zed_hash::FastHashMap<String, String>,
+    workspace_roots: &[PathBuf],
     id: &RpcId,
     method: &str,
     params: Option<&JsonVal>,
 ) -> Option<String> {
     match method {
         "textDocument/hover" => Some(handle_hover(session, docs, id, params)),
-        "textDocument/definition" => Some(handle_definition(session, docs, id, params)),
+        "textDocument/definition" => Some(handle_definition(
+            session,
+            docs,
+            workspace_roots,
+            id,
+            params,
+        )),
         "textDocument/completion" => Some(handle_completion(session, docs, id, params)),
         "textDocument/semanticTokens/full" => {
             Some(handle_semantic_tokens(session, docs, id, params))
@@ -127,7 +137,6 @@ pub(crate) fn dispatch_session_request(
         _ => None,
     }
 }
-
 fn sync_doc_from_params(
     session: &mut LspWorkspaceSession,
     docs: &zed_hash::FastHashMap<String, String>,
@@ -154,7 +163,6 @@ fn sync_doc_from_params(
         .map_err(|e| json_rpc_error(id, -32603, &e.to_string()))?;
     Ok((uri, src))
 }
-
 fn resolve_scalar_pos(
     src: &str,
     id: &RpcId,
@@ -194,11 +202,11 @@ fn handle_hover(
 ) -> String {
     let (uri, src) = match sync_doc_from_params(session, docs, id, params) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
     let (line, col) = match resolve_scalar_pos(&src, id, params) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
     let Some(info) = session.hover(&uri, line, col) else {
         return json_rpc_null_result(id);
@@ -223,16 +231,17 @@ fn handle_hover(
 fn handle_definition(
     session: &mut LspWorkspaceSession,
     docs: &zed_hash::FastHashMap<String, String>,
+    workspace_roots: &[PathBuf],
     id: &RpcId,
     params: Option<&JsonVal>,
 ) -> String {
     let (uri, src) = match sync_doc_from_params(session, docs, id, params) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
     let (line, col) = match resolve_scalar_pos(&src, id, params) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
     let Some(loc) = session.goto_definition(&uri, line, col) else {
         return json_rpc_null_result(id);
@@ -242,12 +251,10 @@ fn handle_definition(
         Some(s.as_str())
     } else if let Some(s) = session.unit_source(&loc.uri) {
         Some(s)
-    } else if let Some(p) = crate::lsp_workspace::file_uri_to_path(&loc.uri) {
-        disk_src = crate::lsp_workspace::read_bounded_utf8_file(
-            &p,
-            crate::lsp_workspace::WORKSPACE_MAX_FILE_BYTES,
-        )
-        .ok();
+    } else if let Some(p) = ws::file_uri_to_path(&loc.uri)
+        .and_then(|r| ws::is_path_within_allowed_roots(&r, workspace_roots))
+    {
+        disk_src = ws::read_bounded_utf8_file(&p, ws::WORKSPACE_MAX_FILE_BYTES).ok();
         disk_src.as_deref()
     } else {
         None
@@ -286,11 +293,11 @@ fn handle_completion(
 ) -> String {
     let (uri, src) = match sync_doc_from_params(session, docs, id, params) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
     let (line, col) = match resolve_scalar_pos(&src, id, params) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(r) => return r,
     };
     let items = session.complete(&uri, line, col);
     let mut w = begin_rpc_response(128 + items.len() * 128, id);

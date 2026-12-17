@@ -447,4 +447,12 @@ pub use port_cli::{
 pub use repl::bench_repl_session;
 
 #[cfg(test)]
+mod audit_cov95_close2_tests;
+#[cfg(test)]
+mod audit_cov95_close_tests;
+#[cfg(test)]
+mod audit_cov95_extra_tests;
+#[cfg(test)]
+mod audit_cov95_tests;
+#[cfg(test)]
 mod security_audit_tests;

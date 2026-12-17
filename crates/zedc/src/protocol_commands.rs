@@ -15,6 +15,7 @@ use zed_driver::{
 };
 
 use crate::cover_and_ports::{CoverArgs, PortsArgs, cmd_cover, cmd_ports};
+use crate::lsp_json::{JsonVal, parse_json};
 use crate::mcp_patch_rpc::{McpPatchSession, handle_mcp_patch_apply, resolve_confined_mcp_path};
 use crate::mcp_schemas::{
     write_mcp_initialize_result, write_mcp_tool_call_result, write_mcp_tools_list_result,
@@ -170,17 +171,22 @@ fn handle_mcp_request(req: &str, patch_session: &mut McpPatchSession) -> String 
             w.end_obj();
             w.finish()
         }
-        "tools/call" => dispatch_mcp_tool(&id, req, patch_session),
+        "tools/call" => dispatch_mcp_tool(&id, &parsed, req, patch_session),
         _ => json_rpc_error(&id, -32601, "method not found"),
     }
 }
 
-fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSession) -> String {
-    let tool = extract_json_str(req, "name").unwrap_or_default();
+fn dispatch_mcp_tool(
+    id: &JsonRpcId,
+    parsed: &crate::lsp_json::JsonVal,
+    req: &str,
+    patch_session: &mut McpPatchSession,
+) -> String {
+    let tool = extract_json_str_from_val(parsed, "name").unwrap_or_default();
     let res: Result<String> = match tool.as_str() {
         "explain" => {
-            let rule = extract_json_str(req, "code")
-                .or_else(|| extract_json_str(req, "rule_id"))
+            let rule = extract_json_str_from_val(parsed, "code")
+                .or_else(|| extract_json_str_from_val(parsed, "rule_id"))
                 .unwrap_or_else(|| "list".to_owned());
             match explain_rule(&rule, true) {
                 Ok(s) => Ok(s),
@@ -188,7 +194,7 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
             }
         }
         "skills" => Ok(render_skills_list(true)),
-        "dev" => match extract_json_str(req, "file") {
+        "dev" => match extract_json_str_from_val(parsed, "file") {
             Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|path| {
                 dev_snapshot_file(&path)
                     .map(|s| render_dev_snapshot(&s, true))
@@ -196,7 +202,7 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
             }),
             None => Err(anyhow::anyhow!("missing `file` argument")),
         },
-        "ports" => match extract_json_str(req, "file") {
+        "ports" => match extract_json_str_from_val(parsed, "file") {
             Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|file| {
                 cmd_ports(PortsArgs {
                     file,
@@ -206,7 +212,7 @@ fn dispatch_mcp_tool(id: &JsonRpcId, req: &str, patch_session: &mut McpPatchSess
             }),
             None => Err(anyhow::anyhow!("missing `file` argument")),
         },
-        "cover" => match extract_json_str(req, "file") {
+        "cover" => match extract_json_str_from_val(parsed, "file") {
             Some(f) => resolve_mcp_tool_file(&f, patch_session).and_then(|file| {
                 cmd_cover(CoverArgs {
                     file,
@@ -269,8 +275,13 @@ pub(crate) fn serve_kernel_io(
         if trimmed.is_empty() {
             continue;
         }
-        let msg_type = extract_json_str(trimmed, "msg_type").unwrap_or_default();
-        let (reply, should_exit) = handle_kernel_msg(&msg_type, trimmed, mode, &mut exec_count);
+        let parsed = parse_json(trimmed).ok();
+        let msg_type = parsed
+            .as_ref()
+            .and_then(|v| extract_json_str_from_val(v, "msg_type"))
+            .unwrap_or_default();
+        let (reply, should_exit) =
+            handle_kernel_msg(&msg_type, parsed.as_ref(), mode, &mut exec_count);
         writeln!(writer, "{reply}")?;
         writer.flush()?;
         handled += 1;
@@ -283,7 +294,7 @@ pub(crate) fn serve_kernel_io(
 
 fn handle_kernel_msg(
     msg_type: &str,
-    req: &str,
+    req: Option<&JsonVal>,
     mode: SyntaxMode,
     exec_count: &mut u64,
 ) -> (String, bool) {
@@ -301,11 +312,15 @@ fn handle_kernel_msg(
         }
         "execute_request" => {
             *exec_count += 1;
-            let code = extract_json_str(req, "code").unwrap_or_default();
+            let code = req
+                .and_then(|v| extract_json_str_from_val(v, "code"))
+                .unwrap_or_default();
             (execute_kernel_cell(&code, mode, *exec_count), false)
         }
         "inspect_request" => {
-            let code = extract_json_str(req, "code").unwrap_or_default();
+            let code = req
+                .and_then(|v| extract_json_str_from_val(v, "code"))
+                .unwrap_or_default();
             (inspect_kernel_cell(&code), false)
         }
         "shutdown_request" => {
@@ -401,8 +416,7 @@ pub(crate) fn extract_json_id(json: &str) -> JsonRpcId {
 }
 
 /// Structured RFC-8259 string-field extractor immune to substring spoofing inside string values.
-pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let val = crate::lsp_json::parse_json(json).ok()?;
+fn extract_json_str_from_val(val: &crate::lsp_json::JsonVal, key: &str) -> Option<String> {
     let direct = val.get(key).and_then(crate::lsp_json::JsonVal::as_str);
     let in_params = val
         .get("params")
@@ -416,4 +430,10 @@ pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
         .and_then(|c| c.get(key))
         .and_then(crate::lsp_json::JsonVal::as_str);
     direct.or(in_params).or(in_content).map(str::to_owned)
+}
+
+#[cfg(test)]
+pub(crate) fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let val = crate::lsp_json::parse_json(json).ok()?;
+    extract_json_str_from_val(&val, key)
 }

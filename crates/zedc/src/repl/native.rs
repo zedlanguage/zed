@@ -139,19 +139,17 @@ mod tests {
     fn eval_expr(expr: &str) -> Result<String> {
         let code = format!("__zed_repl_value() = {expr};");
         let unit = check("repl_native_cov", &code, SyntaxMode::Legacy)?;
-        let (name, _, span, _) =
-            super::super::session::query_metadata(&unit).context("missing query")?;
-        evaluate(&compile(&unit)?, &unit, name, 1024, span)
+        let (name, _, span, _) = super::super::session::query_metadata(&unit).unwrap();
+        evaluate(&compile(&unit).unwrap(), &unit, name, 1024, span)
     }
 
     #[test]
-    fn evaluate_covers_float_string_and_runtime_failure_atoms() -> Result<()> {
-        assert!(eval_expr("\"hi\"")?.contains("hi"));
-        assert!(eval_expr("1.5")?.contains("1.5"));
+    fn evaluate_covers_float_string_and_runtime_failure_atoms() {
+        assert!(eval_expr("\"hi\"").unwrap().contains("hi"));
+        assert!(eval_expr("1.5").unwrap().contains("1.5"));
         assert!(eval_expr("let x = 0 in 1 / x").is_err());
-        let unit = check("atoms", "main() = 0;", SyntaxMode::Legacy)?;
+        let unit = check("atoms", "main() = 0;", SyntaxMode::Legacy).unwrap();
         assert!(is_runtime_failure(&unit.atoms, unit.atoms.div_by_zero));
         assert!(!is_runtime_failure(&unit.atoms, u32::MAX));
-        Ok(())
     }
 }

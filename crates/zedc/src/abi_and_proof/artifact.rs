@@ -7,7 +7,7 @@ use std::{fs, path::Path};
 use super::bundle::Subjects;
 use crate::commands::write_bytes;
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use zed_driver::{
     CompiledUnit, DiagFormat, JsonWriter, PackageConfig, compile_workspace_file, hash_source_hex,
 };
@@ -15,7 +15,7 @@ use zed_verify::{decode_proof_artifact_text, encode_proof_artifact_text, verify_
 
 const PROOF_SCHEMA: &str = "zed.proof.v2";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProofFile {
     schema: String,
@@ -98,24 +98,30 @@ fn render_proof_json(file: &Path, s: &ProofSummary, mode: &str) -> String {
     w.finish()
 }
 
+fn compile_and_summary(file: &Path, dot_assign: bool) -> Result<(CompiledUnit, ProofSummary)> {
+    let (unit, source) = compile(file, dot_assign)?;
+    let summary = summary(&unit, source)?;
+    Ok((unit, summary))
+}
+
 pub(super) fn update_proof_artifact(
     file: &Path,
     proof_path: &Path,
     dot_assign: bool,
     json: bool,
 ) -> Result<String> {
-    let (unit, source) = compile(file, dot_assign)?;
-    let summary = summary(&unit, source)?;
+    let (unit, summary) = compile_and_summary(file, dot_assign)?;
     let subjects = Subjects::collect(&unit)?;
     let bundle = subjects.issue(&unit)?;
     subjects.replay(&unit, &bundle)?;
-    let artifact = ProofFile {
-        schema: PROOF_SCHEMA.to_owned(),
-        source_blake3: summary.source_blake3.clone(),
-        zir_blake3: summary.zir_blake3.clone(),
-        bundle: encode_proof_artifact_text(&bundle),
-    };
-    write_bytes(proof_path, &serde_json::to_vec(&artifact)?)?;
+    let mut w = JsonWriter::with_capacity(512);
+    w.begin_obj();
+    w.field_str("schema", PROOF_SCHEMA);
+    w.field_str("source_blake3", &summary.source_blake3);
+    w.field_str("zir_blake3", &summary.zir_blake3);
+    w.field_str("bundle", &encode_proof_artifact_text(&bundle));
+    w.end_obj();
+    write_bytes(proof_path, w.finish().as_bytes())?;
     if json {
         return Ok(render_proof_json(file, &summary, "update"));
     }
@@ -138,8 +144,7 @@ pub(crate) fn verify_proof_artifact(
     let Ok(recorded) = fs::read_to_string(proof_path) else {
         bail!("missing proof artifact `{}`", proof_path.display());
     };
-    let (unit, source) = compile(file, dot_assign)?;
-    let summary = summary(&unit, source)?;
+    let (unit, summary) = compile_and_summary(file, dot_assign)?;
     let artifact: ProofFile = serde_json::from_str(&recorded).context("invalid proof artifact")?;
     ensure!(artifact.schema == PROOF_SCHEMA, "unsupported proof schema");
     ensure!(
@@ -168,8 +173,7 @@ pub(super) fn inspect_proof_artifact(
     dot_assign: bool,
     json: bool,
 ) -> Result<String> {
-    let (unit, source) = compile(file, dot_assign)?;
-    let summary = summary(&unit, source)?;
+    let (_unit, summary) = compile_and_summary(file, dot_assign)?;
     let on_disk = proof_path.is_file();
     if json {
         let mut w = JsonWriter::with_capacity(256);

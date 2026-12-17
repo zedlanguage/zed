@@ -140,7 +140,7 @@ fn shrink(
 
 /// Rank integers in the intersection of the inferred domain and the native test range.
 /// Both random sampling and shrinking operate on ranks, so every trial stays in-domain.
-struct IntegerSamples {
+pub(crate) struct IntegerSamples {
     finite: Vec<i64>,
     first: i128,
     step: i128,
@@ -149,7 +149,7 @@ struct IntegerSamples {
 }
 
 impl IntegerSamples {
-    fn new(d: &zed_domains::IntDomain) -> Result<Self> {
+    pub(crate) fn new(d: &zed_domains::IntDomain) -> Result<Self> {
         let interval = d
             .interval()
             .meet(&zed_domains::Interval::from_i64(i64::MIN, i64::MAX));
