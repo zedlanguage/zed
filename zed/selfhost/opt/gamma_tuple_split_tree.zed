@@ -1,0 +1,496 @@
+//! Nested `Gamma` tree analysis and `O(V + E)` use indexing for `gamma_tuple_split` (`Wave P1`).
+//!
+//! Mirrors: crates/zed-opt/src/gamma_tuple_split_tree.rs.
+
+import opt.int_interval_prop.{prim_int_bounds, zir_int_closed_i128};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.facts.{
+  EdgeFact,
+  ValueRepr,
+  ZirType,
+  domain_summary_from_interval,
+  edge_fact_typed,
+  edge_fact_with_domain,
+  int_interval_closed,
+};
+
+import zir.facts_repr.{edge_fact_value_repr};
+
+import zir.ir.{
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, id_span_empty};
+
+/// Maximum tuple arity scalarized across a `Gamma` join.
+MAX_GAMMA_TUPLE_SPLIT_ARITY = 64;
+
+/// Maximum nesting depth of `Gamma` trees scalarized atomically.
+MAX_GAMMA_TREE_DEPTH = 256;
+
+/// File-local numeric constants.
+local K = {
+  #zero -> 0,
+  #one -> 1,
+  #invalid -> -1,
+  #i64Min -> -9223372036854775808,
+  #i64Max -> 9223372036854775807,
+};
+
+/// Single `PrimOp::TupleGet(slot)` consumer site projecting from a `Gamma` output tuple.
+struct TupleProjSite { nid: NodeId, out_vid: ValueId, slot: int }
+
+/// Plan for a single `Gamma` branch region: either a leaf `TupleMake` or a nested `Gamma` tree.
+type BranchPlan = #make(RegionId, NodeId, [ValueId]) | #nested(RegionId, GammaNodePlan);
+
+/// Recursive plan for rewriting one 1-output tuple-returning `Gamma` node into a `k`-output `Gamma`.
+struct GammaNodePlan {
+  gamma_nid: NodeId,
+  parent_rid: RegionId,
+  tup_out: ValueId,
+  branches: [BranchPlan],
+  elem_facts: [EdgeFact],
+}
+
+/// Complete atomic scalarization plan for a root `Gamma` tree and its `TupleGet` consumers.
+struct SplitPlan { root: GammaNodePlan, projs: [TupleProjSite] }
+
+/// Precomputed `O(V + E)` value use counts and tuple-projection consumer sites.
+struct UseIndex { use_counts: [int], escaped: [bool], projs: [[TupleProjSite]] }
+
+/// Read-only context threaded through recursive `Gamma` tree analysis.
+local struct AnalyzeCtx { m: ZirModule, in_crypto: [bool], uses: UseIndex, subst: [int] }
+
+/// Returns a sentinel empty `Region` for safe out-of-bounds reads.
+local empty_reg() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns a sentinel empty `Node` for safe out-of-bounds reads.
+local empty_node() -> Node = Node(
+  region: K[#zero],
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns a sentinel `ValueDef` for safe out-of-bounds reads.
+local empty_vdef() -> ValueDef = ValueDef(
+  region: K[#invalid],
+  origin: #regionParam(K[#invalid], K[#zero]),
+  name: #none,
+);
+
+/// Indexes all node inputs in one region into `(use_counts, escaped, projs)`.
+local index_region_nodes(
+  m: ZirModule,
+  nodes: [NodeId],
+  crypto: bool,
+  is_tup: [bool],
+  use_counts: [int],
+  escaped: [bool],
+  projs: [[TupleProjSite]],
+) -> UseIndex {
+  empty_v: [ValueId] = [];
+  empty_s: [TupleProjSite] = [];
+  st = loop i {
+    initial .uc = use_counts;
+    initial .esc = escaped;
+    initial .ps = projs;
+    while i < nodes.len;
+    nid = get_int(nodes, i, K[#invalid]);
+    ins = match zir_node_inputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+    nd = m.nodes[nid] else #outOfBounds -> empty_node();
+    outs = match zir_node_outputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+    tg_slot = if !crypto && ins.len == K[#one] && outs.len == K[#one] {
+      match nd.kind { #prim(#tupleGet(slot)) -> slot, _ -> K[#invalid] }
+    } else { K[#invalid] };
+    out_vid = get_int(outs, K[#zero], K[#invalid]);
+    inner = loop j {
+      initial .u = uc;
+      initial .e = esc;
+      initial .p = ps;
+      while j < ins.len;
+      v = get_int(ins, j, K[#invalid]);
+      u' = u.set(v, get_int(u, v, K[#zero]) + K[#one]) else #outOfBounds -> u;
+      (e', p') = if !get_bool(is_tup, v, false) { (e, p) } else if tg_slot >= K[#zero] {
+        (
+          e,
+          p.set(v, (p[v] else #outOfBounds -> empty_s).push(TupleProjSite(nid:, out_vid:, slot: tg_slot)))
+            else #outOfBounds -> p,
+        )
+      } else { (e.set(v, true) else #outOfBounds -> e, p) };
+    };
+    uc' = inner.u;
+    esc' = inner.e;
+    ps' = inner.p;
+  };
+  UseIndex(use_counts: st.uc, escaped: st.esc, projs: st.ps)
+}
+
+/// Builds the single-pass `O(V + E)` [UseIndex] over all regions in [preorder].
+use_index_build(m: ZirModule, preorder: [RegionId], in_crypto: [bool]) -> UseIndex {
+  vlen = m.values.len;
+  empty_s: [TupleProjSite] = [];
+  init = loop i {
+    initial .uc: [int] = [];
+    initial .esc: [bool] = [];
+    initial .ps: [[TupleProjSite]] = [];
+    initial .it: [bool] = [];
+    while i < vlen;
+    tup = match zir_edge_fact(m, i) {
+      #none -> false,
+      #some(ef) -> match ef.ty { #tuple(_) -> true, _ -> false },
+    };
+    uc' = uc.push(K[#zero]);
+    esc' = esc.push(false);
+    ps' = ps.push(empty_s);
+    it' = it.push(tup);
+  };
+  st = loop r {
+    initial .uc = init.uc;
+    initial .esc = init.esc;
+    initial .ps = init.ps;
+    while r < preorder.len;
+    rid = get_int(preorder, r, K[#invalid]);
+    reg = m.regions[rid] else #outOfBounds -> empty_reg();
+    crypto = get_bool(in_crypto, rid, false);
+    after_res = loop j {
+      initial .u = uc;
+      initial .e = esc;
+      while j < reg.results.len;
+      v = get_int(reg.results, j, K[#invalid]);
+      u' = u.set(v, get_int(u, v, K[#zero]) + K[#one]) else #outOfBounds -> u;
+      e' = e.set(v, true) else #outOfBounds -> e;
+    };
+    after_nodes = index_region_nodes(m, reg.nodes, crypto, init.it, after_res.u, after_res.e, ps);
+    uc' = after_nodes.use_counts;
+    esc' = after_nodes.escaped;
+    ps' = after_nodes.projs;
+  };
+  UseIndex(use_counts: st.uc, escaped: st.esc, projs: st.ps)
+}
+
+/// Returns the total use count of value [vid] recorded in [uses].
+use_index_count(uses: UseIndex, vid: ValueId) -> int = get_int(uses.use_counts, vid, K[#zero]);
+
+/// Returns all `TupleGet` consumer sites for [tup_out] when exclusively projected within `0..arity`.
+use_index_projs_for(uses: UseIndex, tup_out: ValueId, arity: int) -> #none | #some([TupleProjSite]) {
+  if tup_out < K[#zero] || tup_out >= uses.escaped.len || get_bool(uses.escaped, tup_out, true) {
+    #none
+  } else {
+    empty_s: [TupleProjSite] = [];
+    ps = uses.projs[tup_out] else #outOfBounds -> empty_s;
+    if ps.len == K[#zero] { #none } else {
+      bad = loop i {
+        initial .b = false;
+        while i < ps.len && !b;
+        s = ps[i] else #outOfBounds -> TupleProjSite(nid: K[#invalid], out_vid: K[#invalid], slot: arity);
+        b' = s.slot < K[#zero] || s.slot >= arity;
+      }.b;
+      if bad { #none } else { #some(ps) }
+    }
+  }
+}
+
+/// Returns `true` when [a] and [b] disagree between `#heapRc` and `#unboxedScalar`.
+repr_conflict(a: ValueRepr, b: ValueRepr) -> bool = match a {
+  #heapRc -> b == #unboxedScalar,
+  #unboxedScalar -> b == #heapRc,
+  _ -> false,
+};
+
+/// Returns the `ValueRepr` of [vid] in [m], defaulting to `#mixed`.
+val_repr(m: ZirModule, vid: ValueId) -> ValueRepr = match zir_edge_fact(m, vid) {
+  #none -> #mixed,
+  #some(ef) -> edge_fact_value_repr(ef),
+};
+
+/// Follows substitution entries in [subst] (`-1` = unmapped) to the canonical `ValueId`.
+resolve_subst(subst: [int], v: ValueId) -> ValueId = loop {
+  initial .cur = v;
+  initial .nxt = get_int(subst, v, K[#invalid]);
+  while nxt >= K[#zero] && nxt != cur;
+  cur' = nxt;
+  nxt' = get_int(subst, nxt, K[#invalid]);
+}.cur;
+
+/// Extracts closed integer bounds `(lo, hi)` for value [vid] via `zir_int_closed_i128` or `prim_int_bounds`.
+elem_int_bounds(m: ZirModule, vid: ValueId) -> #none | #some((int, int)) {
+  match zir_int_closed_i128(m, vid) {
+    #some(iv) -> #some((iv.lo, iv.hi)),
+    #none -> {
+      vdef = m.values[vid] else #outOfBounds -> empty_vdef();
+      match vdef.origin {
+        #nodeOutput(node, idx) -> if idx != K[#zero] { #none } else {
+          match zir_edge_fact(m, vid) {
+            #none -> #none,
+            #some(ef) -> if match ef.ty { #int -> false, _ -> true } || ef.purity != #pure { #none } else {
+              nd = m.nodes[node] else #outOfBounds -> empty_node();
+              match nd.kind {
+                #prim(op) -> match zir_node_inputs(m, node) {
+                  #none -> #none,
+                  #some(ins) -> match prim_int_bounds(m, op, ins) {
+                    #none -> #none,
+                    #some(iv) -> #some((iv.lo, iv.hi)),
+                  },
+                },
+                _ -> #none,
+              }
+            },
+          }
+        },
+        _ -> #none,
+      }
+    },
+  }
+}
+
+/// Extracts closed integer bounds `(lo, hi)` stored on [fact].
+local fact_int_bounds(fact: EdgeFact) -> #none | #some((int, int)) = match fact.domain {
+  #none -> #none,
+  dom -> match dom.interval {
+    #none -> #none,
+    iv -> match iv.lo {
+      #none -> #none,
+      #some(lo) -> match iv.hi { #none -> #none, #some(hi) -> #some((lo, hi)) },
+    },
+  },
+};
+
+/// Returns closed integer bounds for slot [k] of branch plan [bp].
+local branch_slot_bounds(m: ZirModule, bp: BranchPlan, k: int) -> #none | #some((int, int)) = match bp {
+  #make(_, _, elems) -> elem_int_bounds(m, get_int(elems, k, K[#invalid])),
+  #nested(_, child) -> match child.elem_facts[k] { #outOfBounds -> #none, ef -> fact_int_bounds(ef) },
+};
+
+/// Returns the `ValueRepr` of slot [k] in branch plan [bp].
+local branch_slot_repr(m: ZirModule, bp: BranchPlan, k: int) -> ValueRepr = match bp {
+  #make(_, _, elems) -> val_repr(m, get_int(elems, k, K[#invalid])),
+  #nested(_, child) -> match child.elem_facts[k] { #outOfBounds -> #mixed, ef -> edge_fact_value_repr(ef) },
+};
+
+/// Builds the output `EdgeFact` for scalarized slot [k], propagating closed `i64` interval hulls bottom-up.
+build_slot_fact(m: ZirModule, ty: ZirType, branches: [BranchPlan], k: int) -> EdgeFact {
+  base = edge_fact_typed(ty);
+  if match ty { #int -> false, _ -> true } || branches.len == K[#zero] { base } else {
+    dummy_bp = #make(K[#invalid], K[#invalid], []);
+    st = loop i {
+      initial .ok = true;
+      initial .has = false;
+      initial .alo = K[#zero];
+      initial .ahi = K[#zero];
+      while i < branches.len && ok;
+      bp = branches[i] else #outOfBounds -> dummy_bp;
+      (ok', has', alo', ahi') = match branch_slot_bounds(m, bp, k) {
+        #none -> (false, has, alo, ahi),
+        #some((lo, hi)) -> if !has { (true, true, lo, hi) } else {
+          (true, true, if lo < alo then lo else alo, if hi > ahi then hi else ahi)
+        },
+      };
+    };
+    if st.ok && st.has && st.alo >= K[#i64Min] && st.ahi <= K[#i64Max] {
+      edge_fact_with_domain(base, domain_summary_from_interval(int_interval_closed(st.alo, st.ahi)))
+    } else { base }
+  }
+}
+
+/// Checks that [gamma_nid] has a single pure `#tuple(elem_tys)` output.
+local pure_tuple_gamma_out(m: ZirModule, gamma_nid: NodeId) -> #none | #some((ValueId, [ZirType])) {
+  match zir_node_outputs(m, gamma_nid) {
+    #none -> #none,
+    #some(outs) -> if outs.len != K[#one] { #none } else {
+      tup_out = get_int(outs, K[#zero], K[#invalid]);
+      match zir_edge_fact(m, tup_out) {
+        #none -> #none,
+        #some(ef) -> if ef.purity != #pure { #none } else {
+          match ef.ty { #tuple(elem_tys) -> #some((tup_out, elem_tys)), _ -> #none }
+        },
+      }
+    },
+  }
+}
+
+/// Returns `true` when two `[ZirType]` slices are element-wise structurally equal.
+local zirtys_eq(a: [ZirType], b: [ZirType]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      ta = a[i] else #outOfBounds -> #unknown;
+      tb = b[i] else #outOfBounds -> #unknown;
+      ok' = zir_type_eq(ta, tb);
+    }.ok
+  }
+}
+
+/// Analyzes every branch of a `Gamma` node, supporting both leaf `TupleMake` and nested `Gamma` children.
+local collect_branch_plans(ctx: AnalyzeCtx, brs: [RegionId], expected_tys: [ZirType], depth: int) -> #none
+  | #some([BranchPlan]) {
+  arity = expected_tys.len;
+  st = loop i {
+    initial .ok = true;
+    initial .plans: [BranchPlan] = [];
+    while i < brs.len && ok;
+    br = get_int(brs, i, K[#invalid]);
+    reg = ctx.m.regions[br] else #outOfBounds -> empty_reg();
+    (ok', plans') = if get_bool(ctx.in_crypto, br, false) || reg.results.len != K[#one] {
+      (false, plans)
+    } else {
+      br_res = get_int(reg.results, K[#zero], K[#invalid]);
+      vdef = ctx.m.values[br_res] else #outOfBounds -> empty_vdef();
+      if vdef.region != br || use_index_count(ctx.uses, br_res) != K[#one] { (false, plans) } else {
+        match vdef.origin {
+          #nodeOutput(def_nid, oidx) -> if oidx != K[#zero] { (false, plans) } else {
+            nd = ctx.m.nodes[def_nid] else #outOfBounds -> empty_node();
+            match nd.kind {
+              #prim(#tupleMake) -> match zir_node_inputs(ctx.m, def_nid) {
+                #none -> (false, plans),
+                #some(ins) -> if ins.len != arity { (false, plans) } else {
+                  elems = loop j {
+                    initial .es: [ValueId] = [];
+                    while j < ins.len;
+                    es' = es.push(resolve_subst(ctx.subst, get_int(ins, j, K[#invalid])));
+                  }.es;
+                  (true, plans.push(#make(br, def_nid, elems)))
+                },
+              },
+              #gamma(branches) -> match pure_tuple_gamma_out(ctx.m, def_nid) {
+                #none -> (false, plans),
+                #some((child_out, child_tys)) -> if !zirtys_eq(child_tys, expected_tys) {
+                  (false, plans)
+                } else {
+                  match analyze_gamma_node(
+                    ctx,
+                    br,
+                    def_nid,
+                    branches,
+                    child_out,
+                    expected_tys,
+                    depth + K[#one],
+                  ) {
+                    #none -> (false, plans),
+                    #some(child) -> (true, plans.push(#nested(br, child))),
+                  }
+                },
+              },
+              _ -> (false, plans),
+            }
+          },
+          _ -> (false, plans),
+        }
+      }
+    };
+  };
+  if st.ok { #some(st.plans) } else { #none }
+}
+
+/// Recursively analyzes one `Gamma` node at [depth], enforcing `@cryptosafe` and `repr_conflict` checks.
+local analyze_gamma_node(
+  ctx: AnalyzeCtx,
+  parent_rid: RegionId,
+  gamma_nid: NodeId,
+  branches: IdSpan,
+  tup_out: ValueId,
+  expected_tys: [ZirType],
+  depth: int,
+) -> #none | #some(GammaNodePlan) {
+  if depth > MAX_GAMMA_TREE_DEPTH || get_bool(ctx.in_crypto, parent_rid, false) { #none } else {
+    match zir_region_pool_slice(ctx.m, branches) {
+      #none -> #none,
+      #some(brs) -> if brs.len == K[#zero] { #none } else {
+        match collect_branch_plans(ctx, brs, expected_tys, depth) {
+          #none -> #none,
+          #some(branch_plans) -> {
+            elem_facts = loop k {
+              initial .fs: [EdgeFact] = [];
+              while k < expected_tys.len;
+              ty = expected_tys[k] else #outOfBounds -> #unknown;
+              fs' = fs.push(build_slot_fact(ctx.m, ty, branch_plans, k));
+            }.fs;
+            dummy_bp = #make(K[#invalid], K[#invalid], []);
+            conflict = loop k {
+              initial .bad = false;
+              while k < elem_facts.len && !bad;
+              ef = elem_facts[k] else #outOfBounds -> edge_fact_typed(#unknown);
+              out_r = edge_fact_value_repr(ef);
+              bad' = loop b {
+                initial .c = false;
+                while b < branch_plans.len && !c;
+                bp = branch_plans[b] else #outOfBounds -> dummy_bp;
+                c' = repr_conflict(out_r, branch_slot_repr(ctx.m, bp, k));
+              }.c;
+            }.bad;
+            if conflict { #none } else {
+              #some(GammaNodePlan(gamma_nid:, parent_rid:, tup_out:, branches: branch_plans, elem_facts:))
+            }
+          },
+        }
+      },
+    }
+  }
+}
+
+/// Analyzes whether root `Gamma` node [gamma_nid] is eligible for atomic tree scalarization.
+analyze_gamma_tuple(
+  m: ZirModule,
+  parent_rid: RegionId,
+  gamma_nid: NodeId,
+  in_crypto: [bool],
+  uses: UseIndex,
+  subst: [int],
+) -> #none | #some(SplitPlan) {
+  nd = m.nodes[gamma_nid] else #outOfBounds -> empty_node();
+  ctx = AnalyzeCtx(m:, in_crypto:, uses:, subst:);
+  match nd.kind {
+    #gamma(branches) -> match pure_tuple_gamma_out(m, gamma_nid) {
+      #none -> #none,
+      #some((tup_out, elem_tys)) -> {
+        arity = elem_tys.len;
+        if arity == K[#zero] || arity > MAX_GAMMA_TUPLE_SPLIT_ARITY { #none } else {
+          match use_index_projs_for(uses, tup_out, arity) {
+            #none -> #none,
+            #some(projs) -> match analyze_gamma_node(
+              ctx,
+              parent_rid,
+              gamma_nid,
+              branches,
+              tup_out,
+              elem_tys,
+              K[#zero],
+            ) {
+              #none -> #none,
+              #some(root) -> {
+                conflict = loop i {
+                  initial .bad = false;
+                  while i < projs.len && !bad;
+                  p = projs[i]
+                    else #outOfBounds -> TupleProjSite(
+                      nid: K[#invalid],
+                      out_vid: K[#invalid],
+                      slot: K[#zero],
+                    );
+                  ef = root.elem_facts[p.slot] else #outOfBounds -> edge_fact_typed(#unknown);
+                  bad' = repr_conflict(edge_fact_value_repr(ef), val_repr(m, p.out_vid));
+                }.bad;
+                if conflict { #none } else { #some(SplitPlan(root:, projs:)) }
+              },
+            },
+          }
+        }
+      },
+    },
+    _ -> #none,
+  }
+}

@@ -1,0 +1,402 @@
+//! Lockstep parity test suite for Wave P1 nested `Gamma` tree scalarization (`opt.gamma_tuple_split`) and
+//! `ad_opt` `Theta`/`Gamma` scalarization + `O(1)` `ParForkPlan` rebuild (`opt.ad_opt.{scalarize,rebuild}`).
+
+import intern.interner.{sym_id};
+
+import opt.ad_opt.builder.{
+  ad_builder_begin_function,
+  ad_builder_create_region,
+  ad_builder_emit_const,
+  ad_builder_emit_else_handle,
+  ad_builder_emit_gamma,
+  ad_builder_emit_prim,
+  ad_builder_emit_return,
+  ad_builder_emit_theta,
+  ad_builder_finish,
+  ad_builder_new,
+  ad_builder_set_entry,
+  ad_builder_set_region_results,
+};
+
+import opt.ad_opt.rebuild.{rebuild_module_into_builder};
+
+import opt.ad_opt.rebuild_par.{build_par_fork_plan_index};
+
+import opt.ad_opt.scalarize.{scalarize_module_tuples_simple};
+
+import opt.gamma_tuple_split.{split_gamma_tuples};
+
+import opt.gamma_tuple_split_tree.{MAX_GAMMA_TUPLE_SPLIT_ARITY, repr_conflict};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ParamSpec};
+
+import zir.builder_emit.{builder_emit_par_fork};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_node_outputs};
+
+import zir.par_fork.{ParForkEmitSpec, WorkQuantum, work_quantum_zero};
+
+import zir.validate.{validate_module};
+
+/// File-local test constants.
+local K = {
+  #zero -> 0,
+  #one -> 1,
+  #two -> 2,
+  #three -> 3,
+  #four -> 4,
+  #five -> 5,
+  #ten -> 10,
+  #seventeen -> 17,
+  #twenty -> 20,
+  #arity64 -> 64,
+  #arity65 -> 65,
+};
+
+/// Returns a pure typed `ParamSpec`.
+local pspec(ty: ZirType) -> ParamSpec = ParamSpec(name: #none, fact: edge_fact_typed(ty));
+
+/// Marks function `0` as `@cryptosafe` on [m].
+local mark_crypto_fn0(m: ZirModule) -> ZirModule = m with { cryptosafe_funcs = [K[#zero]] };
+
+/// Builds a depth-2 nested `Gamma` tree returning `#tuple([#int, #int])`, projected by `TupleGet(0/1)`.
+local build_nested_gamma_module(crypto: bool) -> ZirModule {
+  sp = span_synthetic();
+  ef_i = edge_fact_typed(#int);
+  ef_b = edge_fact_typed(#bool);
+  ef_t = edge_fact_typed(#tuple([#int, #int]));
+  b0 = ad_builder_new();
+  fn0 = ad_builder_begin_function(b0, sym_id(K[#one]), [pspec(#bool), pspec(#bool)], true, sp);
+  p0 = get_int(fn0.params, K[#zero], K[#zero]);
+  p1 = get_int(fn0.params, K[#one], K[#zero]);
+  // Inner gamma branches (both leaf TupleMakes)
+  ib0 = ad_builder_create_region(fn0.builder, #gammaBranch, [pspec(#bool)]);
+  ic00 = ad_builder_emit_const(ib0.builder, ib0.region_id, #int(K[#one]), ef_i, sp);
+  ic01 = ad_builder_emit_const(ic00.builder, ib0.region_id, #int(K[#ten]), ef_i, sp);
+  it0 = ad_builder_emit_prim(ic01.builder, ib0.region_id, #tupleMake, [ic00.val, ic01.val], ef_t, sp);
+  b1 = ad_builder_set_region_results(it0.builder, ib0.region_id, [it0.val]);
+  ib1 = ad_builder_create_region(b1, #gammaBranch, [pspec(#bool)]);
+  ic10 = ad_builder_emit_const(ib1.builder, ib1.region_id, #int(K[#five]), ef_i, sp);
+  ic11 = ad_builder_emit_const(ic10.builder, ib1.region_id, #int(K[#twenty]), ef_i, sp);
+  it1 = ad_builder_emit_prim(ic11.builder, ib1.region_id, #tupleMake, [ic10.val, ic11.val], ef_t, sp);
+  b2 = ad_builder_set_region_results(it1.builder, ib1.region_id, [it1.val]);
+  // Outer branch 0 contains the nested inner Gamma
+  ob0 = ad_builder_create_region(b2, #gammaBranch, [pspec(#bool)]);
+  op0 = get_int(ob0.params, K[#zero], K[#zero]);
+  ig = ad_builder_emit_gamma(
+    ob0.builder,
+    ob0.region_id,
+    op0,
+    [op0],
+    [ib0.region_id, ib1.region_id],
+    [ef_t],
+    sp,
+  );
+  b3 = ad_builder_set_region_results(ig.builder, ob0.region_id, ig.outs);
+  // Outer branch 1 is a leaf TupleMake
+  ob1 = ad_builder_create_region(b3, #gammaBranch, [pspec(#bool)]);
+  oc0 = ad_builder_emit_const(ob1.builder, ob1.region_id, #int(K[#three]), ef_i, sp);
+  oc1 = ad_builder_emit_const(oc0.builder, ob1.region_id, #int(K[#four]), ef_i, sp);
+  ot1 = ad_builder_emit_prim(oc1.builder, ob1.region_id, #tupleMake, [oc0.val, oc1.val], ef_t, sp);
+  b4 = ad_builder_set_region_results(ot1.builder, ob1.region_id, [ot1.val]);
+  // Outer Gamma + TupleGet(0) + TupleGet(1) + IntAdd
+  og = ad_builder_emit_gamma(b4, fn0.body_region, p0, [p1], [ob0.region_id, ob1.region_id], [ef_t], sp);
+  tup = get_int(og.outs, K[#zero], K[#zero]);
+  g0 = ad_builder_emit_prim(og.builder, fn0.body_region, #tupleGet(K[#zero]), [tup], ef_i, sp);
+  g1 = ad_builder_emit_prim(g0.builder, fn0.body_region, #tupleGet(K[#one]), [tup], ef_i, sp);
+  sum = ad_builder_emit_prim(g1.builder, fn0.body_region, #add, [g0.val, g1.val], ef_i, sp);
+  b5 = ad_builder_emit_return(sum.builder, fn0.body_region, [sum.val], sp);
+  b6 = ad_builder_set_region_results(ad_builder_set_entry(b5, fn0.func_id), fn0.body_region, [sum.val]);
+  _ = ef_b;
+  m = match ad_builder_finish(b6) { #err(_) -> b6.inner.module, ok -> ok };
+  if crypto then mark_crypto_fn0(m) else m
+}
+
+/// Builds a wide `Gamma` with [n_branches] branches returning an arity-[arity] `#int` tuple.
+local build_wide_gamma_module(n_branches: int, arity: int) -> ZirModule {
+  sp = span_synthetic();
+  ef_i = edge_fact_typed(#int);
+  tys = loop i {
+    initial .ts: [ZirType] = [];
+    while i < arity;
+    ts' = ts.push(#int);
+  }.ts;
+  ef_t = edge_fact_typed(#tuple(tys));
+  fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(K[#two]), [pspec(#int)], true, sp);
+  p0 = get_int(fn0.params, K[#zero], K[#zero]);
+  br_loop = loop b {
+    initial .cb = fn0.builder;
+    initial .rids: [int] = [];
+    while b < n_branches;
+    br = ad_builder_create_region(cb, #gammaBranch, []);
+    c_loop = loop k {
+      initial .ib = br.builder;
+      initial .vals: [int] = [];
+      while k < arity;
+      em = ad_builder_emit_const(ib, br.region_id, #int(b + k), ef_i, sp);
+      ib' = em.builder;
+      vals' = vals.push(em.val);
+    };
+    tm = ad_builder_emit_prim(c_loop.ib, br.region_id, #tupleMake, c_loop.vals, ef_t, sp);
+    cb' = ad_builder_set_region_results(tm.builder, br.region_id, [tm.val]);
+    rids' = rids.push(br.region_id);
+  };
+  g = ad_builder_emit_gamma(br_loop.cb, fn0.body_region, p0, [], br_loop.rids, [ef_t], sp);
+  tup = get_int(g.outs, K[#zero], K[#zero]);
+  g0 = ad_builder_emit_prim(g.builder, fn0.body_region, #tupleGet(K[#zero]), [tup], ef_i, sp);
+  b1 = ad_builder_emit_return(g0.builder, fn0.body_region, [g0.val], sp);
+  b2 = ad_builder_set_region_results(ad_builder_set_entry(b1, fn0.func_id), fn0.body_region, [g0.val]);
+  match ad_builder_finish(b2) { #err(_) -> b2.inner.module, ok -> ok }
+}
+
+/// Builds a module with an `#elseHandle` node to verify `split_gamma_tuples` leaves it intact.
+local build_else_handle_module() -> ZirModule {
+  sp = span_synthetic();
+  ef_i = edge_fact_typed(#int);
+  fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(K[#three]), [], true, sp);
+  body = ad_builder_create_region(fn0.builder, #elseBody, []);
+  c0 = ad_builder_emit_const(body.builder, body.region_id, #int(K[#five]), ef_i, sp);
+  b1 = ad_builder_set_region_results(c0.builder, body.region_id, [c0.val]);
+  def_h = ad_builder_create_region(b1, #elseHandler, [pspec(#unknown)]);
+  c1 = ad_builder_emit_const(def_h.builder, def_h.region_id, #int(K[#zero]), ef_i, sp);
+  b2 = ad_builder_set_region_results(c1.builder, def_h.region_id, [c1.val]);
+  eh = ad_builder_emit_else_handle(
+    b2,
+    fn0.body_region,
+    body.region_id,
+    [],
+    #some(def_h.region_id),
+    [],
+    [ef_i],
+    sp,
+  );
+  out_v = get_int(eh.outs, K[#zero], K[#zero]);
+  b3 = ad_builder_emit_return(eh.builder, fn0.body_region, [out_v], sp);
+  b4 = ad_builder_set_region_results(ad_builder_set_entry(b3, fn0.func_id), fn0.body_region, [out_v]);
+  match ad_builder_finish(b4) { #err(_) -> b4.inner.module, ok -> ok }
+}
+
+/// Builds a `Theta` carrying a `#tuple([#f64, #f64])` loop slot projected by `TupleGet` and repacked by
+/// `TupleMake`.
+local build_ad_theta_tuple_module(crypto: bool) -> ZirModule {
+  sp = span_synthetic();
+  ef_f = edge_fact_typed(#f64);
+  ef_b = edge_fact_typed(#bool);
+  ef_t = edge_fact_typed(#tuple([#f64, #f64]));
+  fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(K[#four]), [pspec(#f64), pspec(#f64)], true, sp);
+  p0 = get_int(fn0.params, K[#zero], K[#zero]);
+  p1 = get_int(fn0.params, K[#one], K[#zero]);
+  init_t = ad_builder_emit_prim(fn0.builder, fn0.body_region, #tupleMake, [p0, p1], ef_t, sp);
+  tb = ad_builder_create_region(init_t.builder, #thetaBody, [pspec(#tuple([#f64, #f64]))]);
+  tp = get_int(tb.params, K[#zero], K[#zero]);
+  e0 = ad_builder_emit_prim(tb.builder, tb.region_id, #tupleGet(K[#zero]), [tp], ef_f, sp);
+  e1 = ad_builder_emit_prim(e0.builder, tb.region_id, #tupleGet(K[#one]), [tp], ef_f, sp);
+  nxt = ad_builder_emit_prim(e1.builder, tb.region_id, #add, [e0.val, e1.val], ef_f, sp);
+  repack = ad_builder_emit_prim(nxt.builder, tb.region_id, #tupleMake, [nxt.val, e1.val], ef_t, sp);
+  cond = ad_builder_emit_const(repack.builder, tb.region_id, #bool(false), ef_b, sp);
+  b1 = ad_builder_set_region_results(cond.builder, tb.region_id, [cond.val, repack.val]);
+  th = ad_builder_emit_theta(b1, fn0.body_region, tb.region_id, [init_t.val], [ef_t], sp);
+  out_t = get_int(th.outs, K[#zero], K[#zero]);
+  r0 = ad_builder_emit_prim(th.builder, fn0.body_region, #tupleGet(K[#zero]), [out_t], ef_f, sp);
+  b2 = ad_builder_emit_return(r0.builder, fn0.body_region, [r0.val], sp);
+  b3 = ad_builder_set_region_results(ad_builder_set_entry(b2, fn0.func_id), fn0.body_region, [r0.val]);
+  m = match ad_builder_finish(b3) { #err(_) -> b3.inner.module, ok -> ok };
+  if crypto then mark_crypto_fn0(m) else m
+}
+
+/// Builds a `Gamma` returning `#tuple([#f64, #f64])` consumed exclusively by `TupleGet(0/1)`.
+local build_ad_gamma_tuple_module() -> ZirModule {
+  sp = span_synthetic();
+  ef_f = edge_fact_typed(#f64);
+  ef_t = edge_fact_typed(#tuple([#f64, #f64]));
+  fn0 = ad_builder_begin_function(
+    ad_builder_new(),
+    sym_id(K[#five]),
+    [pspec(#bool), pspec(#f64), pspec(#f64)],
+    true,
+    sp,
+  );
+  p_cond = get_int(fn0.params, K[#zero], K[#zero]);
+  p_x = get_int(fn0.params, K[#one], K[#zero]);
+  p_y = get_int(fn0.params, K[#two], K[#zero]);
+  br0 = ad_builder_create_region(fn0.builder, #gammaBranch, [pspec(#f64), pspec(#f64)]);
+  t0 = ad_builder_emit_prim(br0.builder, br0.region_id, #tupleMake, br0.params, ef_t, sp);
+  b1 = ad_builder_set_region_results(t0.builder, br0.region_id, [t0.val]);
+  br1 = ad_builder_create_region(b1, #gammaBranch, [pspec(#f64), pspec(#f64)]);
+  bp0 = get_int(br1.params, K[#zero], K[#zero]);
+  bp1 = get_int(br1.params, K[#one], K[#zero]);
+  t1 = ad_builder_emit_prim(br1.builder, br1.region_id, #tupleMake, [bp1, bp0], ef_t, sp);
+  b2 = ad_builder_set_region_results(t1.builder, br1.region_id, [t1.val]);
+  g = ad_builder_emit_gamma(
+    b2,
+    fn0.body_region,
+    p_cond,
+    [p_x, p_y],
+    [br0.region_id, br1.region_id],
+    [ef_t],
+    sp,
+  );
+  tup = get_int(g.outs, K[#zero], K[#zero]);
+  g0 = ad_builder_emit_prim(g.builder, fn0.body_region, #tupleGet(K[#zero]), [tup], ef_f, sp);
+  g1 = ad_builder_emit_prim(g0.builder, fn0.body_region, #tupleGet(K[#one]), [tup], ef_f, sp);
+  s = ad_builder_emit_prim(g1.builder, fn0.body_region, #add, [g0.val, g1.val], ef_f, sp);
+  b3 = ad_builder_emit_return(s.builder, fn0.body_region, [s.val], sp);
+  b4 = ad_builder_set_region_results(ad_builder_set_entry(b3, fn0.func_id), fn0.body_region, [s.val]);
+  match ad_builder_finish(b4) { #err(_) -> b4.inner.module, ok -> ok }
+}
+
+/// Builds a `@cryptosafe` module with a `#parFork` whose plan starts with `cryptosafe: false`.
+local build_crypto_par_fork_module() -> ZirModule {
+  sp = span_synthetic();
+  ef_i = edge_fact_typed(#int);
+  fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(K[#ten]), [pspec(#int)], true, sp);
+  p0 = get_int(fn0.params, K[#zero], K[#zero]);
+  br0 = ad_builder_create_region(fn0.builder, #parForkBranch, [pspec(#int)]);
+  b1 = ad_builder_set_region_results(br0.builder, br0.region_id, [get_int(br0.params, K[#zero], K[#zero])]);
+  br1 = ad_builder_create_region(b1, #parForkBranch, [pspec(#int)]);
+  b2 = ad_builder_set_region_results(br1.builder, br1.region_id, [get_int(br1.params, K[#zero], K[#zero])]);
+  qs: [WorkQuantum] = [work_quantum_zero(), work_quantum_zero()];
+  spec = ParForkEmitSpec(
+    join_mode: #all,
+    fork_mode: #inline,
+    spec_arm_mask: K[#zero],
+    guard: #none,
+    forwarded_inputs: [p0],
+    branches: [br0.region_id, br1.region_id],
+    branch_quanta: qs,
+    out_facts: [ef_i, ef_i],
+    spec_mem_headroom_pct: K[#zero],
+    cryptosafe: false,
+  );
+  b3 = match builder_emit_par_fork(b2.inner, fn0.body_region, spec, sp) {
+    #err(_) -> b2,
+    (inn, _, outs) -> {
+      o0 = get_int(outs, K[#zero], K[#zero]);
+      b_ret = ad_builder_emit_return(b2 with { inner = inn }, fn0.body_region, [o0], sp);
+      ad_builder_set_region_results(ad_builder_set_entry(b_ret, fn0.func_id), fn0.body_region, [o0])
+    },
+  };
+  m = match ad_builder_finish(b3) { #err(_) -> b3.inner.module, ok -> ok };
+  mark_crypto_fn0(m)
+}
+
+/// Checks nested `Gamma` tree scalarization and bottom-up closed `IntInterval` hull propagation.
+local check_nested_gamma_tree() -> bool {
+  m = build_nested_gamma_module(false);
+  match split_gamma_tuples(m) {
+    #err(_) -> false,
+    (m1, rep) -> {
+      ok_val = match validate_module(m1) { #ok -> true, _ -> false };
+      // Find outer Gamma node and inspect its two scalarized output EdgeFacts for closed hulls [1,5] and
+      // [4,20].
+      has_hull = loop i {
+        initial .found = false;
+        while i < m1.nodes.len && !found;
+        outs: [int] = match zir_node_outputs(m1, i) { #none -> [], #some(xs) -> xs };
+        found' = if outs.len == K[#two] {
+          v0 = get_int(outs, K[#zero], K[#zero]);
+          v1 = get_int(outs, K[#one], K[#zero]);
+          ok0 = match zir_edge_fact(m1, v0) {
+            #none -> false,
+            #some(ef) -> match ef.domain {
+              #none -> false,
+              dom -> match dom.interval {
+                #none -> false,
+                iv -> iv.lo == #some(K[#one]) && iv.hi == #some(K[#five]),
+              },
+            },
+          };
+          ok1 = match zir_edge_fact(m1, v1) {
+            #none -> false,
+            #some(ef) -> match ef.domain {
+              #none -> false,
+              dom -> match dom.interval {
+                #none -> false,
+                iv -> iv.lo == #some(K[#four]) && iv.hi == #some(K[#twenty]),
+              },
+            },
+          };
+          ok0 && ok1
+        } else { false };
+      }.found;
+      ok_val && rep.gammas_split == K[#two] && rep.tuple_gets_folded == K[#two] && has_hull
+    },
+  }
+}
+
+/// Checks wide 17-branch, arity-64 acceptance, arity-65 rejection, `@cryptosafe`, and `ElseHandle`.
+local check_gamma_boundaries_and_safety() -> bool {
+  ok_17 = match split_gamma_tuples(build_wide_gamma_module(K[#seventeen], K[#two])) {
+    #err(_) -> false,
+    (_, r) -> r.gammas_split == K[#one] && r.tuple_makes_eliminated == K[#seventeen],
+  };
+  ok_64 = match split_gamma_tuples(build_wide_gamma_module(K[#two], K[#arity64])) {
+    #err(_) -> false,
+    (_, r) -> r.gammas_split == K[#one] && MAX_GAMMA_TUPLE_SPLIT_ARITY == K[#arity64],
+  };
+  ok_65 = match split_gamma_tuples(build_wide_gamma_module(K[#two], K[#arity65])) {
+    #err(_) -> false,
+    (_, r) -> r.gammas_split == K[#zero],
+  };
+  ok_crypto = match split_gamma_tuples(build_nested_gamma_module(true)) {
+    #err(_) -> false,
+    (_, r) -> r.gammas_split == K[#zero],
+  };
+  ok_else = match split_gamma_tuples(build_else_handle_module()) {
+    #err(_) -> false,
+    (m_eh, r) -> match validate_module(m_eh) { #ok -> r.gammas_split == K[#zero], _ -> false },
+  };
+  ok_repr = repr_conflict(#heapRc, #unboxedScalar) && !repr_conflict(#heapRc, #mixed);
+  ok_17 && ok_64 && ok_65 && ok_crypto && ok_else && ok_repr
+}
+
+/// Checks `ad_opt/scalarize` on `Theta`, `@cryptosafe` `Theta`, `Gamma`, and `ad_opt/rebuild` `ParForkPlan`.
+local check_ad_scalarize_and_rebuild() -> bool {
+  th_res = scalarize_module_tuples_simple(build_ad_theta_tuple_module(false));
+  ok_th = th_res.stats.tuple_projections_folded == K[#two]
+    && match validate_module(th_res.module) { #ok -> true, _ -> false };
+  th_cry = scalarize_module_tuples_simple(build_ad_theta_tuple_module(true));
+  ok_th_cry = th_cry.stats.tuple_projections_folded == K[#zero];
+  gm_res = scalarize_module_tuples_simple(build_ad_gamma_tuple_module());
+  ok_gm = gm_res.stats.tuple_projections_folded == K[#two]
+    && match validate_module(gm_res.module) { #ok -> true, _ -> false };
+  pf_src = build_crypto_par_fork_module();
+  pf_idx = build_par_fork_plan_index(pf_src);
+  empty_a: Map(int, int) = Map();
+  empty_d: Map(int, bool) = Map();
+  pf_rebuilt = match ad_builder_finish(rebuild_module_into_builder(pf_src, empty_a, empty_d)) {
+    #err(_) -> pf_src,
+    ok -> ok,
+  };
+  ok_pf = pf_idx.len == K[#one]
+    && pf_rebuilt.par_fork_plans.len == K[#one]
+    && match pf_rebuilt.par_fork_plans[K[#zero]] { #outOfBounds -> false, p -> p.cryptosafe }
+    && match validate_module(pf_rebuilt) { #ok -> true, _ -> false };
+  ok_th && ok_th_cry && ok_gm && ok_pf
+}
+
+/// Unit test: nested `Gamma` tree scalarization and closed interval hulls.
+@test
+test_nested_gamma_tree() -> bool = check_nested_gamma_tree();
+
+/// Unit test: wide 17-branch, arity-64/65 boundary, `@cryptosafe`, `ElseHandle`, and `repr_conflict`.
+@test
+test_gamma_boundaries_and_safety() -> bool = check_gamma_boundaries_and_safety();
+
+/// Unit test: `ad_opt` `Theta`/`Gamma` tuple scalarization and `ParForkPlan` `O(1)` rebuild + `@cryptosafe`.
+@test
+test_ad_scalarize_and_rebuild() -> bool = check_ad_scalarize_and_rebuild();
+
+/// Deterministic 4-way parity runner returning `0` iff all checks pass.
+main() -> int {
+  ok1 = check_nested_gamma_tree();
+  ok2 = check_gamma_boundaries_and_safety();
+  ok3 = check_ad_scalarize_and_rebuild();
+  if ok1 && ok2 && ok3 { K[#zero] } else { K[#one] }
+}

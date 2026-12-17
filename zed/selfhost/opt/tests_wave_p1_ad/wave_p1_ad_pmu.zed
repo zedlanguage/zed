@@ -1,0 +1,170 @@
+//! Core-0 hardware-PMU `1x -> 8x` algorithmic scaling suite for Wave P1 `gamma_tuple_split_tree` and `ad_opt`
+//! `scalarize` / `rebuild` (`PortCaps = []`).
+//!
+//! Run with:
+//! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --dot-assign --require-pmu .../wave_p1_ad_pmu.zed`
+
+import intern.interner.{sym_id};
+
+import opt.ad_opt.builder.{
+  ad_builder_begin_function,
+  ad_builder_create_region,
+  ad_builder_emit_const,
+  ad_builder_emit_gamma,
+  ad_builder_emit_prim,
+  ad_builder_emit_return,
+  ad_builder_emit_theta,
+  ad_builder_finish,
+  ad_builder_new,
+  ad_builder_set_entry,
+  ad_builder_set_region_results,
+};
+
+import opt.ad_opt.rebuild.{rebuild_module_into_builder};
+
+import opt.ad_opt.scalarize.{scalarize_module_tuples_simple};
+
+import opt.gamma_tuple_split_tree.{analyze_gamma_tuple, repr_conflict, use_index_build};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{ZirType, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+/// File-local benchmark constants.
+local K = { #zero -> 0, #one -> 1, #two -> 2, #three -> 3, #five -> 5, #ten -> 10 };
+
+/// Returns a typed `ParamSpec`.
+local pspec(ty: ZirType) -> ParamSpec = ParamSpec(name: #none, fact: edge_fact_typed(ty));
+
+/// Builds a canonical depth-2 nested `Gamma` tuple module with root region and `Gamma` node IDs.
+local build_bench_nested_gamma() -> { module: ZirModule, body_rid: int, gamma_nid: int } {
+  sp = span_synthetic();
+  ef_i = edge_fact_typed(#int);
+  ef_t = edge_fact_typed(#tuple([#int, #int]));
+  fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(K[#one]), [pspec(#bool), pspec(#bool)], true, sp);
+  p0 = get_int(fn0.params, K[#zero], K[#zero]);
+  p1 = get_int(fn0.params, K[#one], K[#zero]);
+  ib0 = ad_builder_create_region(fn0.builder, #gammaBranch, [pspec(#bool)]);
+  ic00 = ad_builder_emit_const(ib0.builder, ib0.region_id, #int(K[#one]), ef_i, sp);
+  ic01 = ad_builder_emit_const(ic00.builder, ib0.region_id, #int(K[#two]), ef_i, sp);
+  it0 = ad_builder_emit_prim(ic01.builder, ib0.region_id, #tupleMake, [ic00.val, ic01.val], ef_t, sp);
+  b1 = ad_builder_set_region_results(it0.builder, ib0.region_id, [it0.val]);
+  ib1 = ad_builder_create_region(b1, #gammaBranch, [pspec(#bool)]);
+  ic10 = ad_builder_emit_const(ib1.builder, ib1.region_id, #int(K[#three]), ef_i, sp);
+  ic11 = ad_builder_emit_const(ic10.builder, ib1.region_id, #int(K[#five]), ef_i, sp);
+  it1 = ad_builder_emit_prim(ic11.builder, ib1.region_id, #tupleMake, [ic10.val, ic11.val], ef_t, sp);
+  b2 = ad_builder_set_region_results(it1.builder, ib1.region_id, [it1.val]);
+  ob0 = ad_builder_create_region(b2, #gammaBranch, [pspec(#bool)]);
+  op0 = get_int(ob0.params, K[#zero], K[#zero]);
+  ig = ad_builder_emit_gamma(
+    ob0.builder,
+    ob0.region_id,
+    op0,
+    [op0],
+    [ib0.region_id, ib1.region_id],
+    [ef_t],
+    sp,
+  );
+  b3 = ad_builder_set_region_results(ig.builder, ob0.region_id, ig.outs);
+  ob1 = ad_builder_create_region(b3, #gammaBranch, [pspec(#bool)]);
+  oc0 = ad_builder_emit_const(ob1.builder, ob1.region_id, #int(K[#two]), ef_i, sp);
+  oc1 = ad_builder_emit_const(oc0.builder, ob1.region_id, #int(K[#ten]), ef_i, sp);
+  ot1 = ad_builder_emit_prim(oc1.builder, ob1.region_id, #tupleMake, [oc0.val, oc1.val], ef_t, sp);
+  b4 = ad_builder_set_region_results(ot1.builder, ob1.region_id, [ot1.val]);
+  og = ad_builder_emit_gamma(b4, fn0.body_region, p0, [p1], [ob0.region_id, ob1.region_id], [ef_t], sp);
+  tup = get_int(og.outs, K[#zero], K[#zero]);
+  g0 = ad_builder_emit_prim(og.builder, fn0.body_region, #tupleGet(K[#zero]), [tup], ef_i, sp);
+  g1 = ad_builder_emit_prim(g0.builder, fn0.body_region, #tupleGet(K[#one]), [tup], ef_i, sp);
+  sum = ad_builder_emit_prim(g1.builder, fn0.body_region, #add, [g0.val, g1.val], ef_i, sp);
+  b5 = ad_builder_emit_return(sum.builder, fn0.body_region, [sum.val], sp);
+  b6 = ad_builder_set_region_results(ad_builder_set_entry(b5, fn0.func_id), fn0.body_region, [sum.val]);
+  m = match ad_builder_finish(b6) { #err(_) -> b6.inner.module, ok -> ok };
+  { module: m, body_rid: fn0.body_region, gamma_nid: b4.inner.module.nodes.len }
+}
+
+/// Builds a canonical `Theta` tuple module for `ad_opt` `scalarize` and `rebuild` scaling benchmarks.
+local build_bench_ad_theta() -> ZirModule {
+  sp = span_synthetic();
+  ef_f = edge_fact_typed(#f64);
+  ef_b = edge_fact_typed(#bool);
+  ef_t = edge_fact_typed(#tuple([#f64, #f64]));
+  fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(K[#two]), [pspec(#f64), pspec(#f64)], true, sp);
+  p0 = get_int(fn0.params, K[#zero], K[#zero]);
+  p1 = get_int(fn0.params, K[#one], K[#zero]);
+  init_t = ad_builder_emit_prim(fn0.builder, fn0.body_region, #tupleMake, [p0, p1], ef_t, sp);
+  tb = ad_builder_create_region(init_t.builder, #thetaBody, [pspec(#tuple([#f64, #f64]))]);
+  tp = get_int(tb.params, K[#zero], K[#zero]);
+  e0 = ad_builder_emit_prim(tb.builder, tb.region_id, #tupleGet(K[#zero]), [tp], ef_f, sp);
+  e1 = ad_builder_emit_prim(e0.builder, tb.region_id, #tupleGet(K[#one]), [tp], ef_f, sp);
+  nxt = ad_builder_emit_prim(e1.builder, tb.region_id, #add, [e0.val, e1.val], ef_f, sp);
+  repack = ad_builder_emit_prim(nxt.builder, tb.region_id, #tupleMake, [nxt.val, e1.val], ef_t, sp);
+  cond = ad_builder_emit_const(repack.builder, tb.region_id, #bool(false), ef_b, sp);
+  b1 = ad_builder_set_region_results(cond.builder, tb.region_id, [cond.val, repack.val]);
+  th = ad_builder_emit_theta(b1, fn0.body_region, tb.region_id, [init_t.val], [ef_t], sp);
+  out_t = get_int(th.outs, K[#zero], K[#zero]);
+  r0 = ad_builder_emit_prim(th.builder, fn0.body_region, #tupleGet(K[#zero]), [out_t], ef_f, sp);
+  b2 = ad_builder_emit_return(r0.builder, fn0.body_region, [r0.val], sp);
+  b3 = ad_builder_set_region_results(ad_builder_set_entry(b2, fn0.func_id), fn0.body_region, [r0.val]);
+  match ad_builder_finish(b3) { #err(_) -> b3.inner.module, ok -> ok }
+}
+
+/// Benchmarks `O(1)` zero-allocation (`0 -> 0 B`) `repr_conflict` classification.
+bench_o1_repr_conflict(n: int[0..]) -> int {
+  c1 = if repr_conflict(#heapRc, #unboxedScalar) then K[#one] else K[#zero];
+  c2 = if repr_conflict(#unboxedScalar, #heapRc) then K[#one] else K[#zero];
+  c3 = if repr_conflict(#heapRc, #mixed) then K[#one] else K[#zero];
+  n + c1 + c2 + c3
+}
+
+/// Benchmarks `O(n)` nested `Gamma` tree analysis (`use_index_build` + `analyze_gamma_tuple`) across `n`
+/// runs.
+bench_alloc_gamma_tree_analyze(n: int[0..]) -> int {
+  fx = build_bench_nested_gamma();
+  preorder = loop r {
+    initial .v: [int] = [];
+    while r < fx.module.regions.len;
+    v' = v.push(r);
+  }.v;
+  in_crypto: [bool] = [];
+  subst: [int] = [];
+  loop i {
+    initial .acc = K[#zero];
+    while i < n;
+    uses = use_index_build(fx.module, preorder, in_crypto);
+    hit = match analyze_gamma_tuple(fx.module, fx.body_rid, fx.gamma_nid, in_crypto, uses, subst) {
+      #none -> K[#zero],
+      #some(plan) -> plan.projs.len + plan.root.elem_facts.len,
+    };
+    acc' = acc + hit;
+  }.acc
+}
+
+/// Benchmarks `O(n)` `ad_opt` `Theta` tuple scalarization (`scalarize_module_tuples_simple`) across `n` runs.
+bench_alloc_ad_scalarize_theta(n: int[0..]) -> int {
+  m = build_bench_ad_theta();
+  loop i {
+    initial .acc = K[#zero];
+    while i < n;
+    res = scalarize_module_tuples_simple(m);
+    acc' = acc + res.stats.tuple_projections_folded;
+  }.acc
+}
+
+/// Benchmarks `O(n)` `ad_opt` iterative `rebuild_module_into_builder` across `n` runs.
+bench_alloc_ad_rebuild_module(n: int[0..]) -> int {
+  m = build_bench_ad_theta();
+  empty_a: Map(int, int) = Map();
+  empty_d: Map(int, bool) = Map();
+  loop i {
+    initial .acc = K[#zero];
+    while i < n;
+    b = rebuild_module_into_builder(m, empty_a, empty_d);
+    acc' = acc + b.inner.module.nodes.len;
+  }.acc
+}

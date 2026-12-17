@@ -1,0 +1,448 @@
+//! Strictly iterative `O(V + E)` `Theta` and `Gamma` tuple scalarization for reverse-mode AD ZIR.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/scalarize.rs 1-to-1, unboxing loop-carried `Tuple` slots in `Theta` and
+//! branch-result `Tuple` slots in `Gamma` into direct scalar parameters/results while preserving all
+//! `FuncId`s, function signatures, strict IEEE-754 semantics, and `@cryptosafe` regions.
+
+import intern.interner.{sym_id};
+
+import opt.ad_opt.builder.{
+  AdBuilder,
+  CopyJob,
+  ad_builder_begin_function,
+  ad_builder_finish,
+  ad_builder_new,
+  ad_builder_set_entry,
+  ad_builder_set_region_results,
+  empty_zir_region,
+  region_param_specs,
+};
+
+import opt.ad_opt.rebuild_par.{build_par_fork_plan_index};
+
+import opt.ad_opt.scalarize_emit.{
+  OptElemTys,
+  ScalarizeCtx,
+  ScalarizePlan,
+  copy_scalarized_node,
+  expand_tuple_results,
+  tuple_make_inputs_matching,
+};
+
+import opt.ad_opt.types.{AdOptStats, ad_opt_stats_new};
+
+import opt.laws.cryptosafe.{build_cryptosafe_regions};
+
+import span.types.{span_synthetic};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_bool, get_int, slice_ints};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, id_span_empty};
+
+import zir.error.{ZirError};
+
+/// Maximum tuple arity scalarized across a `Theta` or `Gamma` slot.
+MAX_SCALARIZE_ARITY = 16;
+
+/// File-local numeric constants.
+local K = { #zero -> 0, #one -> 1, #minArity -> 2, #invalid -> -1 };
+
+/// Returns a sentinel `FuncDef` for safe out-of-bounds reads.
+local empty_func() -> FuncDef = FuncDef(
+  name: sym_id(K[#zero]),
+  body: K[#zero],
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns a sentinel `Node` for safe out-of-bounds reads.
+local empty_node() -> Node = Node(
+  region: K[#zero],
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns `true` when [plan] found no eligible `Theta` or `Gamma` tuple slots.
+local plan_is_empty(plan: ScalarizePlan) -> bool = plan.theta_slots.len == K[#zero]
+  && plan.gamma_outs.len == K[#zero];
+
+/// Computes per-value boolean flags: `true` iff a value is consumed exclusively by `PrimOp::TupleGet`.
+local compute_tuple_get_only(src: ZirModule) -> [bool] {
+  vlen = src.values.len;
+  init = loop i {
+    initial .tg: [bool] = [];
+    initial .ot: [bool] = [];
+    while i < vlen;
+    tg' = tg.push(false);
+    ot' = ot.push(false);
+  };
+  scan = loop r {
+    initial .tg = init.tg;
+    initial .ot = init.ot;
+    while r < src.regions.len;
+    reg = src.regions[r] else #outOfBounds -> empty_zir_region();
+    ot1 = loop j {
+      initial .o = ot;
+      while j < reg.results.len;
+      rv = get_int(reg.results, j, K[#invalid]);
+      o' = o.set(rv, true) else #outOfBounds -> o;
+    }.o;
+    after_n = loop j {
+      initial .t = tg;
+      initial .o = ot1;
+      while j < reg.nodes.len;
+      nid = get_int(reg.nodes, j, K[#invalid]);
+      nd = src.nodes[nid] else #outOfBounds -> empty_node();
+      ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+      is_tg = match nd.kind { #prim(#tupleGet(_)) -> ins.len == K[#one], _ -> false };
+      (t', o') = if is_tg {
+        v0 = get_int(ins, K[#zero], K[#invalid]);
+        (t.set(v0, true) else #outOfBounds -> t, o)
+      } else {
+        o2 = loop k {
+          initial .oo = o;
+          while k < ins.len;
+          iv = get_int(ins, k, K[#invalid]);
+          oo' = oo.set(iv, true) else #outOfBounds -> oo;
+        }.oo;
+        (t, o2)
+      };
+    };
+    tg' = after_n.t;
+    ot' = after_n.o;
+  };
+  loop i {
+    initial .res: [bool] = [];
+    while i < vlen;
+    res' = res.push(get_bool(scan.tg, i, false) && !get_bool(scan.ot, i, false));
+  }.res
+}
+
+/// Checks whether [vid] in [src] has an `EdgeFact` whose type equals [expected].
+local has_edge_ty(src: ZirModule, vid: ValueId, expected: ZirType) -> bool = match zir_edge_fact(src, vid) {
+  #none -> false,
+  #some(ef) -> zir_type_eq(ef.ty, expected),
+};
+
+/// Analyzes one `Theta` node for scalarizable loop-carried tuple slots and updates [plan].
+local analyze_theta(
+  src: ZirModule,
+  nid: NodeId,
+  body: RegionId,
+  tg_only: [bool],
+  plan: ScalarizePlan,
+) -> ScalarizePlan {
+  breg = src.regions[body] else #outOfBounds -> empty_zir_region();
+  ins: [int] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+  outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+  k = ins.len;
+  if outs.len != k || breg.params.len != k || breg.results.len != k + K[#one] { plan } else {
+    st = loop s {
+      initial .slots: [OptElemTys] = [];
+      initial .any = false;
+      initial .added = K[#zero];
+      while s < k;
+      p = get_int(breg.params, s, K[#invalid]);
+      slot_ty: OptElemTys = if !get_bool(tg_only, p, false) { #none } else {
+        match zir_edge_fact(src, p) {
+          #none -> #none,
+          #some(ef) -> match ef.ty {
+            #tuple(elem_tys) -> if elem_tys.len < K[#minArity] || elem_tys.len > MAX_SCALARIZE_ARITY {
+              #none
+            } else {
+              tup_ty = #tuple(elem_tys);
+              res_v = get_int(breg.results, s + K[#one], K[#invalid]);
+              same_ends = has_edge_ty(src, get_int(ins, s, K[#invalid]), tup_ty)
+                && has_edge_ty(src, get_int(outs, s, K[#invalid]), tup_ty)
+                && has_edge_ty(src, res_v, tup_ty);
+              if same_ends {
+                match tuple_make_inputs_matching(src, body, res_v, elem_tys) {
+                  #none -> #none,
+                  #some(_) -> #some(elem_tys),
+                }
+              } else { #none }
+            },
+            _ -> #none,
+          },
+        }
+      };
+      slots' = slots.push(slot_ty);
+      (any', added') = match slot_ty { #none -> (any, added), #some(etys) -> (true, added + etys.len) };
+    };
+    if st.any {
+      plan with {
+        theta_bodies = plan.theta_bodies.set(body, st.slots),
+        theta_slots = plan.theta_slots.set(nid, st.slots),
+        elems_unboxed = plan.elems_unboxed + st.added,
+      }
+    } else { plan }
+  }
+}
+
+/// Analyzes one `Gamma` node for scalarizable branch-result tuple slots and updates [plan].
+local analyze_gamma(
+  src: ZirModule,
+  nid: NodeId,
+  branches: IdSpan,
+  crypto_regs: [bool],
+  tg_only: [bool],
+  plan: ScalarizePlan,
+) -> ScalarizePlan {
+  brs: [int] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
+  has_crypto_br = loop i {
+    initial .c = false;
+    while i < brs.len && !c;
+    c' = get_bool(crypto_regs, get_int(brs, i, K[#invalid]), false);
+  }.c;
+  if brs.len == K[#zero] || has_crypto_br { plan } else {
+    outs: [int] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+    st = loop s {
+      initial .slots: [OptElemTys] = [];
+      initial .any = false;
+      initial .added = K[#zero];
+      while s < outs.len;
+      ov = get_int(outs, s, K[#invalid]);
+      slot_ty: OptElemTys = if !get_bool(tg_only, ov, false) { #none } else {
+        match zir_edge_fact(src, ov) {
+          #none -> #none,
+          #some(ef) -> match ef.ty {
+            #tuple(elem_tys) -> if elem_tys.len < K[#minArity] || elem_tys.len > MAX_SCALARIZE_ARITY {
+              #none
+            } else {
+              all_ok = loop b {
+                initial .ok = true;
+                while b < brs.len && ok;
+                br = get_int(brs, b, K[#invalid]);
+                breg = src.regions[br] else #outOfBounds -> empty_zir_region();
+                ok' = if s >= breg.results.len { false } else {
+                  rv = get_int(breg.results, s, K[#invalid]);
+                  match tuple_make_inputs_matching(src, br, rv, elem_tys) { #none -> false, #some(_) -> true }
+                };
+              }.ok;
+              if all_ok { #some(elem_tys) } else { #none }
+            },
+            _ -> #none,
+          },
+        }
+      };
+      slots' = slots.push(slot_ty);
+      (any', added') = match slot_ty { #none -> (any, added), #some(etys) -> (true, added + etys.len) };
+    };
+    if st.any {
+      g_brs = loop b {
+        initial .m = plan.gamma_branches;
+        while b < brs.len;
+        m' = m.set(get_int(brs, b, K[#invalid]), st.slots);
+      }.m;
+      plan with {
+        gamma_branches = g_brs,
+        gamma_outs = plan.gamma_outs.set(nid, st.slots),
+        elems_unboxed = plan.elems_unboxed + st.added,
+      }
+    } else { plan }
+  }
+}
+
+/// Scans all non-`@cryptosafe` regions in [src] to build a [ScalarizePlan].
+local analyze_scalarizable_tuples(src: ZirModule, crypto_regs: [bool]) -> ScalarizePlan {
+  tg_only = compute_tuple_get_only(src);
+  init_plan = ScalarizePlan(
+    theta_slots: Map(),
+    theta_bodies: Map(),
+    gamma_outs: Map(),
+    gamma_branches: Map(),
+    elems_unboxed: K[#zero],
+  );
+  loop r {
+    initial .p = init_plan;
+    while r < src.regions.len;
+    if !get_bool(crypto_regs, r, false) {
+      reg = src.regions[r] else #outOfBounds -> empty_zir_region();
+      p' = loop j {
+        initial .cp = p;
+        while j < reg.nodes.len;
+        nid = get_int(reg.nodes, j, K[#invalid]);
+        nd = src.nodes[nid] else #outOfBounds -> empty_node();
+        cp' = match nd.kind {
+          #theta(body) -> if !get_bool(crypto_regs, body, false) {
+            analyze_theta(src, nid, body, tg_only, cp)
+          } else { cp },
+          #gamma(branches) -> analyze_gamma(src, nid, branches, crypto_regs, tg_only, cp),
+          _ -> cp,
+        };
+      }.cp;
+    };
+  }.p
+}
+
+/// Builds destination region results for [orig_rid], expanding scalarized `Theta`/`Gamma` slots.
+local build_region_results(ctx: ScalarizeCtx, orig_rid: RegionId, orig_results: [ValueId]) -> [ValueId] {
+  match ctx.plan.theta_bodies[orig_rid] {
+    #notFound -> match ctx.plan.gamma_branches[orig_rid] {
+      #notFound -> loop i {
+        initial .out: [int] = [];
+        while i < orig_results.len;
+        out' = out.push(ctx.val_map[get_int(orig_results, i, K[#invalid])] else #notFound -> K[#zero]);
+      }.out,
+      slots -> expand_tuple_results(ctx, orig_rid, orig_results, slots, []),
+    },
+    slots -> {
+      seed = if orig_results.len > K[#zero] {
+        [ctx.val_map[get_int(orig_results, K[#zero], K[#invalid])] else #notFound -> K[#zero]]
+      } else { [] };
+      tail = if orig_results.len > K[#one] then slice_ints(orig_results, K[#one], orig_results.len) else [];
+      expand_tuple_results(ctx, orig_rid, tail, slots, seed)
+    },
+  }
+}
+
+/// Copies one region [job] under [ctx], unboxing `Theta` body parameters and expanding results.
+local copy_scalarized_region(ctx: ScalarizeCtx, b: AdBuilder, job: CopyJob) -> {
+  ctx: ScalarizeCtx,
+  builder: AdBuilder,
+} {
+  orig_reg = ctx.src.regions[job.orig_rid] else #outOfBounds -> empty_zir_region();
+  ctx1 = match ctx.plan.theta_bodies[job.orig_rid] {
+    #notFound -> {
+      vm = loop i {
+        initial .m = ctx.val_map;
+        while i < orig_reg.params.len && i < job.dst_params.len;
+        m' = m.set(get_int(orig_reg.params, i, K[#invalid]), get_int(job.dst_params, i, K[#invalid]));
+      }.m;
+      ctx with { val_map = vm }
+    },
+    slots -> {
+      lim = min(orig_reg.params.len, slots.len);
+      st = loop i {
+        initial .vm = ctx.val_map;
+        initial .ub = ctx.unboxed_elems;
+        initial .dp = K[#zero];
+        while i < lim;
+        op = get_int(orig_reg.params, i, K[#invalid]);
+        slot = slots[i] else #outOfBounds -> #none;
+        (vm', ub', dp') = match slot {
+          #none -> (vm.set(op, get_int(job.dst_params, dp, K[#zero])), ub, dp + K[#one]),
+          #some(etys) -> (vm, ub.set(op, slice_ints(job.dst_params, dp, dp + etys.len)), dp + etys.len),
+        };
+      };
+      ctx with { val_map = st.vm, unboxed_elems = st.ub }
+    },
+  };
+  nodes = if job.orig_rid >= K[#zero] && job.orig_rid < ctx.topo_orders.len {
+    ctx.topo_orders[job.orig_rid] else #outOfBounds -> orig_reg.nodes
+  } else { orig_reg.nodes };
+  is_crypto = get_bool(ctx.crypto_regs, job.orig_rid, false);
+  body = loop i {
+    initial .c = ctx1;
+    initial .cb = b;
+    while i < nodes.len;
+    step = copy_scalarized_node(c, cb, job.dst_rid, get_int(nodes, i, K[#invalid]), is_crypto);
+    c' = step.ctx;
+    cb' = step.builder;
+  };
+  dst_res = build_region_results(body.c, job.orig_rid, orig_reg.results);
+  .ctx = body.c;
+  .builder = ad_builder_set_region_results(body.cb, job.dst_rid, dst_res);
+}
+
+/// Iteratively rebuilds [src] with [plan] applied via an explicit `CopyJob` worklist.
+local rebuild_scalarized(
+  src: ZirModule,
+  topo_orders: [[int]],
+  crypto_regs: [bool],
+  plan: ScalarizePlan,
+) -> ZirModule | #err(ZirError) {
+  seeded = loop f {
+    initial .cb = ad_builder_new();
+    initial .wl: [CopyJob] = [];
+    while f < src.funcs.len;
+    fd = src.funcs[f] else #outOfBounds -> empty_func();
+    specs = region_param_specs(src, fd.body);
+    bf = ad_builder_begin_function(cb, fd.name, specs, fd.exported, fd.span);
+    cb' = bf.builder;
+    wl' = wl.push(CopyJob(orig_rid: fd.body, dst_rid: bf.body_region, dst_params: bf.params));
+  };
+  b_entry = match src.entry { #none -> seeded.cb, #some(ef) -> ad_builder_set_entry(seeded.cb, ef) };
+  m_tags = b_entry.inner.module with {
+    intrinsics = src.intrinsics,
+    cryptosafe_funcs = src.cryptosafe_funcs,
+    cpu_tiers = src.cpu_tiers,
+    tier_variants = src.tier_variants,
+  };
+  b0 = b_entry with { inner = b_entry.inner with { module = m_tags } };
+  ctx0 = ScalarizeCtx(
+    src:,
+    topo_orders:,
+    crypto_regs:,
+    plan:,
+    par_fork_plan_idx: build_par_fork_plan_index(src),
+    val_map: Map(),
+    unboxed_elems: Map(),
+    worklist: seeded.wl,
+  );
+  empty_jobs: [CopyJob] = [];
+  def_job = CopyJob(orig_rid: K[#invalid], dst_rid: K[#invalid], dst_params: []);
+  done = loop {
+    initial .c = ctx0;
+    initial .cb = b0;
+    while c.worklist.len > K[#zero];
+    (rest, job) = c.worklist.pop() else #empty -> (empty_jobs, def_job);
+    step = copy_scalarized_region(c with { worklist = rest }, cb, job);
+    c' = step.ctx;
+    cb' = step.builder;
+  };
+  ad_builder_finish(done.cb)
+}
+
+/// Scalarizes eligible `Theta` loop-carried tuples and `Gamma` result tuples in [src].
+scalarize_module_tuples(src: ZirModule, topo_orders: [[int]], crypto_regs: [bool], stats: AdOptStats) -> #none
+  | #some({ module: ZirModule, stats: AdOptStats }) {
+  plan = analyze_scalarizable_tuples(src, crypto_regs);
+  if plan_is_empty(plan) { #none } else {
+    match rebuild_scalarized(src, topo_orders, crypto_regs, plan) {
+      #err(_) -> #none,
+      out -> #some(
+        {
+          .module = out;
+          .stats = stats with {
+            tuple_projections_folded = stats.tuple_projections_folded + plan.elems_unboxed,
+          };
+        },
+      ),
+    }
+  }
+}
+
+/// Convenience entry point running [scalarize_module_tuples] with freshly computed `@cryptosafe` regions.
+scalarize_module_tuples_simple(src: ZirModule) -> { module: ZirModule, stats: AdOptStats } {
+  crypto_regs = build_cryptosafe_regions(src);
+  empty_topo: [[int]] = [];
+  base_stats = ad_opt_stats_new(src.nodes.len);
+  match scalarize_module_tuples(src, empty_topo, crypto_regs, base_stats) {
+    #none -> {
+      res = {
+        .module = src;
+        .stats = base_stats;
+      };
+      res
+    },
+    #some(r) -> r,
+  }
+}

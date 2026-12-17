@@ -1,7 +1,8 @@
 //! Strictly iterative RVSDG `ZirModule` reconstruction with alias substitution and DCE filtering.
 //!
 //! Mirrors: crates/zed-opt/src/ad_opt/rebuild.rs 1-to-1 (`design/04-05 §9.3`), preserving all top-level
-//! `FuncId` indices 1-to-1 while applying region-local value aliases and skipping dead nodes.
+//! `FuncId` indices 1-to-1 while applying region-local value aliases, pre-indexed `O(1)` `ParForkPlan`
+//! lookups, `@cryptosafe` propagation, and dead-node filtering.
 //!
 //! ## Invariants
 //! - [resolve_alias] follows alias chains iteratively to their canonical representative.
@@ -34,11 +35,13 @@ import opt.ad_opt.builder.{
   region_param_specs,
 };
 
-import opt.ad_opt.rebuild_par.{alloc_branch_regions, emit_copied_par_or_dag};
+import opt.ad_opt.rebuild_par.{alloc_branch_regions, build_par_fork_plan_index, emit_copied_par_or_dag};
+
+import opt.laws.cryptosafe.{build_cryptosafe_regions};
 
 import span.types.{Span, span_synthetic};
 
-import zir.arr.{get_int, slice_ints};
+import zir.arr.{get_bool, get_int, slice_ints};
 
 import zir.facts.{EdgeFact, edge_fact_unknown};
 
@@ -55,32 +58,36 @@ import zir.ir.{
   zir_region_pool_slice,
 };
 
-import zir.ir_ops.{ConstVal, ElseArm, NodeKind, OptRegionId, id_span_empty};
+import zir.ir_ops.{ConstVal, ElseArm, NodeKind, id_span_empty};
+
+/// File-local numeric constants.
+local K = { #zero -> 0, #one -> 1, #invalid -> -1 };
+
+/// Shared read-only context threaded through filtered region reconstruction.
+local struct RebuildFilter {
+  aliases: Map(int, int),
+  dead_nodes: Map(int, bool),
+  crypto_regs: [bool],
+  par_fork_plan_idx: Map(int, int),
+}
 
 /// Returns a default empty `FuncDef` sentinel for safe out-of-bounds reads.
 local empty_zir_func() -> FuncDef = FuncDef(
-  name: sym_id(0),
-  body: 0,
+  name: sym_id(K[#zero]),
+  body: K[#zero],
   exported: false,
   span: span_synthetic(),
 );
 
 /// Returns a default empty `Node` sentinel for safe out-of-bounds reads.
 local empty_zir_node() -> Node = Node(
-  region: 0,
+  region: K[#zero],
   kind: #returnNode,
   inputs: id_span_empty(),
   outputs: id_span_empty(),
 );
 
 /// Follows region-local value aliases to their canonical representative (`resolve_alias`).
-///
-/// ## Params
-/// - [aliases]: Region-local alias substitution map (`old_vid -> target_vid`).
-/// - [v]: Starting `ValueId`.
-///
-/// ## Returns
-/// Canonical non-aliased `ValueId`.
 resolve_alias(aliases: Map(int, int), v: int) -> int = loop {
   initial .cur = v;
   while aliases.contains(cur);
@@ -88,17 +95,6 @@ resolve_alias(aliases: Map(int, int), v: int) -> int = loop {
 }.cur;
 
 /// Resolves [orig] through [aliases] and maps it into the destination builder's `ValueId` space.
-///
-/// Latches a structural `#valueOutOfBounds` `ZirError` into [b] if the canonical value is missing.
-///
-/// ## Params
-/// - [b]: Current `AdBuilder`.
-/// - [val_map]: Source-to-destination `ValueId` map.
-/// - [aliases]: Alias substitution map.
-/// - [orig]: Original source `ValueId`.
-///
-/// ## Returns
-/// Record with updated `.builder` and mapped destination `.val`.
 local lookup_mapped_val(b: AdBuilder, val_map: Map(int, int), aliases: Map(int, int), orig: int) -> {
   builder: AdBuilder,
   val: int,
@@ -107,31 +103,17 @@ local lookup_mapped_val(b: AdBuilder, val_map: Map(int, int), aliases: Map(int, 
   if val_map.contains(key) {
     {
       .builder = b;
-      .val = val_map[key] else #notFound -> 0;
+      .val = val_map[key] else #notFound -> K[#zero];
     }
   } else {
     {
       .builder = ad_builder_latch_err(b, #valueOutOfBounds(key, val_map.len));
-      .val = 0;
+      .val = K[#zero];
     }
   }
 }
 
 /// Rebuilds a compound region-bearing node (`#lambda`, `#gamma`, `#theta`, `#elseHandle`).
-///
-/// ## Params
-/// - [src]: Source `ZirModule`.
-/// - [b]: Current `AdBuilder`.
-/// - [dst_rid]: Destination enclosing `RegionId`.
-/// - [kind]: Compound `NodeKind`.
-/// - [mapped_in]: Remapped input `ValueId`s.
-/// - [out_facts]: Output `EdgeFact`s.
-/// - [first]: First output `EdgeFact` (or unknown).
-/// - [sp]: Node source `Span`.
-/// - [worklist]: Pending `CopyJob` worklist.
-///
-/// ## Returns
-/// `CopyNodeOut` with updated `.builder`, `.outs`, and `.worklist`.
 local emit_copied_compound(
   src: ZirModule,
   b: AdBuilder,
@@ -151,8 +133,8 @@ local emit_copied_compound(
   #gamma(branches) -> {
     orig_brs: [int] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
     al = alloc_branch_regions(src, b, orig_brs, worklist);
-    pred = get_int(mapped_in, 0, 0);
-    fwd = if mapped_in.len > 1 then slice_ints(mapped_in, 1, mapped_in.len) else [];
+    pred = get_int(mapped_in, K[#zero], K[#zero]);
+    fwd = if mapped_in.len > K[#one] then slice_ints(mapped_in, K[#one], mapped_in.len) else [];
     em = ad_builder_emit_gamma(al.builder, dst_rid, pred, fwd, al.dst_regions, out_facts, sp);
     CopyNodeOut(builder: em.builder, outs: em.outs, worklist: al.worklist)
   },
@@ -164,7 +146,7 @@ local emit_copied_compound(
   #elseHandle(body, arms, def_arm) -> {
     ac_b = alloc_child_region(src, b, body, worklist);
     orig_arms: [ElseArm] = match zir_else_arms(src, arms) { #none -> [], #some(xs) -> xs };
-    def_arm_sent = ElseArm(atom: sym_id(0), handler: 0);
+    def_arm_sent = ElseArm(atom: sym_id(K[#zero]), handler: K[#zero]);
     arms_out = loop i {
       initial .cb = ac_b.builder;
       initial .wl = ac_b.worklist;
@@ -218,6 +200,8 @@ local emit_copied_structured(
   first: EdgeFact,
   sp: Span,
   worklist: [CopyJob],
+  is_crypto: bool,
+  par_fork_plan_idx: Map(int, int),
 ) -> CopyNodeOut = match kind {
   #parBool(_, _, _) -> emit_copied_par_or_dag(
     src,
@@ -229,6 +213,8 @@ local emit_copied_structured(
     out_facts,
     sp,
     worklist,
+    is_crypto,
+    par_fork_plan_idx,
   ),
   #parFork(_, _, _, _) -> emit_copied_par_or_dag(
     src,
@@ -240,6 +226,8 @@ local emit_copied_structured(
     out_facts,
     sp,
     worklist,
+    is_crypto,
+    par_fork_plan_idx,
   ),
   #dagSchedule(_, _, _) -> emit_copied_par_or_dag(
     src,
@@ -251,12 +239,14 @@ local emit_copied_structured(
     out_facts,
     sp,
     worklist,
+    is_crypto,
+    par_fork_plan_idx,
   ),
   _ -> emit_copied_compound(src, b, dst_rid, kind, mapped_in, out_facts, first, sp, worklist),
 };
 
 /// Emits one copied ZIR node into destination region [dst_rid] (`emit_copied_node`).
-local emit_copied_node(
+emit_copied_node(
   src: ZirModule,
   b: AdBuilder,
   dst_rid: int,
@@ -266,8 +256,10 @@ local emit_copied_node(
   out_facts: [EdgeFact],
   sp: Span,
   worklist: [CopyJob],
+  is_crypto: bool,
+  par_fork_plan_idx: Map(int, int),
 ) -> CopyNodeOut {
-  first = out_facts[0] else #outOfBounds -> edge_fact_unknown();
+  first = out_facts[K[#zero]] else #outOfBounds -> edge_fact_unknown();
   match kind {
     #constVal(cid) -> {
       cv: ConstVal = match zir_const_val(src, cid) { #none -> #unit, #some(c) -> c };
@@ -294,45 +286,46 @@ local emit_copied_node(
       em = ad_builder_emit_port_call(b, dst_rid, port, op, mapped_in, out_facts, sp);
       CopyNodeOut(builder: em.builder, outs: em.outs, worklist:)
     },
-    _ -> emit_copied_structured(src, b, dst_rid, orig_nid, kind, mapped_in, out_facts, first, sp, worklist),
+    _ -> emit_copied_structured(
+      src,
+      b,
+      dst_rid,
+      orig_nid,
+      kind,
+      mapped_in,
+      out_facts,
+      first,
+      sp,
+      worklist,
+      is_crypto,
+      par_fork_plan_idx,
+    ),
   }
 }
 
-/// Copies one region [job] while filtering [dead_nodes] and substituting [aliases].
-///
-/// ## Params
-/// - [src]: Source `ZirModule`.
-/// - [b]: Current `AdBuilder`.
-/// - [job]: Active `CopyJob` describing `(orig_rid, dst_rid, dst_params)`.
-/// - [val_map]: Source-to-destination `ValueId` map.
-/// - [aliases]: Region-local alias substitution map.
-/// - [dead_nodes]: Set of eliminated `NodeId`s to omit.
-/// - [worklist]: Remaining `CopyJob` worklist.
-///
-/// ## Returns
-/// Record with updated `.builder`, `.val_map`, and `.worklist`.
+/// Copies one region [job] while filtering dead nodes and substituting aliases in [flt].
 local copy_region_filtered(
   src: ZirModule,
   b: AdBuilder,
   job: CopyJob,
   val_map: Map(int, int),
-  aliases: Map(int, int),
-  dead_nodes: Map(int, bool),
+  flt: RebuildFilter,
   worklist: [CopyJob],
 ) -> { builder: AdBuilder, val_map: Map(int, int), worklist: [CopyJob] } {
   orig_reg = src.regions[job.orig_rid] else #outOfBounds -> empty_zir_region();
+  is_crypto = get_bool(flt.crypto_regs, job.orig_rid, false);
   vm0 = loop i {
     initial .m = val_map;
     while i < orig_reg.params.len && i < job.dst_params.len;
-    m' = m.set(get_int(orig_reg.params, i, -1), get_int(job.dst_params, i, -1));
+    m' = m.set(get_int(orig_reg.params, i, K[#invalid]), get_int(job.dst_params, i, K[#invalid]));
   }.m;
   body = loop i {
     initial .cb = b;
     initial .vm = vm0;
     initial .wl = worklist;
     while i < orig_reg.nodes.len;
-    nid = get_int(orig_reg.nodes, i, -1);
-    is_dead = dead_nodes[nid] else #notFound -> false;
+    nid = get_int(orig_reg.nodes, i, K[#invalid]);
+    is_dead = flt.dead_nodes[nid] else #notFound -> false;
     if !is_dead {
       nd = src.nodes[nid] else #outOfBounds -> empty_zir_node();
       sp = match zir_node_span(src, nid) { #none -> span_synthetic(), #some(s) -> s };
@@ -342,22 +335,34 @@ local copy_region_filtered(
         initial .b_in = cb;
         initial .mapped: [int] = [];
         while j < orig_in.len;
-        lk = lookup_mapped_val(b_in, vm, aliases, get_int(orig_in, j, -1));
+        lk = lookup_mapped_val(b_in, vm, flt.aliases, get_int(orig_in, j, K[#invalid]));
         b_in' = lk.builder;
         mapped' = mapped.push(lk.val);
       };
       out_facts = loop j {
         initial .fs: [EdgeFact] = [];
         while j < orig_out.len;
-        ov = get_int(orig_out, j, -1);
+        ov = get_int(orig_out, j, K[#invalid]);
         ef = match zir_edge_fact(src, ov) { #none -> edge_fact_unknown(), #some(f) -> f };
         fs' = fs.push(ef);
       }.fs;
-      em = emit_copied_node(src, in_step.b_in, job.dst_rid, nid, nd.kind, in_step.mapped, out_facts, sp, wl);
+      em = emit_copied_node(
+        src,
+        in_step.b_in,
+        job.dst_rid,
+        nid,
+        nd.kind,
+        in_step.mapped,
+        out_facts,
+        sp,
+        wl,
+        is_crypto,
+        flt.par_fork_plan_idx,
+      );
       vm' = loop j {
         initial .m = vm;
         while j < orig_out.len && j < em.outs.len;
-        m' = m.set(get_int(orig_out, j, -1), get_int(em.outs, j, -1));
+        m' = m.set(get_int(orig_out, j, K[#invalid]), get_int(em.outs, j, K[#invalid]));
       }.m;
       cb' = em.builder;
       wl' = em.worklist;
@@ -367,7 +372,7 @@ local copy_region_filtered(
     initial .rb = body.cb;
     initial .dst_res: [int] = [];
     while i < orig_reg.results.len;
-    lk = lookup_mapped_val(rb, body.vm, aliases, get_int(orig_reg.results, i, -1));
+    lk = lookup_mapped_val(rb, body.vm, flt.aliases, get_int(orig_reg.results, i, K[#invalid]));
     rb' = lk.builder;
     dst_res' = dst_res.push(lk.val);
   };
@@ -377,18 +382,13 @@ local copy_region_filtered(
   .worklist = body.wl;
 }
 
-/// Rebuilds [src] into a fresh `AdBuilder` applying [aliases] and skipping [dead_nodes].
-///
-/// Mirrors `rebuild::rebuild_module_into_builder`, preserving every `FuncId` 1-to-1.
-///
-/// ## Params
-/// - [src]: Validated source `ZirModule`.
-/// - [aliases]: Region-local alias map.
-/// - [dead_nodes]: Set of eliminated `NodeId`s.
-///
-/// ## Returns
-/// Populated `AdBuilder` ready for `ad_builder_finish` or further wrapper emission.
-rebuild_module_into_builder(src: ZirModule, aliases: Map(int, int), dead_nodes: Map(int, bool)) -> AdBuilder {
+/// Rebuilds [src] into a fresh `AdBuilder` using precomputed [crypto_regs] and `O(1)` `ParForkPlan` lookup.
+rebuild_module_with_crypto(
+  src: ZirModule,
+  aliases: Map(int, int),
+  dead_nodes: Map(int, bool),
+  crypto_regs: [bool],
+) -> AdBuilder {
   seeded = loop f {
     initial .cb = ad_builder_new();
     initial .wl: [CopyJob] = [];
@@ -407,28 +407,29 @@ rebuild_module_into_builder(src: ZirModule, aliases: Map(int, int), dead_nodes: 
     tier_variants = src.tier_variants,
   };
   b0 = b_entry with { inner = b_entry.inner with { module = m_tags } };
+  flt = RebuildFilter(aliases:, dead_nodes:, crypto_regs:, par_fork_plan_idx: build_par_fork_plan_index(src));
   empty_jobs: [CopyJob] = [];
-  def_job = CopyJob(orig_rid: -1, dst_rid: -1, dst_params: []);
+  def_job = CopyJob(orig_rid: K[#invalid], dst_rid: K[#invalid], dst_params: []);
   loop {
     initial .cb = b0;
     initial vm: Map(int, int) = Map();
     initial wl = seeded.wl;
-    while wl.len > 0;
+    while wl.len > K[#zero];
     (rest, job) = wl.pop() else #empty -> (empty_jobs, def_job);
-    st = copy_region_filtered(src, cb, job, vm, aliases, dead_nodes, rest);
+    st = copy_region_filtered(src, cb, job, vm, flt, rest);
     cb' = st.builder;
     vm' = st.val_map;
     wl' = st.worklist;
   }.cb
 }
 
+/// Rebuilds [src] into a fresh `AdBuilder` applying [aliases] and skipping [dead_nodes].
+rebuild_module_into_builder(src: ZirModule, aliases: Map(int, int), dead_nodes: Map(int, bool)) -> AdBuilder {
+  crypto_regs = build_cryptosafe_regions(src);
+  rebuild_module_with_crypto(src, aliases, dead_nodes, crypto_regs)
+}
+
 /// Copies a validated `ZirModule` verbatim into a fresh `AdBuilder` (`copy_module_into_builder`).
-///
-/// ## Params
-/// - [src]: Source `ZirModule`.
-///
-/// ## Returns
-/// Fresh `AdBuilder` containing an exact structural copy of [src].
 copy_module_into_builder(src: ZirModule) -> AdBuilder {
   empty_aliases: Map(int, int) = Map();
   empty_dead: Map(int, bool) = Map();

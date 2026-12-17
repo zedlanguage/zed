@@ -1,0 +1,363 @@
+//! Node and region emission helpers for `Theta` and `Gamma` tuple scalarization.
+//!
+//! Mirrors: crates/zed-opt/src/ad_opt/scalarize_emit.rs 1-to-1, plus shared `ScalarizePlan`, `ScalarizeCtx`,
+//! and `tuple_make_inputs_matching` helpers keeping the `ad_opt` module DAG acyclic.
+
+import opt.ad_opt.builder.{
+  AdBuilder,
+  CopyJob,
+  ad_builder_create_region,
+  ad_builder_emit_gamma,
+  ad_builder_emit_prim,
+  ad_builder_emit_theta,
+  empty_zir_region,
+  region_param_specs,
+};
+
+import opt.ad_opt.rebuild.{emit_copied_node};
+
+import opt.ad_opt.rebuild_par.{alloc_branch_regions};
+
+import span.types.{Span, span_synthetic};
+
+import zir.ad_jvp.shared_ty.{zir_type_eq};
+
+import zir.arr.{get_int, slice_ints};
+
+import zir.builder.{ParamSpec};
+
+import zir.facts.{EdgeFact, ZirType, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir.{
+  Node,
+  ValueDef,
+  ZirModule,
+  zir_edge_fact,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{IdSpan, NodeKind, id_span_empty};
+
+/// File-local numeric constants.
+local K = { #zero -> 0, #one -> 1, #invalid -> -1 };
+
+/// Optional scalarized tuple element types for one `Theta` or `Gamma` slot.
+type OptElemTys = #none | #some([ZirType]);
+
+/// Precomputed scalarization plan for eligible `Theta` and `Gamma` tuple slots.
+struct ScalarizePlan {
+  theta_slots: Map(int, [OptElemTys]),
+  theta_bodies: Map(int, [OptElemTys]),
+  gamma_outs: Map(int, [OptElemTys]),
+  gamma_branches: Map(int, [OptElemTys]),
+  elems_unboxed: int,
+}
+
+/// Mutable state threaded through iterative `Theta`/`Gamma` scalarized region reconstruction.
+struct ScalarizeCtx {
+  src: ZirModule,
+  topo_orders: [[int]],
+  crypto_regs: [bool],
+  plan: ScalarizePlan,
+  par_fork_plan_idx: Map(int, int),
+  val_map: Map(int, int),
+  unboxed_elems: Map(int, [int]),
+  worklist: [CopyJob],
+}
+
+/// Returns a sentinel `Node` for safe out-of-bounds reads.
+local empty_node() -> Node = Node(
+  region: K[#zero],
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns a sentinel `ValueDef` for safe out-of-bounds reads.
+local empty_vdef() -> ValueDef = ValueDef(
+  region: K[#invalid],
+  origin: #regionParam(K[#invalid], K[#zero]),
+  name: #none,
+);
+
+/// Returns `#some(inputs)` iff [val] is produced in [rid] by `TupleMake` whose element types match
+/// [elem_tys].
+tuple_make_inputs_matching(src: ZirModule, rid: RegionId, val: ValueId, elem_tys: [ZirType]) -> #none
+  | #some([ValueId]) {
+  vdef = src.values[val] else #outOfBounds -> empty_vdef();
+  if vdef.region != rid { #none } else {
+    match vdef.origin {
+      #nodeOutput(node, out_idx) -> if out_idx != K[#zero] { #none } else {
+        nd = src.nodes[node] else #outOfBounds -> empty_node();
+        match nd.kind {
+          #prim(#tupleMake) -> match zir_node_inputs(src, node) {
+            #none -> #none,
+            #some(ins) -> if ins.len != elem_tys.len { #none } else {
+              ok = loop i {
+                initial .m = true;
+                while i < ins.len && m;
+                iv = get_int(ins, i, K[#invalid]);
+                et = elem_tys[i] else #outOfBounds -> #unknown;
+                m' = match zir_edge_fact(src, iv) { #none -> false, #some(ef) -> zir_type_eq(ef.ty, et) };
+              }.m;
+              if ok { #some(ins) } else { #none }
+            },
+          },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Expands tuple-typed region [results] into flattened scalarized destination `ValueId`s according to
+/// [slots].
+expand_tuple_results(
+  ctx: ScalarizeCtx,
+  orig_rid: RegionId,
+  results: [ValueId],
+  slots: [OptElemTys],
+  seed: [ValueId],
+) -> [ValueId] {
+  lim = min(results.len, slots.len);
+  loop i {
+    initial .out = seed;
+    while i < lim;
+    rv = get_int(results, i, K[#invalid]);
+    slot = slots[i] else #outOfBounds -> #none;
+    out' = match slot {
+      #none -> out.push(ctx.val_map[rv] else #notFound -> K[#zero]),
+      #some(etys) -> match tuple_make_inputs_matching(ctx.src, orig_rid, rv, etys) {
+        #none -> out.push(ctx.val_map[rv] else #notFound -> K[#zero]),
+        #some(ins) -> loop j {
+          initial .acc = out;
+          while j < ins.len;
+          iv = get_int(ins, j, K[#invalid]);
+          acc' = acc.push(ctx.val_map[iv] else #notFound -> K[#zero]);
+        }.acc,
+      },
+    };
+  }.out
+}
+
+/// Emits a scalarized `Theta` node, unboxing planned tuple slots at entry and repacking at exit.
+local emit_scalarized_theta(
+  ctx: ScalarizeCtx,
+  b: AdBuilder,
+  dst_rid: RegionId,
+  orig_body: RegionId,
+  orig_in: [ValueId],
+  orig_out: [ValueId],
+  slots: [OptElemTys],
+  sp: Span,
+) -> { ctx: ScalarizeCtx, builder: AdBuilder } {
+  orig_specs = region_param_specs(ctx.src, orig_body);
+  def_spec = ParamSpec(name: #none, fact: edge_fact_unknown());
+  prep = loop s {
+    initial .cb = b;
+    initial .ins: [int] = [];
+    initial .specs: [ParamSpec] = [];
+    initial .ofacts: [EdgeFact] = [];
+    while s < slots.len;
+    mv = ctx.val_map[get_int(orig_in, s, K[#invalid])] else #notFound -> K[#zero];
+    slot = slots[s] else #outOfBounds -> #none;
+    (cb', ins', specs', ofacts') = match slot {
+      #none -> {
+        ef = match zir_edge_fact(ctx.src, get_int(orig_out, s, K[#invalid])) {
+          #none -> edge_fact_unknown(),
+          #some(f) -> f,
+        };
+        sp_s = orig_specs[s] else #outOfBounds -> def_spec;
+        (cb, ins.push(mv), specs.push(sp_s), ofacts.push(ef))
+      },
+      #some(etys) -> {
+        inner = loop j {
+          initial .ib = cb;
+          initial .ii = ins;
+          initial .isp = specs;
+          initial .io = ofacts;
+          while j < etys.len;
+          ef = edge_fact_typed(etys[j] else #outOfBounds -> #unknown);
+          em = ad_builder_emit_prim(ib, dst_rid, #tupleGet(j), [mv], ef, sp);
+          ib' = em.builder;
+          ii' = ii.push(em.val);
+          isp' = isp.push(ParamSpec(name: #none, fact: ef));
+          io' = io.push(ef);
+        };
+        (inner.ib, inner.ii, inner.isp, inner.io)
+      },
+    };
+  };
+  breg = ctx.src.regions[orig_body] else #outOfBounds -> empty_zir_region();
+  cr = ad_builder_create_region(prep.cb, breg.kind, prep.specs);
+  wl1 = ctx.worklist.push(CopyJob(orig_rid: orig_body, dst_rid: cr.region_id, dst_params: cr.params));
+  em_th = ad_builder_emit_theta(cr.builder, dst_rid, cr.region_id, prep.ins, prep.ofacts, sp);
+  packed = loop s {
+    initial .cb = em_th.builder;
+    initial .vm = ctx.val_map;
+    initial .oidx = K[#zero];
+    while s < slots.len;
+    ov = get_int(orig_out, s, K[#invalid]);
+    slot = slots[s] else #outOfBounds -> #none;
+    (cb', vm', oidx') = match slot {
+      #none -> (cb, vm.set(ov, get_int(em_th.outs, oidx, K[#zero])), oidx + K[#one]),
+      #some(etys) -> {
+        elems = slice_ints(em_th.outs, oidx, oidx + etys.len);
+        ef = match zir_edge_fact(ctx.src, ov) { #none -> edge_fact_unknown(), #some(f) -> f };
+        pk = ad_builder_emit_prim(cb, dst_rid, #tupleMake, elems, ef, sp);
+        (pk.builder, vm.set(ov, pk.val), oidx + etys.len)
+      },
+    };
+  };
+  .ctx = ctx with { val_map = packed.vm, worklist = wl1 };
+  .builder = packed.cb;
+}
+
+/// Emits a scalarized `Gamma` node, replacing planned tuple outputs with unboxed element `ValueId`s.
+local emit_scalarized_gamma(
+  ctx: ScalarizeCtx,
+  b: AdBuilder,
+  dst_rid: RegionId,
+  branches: IdSpan,
+  orig_in: [ValueId],
+  orig_out: [ValueId],
+  slots: [OptElemTys],
+  sp: Span,
+) -> { ctx: ScalarizeCtx, builder: AdBuilder } {
+  orig_brs: [int] = match zir_region_pool_slice(ctx.src, branches) { #none -> [], #some(xs) -> xs };
+  al = alloc_branch_regions(ctx.src, b, orig_brs, ctx.worklist);
+  mapped_in = loop i {
+    initial .ms: [int] = [];
+    while i < orig_in.len;
+    ms' = ms.push(ctx.val_map[get_int(orig_in, i, K[#invalid])] else #notFound -> K[#zero]);
+  }.ms;
+  new_facts = loop s {
+    initial .fs: [EdgeFact] = [];
+    while s < slots.len;
+    slot = slots[s] else #outOfBounds -> #none;
+    fs' = match slot {
+      #none -> fs.push(
+        match zir_edge_fact(ctx.src, get_int(orig_out, s, K[#invalid])) {
+          #none -> edge_fact_unknown(),
+          #some(f) -> f,
+        },
+      ),
+      #some(etys) -> loop j {
+        initial .acc = fs;
+        while j < etys.len;
+        acc' = acc.push(edge_fact_typed(etys[j] else #outOfBounds -> #unknown));
+      }.acc,
+    };
+  }.fs;
+  pred = get_int(mapped_in, K[#zero], K[#zero]);
+  fwd = if mapped_in.len > K[#one] then slice_ints(mapped_in, K[#one], mapped_in.len) else [];
+  em_g = ad_builder_emit_gamma(al.builder, dst_rid, pred, fwd, al.dst_regions, new_facts, sp);
+  bound = loop s {
+    initial .vm = ctx.val_map;
+    initial .ub = ctx.unboxed_elems;
+    initial .oidx = K[#zero];
+    while s < slots.len;
+    ov = get_int(orig_out, s, K[#invalid]);
+    slot = slots[s] else #outOfBounds -> #none;
+    (vm', ub', oidx') = match slot {
+      #none -> (vm.set(ov, get_int(em_g.outs, oidx, K[#zero])), ub, oidx + K[#one]),
+      #some(etys) -> (vm, ub.set(ov, slice_ints(em_g.outs, oidx, oidx + etys.len)), oidx + etys.len),
+    };
+  };
+  .ctx = ctx with { val_map = bound.vm, unboxed_elems = bound.ub, worklist = al.worklist };
+  .builder = em_g.builder;
+}
+
+/// Copies one node during scalarized rebuild, eliding unboxed `TupleGet`s and rewriting planned
+/// `Theta`/`Gamma`.
+copy_scalarized_node(ctx: ScalarizeCtx, b: AdBuilder, dst_rid: RegionId, nid: NodeId, is_crypto: bool) -> {
+  ctx: ScalarizeCtx,
+  builder: AdBuilder,
+} {
+  nd = ctx.src.nodes[nid] else #outOfBounds -> empty_node();
+  sp = match zir_node_span(ctx.src, nid) { #none -> span_synthetic(), #some(s) -> s };
+  orig_in: [int] = match zir_node_inputs(ctx.src, nid) { #none -> [], #some(xs) -> xs };
+  orig_out: [int] = match zir_node_outputs(ctx.src, nid) { #none -> [], #some(xs) -> xs };
+  elided = match nd.kind {
+    #prim(#tupleGet(idx)) -> if orig_in.len == K[#one] && orig_out.len > K[#zero] {
+      match ctx.unboxed_elems[get_int(orig_in, K[#zero], K[#invalid])] {
+        #notFound -> #none,
+        elems -> if idx >= K[#zero] && idx < elems.len { #some(get_int(elems, idx, K[#zero])) } else {
+          #none
+        },
+      }
+    } else { #none },
+    _ -> #none,
+  };
+  match elided {
+    #some(dst_v) -> {
+      res = {
+        .ctx = ctx with { val_map = ctx.val_map.set(get_int(orig_out, K[#zero], K[#invalid]), dst_v) };
+        .builder = b;
+      };
+      res
+    },
+    #none -> match nd.kind {
+      #theta(body) -> match ctx.plan.theta_slots[nid] {
+        #notFound -> copy_plain_node(ctx, b, dst_rid, nid, nd.kind, orig_in, orig_out, sp, is_crypto),
+        slots -> emit_scalarized_theta(ctx, b, dst_rid, body, orig_in, orig_out, slots, sp),
+      },
+      #gamma(branches) -> match ctx.plan.gamma_outs[nid] {
+        #notFound -> copy_plain_node(ctx, b, dst_rid, nid, nd.kind, orig_in, orig_out, sp, is_crypto),
+        slots -> emit_scalarized_gamma(ctx, b, dst_rid, branches, orig_in, orig_out, slots, sp),
+      },
+      _ -> copy_plain_node(ctx, b, dst_rid, nid, nd.kind, orig_in, orig_out, sp, is_crypto),
+    },
+  }
+}
+
+/// Copies a non-scalarized node verbatim via `emit_copied_node`.
+local copy_plain_node(
+  ctx: ScalarizeCtx,
+  b: AdBuilder,
+  dst_rid: RegionId,
+  nid: NodeId,
+  kind: NodeKind,
+  orig_in: [ValueId],
+  orig_out: [ValueId],
+  sp: Span,
+  is_crypto: bool,
+) -> { ctx: ScalarizeCtx, builder: AdBuilder } {
+  mapped_in = loop i {
+    initial .ms: [int] = [];
+    while i < orig_in.len;
+    ms' = ms.push(ctx.val_map[get_int(orig_in, i, K[#invalid])] else #notFound -> K[#zero]);
+  }.ms;
+  out_facts = loop i {
+    initial .fs: [EdgeFact] = [];
+    while i < orig_out.len;
+    ov = get_int(orig_out, i, K[#invalid]);
+    fs' = fs.push(match zir_edge_fact(ctx.src, ov) { #none -> edge_fact_unknown(), #some(f) -> f });
+  }.fs;
+  em = emit_copied_node(
+    ctx.src,
+    b,
+    dst_rid,
+    nid,
+    kind,
+    mapped_in,
+    out_facts,
+    sp,
+    ctx.worklist,
+    is_crypto,
+    ctx.par_fork_plan_idx,
+  );
+  vm1 = loop i {
+    initial .m = ctx.val_map;
+    while i < orig_out.len && i < em.outs.len;
+    m' = m.set(get_int(orig_out, i, K[#invalid]), get_int(em.outs, i, K[#invalid]));
+  }.m;
+  .ctx = ctx with { val_map = vm1, worklist = em.worklist };
+  .builder = em.builder;
+}

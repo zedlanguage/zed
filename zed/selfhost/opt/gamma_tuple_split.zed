@@ -1,0 +1,382 @@
+//! Multi-output `Gamma` tuple scalarization (`Wave O25` / `Wave P1`).
+//!
+//! Rewrites 1-output `NodeKind::#gamma` trees (including arbitrarily nested `if / else if / else` chains)
+//! whose leaf branches all return fresh single-use `PrimOp::#tupleMake` nodes and whose root output is
+//! exclusively consumed by `PrimOp::#tupleGet(0..k)` projections into direct `k`-output `Gamma` trees in
+//! `O(V + E)` time, propagating per-element `ZirType` and closed `IntInterval` hulls bottom-up.
+//!
+//! Mirrors: crates/zed-opt/src/gamma_tuple_split.rs.
+
+import intern.interner.{sym_id};
+
+import opt.gamma_tuple_split_tree.{
+  BranchPlan,
+  GammaNodePlan,
+  MAX_GAMMA_TREE_DEPTH,
+  MAX_GAMMA_TUPLE_SPLIT_ARITY,
+  SplitPlan,
+  TupleProjSite,
+  UseIndex,
+  analyze_gamma_tuple,
+  resolve_subst,
+  use_index_build,
+};
+
+import opt.laws.cryptosafe.{build_cryptosafe_regions};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ValueOrigin,
+  ZirModule,
+  zir_else_arms,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, ElseArm, IdSpan, NodeKind, id_span_empty, id_span_new};
+
+import zir.validate.{validate_module};
+
+/// File-local numeric constants.
+local K = { #zero -> 0, #one -> 1, #invalid -> -1 };
+
+/// Summary counters returned by [split_gamma_tuples] and [split_gamma_tuples_validated].
+struct GammaTupleSplitReport { gammas_split: int, tuple_makes_eliminated: int, tuple_gets_folded: int }
+
+/// Returns a zero-initialized [GammaTupleSplitReport].
+gamma_tuple_split_report_empty() -> GammaTupleSplitReport = GammaTupleSplitReport(
+  gammas_split: K[#zero],
+  tuple_makes_eliminated: K[#zero],
+  tuple_gets_folded: K[#zero],
+);
+
+/// Returns a sentinel `FuncDef` for safe out-of-bounds reads.
+local empty_func() -> FuncDef = FuncDef(
+  name: sym_id(K[#zero]),
+  body: K[#zero],
+  exported: false,
+  span: span_synthetic(),
+);
+
+/// Returns a sentinel `Region` for safe out-of-bounds reads.
+local empty_reg() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Returns a sentinel `Node` for safe out-of-bounds reads.
+local empty_node() -> Node = Node(
+  region: K[#zero],
+  kind: #returnNode,
+  inputs: id_span_empty(),
+  outputs: id_span_empty(),
+);
+
+/// Returns child regions directly owned by node [nd].
+local node_children(m: ZirModule, nd: Node) -> [RegionId] {
+  empty_r: [RegionId] = [];
+  empty_a: [ElseArm] = [];
+  match nd.kind {
+    #lambda(body, _, _) -> [body],
+    #theta(body) -> [body],
+    #gamma(sp) -> match zir_region_pool_slice(m, sp) { #none -> empty_r, #some(xs) -> xs },
+    #parBool(_, _, sp) -> match zir_region_pool_slice(m, sp) { #none -> empty_r, #some(xs) -> xs },
+    #parFork(_, _, _, sp) -> match zir_region_pool_slice(m, sp) { #none -> empty_r, #some(xs) -> xs },
+    #dagSchedule(_, sp, _) -> match zir_region_pool_slice(m, sp) { #none -> empty_r, #some(xs) -> xs },
+    #elseHandle(body, arms, def_arm) -> {
+      al = match zir_else_arms(m, arms) { #none -> empty_a, #some(xs) -> xs };
+      rs0 = loop i {
+        initial .acc: [RegionId] = [body];
+        while i < al.len;
+        acc' = match al[i] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+      }.acc;
+      match def_arm { #none -> rs0, #some(d) -> rs0.push(d) }
+    },
+    _ -> empty_r,
+  }
+}
+
+/// Computes an iterative DFS preorder over all regions reachable from functions in [m].
+local compute_region_preorder(m: ZirModule) -> [RegionId] {
+  init_stk = loop i {
+    initial .stk: [RegionId] = [];
+    while i < m.funcs.len;
+    idx = m.funcs.len - K[#one] - i;
+    fd = m.funcs[idx] else #outOfBounds -> empty_func();
+    stk' = stk.push(fd.body);
+  }.stk;
+  empty_r: [RegionId] = [];
+  loop {
+    initial .stk = init_stk;
+    initial .seen: Set(int) = Set();
+    initial .order: [RegionId] = [];
+    while stk.len > K[#zero];
+    (stk0, rid) = stk.pop() else #empty -> (empty_r, K[#invalid]);
+    (seen', order', stk') = if rid < K[#zero] || rid >= m.regions.len || seen.contains(rid) {
+      (seen, order, stk0)
+    } else {
+      reg = m.regions[rid] else #outOfBounds -> empty_reg();
+      kids = loop j {
+        initial .acc: [RegionId] = [];
+        while j < reg.nodes.len;
+        nid = get_int(reg.nodes, j, K[#invalid]);
+        acc' = if nid < K[#zero] || nid >= m.nodes.len { acc } else {
+          ch = node_children(m, m.nodes[nid] else #outOfBounds -> empty_node());
+          loop k {
+            initial .a = acc;
+            while k < ch.len;
+            a' = a.push(get_int(ch, k, K[#invalid]));
+          }.a
+        };
+      }.acc;
+      stk1 = loop k {
+        initial .s = stk0;
+        while k < kids.len;
+        ridx = kids.len - K[#one] - k;
+        s' = s.push(get_int(kids, ridx, K[#invalid]));
+      }.s;
+      (seen.insert(rid), order.push(rid), stk1)
+    };
+  }.order
+}
+
+/// Updates the `EdgeFact` of [vid] in [m].
+local set_edge_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule {
+  if vid < K[#zero] || vid >= m.edge_facts.len { m } else {
+    efs = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts;
+    m with { edge_facts = efs }
+  }
+}
+
+/// Allocates a new SSA value in [m] with [origin] and [fact], returning `(updated_module, vid)`.
+local alloc_value(m: ZirModule, rid: RegionId, origin: ValueOrigin, fact: EdgeFact) -> (ZirModule, ValueId) {
+  vid = m.values.len;
+  vdef = ValueDef(region: rid, origin:, name: #none);
+  m1 = m with { values = m.values.push(vdef), edge_facts = m.edge_facts.push(fact) };
+  (m1, vid)
+}
+
+/// Appends [vals] to `m.value_pool` and returns `(updated_module, IdSpan)`.
+local push_value_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+  start = m.value_pool.len;
+  vp = loop i {
+    initial .p = m.value_pool;
+    while i < vals.len;
+    p' = p.push(get_int(vals, i, K[#invalid]));
+  }.p;
+  (m with { value_pool = vp }, id_span_new(start, vals.len))
+}
+
+/// Neutralizes dead node [nid] to `Const(unit_cid)` with empty inputs and `#unit` outputs.
+local neutralize_dead_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirModule {
+  empty_v: [ValueId] = [];
+  outs = match zir_node_outputs(m, nid) { #none -> empty_v, #some(xs) -> xs };
+  m1 = if nid < K[#zero] || nid >= m.nodes.len { m } else {
+    nd = m.nodes[nid] else #outOfBounds -> empty_node();
+    nd1 = nd with { kind = #constVal(unit_cid), inputs = id_span_empty() };
+    m with { nodes = m.nodes.set(nid, nd1) else #outOfBounds -> m.nodes }
+  };
+  loop i {
+    initial .cm = m1;
+    while i < outs.len;
+    cm' = set_edge_fact(cm, get_int(outs, i, K[#invalid]), edge_fact_typed(#unit));
+  }.cm
+}
+
+/// Sets region [rid]'s result list to [res] in [m].
+local set_region_results_in(m: ZirModule, rid: RegionId, res: [ValueId]) -> ZirModule {
+  if rid < K[#zero] || rid >= m.regions.len { m } else {
+    reg = m.regions[rid] else #outOfBounds -> empty_reg();
+    m with { regions = m.regions.set(rid, reg with { results = res }) else #outOfBounds -> m.regions }
+  }
+}
+
+/// Recursively applies one [GammaNodePlan], returning `(module, new_outs, report)`.
+local apply_gamma_node(
+  m: ZirModule,
+  plan: GammaNodePlan,
+  unit_cid: ConstId,
+  report: GammaTupleSplitReport,
+) -> (ZirModule, [ValueId], GammaTupleSplitReport) {
+  alloc_st = loop k {
+    initial .cm = m;
+    initial .outs: [ValueId] = [];
+    while k < plan.elem_facts.len;
+    fact = plan.elem_facts[k] else #outOfBounds -> edge_fact_typed(#unknown);
+    (cm', outs') = if k == K[#zero] {
+      (set_edge_fact(cm, plan.tup_out, fact), outs.push(plan.tup_out))
+    } else {
+      (m_next, vid) = alloc_value(cm, plan.parent_rid, #nodeOutput(plan.gamma_nid, k), fact);
+      (m_next, outs.push(vid))
+    };
+  };
+  (m_pool, out_span) = push_value_pool(alloc_st.cm, alloc_st.outs);
+  m_gn = if plan.gamma_nid < K[#zero] || plan.gamma_nid >= m_pool.nodes.len { m_pool } else {
+    gn = m_pool.nodes[plan.gamma_nid] else #outOfBounds -> empty_node();
+    m_pool with {
+      nodes = m_pool.nodes.set(plan.gamma_nid, gn with { outputs = out_span })
+        else #outOfBounds -> m_pool.nodes,
+    }
+  };
+  dummy_bp = #make(K[#invalid], K[#invalid], []);
+  br_st = loop i {
+    initial .cm = m_gn;
+    initial .rep = report;
+    while i < plan.branches.len;
+    bp = plan.branches[i] else #outOfBounds -> dummy_bp;
+    (cm', rep') = match bp {
+      #make(br, make_nid, elems) -> {
+        m1 = set_region_results_in(cm, br, elems);
+        m2 = neutralize_dead_node(m1, make_nid, unit_cid);
+        (m2, rep with { tuple_makes_eliminated = rep.tuple_makes_eliminated + K[#one] })
+      },
+      #nested(br, child) -> {
+        (m1, child_outs, rep1) = apply_gamma_node(cm, child, unit_cid, rep);
+        (set_region_results_in(m1, br, child_outs), rep1)
+      },
+    };
+  };
+  (br_st.cm, alloc_st.outs, br_st.rep with { gammas_split = br_st.rep.gammas_split + K[#one] })
+}
+
+/// Applies one [SplitPlan] to [m], updating [subst] and [report].
+local apply_gamma_split(
+  m: ZirModule,
+  plan: SplitPlan,
+  unit_cid: ConstId,
+  subst: [int],
+  report: GammaTupleSplitReport,
+) -> (ZirModule, [int], GammaTupleSplitReport) {
+  (m1, root_outs, rep1) = apply_gamma_node(m, plan.root, unit_cid, report);
+  sub0 = loop {
+    initial .s = subst;
+    while s.len < m1.values.len;
+    s' = s.push(K[#invalid]);
+  }.s;
+  st = loop i {
+    initial .cm = m1;
+    initial .s = sub0;
+    while i < plan.projs.len;
+    p = plan.projs[i]
+      else #outOfBounds -> TupleProjSite(nid: K[#invalid], out_vid: K[#invalid], slot: K[#zero]);
+    cm' = neutralize_dead_node(cm, p.nid, unit_cid);
+    target = get_int(root_outs, p.slot, K[#invalid]);
+    s' = if p.out_vid >= K[#zero] && p.out_vid < s.len {
+      s.set(p.out_vid, target) else #outOfBounds -> s
+    } else { s };
+  };
+  (st.cm, st.s, rep1 with { tuple_gets_folded = rep1.tuple_gets_folded + plan.projs.len })
+}
+
+/// Applies the accumulated [subst] map across all reachable region results and node input spans in one pass.
+local apply_subst_all(m: ZirModule, preorder: [RegionId], subst: [int]) -> ZirModule {
+  st = loop r {
+    initial .regs = m.regions;
+    initial .vp = m.value_pool;
+    while r < preorder.len;
+    rid = get_int(preorder, r, K[#invalid]);
+    if rid >= K[#zero] && rid < regs.len {
+      reg = regs[rid] else #outOfBounds -> empty_reg();
+      new_res = loop j {
+        initial .rs: [ValueId] = [];
+        while j < reg.results.len;
+        rs' = rs.push(resolve_subst(subst, get_int(reg.results, j, K[#invalid])));
+      }.rs;
+      regs' = regs.set(rid, reg with { results = new_res }) else #outOfBounds -> regs;
+      vp' = loop j {
+        initial .p = vp;
+        while j < reg.nodes.len;
+        nid = get_int(reg.nodes, j, K[#invalid]);
+        p' = if nid < K[#zero] || nid >= m.nodes.len { p } else {
+          nd = m.nodes[nid] else #outOfBounds -> empty_node();
+          start = nd.inputs.start;
+          end = start + nd.inputs.len;
+          if start < K[#zero] || end > p.len { p } else {
+            loop k {
+              initial .q = p;
+              while k < nd.inputs.len;
+              idx = start + k;
+              v = get_int(q, idx, K[#invalid]);
+              nv = resolve_subst(subst, v);
+              q' = if nv == v { q } else { q.set(idx, nv) else #outOfBounds -> q };
+            }.q
+          }
+        };
+      }.p;
+    };
+  };
+  m with { regions = st.regs, value_pool = st.vp }
+}
+
+/// Runs bottom-up `Gamma` tuple scalarization on an already-validated `ZirModule`.
+split_gamma_tuples_validated(m: ZirModule) -> (ZirModule, GammaTupleSplitReport) {
+  preorder = compute_region_preorder(m);
+  in_crypto = build_cryptosafe_regions(m);
+  uses = use_index_build(m, preorder, in_crypto);
+  init_subst = loop i {
+    initial .s: [int] = [];
+    while i < m.values.len;
+    s' = s.push(K[#invalid]);
+  }.s;
+  st = loop r {
+    initial .cm = m;
+    initial .sub = init_subst;
+    initial .any_sub = false;
+    initial .rep = gamma_tuple_split_report_empty();
+    initial .unit_cid = K[#invalid];
+    while r < preorder.len;
+    rid = get_int(preorder, preorder.len - K[#one] - r, K[#invalid]);
+    if !get_bool(in_crypto, rid, false) {
+      reg = cm.regions[rid] else #outOfBounds -> empty_reg();
+      inner = loop i {
+        initial .im = cm;
+        initial .isub = sub;
+        initial .iany = any_sub;
+        initial .irep = rep;
+        initial .ucid = unit_cid;
+        while i < reg.nodes.len;
+        nid = get_int(reg.nodes, i, K[#invalid]);
+        (im', isub', iany', irep', ucid') = match analyze_gamma_tuple(im, rid, nid, in_crypto, uses, isub) {
+          #none -> (im, isub, iany, irep, ucid),
+          #some(plan) -> {
+            (m_c, cid) = if ucid >= K[#zero] { (im, ucid) } else {
+              (im with { consts = im.consts.push(#unit) }, im.consts.len)
+            };
+            (m_after, sub_after, rep_after) = apply_gamma_split(m_c, plan, cid, isub, irep);
+            (m_after, sub_after, true, rep_after, cid)
+          },
+        };
+      };
+      cm' = inner.im;
+      sub' = inner.isub;
+      any_sub' = inner.iany;
+      rep' = inner.irep;
+      unit_cid' = inner.ucid;
+    };
+  };
+  final_m = if st.any_sub { apply_subst_all(st.cm, preorder, st.sub) } else { st.cm };
+  (final_m, st.rep)
+}
+
+/// Validates [m], splits eligible tuple-returning `Gamma` trees in bottom-up postorder, and re-validates.
+split_gamma_tuples(m: ZirModule) -> (ZirModule, GammaTupleSplitReport) | #err(ZirError) {
+  match validate_module(m) {
+    #err(e) -> #err(e),
+    _ -> {
+      (m1, rep) = split_gamma_tuples_validated(m);
+      if rep.gammas_split > K[#zero] {
+        match validate_module(m1) { #err(e) -> #err(e), _ -> (m1, rep) }
+      } else { (m1, rep) }
+    },
+  }
+}
