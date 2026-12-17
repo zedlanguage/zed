@@ -236,6 +236,7 @@ local is_total_coll_prim(op: PrimOp) -> bool = match op {
   #strSlice -> true,
   #strCodepoints -> true,
   #strSplit -> true,
+  #strJoin -> true,
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,

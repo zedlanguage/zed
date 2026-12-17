@@ -217,6 +217,30 @@ pub(crate) unsafe extern "C" fn zed_jit_str_split_owned(
     }
 }
 
+/// Joins a borrowed `PVec` of `Utf8String` ropes with borrowed separator `sep` in `O(N)`.
+#[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for StrJoin")]
+pub(crate) unsafe extern "C" fn zed_jit_str_join_owned(
+    ctx: *mut RtContext,
+    atoms: *const AtomTable,
+    at: u64,
+    ap: u64,
+    dt: u64,
+    dp: u64,
+) -> Word {
+    // SAFETY: Caller passes valid `ctx`, `atoms`, and live `arr`/`sep`.
+    unsafe {
+        let arr = Word::from_raw_parts(at, ap);
+        let sep = Word::from_raw_parts(dt, dp);
+        let (Some(c), tbl) = (ctx_mut(ctx), atoms_ref(atoms)) else {
+            return Word::atom(builtin_atom::TYPE_MISMATCH);
+        };
+        if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[arr, sep]) {
+            return merged;
+        }
+        or_rt_err(tbl, c.heap.rope_join(arr, sep))
+    }
+}
+
 /// Returns Unicode lowercase rope for borrowed `s`.
 #[expect(unsafe_code, reason = "C-ABI JIT/AOT shim for StrLower")]
 pub(crate) unsafe extern "C" fn zed_jit_str_lower_owned(
@@ -310,6 +334,7 @@ mod tests {
             assert_eq!(zed_jit_cast_to_str_owned(null, at_p, ut, up, 0), tm);
             assert_eq!(zed_jit_str_codepoints_owned(null, at_p, ut, up), tm);
             assert_eq!(zed_jit_str_split_owned(null, at_p, ut, up, ut, up), tm);
+            assert_eq!(zed_jit_str_join_owned(null, at_p, ut, up, ut, up), tm);
             assert_eq!(zed_jit_str_lower_owned(null, at_p, ut, up), tm);
             assert_eq!(zed_jit_str_upper_owned(null, at_p, ut, up), tm);
             assert_eq!(zed_jit_str_trim_owned(null, at_p, ut, up), tm);
@@ -429,39 +454,34 @@ mod tests {
                         sep.payload_bits(),
                     );
                     assert!(ctx.heap.pvec_to_vec(sp).is_ok_and(|v| v.len() == 2));
+                    let jn = zed_jit_str_join_owned(
+                        ctx_p,
+                        at_p,
+                        sp.tag(),
+                        sp.payload_bits(),
+                        sep.tag(),
+                        sep.payload_bits(),
+                    );
+                    assert_eq!(ctx.heap.rope_to_string(jn), Ok("Ab,Cd".to_owned()));
+                    let _ = ctx.heap.dec_rc(jn);
                     let _ = ctx.heap.dec_rc(sp);
                     let _ = ctx.heap.dec_rc(sep);
                 }
                 let _ = ctx.heap.dec_rc(tr);
                 let _ = ctx.heap.dec_rc(rope);
             }
-            assert_eq!(
-                zed_jit_str_codepoints_owned(ctx_p, at_p, err_a.tag(), err_a.payload_bits()),
-                err_a
+            let (ut, up, et, ep) = (
+                unit.tag(),
+                unit.payload_bits(),
+                err_a.tag(),
+                err_a.payload_bits(),
             );
-            assert_eq!(
-                zed_jit_str_split_owned(
-                    ctx_p,
-                    at_p,
-                    err_a.tag(),
-                    err_a.payload_bits(),
-                    unit.tag(),
-                    unit.payload_bits()
-                ),
-                err_a
-            );
-            assert_eq!(
-                zed_jit_str_lower_owned(ctx_p, at_p, err_a.tag(), err_a.payload_bits()),
-                err_a
-            );
-            assert_eq!(
-                zed_jit_str_upper_owned(ctx_p, at_p, err_a.tag(), err_a.payload_bits()),
-                err_a
-            );
-            assert_eq!(
-                zed_jit_str_trim_owned(ctx_p, at_p, err_a.tag(), err_a.payload_bits()),
-                err_a
-            );
+            assert_eq!(zed_jit_str_codepoints_owned(ctx_p, at_p, et, ep), err_a);
+            assert_eq!(zed_jit_str_split_owned(ctx_p, at_p, et, ep, ut, up), err_a);
+            assert_eq!(zed_jit_str_join_owned(ctx_p, at_p, et, ep, ut, up), err_a);
+            assert_eq!(zed_jit_str_lower_owned(ctx_p, at_p, et, ep), err_a);
+            assert_eq!(zed_jit_str_upper_owned(ctx_p, at_p, et, ep), err_a);
+            assert_eq!(zed_jit_str_trim_owned(ctx_p, at_p, et, ep), err_a);
         }
         assert_eq!(ctx.heap.live_objects(), 0);
     }

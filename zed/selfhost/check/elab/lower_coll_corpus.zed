@@ -381,7 +381,7 @@ emit_corpus_coll_prim(ctx: ZirLowerer, op: CorpusCollOp, args: [ValueId], fact: 
     #collSum(is_f) -> emit_zir_sum(ctx, a0, is_f, fact, span),
     #collFirst -> emit_zir_first_or_last(ctx, a0, true, fact, span),
     #collLast -> emit_zir_first_or_last(ctx, a0, false, fact, span),
-    #strJoin -> zir_emit_prim(ctx, ctx.cur_region, #arrayConcat, [a0, a1], fact, span),
+    #strJoin -> zir_emit_prim(ctx, ctx.cur_region, #strJoin, [a0, a1], fact, span),
     #collFoldl -> emit_zir_foldl(ctx, a0, a1, a2, fact, span),
     #collFlatMap -> emit_zir_flat_map(ctx, a0, a1, fact, span),
     #collDomain(is_m, is_s) -> emit_zir_domain(ctx, a0, is_m, is_s, fact, span),

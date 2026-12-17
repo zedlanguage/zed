@@ -34,6 +34,14 @@ impl RtHeap {
         self.rope_split_inner(word, sep)
     }
 
+    /// Joins a `PVec` of `Utf8String` ropes with separator `sep` in a single `O(N)` pass.
+    ///
+    /// # Safety
+    /// `arr` and `sep` must be scalars or live objects allocated by `self`.
+    pub unsafe fn rope_join(&mut self, arr: Word, sep: Word) -> Result<Word, RtError> {
+        self.rope_join_inner(arr, sep)
+    }
+
     /// Returns the Unicode lowercase mapping of UTF-8 rope `word`.
     ///
     /// # Safety
@@ -194,6 +202,22 @@ pub unsafe extern "C" fn zed_rt_str_split_sep(ctx: *mut RtContext, word: Word, s
     }
 }
 
+/// Joins a `PVec` of `Utf8String` ropes `arr` with separator `sep` in a single `O(N)` pass.
+///
+/// # Safety
+/// `ctx` must be null or exclusively borrowed; `arr` and `sep` must live in `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zed_rt_str_join(ctx: *mut RtContext, arr: Word, sep: Word) -> Word {
+    // SAFETY: Forwarded to `ctx_mut` with caller's exclusive context precondition.
+    let Some(c) = (unsafe { ctx_mut(ctx) }) else {
+        return Word::atom(builtin_atom::TYPE_MISMATCH);
+    };
+    match c.heap.rope_join_inner(arr, sep) {
+        Ok(w) => w,
+        Err(ref err) => error_atom(err),
+    }
+}
+
 /// Returns the Unicode lowercase mapping of UTF-8 rope `word`.
 ///
 /// # Safety
@@ -335,12 +359,14 @@ mod tests {
         unsafe {
             assert_eq!(zed_rt_str_codepoints(null, unit), tm);
             assert_eq!(zed_rt_str_split_sep(null, unit, unit), tm);
+            assert_eq!(zed_rt_str_join(null, unit, unit), tm);
             assert_eq!(zed_rt_str_lower(null, unit), tm);
             assert_eq!(zed_rt_str_upper(null, unit), tm);
             assert_eq!(zed_rt_str_trim(null, unit), tm);
 
             assert_eq!(zed_rt_str_codepoints(ctx_p, unit), tm);
             assert_eq!(zed_rt_str_split_sep(ctx_p, unit, unit), tm);
+            assert_eq!(zed_rt_str_join(ctx_p, unit, unit), tm);
             assert_eq!(zed_rt_str_lower(ctx_p, unit), tm);
             assert_eq!(zed_rt_str_upper(ctx_p, unit), tm);
             assert_eq!(zed_rt_str_trim(ctx_p, unit), tm);
@@ -365,6 +391,13 @@ mod tests {
                 assert_eq!(ctx.heap.rope_to_string(tr), Ok("Ab,Cd".to_owned()));
                 let sp = zed_rt_str_split_sep(ctx_p, tr, sep);
                 assert!(ctx.heap.pvec_to_vec(sp).is_ok_and(|v| v.len() == 2));
+                let jn = zed_rt_str_join(ctx_p, sp, sep);
+                assert_eq!(ctx.heap.rope_to_string(jn), Ok("Ab,Cd".to_owned()));
+                let _ = ctx.heap.dec_rc(jn);
+                assert!(ctx.heap.rope_join(sp, sep).is_ok_and(|w| {
+                    let _ = ctx.heap.dec_rc(w);
+                    true
+                }));
                 let _ = ctx.heap.dec_rc(sp);
                 let _ = ctx.heap.dec_rc(tr);
 

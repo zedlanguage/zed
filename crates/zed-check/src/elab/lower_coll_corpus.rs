@@ -313,7 +313,6 @@ fn emit_zir_str_join(
     span: Span,
 ) -> ValueId {
     let reg = ctx.cur_region;
-    let str_f = EdgeFact::typed(ZirType::Str);
     guard_non_atom(ctx, reg, coll, fact, span, |c, br0| {
         guard_non_atom(c, br0, sep, fact, span, |c1, br| {
             let arr = c1.emit_prim(
@@ -323,26 +322,7 @@ fn emit_zir_str_join(
                 EdgeFact::typed(ZirType::Array(Box::new(ZirType::Str))),
                 span,
             );
-            let zero = emit_int(c1, br, 0, span);
-            let len = c1.emit_prim(br, PrimOp::ArrayLen, &[arr], int_f(), span);
-            let has_any = c1.emit_prim(br, PrimOp::Lt, &[zero, len], bool_f(), span);
-            let (br_empty, _) = c1.create_region(RegionKind::GammaBranch, &[]);
-            let emp = c1.emit_const(br_empty, ConstVal::Str(String::new()), str_f.clone(), span);
-            c1.set_region_results(br_empty, &[emp]);
-
-            let (br_non, _) = c1.create_region(RegionKind::GammaBranch, &[]);
-            let first = c1.emit_prim(br_non, PrimOp::ArrayGet, &[arr, zero], fact.clone(), span);
-            let one = emit_int(c1, br_non, 1, span);
-            let rem = c1.emit_prim(br_non, PrimOp::Sub, &[len, one], int_f(), span);
-            let acc_out = emit_counted_theta(c1, br_non, rem, first, fact, span, |c2, th, i, a| {
-                let one_t = emit_int(c2, th, 1, span);
-                let pos = c2.emit_prim(th, PrimOp::Add, &[i, one_t], int_f(), span);
-                let el = c2.emit_prim(th, PrimOp::ArrayGet, &[arr, pos], fact.clone(), span);
-                let with_sep = c2.emit_prim(th, PrimOp::Add, &[a, sep], fact.clone(), span);
-                c2.emit_prim(th, PrimOp::Add, &[with_sep, el], fact.clone(), span)
-            });
-            c1.set_region_results(br_non, &[acc_out]);
-            c1.emit_gamma(br, has_any, &[], &[br_empty, br_non], fact, span)
+            c1.emit_prim(br, PrimOp::StrJoin, &[arr, sep], fact.clone(), span)
         })
     })
 }

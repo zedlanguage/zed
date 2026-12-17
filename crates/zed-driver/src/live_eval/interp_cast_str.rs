@@ -41,6 +41,7 @@ const fn map_str_ext_prim(op: PrimOp) -> Option<Prim> {
     match op {
         PrimOp::StrCodepoints => Some(Prim::StrCodepoints),
         PrimOp::StrSplit => Some(Prim::StrSplit),
+        PrimOp::StrJoin => Some(Prim::StrJoin),
         PrimOp::StrLower => Some(Prim::StrLower),
         PrimOp::StrUpper => Some(Prim::StrUpper),
         PrimOp::StrTrim => Some(Prim::StrTrim),
@@ -91,6 +92,17 @@ fn estimate_str_ext_bytes(op: PrimOp, args: &[Value]) -> usize {
             } else {
                 s.len().saturating_add(32)
             }
+        }
+        (PrimOp::StrJoin, [Value::Tuple(xs), Value::Str(sep)]) => {
+            let elem_bytes: usize = xs
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s.len()),
+                    _ => None,
+                })
+                .fold(0usize, usize::saturating_add);
+            let sep_bytes = xs.len().saturating_sub(1).saturating_mul(sep.len());
+            elem_bytes.saturating_add(sep_bytes)
         }
         (
             PrimOp::StrLower
@@ -269,6 +281,33 @@ mod tests {
         );
         assert!(matches!(
             try_eval_cast_or_str_ext(PrimOp::StrCodepoints, std::slice::from_ref(&s), atoms, 1),
+            Some(Err(LiveEvalError::EvalLimitExceeded { .. }))
+        ));
+        assert_eq!(
+            try_eval_cast_or_str_ext(
+                PrimOp::StrJoin,
+                &[
+                    Value::Tuple(vec![Value::Str("a".to_owned()), Value::Str("b".to_owned())]),
+                    Value::Str("-".to_owned()),
+                ],
+                atoms,
+                1024
+            ),
+            Some(Ok(Value::Str("a-b".to_owned())))
+        );
+        assert!(matches!(
+            try_eval_cast_or_str_ext(
+                PrimOp::StrJoin,
+                &[
+                    Value::Tuple(vec![
+                        Value::Str("abcd".to_owned()),
+                        Value::Str("efgh".to_owned())
+                    ]),
+                    Value::Str("-".to_owned()),
+                ],
+                atoms,
+                2
+            ),
             Some(Err(LiveEvalError::EvalLimitExceeded { .. }))
         ));
         assert!(matches!(

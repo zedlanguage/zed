@@ -462,6 +462,7 @@ const fn map_simple_prim(op: PrimOp) -> Option<Prim> {
         PrimOp::StrFromBytes => Prim::StrFromBytes,
         PrimOp::StrCodepoints => Prim::StrCodepoints,
         PrimOp::StrSplit => Prim::StrSplit,
+        PrimOp::StrJoin => Prim::StrJoin,
         PrimOp::StrLower => Prim::StrLower,
         PrimOp::StrUpper => Prim::StrUpper,
         PrimOp::StrTrim => Prim::StrTrim,

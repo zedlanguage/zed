@@ -50,6 +50,8 @@ pub struct StrRtSymbols {
     pub codepoints: ClifFuncId,
     /// `zed_jit_str_split_owned(ctx, atoms, s, sep) -> Word`
     pub split: ClifFuncId,
+    /// `zed_jit_str_join_owned(ctx, atoms, arr, sep) -> Word`
+    pub join: ClifFuncId,
     /// `zed_jit_str_lower_owned(ctx, atoms, s) -> Word`
     pub lower: ClifFuncId,
     /// `zed_jit_str_upper_owned(ctx, atoms, s) -> Word`
@@ -92,6 +94,7 @@ const STR_DECL_SPECS: &[(&str, &[Type], &[Type])] = &[
     ("zed_jit_cast_to_str_owned", W1_B, WORD),
     ("zed_jit_str_codepoints_owned", W1, WORD),
     ("zed_jit_str_split_owned", W2, WORD),
+    ("zed_jit_str_join_owned", W2, WORD),
     ("zed_jit_str_lower_owned", W1, WORD),
     ("zed_jit_str_upper_owned", W1, WORD),
     ("zed_jit_str_trim_owned", W1, WORD),
@@ -163,6 +166,10 @@ pub(crate) fn register_str_rt_symbols(builder: &mut JITBuilder) {
             rt_cast_str::zed_jit_str_split_owned as *const u8,
         ),
         (
+            "zed_jit_str_join_owned",
+            rt_cast_str::zed_jit_str_join_owned as *const u8,
+        ),
+        (
             "zed_jit_str_lower_owned",
             rt_cast_str::zed_jit_str_lower_owned as *const u8,
         ),
@@ -225,14 +232,15 @@ pub(crate) fn declare_str_rt_symbols<M: Module>(
         cast_to_str: ids[12],
         codepoints: ids[13],
         split: ids[14],
-        lower: ids[15],
-        upper: ids[16],
-        trim: ids[17],
-        nfc: ids[18],
-        nfd: ids[19],
-        nfkc: ids[20],
-        nfkd: ids[21],
-        type_test: ids[22],
+        join: ids[15],
+        lower: ids[16],
+        upper: ids[17],
+        trim: ids[18],
+        nfc: ids[19],
+        nfd: ids[20],
+        nfkc: ids[21],
+        nfkd: ids[22],
+        type_test: ids[23],
     })
 }
 
@@ -267,6 +275,7 @@ pub(crate) fn try_emit_str_prim<M: Module>(
         PrimOp::CastF32ToStr => emit_cast_to_str(fl, s.cast_to_str, inputs, true, out_repr),
         PrimOp::StrCodepoints => emit_w1(fl, s.codepoints, inputs, out_repr),
         PrimOp::StrSplit => emit_w2(fl, s.split, inputs, out_repr),
+        PrimOp::StrJoin => emit_w2(fl, s.join, inputs, out_repr),
         PrimOp::StrLower => emit_w1(fl, s.lower, inputs, out_repr),
         PrimOp::StrUpper => emit_w1(fl, s.upper, inputs, out_repr),
         PrimOp::StrTrim => emit_w1(fl, s.trim, inputs, out_repr),

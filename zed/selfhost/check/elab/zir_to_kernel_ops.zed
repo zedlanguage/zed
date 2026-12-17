@@ -428,6 +428,7 @@ local map_simple_prim(op: PrimOp) -> #none | #some(Prim) = match op {
   #strFromBytes -> #some(#strFromBytes),
   #strCodepoints -> #some(#strCodepoints),
   #strSplit -> #some(#strSplit),
+  #strJoin -> #some(#strJoin),
   #strLower -> #some(#strLower),
   #strUpper -> #some(#strUpper),
   #strTrim -> #some(#strTrim),

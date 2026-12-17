@@ -262,6 +262,54 @@
   local.get $res
   local.get $s local.get $start i64.extend_i32_u local.get $n i64.extend_i32_u i32.const 1 call $slice
   call $array_push)
+(func $str_join (param $arr i64) (param $sep i64) (result i64)
+  (local $n i32) (local $ad i32) (local $sd i32) (local $sn i32)
+  (local $tot i32) (local $i i32) (local $el i64) (local $elen i32)
+  (local $res i64) (local $dst i32) (local $pos i32) (local $ed i32) (local $j i32)
+  local.get $arr call $len local.set $n
+  local.get $arr call $data local.set $ad
+  local.get $sep call $data local.set $sd
+  local.get $sep call $len local.set $sn
+  local.get $n i32.eqz if
+    i32.const 0 i32.const 1 i64.const 1 call $seq return
+  end
+  block $p1d loop $p1
+    local.get $i local.get $n i32.ge_u br_if $p1d
+    local.get $ad local.get $i i32.const 3 i32.shl i32.add i64.load call $len
+    local.get $tot i32.add local.set $tot
+    local.get $i i32.const 1 i32.add local.get $n i32.lt_u if
+      local.get $tot local.get $sn i32.add local.set $tot
+    end
+    local.get $i i32.const 1 i32.add local.set $i br $p1
+  end end
+  local.get $tot i32.const 1 i64.const 1 call $seq local.tee $res call $data local.set $dst
+  i32.const 0 local.set $i
+  block $p2d loop $p2
+    local.get $i local.get $n i32.ge_u br_if $p2d
+    local.get $ad local.get $i i32.const 3 i32.shl i32.add i64.load local.tee $el
+    call $data local.set $ed
+    local.get $el call $len local.set $elen
+    i32.const 0 local.set $j
+    block $c1d loop $c1
+      local.get $j local.get $elen i32.ge_u br_if $c1d
+      local.get $dst local.get $pos i32.add
+      local.get $ed local.get $j i32.add i32.load8_u i32.store8
+      local.get $pos i32.const 1 i32.add local.set $pos
+      local.get $j i32.const 1 i32.add local.set $j br $c1
+    end end
+    local.get $i i32.const 1 i32.add local.get $n i32.lt_u if
+      i32.const 0 local.set $j
+      block $c2d loop $c2
+        local.get $j local.get $sn i32.ge_u br_if $c2d
+        local.get $dst local.get $pos i32.add
+        local.get $sd local.get $j i32.add i32.load8_u i32.store8
+        local.get $pos i32.const 1 i32.add local.set $pos
+        local.get $j i32.const 1 i32.add local.set $j br $c2
+      end end
+    end
+    local.get $i i32.const 1 i32.add local.set $i br $p2
+  end end
+  local.get $res)
 (func $range_make (param $lo i64) (param $hi i64) (param $fl i64) (result i64)
   (local $r i64)
   i32.const 3 i32.const 8 i64.const 4 call $seq local.tee $r call $data local.get $lo call $int i64.store

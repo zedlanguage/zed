@@ -259,6 +259,7 @@ fn prim_pure_total_with_table(
         | P::StrSlice
         | P::StrCodepoints
         | P::StrSplit
+        | P::StrJoin
         | P::StrLower
         | P::StrUpper
         | P::StrTrim

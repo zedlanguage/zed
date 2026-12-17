@@ -78,6 +78,7 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #castFloatFormat -> PrimSimpleMeta(tag: 123, name: "cast-float-format"),
     #strCodepoints -> PrimSimpleMeta(tag: 104, name: "str-codepoints"),
     #strSplit -> PrimSimpleMeta(tag: 105, name: "str-split"),
+    #strJoin -> PrimSimpleMeta(tag: 129, name: "str-join"),
     #strLower -> PrimSimpleMeta(tag: 106, name: "str-lower"),
     #strUpper -> PrimSimpleMeta(tag: 107, name: "str-upper"),
     #strTrim -> PrimSimpleMeta(tag: 108, name: "str-trim"),
@@ -172,6 +173,7 @@ local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   125 -> #strNfd,
   126 -> #strNfkc,
   127 -> #strNfkd,
+  129 -> #strJoin,
   109 -> #codecApply,
   110 -> #parFold,
   111 -> #dbspApply,
@@ -278,7 +280,7 @@ local ext_name_table() -> [Utf8String] {
 /// ## Returns
 /// Decoded [PrimOp], or `#none`.
 prim_from_ext_tag(tag: int) -> PrimOp | #none {
-  if tag < 50 || tag > 123 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
+  if tag < 50 || tag > 129 { #none } else if tag <= 89 { prim_from_ext_tag_lo(tag) } else {
     prim_from_ext_tag_hi(tag)
   }
 }
@@ -291,7 +293,7 @@ prim_from_ext_tag(tag: int) -> PrimOp | #none {
 /// ## Returns
 /// Matching [PrimOp], or `#none`.
 prim_from_ext_text(name: Utf8String) -> PrimOp | #none {
-  if name == "" { #none } else {
+  if name == "" { #none } else if name == "str-join" { #strJoin } else {
     names = ext_name_table();
     idx = loop i {
       initial .found = -1;

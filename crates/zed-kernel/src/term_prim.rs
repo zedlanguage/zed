@@ -143,6 +143,8 @@ pub enum Prim {
     StrCodepoints,
     /// String split `s.split(sep) -> [Utf8String]`.
     StrSplit,
+    /// Single-pass string join `(arr: [Utf8String], sep: Utf8String) -> Utf8String`.
+    StrJoin,
     /// Unicode lowercase mapping `s.lower() -> Utf8String`.
     StrLower,
     /// Unicode uppercase mapping `s.upper() -> Utf8String`.
@@ -408,6 +410,7 @@ impl Prim {
                 | Self::CastF32ToStr
                 | Self::StrCodepoints
                 | Self::StrSplit
+                | Self::StrJoin
                 | Self::StrLower
                 | Self::StrUpper
                 | Self::StrTrim

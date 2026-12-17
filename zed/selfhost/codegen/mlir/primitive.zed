@@ -154,6 +154,7 @@ mlir_scalar_host_name(p: PrimOp) -> #none | #some(Utf8String) = match p {
   #strFromBytes -> #some("str_from_bytes"),
   #strCodepoints -> #some("str_codepoints"),
   #strSplit -> #some("str_split"),
+  #strJoin -> #some("str_join"),
   #strLower -> #some("str_lower"),
   #strUpper -> #some("str_upper"),
   #strTrim -> #some("str_trim"),

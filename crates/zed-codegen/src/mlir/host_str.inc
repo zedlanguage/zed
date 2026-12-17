@@ -294,6 +294,42 @@ FN W z_str_split(W s, W sep) {
         heap[int(out.y + 1 + I(i))] = parts[i];
     return out;
 }
+FN W z_str_join(W arr, W sep) {
+    if (arr.x == 4)
+        return arr;
+    if (sep.x == 4)
+        return sep;
+    const uint8_t *q = nullptr;
+    size_t m = 0;
+    if (arr.x != 6 || sep.x != 9 || !slice_view(sep, &q, &m))
+        return word(4, TYPE_MISMATCH);
+    int64_t n = arr.y >= 0 && size_t(arr.y) < heap.size() ? heap[size_t(arr.y)].y : 0;
+    if (n <= 0)
+        return slice_alloc(9, nullptr, 0);
+    size_t total = 0;
+    for (int64_t i = 0; i < n; i++) {
+        W el = heap[size_t(arr.y + 1 + i)];
+        const uint8_t *p = nullptr;
+        size_t len = 0;
+        if (el.x != 9 || !slice_view(el, &p, &len))
+            return word(4, TYPE_MISMATCH);
+        total += len;
+        if (i + 1 < n)
+            total += m;
+    }
+    std::string out;
+    out.reserve(total);
+    for (int64_t i = 0; i < n; i++) {
+        W el = heap[size_t(arr.y + 1 + i)];
+        const uint8_t *p = nullptr;
+        size_t len = 0;
+        if (slice_view(el, &p, &len) && len > 0)
+            out.append(reinterpret_cast<const char *>(p), len);
+        if (i + 1 < n && m > 0)
+            out.append(reinterpret_cast<const char *>(q), m);
+    }
+    return slice_alloc(9, reinterpret_cast<const uint8_t *>(out.data()), out.size());
+}
 FN W z_str_lower(W s) {
     if (s.x == 4)
         return s;

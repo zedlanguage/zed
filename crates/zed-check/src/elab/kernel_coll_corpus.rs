@@ -272,43 +272,10 @@ fn emit_kfirst_or_last(
 fn emit_kstr_join(ctx: &mut KernelLowerer<'_>, coll: TermId, sep: TermId, span: Span) -> TermId {
     kguard_non_atom(ctx, coll, span, |c, c_s| {
         kguard_non_atom(c, sep, span, |c1, sep_s| {
-            let (arr_s, len_s) = (c1.fresh_sym(), c1.fresh_sym());
             let cv = kvar(c1, c_s, span);
             let arr = kprim(c1, Prim::SeqOrderedValues, vec![cv], span);
-            let av1 = kvar(c1, arr_s, span);
-            let len = kprim(c1, Prim::ArrayLen, vec![av1], span);
-            let zero = klit_int(c1, 0, span);
-            let lv1 = kvar(c1, len_s, span);
-            let has_any = kprim(c1, Prim::Lt, vec![zero, lv1], span);
-
-            let av2 = kvar(c1, arr_s, span);
-            let z2 = klit_int(c1, 0, span);
-            let first = kprim(c1, Prim::TupleGet, vec![av2, z2], span);
-            let lv2 = kvar(c1, len_s, span);
-            let one = klit_int(c1, 1, span);
-            let rem = kprim(c1, Prim::Sub, vec![lv2, one], span);
-            let joined = emit_kcounted_gen(c1, rem, first, span, |c2, idx, acc| {
-                let one_i = klit_int(c2, 1, span);
-                let pos = kprim(c2, Prim::Add, vec![idx, one_i], span);
-                let av3 = kvar(c2, arr_s, span);
-                let elem = kprim(c2, Prim::TupleGet, vec![av3, pos], span);
-                let sv = kvar(c2, sep_s, span);
-                let with_sep = kprim(c2, Prim::Concat, vec![acc, sv], span);
-                kprim(c2, Prim::Concat, vec![with_sep, elem], span)
-            });
-            let emp = c1
-                .arena
-                .alloc_spanned(Term::Lit(Value::Str(String::new())), span);
-            let br = c1.arena.alloc_spanned(
-                Term::If {
-                    cond: has_any,
-                    then_br: joined,
-                    else_br: emp,
-                },
-                span,
-            );
-            let inner = klet(c1, len_s, len, br, span);
-            klet(c1, arr_s, arr, inner, span)
+            let sv = kvar(c1, sep_s, span);
+            kprim(c1, Prim::StrJoin, vec![arr, sv], span)
         })
     })
 }

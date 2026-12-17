@@ -199,6 +199,10 @@ impl Function<'_> {
                 self.gets(a);
                 self.ins("call $str_split");
             }
+            P::StrJoin => {
+                self.gets(a);
+                self.ins("call $str_join");
+            }
             P::StrLower => {
                 self.get(a[0]);
                 self.ins("call $str_lower");

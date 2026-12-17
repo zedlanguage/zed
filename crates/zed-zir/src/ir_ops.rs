@@ -233,6 +233,8 @@ pub enum PrimOp {
     StrCodepoints,
     /// String split `s.split(sep) -> [Utf8String]`.
     StrSplit,
+    /// Single-pass string join `[Utf8String].concat(sep) -> Utf8String`.
+    StrJoin,
     /// Unicode lowercase mapping `s.lower() -> Utf8String`.
     StrLower,
     /// Unicode uppercase mapping `s.upper() -> Utf8String`.

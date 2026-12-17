@@ -295,7 +295,7 @@ emit_corpus_kcoll_prim(ctx: KernelLowerer, op: CorpusCollOp, args: [TermId], spa
       (c7, nt) = katom(c6, "none", span);
       kif(c7, eq_t, nt, get_t, span)
     },
-    #strJoin -> kprim(ctx, #arrayConcat, [a0, a1], span),
+    #strJoin -> kprim(ctx, #strJoin, [a0, a1], span),
     #collFoldl -> {
       (ar1, t) = term_alloc_spanned(ctx.arena, #fold(a0, #func(a2, false), a1, 0, #default), span);
       (ctx with { arena = ar1 }, t)

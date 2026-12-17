@@ -193,6 +193,7 @@ eval_coll_prim(
   #castFloatFormat -> coll_from_val_res(store, eval_prim_cast(store.vals, prim, args, atoms)),
   #strCodepoints -> eval_str_ext_prim_store(store, prim, args, atoms),
   #strSplit -> eval_str_ext_prim_store(store, prim, args, atoms),
+  #strJoin -> eval_str_ext_prim_store(store, prim, args, atoms),
   #strLower -> eval_str_ext_prim_store(store, prim, args, atoms),
   #strUpper -> eval_str_ext_prim_store(store, prim, args, atoms),
   #strTrim -> eval_str_ext_prim_store(store, prim, args, atoms),

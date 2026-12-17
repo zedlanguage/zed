@@ -65,6 +65,7 @@ type PrimOpHi = #mapValues
   | #castFloatFormat
   | #strCodepoints
   | #strSplit
+  | #strJoin
   | #strLower
   | #strUpper
   | #strTrim
@@ -223,6 +224,7 @@ local prim_op_key_hi(op: PrimOpHi) -> (int, int) = match op {
   #strNfd -> (125, 0),
   #strNfkc -> (126, 0),
   #strNfkd -> (127, 0),
+  #strJoin -> (129, 0),
 };
 
 /// Tests exact equality of two `PrimOp` values across all 122 live variants.

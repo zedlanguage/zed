@@ -86,6 +86,7 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::StrNfkc => Some((126, "str-nfkc")),
         PrimOp::StrNfkd => Some((127, "str-nfkd")),
         PrimOp::CollPartWin => Some((128, "coll-part-win")),
+        PrimOp::StrJoin => Some((129, "str-join")),
         _ => None,
     }
 }
@@ -170,6 +171,7 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         126 => Some(PrimOp::StrNfkc),
         127 => Some(PrimOp::StrNfkd),
         128 => Some(PrimOp::CollPartWin),
+        129 => Some(PrimOp::StrJoin),
         _ => None,
     }
 }
@@ -254,6 +256,7 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "str-nfkc" => Some(PrimOp::StrNfkc),
         "str-nfkd" => Some(PrimOp::StrNfkd),
         "coll-part-win" => Some(PrimOp::CollPartWin),
+        "str-join" => Some(PrimOp::StrJoin),
         _ => None,
     }
 }
@@ -264,7 +267,7 @@ mod tests {
 
     #[test]
     fn ext_simple_prims_round_trip_tags_and_names() {
-        for tag in (50u8..=89).chain(91u8..=128) {
+        for tag in (50u8..=89).chain(91u8..=129) {
             let op = prim_from_ext_tag(tag);
             assert!(op.is_some());
             if let Some(op) = op {
@@ -278,7 +281,7 @@ mod tests {
         }
         assert_eq!(prim_from_ext_tag(49), None);
         assert_eq!(prim_from_ext_tag(90), None);
-        assert_eq!(prim_from_ext_tag(129), None);
+        assert_eq!(prim_from_ext_tag(130), None);
         assert_eq!(prim_from_ext_tag(u8::MAX), None);
         assert_eq!(prim_from_ext_text("no-such-prim"), None);
         assert_eq!(prim_ext_simple_meta(PrimOp::Add), None);

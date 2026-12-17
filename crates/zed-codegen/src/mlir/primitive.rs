@@ -48,6 +48,7 @@ fn scalar_host(p: P) -> Option<&'static str> {
         P::StrFromBytes => "str_from_bytes",
         P::StrCodepoints => "str_codepoints",
         P::StrSplit => "str_split",
+        P::StrJoin => "str_join",
         P::StrLower => "str_lower",
         P::StrUpper => "str_upper",
         P::StrTrim => "str_trim",

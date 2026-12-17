@@ -46,6 +46,7 @@ pub(crate) fn eval_str_ext_prim(
     match prim {
         Prim::StrCodepoints => eval_str_codepoints(families, args),
         Prim::StrSplit => eval_str_split(families, args, atoms),
+        Prim::StrJoin => eval_str_join(families, args, atoms),
         Prim::StrLower => eval_str_unary_map(args, Prim::StrLower, str::to_lowercase),
         Prim::StrUpper => eval_str_unary_map(args, Prim::StrUpper, str::to_uppercase),
         Prim::StrTrim => eval_str_unary_map(args, Prim::StrTrim, |s| s.trim().to_owned()),
@@ -111,6 +112,65 @@ fn eval_str_split(
     };
     let root = families.pvecs.build_from_vec(elems);
     Ok(Value::Lazy(families.alloc_pvec(root)))
+}
+
+fn eval_str_join(
+    families: &FamilyArena,
+    args: Vec<Value>,
+    atoms: BuiltinAtoms,
+) -> Result<Value, KernelError> {
+    let prim = Prim::StrJoin;
+    let [arr_val, sep_val] = take_n::<2>(args, prim)?;
+    let is_arr = matches!(arr_val, Value::Tuple(_))
+        || matches!(arr_val, Value::Lazy(fid) if families.pvec_root(fid).is_some());
+    if arr_val.is_atom() || sep_val.is_atom() {
+        return propagate_args(
+            prim,
+            &[
+                (&arr_val, is_arr),
+                (&sep_val, matches!(sep_val, Value::Str(_))),
+            ],
+            atoms,
+        );
+    }
+    let Value::Str(ref sep) = sep_val else {
+        return Err(KernelError::TypeMismatch { prim });
+    };
+    let owned_items: Vec<Value>;
+    let items: &[Value] = match &arr_val {
+        Value::Tuple(xs) => xs.as_slice(),
+        Value::Lazy(fid) => {
+            let root = families
+                .pvec_root(*fid)
+                .ok_or(KernelError::TypeMismatch { prim })?;
+            owned_items = families.pvecs.to_vec(root);
+            &owned_items
+        }
+        _ => return Err(KernelError::TypeMismatch { prim }),
+    };
+    if items.is_empty() {
+        return Ok(Value::Str(String::new()));
+    }
+    let mut total: usize = 0;
+    for (idx, item) in items.iter().enumerate() {
+        let Value::Str(s) = item else {
+            return Err(KernelError::TypeMismatch { prim });
+        };
+        total = total.saturating_add(s.len());
+        if idx + 1 < items.len() {
+            total = total.saturating_add(sep.len());
+        }
+    }
+    let mut out = String::with_capacity(total);
+    for (idx, item) in items.iter().enumerate() {
+        if let Value::Str(s) = item {
+            out.push_str(s);
+        }
+        if idx + 1 < items.len() {
+            out.push_str(sep);
+        }
+    }
+    Ok(Value::Str(out))
 }
 
 fn eval_str_unary_map(
@@ -247,6 +307,47 @@ mod tests {
         }
         assert!(eval_prim_str_ext(Prim::StrSplit, &[s], atoms).is_err());
         assert!(eval_prim_str_ext(Prim::StrSplit, &[Value::Unit, Value::Unit], atoms).is_err());
+        let arr_empty = Value::Tuple(vec![]);
+        let arr_ab = Value::Tuple(vec![
+            Value::Str("a".to_owned()),
+            Value::Str("é🚀".to_owned()),
+        ]);
+        let arr_bad = Value::Tuple(vec![Value::Str("a".to_owned()), Value::Bool(true)]);
+        let sep_c = Value::Str(",".to_owned());
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrJoin, &[arr_empty, sep_c.clone()], atoms),
+            Ok(Value::Str(String::new()))
+        );
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrJoin, &[arr_ab.clone(), sep_c.clone()], atoms),
+            Ok(Value::Str("a,é🚀".to_owned()))
+        );
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrJoin, &[arr_ab.clone(), err_a.clone()], atoms),
+            Ok(err_a.clone())
+        );
+        assert_eq!(
+            eval_prim_str_ext(Prim::StrJoin, &[err_a.clone(), sep_c.clone()], atoms),
+            Ok(err_a.clone())
+        );
+        assert!(eval_prim_str_ext(Prim::StrJoin, &[arr_bad, sep_c.clone()], atoms).is_err());
+        assert!(eval_prim_str_ext(Prim::StrJoin, &[arr_ab, Value::Unit], atoms).is_err());
+        assert!(eval_prim_str_ext(Prim::StrJoin, &[Value::Unit, sep_c], atoms).is_err());
+        assert!(eval_prim_str_ext(Prim::StrJoin, &[], atoms).is_err());
+        let mut fams = FamilyArena::new();
+        let pvec_root = fams
+            .pvecs
+            .build_from_vec(vec![Value::Str("x".to_owned()), Value::Str("y".to_owned())]);
+        let lazy_arr = Value::Lazy(fams.alloc_pvec(pvec_root));
+        assert_eq!(
+            eval_str_ext_prim(
+                &mut fams,
+                Prim::StrJoin,
+                vec![lazy_arr, Value::Str("-".to_owned())],
+                atoms
+            ),
+            Ok(Value::Str("x-y".to_owned()))
+        );
         assert!(eval_prim_str_ext(Prim::Add, &[], atoms).is_err());
     }
 }

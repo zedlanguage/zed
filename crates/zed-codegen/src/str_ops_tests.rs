@@ -138,6 +138,15 @@ fn str_ops_covers_text_and_codec_prims() {
     let (_, s8) = mb
         .emit_prim(r, PrimOp::StrSplit, &[p[0], s3], any.clone(), sp)
         .expect("sp");
+    let (_, sj) = mb
+        .emit_prim(r, PrimOp::StrJoin, &[s8, s3], str_f.clone(), sp)
+        .expect("sj");
+    let (_, nfc) = mb
+        .emit_prim(r, PrimOp::StrNfc, &[p[0]], str_f.clone(), sp)
+        .expect("nfc");
+    let (_, nfd) = mb
+        .emit_prim(r, PrimOp::StrNfd, &[p[0]], str_f.clone(), sp)
+        .expect("nfd");
     let (_, s9) = mb
         .emit_prim(r, PrimOp::StrTrim, &[p[0]], str_f.clone(), sp)
         .expect("tr");
@@ -157,7 +166,7 @@ fn str_ops_covers_text_and_codec_prims() {
         .emit_prim(
             r,
             PrimOp::TupleMake,
-            &[s4, s5, s7, s8, s9, co, cp, lo, up],
+            &[s4, s5, s7, s8, sj, nfc, nfd, s9, co, cp, lo, up],
             any,
             sp,
         )

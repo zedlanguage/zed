@@ -192,6 +192,7 @@ local prim_allocates_str_or_seq(op: PrimOp) -> bool = match op {
   #castFloatFormat -> true,
   #strCodepoints -> true,
   #strSplit -> true,
+  #strJoin -> true,
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,

@@ -212,6 +212,7 @@ local type PrimOpUpper = #setMake
   | #castFloatFormat
   | #strCodepoints
   | #strSplit
+  | #strJoin
   | #strLower
   | #strUpper
   | #strTrim
@@ -276,7 +277,7 @@ local classify_prim_upper(op: PrimOpUpper) -> PrimPurityClass = match op {
   #castToStr -> #pureTotal,
   #castF32ToStr -> #pureTotal,
   #castFloatFormat -> #pureTotal,
-  (#strCodepoints | #strSplit | #strLower | #strUpper | #strTrim) -> #pureTotal,
+  (#strCodepoints | #strSplit | #strJoin | #strLower | #strUpper | #strTrim) -> #pureTotal,
   (#strNfc | #strNfd | #strNfkc | #strNfkd) -> #pureTotal,
 };
 

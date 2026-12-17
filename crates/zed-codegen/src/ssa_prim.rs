@@ -87,7 +87,9 @@ pub fn prim_opcode(op: PrimOp) -> Result<u32, CodegenError> {
         P::CastFloatFormat | P::CastToStr | P::CastF32ToStr | P::CodecApply | P::ParFold => None,
         P::DbspApply | P::CollPatch | P::KeypathShow | P::KeypathOrigin | P::KeypathShard => None,
         P::KeypathOriginShow | P::KeypathEntries | P::RtCompile | P::GrammarParse => None,
-        P::GrammarSerialize | P::GrammarParseRecover | P::StoreOp | P::CollPartWin => None,
+        P::GrammarSerialize | P::GrammarParseRecover | P::StoreOp | P::CollPartWin | P::StrJoin => {
+            None
+        }
     };
     code.ok_or_else(|| CodegenError::Backend(format!("unhandled non-scalar PrimOp: {op:?}")))
 }

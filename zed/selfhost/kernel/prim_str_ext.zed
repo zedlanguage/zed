@@ -21,7 +21,7 @@ import kernel.coll_store.{
   materialize_seq_to_family,
 };
 
-import kernel.error.{BuiltinAtoms, ValRes};
+import kernel.error.{BuiltinAtoms, KernelError, ValRes};
 
 import kernel.pseq.{pseq_build_from_vec};
 
@@ -204,6 +204,72 @@ eval_str_unary_transform(va: ValArena, prim: Prim, args: [ValId]) -> ValRes {
   }
 }
 
+/// Evaluates `StrJoin(arr, sep)` in a single `O(N)` pass over [store].
+local eval_str_join(store: CollStore, args: [ValId], atoms: BuiltinAtoms) -> CollRes {
+  prim: Prim = #strJoin;
+  if args.len != 2 { #err(#typeMismatch(prim)) } else {
+    arr_val = args[0] else #outOfBounds -> ValId(raw: 0);
+    sep_val = args[1] else #outOfBounds -> ValId(raw: 0);
+    va = store.vals;
+    if val_is_atom(va, arr_val) || val_is_atom(va, sep_val) {
+      coll_propagate_args(
+        store,
+        prim,
+        [
+          ValidatedArg(val: arr_val, valid_carrier: true),
+          ValidatedArg(val: sep_val, valid_carrier: is_str_val(va, sep_val)),
+        ],
+        atoms,
+      )
+    } else {
+      match val_get(va, sep_val) {
+        #str(sep) -> {
+          raw_elems: #ok([ValId]) | #err(KernelError) = match val_get(va, arr_val) {
+            #tuple(xs) -> #ok(xs),
+            #lazy(_) -> {
+              pv = coll_store_resolve_pvec(store, arr_val);
+              if pv.valid then #ok(pv.items) else #err(#typeMismatch(prim))
+            },
+            _ -> #err(#typeMismatch(prim)),
+          };
+          match raw_elems {
+            #err(e) -> #err(e),
+            #ok(elems) -> {
+              collected = loop i {
+                initial .parts: [Utf8String] = [];
+                initial .bad = false;
+                while i < elems.len && !bad;
+                ev = elems[i] else #outOfBounds -> ValId(raw: 0);
+                match val_get(va, ev) {
+                  #str(s) -> {
+                    parts' = parts.push(s);
+                  },
+                  _ -> {
+                    bad' = true;
+                  },
+                };
+              };
+              if collected.bad { #err(#typeMismatch(prim)) } else {
+                joined = collected.parts.concat(sep);
+                (va1, sv) = val_str(va, joined);
+                s1 = CollStore(
+                  vals: va1,
+                  pmaps: store.pmaps,
+                  pvecs: store.pvecs,
+                  pbytes: store.pbytes,
+                  handles: store.handles,
+                );
+                #ok(s1, sv)
+              }
+            },
+          }
+        },
+        _ -> #err(#typeMismatch(prim)),
+      }
+    }
+  }
+}
+
 /// Evaluates an extended string primitive against [store] (`prim_str_ext.rs::eval_str_ext_prim`).
 ///
 /// ## Params
@@ -222,6 +288,7 @@ eval_str_ext_prim_store(
 ) -> CollRes = match prim {
   #strCodepoints -> eval_str_codepoints(store, args),
   #strSplit -> eval_str_split(store, args, atoms),
+  #strJoin -> eval_str_join(store, args, atoms),
   #strLower -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
   #strUpper -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),
   #strTrim -> coll_from_val_res(store, eval_str_unary_transform(store.vals, prim, args)),

@@ -314,6 +314,7 @@ const fn is_total_coll_or_str_prim(op: PrimOp) -> bool {
             | P::StrSlice
             | P::StrCodepoints
             | P::StrSplit
+            | P::StrJoin
             | P::StrLower
             | P::StrUpper
             | P::StrTrim

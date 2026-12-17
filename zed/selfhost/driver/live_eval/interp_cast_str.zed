@@ -101,6 +101,7 @@ try_eval_cast_or_str_ext(op: PrimOp, args: [LiveVal], atoms: LiveAtoms, remainin
   #castF32ToStr -> #some(eval_cast_to_str(args, remaining_mem)),
   #strCodepoints -> #some(eval_str_codepoints(args, remaining_mem)),
   #strSplit -> #some(eval_str_split(args, remaining_mem)),
+  #strJoin -> #some(eval_str_join(args, remaining_mem)),
   #strLower -> #some(eval_str_lower(args, remaining_mem)),
   #strUpper -> #some(eval_str_upper(args, remaining_mem)),
   #strTrim -> #some(eval_str_trim(args, remaining_mem)),
@@ -258,6 +259,46 @@ local eval_str_split(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err
           _ -> #err(#runtimeError("StrSplit separator must be Utf8String")),
         },
         _ -> #err(#runtimeError("StrSplit receiver must be Utf8String")),
+      }
+    }
+  }
+}
+
+/// Evaluates `StrJoin(arr, sep)` in M3 live evaluation.
+local eval_str_join(args: [LiveVal], remaining_mem: int) -> #ok(LiveVal) | #err(LiveEvalError) {
+  if args.len != 2 { #err(#runtimeError("StrJoin expects 2 arguments")) } else {
+    a = args[0] else #outOfBounds -> #vUnit;
+    b = args[1] else #outOfBounds -> #vUnit;
+    if live_val_is_atom(a) { #ok(a) } else if live_val_is_atom(b) { #ok(b) } else {
+      match a {
+        #vTuple(xs) -> match b {
+          #vStr(sep) -> {
+            st = loop i {
+              initial .parts: [Utf8String] = [];
+              initial .tot = 0;
+              initial .bad = false;
+              while i < xs.len && !bad;
+              ev = xs[i] else #outOfBounds -> #vUnit;
+              match ev {
+                #vStr(s) -> {
+                  parts' = parts.push(s);
+                  tot' = tot + s.byte_len + (if i + 1 < xs.len then sep.byte_len else 0);
+                },
+                _ -> {
+                  bad' = true;
+                },
+              };
+            };
+            if st.bad { #err(#runtimeError("StrJoin expects [Utf8String]")) } else {
+              match check_budget(st.tot, remaining_mem) {
+                #err(e) -> #err(e),
+                #ok -> #ok(#vStr(st.parts.concat(sep))),
+              }
+            }
+          },
+          _ -> #err(#runtimeError("StrJoin expects Utf8String separator")),
+        },
+        _ -> #err(#runtimeError("StrJoin expects [Utf8String]")),
       }
     }
   }

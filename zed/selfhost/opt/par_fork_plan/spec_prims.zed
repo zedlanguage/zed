@@ -88,6 +88,7 @@ local is_pure_total_spec_prim(op: PrimOp) -> bool = match op {
   #castFloatFormat -> true,
   #strCodepoints -> true,
   #strSplit -> true,
+  #strJoin -> true,
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,

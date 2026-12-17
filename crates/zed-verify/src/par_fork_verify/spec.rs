@@ -211,6 +211,7 @@ const fn is_pure_total_spec_prim(op: PrimOp) -> bool {
             | PrimOp::CastF32ToStr
             | PrimOp::StrCodepoints
             | PrimOp::StrSplit
+            | PrimOp::StrJoin
             | PrimOp::StrLower
             | PrimOp::StrUpper
             | PrimOp::StrTrim

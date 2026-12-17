@@ -235,6 +235,7 @@ export_shim!(zed_jit_cast_float_format => rt_low_float::zed_jit_cast_float_forma
 export_shim!(zed_jit_cast_to_str_owned => rt_cast_str::zed_jit_cast_to_str_owned : (c: *mut RtContext, a: *const AtomTable, wt: u64, wp: u64, f: u8) -> Word);
 export_shim!(zed_jit_str_codepoints_owned => rt_cast_str::zed_jit_str_codepoints_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_split_owned => rt_cast_str::zed_jit_str_split_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, dt: u64, dp: u64) -> Word);
+export_shim!(zed_jit_str_join_owned => rt_cast_str::zed_jit_str_join_owned : (c: *mut RtContext, a: *const AtomTable, at: u64, ap: u64, dt: u64, dp: u64) -> Word);
 export_shim!(zed_jit_str_lower_owned => rt_cast_str::zed_jit_str_lower_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_upper_owned => rt_cast_str::zed_jit_str_upper_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);
 export_shim!(zed_jit_str_trim_owned => rt_cast_str::zed_jit_str_trim_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64) -> Word);

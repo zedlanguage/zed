@@ -68,6 +68,7 @@ prim_supported_in_m3(op: PrimOp) -> bool = match op {
   #strFromBytes -> true,
   #strCodepoints -> true,
   #strSplit -> true,
+  #strJoin -> true,
   #strLower -> true,
   #strUpper -> true,
   #strTrim -> true,

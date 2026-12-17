@@ -27,6 +27,7 @@ pub(crate) const fn is_pure_non_trapping_cast_or_str_op(op: PrimOp) -> bool {
             | PrimOp::CastF32ToStr
             | PrimOp::StrCodepoints
             | PrimOp::StrSplit
+            | PrimOp::StrJoin
             | PrimOp::StrLower
             | PrimOp::StrUpper
             | PrimOp::StrTrim
