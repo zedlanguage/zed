@@ -14,6 +14,8 @@ import span.types.{Span, byte_pos_new, span_new, u32_max};
 
 import syntax.ast.{arena_alloc_expr, arena_expr, arena_expr_span};
 
+import syntax.consts.{ASCII_SPACE};
+
 import syntax.ast.ids.{ExprId, StmtId};
 
 import syntax.error_payload.{
@@ -56,7 +58,7 @@ keyword_delete_span(p: Parser, h: ParseHooks, kw_span: Span) -> Span {
   end = kw_span.end.raw;
   // Byte 32 is an ASCII space.
   next = p.bytes[end] else #outOfBounds -> -1;
-  wide = if next == 32 then end + 1 else end;
+  wide = if next == ASCII_SPACE then end + 1 else end;
   span_new(kw_span.file, kw_span.start, byte_pos_new(if wide > u32_max() then u32_max() else wide))
 }
 

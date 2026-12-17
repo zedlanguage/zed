@@ -48,16 +48,27 @@ reflow_list_item(lines: [Utf8String], lead: int, marker_len: int, base_avail: in
   }
 }
 
+/// Repeats `" >"` [n] times in `O(n)` total bytes via binary doubling.
+local repeat_bq_tail(n: int) -> Utf8String {
+  if n <= 0 { "" } else {
+    loop {
+      initial rem = n;
+      initial chunk = " >";
+      initial .acc = "";
+      while rem > 0;
+      acc' = if bitAnd(rem, 1) == 1 then acc ++ chunk else acc;
+      chunk' = chunk ++ chunk;
+      rem' = shr(rem, 1);
+    }.acc
+  }
+}
+
 /// Prepends [depth] canonical `>` blockquote markers before [inner].
 ///
 /// Mirrors `prepend_blockquote`.
 prepend_blockquote(depth: int, inner: Utf8String) -> Utf8String {
   trimmed = trim_end_hs(inner);
-  marks = loop i {
-    initial .acc = "";
-    while i < depth;
-    acc' = if i > 0 then acc ++ " >" else acc ++ ">";
-  }.acc;
+  marks = if depth <= 0 then "" else ">" ++ repeat_bq_tail(depth - 1);
   if trimmed == "" then marks else marks ++ " " ++ trimmed
 }
 

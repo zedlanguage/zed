@@ -6,11 +6,15 @@
 import syntax.consts.{
   ASCII_BACKSLASH,
   ASCII_CR,
+  ASCII_DIGIT_0,
   ASCII_DOLLAR,
   ASCII_DQUOTE,
+  ASCII_FF,
   ASCII_LBRACE,
   ASCII_LF,
+  ASCII_SPACE,
   ASCII_TAB,
+  DEC_BASE,
 };
 
 import syntax.lexer.scanner.{bytes_text, utf8_char_at};
@@ -40,6 +44,10 @@ local CP_BMP_MAX = 0xFFFF;
 local CP_ASCII_CTRL_MAX = 0x1F;
 
 local CP_ASCII_DEL = 0x7F;
+
+local HEX_NIBBLE_MASK = 15;
+
+local ASCII_HEX_ALPHA_OFFSET = 55;
 
 /// Concatenates [parts] by pairwise rounds in `O(n log k)` byte copies.
 ///
@@ -146,6 +154,9 @@ str_strip_suffix(s: Utf8String, suffix: Utf8String) -> Utf8String | #none {
   }
 }
 
+/// Returns `true` for ASCII horizontal whitespace (`' '` or `'\t'`).
+local is_hs(b: int) -> bool = b == ASCII_SPACE || b == ASCII_TAB;
+
 /// Strips trailing ASCII spaces and tabs (`' '`, `'\t'`) from [s].
 ///
 /// ## Params
@@ -157,7 +168,7 @@ trim_end_hs(s: Utf8String) -> Utf8String {
   bs = s.bytes();
   end = loop {
     initial .e = bs.len;
-    while e > 0 && ((bs[e - 1] else #outOfBounds -> 0) == 32 || (bs[e - 1] else #outOfBounds -> 0) == 9);
+    while e > 0 && is_hs(bs[e - 1] else #outOfBounds -> 0);
     e' = e - 1;
   }.e;
   if end == bs.len then s else bytes_text(bs, 0, end)
@@ -187,7 +198,7 @@ trim_end_hs_cr(s: Utf8String) -> Utf8String {
 ///
 /// ## Returns
 /// `true` iff [b] is `32`, `9`, or `13`.
-local is_hs_or_cr(b: int) -> bool = b == 32 || b == 9 || b == 13;
+local is_hs_or_cr(b: int) -> bool = b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_CR;
 
 /// Returns `true` iff [b] is ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\x0C'`, `'\r'`).
 ///
@@ -198,7 +209,11 @@ local is_hs_or_cr(b: int) -> bool = b == 32 || b == 9 || b == 13;
 ///
 /// ## Returns
 /// `true` for the five ASCII whitespace bytes.
-is_ascii_ws_byte(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 12 || b == 13;
+is_ascii_ws_byte(b: int) -> bool = b == ASCII_SPACE
+  || b == ASCII_TAB
+  || b == ASCII_LF
+  || b == ASCII_FF
+  || b == ASCII_CR;
 
 /// Returns `true` iff Unicode scalar [cp] has the `White_Space` property.
 ///
@@ -209,8 +224,8 @@ is_ascii_ws_byte(b: int) -> bool = b == 32 || b == 9 || b == 10 || b == 12 || b 
 ///
 /// ## Returns
 /// `true` iff [cp] is Unicode whitespace.
-is_unicode_ws(cp: int) -> bool = cp == 32
-  || cp >= 9 && cp <= 13
+is_unicode_ws(cp: int) -> bool = cp == ASCII_SPACE
+  || cp >= ASCII_TAB && cp <= ASCII_CR
   || cp == CP_NEL
   || cp == CP_NBSP
   || cp == CP_OGHAM_SPACE
@@ -382,8 +397,8 @@ str_cmp(a: Utf8String, b: Utf8String) -> int {
 /// ## Returns
 /// Single uppercase hex character.
 local hex_upper_digit(nib: int) -> Utf8String {
-  v = bitAnd(nib, 15);
-  from_codepoint(if v < 10 then 48 + v else 55 + v)
+  v = bitAnd(nib, HEX_NIBBLE_MASK);
+  from_codepoint(if v < DEC_BASE then ASCII_DIGIT_0 + v else ASCII_HEX_ALPHA_OFFSET + v)
 }
 
 /// Formats Unicode scalar [cp] as a Zed `\u{...}` escape matching `push_unicode_escape`.

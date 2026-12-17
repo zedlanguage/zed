@@ -83,6 +83,9 @@ infix_bin_op(kind: TokenKind) -> (BinOp, int, int) | #none = match kind {
   _ -> #none,
 };
 
+/// Initial upper bound on infix binding power matching Rust `u8::MAX`.
+local MAX_NEXT_BP = 255;
+
 /// Parses operators of binding power at least [min_bp] after a prefix operand.
 ///
 /// Mirrors `Parser::parse_pratt` (`syntax.peg:112-236`). An `#error` operand stops the loop at once. Each
@@ -104,7 +107,12 @@ parse_pratt(p: Parser, h: ParseHooks, min_bp: int, in_head: bool) -> (Parser, Ex
     // `max_next_bp` starts at Rust `u8::MAX`, so every tier is allowed after the first operand.
     r = loop {
       initial .q: Parser = p1;
-      initial .st: PrattState = PrattState(lhs:, max_next_bp: 255, last_non_assoc: #none, last_bool: #none);
+      initial .st: PrattState = PrattState(
+        lhs:,
+        max_next_bp: MAX_NEXT_BP,
+        last_non_assoc: #none,
+        last_bool: #none,
+      );
       initial .go: bool = true;
       while go;
       // Bind the tuple first: a destructuring call in a loop body runs once per binder.

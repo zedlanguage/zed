@@ -160,11 +160,18 @@ doc_if_break(a: DocArena, broken: DocId, flat: DocId) -> (DocArena, DocId) = doc
   doc_flat_len(a, flat),
 );
 
+/// Maximum indentation level matching Rust `u16::MAX`.
+local MAX_DOC_INDENT = 65535;
+
 /// Increases indentation by [indent] spaces for line breaks inside [doc].
 ///
 /// Mirrors `DocArena::nest`.
 doc_nest(a: DocArena, indent: int, doc: DocId) -> (DocArena, DocId) = if doc == a.empty_id
-  || indent == 0 then (a, doc) else doc_push_node(a, #nest((min(indent, 65535), doc)), doc_flat_len(a, doc));
+  || indent == 0 then (a, doc) else doc_push_node(
+  a,
+  #nest((min(indent, MAX_DOC_INDENT), doc)),
+  doc_flat_len(a, doc),
+);
 
 /// Wraps [doc] in a Wadler–Lindig flattening group.
 ///

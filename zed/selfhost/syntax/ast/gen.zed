@@ -13,6 +13,8 @@ import span.types.{Span};
 
 import syntax.ast.{AstArena, arena_expr};
 
+import syntax.consts.{ASCII_SQUOTE};
+
 import syntax.ast.ids.{ExprId, StmtId};
 
 /// Returns the unprimed base spelling of a name that ends with `'` and has a non-empty base.
@@ -46,7 +48,7 @@ primed_base_of(name: Utf8String) -> Utf8String | #none {
   n = name.byte_len;
   // Byte 39 is `'`; it is ASCII, so the prefix before it is always valid UTF-8.
   last = name.byte_at(n - 1) else #outOfBounds -> 0;
-  if last == 39 && n > 1 then utf8_byte_slice(name, 0, n - 1) else #none
+  if last == ASCII_SQUOTE && n > 1 then utf8_byte_slice(name, 0, n - 1) else #none
 }
 
 /// Returns the already interned base symbol `x` of a primed identifier `x'`.

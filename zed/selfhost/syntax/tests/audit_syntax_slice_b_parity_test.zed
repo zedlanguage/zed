@@ -1,0 +1,237 @@
+//! Pure-Zed soundness, DoS-cap, error-recovery, extended-type, operator, and canonical-format parity tests
+//! for `zed/selfhost/syntax/{ast,parser,format}/**` (Slice B).
+//!
+//! Mirrors: crates/zed-syntax/tests/audit_syntax_slice_b_soundness.rs
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.expr_ops.{
+  BinOp,
+  ParBoolOp,
+  RangeKind,
+  bin_op_as_str,
+  par_bool_op_as_str,
+  par_bool_op_seq_str,
+  range_kind_as_str,
+};
+
+import syntax.ast.side.{
+  arena_array_type_dims,
+  arena_arrow_domain_upper,
+  arena_type_bounds,
+  arena_type_facets,
+};
+
+import syntax.error.{SyntaxError};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.format.comment_reflow.{prepend_blockquote};
+
+import syntax.format.text_util.{trim_end_hs};
+
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode, parse_pat, parse_type};
+
+/// Exceeds `MAX_PARSE_DEPTH` (288) to verify fail-closed `#nestingTooDeep` diagnostics.
+local OVER_PARSE_DEPTH = 300;
+
+/// Exceeds `MAX_PAT_DEPTH` (1024) to verify pattern recursion cap.
+local OVER_PAT_DEPTH = 1040;
+
+/// Valid nesting depth well below `MAX_PARSE_DEPTH` (288).
+local SAFE_PARSE_DEPTH = 48;
+
+/// Number of malformed blocks used to verify `O(n)` delimiter-jump recovery.
+local RECOVERY_BLOCK_COUNT = 24;
+
+/// Deep blockquote depth used to verify `O(depth)` `prepend_blockquote` output.
+local DEEP_BQ_DEPTH = 256;
+
+/// Repeats [unit] [n] times in `O(n)` total bytes via binary doubling.
+local repeat_str(unit: Utf8String, n: int) -> Utf8String {
+  if n <= 0 { "" } else {
+    loop {
+      initial rem = n;
+      initial chunk = unit;
+      initial .acc = "";
+      while rem > 0;
+      acc' = if bitAnd(rem, 1) == 1 then acc ++ chunk else acc;
+      chunk' = chunk ++ chunk;
+      rem' = shr(rem, 1);
+    }.acc
+  }
+}
+
+/// Returns `true` iff [errs] contains at least one `#nestingTooDeep` error.
+local has_nesting_too_deep(errs: [SyntaxError]) -> bool = loop i {
+  initial .found = false;
+  while i < errs.len && !found;
+  found' = match errs[i] else #outOfBounds -> #none { #nestingTooDeep(_) -> true, _ -> false };
+}.found;
+
+/// Returns `1` on pass, `0` on failure.
+local check_bool(cond: bool) -> int = if cond then 1 else 0;
+
+/// Verifies recursion DoS caps for expressions, types, patterns, and blocks.
+local test_depth_caps() -> int {
+  fid = file_id_new(0);
+  deep_expr = repeat_str("(", OVER_PARSE_DEPTH) ++ "1" ++ repeat_str(")", OVER_PARSE_DEPTH);
+  (_, _, _, expr_errs) = parse_expr_with_mode(fid, deep_expr, interner_new(), #dotAssign);
+  c1 = check_bool(has_nesting_too_deep(expr_errs));
+
+  deep_ty = repeat_str("[", OVER_PARSE_DEPTH) ++ "int" ++ repeat_str("]", OVER_PARSE_DEPTH);
+  (_, _, _, ty_errs) = parse_type(fid, deep_ty, interner_new());
+  c2 = check_bool(has_nesting_too_deep(ty_errs));
+
+  deep_pat = repeat_str("(", OVER_PAT_DEPTH) ++ "x" ++ repeat_str(")", OVER_PAT_DEPTH);
+  (_, _, _, pat_errs) = parse_pat(fid, deep_pat, interner_new());
+  c3 = check_bool(has_nesting_too_deep(pat_errs));
+
+  deep_blk = "f() -> int = "
+    ++ repeat_str("{ ", OVER_PARSE_DEPTH)
+    ++ "1"
+    ++ repeat_str(" }", OVER_PARSE_DEPTH)
+    ++ ";\n";
+  (_, blk_out) = parse_module_with_mode(fid, deep_blk, interner_new(), #dotAssign);
+  c4 = check_bool(has_nesting_too_deep(blk_out.errors));
+
+  safe_expr = repeat_str("(", SAFE_PARSE_DEPTH) ++ "42" ++ repeat_str(")", SAFE_PARSE_DEPTH);
+  (_, _, _, safe_errs) = parse_expr_with_mode(fid, safe_expr, interner_new(), #dotAssign);
+  c5 = check_bool(safe_errs.len == 0);
+
+  c1 + c2 + c3 + c4 + c5
+}
+
+/// Verifies `recover.zed` recovers from malformed blocks and still parses trailing valid decls.
+local test_error_recovery() -> int {
+  fid = file_id_new(0);
+  bad = repeat_str("bad_fn(x: int) -> int { a = (1 + ; b = [2, ; }\n", RECOVERY_BLOCK_COUNT);
+  src = bad ++ "good_fn(x: int) -> int = x + 1;\n";
+  (_, out) = parse_module_with_mode(fid, src, interner_new(), #dotAssign);
+  c1 = check_bool(out.errors.len > 0);
+  c2 = check_bool(out.top_decls.len > 0);
+  c1 + c2
+}
+
+/// Verifies `parser/ty_ext.zed` fixed-shape arrays, ranged arrows, type bounds, and type facets.
+local test_ty_ext() -> int {
+  fid = file_id_new(0);
+  (_, arr_arena, arr_ty, arr_errs) = parse_type(fid, "[float; rows: 4, cols: _]", interner_new());
+  has_dims = match arena_array_type_dims(arr_arena, arr_ty) { #none -> false, dims -> dims.len == 2 };
+  c1 = check_bool(arr_errs.len == 0 && has_dims);
+
+  (_, _, _, empty_arr_errs) = parse_type(fid, "[float;]", interner_new());
+  c2 = check_bool(empty_arr_errs.len > 0);
+
+  (_, rng_arena, rng_ty, rng_errs) = parse_type(fid, "0 .. 10 -> int", interner_new());
+  has_upper = match arena_arrow_domain_upper(rng_arena, rng_ty) { #none -> false, _ -> true };
+  c3 = check_bool(rng_errs.len == 0 && has_upper);
+
+  (_, bnd_arena, bnd_ty, bnd_errs) = parse_type(fid, "T -> T for T in int | float", interner_new());
+  has_bnds = match arena_type_bounds(bnd_arena, bnd_ty) { #none -> false, bs -> bs.len == 1 };
+  c4 = check_bool(bnd_errs.len == 0 && has_bnds);
+
+  (_, fct_arena, fct_ty, fct_errs) = parse_type(fid, "int with min(0) with max(10)", interner_new());
+  has_fcts = match arena_type_facets(fct_arena, fct_ty) { #none -> false, fs -> fs.len == 2 };
+  c5 = check_bool(fct_errs.len == 0 && has_fcts);
+
+  c1 + c2 + c3 + c4 + c5
+}
+
+/// Verifies canonical spelling of all `BinOp`, `ParBoolOp`, and `RangeKind` variants.
+local test_op_spellings() -> int {
+  ops: [(BinOp, Utf8String)] = [
+    (#or, "||"),
+    (#and, "&&"),
+    (#eq, "=="),
+    (#ne, "!="),
+    (#lt, "<"),
+    (#le, "<="),
+    (#gt, ">"),
+    (#ge, ">="),
+    (#in, "in"),
+    (#notIn, "not in"),
+    (#reduce, "><"),
+    (#add, "+"),
+    (#sub, "-"),
+    (#concat, "++"),
+    (#mul, "*"),
+    (#div, "/"),
+    (#intDiv, "div"),
+    (#mod, "mod"),
+    (#pow, "^"),
+  ];
+  ok_bin = loop i {
+    initial .ok = true;
+    while i < ops.len && ok;
+    pair = ops[i] else #outOfBounds -> (#add, "");
+    ok' = bin_op_as_str(pair[0]) == pair[1];
+  }.ok;
+  ok_par = par_bool_op_as_str(#and) == "&&&"
+    && par_bool_op_as_str(#or) == "|||"
+    && par_bool_op_seq_str(#and) == "&&"
+    && par_bool_op_seq_str(#or) == "||";
+  ok_rng = range_kind_as_str(#below) == "..<"
+    && range_kind_as_str(#through) == "..="
+    && range_kind_as_str(#open) == "..";
+  check_bool(ok_bin && ok_par && ok_rng)
+}
+
+/// Verifies `format_source_canonical_with_mode` AST-preservation and idempotence on [src].
+local check_canon_idempotent(src: Utf8String) -> int {
+  fid = file_id_new(0);
+  match format_source_canonical_with_mode(fid, src, #dotAssign) {
+    #parseFailed(_) -> 0,
+    #reparseFailed(_) -> 0,
+    #astMismatch(_) -> 0,
+    #commentRelocated(_) -> 0,
+    first -> match format_source_canonical_with_mode(fid, first.formatted, #dotAssign) {
+      #parseFailed(_) -> 0,
+      #reparseFailed(_) -> 0,
+      #astMismatch(_) -> 0,
+      #commentRelocated(_) -> 0,
+      second -> check_bool(!second.changed && second.formatted == first.formatted),
+    },
+  }
+}
+
+/// Verifies `CanonFmt(DotAssign)` idempotence across DotAssign, `|||`/`&&&`, UTF-8 docs, loops, and `else`.
+local test_canon_fmt_idempotence() -> int {
+  s1 = "/// UTF-8 doc: café & λ.\nf(a: bool, b: bool) -> bool = a ||| b &&& a;\n";
+  s2 = "sum_to(n: int) -> int = loop i {\n  initial .acc = 0;\n  while i < n;\n  acc' = acc + i;\n}.acc;\n";
+  s3 = "safe_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;\n";
+  s4 = "type Vec4 = [float; rows: 4, cols: _];\n";
+  check_canon_idempotent(s1)
+    + check_canon_idempotent(s2)
+    + check_canon_idempotent(s3)
+    + check_canon_idempotent(s4)
+}
+
+/// Verifies `prepend_blockquote` `O(depth)` fix and `trim_end_hs` single-index helper.
+local test_reflow_and_trim_fixes() -> int {
+  c1 = check_bool(prepend_blockquote(0, "a") == " a");
+  c2 = check_bool(prepend_blockquote(1, "a") == "> a");
+  c3 = check_bool(prepend_blockquote(4, "a  \t ") == "> > > > a");
+  c4 = check_bool(prepend_blockquote(3, " \t ") == "> > >");
+  deep = prepend_blockquote(DEEP_BQ_DEPTH, "deep");
+  // Expected byte len: `>` (1) + (255 * 2) + `" deep"` (5) = 516.
+  c5 = check_bool(deep.byte_len == DEEP_BQ_DEPTH * 2 - 1 + 5);
+  c6 = check_bool(trim_end_hs("café \t  ") == "café" && trim_end_hs("   \t") == "");
+  c1 + c2 + c3 + c4 + c5 + c6
+}
+
+/// Total number of checks in this parity suite.
+local EXPECTED_PASSES = 23;
+
+/// Runs all Slice B parity checks and returns `0` iff all 23 pass (otherwise negative count of failures).
+main() -> int {
+  passed = test_depth_caps()
+    + test_error_recovery()
+    + test_ty_ext()
+    + test_op_spellings()
+    + test_canon_fmt_idempotence()
+    + test_reflow_and_trim_fixes();
+  if passed == EXPECTED_PASSES then 0 else passed - EXPECTED_PASSES
+}

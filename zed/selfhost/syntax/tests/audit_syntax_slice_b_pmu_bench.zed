@@ -1,0 +1,139 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for
+//! `zed/selfhost/syntax/{ast,parser,format}/**` (Slice B, executed via
+//! `zedc bench --require-pmu --dot-assign`).
+//!
+//! Proves `O(n)` linear scaling (`<= 9.0x` preferred, `< 10.5x` hard cap) for our `O(depth)`
+//! `prepend_blockquote` fix, `reflow_comment_block`, `trim_end_hs`, and `join_balanced`, plus `O(1)`
+//! zero-allocation `ExpectZero` classifiers (`bin_op_as_str`, `primed_base_of`) and fail-closed negative
+//! controls. Full parser + `CanonFmt(DotAssign)` PMU scaling is additionally verified by
+//! `r8_selfhost_port_syntax_format_scaling`.
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.gen.{primed_base_of};
+
+import syntax.format.comment_reflow.{prepend_blockquote, reflow_comment_block};
+
+import syntax.format.text_util.{join_balanced, repeat_spaces, trim_end_hs};
+
+/// Reflow line width matching Zed canonical formatter column limit.
+local FORMAT_WIDTH = 110;
+
+/// Modulo divisor for selecting operator variants in the `O(1)` zero-alloc benchmark.
+local BINOP_CASE_MOD = 4;
+
+/// Modulo divisor in the quadratic negative control.
+local NEG_MOD = 7;
+
+/// Smoke input size for `main()`.
+local SMOKE_SIZE = 16;
+
+/// Linear `O(n)` benchmark: proves `prepend_blockquote(n, ...)` scales linearly after fixing `O(depth^2)`.
+///
+/// ## Params
+/// - [n]: Blockquote nesting depth.
+///
+/// ## Returns
+/// Byte length of the formatted blockquote line.
+bench_alloc_prepend_blockquote(n: int) -> int = prepend_blockquote(n, "prose text").byte_len;
+
+/// Linear `O(n)` benchmark: reflows [n] doc-comment lines through `reflow_comment_block`.
+///
+/// ## Params
+/// - [n]: Number of comment lines to reflow.
+///
+/// ## Returns
+/// Number of reflowed output lines.
+bench_alloc_reflow_comment_block(n: int) -> int {
+  bodies = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < n;
+    acc' = acc.push("The self-hosted syntax formatter preserves Markdown prose paragraphs cleanly.");
+  }.acc;
+  reflow_comment_block("///", bodies, 0, FORMAT_WIDTH).len
+}
+
+/// Linear `O(n)` benchmark: strips [n] trailing spaces via the single-index `trim_end_hs` fix.
+///
+/// ## Params
+/// - [n]: Number of trailing spaces.
+///
+/// ## Returns
+/// Byte length of the trimmed string (`4`).
+bench_alloc_trim_end_hs(n: int) -> int = trim_end_hs("word" ++ repeat_spaces(n)).byte_len;
+
+/// Linear `O(n)` benchmark: balanced concatenation of [n] string chunks via `join_balanced`.
+///
+/// ## Params
+/// - [n]: Number of chunks to join.
+///
+/// ## Returns
+/// Total joined byte length.
+bench_alloc_join_balanced(n: int) -> int {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < n;
+    acc' = acc.push("tok;");
+  }.acc;
+  join_balanced(parts).byte_len
+}
+
+/// Constant-time `O(1)` zero-allocation fast-path operator spelling classifier (`ExpectZero`).
+///
+/// ## Params
+/// - [n]: Scaling parameter proving `O(1)` invariance.
+///
+/// ## Returns
+/// Byte length of the spelled binary operator.
+bench_o1_binop_spell(n: int) -> int {
+  op: BinOp = match n mod BINOP_CASE_MOD { 0 -> #add, 1 -> #notIn, 2 -> #concat, _ -> #intDiv };
+  bin_op_as_str(op).byte_len
+}
+
+/// Constant-time `O(1)` zero-allocation primed-identifier rejection fast path (`ExpectZero`).
+///
+/// ## Params
+/// - [n]: Scaling parameter proving `O(1)` invariance.
+///
+/// ## Returns
+/// `1` if primed, `0` if unprimed.
+bench_o1_unprimed_check(n: int) -> int {
+  name = if n mod 2 == 0 then "alpha" else "beta";
+  match primed_base_of(name) { #none -> 0, _ -> 1 }
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+///
+/// ## Params
+/// - [n]: Input size.
+///
+/// ## Returns
+/// Accumulated checksum.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod NEG_MOD;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control (`ExpectZero`): intentionally allocates a heap array of size [n].
+///
+/// ## Params
+/// - [n]: Number of elements pushed onto the heap array.
+///
+/// ## Returns
+/// Length of the allocated array (`n`).
+bench_zero_neg_unexpected_alloc(n: int) -> int = loop i {
+  initial .xs: [int] = [];
+  while i < n;
+  xs' = xs.push(i);
+}.xs.len;
+
+/// Entry point required by workspace loader.
+main() -> int = bench_o1_binop_spell(SMOKE_SIZE)
+  + bench_o1_unprimed_check(SMOKE_SIZE)
+  + bench_alloc_prepend_blockquote(SMOKE_SIZE);
