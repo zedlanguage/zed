@@ -15,7 +15,9 @@ use crate::ssa_ctrl::bind_region_params;
 use crate::ssa_lower::{FuncLowerCtx, lower_region};
 use crate::tail_lower::{append_merge_params, jump_with_results, unpack_block_results};
 
-use super::inline::{emit_broadcast_err_outputs, emit_dec_word_atomic, emit_is_failure_word};
+use super::inline::{
+    emit_broadcast_err_outputs, emit_dec_word_atomic, emit_is_failure_word, is_provably_non_failure,
+};
 
 pub(super) fn emit_dag_inline<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
@@ -88,6 +90,9 @@ fn emit_dag_chunk_fail_guards<M: Module>(
     out_reprs: &[ValRepr],
 ) {
     for (ri, &val) in c_res.iter().enumerate() {
+        if is_provably_non_failure(val) {
+            continue;
+        }
         let (wt, wp) = box_to_word(&mut fl.builder, val);
         let is_err = emit_is_failure_word(fl, wt, wp);
         let err_blk = fl.builder.create_block();
@@ -271,7 +276,7 @@ mod c5_dag_tests {
                     guard: None,
                     forwarded_inputs: &[],
                     branches: &[b0, b1],
-                    out_facts: &[bf.clone()],
+                    out_facts: std::slice::from_ref(&bf),
                     branch_quanta: vec![WorkQuantum::default(); 2],
                     cryptosafe: false,
                     spec_mem_headroom_pct: 100,
@@ -315,7 +320,7 @@ mod c5_dag_tests {
                     guard: None,
                     forwarded_inputs: &[],
                     branches: &[f0, f1],
-                    out_facts: &[bf.clone()],
+                    out_facts: std::slice::from_ref(&bf),
                     branch_quanta: vec![WorkQuantum::default(); 2],
                     cryptosafe: false,
                     spec_mem_headroom_pct: 100,

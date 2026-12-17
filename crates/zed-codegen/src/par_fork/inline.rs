@@ -72,16 +72,18 @@ fn emit_inline_all<M: Module>(
             .first()
             .copied()
             .unwrap_or(SsaVal::Unit);
-        let (wt, wp) = box_to_word(&mut fl.builder, val);
-        let is_err = emit_is_failure_word(fl, wt, wp);
-        let err_blk = fl.builder.create_block();
-        let ok_blk = fl.builder.create_block();
-        fl.builder.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
-        fl.builder.switch_to_block(err_blk);
-        fl.builder.seal_block(err_blk);
-        emit_inline_all_err_exit(fl, &done_vals, (wt, wp), outputs, merge_blk, &out_reprs);
-        fl.builder.switch_to_block(ok_blk);
-        fl.builder.seal_block(ok_blk);
+        if !is_provably_non_failure(val) {
+            let (wt, wp) = box_to_word(&mut fl.builder, val);
+            let is_err = emit_is_failure_word(fl, wt, wp);
+            let err_blk = fl.builder.create_block();
+            let ok_blk = fl.builder.create_block();
+            fl.builder.ins().brif(is_err, err_blk, &[], ok_blk, &[]);
+            fl.builder.switch_to_block(err_blk);
+            fl.builder.seal_block(err_blk);
+            emit_inline_all_err_exit(fl, &done_vals, (wt, wp), outputs, merge_blk, &out_reprs);
+            fl.builder.switch_to_block(ok_blk);
+            fl.builder.seal_block(ok_blk);
+        }
         let ovid = outputs.get(idx).copied().unwrap_or(ValueId(0));
         done_vals.push((ovid, val));
     }
@@ -199,6 +201,15 @@ pub(super) fn emit_parallel_out_join<M: Module>(
     unpack_block_results(&fl.builder, merge_blk, &out_reprs)
 }
 
+/// Unboxed scalar SSA values can never carry `tag::ATOM` or a heap `AtomPayload`.
+#[inline]
+pub(super) const fn is_provably_non_failure(val: SsaVal) -> bool {
+    matches!(
+        val,
+        SsaVal::I64(_) | SsaVal::Bool(_) | SsaVal::F32(_) | SsaVal::F64(_) | SsaVal::Unit
+    )
+}
+
 pub(super) fn emit_is_failure_word<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     wt: Value,
@@ -208,6 +219,18 @@ pub(super) fn emit_is_failure_word<M: Module>(
         .builder
         .ins()
         .icmp_imm_s(IntCC::Equal, wt, tag::ATOM as i64);
+    let is_ptr = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::Equal, wt, tag::HEAP_PTR as i64);
+    let ptr_blk = fl.builder.create_block();
+    let done_blk = fl.builder.create_block();
+    fl.builder.append_block_param(done_blk, types::I8);
+    fl.builder
+        .ins()
+        .brif(is_ptr, ptr_blk, &[], done_blk, &[BlockArg::Value(is_bare)]);
+    fl.builder.switch_to_block(ptr_blk);
+    fl.builder.seal_block(ptr_blk);
     let check_fn = fl
         .mctx
         .clif
@@ -216,7 +239,12 @@ pub(super) fn emit_is_failure_word<M: Module>(
     let atom_id = fl.builder.inst_results(id_call)[0];
     let neg1 = fl.builder.ins().iconst(types::I64, -1);
     let is_user_atom = fl.builder.ins().icmp(IntCC::NotEqual, atom_id, neg1);
-    fl.builder.ins().bor(is_bare, is_user_atom)
+    fl.builder
+        .ins()
+        .jump(done_blk, &[BlockArg::Value(is_user_atom)]);
+    fl.builder.switch_to_block(done_blk);
+    fl.builder.seal_block(done_blk);
+    fl.builder.block_params(done_blk)[0]
 }
 
 pub(super) fn emit_dec_word_atomic<M: Module>(

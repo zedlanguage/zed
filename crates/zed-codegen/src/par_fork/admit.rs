@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::FastHashMap;
-use zed_zir::{ForkMode, NodeId, NodeKind, ParForkPlan, WorkQuantum, ZirModule};
+use zed_zir::{ForkMode, JoinMode, NodeId, NodeKind, ParForkPlan, WorkQuantum, ZirModule};
 
 use crate::strategy::{ParLowering, TargetSpec};
 
@@ -64,14 +64,18 @@ pub(crate) fn admit_par_node(
 ) -> bool {
     match kind {
         NodeKind::ParFork {
+            join_mode,
             fork_mode: ForkMode::Always | ForkMode::Guarded,
             ..
-        } => admits_parallel(
-            policy,
-            plans
-                .get(&nid)
-                .map_or(&[][..], |p| p.branch_quanta.as_slice()),
-        ),
+        } => {
+            let plan = plans.get(&nid).copied();
+            if matches!(join_mode, JoinMode::SpeculativeSelect)
+                && plan.is_some_and(|p| p.cryptosafe)
+            {
+                return false;
+            }
+            admits_parallel(policy, plan.map_or(&[][..], |p| p.branch_quanta.as_slice()))
+        }
         NodeKind::DagSchedule {
             fork_mode: ForkMode::Always | ForkMode::Guarded,
             schedule_idx,
@@ -143,7 +147,7 @@ mod tests {
 
     #[test]
     fn count_admitted_par_forks_counts_par_fork_and_dag_schedule() {
-        use zed_zir::{DagChunkMeta, DagSchedulePlan, IdSpan, JoinMode, Node, RegionId};
+        use zed_zir::{DagChunkMeta, DagSchedulePlan, IdSpan, Node, RegionId};
 
         let mut zir = ZirModule::new();
         let pf_nid = zir.nodes.push(Node {
@@ -203,5 +207,245 @@ mod tests {
         let host = TargetSpec::default();
         assert_eq!(count_admitted_par_forks(&zir, &host), (2, 2));
         assert_eq!(count_admitted_par_forks(&zir, &host.single_core()), (2, 0));
+        // Fail-closed @cryptosafe SpeculativeSelect must downgrade to sequential inline.
+        let cs_nid = zir.nodes.push(Node {
+            kind: NodeKind::ParFork {
+                join_mode: JoinMode::SpeculativeSelect,
+                fork_mode: ForkMode::Always,
+                spec_arm_mask: 0b11,
+                branches: IdSpan::EMPTY,
+            },
+            inputs: IdSpan::EMPTY,
+            outputs: IdSpan::EMPTY,
+            region: RegionId(0),
+        });
+        zir.par_fork_plans.push(ParForkPlan {
+            node: cs_nid,
+            branch_quanta: vec![WorkQuantum::constant(40, 50, 0); 3],
+            guard: None,
+            spec_mem_headroom_pct: 25,
+            cryptosafe: true,
+        });
+        assert_eq!(count_admitted_par_forks(&zir, &host), (3, 2));
+    }
+
+    #[test]
+    fn par_fork_inline_err_and_outer_capture_coverage() {
+        use crate::{AtomTable, JitConfig, JitModule, OptLevel};
+        use zed_intern::Interner;
+        use zed_num::Int;
+        use zed_rt::{OwnedWord, RtContext, builtin_atom};
+        use zed_span::Span;
+        use zed_zir::{
+            ConstVal, DagChunkMeta, DagInputSource, DagScheduleEmitSpec, EdgeFact, ModuleBuilder,
+            ParForkEmitSpec, ParamSpec, PrimOp, RegionKind, ZirType, plan_module_rc,
+        };
+        let mut interner = Interner::new();
+        let atoms = AtomTable::from_interner(&mut interner);
+        let sp = Span::synthetic();
+        let (i_f, u_f) = (
+            EdgeFact::typed(ZirType::Int),
+            EdgeFact::typed(ZirType::Unknown),
+        );
+        let (big_q, small_q) = (
+            WorkQuantum::constant(80, 100, 0),
+            WorkQuantum::constant(1, 1, 0),
+        );
+        fn mk_pf<'a>(
+            modes: (JoinMode, ForkMode),
+            mask: u32,
+            guard: Option<zed_zir::ValueId>,
+            fwd: &'a [zed_zir::ValueId],
+            brs: &'a [zed_zir::RegionId],
+            outs: &'a [EdgeFact],
+            q: WorkQuantum,
+        ) -> ParForkEmitSpec<'a> {
+            ParForkEmitSpec {
+                join_mode: modes.0,
+                fork_mode: modes.1,
+                spec_arm_mask: mask,
+                guard,
+                forwarded_inputs: fwd,
+                branches: brs,
+                out_facts: outs,
+                branch_quanta: vec![q; brs.len()],
+                cryptosafe: false,
+                spec_mem_headroom_pct: 25,
+            }
+        }
+        let mut b = ModuleBuilder::new();
+        let fn_ps = [ParamSpec::new(i_f.clone()), ParamSpec::new(u_f.clone())];
+        let (fid, reg, ps) = b
+            .begin_function(interner.intern("pf_cov"), &fn_ps, true, sp)
+            .expect("fn");
+        b.set_entry(fid);
+        let (x_v, u_v) = (ps[0], ps[1]);
+        let (p0, _) = b.create_region(RegionKind::ParForkBranch, &[]).expect("p0");
+        let (_, r0) = b
+            .emit_prim(p0, PrimOp::Add, &[x_v, x_v], i_f.clone(), sp)
+            .expect("r0");
+        b.set_region_results(p0, &[r0]).expect("rr0");
+        let (p1, _) = b.create_region(RegionKind::ParForkBranch, &[]).expect("p1");
+        let (_, c1) = b
+            .emit_const(p1, ConstVal::Int(Int::from(1)), i_f.clone(), sp)
+            .expect("c1");
+        let (_, r1) = b
+            .emit_prim(p1, PrimOp::Add, &[x_v, c1], i_f.clone(), sp)
+            .expect("r1");
+        b.set_region_results(p1, &[r1]).expect("rr1");
+        let pair_i = [i_f.clone(), i_f.clone()];
+        let (_, outs) = b
+            .emit_par_fork(
+                reg,
+                mk_pf(
+                    (JoinMode::All, ForkMode::Always),
+                    0,
+                    None,
+                    &[],
+                    &[p0, p1],
+                    &pair_i,
+                    big_q,
+                ),
+                sp,
+            )
+            .expect("pf");
+        let (e0, _) = b.create_region(RegionKind::ParForkBranch, &[]).expect("e0");
+        let (_, ev0) = b
+            .emit_const(e0, ConstVal::Str("ok".into()), u_f.clone(), sp)
+            .expect("ev0");
+        b.set_region_results(e0, &[ev0]).expect("re0");
+        let (e1, _) = b.create_region(RegionKind::ParForkBranch, &[]).expect("e1");
+        let (_, ev1) = b
+            .emit_const(e1, ConstVal::Atom(interner.intern("err")), u_f.clone(), sp)
+            .expect("ev1");
+        b.set_region_results(e1, &[ev1]).expect("re1");
+        let pair_u = [u_f.clone(), u_f.clone()];
+        let _ = b
+            .emit_par_fork(
+                reg,
+                mk_pf(
+                    (JoinMode::All, ForkMode::Always),
+                    0,
+                    None,
+                    &[],
+                    &[e0, e1],
+                    &pair_u,
+                    small_q,
+                ),
+                sp,
+            )
+            .expect("epf");
+        let (bb0, bp0) = b
+            .create_region(RegionKind::ParForkBranch, &[ParamSpec::new(u_f.clone())])
+            .expect("bb0");
+        b.set_region_results(bb0, &[bp0[0]]).expect("rbb0");
+        let (bb1, bp1) = b
+            .create_region(RegionKind::ParForkBranch, &[ParamSpec::new(u_f.clone())])
+            .expect("bb1");
+        b.set_region_results(bb1, &[bp1[0]]).expect("rbb1");
+        let _ = b
+            .emit_par_fork(
+                reg,
+                mk_pf(
+                    (JoinMode::CancelOnFalse, ForkMode::Always),
+                    0,
+                    None,
+                    &[u_v],
+                    &[bb0, bb1],
+                    std::slice::from_ref(&u_f),
+                    small_q,
+                ),
+                sp,
+            )
+            .expect("bpf");
+        let (d0, dp0) = b
+            .create_region(RegionKind::DagChunk, &[ParamSpec::new(i_f.clone())])
+            .expect("d0");
+        let (_, dr0) = b
+            .emit_prim(d0, PrimOp::Add, &[dp0[0], x_v], i_f.clone(), sp)
+            .expect("dr0");
+        b.set_region_results(d0, &[dr0]).expect("rd0");
+        let (d1, dp1) = b
+            .create_region(RegionKind::DagChunk, &[ParamSpec::new(i_f.clone())])
+            .expect("d1");
+        let (_, dr1) = b
+            .emit_prim(d1, PrimOp::Add, &[dp1[0], x_v], i_f.clone(), sp)
+            .expect("dr1");
+        b.set_region_results(d1, &[dr1]).expect("rd1");
+        let mk_c = |region, inp| DagChunkMeta {
+            region,
+            quantum: big_q,
+            heft_rank: 1,
+            lpt_rank: 1,
+            heft_lane: 0,
+            input_sources: vec![inp],
+            result_count: 1,
+        };
+        let dag_spec = DagScheduleEmitSpec {
+            fork_mode: ForkMode::Always,
+            guard: None,
+            outer_inputs: &[outs[0], outs[1]],
+            chunks: vec![
+                mk_c(d0, DagInputSource::OuterInput(0)),
+                mk_c(d1, DagInputSource::OuterInput(1)),
+            ],
+            edges: vec![],
+            output_sources: vec![(0, 0)],
+            out_facts: std::slice::from_ref(&i_f),
+        };
+        let _ = b.emit_dag_schedule(reg, dag_spec, sp).expect("dag");
+        let (sc, _) = b.create_region(RegionKind::ParForkBranch, &[]).expect("sc");
+        let (_, scv) = b
+            .emit_const(sc, ConstVal::Str("no".into()), u_f.clone(), sp)
+            .expect("scv");
+        b.set_region_results(sc, &[scv]).expect("rsc");
+        let (sa0, _) = b
+            .create_region(RegionKind::ParForkBranch, &[])
+            .expect("sa0");
+        let (_, sv0) = b
+            .emit_const(sa0, ConstVal::Int(Int::from(1)), u_f.clone(), sp)
+            .expect("sv0");
+        b.set_region_results(sa0, &[sv0]).expect("rsa0");
+        let (sa1, _) = b
+            .create_region(RegionKind::ParForkBranch, &[])
+            .expect("sa1");
+        let (_, sv1) = b
+            .emit_const(sa1, ConstVal::Int(Int::from(2)), u_f.clone(), sp)
+            .expect("sv1");
+        b.set_region_results(sa1, &[sv1]).expect("rsa1");
+        let (_, so) = b
+            .emit_par_fork(
+                reg,
+                mk_pf(
+                    (JoinMode::SpeculativeSelect, ForkMode::Guarded),
+                    0b11,
+                    Some(u_v),
+                    &[],
+                    &[sc, sa0, sa1],
+                    std::slice::from_ref(&u_f),
+                    big_q,
+                ),
+                sp,
+            )
+            .expect("spec");
+        b.set_region_results(reg, &[so[0]]).expect("r");
+        let zir = b.finish();
+        let rc = plan_module_rc(&zir).expect("rc");
+        let jit = JitModule::compile(
+            &zir,
+            &rc,
+            JitConfig {
+                opt_level: OptLevel::Speed,
+                enable_proof_opts: true,
+                atoms,
+            },
+        )
+        .expect("jit");
+        let mut rt = RtContext::new(256 * 1024);
+        let w = jit
+            .call_func_owned(fid, &mut rt, &[&OwnedWord::int(5), &OwnedWord::bool(true)])
+            .expect("call");
+        assert_eq!(w.as_raw_word().as_atom(), Some(builtin_atom::TYPE_MISMATCH));
+        assert_eq!(rt.heap.live_objects(), 0);
     }
 }
