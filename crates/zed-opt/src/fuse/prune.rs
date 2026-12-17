@@ -187,16 +187,13 @@ fn decrement_node_uses(
 }
 
 fn is_orphan_prunable(module: &ZirModule, nid: NodeId) -> bool {
-    let Some(node) = module.nodes.get(nid) else {
-        return false;
-    };
     let pure_outs = module.node_outputs(nid).unwrap_or(&[]).iter().all(|&v| {
         module
             .edge_fact(v)
             .is_some_and(|f| f.purity == Purity::Pure)
     });
     pure_outs
-        && match node.kind {
+        && module.nodes.get(nid).is_some_and(|node| match node.kind {
             NodeKind::Const(_) | NodeKind::LoadParam { .. } | NodeKind::Lambda { .. } => true,
             NodeKind::Prim(op) => matches!(
                 op,
@@ -227,7 +224,7 @@ fn is_orphan_prunable(module: &ZirModule, nid: NodeId) -> bool {
                     | PrimOp::RangeMake { .. }
             ),
             _ => false,
-        }
+        })
 }
 
 fn bump_use(live_uses: &mut [u32], v: ValueId) {

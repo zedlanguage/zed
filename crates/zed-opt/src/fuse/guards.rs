@@ -261,17 +261,6 @@ pub(crate) fn region_is_fuse_safe(
     allowed_else_handles: &[NodeId],
     allow_inner_theta: Option<RegionId>,
 ) -> bool {
-    if allowed_special_prims.is_empty()
-        && allowed_else_handles.is_empty()
-        && allow_inner_theta.is_none()
-    {
-        return idx
-            .purity
-            .region_plain_fuse_safe
-            .get(root.index())
-            .copied()
-            .unwrap_or(false);
-    }
     let mut dirty_regions = FxHashSet::default();
     let mut mark_ancestors = |mut rid: RegionId| {
         while dirty_regions.insert(rid) {
