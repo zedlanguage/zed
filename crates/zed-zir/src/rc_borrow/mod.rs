@@ -7,7 +7,13 @@
 //! Infers [`OwnershipMode::Borrowed`] vs [`OwnershipMode::Owned`] for every
 //! top-level function parameter, nested region parameter, and node operand slot
 //! via a single monotone reverse-dependency propagation over a flat CSR graph
-//! (`zed_ds::DiGraph`), avoiding quadratic per-call rescans.
+//! (`zed_ds::DiGraph`), including projected-field ownership demand across
+//! records, tuples, `Theta` loops, `Gamma` branches, `ElseHandle` regions, and
+//! direct call chains.
+
+mod proj;
+#[cfg(test)]
+mod tests;
 
 use zed_ds::{BitSet, DenseMap, DiGraphBuilder, Id, NodeId as DsNodeId};
 
@@ -73,36 +79,64 @@ pub(crate) fn infer_borrows_with_liveness(
     let mut ctx = BorrowCtx::new(module, liveness);
     ctx.collect_all()?;
     ctx.propagate();
-    Ok(materialize_borrow_plan(module, &ctx.must_own))
+    Ok(proj::materialize_borrow_plan(module, &ctx.must_own))
 }
 
-struct BorrowCtx<'a> {
-    module: &'a ZirModule,
+pub(super) struct BorrowCtx<'a> {
+    pub(super) module: &'a ZirModule,
     liveness: &'a ModuleLiveness,
+    v_count: u32,
     root_ctrl_node: DenseMap<RegionId, Option<NodeId>>,
-    fixed_borrowed: BitSet,
+    pub(super) fixed_borrowed: BitSet,
     must_own: BitSet,
-    stack: Vec<ValueId>,
+    demand: BitSet,
+    stack: Vec<u32>,
     gb: DiGraphBuilder,
     siblings: Vec<ValueId>,
 }
 
 impl<'a> BorrowCtx<'a> {
     fn new(module: &'a ZirModule, liveness: &'a ModuleLiveness) -> Self {
-        let v_count = module.values.len();
+        let v_len = module.values.len();
         Self {
             module,
             liveness,
+            v_count: v_len as u32,
             root_ctrl_node: compute_root_ctrl_nodes(module, liveness),
             fixed_borrowed: collect_fixed_borrowed(module),
-            must_own: BitSet::with_capacity(v_count),
+            must_own: BitSet::with_capacity(v_len),
+            demand: BitSet::with_capacity(v_len),
             stack: Vec::new(),
-            gb: DiGraphBuilder::with_nodes(v_count),
+            gb: DiGraphBuilder::with_nodes(v_len.saturating_mul(2)),
             siblings: Vec::new(),
         }
     }
 
-    fn is_local_candidate(&self, rid: RegionId, vid: ValueId) -> bool {
+    #[inline]
+    fn demand_node(&self, vid: ValueId) -> DsNodeId {
+        DsNodeId(self.v_count + vid.0)
+    }
+
+    pub(super) fn seed_demand(&mut self, vid: ValueId) {
+        if self.demand.insert(vid.index()) {
+            self.stack.push(self.v_count + vid.0);
+        }
+    }
+
+    pub(super) fn add_demand_edge(&mut self, from: ValueId, to: ValueId) {
+        self.gb
+            .add_edge(self.demand_node(from), self.demand_node(to));
+    }
+
+    pub(super) fn add_demand_to_own_edge(&mut self, from: ValueId, to: ValueId) {
+        self.gb.add_edge(self.demand_node(from), DsNodeId(to.0));
+    }
+
+    pub(super) fn add_own_to_demand_edge(&mut self, from: ValueId, to: ValueId) {
+        self.gb.add_edge(DsNodeId(from.0), self.demand_node(to));
+    }
+
+    pub(super) fn is_local_candidate(&self, rid: RegionId, vid: ValueId) -> bool {
         if self.fixed_borrowed.contains(vid.index()) {
             return false;
         }
@@ -136,7 +170,7 @@ impl<'a> BorrowCtx<'a> {
 
     fn seed(&mut self, vid: ValueId) {
         if !self.fixed_borrowed.contains(vid.index()) && self.must_own.insert(vid.index()) {
-            self.stack.push(vid);
+            self.stack.push(vid.0);
         }
     }
 
@@ -172,6 +206,11 @@ impl<'a> BorrowCtx<'a> {
 
     fn collect_all(&mut self) -> Result<(), ZirError> {
         for (rid, region) in self.module.regions.iter_enumerated() {
+            for &param in &region.params {
+                if self.is_local_candidate(rid, param) {
+                    self.add_demand_to_own_edge(param, param);
+                }
+            }
             let allow_outer_res = region.kind != crate::ir::RegionKind::ElseBody;
             for &res in &region.results {
                 let local_res = self.module.values.get(res).is_some_and(|d| d.region == rid);
@@ -196,6 +235,8 @@ impl<'a> BorrowCtx<'a> {
                 count: self.module.nodes.len(),
             })?;
         let inputs = self.module.node_inputs(nid).unwrap_or(&[]);
+
+        proj::collect_proj_node(self, nid, node.kind, inputs);
 
         match node.kind {
             NodeKind::Prim(op) => {
@@ -287,8 +328,6 @@ impl<'a> BorrowCtx<'a> {
     }
 
     fn collect_else(&mut self, arms: IdSpan, default_arm: Option<RegionId>) {
-        // Forwarded ElseHandle params are fixed Borrowed; only caught failure atoms
-        // (`params[0]`) start Owned.
         let handlers: Vec<RegionId> = self
             .module
             .else_arms(arms)
@@ -307,10 +346,17 @@ impl<'a> BorrowCtx<'a> {
     fn propagate(&mut self) {
         let dep_graph = std::mem::replace(&mut self.gb, DiGraphBuilder::with_nodes(0)).build();
         while let Some(u) = self.stack.pop() {
-            for &v in dep_graph.successors(DsNodeId(u.0)) {
-                let v_idx = v.index();
-                if !self.fixed_borrowed.contains(v_idx) && self.must_own.insert(v_idx) {
-                    self.stack.push(ValueId(v.0));
+            for &v in dep_graph.successors(DsNodeId(u)) {
+                if v.0 < self.v_count {
+                    let v_idx = v.index();
+                    if !self.fixed_borrowed.contains(v_idx) && self.must_own.insert(v_idx) {
+                        self.stack.push(v.0);
+                    }
+                } else {
+                    let d_idx = (v.0 - self.v_count) as usize;
+                    if self.demand.insert(d_idx) {
+                        self.stack.push(v.0);
+                    }
                 }
             }
         }
@@ -393,106 +439,4 @@ fn collect_fixed_borrowed(module: &ZirModule) -> BitSet {
         }
     }
     fixed
-}
-
-fn materialize_borrow_plan(module: &ZirModule, must_own: &BitSet) -> BorrowPlan {
-    let mut region_param_modes = DenseMap::with_capacity(module.regions.len());
-    for (rid, r) in module.regions.iter_enumerated() {
-        let modes = r
-            .params
-            .iter()
-            .map(|&p| mode_of(must_own.contains(p.index())))
-            .collect();
-        region_param_modes.insert(rid, modes);
-    }
-    let mut func_param_modes = DenseMap::with_capacity(module.funcs.len());
-    for (fid, f) in module.funcs.iter_enumerated() {
-        func_param_modes.insert(
-            fid,
-            region_param_modes.get(f.body).cloned().unwrap_or_default(),
-        );
-    }
-    let mut node_input_modes = DenseMap::with_capacity(module.nodes.len());
-    for (nid, node) in module.nodes.iter_enumerated() {
-        let ins = module.node_inputs(nid).unwrap_or(&[]);
-        node_input_modes.insert(
-            nid,
-            compute_node_input_modes(module, node.kind, ins, &region_param_modes),
-        );
-    }
-    BorrowPlan {
-        func_param_modes,
-        region_param_modes,
-        node_input_modes,
-    }
-}
-
-fn compute_node_input_modes(
-    module: &ZirModule,
-    kind: NodeKind,
-    inputs: &[ValueId],
-    region_param_modes: &DenseMap<RegionId, Vec<OwnershipMode>>,
-) -> Vec<OwnershipMode> {
-    let reg_mode = |rid: RegionId, slot: usize| -> Option<OwnershipMode> {
-        region_param_modes
-            .get(rid)
-            .and_then(|m| m.get(slot))
-            .copied()
-    };
-    inputs
-        .iter()
-        .enumerate()
-        .map(|(slot, &inp)| {
-            if !value_needs_rc(module, inp) {
-                return OwnershipMode::Borrowed;
-            }
-            match kind {
-                NodeKind::Prim(op) => mode_of(prim_consumes_slot(op, slot)),
-                NodeKind::Lambda { .. } => OwnershipMode::Owned,
-                NodeKind::Apply {
-                    target: ApplyTarget::Direct(fid),
-                } => module
-                    .funcs
-                    .get(fid)
-                    .and_then(|f| reg_mode(f.body, slot))
-                    .unwrap_or(OwnershipMode::Owned),
-                NodeKind::Apply {
-                    target: ApplyTarget::Indirect,
-                }
-                | NodeKind::PortCall {
-                    op: PortOp::Push | PortOp::Sync,
-                    ..
-                } => mode_of(slot > 0),
-                NodeKind::Gamma { branches } => {
-                    let any_owned = slot > 0
-                        && module
-                            .gamma_branches(branches)
-                            .unwrap_or(&[])
-                            .iter()
-                            .any(|&br| reg_mode(br, slot - 1) == Some(OwnershipMode::Owned));
-                    mode_of(any_owned)
-                }
-                NodeKind::Theta { body } => reg_mode(body, slot).unwrap_or(OwnershipMode::Owned),
-                NodeKind::Const(_)
-                | NodeKind::ParBool { .. }
-                | NodeKind::ParFork { .. }
-                | NodeKind::DagSchedule { .. }
-                | NodeKind::ElseHandle { .. }
-                | NodeKind::PortCall {
-                    op: PortOp::Read, ..
-                }
-                | NodeKind::LoadParam { .. }
-                | NodeKind::Return => OwnershipMode::Borrowed,
-            }
-        })
-        .collect()
-}
-
-#[inline]
-const fn mode_of(owned: bool) -> OwnershipMode {
-    if owned {
-        OwnershipMode::Owned
-    } else {
-        OwnershipMode::Borrowed
-    }
 }
