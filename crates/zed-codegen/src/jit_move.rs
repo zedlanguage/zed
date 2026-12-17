@@ -107,7 +107,13 @@ impl JitModule {
         ctx: &mut RtContext,
         args: &mut [JitArg<'_>],
     ) -> Result<OwnedWord, CodegenError> {
-        let fid = self.resolve_unique_func(name)?;
+        let fid = match self.resolve_unique_func(name) {
+            Ok(fid) => fid,
+            Err(err) => {
+                release_all_moved(ctx, args);
+                return Err(err);
+            }
+        };
         self.call_func_move(fid, ctx, args)
     }
 

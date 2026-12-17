@@ -182,6 +182,17 @@ pub(crate) fn map_rpc_rt_err(err: RtError) -> CodegenError {
     CodegenError::Runtime(err.to_string())
 }
 
+fn verify_rpc_words_owned(ctx: &RtContext, words: [&OwnedWord; 3]) -> Result<(), CodegenError> {
+    for ow in words {
+        if !ctx.heap.owns_word(ow) {
+            return Err(CodegenError::Runtime(
+                "RPC OwnedWord argument does not belong to this RtHeap".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl RpcNativeClientJit {
     /// Compiles native Cranelift JIT stubs for RPC frame encode, decode, and
     /// full client->wire->server->wire->client round-trip calls.
@@ -233,6 +244,7 @@ impl RpcNativeClientJit {
         payload: &OwnedWord,
         as_utf8: bool,
     ) -> Result<OwnedWord, CodegenError> {
+        verify_rpc_words_owned(ctx, [route, digest, payload])?;
         let (rt, rp) = (route.tag(), route.payload_bits());
         let (dt, dp) = (digest.tag(), digest.payload_bits());
         let (pt, pp) = (payload.tag(), payload.payload_bits());
@@ -264,6 +276,7 @@ impl RpcNativeClientJit {
         route: &OwnedWord,
         payload: &OwnedWord,
     ) -> Result<OwnedWord, CodegenError> {
+        verify_rpc_words_owned(ctx, [digest, route, payload])?;
         let (dt, dp) = (digest.tag(), digest.payload_bits());
         let (rt, rp) = (route.tag(), route.payload_bits());
         let (pt, pp) = (payload.tag(), payload.payload_bits());
@@ -293,6 +306,7 @@ impl RpcNativeClientJit {
         expected_route: &OwnedWord,
         frame: &OwnedWord,
     ) -> Result<OwnedWord, CodegenError> {
+        verify_rpc_words_owned(ctx, [expected_digest, expected_route, frame])?;
         let (dt, dp) = (expected_digest.tag(), expected_digest.payload_bits());
         let (rt, rp) = (expected_route.tag(), expected_route.payload_bits());
         let (ft, fp) = (frame.tag(), frame.payload_bits());

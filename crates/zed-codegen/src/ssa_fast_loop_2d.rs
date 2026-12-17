@@ -186,6 +186,105 @@ fn emit_2d_preheader_check<M: Module>(
     b.block_params(done_blk)[0]
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D skew pre-loop emission context"
+)]
+fn emit_2d_skew_entry<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    outer_body: RegionId,
+    outer_params: &[ValueId],
+    init_vals: &[SsaVal],
+    plan: &Fast2dPlan,
+    scratch_ptr: Value,
+    inner_excl: Value,
+    need_cap: Value,
+    outer_hdr: Block,
+    outer_exit: Block,
+) -> Result<(), CodegenError> {
+    let outer_b0 = plan.outer_bound.materialize(&mut fl.builder);
+    let outer_excl = if plan.outer_inclusive {
+        fl.builder.ins().iadd_imm_s(outer_b0, 1)
+    } else {
+        outer_b0
+    };
+    let iv0_p1 = fl.builder.ins().iadd_imm_s(plan.outer_iv0, 1);
+    let has_2_rows = fl
+        .builder
+        .ins()
+        .icmp(IntCC::SignedLessThan, iv0_p1, outer_excl);
+    let has_2_cols = fl
+        .builder
+        .ins()
+        .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, inner_excl, 2);
+    let use_skew = fl.builder.ins().band(has_2_rows, has_2_cols);
+    let skew_outer = fl.builder.create_block();
+    for _ in 0..3 {
+        fl.builder.append_block_param(skew_outer, types::I64);
+    }
+    let init_args = [
+        BlockArg::Value(plan.outer_iv0),
+        BlockArg::Value(plan.row_init_ptr),
+        BlockArg::Value(scratch_ptr),
+    ];
+    fl.builder
+        .ins()
+        .brif(use_skew, skew_outer, &init_args, outer_hdr, &init_args);
+
+    fl.builder.switch_to_block(skew_outer);
+    let sp = fl.builder.block_params(skew_outer).to_vec();
+    let (si, srow, sout) = (sp[0], sp[1], sp[2]);
+    let heap_tag_s = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
+    for (k, (&bp, &iv)) in outer_params.iter().zip(init_vals.iter()).enumerate() {
+        if k != plan.outer_iv_idx && k != plan.row_slot {
+            fl.set_val(bp, iv);
+        }
+    }
+    ssa_fast_loop_2d_skew::emit_2d_skewed_pair(
+        fl,
+        outer_body,
+        outer_params,
+        plan,
+        si,
+        srow,
+        sout,
+        heap_tag_s,
+        inner_excl,
+        need_cap,
+    )?;
+    let si_next = fl.builder.ins().iadd_imm_s(si, 2);
+    let si_next_p1 = fl.builder.ins().iadd_imm_s(si_next, 1);
+    let more_pairs = fl
+        .builder
+        .ins()
+        .icmp(IntCC::SignedLessThan, si_next_p1, outer_excl);
+    let skew_rem = fl.builder.create_block();
+    let step_args = [
+        BlockArg::Value(si_next),
+        BlockArg::Value(sout),
+        BlockArg::Value(srow),
+    ];
+    fl.builder
+        .ins()
+        .brif(more_pairs, skew_outer, &step_args, skew_rem, &[]);
+    fl.builder.seal_block(skew_outer);
+
+    fl.builder.switch_to_block(skew_rem);
+    fl.builder.seal_block(skew_rem);
+    let has_rem = fl
+        .builder
+        .ins()
+        .icmp(IntCC::SignedLessThan, si_next, outer_excl);
+    fl.builder.ins().brif(
+        has_rem,
+        outer_hdr,
+        &step_args,
+        outer_exit,
+        &[BlockArg::Value(si_next), BlockArg::Value(sout)],
+    );
+    Ok(())
+}
+
 fn emit_2d_fast_body<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     outer_body: RegionId,
@@ -229,94 +328,18 @@ fn emit_2d_fast_body<M: Module>(
     fl.builder.append_block_param(outer_exit, types::I64); // final_row_ptr
 
     if ssa_fast_loop_2d_skew::can_skew_2x(fl.mctx.zir, plan) {
-        let outer_b0 = plan.outer_bound.materialize(&mut fl.builder);
-        let outer_excl = if plan.outer_inclusive {
-            fl.builder.ins().iadd_imm_s(outer_b0, 1)
-        } else {
-            outer_b0
-        };
-        let iv0_p1 = fl.builder.ins().iadd_imm_s(plan.outer_iv0, 1);
-        let has_2_rows = fl
-            .builder
-            .ins()
-            .icmp(IntCC::SignedLessThan, iv0_p1, outer_excl);
-        let has_2_cols =
-            fl.builder
-                .ins()
-                .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, inner_excl, 2);
-        let use_skew = fl.builder.ins().band(has_2_rows, has_2_cols);
-
-        let skew_outer = fl.builder.create_block();
-        fl.builder.append_block_param(skew_outer, types::I64);
-        fl.builder.append_block_param(skew_outer, types::I64);
-        fl.builder.append_block_param(skew_outer, types::I64);
-        let init_args = [
-            BlockArg::Value(plan.outer_iv0),
-            BlockArg::Value(plan.row_init_ptr),
-            BlockArg::Value(scratch_ptr),
-        ];
-        fl.builder
-            .ins()
-            .brif(use_skew, skew_outer, &init_args, outer_hdr, &init_args);
-
-        fl.builder.switch_to_block(skew_outer);
-        let sp = fl.builder.block_params(skew_outer).to_vec();
-        let (si, srow, sout) = (sp[0], sp[1], sp[2]);
-        let heap_tag_s = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
-        for (k, (&bp, &iv)) in outer_params.iter().zip(init_vals.iter()).enumerate() {
-            if k != plan.outer_iv_idx && k != plan.row_slot {
-                fl.set_val(bp, iv);
-            }
-        }
-        ssa_fast_loop_2d_skew::emit_2d_skewed_pair(
+        emit_2d_skew_entry(
             fl,
             outer_body,
             outer_params,
+            init_vals,
             plan,
-            si,
-            srow,
-            sout,
-            heap_tag_s,
+            scratch_ptr,
             inner_excl,
             need_cap,
-        )?;
-        let si_next = fl.builder.ins().iadd_imm_s(si, 2);
-        let si_next_p1 = fl.builder.ins().iadd_imm_s(si_next, 1);
-        let more_pairs = fl
-            .builder
-            .ins()
-            .icmp(IntCC::SignedLessThan, si_next_p1, outer_excl);
-        let skew_rem = fl.builder.create_block();
-        fl.builder.ins().brif(
-            more_pairs,
-            skew_outer,
-            &[
-                BlockArg::Value(si_next),
-                BlockArg::Value(sout),
-                BlockArg::Value(srow),
-            ],
-            skew_rem,
-            &[],
-        );
-        fl.builder.seal_block(skew_outer);
-
-        fl.builder.switch_to_block(skew_rem);
-        fl.builder.seal_block(skew_rem);
-        let has_rem = fl
-            .builder
-            .ins()
-            .icmp(IntCC::SignedLessThan, si_next, outer_excl);
-        fl.builder.ins().brif(
-            has_rem,
             outer_hdr,
-            &[
-                BlockArg::Value(si_next),
-                BlockArg::Value(sout),
-                BlockArg::Value(srow),
-            ],
             outer_exit,
-            &[BlockArg::Value(si_next), BlockArg::Value(sout)],
-        );
+        )?;
     } else {
         fl.builder.ins().jump(
             outer_hdr,

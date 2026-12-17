@@ -39,67 +39,11 @@ pub fn emit_port_call<M: Module>(
     inputs: &[ValueId],
     outputs: &[ValueId],
 ) -> Result<Vec<SsaVal>, CodegenError> {
-    let at = fl.mctx.atoms;
     match op {
-        PortOp::Read => {
-            let sym = if at.clock_port != u32::MAX && port.0 == at.clock_port {
-                fl.mctx.rt.port_clock_now
-            } else if at.stdin_port == u32::MAX
-                || port.0 == at.stdin_port
-                || port.0 == at.stdio_port
-            {
-                fl.mctx.rt.port_stdin
-            } else {
-                return Err(CodegenError::Backend(format!(
-                    "unsupported PortOp::Read target port {port:?}"
-                )));
-            };
-            let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[fl.ctx_val]);
-            let (raw0, raw1) = {
-                let r = fl.builder.inst_results(call);
-                (r[0], r[1])
-            };
-            let (r0, r1) = translate_port_word(fl, raw0, raw1);
-            let v_repr = outputs
-                .first()
-                .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
-            let val = unbox_from_word(&mut fl.builder, v_repr, r0, r1);
-            Ok(vec![val, SsaVal::Unit])
-        }
-        PortOp::Push => {
-            let sym = if port.0 == at.stderr_port {
-                fl.mctx.rt.port_stderr
-            } else if at.log_port != u32::MAX && port.0 == at.log_port {
-                fl.mctx.rt.ports.log_write
-            } else if at.stdout_port == u32::MAX
-                || port.0 == at.stdout_port
-                || port.0 == at.stdio_port
-            {
-                fl.mctx.rt.port_stdout
-            } else {
-                return Err(CodegenError::Backend(format!(
-                    "unsupported PortOp::Push target port {port:?}"
-                )));
-            };
-            let pv = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
-            let (wt, wp) = box_to_word(&mut fl.builder, pv);
-            let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
-            let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
-            let (r0, r1) = {
-                let r = fl.builder.inst_results(call);
-                (r[0], r[1])
-            };
-            emit_port_promotions(fl, inputs, r0);
-            let dec_in = inputs.get(1).map_or(fl.mctx.rt.dec_rc_atomic, |&v| {
-                fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, v)
-            });
-            let dec_in_ref = fl.mctx.clif.declare_func_in_func(dec_in, fl.builder.func);
-            fl.builder.ins().call(dec_in_ref, &[fl.ctx_val, wt, wp]);
-            emit_port_word_dec(fl, inputs, outputs, r0, r1);
-            Ok(vec![SsaVal::Unit])
-        }
+        PortOp::Read => emit_port_read(fl, port, outputs),
+        PortOp::Push => emit_port_push(fl, port, inputs, outputs),
         PortOp::Sync => {
+            let at = fl.mctx.atoms;
             if let Some(op) = port_sync_op_code(fl.mctx.zir, inputs) {
                 return ext::emit_port_sync_op(fl, op, inputs, outputs);
             }
@@ -116,6 +60,71 @@ pub fn emit_port_call<M: Module>(
             Ok(emit_port_sync(fl, inputs, outputs))
         }
     }
+}
+
+fn emit_port_read<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    port: SymId,
+    outputs: &[ValueId],
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let at = fl.mctx.atoms;
+    let sym = if at.clock_port != u32::MAX && port.0 == at.clock_port {
+        fl.mctx.rt.port_clock_now
+    } else if at.stdin_port == u32::MAX || port.0 == at.stdin_port || port.0 == at.stdio_port {
+        fl.mctx.rt.port_stdin
+    } else {
+        return Err(CodegenError::Backend(format!(
+            "unsupported PortOp::Read target port {port:?}"
+        )));
+    };
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    let call = fl.builder.ins().call(callee, &[fl.ctx_val]);
+    let (raw0, raw1) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    let (r0, r1) = translate_port_word(fl, raw0, raw1);
+    let v_repr = outputs
+        .first()
+        .map_or(ValRepr::BoxedWord, |&v| fl.mctx.opt.repr(v));
+    let val = unbox_from_word(&mut fl.builder, v_repr, r0, r1);
+    Ok(vec![val, SsaVal::Unit])
+}
+
+fn emit_port_push<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    port: SymId,
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) -> Result<Vec<SsaVal>, CodegenError> {
+    let at = fl.mctx.atoms;
+    let sym = if port.0 == at.stderr_port {
+        fl.mctx.rt.port_stderr
+    } else if at.log_port != u32::MAX && port.0 == at.log_port {
+        fl.mctx.rt.ports.log_write
+    } else if at.stdout_port == u32::MAX || port.0 == at.stdout_port || port.0 == at.stdio_port {
+        fl.mctx.rt.port_stdout
+    } else {
+        return Err(CodegenError::Backend(format!(
+            "unsupported PortOp::Push target port {port:?}"
+        )));
+    };
+    let pv = inputs.get(1).map_or(SsaVal::Unit, |&v| fl.val(v));
+    let (wt, wp) = box_to_word(&mut fl.builder, pv);
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    let call = fl.builder.ins().call(callee, &[fl.ctx_val, wt, wp]);
+    let (r0, r1) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    emit_port_promotions(fl, inputs, r0);
+    let dec_in = inputs.get(1).map_or(fl.mctx.rt.dec_rc_atomic, |&v| {
+        fl.mctx.share.rc_dec_sym(fl.mctx.zir, &fl.mctx.rt, v)
+    });
+    let dec_in_ref = fl.mctx.clif.declare_func_in_func(dec_in, fl.builder.func);
+    fl.builder.ins().call(dec_in_ref, &[fl.ctx_val, wt, wp]);
+    emit_port_word_dec(fl, inputs, outputs, r0, r1);
+    Ok(vec![SsaVal::Unit])
 }
 
 fn emit_port_sync<M: Module>(

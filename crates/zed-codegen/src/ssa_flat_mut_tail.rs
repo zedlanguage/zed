@@ -367,11 +367,12 @@ fn scan_tail_ctrl_or_other(
             for &iv in nins {
                 let r = resolve_root(&scan.aliases, iv);
                 if param_set.contains(&r) {
-                    if is_exit_only {
-                        scan.exit_escaped.insert(r);
+                    let dst = if is_exit_only {
+                        &mut scan.exit_escaped
                     } else {
-                        scan.disqualified.insert(r);
-                    }
+                        &mut scan.disqualified
+                    };
+                    dst.insert(r);
                 }
             }
             if let NodeKind::Theta { body: tb } = kind {

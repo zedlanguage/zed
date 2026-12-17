@@ -303,6 +303,14 @@ fn scan_body_opt_facts<M: Module>(
         }
     }
 
+    BodyOptScan {
+        shift_candidates: collect_shift_candidates(&uncond_reads),
+        inv_scalars,
+        has_array_set,
+    }
+}
+
+fn collect_shift_candidates(uncond_reads: &FastHashMap<(Value, i64), ObjTag>) -> Vec<ShiftRegPlan> {
     let mut shift_candidates = Vec::new();
     let mut used_keys: FastHashSet<(Value, i64)> = FastHashSet::default();
     let mut keys: Vec<(Value, i64)> = uncond_reads.keys().copied().collect();
@@ -326,12 +334,7 @@ fn scan_body_opt_facts<M: Module>(
             });
         }
     }
-
-    BodyOptScan {
-        shift_candidates,
-        inv_scalars,
-        has_array_set,
-    }
+    shift_candidates
 }
 
 #[expect(
