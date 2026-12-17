@@ -1,6 +1,5 @@
-//! Indexing lookup classification (`receiver[key]`) under Zed's lookup
-//! miss-atom law (`design/04-01 §3.1`), supporting direct collections as well
-//! as narrowed `Union`, `Inter`, and `Diff` collection receivers.
+//! Indexing lookup classification (`receiver[key]`) under Zed's lookup miss-atom law
+//! (`design/04-01 §3.1`), for direct and set-theoretic (`Union`/`Inter`/`Diff`) receivers.
 
 use zed_domains::{Bound, IntDomain, Interval};
 use zed_hash::FastHashMap;
@@ -15,7 +14,7 @@ use crate::subtype::{is_disjoint, is_equiv, is_subtype};
 /// Missing-key failure atom prescribed by Zed's lookup miss-atom law.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissAtomKind {
-    /// Exact contiguous integer-interval or rank-indexed lookup (`[T]`, `Bytes`, `Range`, `int[a..b] -> V`).
+    /// Contiguous integer-interval / rank-indexed lookup (`[T]`, `Bytes`, `Range`, `int[a..b] -> V`).
     OutOfBounds,
     /// Partial or general keyed map/set lookup (`Map(K, V)`, `K ->? V`, `L .. U -> V`, `Set(T)`).
     NotFound,
@@ -418,27 +417,22 @@ fn classify_array_lookup(
     len: Option<&IntDomain>,
     key_ty: TypeId,
 ) -> LookupOutcome {
-    let max_idx = len.and_then(|d| match d.interval().hi() {
-        Some(Bound::Finite(hi)) => Some(hi.sub(&Int::one())),
-        _ => None,
-    });
-    let valid_iv = match max_idx {
-        Some(hi) => Interval::closed(Bound::Finite(Int::zero()), Bound::Finite(hi)),
-        None => Interval::at_least(Int::zero()),
+    let valid_iv = match len.and_then(|d| d.interval().hi()) {
+        Some(Bound::Finite(hi)) => Interval::closed(
+            Bound::Finite(Int::zero()),
+            Bound::Finite(hi.sub(&Int::one())),
+        ),
+        _ => Interval::at_least(Int::zero()),
     };
     let valid_ty = arena.int_interval(valid_iv);
     if valid_ty == arena.never || is_disjoint(arena, key_ty, valid_ty).unwrap_or(false) {
         return LookupOutcome::AlwaysMiss;
     }
-    if let Some(d) = len
-        && let Some(Bound::Finite(lo)) = d.interval().lo()
+    if let Some(Bound::Finite(lo)) = len.and_then(|d| d.interval().lo())
         && lo > &Int::zero()
     {
-        let guar_iv = Interval::closed(
-            Bound::Finite(Int::zero()),
-            Bound::Finite(lo.sub(&Int::one())),
-        );
-        let guar_ty = arena.int_interval(guar_iv);
+        let hi = Bound::Finite(lo.sub(&Int::one()));
+        let guar_ty = arena.int_interval(Interval::closed(Bound::Finite(Int::zero()), hi));
         if is_subtype(arena, key_ty, guar_ty).unwrap_or(false) {
             return LookupOutcome::Total(elem);
         }

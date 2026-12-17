@@ -17,7 +17,6 @@ use zed_ds::{Arena, Id};
 use zed_hash::FastHashMap;
 use zed_intern::SymId;
 
-use crate::arena_ops::{build_diff, build_inter, build_union};
 use crate::arena_repr::compute_node_carriers;
 pub(crate) use crate::arena_repr::is_int_top;
 use crate::carrier::CarrierMask;
@@ -448,7 +447,6 @@ impl TypeArena {
     pub fn atom(&mut self, tag: SymId) -> TypeId {
         self.intern_raw(TypeNode::Atom(tag))
     }
-
     /// Interns a payload-carrying atom `#tag(payload)` (`never` payload collapses to `never`).
     pub fn atom_payload(&mut self, tag: SymId, payload: TypeId) -> TypeId {
         if payload == self.never {
@@ -457,7 +455,6 @@ impl TypeArena {
             self.intern_raw(TypeNode::AtomPayload { tag, payload })
         }
     }
-
     /// Interns `#tag(..)` (an atom `#tag` carrying any payload).
     pub fn atom_any_payload(&mut self, tag: SymId) -> TypeId {
         self.intern_raw(TypeNode::AtomPayload {
@@ -482,25 +479,5 @@ impl TypeArena {
     pub fn func(&mut self, params: impl IntoIterator<Item = TypeId>, ret: TypeId) -> TypeId {
         let params: Box<[TypeId]> = params.into_iter().collect();
         self.intern_raw(TypeNode::Fn { params, ret })
-    }
-
-    /// Interns canonical complement `!inner` (`!never = any`, `!any = never`, `!!T = T`).
-    pub fn neg(&mut self, inner: TypeId) -> TypeId {
-        self.try_neg(inner).unwrap_or(self.never)
-    }
-
-    /// Interns a canonical set-theoretic union `A | B | ...` in `O(k log k)`.
-    pub fn union(&mut self, members: impl IntoIterator<Item = TypeId>) -> TypeId {
-        build_union(self, members.into_iter().collect())
-    }
-
-    /// Interns a canonical set-theoretic intersection `A & B & ...` in `O(k log k)`.
-    pub fn inter(&mut self, members: impl IntoIterator<Item = TypeId>) -> TypeId {
-        build_inter(self, members.into_iter().collect())
-    }
-
-    /// Interns a canonical set-theoretic difference `lhs \ rhs`.
-    pub fn diff(&mut self, lhs: TypeId, rhs: TypeId) -> TypeId {
-        build_diff(self, lhs, rhs)
     }
 }

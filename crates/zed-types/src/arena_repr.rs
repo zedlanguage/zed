@@ -9,6 +9,7 @@ use zed_hash::FastHashSet;
 use zed_num::Int;
 
 use crate::arena::{TypeArena, TypeId, TypeNode};
+use crate::arena_ops::{build_diff, build_inter, build_union};
 use crate::carrier::{Carrier, CarrierMask, ValueRepr};
 use crate::coll_rules::is_finite_type;
 use crate::float_domain::FloatDomain;
@@ -390,4 +391,26 @@ pub(crate) fn is_unconstrained_nonneg(dom: &IntDomain) -> bool {
                 hi: Bound::PosInf,
             } if lo.is_zero()
         )
+}
+
+impl TypeArena {
+    /// Interns canonical complement `!inner` (`!never = any`, `!any = never`, `!!T = T`).
+    pub fn neg(&mut self, inner: TypeId) -> TypeId {
+        self.try_neg(inner).unwrap_or(self.never)
+    }
+
+    /// Interns a canonical set-theoretic union `A | B | ...` in `O(k log k)`.
+    pub fn union(&mut self, members: impl IntoIterator<Item = TypeId>) -> TypeId {
+        build_union(self, members.into_iter().collect())
+    }
+
+    /// Interns a canonical set-theoretic intersection `A & B & ...` in `O(k log k)`.
+    pub fn inter(&mut self, members: impl IntoIterator<Item = TypeId>) -> TypeId {
+        build_inter(self, members.into_iter().collect())
+    }
+
+    /// Interns a canonical set-theoretic difference `lhs \ rhs`.
+    pub fn diff(&mut self, lhs: TypeId, rhs: TypeId) -> TypeId {
+        build_diff(self, lhs, rhs)
+    }
 }

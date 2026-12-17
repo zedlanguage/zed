@@ -186,76 +186,114 @@ fn check_monotone_emptiness_in_body(
         let Some(node) = arena.get(id) else {
             continue;
         };
-        match node {
-            TypeNode::Neg(inner) => {
-                if reaches_group_var_memo(arena, *inner, depth, group_len, &mut reach_memo) {
-                    return Err(MuError::NonMonotoneEmptiness {
-                        detail: "recursive variable appears under complement `!`".to_owned(),
-                    });
-                }
-            }
-            TypeNode::Diff(lhs, rhs) => {
-                if reaches_group_var_memo(arena, *rhs, depth, group_len, &mut reach_memo) {
-                    return Err(MuError::NonMonotoneEmptiness {
-                        detail: "recursive variable appears on the right-hand side of `\\`"
-                            .to_owned(),
-                    });
-                }
-                stack.push((*lhs, depth, true));
-            }
-            TypeNode::Inter(items) => {
-                for &c in items.iter() {
-                    stack.push((c, depth, true));
-                }
-            }
-            TypeNode::Fn { params, ret } => {
-                check_fn_monotone(
-                    arena,
-                    params,
-                    *ret,
-                    depth,
-                    group_len,
-                    under_meet,
-                    &mut reach_memo,
-                )?;
-                stack.push((*ret, depth, under_meet));
-                stack.extend(params.iter().map(|&p| (p, depth, under_meet)));
-            }
-            TypeNode::Morphism {
-                guarantee,
-                permission,
-                val,
-                finite,
-            } => {
-                let m = (*guarantee, *permission, *val, *finite);
-                check_morphism_monotone(arena, m, depth, group_len, under_meet, &mut reach_memo)?;
-                stack.extend([
-                    (*guarantee, depth, under_meet),
-                    (*permission, depth, under_meet),
-                    (*val, depth, under_meet),
-                ]);
-            }
-            TypeNode::BiMap { key, val, total } => {
-                let g = if *total { *key } else { arena.never };
-                check_morphism_monotone(
-                    arena,
-                    (g, *key, *val, true),
-                    depth,
-                    group_len,
-                    under_meet,
-                    &mut reach_memo,
-                )?;
-                stack.extend([(*key, depth, under_meet), (*val, depth, under_meet)]);
-            }
-            TypeNode::Mu { body: inner, .. } => {
-                stack.push((*inner, depth.saturating_add(1), under_meet));
-            }
-            _ => {
-                child_buf.clear();
-                push_all_children(node, depth, &mut child_buf);
-                stack.extend(child_buf.drain(..).map(|(c, d)| (c, d, under_meet)));
+        step_monotone_node(
+            arena,
+            node,
+            (depth, group_len, under_meet),
+            &mut reach_memo,
+            &mut child_buf,
+            &mut stack,
+        )?;
+    }
+    Ok(())
+}
+
+fn step_monotone_node(
+    arena: &TypeArena,
+    node: &TypeNode,
+    (depth, group_len, under_meet): (u32, u32, bool),
+    reach_memo: &mut FastHashMap<(TypeId, u32), bool>,
+    child_buf: &mut Vec<(TypeId, u32)>,
+    stack: &mut Vec<(TypeId, u32, bool)>,
+) -> Result<(), MuError> {
+    match node {
+        TypeNode::Neg(inner) => {
+            if reaches_group_var_memo(arena, *inner, depth, group_len, reach_memo) {
+                return Err(MuError::NonMonotoneEmptiness {
+                    detail: "recursive variable appears under complement `!`".to_owned(),
+                });
             }
         }
+        TypeNode::Diff(lhs, rhs) => {
+            if reaches_group_var_memo(arena, *rhs, depth, group_len, reach_memo) {
+                return Err(MuError::NonMonotoneEmptiness {
+                    detail: "recursive variable appears on the right-hand side of `\\`".to_owned(),
+                });
+            }
+            stack.push((*lhs, depth, true));
+        }
+        TypeNode::Inter(items) => stack.extend(items.iter().map(|&c| (c, depth, true))),
+        TypeNode::Fn { params, ret } => {
+            check_fn_monotone(
+                arena, params, *ret, depth, group_len, under_meet, reach_memo,
+            )?;
+            stack.push((*ret, depth, under_meet));
+            stack.extend(params.iter().map(|&p| (p, depth, under_meet)));
+        }
+        TypeNode::Morphism {
+            guarantee,
+            permission,
+            val,
+            finite,
+        } => {
+            let parts = (*guarantee, *permission, *val, *finite);
+            check_morphism_monotone(arena, parts, depth, group_len, under_meet, reach_memo)?;
+            stack.extend([
+                (*guarantee, depth, under_meet),
+                (*permission, depth, under_meet),
+                (*val, depth, under_meet),
+            ]);
+        }
+        TypeNode::BiMap { key, val, total } => {
+            check_bimap_monotone(
+                arena,
+                (*key, *val, *total),
+                depth,
+                group_len,
+                under_meet,
+                reach_memo,
+            )?;
+            stack.extend([(*key, depth, under_meet), (*val, depth, under_meet)]);
+        }
+        TypeNode::Mu { body: inner, .. } => {
+            stack.push((*inner, depth.saturating_add(1), under_meet))
+        }
+        _ => {
+            child_buf.clear();
+            push_all_children(node, depth, child_buf);
+            stack.extend(child_buf.drain(..).map(|(c, d)| (c, d, under_meet)));
+        }
+    }
+    Ok(())
+}
+
+fn check_bimap_monotone(
+    arena: &TypeArena,
+    (key, val, total): (TypeId, TypeId, bool),
+    depth: u32,
+    group_len: u32,
+    under_meet: bool,
+    reach_memo: &mut FastHashMap<(TypeId, u32), bool>,
+) -> Result<(), MuError> {
+    let g_fwd = if total { key } else { arena.never };
+    check_morphism_monotone(
+        arena,
+        (g_fwd, key, val, true),
+        depth,
+        group_len,
+        under_meet,
+        reach_memo,
+    )?;
+    if total {
+        // Total `K <-> V` is also contravariant in `V` via `inv_guarantee = V`.
+        check_morphism_monotone(
+            arena,
+            (val, val, key, true),
+            depth,
+            group_len,
+            under_meet,
+            reach_memo,
+        )?;
     }
     Ok(())
 }

@@ -56,6 +56,17 @@ pub(crate) fn schedule_map_clause(
         out.push(map_conj_goal(arena, &pos_maps, &neg_maps));
         return true;
     }
+    schedule_disj_maps(arena, pos_disj, &neg_maps, &neg_set, out);
+    true
+}
+
+fn schedule_disj_maps(
+    arena: &TypeArena,
+    pos_disj: &[TypeId],
+    neg_maps: &[MorphParts],
+    neg_set: &FastHashSet<TypeId>,
+    out: &mut Vec<EmptyGoal>,
+) {
     let mut int_entries = Vec::new();
     let mut other_negs: Vec<MorphParts> = Vec::new();
     let mut rep_guar_never: Option<MorphParts> = None;
@@ -74,8 +85,7 @@ pub(crate) fn schedule_map_clause(
     let has_other_guar_never = other_negs.iter().any(|nm| nm.guarantee == arena.never);
     let has_nonempty_guar = other_negs.iter().any(|nm| nm.guarantee != arena.never);
     let int_index = PureIntCoverIndex::new(int_entries);
-    let mut hits = Vec::new();
-    let mut filtered_negs = Vec::new();
+    let (mut hits, mut filtered_negs) = (Vec::new(), Vec::new());
     for &p in pos_disj {
         if neg_set.contains(&p)
             || !matches!(
@@ -102,12 +112,11 @@ pub(crate) fn schedule_map_clause(
                 }
                 &filtered_negs
             } else {
-                &neg_maps
+                neg_maps
             };
             out.push(map_single_goal(arena, mp, neg_slice));
         }
     }
-    true
 }
 
 fn schedule_universe_minus_maps(
@@ -198,8 +207,11 @@ fn map_single_goal(arena: &TypeArena, p: MorphParts, neg_maps: &[MorphParts]) ->
             memo: None,
         });
     }
-    //    (c) `finite` requested while `L1` is provably infinite
-    if p.finite && is_provably_infinite_domain(arena, p.guarantee) {
+    //    (c) `finite` requested while `L1` (or `inv_L1` for total BiMap) is provably infinite
+    if p.finite
+        && (is_provably_infinite_domain(arena, p.guarantee)
+            || (p.bimap && is_provably_infinite_domain(arena, p.inv_guarantee)))
+    {
         return EmptyGoal::All {
             pending: Vec::new(),
             memo: None,
@@ -279,30 +291,31 @@ fn map_conj_goal(arena: &TypeArena, pos_maps: &[MorphParts], neg_maps: &[MorphPa
     let ls: Vec<TypeId> = pos_maps.iter().map(|m| m.guarantee).collect();
     let us: Vec<TypeId> = pos_maps.iter().map(|m| m.permission).collect();
     let vs: Vec<TypeId> = pos_maps.iter().map(|m| m.val).collect();
+    let inv_ls: Vec<TypeId> = pos_maps.iter().map(|m| m.inv_guarantee).collect();
     let pos_finite = pos_maps.iter().any(|m| m.finite);
+    let pos_bimap = pos_maps.iter().any(|m| m.bimap);
 
-    if pos_finite && ls.iter().any(|&l| is_provably_infinite_domain(arena, l)) {
+    let inf_l = ls.iter().any(|&l| is_provably_infinite_domain(arena, l));
+    let inf_inv = pos_bimap
+        && inv_ls
+            .iter()
+            .any(|&il| is_provably_infinite_domain(arena, il));
+    if pos_finite && (inf_l || inf_inv) {
         return EmptyGoal::All {
             pending: Vec::new(),
             memo: None,
         };
     }
-
     let mut or_goals: Vec<EmptyGoal> = Vec::new();
-    // (a) `(⋃ L_i) ⊄ (⋂ U_j)` iff `∃ i, j: L_i ⊄ U_j`.
-    // Filter trivial `L_i == never` (all `Map(K, V)` types) and `U_j == any`,
-    // then deduplicate before checking pairs. Rule 4 complexity: for `Map`
-    // intersections `ls_uniq` is empty (`0` goals); for `k` distinct non-trivial
-    // two-bound morphisms without arena mutation, checking `∀ i, j: L_i <: U_j`
-    // has an exact `|ls_uniq| * |us_uniq|` lower bound over incomparable sets.
-    let mut ls_uniq: Vec<TypeId> = ls.iter().copied().filter(|&l| l != arena.never).collect();
-    let mut us_uniq: Vec<TypeId> = us.iter().copied().filter(|&u| u != arena.any).collect();
-    ls_uniq.sort_unstable();
-    ls_uniq.dedup();
-    us_uniq.sort_unstable();
-    us_uniq.dedup();
-    for &li in &ls_uniq {
-        for &uj in &us_uniq {
+    // (a) `(⋃ L_i) ⊄ (⋂ U_j)` iff `∃ i, j: L_i ⊄ U_j` (deduplicated non-trivial pairs).
+    let mut ls_u: Vec<TypeId> = ls.iter().copied().filter(|&l| l != arena.never).collect();
+    let mut us_u: Vec<TypeId> = us.iter().copied().filter(|&u| u != arena.any).collect();
+    ls_u.sort_unstable();
+    ls_u.dedup();
+    us_u.sort_unstable();
+    us_u.dedup();
+    for &li in &ls_u {
+        for &uj in &us_u {
             if li != uj {
                 or_goals.push(EmptyGoal::Negate(Box::new(EmptyGoal::Subtype(li, uj))));
             }
@@ -330,7 +343,9 @@ fn map_conj_goal(arena: &TypeArena, pos_maps: &[MorphParts], neg_maps: &[MorphPa
 
     let pos_fin = classify_conj_finiteness(arena, pos_finite, &us);
     for &n in neg_maps {
-        or_goals.push(map_conj_sub_goal(&ls, &us, &vs, pos_fin, n));
+        or_goals.push(map_conj_sub_goal(
+            &ls, &us, &vs, &inv_ls, pos_bimap, pos_fin, n,
+        ));
     }
     if neg_maps.len() > 1 {
         or_goals.push(EmptyGoal::ConservativeFalse(
@@ -348,10 +363,17 @@ fn map_conj_sub_goal(
     ls: &[TypeId],
     us: &[TypeId],
     vs: &[TypeId],
+    inv_ls: &[TypeId],
+    pos_bimap: bool,
     pos_fin: ConjFiniteness,
     n: MorphParts,
 ) -> EmptyGoal {
     let all_l_empty: Vec<EmptyGoal> = ls.iter().rev().map(|&l| EmptyGoal::EmptyType(l)).collect();
+    let all_inv_empty: Vec<EmptyGoal> = inv_ls
+        .iter()
+        .rev()
+        .map(|&il| EmptyGoal::EmptyType(il))
+        .collect();
     let empty_map_only = EmptyGoal::All {
         pending: vec![
             EmptyGoal::EmptyType(n.inv_guarantee),
@@ -370,16 +392,26 @@ fn map_conj_sub_goal(
                 memo: None,
             },
             EmptyGoal::All {
+                pending: all_inv_empty,
+                memo: None,
+            },
+            EmptyGoal::All {
                 pending: all_l_empty,
                 memo: None,
             },
         ],
         memo: None,
     };
-    if n.finite && pos_fin == ConjFiniteness::ProvablyInfinite {
+    if (n.bimap && !pos_bimap) || (n.finite && pos_fin == ConjFiniteness::ProvablyInfinite) {
         return empty_map_only;
     }
-    let mut general_parts = Vec::with_capacity(4);
+    let mut general_parts = Vec::with_capacity(5);
+    if n.bimap {
+        general_parts.push(EmptyGoal::ConjDiff {
+            pos: vec![n.inv_guarantee],
+            neg: inv_ls.to_vec(),
+        });
+    }
     if n.finite && pos_fin == ConjFiniteness::Unknown {
         general_parts.push(EmptyGoal::ConservativeFalse(
             "unproven finite-domain morphism conjunction cover",
