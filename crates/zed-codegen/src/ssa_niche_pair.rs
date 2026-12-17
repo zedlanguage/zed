@@ -263,7 +263,8 @@ fn entry_atoms_ptr<M: Module>(
     }
 }
 
-/// Returns `I64` (`1` if `raw` is a live heap `NichedPairNode*`, i.e. `raw != 0 && (raw & 7) == 0`, else `0`).
+/// Returns `I64` (`1` if `raw` is a live heap `NichedPairNode*`,
+/// i.e. `raw != 0 && (raw & 7) == 0`, else `0`).
 pub(crate) fn emit_niched_is_node(builder: &mut FunctionBuilder<'_>, raw: Value) -> Value {
     let is_heap = emit_is_niched_heap_ptr(builder, raw);
     builder.ins().uextend(types::I64, is_heap)

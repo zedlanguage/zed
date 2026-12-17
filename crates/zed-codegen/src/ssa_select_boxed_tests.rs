@@ -226,3 +226,259 @@ fn boxed_int_select_handles_load_param_and_rejects_multi_output_or_non_int_arms(
     assert_eq!(ctx.heap.live_objects(), 0);
     Ok(())
 }
+
+#[test]
+fn cov_ssa_type_test_and_ssa_entry_restitute_guard_and_empty_blob()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cranelift_codegen::ir::{InstBuilder, types};
+    use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+    use cranelift_module::{Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    use zed_zir::{
+        EdgeFact, ModuleBuilder, OwnershipMode, ParamSpec, TypeTestCarrier, TypeTestNode,
+        TypeTestSpec, plan_module_rc,
+    };
+
+    use crate::abi_map::{SsaVal, ValRepr, declare_rt_symbols, make_sig};
+    use crate::proof_opts::analyze_module_opts;
+    use crate::ssa_entry::{PrologueGuardMask, emit_stack_guard_prologue, intern_blob_in_func};
+    use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx};
+    use zed_zir::{ConstVal, PrimOp};
+    fn mk_cov_mctx<'a, M: Module>(
+        zir: &'a zed_zir::ZirModule,
+        rc: &'a zed_zir::ModuleRcPlan,
+        opt: &'a crate::proof_opts::ModuleOptPlan,
+        clif: &'a mut M,
+    ) -> Result<LowerModuleCtx<'a, M>, crate::CodegenError> {
+        let rt = declare_rt_symbols(clif)?;
+        let share = crate::ssa_share::ShareLowerIndex::build(zir, None, false)?;
+        Ok(LowerModuleCtx {
+            wavefront_2d_families: Default::default(),
+            ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::default(),
+            zir,
+            rc,
+            opt,
+            share,
+            clif,
+            rt,
+            atoms: Default::default(),
+            atoms_ptr: 0,
+            atoms_data: None,
+            funcs: Default::default(),
+            rest_funcs: Default::default(),
+            lambdas: Default::default(),
+            blobs: Default::default(),
+            names: None,
+            record_debug: false,
+            span_table: Vec::new(),
+            debug_funcs: Vec::new(),
+            val_uses: vec![0; zir.values.len()],
+            clif_dump: None,
+            inspect_capture: None,
+            tail_calls_lowered: 0,
+            loop_gen_thetas_lowered: 0,
+            linalg_kernels_lowered: 0,
+            val_map_scratch: FuncValMap::with_len(zir.values.len()),
+            ext: Default::default(),
+            par_bool: Default::default(),
+            slp: Default::default(),
+        })
+    }
+
+    let sp = zed_span::Span::synthetic();
+    let mut it = zed_intern::Interner::new();
+    let mut b = ModuleBuilder::new();
+    let (_, body, ps) = b.begin_function(
+        it.intern("entry_tt_cov"),
+        &[ParamSpec::new(EdgeFact::unknown())],
+        true,
+        sp,
+    )?;
+    let mk_tt = |nodes, root, negated| {
+        TypeTestSpec {
+            nodes,
+            root,
+            negated,
+        }
+        .encode()
+    };
+    let uf = EdgeFact::typed(zed_zir::ZirType::Unit);
+    let (_, tt_int) = b.emit_const(
+        body,
+        ConstVal::Bytes(mk_tt(
+            vec![TypeTestNode::Carrier(TypeTestCarrier::Int)],
+            0,
+            false,
+        )),
+        uf.clone(),
+        sp,
+    )?;
+    let (_, tt_bad) = b.emit_const(
+        body,
+        ConstVal::Bytes(mk_tt(vec![], 5, false)),
+        uf.clone(),
+        sp,
+    )?;
+    let (_, tt_neg) = b.emit_const(
+        body,
+        ConstVal::Bytes(mk_tt(
+            vec![TypeTestNode::Carrier(TypeTestCarrier::Any)],
+            0,
+            true,
+        )),
+        uf.clone(),
+        sp,
+    )?;
+    let (_, tt_nev) = b.emit_const(
+        body,
+        ConstVal::Bytes(mk_tt(
+            vec![TypeTestNode::Carrier(TypeTestCarrier::Never)],
+            0,
+            false,
+        )),
+        uf,
+        sp,
+    )?;
+    let (nid_tt, _) = b.emit_prim(
+        body,
+        PrimOp::RangeContains,
+        &[tt_int, ps[0]],
+        EdgeFact::typed(zed_zir::ZirType::Bool),
+        sp,
+    )?;
+    b.set_region_results(body, &[ps[0]])?;
+    let zir = b.finish();
+    let rc = plan_module_rc(&zir)?;
+    assert_eq!(
+        rc.region(body).and_then(|r| r.param_modes.first().copied()),
+        Some(OwnershipMode::Owned)
+    );
+    let opt = analyze_module_opts(&zir, &rc, true);
+    let isa = crate::host_isa(crate::OptLevel::Fast)?;
+    let mut clif = ObjectModule::new(ObjectBuilder::new(isa, "tt_ent", default_libcall_names())?);
+    let mut fctx = clif.make_context();
+    fctx.func.signature = make_sig(&clif, &[types::I64], &[types::I64, types::I64]);
+    let mut mctx = mk_cov_mctx(&zir, &rc, &opt, &mut clif)?;
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut fctx.func, &mut fb_ctx);
+    let blk = builder.create_block();
+    builder.append_block_params_for_function_params(blk);
+    builder.switch_to_block(blk);
+    builder.seal_block(blk);
+    let ctx_val = builder.block_params(blk)[0];
+    let mut val_map = FuncValMap::with_len(zir.values.len());
+    let vi = builder.ins().iconst(types::I64, 0);
+    let mask_v = builder.ins().iconst(types::I64, 1);
+    val_map.insert(ps[0], SsaVal::NichedPtr(vi, 0));
+
+    emit_stack_guard_prologue(
+        &mut mctx,
+        &mut builder,
+        ctx_val,
+        body,
+        &[ps[0]],
+        &val_map,
+        PrologueGuardMask::Restitute(mask_v, 1u64),
+    );
+
+    let mut fl = FuncLowerCtx {
+        mctx: &mut mctx,
+        builder,
+        ctx_val,
+        val_map,
+        tail_loop: None,
+        restitute_mask: None,
+        rc_ledger: Default::default(),
+    };
+    let _ = intern_blob_in_func(&mut fl, &[])?;
+    let _ = intern_blob_in_func(&mut fl, b"jit_blob")?;
+    let aot_did = fl.mctx.clif.declare_anonymous_data(false, false)?;
+    fl.mctx.atoms_data = Some(aot_did);
+    let _ = intern_blob_in_func(&mut fl, b"aot_blob")?;
+    fl.mctx.atoms_data = None;
+    let _ = fl.mctx.alloc_srcloc(Span::synthetic());
+    let _ = fl.mctx.alloc_srcloc(Span::new(
+        zed_span::FileId(0),
+        zed_span::BytePos(1),
+        zed_span::BytePos(2),
+    ));
+    let dummy_meta = crate::ssa_entry::FuncMeta {
+        zir_id: zed_zir::FuncId(0),
+        name: it.intern("entry_tt_cov"),
+        body,
+        span: sp,
+        clif_id: fl.mctx.rt.str_ops.type_test,
+        wrapper_id: fl.mctx.rt.str_ops.type_test,
+    };
+    assert_eq!(fl.mctx.func_debug_name(dummy_meta), "zed_fn_0");
+    fl.mctx.names = Some(&it);
+    assert_eq!(fl.mctx.func_debug_name(dummy_meta), "entry_tt_cov");
+    fl.mctx.names = None;
+
+    fn emit_tt<M: Module>(
+        fl: &mut FuncLowerCtx<'_, '_, M>,
+        nid: zed_zir::NodeId,
+        tt: zed_zir::ValueId,
+        p: zed_zir::ValueId,
+    ) -> Result<(), crate::CodegenError> {
+        let _ = crate::coll_ops::try_emit_r3_coll_prim(
+            fl,
+            nid,
+            PrimOp::RangeContains,
+            &[tt, p],
+            ValRepr::UnboxedBool,
+            None,
+            false,
+        )?;
+        Ok(())
+    }
+    for tt in [tt_int, tt_bad] {
+        emit_tt(&mut fl, nid_tt, tt, ps[0])?;
+    }
+    let av = fl.builder.ins().iconst(types::I32, 0);
+    fl.val_map.insert(ps[0], SsaVal::Atom(av));
+    emit_tt(&mut fl, nid_tt, tt_int, ps[0])?;
+    let wv = fl.builder.ins().iconst(types::I64, 0);
+    fl.val_map.insert(ps[0], SsaVal::Word(wv, wv));
+    for tt in [tt_neg, tt_nev, tt_int] {
+        emit_tt(&mut fl, nid_tt, tt, ps[0])?;
+    }
+    let z = fl.builder.ins().iconst(types::I64, 0);
+    fl.builder.ins().return_(&[z, z]);
+    fl.builder.finalize(fl.mctx.clif.target_config());
+
+    let jisa = crate::host_isa(crate::OptLevel::Fast)?;
+    let mut jb = cranelift_jit::JITBuilder::with_isa(jisa, default_libcall_names());
+    crate::rt_symbols::register_rt_symbols(&mut jb);
+    let mut jclif = cranelift_jit::JITModule::new(jb);
+    let mut jfctx = jclif.make_context();
+    jfctx.func.signature = make_sig(&jclif, &[types::I64], &[types::I64, types::I64]);
+    let mut jmctx = mk_cov_mctx(&zir, &rc, &opt, &mut jclif)?;
+    let mut jfb_ctx = FunctionBuilderContext::new();
+    let mut jbuilder = FunctionBuilder::new(&mut jfctx.func, &mut jfb_ctx);
+    let jblk = jbuilder.create_block();
+    jbuilder.append_block_params_for_function_params(jblk);
+    jbuilder.switch_to_block(jblk);
+    jbuilder.seal_block(jblk);
+    let jctx = jbuilder.block_params(jblk)[0];
+    let mut jvm = FuncValMap::with_len(zir.values.len());
+    let jvi = jbuilder.ins().iconst(types::I64, 0);
+    let jav = jbuilder.ins().iconst(types::I32, 0);
+    jvm.insert(ps[0], SsaVal::NichedPtr(jvi, 0));
+    let mut jfl = FuncLowerCtx {
+        mctx: &mut jmctx,
+        builder: jbuilder,
+        ctx_val: jctx,
+        val_map: jvm,
+        tail_loop: None,
+        restitute_mask: None,
+        rc_ledger: Default::default(),
+    };
+    emit_tt(&mut jfl, nid_tt, tt_int, ps[0])?;
+    jfl.val_map.insert(ps[0], SsaVal::Atom(jav));
+    emit_tt(&mut jfl, nid_tt, tt_int, ps[0])?;
+    let jz = jfl.builder.ins().iconst(types::I64, 0);
+    jfl.builder.ins().return_(&[jz, jz]);
+    jfl.builder.finalize(jfl.mctx.clif.target_config());
+    Ok(())
+}

@@ -378,3 +378,122 @@ fn select_opt_covers_shift_scalar_reprs_and_rejection_guards() -> TestRes {
     };
     with_fl_ctx(&zir, None, |_| Ok(()), run)
 }
+
+#[test]
+fn range_bounds_bit_idioms_rotl32_overflow_and_bool_select() -> TestRes {
+    use crate::ssa_range_opt::{BitIdiom, classify_bit_idiom};
+    let (sp, mut it) = (zed_span::Span::synthetic(), zed_intern::Interner::new());
+    let mut b = ModuleBuilder::new();
+    let (fi, fb, fu) = (
+        i64_f(0, 100),
+        EdgeFact::typed(ZirType::Bool),
+        i64_f(0, 0xFFFF_FFFF),
+    );
+    let ps_s = [
+        ParamSpec::new(fi.clone()),
+        ParamSpec::new(fi.clone()),
+        ParamSpec::new(fb.clone()),
+    ];
+    let (_, r, ps) = b.begin_function(it.intern("rng_cov2"), &ps_s, true, sp)?;
+    let mut ci = |v: i64, f: EdgeFact| {
+        b.emit_const(r, ConstVal::Int(Int::from(v)), f, sp)
+            .map(|x| x.1)
+    };
+    let (c1, c5, c20) = (
+        ci(1, i64_f(1, 1))?,
+        ci(5, i64_f(5, 5))?,
+        ci(20, i64_f(20, 20))?,
+    );
+    let (cm, ck7, cmax) = (
+        ci(0xFFFF_FFFF, fu.clone())?,
+        ci(7, i64_f(7, 7))?,
+        ci(i64::MAX, EdgeFact::typed(ZirType::Int))?,
+    );
+    let (_, ge5) = b.emit_prim(r, PrimOp::Le, &[c5, ps[0]], fb.clone(), sp)?;
+    let (_, lt20) = b.emit_prim(r, PrimOp::Gt, &[c20, ps[0]], fb.clone(), sp)?;
+    let (_, lt5) = b.emit_prim(r, PrimOp::Lt, &[ps[0], c5], fb.clone(), sp)?;
+    let (_, gt20) = b.emit_prim(r, PrimOp::Gt, &[ps[0], c20], fb.clone(), sp)?;
+    let (_, ge20) = b.emit_prim(r, PrimOp::Ge, &[ps[0], c20], fb.clone(), sp)?;
+    let (_, lt5_y) = b.emit_prim(r, PrimOp::Lt, &[ps[1], c5], fb.clone(), sp)?;
+    let (_, xm1) = b.emit_prim(r, PrimOp::Sub, &[ps[0], c1], fi.clone(), sp)?;
+    let (_, negx) = b.emit_prim(r, PrimOp::Neg, &[ps[0]], EdgeFact::typed(ZirType::Int), sp)?;
+    let (_, shl7) = b.emit_prim(r, PrimOp::Shl, &[ps[0], ck7], fu.clone(), sp)?;
+    let (_, m_r) = b.emit_prim(r, PrimOp::BitAnd, &[shl7, cm], fu.clone(), sp)?;
+    let (_, shr_max) = b.emit_prim(r, PrimOp::Shr, &[ps[0], cmax], fu, sp)?;
+    let rf = b.create_region(RegionKind::GammaBranch, &[])?.0;
+    let rt = b.create_region(RegionKind::GammaBranch, &[])?.0;
+    let cf = b.emit_const(rf, ConstVal::Bool(false), fb.clone(), sp)?.1;
+    let ct = b.emit_const(rt, ConstVal::Bool(true), fb.clone(), sp)?.1;
+    b.set_region_results(rf, &[cf])?;
+    b.set_region_results(rt, &[ct])?;
+    let (rv, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    b.set_region_results(rv, &[ps[2]])?;
+    let (rn, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let gi = b
+        .emit_gamma(rn, ps[2], &[], &[rf, rt], std::slice::from_ref(&fb), sp)?
+        .1[0];
+    b.set_region_results(rn, &[gi])?;
+    let (rm, _) = b.create_region(RegionKind::GammaBranch, &[])?;
+    let mut cur = ps[0];
+    for _ in 0..5 {
+        cur = b.emit_prim(rm, PrimOp::Add, &[cur, c1], fi.clone(), sp)?.1;
+    }
+    b.set_region_results(rm, &[cur])?;
+    let _ = b.emit_gamma(r, ps[2], &[], &[rv, rn], std::slice::from_ref(&fb), sp)?;
+    let rm2 = b.create_region(RegionKind::GammaBranch, &[])?.0;
+    b.set_region_results(rm2, &[ps[0]])?;
+    let _ = b.emit_gamma(r, ps[2], &[], &[rm, rm2], std::slice::from_ref(&fi), sp)?;
+    b.set_region_results(r, &[ps[0]])?;
+    let zir = b.finish();
+    with_fl_ctx(
+        &zir,
+        None,
+        |_| Ok(()),
+        |fl| {
+            let (vi, v1, vb) = (
+                fl.builder.ins().iconst(types::I64, 10),
+                fl.builder.ins().iconst(types::I64, 1),
+                fl.builder.ins().iconst(types::I8, 1),
+            );
+            for (k, v) in [
+                (ps[0], SsaVal::I64(vi)),
+                (ps[1], SsaVal::I64(vi)),
+                (ps[2], SsaVal::Bool(vb)),
+                (c1, SsaVal::I64(v1)),
+            ] {
+                fl.set_val(k, v);
+            }
+            assert!(range_opt(fl, PrimOp::And, &[lt20, ge5]).is_some());
+            assert!(range_opt(fl, PrimOp::Or, &[lt5, gt20]).is_some());
+            assert!(range_opt(fl, PrimOp::Or, &[lt5, ge20]).is_some());
+            assert!(range_opt(fl, PrimOp::Or, &[lt5, lt5_y]).is_none());
+            assert_eq!(
+                classify_bit_idiom(fl, ps[0], xm1),
+                Some(BitIdiom::Blsr(ps[0]))
+            );
+            assert_eq!(
+                classify_bit_idiom(fl, negx, ps[0]),
+                Some(BitIdiom::Blsi(ps[0]))
+            );
+            let rot_ovf = i64_opt(
+                fl,
+                PrimOp::BitOr,
+                &[m_r, shr_max],
+                vi,
+                vi,
+                NodeOptInfo::default(),
+            );
+            assert!(rot_ovf.is_none());
+            for (a, b) in [(rf, rv), (rv, rt), (rn, rv)] {
+                assert!(matches!(
+                    select_opt(fl, vb, a, b, &[], ValRepr::UnboxedBool),
+                    Ok(Some(_))
+                ));
+            }
+            assert!(matches!(
+                select_opt(fl, vb, rm, rm, &[], ValRepr::UnboxedI64),
+                Ok(None)
+            ));
+        },
+    )
+}

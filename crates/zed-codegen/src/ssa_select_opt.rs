@@ -86,45 +86,58 @@ fn classify_select_node<M: Module>(
         }
         NodeKind::Prim(op) if unboxed => {
             let ins = fl.mctx.zir.node_inputs(nid)?;
-            let ok = ins
-                .iter()
-                .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord)
-                && match op {
-                    PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg | PrimOp::Abs => {
-                        opt.elide_overflow
-                            || outs.first().is_some_and(|&v| {
-                                matches!(
-                                    fl.mctx.opt.repr(v),
-                                    ValRepr::UnboxedF32 | ValRepr::UnboxedF64
-                                )
-                            })
-                    }
-                    PrimOp::Shr => ins
-                        .get(1)
-                        .and_then(|&v| resolve_const_i64(fl, v))
-                        .is_some_and(|k| (0..64).contains(&k)),
-                    PrimOp::Shl => ins.first().zip(ins.get(1)).is_some_and(|(&l, &r)| {
-                        shl_const_fits_i64(fl, l, r, opt.elide_overflow).is_some()
-                    }),
-                    PrimOp::BitAnd
-                    | PrimOp::BitOr
-                    | PrimOp::BitXor
-                    | PrimOp::BitNot
-                    | PrimOp::Eq
-                    | PrimOp::Ne
-                    | PrimOp::Lt
-                    | PrimOp::Le
-                    | PrimOp::Gt
-                    | PrimOp::Ge
-                    | PrimOp::And
-                    | PrimOp::Or
-                    | PrimOp::Not
-                    | PrimOp::Xor => true,
-                    _ => false,
-                };
-            ok.then_some(SelectOp::Prim(op))
+            is_pure_select_prim(fl, op, ins, outs, opt.elide_overflow).then_some(SelectOp::Prim(op))
         }
         _ => None,
+    }
+}
+
+fn is_pure_select_prim<M: Module>(
+    fl: &FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    ins: &[ValueId],
+    outs: &[ValueId],
+    elide_overflow: bool,
+) -> bool {
+    if !ins
+        .iter()
+        .all(|&v| fl.mctx.opt.repr(v) != ValRepr::BoxedWord)
+    {
+        return false;
+    }
+    match op {
+        PrimOp::Add | PrimOp::Sub | PrimOp::Mul | PrimOp::Neg | PrimOp::Abs => {
+            elide_overflow
+                || outs.first().is_some_and(|&v| {
+                    matches!(
+                        fl.mctx.opt.repr(v),
+                        ValRepr::UnboxedF32 | ValRepr::UnboxedF64
+                    )
+                })
+        }
+        PrimOp::Shr => ins
+            .get(1)
+            .and_then(|&v| resolve_const_i64(fl, v))
+            .is_some_and(|k| (0..64).contains(&k)),
+        PrimOp::Shl => ins
+            .first()
+            .zip(ins.get(1))
+            .is_some_and(|(&l, &r)| shl_const_fits_i64(fl, l, r, elide_overflow).is_some()),
+        PrimOp::BitAnd
+        | PrimOp::BitOr
+        | PrimOp::BitXor
+        | PrimOp::BitNot
+        | PrimOp::Eq
+        | PrimOp::Ne
+        | PrimOp::Lt
+        | PrimOp::Le
+        | PrimOp::Gt
+        | PrimOp::Ge
+        | PrimOp::And
+        | PrimOp::Or
+        | PrimOp::Not
+        | PrimOp::Xor => true,
+        _ => false,
     }
 }
 

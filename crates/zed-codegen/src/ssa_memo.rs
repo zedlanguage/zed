@@ -281,10 +281,7 @@ fn emit_memo_hit_return<M: Module>(
             if mode == OwnershipMode::Owned
                 && let Some(&v) = val_map.get(pvid)
             {
-                let dec_sym = mctx.share.rc_dec_sym(mctx.zir, &mctx.rt, pvid);
-                let (pt, pp) = box_to_word(builder, v);
-                let dec = mctx.clif.declare_func_in_func(dec_sym, builder.func);
-                builder.ins().call(dec, &[ctx_val, pt, pp]);
+                crate::ssa_niche_pair::emit_dec_val(mctx, builder, ctx_val, pvid, v);
             }
         }
     }

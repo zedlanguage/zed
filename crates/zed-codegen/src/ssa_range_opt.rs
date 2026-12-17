@@ -273,7 +273,7 @@ fn try_emit_rotl32<M: Module>(
             return None;
         };
         let (k1, k2) = (resolve_const_i64(fl, k1v)?, resolve_const_i64(fl, k2v)?);
-        (x1 == x2 && (1..32).contains(&k1) && k1 + k2 == 32).then_some((x1, k1))
+        (x1 == x2 && (1..32).contains(&k1) && k1.checked_add(k2) == Some(32)).then_some((x1, k1))
     };
     let (x_vid, k) = match_pair(lhs, rhs).or_else(|| match_pair(rhs, lhs))?;
     let (lo, hi) = value_bounds(fl, x_vid).filter(|&(lo, hi)| lo >= 0 && hi <= 0xFFFF_FFFF)?;

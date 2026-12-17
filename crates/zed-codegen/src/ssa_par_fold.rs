@@ -194,9 +194,12 @@ pub(crate) fn try_emit_par_fold<M: Module>(
     if op != PrimOp::ParFold {
         return None;
     }
-    let coll_ssa = fl.val(inputs[0]);
+    let coll_ssa = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
     let (ct, cp) = box_to_word(&mut fl.builder, coll_ssa);
-    let flags_raw = const_flags_i64(fl, inputs[1]).unwrap_or(0);
+    let flags_raw = inputs
+        .get(1)
+        .and_then(|&v| const_flags_i64(fl, v))
+        .unwrap_or(0);
     let flags = ParFoldFlags::decode(flags_raw).unwrap_or(ParFoldFlags {
         op: par_fold_flags::op::ADD,
         policy: par_fold_flags::policy::CANONICAL_TREE,
@@ -218,41 +221,24 @@ pub(crate) fn try_emit_par_fold<M: Module>(
     }
     let (rt_tag, rt_pay) = match (flags.carrier, flags.policy) {
         (par_fold_flags::carrier::F64, par_fold_flags::policy::COMPENSATED_F64) => {
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.par_fold.seq_f64_compensated, fl.builder.func);
-            let call = fl
-                .builder
-                .ins()
-                .call(callee, &[fl.ctx_val, ct, cp, flags_v, empty_atom, type_err]);
-            let r = fl.builder.inst_results(call);
-            (r[0], r[1])
+            emit_f64_fold_call(
+                fl,
+                fl.mctx.rt.par_fold.seq_f64_compensated,
+                &[fl.ctx_val, ct, cp, flags_v, empty_atom, type_err],
+            )
         }
-        (par_fold_flags::carrier::F64, par_fold_flags::policy::EXACT_F64) => {
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.par_fold.seq_f64_exact, fl.builder.func);
-            let call = fl
-                .builder
-                .ins()
-                .call(callee, &[fl.ctx_val, ct, cp, flags_v, empty_atom, type_err]);
-            let r = fl.builder.inst_results(call);
-            (r[0], r[1])
-        }
+        (par_fold_flags::carrier::F64, par_fold_flags::policy::EXACT_F64) => emit_f64_fold_call(
+            fl,
+            fl.mctx.rt.par_fold.seq_f64_exact,
+            &[fl.ctx_val, ct, cp, flags_v, empty_atom, type_err],
+        ),
         (par_fold_flags::carrier::F64, par_fold_flags::policy::CANONICAL_TREE) => {
             let op_v = fl.builder.ins().iconst(types::I8, i64::from(flags.op));
-            let callee = fl
-                .mctx
-                .clif
-                .declare_func_in_func(fl.mctx.rt.par_fold.seq_f64_canonical, fl.builder.func);
-            let call = fl.builder.ins().call(
-                callee,
+            emit_f64_fold_call(
+                fl,
+                fl.mctx.rt.par_fold.seq_f64_canonical,
                 &[fl.ctx_val, ct, cp, op_v, flags_v, empty_atom, type_err],
-            );
-            let r = fl.builder.inst_results(call);
-            (r[0], r[1])
+            )
         }
         _ => {
             let syms = (
@@ -271,6 +257,17 @@ pub(crate) fn try_emit_par_fold<M: Module>(
 /// `zed_rt_fold_seq_serial` (plus the serial `BigInt` fallback for integer
 /// carriers): identical `(op, flags)` encoding and bit-identical results, with
 /// zero references to the heartbeat scheduler or thread pool.
+fn emit_f64_fold_call<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    sym: ClifFuncId,
+    args: &[cranelift_codegen::ir::Value],
+) -> (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) {
+    let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
+    let call = fl.builder.ins().call(callee, args);
+    let r = fl.builder.inst_results(call);
+    (r[0], r[1])
+}
+
 fn emit_serial_fold<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     ct: cranelift_codegen::ir::Value,

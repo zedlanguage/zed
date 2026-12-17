@@ -230,46 +230,7 @@ pub(crate) fn collect_borrowed_tuple_gets(
     rc_plan: &ModuleRcPlan,
 ) -> FastHashSet<ValueId> {
     let regions = collect_body_regions(zir, body);
-    let mut inc_vals: FastHashSet<ValueId> = FastHashSet::default();
-    let mut dec_region: FastHashMap<ValueId, RegionId> = FastHashMap::default();
-    let mut dec_count: FastHashMap<ValueId, usize> = FastHashMap::default();
-    for &rid in &regions {
-        let Some(rp) = rc_plan.region(rid) else {
-            continue;
-        };
-        record_rc_ops(
-            &rp.entry_ops,
-            rid,
-            &mut inc_vals,
-            &mut dec_region,
-            &mut dec_count,
-        );
-        record_rc_ops(
-            &rp.exit_ops,
-            rid,
-            &mut inc_vals,
-            &mut dec_region,
-            &mut dec_count,
-        );
-        for &nid in &rp.node_order {
-            if let Some(nops) = rc_plan.node(nid) {
-                record_rc_ops(
-                    &nops.pre,
-                    rid,
-                    &mut inc_vals,
-                    &mut dec_region,
-                    &mut dec_count,
-                );
-                record_rc_ops(
-                    &nops.post,
-                    rid,
-                    &mut inc_vals,
-                    &mut dec_region,
-                    &mut dec_count,
-                );
-            }
-        }
-    }
+    let (inc_vals, dec_region, dec_count) = collect_region_rc_stats(&regions, rc_plan);
     let candidates =
         collect_tuple_get_candidates(zir, rc_plan, &regions, &inc_vals, &dec_region, &dec_count);
     if candidates.is_empty() {
@@ -307,6 +268,57 @@ pub(crate) fn collect_borrowed_tuple_gets(
         .filter(|(v, (_, tup))| !bad.contains(v) && !tup_dropped_in_node(rc_plan, &regions, *tup))
         .map(|(v, _)| v)
         .collect()
+}
+
+fn collect_region_rc_stats(
+    regions: &[RegionId],
+    rc_plan: &ModuleRcPlan,
+) -> (
+    FastHashSet<ValueId>,
+    FastHashMap<ValueId, RegionId>,
+    FastHashMap<ValueId, usize>,
+) {
+    let mut inc_vals = FastHashSet::default();
+    let mut dec_region = FastHashMap::default();
+    let mut dec_count = FastHashMap::default();
+    for &rid in regions {
+        let Some(rp) = rc_plan.region(rid) else {
+            continue;
+        };
+        record_rc_ops(
+            &rp.entry_ops,
+            rid,
+            &mut inc_vals,
+            &mut dec_region,
+            &mut dec_count,
+        );
+        record_rc_ops(
+            &rp.exit_ops,
+            rid,
+            &mut inc_vals,
+            &mut dec_region,
+            &mut dec_count,
+        );
+        for &nid in &rp.node_order {
+            if let Some(nops) = rc_plan.node(nid) {
+                record_rc_ops(
+                    &nops.pre,
+                    rid,
+                    &mut inc_vals,
+                    &mut dec_region,
+                    &mut dec_count,
+                );
+                record_rc_ops(
+                    &nops.post,
+                    rid,
+                    &mut inc_vals,
+                    &mut dec_region,
+                    &mut dec_count,
+                );
+            }
+        }
+    }
+    (inc_vals, dec_region, dec_count)
 }
 
 fn collect_body_regions(zir: &ZirModule, body: RegionId) -> Vec<RegionId> {

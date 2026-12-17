@@ -250,7 +250,7 @@ impl RpcNativeClientJit {
         let (pt, pp) = (payload.tag(), payload.payload_bits());
         #[expect(
             unsafe_code,
-            reason = "invoking finalized Cranelift JIT RPC client stub with validated RtContext and live OwnedWords"
+            reason = "invoking finalized Cranelift JIT RPC client stub with validated words"
         )]
         // SAFETY: `call_ptr` was finalized by `self._jit` with exact `NativeRpcCallFn`
         // signature, and `route`, `digest`, `payload` are live owned words in `ctx.heap`.
