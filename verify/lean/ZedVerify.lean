@@ -10166,3 +10166,616 @@ info: 'ZedVerify.TiledWavefront.waveFailLt_iff' depends on axioms: [propext, Cla
 -/
 #guard_msgs in
 #print axioms ZedVerify.TiledWavefront.waveFailLt_iff
+
+namespace ZedVerify.UnifiedMemoryPlan
+
+/-!
+## Unified Memory Plan (UMP-6B): Machine-Checked Soundness Theorems
+
+Mechanized Lean 4 proofs for the five core soundness pillars of the Unified
+Memory Plan (`design/05-compilation-and-runtime/10-unified-memory-plan.md`):
+1. Ownership-cardinality semilattice soundness (`OwnershipMode.join`)
+2. Perceus CoW, drop, and reuse elision equivalence
+3. Polyvariant ownership specialization preservation (`UMP-2`)
+4. Algebraic map & set deforestation laws (`UMP-4`: Laws M1, M2a, M3)
+5. Scoped bump `RegionArena` bulk-drop soundness (`UMP-3B`)
+-/
+
+/-! ### 1. Ownership-Cardinality Semilattice Soundness -/
+
+/-- Static ownership-cardinality lattice mirroring `StaticCard` in `memory_plan.rs`. -/
+inductive OwnershipMode where
+  | scalar
+  | borrowed
+  | unique
+  | knownShared
+  | dynamic
+  deriving DecidableEq, Repr, BEq
+
+/-- Semilattice join matching `StaticCard::join` in `crates/zed-zir/src/memory_plan.rs`. -/
+def OwnershipMode.join : OwnershipMode → OwnershipMode → OwnershipMode
+  | .scalar, x => x
+  | x, .scalar => x
+  | .unique, .unique => .unique
+  | .borrowed, .borrowed => .borrowed
+  | .knownShared, .knownShared => .knownShared
+  | _, _ => .dynamic
+
+/-- Whether an ownership mode permits mutation operations (borrowed views are read-only). -/
+def OwnershipMode.allowsMutation : OwnershipMode → Bool
+  | .borrowed => false
+  | .scalar => false
+  | .unique => true
+  | .knownShared => true
+  | .dynamic => true
+
+theorem join_comm (a b : OwnershipMode) : a.join b = b.join a := by
+  cases a <;> cases b <;> rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.join_comm' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.join_comm
+
+theorem join_assoc (a b c : OwnershipMode) : (a.join b).join c = a.join (b.join c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.join_assoc' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.join_assoc
+
+theorem join_idem (a : OwnershipMode) : a.join a = a := by
+  cases a <;> rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.join_idem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.join_idem
+
+theorem unique_not_forged_from_dynamic (a : OwnershipMode) :
+    a.join .dynamic ≠ .unique ∧ OwnershipMode.dynamic.join a ≠ .unique := by
+  cases a <;> constructor <;> decide
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.unique_not_forged_from_dynamic' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.unique_not_forged_from_dynamic
+
+theorem unique_not_forged_from_knownShared (a : OwnershipMode) :
+    a.join .knownShared ≠ .unique ∧ OwnershipMode.knownShared.join a ≠ .unique := by
+  cases a <;> constructor <;> decide
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.unique_not_forged_from_knownShared' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.unique_not_forged_from_knownShared
+
+theorem borrowed_forbids_mutation :
+    OwnershipMode.borrowed.allowsMutation = false ∧
+      ∀ a : OwnershipMode, a.join .borrowed ≠ .unique ∧ OwnershipMode.borrowed.join a ≠ .unique := by
+  refine ⟨rfl, ?_⟩
+  intro a
+  cases a <;> constructor <;> decide
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.borrowed_forbids_mutation' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.borrowed_forbids_mutation
+
+/-! ### 2. Perceus CoW & Unique Drop Elision Equivalence -/
+
+inductive MutateOutcome where
+  | inPlace
+  | cloned (newRc : Nat)
+  deriving DecidableEq, Repr
+
+inductive DropOutcome where
+  | freed
+  | decremented (newRc : Nat)
+  deriving DecidableEq, Repr
+
+inductive ReuseOutcome where
+  | reused
+  | allocatedFresh
+  deriving DecidableEq, Repr
+
+def checkedCowMutate (rc : Nat) : MutateOutcome :=
+  if rc == 1 then .inPlace else .cloned 1
+
+def elidedUniqueMutate : MutateOutcome :=
+  .inPlace
+
+def checkedDrop (rc : Nat) : DropOutcome :=
+  if rc ≤ 1 then .freed else .decremented (rc - 1)
+
+def elidedUniqueDrop : DropOutcome :=
+  .freed
+
+def elidedKnownSharedDrop (rc : Nat) : DropOutcome :=
+  .decremented (rc - 1)
+
+def checkedTryReuse (rc : Nat) : ReuseOutcome :=
+  if rc == 1 then .reused else .allocatedFresh
+
+def elidedUniqueReuse : ReuseOutcome :=
+  .reused
+
+theorem unique_cow_elision_eq (rc : Nat) (h : rc = 1) :
+    checkedCowMutate rc = elidedUniqueMutate := by
+  subst h
+  rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.unique_cow_elision_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.unique_cow_elision_eq
+
+theorem unique_drop_elision_eq (rc : Nat) (h : rc = 1) :
+    checkedDrop rc = elidedUniqueDrop := by
+  subst h
+  rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.unique_drop_elision_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.unique_drop_elision_eq
+
+theorem unique_reuse_elision_eq (rc : Nat) (h : rc = 1) :
+    checkedTryReuse rc = elidedUniqueReuse := by
+  subst h
+  rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.unique_reuse_elision_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.unique_reuse_elision_eq
+
+theorem knownShared_drop_preserves_live (rc : Nat) (h : rc ≥ 2) :
+    checkedDrop rc = elidedKnownSharedDrop rc ∧ rc - 1 ≥ 1 := by
+  constructor
+  · unfold checkedDrop elidedKnownSharedDrop
+    have hnot : ¬ (rc ≤ 1) := by omega
+    simp [hnot]
+  · omega
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.knownShared_drop_preserves_live' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.knownShared_drop_preserves_live
+
+/-! ### 3. Polyvariant Ownership Specialization Preservation (`UMP-2`) -/
+
+structure BoxedVal (α : Type) where
+  val : α
+  rc : Nat
+  deriving DecidableEq
+
+structure EvalTrace (α : Type) where
+  result : BoxedVal α
+  mutations : List MutateOutcome
+  finalDrop : DropOutcome
+  deriving DecidableEq
+
+/-- Execute a generic function body using runtime-checked Perceus CoW and drop. -/
+def evalGenericSteps {α : Type} : List (α → α) → BoxedVal α → BoxedVal α × List MutateOutcome
+  | [], arg => (arg, [])
+  | g :: rest, arg =>
+      let m := checkedCowMutate arg.rc
+      let nextRc := match m with | .inPlace => arg.rc | .cloned n => n
+      let nextArg : BoxedVal α := { val := g arg.val, rc := nextRc }
+      let (finalArg, ms) := evalGenericSteps rest nextArg
+      (finalArg, m :: ms)
+
+/-- Execute a polyvariant `unique`-specialized clone with elided CoW checks. -/
+def evalSpecSteps {α : Type} : List (α → α) → BoxedVal α → BoxedVal α × List MutateOutcome
+  | [], arg => (arg, [])
+  | g :: rest, arg =>
+      let m := elidedUniqueMutate
+      let nextArg : BoxedVal α := { val := g arg.val, rc := arg.rc }
+      let (finalArg, ms) := evalSpecSteps rest nextArg
+      (finalArg, m :: ms)
+
+def evalGenericCall {α : Type} (body : List (α → α)) (arg : BoxedVal α) : EvalTrace α :=
+  let (res, ms) := evalGenericSteps body arg
+  { result := res, mutations := ms, finalDrop := checkedDrop res.rc }
+
+def evalSpecializedCall {α : Type} (body : List (α → α)) (arg : BoxedVal α) : EvalTrace α :=
+  let (res, ms) := evalSpecSteps body arg
+  { result := res, mutations := ms, finalDrop := elidedUniqueDrop }
+
+theorem evalGenericSteps_eq_spec {α : Type} (body : List (α → α)) (arg : BoxedVal α)
+    (hrc : arg.rc = 1) :
+    evalGenericSteps body arg = evalSpecSteps body arg ∧ (evalSpecSteps body arg).1.rc = 1 := by
+  induction body generalizing arg with
+  | nil =>
+      exact ⟨rfl, hrc⟩
+  | cons g rest ih =>
+      simp only [evalGenericSteps, evalSpecSteps, checkedCowMutate, elidedUniqueMutate, hrc,
+        beq_self_eq_true, ↓reduceIte]
+      have hsub := ih { val := g arg.val, rc := 1 } rfl
+      rw [hsub.1]
+      exact ⟨rfl, hsub.2⟩
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.evalGenericSteps_eq_spec' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.evalGenericSteps_eq_spec
+
+theorem polyvariant_spec_preserves_eval {α : Type} (body : List (α → α)) (arg : BoxedVal α)
+    (hrc : arg.rc = 1) :
+    evalGenericCall body arg = evalSpecializedCall body arg := by
+  unfold evalGenericCall evalSpecializedCall
+  have h := evalGenericSteps_eq_spec body arg hrc
+  rw [h.1]
+  have hres : (evalSpecSteps body arg).1.rc = 1 := h.2
+  simp [checkedDrop, elidedUniqueDrop, hres]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.polyvariant_spec_preserves_eval' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.polyvariant_spec_preserves_eval
+
+/-! ### 4. Algebraic Map & Set Deforestation Soundness (`UMP-4`: Laws M1, M2a, M3) -/
+
+/-- Insert or overwrite `(k, v)` at the head of an association-list map. -/
+def mapInsert {K V : Type} [DecidableEq K] (m : List (K × V)) (k : K) (v : V) : List (K × V) :=
+  (k, v) :: m.filter (fun p => decide (p.1 ≠ k))
+
+/-- Materialize a finite map by inserting each `(k, v)` pair in stream order. -/
+def buildMap {K V : Type} [DecidableEq K] (kvs : List (K × V)) : List (K × V) :=
+  kvs.foldl (fun m kv => mapInsert m kv.1 kv.2) []
+
+/-- Query key `q` in a materialized association-list map. -/
+def mapLookup {K V : Type} [DecidableEq K] : List (K × V) → K → Option V
+  | [], _ => none
+  | (k', v') :: rest, q => if k' = q then some v' else mapLookup rest q
+
+/-- Deforested streaming query returning the last value written for key `q`. -/
+def streamLastMatch {K V : Type} [DecidableEq K] (kvs : List (K × V)) (q : K) : Option V :=
+  kvs.foldl (fun acc kv => if kv.1 = q then some kv.2 else acc) none
+
+theorem foldl_op_shift {A B : Type} (op : A → A → A) (f : B → A)
+    (h_assoc : ∀ x y z, op (op x y) z = op x (op y z))
+    (h_comm : ∀ x y, op x y = op y x)
+    (xs : List B) (init a : A) :
+    xs.foldl (fun acc x => op acc (f x)) (op init a) =
+      op (xs.foldl (fun acc x => op acc (f x)) init) a := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.foldl_cons]
+      have hswap : op (op init a) (f x) = op (op init (f x)) a := by
+        rw [h_assoc, h_comm a (f x), ← h_assoc]
+      rw [hswap]
+      exact ih (op init (f x))
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.foldl_op_shift' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.foldl_op_shift
+
+theorem foldl_reverse_eq {A B : Type} (op : A → A → A) (f : B → A)
+    (h_assoc : ∀ x y z, op (op x y) z = op x (op y z))
+    (h_comm : ∀ x y, op x y = op y x)
+    (xs : List B) (init : A) :
+    xs.reverse.foldl (fun acc x => op acc (f x)) init =
+      xs.foldl (fun acc x => op acc (f x)) init := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [List.reverse_cons, List.foldl_append, List.foldl_cons, List.foldl_nil]
+      rw [ih init]
+      rw [← foldl_op_shift op f h_assoc h_comm rest init (f x)]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.foldl_reverse_eq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.foldl_reverse_eq
+
+theorem filter_neq_of_not_mem {K V : Type} [DecidableEq K]
+    (m : List (K × V)) (k : K) (h : k ∉ m.map Prod.fst) :
+    m.filter (fun p => decide (p.1 ≠ k)) = m := by
+  induction m with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.map_cons, List.mem_cons, not_or] at h
+      have hne : kv.1 ≠ k := fun heq => h.1 heq.symm
+      simp only [List.filter_cons, hne, ne_eq, not_false_eq_true, decide_true, ↓reduceIte]
+      rw [ih h.2]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.filter_neq_of_not_mem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.filter_neq_of_not_mem
+
+theorem buildMap_acc_nodup {K V : Type} [DecidableEq K]
+    (kvs m : List (K × V))
+    (hnodup : (kvs.map Prod.fst).Nodup)
+    (hdisj : ∀ k ∈ kvs.map Prod.fst, k ∉ m.map Prod.fst) :
+    kvs.foldl (fun acc kv => mapInsert acc kv.1 kv.2) m = kvs.reverse ++ m := by
+  induction kvs generalizing m with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.map_cons, List.nodup_cons] at hnodup
+      have hkv_not_in_m : kv.1 ∉ m.map Prod.fst :=
+        hdisj kv.1 (by simp)
+      rw [List.foldl_cons]
+      have hstep : mapInsert m kv.1 kv.2 = kv :: m := by
+        unfold mapInsert
+        rw [filter_neq_of_not_mem m kv.1 hkv_not_in_m]
+      rw [hstep]
+      have hdisj' : ∀ k ∈ rest.map Prod.fst, k ∉ (kv :: m).map Prod.fst := by
+        intro k hk
+        simp only [List.map_cons, List.mem_cons, not_or]
+        refine ⟨?_, hdisj k (by simp [hk])⟩
+        intro heq
+        exact hnodup.1 (heq ▸ hk)
+      rw [ih (kv :: m) hnodup.2 hdisj']
+      simp [List.reverse_cons, List.append_assoc]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.buildMap_acc_nodup' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.buildMap_acc_nodup
+
+/-- Law M1: Folding a commutative-associative accumulator over a distinct-key map equals
+    folding directly over the input stream. -/
+theorem map_distinct_keys_stream_fold_eq {K V A : Type} [DecidableEq K]
+    (op : A → A → A) (f : K × V → A)
+    (h_assoc : ∀ x y z, op (op x y) z = op x (op y z))
+    (h_comm : ∀ x y, op x y = op y x)
+    (init : A) (kvs : List (K × V))
+    (hnodup : (kvs.map Prod.fst).Nodup) :
+    (buildMap kvs).foldl (fun acc kv => op acc (f kv)) init =
+      kvs.foldl (fun acc kv => op acc (f kv)) init := by
+  unfold buildMap
+  have hbuild : kvs.foldl (fun acc kv => mapInsert acc kv.1 kv.2) [] = kvs.reverse := by
+    simpa using buildMap_acc_nodup kvs [] hnodup (by simp)
+  rw [hbuild]
+  exact foldl_reverse_eq op f h_assoc h_comm kvs init
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.map_distinct_keys_stream_fold_eq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.map_distinct_keys_stream_fold_eq
+
+theorem mapLookup_filter_neq {K V : Type} [DecidableEq K]
+    (m : List (K × V)) (k q : K) (hne : k ≠ q) :
+    mapLookup (m.filter (fun p => decide (p.1 ≠ k))) q = mapLookup m q := by
+  induction m with
+  | nil => rfl
+  | cons kv rest ih =>
+      cases kv with
+      | mk k' v' =>
+          simp only [List.filter_cons]
+          by_cases h1 : k' = k
+          · have h2 : k' ≠ q := by rw [h1]; exact hne
+            have hdec : decide (k' ≠ k) = false := by simp [h1]
+            rw [hdec]
+            simp only [Bool.false_eq_true, ↓reduceIte, mapLookup, h2]
+            exact ih
+          · have hdec : decide (k' ≠ k) = true := by simp [h1]
+            rw [hdec]
+            simp only [↓reduceIte, mapLookup]
+            by_cases h2 : k' = q
+            · simp only [h2, ↓reduceIte]
+            · simp only [h2, ↓reduceIte]
+              exact ih
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.mapLookup_filter_neq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.mapLookup_filter_neq
+
+theorem mapLookup_insert {K V : Type} [DecidableEq K]
+    (m : List (K × V)) (k : K) (v : V) (q : K) :
+    mapLookup (mapInsert m k v) q = if k = q then some v else mapLookup m q := by
+  unfold mapInsert
+  simp only [mapLookup]
+  by_cases h : k = q
+  · simp only [h, ↓reduceIte]
+  · simp only [h, ↓reduceIte]
+    exact mapLookup_filter_neq m k q h
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.mapLookup_insert' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.mapLookup_insert
+
+theorem mapLookup_foldl_insert {K V : Type} [DecidableEq K]
+    (kvs m : List (K × V)) (q : K) :
+    mapLookup (kvs.foldl (fun acc kv => mapInsert acc kv.1 kv.2) m) q =
+      kvs.foldl (fun acc kv => if kv.1 = q then some kv.2 else acc) (mapLookup m q) := by
+  induction kvs generalizing m with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih (mapInsert m kv.1 kv.2)]
+      rw [mapLookup_insert m kv.1 kv.2 q]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.mapLookup_foldl_insert' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.mapLookup_foldl_insert
+
+/-- Law M2a: For ANY stream `kvs` (including duplicate keys), looking up `q` in `buildMap kvs`
+    equals `streamLastMatch kvs q`. -/
+theorem map_last_write_wins_query_eq {K V : Type} [DecidableEq K]
+    (kvs : List (K × V)) (q : K) :
+    mapLookup (buildMap kvs) q = streamLastMatch kvs q := by
+  unfold buildMap streamLastMatch
+  exact mapLookup_foldl_insert kvs [] q
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.map_last_write_wins_query_eq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.map_last_write_wins_query_eq
+
+/-- Deduplicate a list preserving the last occurrence of each element (set materialization). -/
+def dedup {A : Type} [DecidableEq A] : List A → List A
+  | [] => []
+  | x :: xs => if x ∈ xs then dedup xs else x :: dedup xs
+
+theorem foldl_op_mem_absorb {A : Type} (op : A → A → A)
+    (h_assoc : ∀ x y z, op (op x y) z = op x (op y z))
+    (h_comm : ∀ x y, op x y = op y x)
+    (h_idem : ∀ a, op a a = a)
+    (xs : List A) (init x : A) (hmem : x ∈ xs) :
+    op (xs.foldl op init) x = xs.foldl op init := by
+  induction xs generalizing init with
+  | nil => cases hmem
+  | cons y ys ih =>
+      simp only [List.foldl_cons]
+      simp only [List.mem_cons] at hmem
+      cases hmem with
+      | inl heq =>
+          subst heq
+          have hshift := foldl_op_shift op id h_assoc h_comm ys init x
+          simp only [id_eq] at hshift
+          rw [hshift, h_assoc, h_idem]
+      | inr htail =>
+          exact ih (op init y) htail
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.foldl_op_mem_absorb' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.foldl_op_mem_absorb
+
+/-- Law M3: Folding an associative, commutative, idempotent operator over `dedup xs`
+    equals folding directly over `xs`. -/
+theorem set_idempotent_fold_eq {A : Type} [DecidableEq A] (op : A → A → A)
+    (h_assoc : ∀ x y z, op (op x y) z = op x (op y z))
+    (h_comm : ∀ x y, op x y = op y x)
+    (h_idem : ∀ a, op a a = a)
+    (init : A) (xs : List A) :
+    (dedup xs).foldl op init = xs.foldl op init := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [dedup, List.foldl_cons]
+      have hshift_rest : rest.foldl op (op init x) = op (rest.foldl op init) x := by
+        simpa using foldl_op_shift op id h_assoc h_comm rest init x
+      by_cases hmem : x ∈ rest
+      · simp only [hmem, ↓reduceIte]
+        rw [ih init, hshift_rest, foldl_op_mem_absorb op h_assoc h_comm h_idem rest init x hmem]
+      · simp only [hmem, ↓reduceIte, List.foldl_cons]
+        have hshift_dedup : (dedup rest).foldl op (op init x) = op ((dedup rest).foldl op init) x := by
+          simpa using foldl_op_shift op id h_assoc h_comm (dedup rest) init x
+        rw [hshift_dedup, ih init, hshift_rest]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.set_idempotent_fold_eq' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.set_idempotent_fold_eq
+
+/-! ### 5. Scoped Bump RegionArena Bulk-Drop Soundness (`UMP-3B`) -/
+
+inductive HeapAddr where
+  | external (id : Nat)
+  | arena (id : Nat)
+  deriving DecidableEq, Repr
+
+structure ExtObj where
+  id : Nat
+  rc : Nat
+  refs : List HeapAddr
+  deriving DecidableEq, Repr
+
+structure ArenaObj where
+  id : Nat
+  rc : Nat
+  escape : Bool
+  deriving DecidableEq, Repr
+
+structure SplitHeap where
+  externalHeap : List ExtObj
+  arenaRegion : List ArenaObj
+  deriving DecidableEq, Repr
+
+/-- Escape-analysis invariant: no arena object escapes and no external object points into the arena. -/
+def noExternalEscape (h : SplitHeap) : Prop :=
+  (∀ o ∈ h.arenaRegion, o.escape = false) ∧
+    (∀ e ∈ h.externalHeap, ∀ a ∈ e.refs,
+      match a with
+      | .arena _ => False
+      | .external _ => True)
+
+/-- Individual Perceus drop of a single arena object. -/
+def perceusDropArenaObj (h : SplitHeap) (obj : ArenaObj) : SplitHeap :=
+  if obj.escape then
+    { externalHeap := { id := obj.id, rc := obj.rc, refs := [] } :: h.externalHeap
+      arenaRegion := h.arenaRegion.filter (fun o => decide (o.id ≠ obj.id)) }
+  else
+    { externalHeap := h.externalHeap
+      arenaRegion := h.arenaRegion.filter (fun o => decide (o.id ≠ obj.id)) }
+
+/-- Sequential Perceus teardown dropping every arena object one by one. -/
+def perceusDropAllArena (h : SplitHeap) : SplitHeap :=
+  h.arenaRegion.foldl perceusDropArenaObj h
+
+/-- O(1) scoped bump-arena bulk teardown. -/
+def bulkArenaTeardown (h : SplitHeap) : SplitHeap :=
+  { externalHeap := h.externalHeap, arenaRegion := [] }
+
+theorem foldl_perceusDrop_nonEscaping (objs : List ArenaObj) (h : SplitHeap)
+    (h_non_esc : ∀ o ∈ objs, o.escape = false) :
+    (objs.foldl perceusDropArenaObj h).externalHeap = h.externalHeap := by
+  induction objs generalizing h with
+  | nil => rfl
+  | cons o rest ih =>
+      have ho : o.escape = false := h_non_esc o (by simp)
+      have hrest : ∀ o' ∈ rest, o'.escape = false := fun o' hmem => h_non_esc o' (by simp [hmem])
+      simp only [List.foldl_cons, perceusDropArenaObj, ho, Bool.false_eq_true, ↓reduceIte]
+      exact ih { externalHeap := h.externalHeap,
+                 arenaRegion := h.arenaRegion.filter (fun x => decide (x.id ≠ o.id)) } hrest
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.foldl_perceusDrop_nonEscaping' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.foldl_perceusDrop_nonEscaping
+
+/-- Bulk O(1) arena teardown produces an `externalHeap` identical to dropping each arena object
+    individually under Perceus, and preserves pointer integrity (no dangling arena refs). -/
+theorem region_arena_bulk_drop_preserves_external (h : SplitHeap)
+    (h_no_escape : noExternalEscape h) :
+    (perceusDropAllArena h).externalHeap = (bulkArenaTeardown h).externalHeap ∧
+      (∀ e ∈ (bulkArenaTeardown h).externalHeap, ∀ a ∈ e.refs,
+        match a with
+        | .arena _ => False
+        | .external _ => True) := by
+  constructor
+  · exact foldl_perceusDrop_nonEscaping h.arenaRegion h h_no_escape.1
+  · exact h_no_escape.2
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlan.region_arena_bulk_drop_preserves_external' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlan.region_arena_bulk_drop_preserves_external
+
+end ZedVerify.UnifiedMemoryPlan
