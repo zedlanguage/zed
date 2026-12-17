@@ -92,7 +92,8 @@ In **TypeScript** and **Python**, static type annotations are erased or ignored 
 **Before (TypeScript & Java — duplicated runtime guards or speculative JIT elimination):**
 
 ```ts
-// TypeScript: static types cannot express non-zero or bounded range; must duplicate runtime checks
+// TypeScript: static types cannot express non-zero or bounded range;
+// must duplicate runtime checks
 function normalizedBucket(xs: number[], idx: number, scale: number): number {
   if (scale === 0) throw new Error("div by zero");
   if (idx < 0 || idx >= xs.length) throw new Error("out of bounds");
@@ -101,14 +102,16 @@ function normalizedBucket(xs: number[], idx: number, scale: number): number {
 ```
 
 ```java
-// Java: bytecode always emits runtime bounds/zero checks and relies on a warm-up JIT to speculate them away
+// Java: bytecode always emits runtime bounds/zero checks and relies on
+// a warm-up JIT to speculate them away
 static int normalizedBucket(int[] xs, int idx, int scale) {
   return xs[idx] / scale; // ArrayIndexOutOfBoundsException / ArithmeticException at runtime
 }
 ```
 
 ```python
-# Python: type hints are unchecked at runtime; invariants require explicit guards or JIT tracing
+# Python: type hints are unchecked at runtime;
+# invariants require explicit guards or JIT tracing
 def normalized_bucket(xs: list[int], idx: int, scale: int) -> int:
     if scale == 0:
         raise ValueError("div by zero")
@@ -150,7 +153,8 @@ constexpr double dot_static(const double (&a)[N], const double (&b)[N]) {
 ```
 
 ```rust
-// Rust: const-generic fixed-array API cannot unify with runtime &[f64] slices without duplicating code
+// Rust: const-generic fixed-array API cannot unify with runtime &[f64] slices
+// without duplicating code
 const fn dot_static<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     let mut acc = 0.0;
     let mut i = 0;
@@ -185,7 +189,7 @@ In **C/C++**, **Rust**, **Java**, and **Haskell**, zero-overhead binary parsers,
 **Before (External code generator, Rust `proc-macro` token-stream expansion, or hand-rolled runtime JIT):**
 
 ```text
-schema.proto  -->  protoc / #[derive(Decode)] proc-macro  -->  generated parser/serializer code
+schema.proto  -->  protoc / #[derive(Decode)] proc-macro  -->  generated codec code
 runtime rule  -->  separate custom bytecode VM or ad-hoc JIT engine
 ```
 

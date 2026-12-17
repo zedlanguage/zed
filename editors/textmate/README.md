@@ -90,6 +90,7 @@ hardware-PMU scaling suites from the workspace root:
 
 ```bash
 cargo test -p zed-driver --test r9_textmate_grammar
-ZED_BENCH_REQUIRE_PMU=1 cargo test --profile bench-test -p zed-driver --test r9_textmate_grammar_scaling -- --test-threads=1
+ZED_BENCH_REQUIRE_PMU=1 cargo test --profile bench-test -p zed-driver \
+  --test r9_textmate_grammar_scaling -- --test-threads=1
 node editors/textmate/verify_grammar.mjs
 ```

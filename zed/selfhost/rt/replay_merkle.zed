@@ -336,7 +336,9 @@ replay_merkle_decode(bs: [int]) -> ReplayMerkleChain | ReplayMerkleError = if bs
   if !bytes_eq(magic, replay_merkle_magic_v3()) { #invalidMagic } else {
     cnt = read_u64_le(bs, U64_BYTES);
     rem = bs.len - WIRE_HEADER_BYTES;
-    if cnt < 0 || cnt * WIRE_ENTRY_BYTES != rem { #wireCorrupt(WIRE_HEADER_BYTES) } else {
+    if cnt < 0 || cnt > rem div WIRE_ENTRY_BYTES || cnt * WIRE_ENTRY_BYTES != rem {
+      #wireCorrupt(WIRE_HEADER_BYTES)
+    } else {
       entries = loop i {
         initial .out: [ReplayMerkleEntry] = [];
         while i < cnt;

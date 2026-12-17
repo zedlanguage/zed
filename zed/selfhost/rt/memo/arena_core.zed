@@ -18,6 +18,7 @@ import rt.memo.{
 import rt.memo.error_promoted.{
   MemoError,
   memo_err_budget_exceeded,
+  memo_err_capacity_overflow,
   memo_err_entry_limit,
   memo_err_heap,
   memo_err_heap_mismatch,
@@ -296,16 +297,19 @@ local grow_indices(arena: MemoArena, target_cap: int, cur_cap: int) -> MemoArena
 /// ## Returns
 /// Ready [MemoArena], or [#memoErr].
 memo_arena_ensure_capacity_for_one(arena: MemoArena) -> MemoArena | MemoError {
-  next_entries = arena.entries.len + 1;
-  if arena.limits.has_max_entries && next_entries > arena.limits.max_entries {
-    memo_err_entry_limit(arena.limits.max_entries)
-  } else {
-    cur_cap = arena.indices.len;
-    need_grow = cur_cap == 0 || next_entries * 10 > cur_cap * 7;
-    target_cap = if !need_grow then cur_cap else if cur_cap == 0 then arena_min_table_cap() else cur_cap * 2;
-    req_bytes = memo_arena_projected_bytes(target_cap, next_entries);
-    if arena.limits.has_max_bytes && req_bytes > arena.limits.max_bytes {
-      memo_err_budget_exceeded(req_bytes, arena.limits.max_bytes)
-    } else if need_grow { grow_indices(arena, target_cap, cur_cap) } else { arena }
+  if arena.entries.len >= arena_slot_empty() { memo_err_capacity_overflow() } else {
+    next_entries = arena.entries.len + 1;
+    if arena.limits.has_max_entries && next_entries > arena.limits.max_entries {
+      memo_err_entry_limit(arena.limits.max_entries)
+    } else {
+      cur_cap = arena.indices.len;
+      need_grow = cur_cap == 0 || next_entries * 10 > cur_cap * 7;
+      target_cap = if !need_grow then cur_cap else if cur_cap == 0 then arena_min_table_cap() else cur_cap
+        * 2;
+      req_bytes = memo_arena_projected_bytes(target_cap, next_entries);
+      if arena.limits.has_max_bytes && req_bytes > arena.limits.max_bytes {
+        memo_err_budget_exceeded(req_bytes, arena.limits.max_bytes)
+      } else if need_grow { grow_indices(arena, target_cap, cur_cap) } else { arena }
+    }
   }
 }

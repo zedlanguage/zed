@@ -77,6 +77,12 @@ function classifyToken(source, idx, raw, g) {
   if (g.infix) return 'op';
   if (g.ident) {
     if (raw.endsWith("'")) return 'primed';
+    if (idx > 0 && source[idx - 1] === '.' && source[idx - 2] !== '.') {
+      return source[idx + raw.length] === '(' ? 'fn' : null;
+    }
+    if (idx >= 2 && source[idx - 1] === ':' && source[idx - 2] === ':') {
+      return 'builtin';
+    }
     if (KEYWORDS.has(raw)) return 'kw';
     if (TYPES.has(raw) || INT_WIDTH_TYPE_RE.test(raw)) return 'type';
     if (BUILTINS.has(raw)) return 'builtin';

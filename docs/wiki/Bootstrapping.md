@@ -210,7 +210,8 @@ for dir in \
   done
   test "$matched" -gt 0 || { echo "ERROR: no .zed files found in $dir"; exit 1; }
 done
-for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
+for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed \
+  zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
   "$ZEDC" bench --dot-assign --size 64 "$suite"
 done
 echo "Passed all $ran pure-Zed selfhost verification and benchmark modules."
@@ -230,7 +231,8 @@ Compiled executables are **never** committed to Git history. Once the Rust boots
 | `zed0-v0.1` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
 
 ```bash
-# Pre-retirement placeholder SHA (update this single line when cutting the final `rust-bootstrap-v0.1` tag)
+# Pre-retirement placeholder SHA
+# (update this single line when cutting the final `rust-bootstrap-v0.1` tag)
 RUST_BOOTSTRAP_SHA=96d04e55267b5d28ba0c5eeb716d9fdf40fb6660
 ```
 
