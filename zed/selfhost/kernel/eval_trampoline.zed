@@ -134,7 +134,7 @@ local advance_cursor_pred(
   } else {
     fs1 = frames.push(#cursorPred(CursorPredState(mode:, cursor: c1, pred:, cur_val: val)));
     match invoke_closure_with_fuel(s1, pred, [val], fs1) {
-      #err(e) -> #brk(s1, #err(e), fs1),
+      #err(e) -> #fatal(e),
       #ok(s2, fr, fs2) -> #ok(s2, fr, fs2),
     }
   },

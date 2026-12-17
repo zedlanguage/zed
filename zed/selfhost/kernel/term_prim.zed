@@ -137,6 +137,7 @@ type Prim = #add
   | #join3
   | #joinDiff
   | #joinNWay
+  | #collPartWin
   | #intervalSetMake
   | #intervalSetCount
   | #testIntervalSet
@@ -296,6 +297,7 @@ prim_debug_name_coll(prim: Prim) -> Utf8String = match prim {
   #join3 -> "Join3",
   #joinDiff -> "JoinDiff",
   #joinNWay -> "JoinNWay",
+  #collPartWin -> "CollPartWin",
   #intervalSetMake -> "IntervalSetMake",
   #intervalSetCount -> "IntervalSetCount",
   #testIntervalSet -> "TestIntervalSet",
@@ -421,6 +423,7 @@ prim_is_r3_prim(prim: Prim) -> bool = match prim {
   #join3 -> true,
   #joinDiff -> true,
   #joinNWay -> true,
+  #collPartWin -> true,
   _ -> false,
 };
 

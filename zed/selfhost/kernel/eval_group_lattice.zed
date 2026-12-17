@@ -163,7 +163,7 @@ start_prim_group(
         );
         fs1 = frames.push(#groupStep(gs));
         match invoke_closure_with_fuel(s1, key_fn, call_args, fs1) {
-          #err(e) -> #brk(s1, #err(e), fs1),
+          #err(e) -> #fatal(e),
           #ok(s2, fr, fs2) -> #ok(s2, fr, fs2),
         }
       },
@@ -260,10 +260,11 @@ step_group_entry(
       df = FamilyEntry(key: ValId(raw: 0), val: ValId(raw: 0));
       nxt = st1.entries[st1.pos] else #outOfBounds -> df;
       call_args = if st1.two_arg then [nxt.key, nxt.val] else [nxt.val];
+      kfn = st1.key_fn;
       st2 = st1 with { pos = st1.pos + 1, cur_k = nxt.key, cur_v = nxt.val };
       fs1 = frames.push(#groupStep(st2));
-      match invoke_closure_with_fuel(s1, st2.key_fn, call_args, fs1) {
-        #err(e) -> #brk(s1, #err(e), fs1),
+      match invoke_closure_with_fuel(s1, kfn, call_args, fs1) {
+        #err(e) -> #fatal(e),
         #ok(s2, fr, fs2) -> #ok(s2, fr, fs2),
       }
     } else {
@@ -295,7 +296,7 @@ start_lattice_fix(
   join: ValId,
   frames: [Frame],
 ) -> EvalBreakFrameRes = match session_consume_fuel(s) {
-  #err(e) -> #brk(s, #err(e), frames),
+  #err(e) -> #fatal(e),
   #ok(s0) -> match materialize_finite_lazy_deep(s0, h, init_val) {
     #brk(s1, b) -> #brk(s1, b, frames),
     #ok(s1, current) -> {
@@ -358,7 +359,7 @@ step_lattice_join(
     #ok(s1, #next(#apply(st.current)), frames)
   } else {
     match session_consume_fuel(s1) {
-      #err(e) -> #brk(s1, #err(e), frames),
+      #err(e) -> #fatal(e),
       #ok(s2) -> {
         prev = if st.self_var.raw in s2.env {
           opt_val_some(s2.env.get(st.self_var.raw) else #notFound -> ValId(raw: 0))

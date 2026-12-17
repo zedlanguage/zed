@@ -298,44 +298,108 @@ local step_disjoint_merge(
   fr: DisjointMergeFrame,
   d_fr: DisjointMergeFrame,
   df: FamilyEntry,
-) -> DisjointStep = if fr.li < fr.lhs.len && fr.ri < fr.rhs.len {
-  le = fr.lhs[fr.li] else #outOfBounds -> df;
-  re = fr.rhs[fr.ri] else #outOfBounds -> df;
-  o = val_cmp(cur_va, le.key, re.key);
-  if ord_is_lt(o) {
-    #cont(cur_va, rest.push(fr with { li = fr.li + 1, out = fr.out.push(le) }))
-  } else if ord_is_gt(o) {
-    #cont(cur_va, rest.push(fr with { ri = fr.ri + 1, out = fr.out.push(re) }))
-  } else {
-    match (val_get(cur_va, le.val), val_get(cur_va, re.val)) {
-      (#family(lm), #family(rm)) -> {
-        parent_next = fr with { li = fr.li + 1, ri = fr.ri + 1 };
-        child_fr = DisjointMergeFrame(
-          has_parent: true,
-          parent_key: le.key,
-          lhs: lm,
-          rhs: rm,
-          li: 0,
-          ri: 0,
-          out: [],
-        );
-        #cont(cur_va, rest.push(parent_next).push(child_fr))
-      },
-      _ -> #err(#keyCollision(le.key)),
+) -> DisjointStep {
+  has_parent = fr.has_parent;
+  parent_key = fr.parent_key;
+  lhs = fr.lhs;
+  rhs = fr.rhs;
+  li = fr.li;
+  ri = fr.ri;
+  out = fr.out;
+  if li < lhs.len && ri < rhs.len {
+    le = lhs[li] else #outOfBounds -> df;
+    re = rhs[ri] else #outOfBounds -> df;
+    o = val_cmp(cur_va, le.key, re.key);
+    if ord_is_lt(o) {
+      #cont(
+        cur_va,
+        rest.push(
+          DisjointMergeFrame(has_parent:, parent_key:, lhs:, rhs:, li: li + 1, ri:, out: out.push(le)),
+        ),
+      )
+    } else if ord_is_gt(o) {
+      #cont(
+        cur_va,
+        rest.push(
+          DisjointMergeFrame(has_parent:, parent_key:, lhs:, rhs:, li:, ri: ri + 1, out: out.push(re)),
+        ),
+      )
+    } else {
+      match (val_get(cur_va, le.val), val_get(cur_va, re.val)) {
+        (#family(lm), #family(rm)) -> {
+          parent_next = DisjointMergeFrame(
+            has_parent:,
+            parent_key:,
+            lhs:,
+            rhs:,
+            li: li + 1,
+            ri: ri + 1,
+            out:,
+          );
+          child_fr = DisjointMergeFrame(
+            has_parent: true,
+            parent_key: le.key,
+            lhs: lm,
+            rhs: rm,
+            li: 0,
+            ri: 0,
+            out: [],
+          );
+          #cont(cur_va, rest.push(parent_next).push(child_fr))
+        },
+        _ -> #err(#keyCollision(le.key)),
+      }
     }
+  } else if li < lhs.len {
+    le = lhs[li] else #outOfBounds -> df;
+    #cont(
+      cur_va,
+      rest.push(DisjointMergeFrame(has_parent:, parent_key:, lhs:, rhs:, li: li + 1, ri:, out: out.push(le))),
+    )
+  } else if ri < rhs.len {
+    re = rhs[ri] else #outOfBounds -> df;
+    #cont(
+      cur_va,
+      rest.push(DisjointMergeFrame(has_parent:, parent_key:, lhs:, rhs:, li:, ri: ri + 1, out: out.push(re))),
+    )
+  } else if has_parent && rest.len > 0 { finish_disjoint_frame(cur_va, rest, parent_key, out, d_fr) } else {
+    #done(cur_va, out)
   }
-} else if fr.li < fr.lhs.len {
-  le = fr.lhs[fr.li] else #outOfBounds -> df;
-  #cont(cur_va, rest.push(fr with { li = fr.li + 1, out = fr.out.push(le) }))
-} else if fr.ri < fr.rhs.len {
-  re = fr.rhs[fr.ri] else #outOfBounds -> df;
-  #cont(cur_va, rest.push(fr with { ri = fr.ri + 1, out = fr.out.push(re) }))
-} else if fr.has_parent && rest.len > 0 {
+}
+
+/// Pops the parent [DisjointMergeFrame] and appends the completed child family.
+local finish_disjoint_frame(
+  cur_va: ValArena,
+  rest: [DisjointMergeFrame],
+  parent_key: ValId,
+  out: [FamilyEntry],
+  d_fr: DisjointMergeFrame,
+) -> DisjointStep {
   empty_f: [DisjointMergeFrame] = [];
   (rest2, pfr) = rest.pop() else #empty -> (empty_f, d_fr);
-  (va1, fv) = val_family_raw(cur_va, fr.out);
-  #cont(va1, rest2.push(pfr with { out = pfr.out.push(FamilyEntry(key: fr.parent_key, val: fv)) }))
-} else { #done(cur_va, fr.out) };
+  ph = pfr.has_parent;
+  pk = pfr.parent_key;
+  pl = pfr.lhs;
+  pr = pfr.rhs;
+  pli = pfr.li;
+  pri = pfr.ri;
+  pout = pfr.out;
+  (va1, fv) = val_family_raw(cur_va, out);
+  #cont(
+    va1,
+    rest2.push(
+      DisjointMergeFrame(
+        has_parent: ph,
+        parent_key: pk,
+        lhs: pl,
+        rhs: pr,
+        li: pli,
+        ri: pri,
+        out: pout.push(FamilyEntry(key: parent_key, val: fv)),
+      ),
+    ),
+  )
+}
 
 /// Computes the disjoint keypath union `lhs ⊎ rhs` of two canonically sorted extensional families in
 /// `O(|lhs| + |rhs|)` iterative time (`family_ops.rs::disjoint_union_maps`).

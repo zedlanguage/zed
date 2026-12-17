@@ -71,6 +71,7 @@ break_to_outcome(res: EvalBreakOutcomeRes) -> EvalOutcomeRes = match res {
 break_to_frame_result(res: EvalBreakFrameRes) -> FrameStepRes = match res {
   #ok(s, fr, fs) -> #ok(s, fr, fs),
   #brk(_, #err(e), _) -> #err(e),
+  #fatal(e) -> #err(e),
   #brk(s, #undefinedDep(fix_id, key), fs) -> #ok(s, #suspend(#undefinedDep(fix_id, key)), fs),
   #brk(s, #genAtom(atom), fs) -> #ok(s, #next(#apply(atom)), fs),
 };

@@ -1,12 +1,117 @@
-//! Pure-Zed selfhost mirror of Wave Q3 collection primitives (`design/03-03 §3.4.1`): mode dispatch,
-//! `O(n + m)` KMP prefix-table & subsequence search, prefix/suffix/split,
-//! `windows`/`chunks`/`chunksExact`/`pairs`, and `distinct`/`dedup`/`frequencies`.
+//! Pure-Zed selfhost mirror of Wave Q3 collection primitives (`design/03-03 §3.4.1`): mode constants, mode
+//! dispatch, `O(n + m)` KMP prefix-table & subsequence search, `isSorted`, `dedup`, and window/chunk shape
+//! helpers.
 //!
 //! Mirrors: crates/zed-kernel/src/coll_part_win_prims.rs
 //!
 //! Mirrors: crates/zed-kernel/src/coll_part_win_seq.rs
 //!
 //! Mirrors: crates/zed-kernel/src/coll_part_win_dedup.rs
+
+/// Mode tag constants mirroring `crates/zed-zir/src/coll_part_win_mode.rs` (`1..=35`).
+cpw_where_map_1() -> int = 1;
+
+/// `Prim::CollPartWin` mode tag `cpw_where_map_2` (`2`).
+cpw_where_map_2() -> int = 2;
+
+/// `Prim::CollPartWin` mode tag `cpw_partition_1` (`3`).
+cpw_partition_1() -> int = 3;
+
+/// `Prim::CollPartWin` mode tag `cpw_partition_2` (`4`).
+cpw_partition_2() -> int = 4;
+
+/// `Prim::CollPartWin` mode tag `cpw_partition_map_1` (`5`).
+cpw_partition_map_1() -> int = 5;
+
+/// `Prim::CollPartWin` mode tag `cpw_partition_map_2` (`6`).
+cpw_partition_map_2() -> int = 6;
+
+/// `Prim::CollPartWin` mode tag `cpw_take_while_1` (`7`).
+cpw_take_while_1() -> int = 7;
+
+/// `Prim::CollPartWin` mode tag `cpw_take_while_2` (`8`).
+cpw_take_while_2() -> int = 8;
+
+/// `Prim::CollPartWin` mode tag `cpw_drop_while_1` (`9`).
+cpw_drop_while_1() -> int = 9;
+
+/// `Prim::CollPartWin` mode tag `cpw_drop_while_2` (`10`).
+cpw_drop_while_2() -> int = 10;
+
+/// `Prim::CollPartWin` mode tag `cpw_span_1` (`11`).
+cpw_span_1() -> int = 11;
+
+/// `Prim::CollPartWin` mode tag `cpw_span_2` (`12`).
+cpw_span_2() -> int = 12;
+
+/// `Prim::CollPartWin` mode tag `cpw_split_when_1` (`13`).
+cpw_split_when_1() -> int = 13;
+
+/// `Prim::CollPartWin` mode tag `cpw_split_when_2` (`14`).
+cpw_split_when_2() -> int = 14;
+
+/// `Prim::CollPartWin` mode tag `cpw_split_by_elem` (`15`).
+cpw_split_by_elem() -> int = 15;
+
+/// `Prim::CollPartWin` mode tag `cpw_split_by_subseq` (`16`).
+cpw_split_by_subseq() -> int = 16;
+
+/// `Prim::CollPartWin` mode tag `cpw_starts_with` (`17`).
+cpw_starts_with() -> int = 17;
+
+/// `Prim::CollPartWin` mode tag `cpw_ends_with` (`18`).
+cpw_ends_with() -> int = 18;
+
+/// `Prim::CollPartWin` mode tag `cpw_contains_subseq` (`19`).
+cpw_contains_subseq() -> int = 19;
+
+/// `Prim::CollPartWin` mode tag `cpw_index_of_subseq` (`20`).
+cpw_index_of_subseq() -> int = 20;
+
+/// `Prim::CollPartWin` mode tag `cpw_is_sorted` (`21`).
+cpw_is_sorted() -> int = 21;
+
+/// `Prim::CollPartWin` mode tag `cpw_is_sorted_by_1` (`22`).
+cpw_is_sorted_by_1() -> int = 22;
+
+/// `Prim::CollPartWin` mode tag `cpw_is_sorted_by_2` (`23`).
+cpw_is_sorted_by_2() -> int = 23;
+
+/// `Prim::CollPartWin` mode tag `cpw_windows` (`24`).
+cpw_windows() -> int = 24;
+
+/// `Prim::CollPartWin` mode tag `cpw_chunks` (`25`).
+cpw_chunks() -> int = 25;
+
+/// `Prim::CollPartWin` mode tag `cpw_chunks_exact` (`26`).
+cpw_chunks_exact() -> int = 26;
+
+/// `Prim::CollPartWin` mode tag `cpw_pairs` (`27`).
+cpw_pairs() -> int = 27;
+
+/// `Prim::CollPartWin` mode tag `cpw_distinct` (`28`).
+cpw_distinct() -> int = 28;
+
+/// `Prim::CollPartWin` mode tag `cpw_distinct_by_1` (`29`).
+cpw_distinct_by_1() -> int = 29;
+
+/// `Prim::CollPartWin` mode tag `cpw_distinct_by_2` (`30`).
+cpw_distinct_by_2() -> int = 30;
+
+/// `Prim::CollPartWin` mode tag `cpw_dedup` (`31`).
+cpw_dedup() -> int = 31;
+
+/// `Prim::CollPartWin` mode tag `cpw_dedup_by` (`32`).
+cpw_dedup_by() -> int = 32;
+
+/// `Prim::CollPartWin` mode tag `cpw_frequencies` (`33`).
+cpw_frequencies() -> int = 33;
+
+/// `Prim::CollPartWin` mode tag `cpw_counts_by_1` (`34`).
+cpw_counts_by_1() -> int = 34;
+
+/// `Prim::CollPartWin` mode tag `cpw_counts_by_2` (`35`).
+cpw_counts_by_2() -> int = 35;
 
 /// Classification of a `PrimOp::CollPartWin` mode tag (`1..=35`).
 ///
@@ -26,13 +131,18 @@ type CollPartWinDispatch = #higher_order | #seq_subseq | #dedup_freq | #unknown;
 /// ## Returns
 /// The matching [CollPartWinDispatch] family, or `#unknown` if out of range.
 classify_coll_part_win_mode(mode: int) -> CollPartWinDispatch {
-  if mode >= 1 && mode <= 14 { #higher_order } else if mode >= 15 && mode <= 21 { #seq_subseq } else if mode
-    == 22
-    || mode == 23 { #higher_order } else if mode >= 24 && mode <= 27 { #seq_subseq } else if mode == 28
-    || mode == 31
-    || mode == 33 { #dedup_freq } else if mode == 29 || mode == 30 || mode == 32 || mode == 34 || mode == 35 {
-    #higher_order
-  } else { #unknown }
+  if mode >= cpw_where_map_1() && mode <= cpw_split_when_2() { #higher_order } else if mode
+    >= cpw_split_by_elem()
+    && mode <= cpw_is_sorted() { #seq_subseq } else if mode == cpw_is_sorted_by_1()
+    || mode == cpw_is_sorted_by_2() { #higher_order } else if mode >= cpw_windows() && mode <= cpw_pairs() {
+    #seq_subseq
+  } else if mode == cpw_distinct() || mode == cpw_dedup() || mode == cpw_frequencies() {
+    #dedup_freq
+  } else if mode == cpw_distinct_by_1()
+    || mode == cpw_distinct_by_2()
+    || mode == cpw_dedup_by()
+    || mode == cpw_counts_by_1()
+    || mode == cpw_counts_by_2() { #higher_order } else { #unknown }
 }
 
 /// Builds the Knuth-Morris-Pratt longest-proper-prefix-suffix (LPS) failure table for `pat` in `O(m)` time.
@@ -48,8 +158,8 @@ kmp_lps_table(pat: [int]) -> [int] {
   if m == 0 { [] } else {
     loop step {
       initial .lps: [int] = [0];
-      initial .k: int = 0;
-      initial .i: int = 1;
+      initial .k = 0;
+      initial .i = 1;
       while i < m && step < m * 2 + 2;
       pi = pat[i] else #outOfBounds -> 0;
       pk = pat[k] else #outOfBounds -> 0;
@@ -81,9 +191,9 @@ kmp_index_of(hay: [int], pat: [int]) -> int {
   if m == 0 { 0 } else if m > n { -1 } else {
     lps = kmp_lps_table(pat);
     loop step {
-      initial .i: int = 0;
-      initial .j: int = 0;
-      initial .found: int = -1;
+      initial .i = 0;
+      initial .j = 0;
+      initial .found = -1;
       while i < n && found < 0 && step < (n + m) * 2 + 2;
       hi = hay[i] else #outOfBounds -> 0;
       pj = pat[j] else #outOfBounds -> 0;
@@ -112,7 +222,7 @@ kmp_index_of(hay: [int], pat: [int]) -> int {
 is_sorted_ints(xs: [int]) -> bool {
   n = xs.len;
   loop i {
-    initial .ok: bool = true;
+    initial .ok = true;
     while i + 1 < n && ok;
     a = xs[i] else #outOfBounds -> 0;
     b = xs[i + 1] else #outOfBounds -> 0;
@@ -133,7 +243,7 @@ dedup_ints(xs: [int]) -> [int] {
     first = xs[0] else #outOfBounds -> 0;
     loop idx {
       initial .out: [int] = [first];
-      initial .prev: int = first;
+      initial .prev = first;
       while idx + 1 < n;
       v = xs[idx + 1] else #outOfBounds -> 0;
       (nout, nprev) = if v != prev { (out.push(v), v) } else { (out, prev) };

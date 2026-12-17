@@ -153,7 +153,7 @@ local invoke_fold_pair(
   b: ValId,
   frames: [Frame],
 ) -> EvalBreakFrameRes = match invoke_closure_with_fuel(s, func, [a, b], frames) {
-  #err(e) -> #brk(s, #err(e), frames),
+  #err(e) -> #fatal(e),
   #ok(s1, fr, fs1) -> #ok(s1, fr, fs1),
 };
 

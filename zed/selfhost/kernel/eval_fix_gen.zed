@@ -81,15 +81,18 @@ local struct MatKpLoopSt { s: EvalSession, out: [ValId], has_brk: bool, brk_v: E
 ///
 /// ## Returns
 /// [MatKpLoopSt] result.
-local step_mat_kp(st: MatKpLoopSt, h: EvalHooks, item: ValId) -> MatKpLoopSt = if value_has_lazy(
-  st.s.store.vals,
-  item,
-) {
-  match materialize_value(st.s, h, item) {
-    #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
-    #ok(s1, mv) -> st with { s = s1, out = st.out.push(mv) },
-  }
-} else { st with { out = st.out.push(item) } };
+local step_mat_kp(st: MatKpLoopSt, h: EvalHooks, item: ValId) -> MatKpLoopSt {
+  s = st.s;
+  out = st.out;
+  has_brk = st.has_brk;
+  brk_v = st.brk_v;
+  if value_has_lazy(s.store.vals, item) {
+    match materialize_value(s, h, item) {
+      #brk(s1, b) -> MatKpLoopSt(s: s1, out:, has_brk: true, brk_v: b),
+      #ok(s1, mv) -> MatKpLoopSt(s: s1, out: out.push(mv), has_brk:, brk_v:),
+    }
+  } else { MatKpLoopSt(s:, out: out.push(item), has_brk:, brk_v:) }
+}
 
 /// Materializes all lazy components of `session_current_keypath(s)` (`materialize_current_keypath`).
 ///

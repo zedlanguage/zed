@@ -204,22 +204,16 @@ apply_par_bool_frame(
 local struct LazyOrdMatSt { s: EvalSession, mat: [ValId], has_brk: bool, brk_v: EvalBreak }
 
 /// Steps [eval_lazy_order_prim] once for argument [a].
-///
-/// ## Params
-/// - [st]: [LazyOrdMatSt].
-/// - [h]: [EvalHooks].
-/// - [a]: [ValId].
-///
-/// ## Returns
-/// [LazyOrdMatSt] result.
-local step_lazy_ord_mat(
-  st: LazyOrdMatSt,
-  h: EvalHooks,
-  a: ValId,
-) -> LazyOrdMatSt = match materialize_finite_lazy_deep(st.s, h, a) {
-  #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
-  #ok(s1, mv) -> st with { s = s1, mat = st.mat.push(mv) },
-};
+local step_lazy_ord_mat(st: LazyOrdMatSt, h: EvalHooks, a: ValId) -> LazyOrdMatSt {
+  s = st.s;
+  mat = st.mat;
+  has_brk = st.has_brk;
+  brk_v = st.brk_v;
+  match materialize_finite_lazy_deep(s, h, a) {
+    #brk(s1, b) -> LazyOrdMatSt(s: s1, mat:, has_brk: true, brk_v: b),
+    #ok(s1, mv) -> LazyOrdMatSt(s: s1, mat: mat.push(mv), has_brk:, brk_v:),
+  }
+}
 
 /// Materializes finite lazy arguments before invoking ordering primitives (`eval_lazy_order_prim`).
 ///

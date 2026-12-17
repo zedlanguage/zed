@@ -1,0 +1,425 @@
+//! Value-level non-callback `Prim::CollPartWin` evaluator (`zed/selfhost/kernel/coll_part_win_eval.zed`).
+//!
+//! Mirrors the non-callback operations of `crates/zed-kernel/src/coll_part_win_{prims,seq,dedup}.rs`:
+//! `startsWith`, `endsWith`, `containsSubseq`, `indexOfSubseq` (strict `O(n + m)` KMP), `isSorted`,
+//! `windows`, `chunks`, `chunksExact`, `pairs`, `distinct` (`O(n log n)`), `dedup` (`O(n)`), and
+//! `frequencies` (`O(n log n)`).
+
+import kernel.coll_part_win_prims.{
+  cpw_chunks,
+  cpw_chunks_exact,
+  cpw_contains_subseq,
+  cpw_dedup,
+  cpw_distinct,
+  cpw_ends_with,
+  cpw_frequencies,
+  cpw_index_of_subseq,
+  cpw_is_sorted,
+  cpw_pairs,
+  cpw_starts_with,
+  cpw_windows,
+  window_count,
+};
+
+import kernel.coll_store.{CollRes, CollStore};
+
+import kernel.error.{BuiltinAtoms, OptInterner};
+
+import kernel.prim_str_ext.{store_pvec_vals};
+
+import kernel.remap_prims.{materialize_coll_entries};
+
+import kernel.scan_prims.{expect_i64};
+
+import kernel.value_ord.{canonical_sorted_entries, cmp_keys_opt};
+
+import kernel.value_types.{
+  FamilyEntry,
+  ValArena,
+  ValId,
+  val_atom,
+  val_bool,
+  val_family_raw,
+  val_int,
+  val_is_atom,
+  val_tuple,
+};
+
+import num.error.{ord_is_eq, ord_is_gt, ord_is_lt};
+
+import num.int.{int_from_zed};
+
+/// Replaces the `vals` arena of [store] with [va].
+local with_va(store: CollStore, va: ValArena) -> CollStore = CollStore(
+  vals: va,
+  pmaps: store.pmaps,
+  pvecs: store.pvecs,
+  pbytes: store.pbytes,
+  handles: store.handles,
+);
+
+/// Default placeholder [ValId] for provably-in-bounds array indexing fallbacks.
+local zero_vid() -> ValId = ValId(raw: 0);
+
+/// Default placeholder [FamilyEntry] for provably-in-bounds array indexing fallbacks.
+local zero_entry() -> FamilyEntry = FamilyEntry(key: zero_vid(), val: zero_vid());
+
+/// Builds the KMP LPS table over [pat] using [cmp_keys_opt] equality in `O(m)` time.
+local kmp_lps_vals(va: ValArena, pat: [ValId], interner: OptInterner) -> [int] {
+  m = pat.len;
+  if m == 0 { [] } else {
+    z = zero_vid();
+    loop step {
+      initial .lps: [int] = [0];
+      initial .k = 0;
+      initial .i = 1;
+      while i < m && step < m * 2 + 2;
+      pi = pat[i] else #outOfBounds -> z;
+      pk = pat[k] else #outOfBounds -> z;
+      (nlps, nk, ni) = if ord_is_eq(cmp_keys_opt(va, pi, pk, interner)) {
+        nk1 = k + 1;
+        (lps.push(nk1), nk1, i + 1)
+      } else if k > 0 {
+        prev_k = lps[k - 1] else #outOfBounds -> 0;
+        (lps, prev_k, i)
+      } else { (lps.push(0), 0, i + 1) };
+      lps' = nlps;
+      k' = nk;
+      i' = ni;
+    }.lps
+  }
+}
+
+/// Searches [hay] for [pat] using KMP with [cmp_keys_opt] equality in `O(n + m)` time.
+local kmp_find_vals(va: ValArena, hay: [ValId], pat: [ValId], interner: OptInterner) -> int {
+  n = hay.len;
+  m = pat.len;
+  if m == 0 { 0 } else if m > n { -1 } else {
+    z = zero_vid();
+    lps = kmp_lps_vals(va, pat, interner);
+    loop step {
+      initial .i = 0;
+      initial .j = 0;
+      initial .found = -1;
+      while i < n && found < 0 && step < (n + m) * 2 + 2;
+      hi = hay[i] else #outOfBounds -> z;
+      pj = pat[j] else #outOfBounds -> z;
+      (ni, nj, nfound) = if ord_is_eq(cmp_keys_opt(va, hi, pj, interner)) {
+        ni1 = i + 1;
+        nj1 = j + 1;
+        if nj1 == m { (ni1, nj1, ni1 - m) } else { (ni1, nj1, -1) }
+      } else if j > 0 {
+        prev_j = lps[j - 1] else #outOfBounds -> 0;
+        (i, prev_j, -1)
+      } else { (i + 1, 0, -1) };
+      i' = ni;
+      j' = nj;
+      found' = nfound;
+    }.found
+  }
+}
+
+/// Extracts ordered element values from [entries].
+local entries_to_vals(entries: [FamilyEntry]) -> [ValId] {
+  ze = zero_entry();
+  loop i {
+    initial .out: [ValId] = [];
+    while i < entries.len;
+    e = entries[i] else #outOfBounds -> ze;
+    out' = out.push(e.val);
+  }.out
+}
+
+/// Evaluates `startsWith`, `endsWith`, `containsSubseq`, or `indexOfSubseq` on materialized sequences.
+local eval_cpw_subseq_vals(
+  store: CollStore,
+  mode: int,
+  h: [ValId],
+  p: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+) -> CollRes {
+  va = store.vals;
+  z = zero_vid();
+  if mode == cpw_starts_with() {
+    ok = h.len >= p.len
+      && loop i {
+        initial .eq = true;
+        while i < p.len && eq;
+        hv = h[i] else #outOfBounds -> z;
+        pv = p[i] else #outOfBounds -> z;
+        eq' = ord_is_eq(cmp_keys_opt(va, hv, pv, interner));
+      }.eq;
+    (va1, rv) = val_bool(va, ok);
+    #ok(with_va(store, va1), rv)
+  } else if mode == cpw_ends_with() {
+    off = h.len - p.len;
+    ok = h.len >= p.len
+      && loop i {
+        initial .eq = true;
+        while i < p.len && eq;
+        hv = h[off + i] else #outOfBounds -> z;
+        pv = p[i] else #outOfBounds -> z;
+        eq' = ord_is_eq(cmp_keys_opt(va, hv, pv, interner));
+      }.eq;
+    (va1, rv) = val_bool(va, ok);
+    #ok(with_va(store, va1), rv)
+  } else {
+    idx = kmp_find_vals(va, h, p, interner);
+    (va1, rv) = if mode == cpw_contains_subseq() { val_bool(va, idx >= 0) } else if idx >= 0 {
+      val_int(va, int_from_zed(idx))
+    } else { val_atom(va, atoms.none) };
+    #ok(with_va(store, va1), rv)
+  }
+}
+
+/// Evaluates `windows`, `chunks`, `chunksExact`, or `pairs` on materialized values.
+local eval_cpw_win_chunks_vals(store: CollStore, mode: int, elems: [ValId], k: int) -> CollRes {
+  z = zero_vid();
+  if mode == cpw_pairs() {
+    st = loop i {
+      initial .va = store.vals;
+      initial .ps: [ValId] = [];
+      while i + 1 < elems.len;
+      a = elems[i] else #outOfBounds -> z;
+      b = elems[i + 1] else #outOfBounds -> z;
+      (va1, tv) = val_tuple(va, [a, b]);
+      va' = va1;
+      ps' = ps.push(tv);
+    };
+    (st2, rv) = store_pvec_vals(with_va(store, st.va), st.ps);
+    #ok(st2, rv)
+  } else if k <= 0 { #err(#typeMismatch(#collPartWin)) } else if mode == cpw_windows() {
+    cnt = window_count(elems.len, k);
+    st = loop i {
+      initial .cur = store;
+      initial .ws: [ValId] = [];
+      while i < cnt;
+      win = loop j {
+        initial .w: [ValId] = [];
+        while j < k;
+        w' = w.push(elems[i + j] else #outOfBounds -> z);
+      }.w;
+      (cur1, wv) = store_pvec_vals(cur, win);
+      cur' = cur1;
+      ws' = ws.push(wv);
+    };
+    (st2, rv) = store_pvec_vals(st.cur, st.ws);
+    #ok(st2, rv)
+  } else {
+    full = elems.len / k * k;
+    limit = if mode == cpw_chunks_exact() { full } else { elems.len };
+    st = loop step {
+      initial .cur = store;
+      initial .pos = 0;
+      initial .cs: [ValId] = [];
+      while pos < limit && step <= elems.len + 1;
+      end = if pos + k < limit { pos + k } else { limit };
+      ch = loop j {
+        initial .c: [ValId] = [];
+        while pos + j < end;
+        c' = c.push(elems[pos + j] else #outOfBounds -> z);
+      }.c;
+      (cur1, cv) = store_pvec_vals(cur, ch);
+      cur' = cur1;
+      pos' = end;
+      cs' = cs.push(cv);
+    };
+    (st1, cv_all) = store_pvec_vals(st.cur, st.cs);
+    if mode == cpw_chunks() { #ok(st1, cv_all) } else {
+      rem = loop j {
+        initial .r: [ValId] = [];
+        while full + j < elems.len;
+        r' = r.push(elems[full + j] else #outOfBounds -> z);
+      }.r;
+      (st2, rv_rem) = store_pvec_vals(st1, rem);
+      (va3, tv) = val_tuple(st2.vals, [cv_all, rv_rem]);
+      #ok(with_va(st2, va3), tv)
+    }
+  }
+}
+
+/// Evaluates `distinct` in `O(n log n)` preserving first-seen element order.
+local eval_cpw_distinct_vals(store: CollStore, elems: [ValId], interner: OptInterner) -> CollRes {
+  z = zero_vid();
+  ze = zero_entry();
+  tagged = loop i {
+    initial .va = store.vals;
+    initial .es: [FamilyEntry] = [];
+    while i < elems.len;
+    v = elems[i] else #outOfBounds -> z;
+    (va1, iv) = val_int(va, int_from_zed(i));
+    va' = va1;
+    es' = es.push(FamilyEntry(key: v, val: iv));
+  };
+  sorted = canonical_sorted_entries(tagged.va, tagged.es, interner.it);
+  uniq = loop i {
+    initial .acc: [FamilyEntry] = [];
+    while i < sorted.len;
+    cur = sorted[i] else #outOfBounds -> ze;
+    nacc = if acc.len == 0 { acc.push(FamilyEntry(key: cur.val, val: cur.key)) } else {
+      last = acc[acc.len - 1] else #outOfBounds -> ze;
+      if ord_is_eq(cmp_keys_opt(tagged.va, last.val, cur.key, interner)) {
+        if ord_is_lt(cmp_keys_opt(tagged.va, cur.val, last.key, interner)) {
+          empty_e: [FamilyEntry] = [];
+          (rest, _) = acc.pop() else #empty -> (empty_e, last);
+          rest.push(FamilyEntry(key: cur.val, val: cur.key))
+        } else { acc }
+      } else { acc.push(FamilyEntry(key: cur.val, val: cur.key)) }
+    };
+    acc' = nacc;
+  }.acc;
+  restored = canonical_sorted_entries(tagged.va, uniq, interner.it);
+  (st2, rv) = store_pvec_vals(with_va(store, tagged.va), entries_to_vals(restored));
+  #ok(st2, rv)
+}
+
+/// Evaluates `frequencies` in `O(n log n)` returning a canonical `Family` of `(elem -> count)`.
+local eval_cpw_frequencies_vals(store: CollStore, elems: [ValId], interner: OptInterner) -> CollRes {
+  z = zero_vid();
+  ze = zero_entry();
+  es = loop i {
+    initial .acc: [FamilyEntry] = [];
+    while i < elems.len;
+    v = elems[i] else #outOfBounds -> z;
+    acc' = acc.push(FamilyEntry(key: v, val: v));
+  }.acc;
+  sorted = canonical_sorted_entries(store.vals, es, interner.it);
+  counted = loop i {
+    initial .va = store.vals;
+    initial .out: [FamilyEntry] = [];
+    initial .has_run = false;
+    initial .run_k = z;
+    initial .run_n = 0;
+    while i <= sorted.len;
+    if i == sorted.len {
+      if has_run {
+        (va1, cv) = val_int(va, int_from_zed(run_n));
+        va' = va1;
+        out' = out.push(FamilyEntry(key: run_k, val: cv));
+        has_run' = false;
+        run_n' = 0;
+      } else {
+        has_run' = false;
+        run_n' = 0;
+      }
+    } else {
+      e = sorted[i] else #outOfBounds -> ze;
+      if has_run && ord_is_eq(cmp_keys_opt(va, run_k, e.key, interner)) {
+        run_n' = run_n + 1;
+      } else if has_run {
+        (va1, cv) = val_int(va, int_from_zed(run_n));
+        va' = va1;
+        out' = out.push(FamilyEntry(key: run_k, val: cv));
+        run_k' = e.key;
+        run_n' = 1;
+      } else {
+        has_run' = true;
+        run_k' = e.key;
+        run_n' = 1;
+      }
+    }
+  };
+  (va2, fv) = val_family_raw(counted.va, counted.out);
+  #ok(with_va(store, va2), fv)
+}
+
+/// Evaluates `dedup` in `O(n)` time, or dispatches `distinct` / `frequencies`.
+local eval_cpw_dedup_freq_vals(
+  store: CollStore,
+  mode: int,
+  elems: [ValId],
+  interner: OptInterner,
+) -> CollRes {
+  z = zero_vid();
+  if mode == cpw_dedup() {
+    out = if elems.len == 0 { [] } else {
+      first = elems[0] else #outOfBounds -> z;
+      loop i {
+        initial .acc: [ValId] = [first];
+        initial .prev = first;
+        while i + 1 < elems.len;
+        v = elems[i + 1] else #outOfBounds -> z;
+        (na, np) = if ord_is_eq(cmp_keys_opt(store.vals, v, prev, interner)) { (acc, prev) } else {
+          (acc.push(v), v)
+        };
+        acc' = na;
+        prev' = np;
+      }.acc
+    };
+    (st1, rv) = store_pvec_vals(store, out);
+    #ok(st1, rv)
+  } else if mode == cpw_distinct() { eval_cpw_distinct_vals(store, elems, interner) } else {
+    eval_cpw_frequencies_vals(store, elems, interner)
+  }
+}
+
+/// Evaluates non-callback `Prim::CollPartWin` modes (`[mode, recv, args...]`).
+///
+/// Mirrors `crates/zed-kernel/src/coll_part_win_{prims,seq,dedup}.rs` for non-callback operations.
+eval_coll_part_win_non_cb(
+  store: CollStore,
+  args: [ValId],
+  atoms: BuiltinAtoms,
+  interner: OptInterner,
+) -> CollRes {
+  if args.len < 2 { #err(#typeMismatch(#collPartWin)) } else {
+    z = zero_vid();
+    mode_v = args[0] else #outOfBounds -> z;
+    recv = args[1] else #outOfBounds -> z;
+    match expect_i64(store.vals, mode_v, #collPartWin) {
+      #err(e) -> #err(e),
+      #ok(mode) -> if val_is_atom(store.vals, recv) { #ok(store, recv) } else {
+        match materialize_coll_entries(store, #collPartWin, "collPartWin", recv) {
+          #err(e) -> #err(e),
+          #ok(va1, entries) -> {
+            st1 = with_va(store, va1);
+            elems = entries_to_vals(entries);
+            if mode == cpw_starts_with()
+              || mode == cpw_ends_with()
+              || mode == cpw_contains_subseq()
+              || mode == cpw_index_of_subseq() {
+              if args.len < 3 { #err(#typeMismatch(#collPartWin)) } else {
+                sub = args[2] else #outOfBounds -> z;
+                match materialize_coll_entries(st1, #collPartWin, "collPartWin", sub) {
+                  #err(e) -> #err(e),
+                  #ok(va2, sub_e) -> eval_cpw_subseq_vals(
+                    with_va(st1, va2),
+                    mode,
+                    elems,
+                    entries_to_vals(sub_e),
+                    atoms,
+                    interner,
+                  ),
+                }
+              }
+            } else if mode == cpw_is_sorted() {
+              ok = loop i {
+                initial .sorted = true;
+                while i + 1 < elems.len && sorted;
+                a = elems[i] else #outOfBounds -> z;
+                b = elems[i + 1] else #outOfBounds -> z;
+                sorted' = !ord_is_gt(cmp_keys_opt(st1.vals, a, b, interner));
+              }.sorted;
+              (va2, rv) = val_bool(st1.vals, ok);
+              #ok(with_va(st1, va2), rv)
+            } else if mode == cpw_windows() || mode == cpw_chunks() || mode == cpw_chunks_exact() {
+              if args.len < 3 { #err(#typeMismatch(#collPartWin)) } else {
+                kv = args[2] else #outOfBounds -> z;
+                match expect_i64(st1.vals, kv, #collPartWin) {
+                  #err(e) -> #err(e),
+                  #ok(k) -> eval_cpw_win_chunks_vals(st1, mode, elems, k),
+                }
+              }
+            } else if mode == cpw_pairs() { eval_cpw_win_chunks_vals(st1, mode, elems, 2) } else if mode
+              == cpw_distinct()
+              || mode == cpw_dedup()
+              || mode == cpw_frequencies() { eval_cpw_dedup_freq_vals(st1, mode, elems, interner) } else {
+              #err(#typeMismatch(#collPartWin))
+            }
+          },
+        }
+      },
+    }
+  }
+}

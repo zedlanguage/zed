@@ -5,6 +5,8 @@
 //! `O(log n)` `Range` `SeqSliceByKey` via `kernel.family_range_slice`, and threads full closure evaluation
 //! via `apply_closure_with_fuel` while keeping `CollStore` and `FamilyArena` synchronized 1-to-1.
 
+import kernel.coll_part_win_eval.{eval_coll_part_win_non_cb};
+
 import kernel.coll_prims.{eval_codec_apply, eval_coll_prim};
 
 import kernel.coll_store.{CollRes, CollStore, coll_store_pbytes_root, coll_store_pvec_root};
@@ -481,6 +483,10 @@ eval_prim_coll_r3(s: EvalSession, h: EvalHooks, prim: Prim, args: [ValId]) -> Ev
       #joinNWay -> match prepare_lazy_args(s, h, args, "joinNWay") {
         #brk(s1, b) -> #brk(s1, b),
         #ok(s1, a1) -> finish_coll_res(s1, eval_join_nway(s1.store, a1, s1.atoms, s1.interner)),
+      },
+      #collPartWin -> match prepare_lazy_args(s, h, args, "collPartWin") {
+        #brk(s1, b) -> #brk(s1, b),
+        #ok(s1, a1) -> finish_coll_res(s1, eval_coll_part_win_non_cb(s1.store, a1, s1.atoms, s1.interner)),
       },
       _ -> #brk(s, #err(#typeMismatch(prim))),
     }

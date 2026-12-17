@@ -129,7 +129,8 @@ type EvalBreakMapRes = #ok(s: EvalSession, entries: [FamilyEntry]) | #brk(s: Eva
 /// - [#ok]: Carries `s: EvalSession, res: FrameResult, frames: [Frame]`.
 /// - [#brk]: Carries `s: EvalSession, brk: EvalBreak, frames: [Frame]`.
 type EvalBreakFrameRes = #ok(s: EvalSession, res: FrameResult, frames: [Frame])
-  | #brk(s: EvalSession, brk: EvalBreak, frames: [Frame]);
+  | #brk(s: EvalSession, brk: EvalBreak, frames: [Frame])
+  | #fatal(err: KernelError);
 
 /// Break-propagating session result carrying an [EvalOutcome].
 ///

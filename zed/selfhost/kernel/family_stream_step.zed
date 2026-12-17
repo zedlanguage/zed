@@ -443,17 +443,24 @@ local struct CursorStepSt {
 /// ## Returns
 /// [CursorStepSt] result.
 local step_next_cursor(st: CursorStepSt, h: EvalHooks) -> CursorStepSt {
+  s = st.s;
+  cur = st.cur;
+  stack = st.stack;
+  yielded = st.yielded;
+  has_brk = st.has_brk;
+  brk_v = st.brk_v;
   empty_f: [StepFrame] = [];
-  (rest, fr) = st.stack.pop() else #empty -> (empty_f, #advance(st.cur.root));
+  root = cur.root;
+  (rest, fr) = stack.pop() else #empty -> (empty_f, #advance(root));
   match fr {
-    #advance(cid) -> match step_cursor_advance(st.s, h, st.cur, cid, rest) {
-      #ready(s1, ca, it1, sta) -> st with { s = s1, cur = ca, stack = sta, yielded = it1 },
-      #push(s1, ca, sta) -> st with { s = s1, cur = ca, stack = sta },
-      #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+    #advance(cid) -> match step_cursor_advance(s, h, cur, cid, rest) {
+      #ready(s1, ca, it1, sta) -> CursorStepSt(s: s1, cur: ca, stack: sta, yielded: it1, has_brk:, brk_v:),
+      #push(s1, ca, sta) -> CursorStepSt(s: s1, cur: ca, stack: sta, yielded:, has_brk:, brk_v:),
+      #brk(s1, b) -> CursorStepSt(s: s1, cur:, stack: [], yielded:, has_brk: true, brk_v: b),
     },
-    other -> match step_cursor_finish(st.s, h, st.cur, other, st.yielded, rest) {
-      #ok(s1, ca, it1, sta) -> st with { s = s1, cur = ca, stack = sta, yielded = it1 },
-      #brk(s1, b) -> st with { s = s1, has_brk = true, brk_v = b },
+    other -> match step_cursor_finish(s, h, cur, other, yielded, rest) {
+      #ok(s1, ca, it1, sta) -> CursorStepSt(s: s1, cur: ca, stack: sta, yielded: it1, has_brk:, brk_v:),
+      #brk(s1, b) -> CursorStepSt(s: s1, cur:, stack: [], yielded:, has_brk: true, brk_v: b),
     },
   }
 }

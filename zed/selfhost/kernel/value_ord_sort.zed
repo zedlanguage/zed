@@ -171,7 +171,15 @@ sort_entries_canonical(
   sort_family_entries(va, entries, interner)
 };
 
-/// Returns `true` iff [root] or any nested descendant in [va] is a `#closure`.
+/// Returns `true` iff [root] or any nested descendant in [va] is a `#closure`. Appends all elements of [xs]
+/// onto [stk] in place (`RC=1`), avoiding `O(n^2)` array concat.
+local push_val_ids(stk: [ValId], xs: [ValId]) -> [ValId] = loop i {
+  initial .s = stk;
+  while i < xs.len;
+  s' = match xs[i] { #outOfBounds -> s, v -> s.push(v) };
+}.s;
+
+/// Returns `true` when [root] or any transitive child in [va] is a closure.
 val_contains_closure(va: ValArena, root: ValId) -> bool {
   empty_ids: [ValId] = [];
   loop {
@@ -185,13 +193,13 @@ val_contains_closure(va: ValArena, root: ValId) -> bool {
         stk' = [];
       },
       #atom(_, ps) -> {
-        stk' = rest ++ ps;
+        stk' = push_val_ids(rest, ps);
       },
       #tuple(xs) -> {
-        stk' = rest ++ xs;
+        stk' = push_val_ids(rest, xs);
       },
       #keyPath(xs) -> {
-        stk' = rest ++ xs;
+        stk' = push_val_ids(rest, xs);
       },
       #record(xs) -> {
         stk' = loop i {
