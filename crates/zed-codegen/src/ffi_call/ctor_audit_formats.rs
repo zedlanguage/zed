@@ -167,34 +167,19 @@ pub(super) fn scan_pe_coff(
     let opt_sz = u16_at(coff, 16, true) as usize;
     let opt_off = coff_off + 20;
     if opt_sz >= 2 {
-        let opt = slice_at(bytes, opt_off, opt_sz, "truncated PE optional header")?;
-        let magic = u16_at(opt, 0, true);
-        let dd_rel = match magic {
-            0x010B => Some((92usize, 96usize)),
-            0x020B => Some((108usize, 112usize)),
-            _ => None,
-        };
-        if let Some((cnt_rel, dd_start)) = dd_rel
-            && opt.len() >= dd_start + 80
-        {
-            let count = u32_at(opt, cnt_rel, true);
-            if count > 9 {
-                let tls_off = dd_start + 9 * 8;
-                let rva = u32_at(opt, tls_off, true);
-                let sz = u32_at(opt, tls_off + 4, true);
-                if rva != 0 && sz > 0 {
-                    out.push(CtorFinding {
-                        member: member.map(str::to_owned),
-                        kind: CtorHookKind::PeTlsDirectory,
-                        detail: "IMAGE_DIRECTORY_ENTRY_TLS".to_owned(),
-                        size_or_value: u64::from(sz),
-                    });
-                }
-            }
-        }
+        scan_pe_tls_directory(bytes, opt_off, opt_sz, member, out)?;
     }
     let strtab_off = if sym_off != 0 {
-        sym_off.checked_add(nsyms.saturating_mul(18))
+        Some(
+            nsyms
+                .checked_mul(18)
+                .and_then(|n| sym_off.checked_add(n))
+                .ok_or_else(|| {
+                    FfiCallError::StaticCtorAuditError(
+                        "PE/COFF string table offset overflow".to_owned(),
+                    )
+                })?,
+        )
     } else {
         None
     };
@@ -229,6 +214,38 @@ pub(super) fn scan_pe_coff(
     Ok(())
 }
 
+fn scan_pe_tls_directory(
+    bytes: &[u8],
+    opt_off: usize,
+    opt_sz: usize,
+    member: Option<&str>,
+    out: &mut Vec<CtorFinding>,
+) -> Result<(), FfiCallError> {
+    let opt = slice_at(bytes, opt_off, opt_sz, "truncated PE optional header")?;
+    let dd_rel = match u16_at(opt, 0, true) {
+        0x010B => Some((92usize, 96usize)),
+        0x020B => Some((108usize, 112usize)),
+        _ => None,
+    };
+    if let Some((cnt_rel, dd_start)) = dd_rel
+        && opt.len() >= dd_start + 80
+        && u32_at(opt, cnt_rel, true) > 9
+    {
+        let tls_off = dd_start + 9 * 8;
+        let rva = u32_at(opt, tls_off, true);
+        let sz = u32_at(opt, tls_off + 4, true);
+        if rva != 0 && sz > 0 {
+            out.push(CtorFinding {
+                member: member.map(str::to_owned),
+                kind: CtorHookKind::PeTlsDirectory,
+                detail: "IMAGE_DIRECTORY_ENTRY_TLS".to_owned(),
+                size_or_value: u64::from(sz),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn pe_section_name<'a>(bytes: &'a [u8], raw: &'a [u8], strtab_off: Option<usize>) -> &'a str {
     let short = read_cstr(raw, 0);
     if let Some(rest) = short.strip_prefix('/')
@@ -239,4 +256,41 @@ fn pe_section_name<'a>(bytes: &'a [u8], raw: &'a [u8], strtab_off: Option<usize>
         return read_cstr(tbl, rel);
     }
     short
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ELF64 phdr table descriptor fields"
+)]
+pub(super) fn scan_elf64_phdrs(
+    bytes: &[u8],
+    e_phoff: usize,
+    e_phentsize: usize,
+    e_phnum: usize,
+    le: bool,
+    scanned_dyn: &[(usize, usize)],
+    member: Option<&str>,
+    out: &mut Vec<CtorFinding>,
+) -> Result<(), FfiCallError> {
+    if e_phentsize < 56 {
+        return Err(FfiCallError::StaticCtorAuditError(
+            "invalid ELF64 program header size".to_owned(),
+        ));
+    }
+    for idx in 0..e_phnum {
+        let ph = slice_at(
+            bytes,
+            checked_table_off(e_phoff, idx, e_phentsize, "ELF64 phdr offset overflow")?,
+            56,
+            "truncated ELF64 phdr",
+        )?;
+        if u32_at(ph, 0, le) == 2 {
+            let p_off = u64_at(ph, 8, le) as usize;
+            let p_filesz = u64_at(ph, 32, le) as usize;
+            if !scanned_dyn.contains(&(p_off, p_filesz)) {
+                super::scan_elf64_dynamic(bytes, p_off, p_filesz, le, member, out)?;
+            }
+        }
+    }
+    Ok(())
 }

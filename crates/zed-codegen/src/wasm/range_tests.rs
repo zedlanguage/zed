@@ -109,6 +109,9 @@ fn build_and_run_int(
         wat.contains("(func $range_make"),
         "range helpers must be emitted"
     );
+    if !has_tool("wat2wasm") {
+        return None;
+    }
     let wasm = compile_wasm(&zir, &names, atoms, WasmHost::Wasi).expect("compile_wasm");
     validate_wasm_bytes(&wasm);
     has_tool("wasmtime").then(|| run_wasi_stdout(&wasm))

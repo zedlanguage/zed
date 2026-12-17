@@ -394,3 +394,91 @@ fn region_is_const_bool(zir: &ZirModule, rc: &ModuleRcPlan, rid: RegionId, want:
             && res_ok
     })
 }
+
+#[cfg(test)]
+mod c5_range_tests {
+    use super::*;
+    use zed_intern::SymId;
+    use zed_span::Span;
+    use zed_zir::{ConstVal, EdgeFact, ElseArm, ModuleBuilder, ParBoolOp, RegionKind, ZirType};
+
+    #[test]
+    fn scan_region_tree_detects_full_scan_par_bool_and_else_handle() {
+        let sp = Span::synthetic();
+        let mut b = ModuleBuilder::new();
+        let (fr, _) = b.create_region(RegionKind::Function, &[]).unwrap();
+        let (eb, _) = b.create_region(RegionKind::ElseBody, &[]).unwrap();
+        let (eh, _) = b.create_region(RegionKind::ElseHandler, &[]).unwrap();
+        let (ed, _) = b.create_region(RegionKind::ElseHandler, &[]).unwrap();
+        let (_, c1) = b
+            .emit_const(eb, ConstVal::Bool(true), EdgeFact::typed(ZirType::Bool), sp)
+            .unwrap();
+        let (pb0, _) = b.create_region(RegionKind::GammaBranch, &[]).unwrap();
+        let (_, cp) = b
+            .emit_const(
+                pb0,
+                ConstVal::Bool(true),
+                EdgeFact::typed(ZirType::Bool),
+                sp,
+            )
+            .unwrap();
+        b.set_region_results(pb0, &[cp]).unwrap();
+        let _ = b.emit_par_bool(
+            eb,
+            ParBoolOp::And,
+            true,
+            &[],
+            &[pb0],
+            EdgeFact::typed(ZirType::Bool),
+            sp,
+        );
+        b.set_region_results(eb, &[c1]).unwrap();
+        let (_, c2) = b
+            .emit_const(
+                eh,
+                ConstVal::Bool(false),
+                EdgeFact::typed(ZirType::Bool),
+                sp,
+            )
+            .unwrap();
+        b.set_region_results(eh, &[c2]).unwrap();
+        let (_, c3) = b
+            .emit_const(
+                ed,
+                ConstVal::Bool(false),
+                EdgeFact::typed(ZirType::Bool),
+                sp,
+            )
+            .unwrap();
+        b.set_region_results(ed, &[c3]).unwrap();
+        let (_, er) = b
+            .emit_else_handle(
+                fr,
+                eb,
+                &[ElseArm {
+                    atom: SymId(1),
+                    handler: eh,
+                }],
+                Some(ed),
+                &[],
+                &[EdgeFact::typed(ZirType::Bool)],
+                sp,
+            )
+            .unwrap();
+        b.set_region_results(fr, &[er[0]]).unwrap();
+        let _ = b.add_function(SymId(1), fr, true, sp).unwrap();
+        let m = b.finish();
+        let empty = FastHashSet::default();
+        assert_eq!(
+            scan_region_tree_for_root_and_crypto(&m, fr, pb0, &empty),
+            (true, true)
+        );
+        assert_eq!(
+            scan_region_tree_for_root_and_crypto(&m, fr, eh, &empty),
+            (true, true)
+        );
+        let (all_ct, ct_regs) = collect_cryptosafe_switch_regions(&m);
+        assert!(!all_ct);
+        assert!(ct_regs.contains(&pb0));
+    }
+}

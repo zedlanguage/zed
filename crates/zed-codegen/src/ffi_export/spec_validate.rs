@@ -242,6 +242,10 @@ fn validate_fn_spec(arena: &CTypeArena, f: &ExportFnSpec) -> Result<(), FfiExpor
         validate_param_contract(f, p, &param_names)?;
     }
     validate_return_mode(f, &param_names)?;
+    validate_failure_atoms(f)
+}
+
+fn validate_failure_atoms(f: &ExportFnSpec) -> Result<(), FfiExportError> {
     let mut seen_atoms: FastHashSet<&str> = FastHashSet::default();
     for atom in &f.failure_atoms {
         if !is_valid_c_ident(atom) || atom == "ok" || atom == "invalidArgument" {

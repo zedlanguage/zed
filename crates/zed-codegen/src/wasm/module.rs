@@ -130,7 +130,16 @@ fn emit_helpers(
 }
 
 fn entry_signature(z: &ZirModule, entry: FuncId) -> Result<(zed_zir::ValueId, bool)> {
-    let body = &z.regions.as_slice()[z.funcs.as_slice()[entry.0 as usize].body.0 as usize];
+    let func = z
+        .funcs
+        .as_slice()
+        .get(entry.0 as usize)
+        .ok_or(Error::Invalid("entry function index out of bounds"))?;
+    let body = z
+        .regions
+        .as_slice()
+        .get(func.body.0 as usize)
+        .ok_or(Error::Invalid("entry body region out of bounds"))?;
     let [ret] = body.results.as_slice() else {
         return Err(Error::Invalid("expected one entry result"));
     };
@@ -278,4 +287,158 @@ fn command(m: &mut String, cli: bool, ty: &ZirType) -> Result {
     }
     m.push_str(")\n");
     Ok(())
+}
+
+#[cfg(test)]
+mod c5_wasm_tests {
+    use crate::AtomTable;
+    use crate::wasm::{WasmHost, lower_wat};
+    use zed_intern::Interner;
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, EdgeFact, ForkMode, JoinMode, ModuleBuilder, ParBoolOp, ParForkEmitSpec,
+        RegionKind, WorkQuantum, ZirType,
+    };
+
+    #[test]
+    fn wasm_lower_covers_par_bool_par_fork_switch_wasi_and_entry_types() {
+        let sp = Span::synthetic();
+        let mut names = Interner::new();
+        let main_sym = names.intern("main");
+        let atoms = AtomTable::from_interner(&mut names);
+
+        let mut b = ModuleBuilder::new();
+        let (fr, _) = b.create_region(RegionKind::Function, &[]).unwrap();
+        let bf = EdgeFact::typed(ZirType::Bool);
+        let inf = EdgeFact::typed(ZirType::Int);
+        let (_, z0) = b
+            .emit_const(fr, ConstVal::Int(0.into()), inf.clone(), sp)
+            .unwrap();
+        let (_, c_true) = b
+            .emit_const(fr, ConstVal::Bool(true), bf.clone(), sp)
+            .unwrap();
+
+        let mk_branch = |b: &mut ModuleBuilder, kind: RegionKind, v: i64| {
+            let (r, _) = b.create_region(kind, &[]).unwrap();
+            let (_, c) = b
+                .emit_const(r, ConstVal::Int(v.into()), inf.clone(), sp)
+                .unwrap();
+            b.set_region_results(r, &[c]).unwrap();
+            r
+        };
+        let mk_bool_branch = |b: &mut ModuleBuilder, kind: RegionKind, v: bool| {
+            let (r, _) = b.create_region(kind, &[]).unwrap();
+            let (_, c) = b.emit_const(r, ConstVal::Bool(v), bf.clone(), sp).unwrap();
+            b.set_region_results(r, &[c]).unwrap();
+            r
+        };
+        let pb0 = mk_bool_branch(&mut b, RegionKind::ParBoolBranch, true);
+        let pb1 = mk_bool_branch(&mut b, RegionKind::ParBoolBranch, false);
+        let _ = b
+            .emit_par_bool(fr, ParBoolOp::Or, false, &[], &[pb0, pb1], bf.clone(), sp)
+            .unwrap();
+
+        let pf0 = mk_bool_branch(&mut b, RegionKind::ParForkBranch, true);
+        let pf1 = mk_bool_branch(&mut b, RegionKind::ParForkBranch, false);
+        let _ = b
+            .emit_par_fork(
+                fr,
+                ParForkEmitSpec {
+                    join_mode: JoinMode::CancelOnTrue,
+                    fork_mode: ForkMode::Inline,
+                    spec_arm_mask: 0,
+                    guard: None,
+                    forwarded_inputs: &[],
+                    branches: &[pf0, pf1],
+                    out_facts: &[bf.clone()],
+                    branch_quanta: vec![WorkQuantum::default(); 2],
+                    cryptosafe: false,
+                    spec_mem_headroom_pct: 50,
+                },
+                sp,
+            )
+            .unwrap();
+
+        let cond_r = mk_bool_branch(&mut b, RegionKind::ParForkBranch, true);
+        let arm0 = mk_branch(&mut b, RegionKind::ParForkBranch, 10);
+        let arm1 = mk_branch(&mut b, RegionKind::ParForkBranch, 20);
+        let _ = b
+            .emit_par_fork(
+                fr,
+                ParForkEmitSpec {
+                    join_mode: JoinMode::SpeculativeSelect,
+                    fork_mode: ForkMode::Guarded,
+                    spec_arm_mask: 0b11,
+                    guard: Some(c_true),
+                    forwarded_inputs: &[],
+                    branches: &[cond_r, arm0, arm1],
+                    out_facts: &[inf.clone()],
+                    branch_quanta: vec![WorkQuantum::default(); 3],
+                    cryptosafe: false,
+                    spec_mem_headroom_pct: 50,
+                },
+                sp,
+            )
+            .unwrap();
+
+        let g0 = mk_branch(&mut b, RegionKind::GammaBranch, 1);
+        let g1 = mk_branch(&mut b, RegionKind::GammaBranch, 2);
+        let g2 = mk_branch(&mut b, RegionKind::GammaBranch, 3);
+        let (_, gres) = b
+            .emit_gamma(fr, z0, &[], &[g0, g1, g2], &[inf.clone()], sp)
+            .unwrap();
+        b.set_region_results(fr, &[gres[0]]).unwrap();
+        let fid = b.add_function(main_sym, fr, true, sp).unwrap();
+        let mut z = b.finish();
+        z.entry = Some(fid);
+        let wat = lower_wat(&z, &names, atoms.clone(), WasmHost::Wasi).expect("wat");
+        assert!(wat.contains("(module"));
+
+        for (ty, cv, browser_ok, wasi_ok) in [
+            (
+                ZirType::F32,
+                ConstVal::F64(zed_num::CanonF64::new(1.0)),
+                true,
+                false,
+            ),
+            (ZirType::Unit, ConstVal::Unit, true, true),
+            (ZirType::Bool, ConstVal::Bool(true), true, true),
+            (ZirType::Str, ConstVal::Str("hi".into()), true, true),
+            (ZirType::Unknown, ConstVal::Int(1.into()), true, true),
+            (
+                ZirType::Atom(Some(main_sym)),
+                ConstVal::Atom(main_sym),
+                true,
+                false,
+            ),
+            (
+                ZirType::Tuple(vec![ZirType::Int]),
+                ConstVal::Unit,
+                true,
+                false,
+            ),
+            (
+                ZirType::Map(Box::new(ZirType::Int), Box::new(ZirType::Int)),
+                ConstVal::Unit,
+                false,
+                false,
+            ),
+        ] {
+            let mut b2 = ModuleBuilder::new();
+            let (r, _) = b2.create_region(RegionKind::Function, &[]).unwrap();
+            let (_, v) = b2.emit_const(r, cv, EdgeFact::typed(ty), sp).unwrap();
+            b2.set_region_results(r, &[v]).unwrap();
+            let f = b2.add_function(main_sym, r, true, sp).unwrap();
+            let mut z2 = b2.finish();
+            z2.entry = Some(f);
+            assert_eq!(
+                lower_wat(&z2, &names, atoms.clone(), WasmHost::Standalone).is_ok(),
+                browser_ok
+            );
+            assert_eq!(
+                lower_wat(&z2, &names, atoms.clone(), WasmHost::Wasi).is_ok(),
+                wasi_ok
+            );
+        }
+    }
 }

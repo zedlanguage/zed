@@ -354,3 +354,7 @@ fn eval_const_f64(v: &ZirView<'_>, val: ValueId) -> Option<f64> {
         })
     })
 }
+
+#[cfg(test)]
+#[path = "ml_match_attn_tests.rs"]
+mod ml_match_attn_tests;

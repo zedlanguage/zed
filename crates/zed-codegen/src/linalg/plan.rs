@@ -366,33 +366,8 @@ fn validate_kernel_op(op: &LinalgKernelOp) -> Result<(), LinalgLowerError> {
             validate_gemm_dims("batched_gemm", a.mat, b.mat, c.mat)
         }
         LinalgKernelOp::Gemv { a, x, y } => validate_gemv_dims("gemv", *a, *x, *y),
-        LinalgKernelOp::Dot { u, v } => {
-            for vec_d in [u, v] {
-                vec_d.validate()?;
-            }
-            check_same_elem("dot", u.elem, v.elem)?;
-            if u.len != v.len {
-                return Err(LinalgLowerError::DimensionMismatch {
-                    op: "dot",
-                    detail: format!("u={}, v={}", u.len, v.len),
-                });
-            }
-            Ok(())
-        }
-        LinalgKernelOp::Outer { u, v, out } => {
-            out.validate()?;
-            for vec_d in [u, v] {
-                vec_d.validate()?;
-                check_same_elem("outer", out.elem, vec_d.elem)?;
-            }
-            if out.rows != u.len || out.cols != v.len {
-                return Err(LinalgLowerError::DimensionMismatch {
-                    op: "outer",
-                    detail: format!("u={}, v={}, out={}x{}", u.len, v.len, out.rows, out.cols),
-                });
-            }
-            Ok(())
-        }
+        LinalgKernelOp::Dot { u, v } => validate_dot_dims(*u, *v),
+        LinalgKernelOp::Outer { u, v, out } => validate_outer_dims(*u, *v, *out),
         LinalgKernelOp::StructuredMatmul { a, b, c, .. } => {
             if a.rows != a.cols {
                 return Err(LinalgLowerError::DimensionMismatch {
@@ -429,4 +404,32 @@ fn validate_kernel_op(op: &LinalgKernelOp) -> Result<(), LinalgLowerError> {
         | LinalgKernelOp::Cross7
         | LinalgKernelOp::DynSolve => Ok(()),
     }
+}
+
+fn validate_dot_dims(u: VecDesc, v: VecDesc) -> Result<(), LinalgLowerError> {
+    u.validate()?;
+    v.validate()?;
+    check_same_elem("dot", u.elem, v.elem)?;
+    if u.len != v.len {
+        return Err(LinalgLowerError::DimensionMismatch {
+            op: "dot",
+            detail: format!("u={}, v={}", u.len, v.len),
+        });
+    }
+    Ok(())
+}
+
+fn validate_outer_dims(u: VecDesc, v: VecDesc, out: DenseMatDesc) -> Result<(), LinalgLowerError> {
+    out.validate()?;
+    for vec_d in [u, v] {
+        vec_d.validate()?;
+        check_same_elem("outer", out.elem, vec_d.elem)?;
+    }
+    if out.rows != u.len || out.cols != v.len {
+        return Err(LinalgLowerError::DimensionMismatch {
+            op: "outer",
+            detail: format!("u={}, v={}, out={}x{}", u.len, v.len, out.rows, out.cols),
+        });
+    }
+    Ok(())
 }

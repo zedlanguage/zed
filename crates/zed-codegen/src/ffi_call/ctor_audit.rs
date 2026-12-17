@@ -402,22 +402,17 @@ fn scan_elf64(
             }
         }
     }
-    if e_phoff != 0 && e_phnum > 0 && e_phentsize >= 56 {
-        for idx in 0..e_phnum {
-            let ph = slice_at(
-                bytes,
-                checked_table_off(e_phoff, idx, e_phentsize, "ELF64 phdr offset overflow")?,
-                56,
-                "truncated ELF64 phdr",
-            )?;
-            if u32_at(ph, 0, le) == 2 {
-                let p_off = u64_at(ph, 8, le) as usize;
-                let p_filesz = u64_at(ph, 32, le) as usize;
-                if !scanned_dyn.contains(&(p_off, p_filesz)) {
-                    scan_elf64_dynamic(bytes, p_off, p_filesz, le, member, out)?;
-                }
-            }
-        }
+    if e_phoff != 0 && e_phnum > 0 {
+        formats::scan_elf64_phdrs(
+            bytes,
+            e_phoff,
+            e_phentsize,
+            e_phnum,
+            le,
+            &scanned_dyn,
+            member,
+            out,
+        )?;
     }
     Ok(())
 }
@@ -452,7 +447,7 @@ fn elf64_shstrtab(
     slice_at(bytes, off, size, "truncated ELF64 shstrtab")
 }
 
-fn scan_elf64_dynamic(
+pub(super) fn scan_elf64_dynamic(
     bytes: &[u8],
     off: usize,
     size: usize,

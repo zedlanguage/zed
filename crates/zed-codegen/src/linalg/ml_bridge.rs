@@ -407,3 +407,7 @@ fn pack_ml_slots(
     };
     (a_pair, b_pair)
 }
+
+#[cfg(test)]
+#[path = "ml_ir_tests.rs"]
+mod ml_ir_tests;

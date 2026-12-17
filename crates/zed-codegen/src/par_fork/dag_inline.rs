@@ -203,3 +203,208 @@ fn dag_plan_topo_order(plan: &DagSchedulePlan) -> Vec<usize> {
     }
     topo
 }
+
+#[cfg(test)]
+mod c5_dag_tests {
+    use super::*;
+    use crate::{JitConfig, JitModule};
+    use zed_intern::SymId;
+    use zed_span::Span;
+    use zed_zir::{
+        ConstVal, DagChunkEdge, DagChunkMeta, DagScheduleEmitSpec, EdgeFact, ForkMode, JoinMode,
+        ModuleBuilder, ParBoolOp, ParForkEmitSpec, RegionId, RegionKind, WorkQuantum, ZirType,
+        plan_module_rc,
+    };
+
+    #[test]
+    fn dag_plan_topo_order_and_inline_fork_dag_compile() {
+        let mk = |id: u32| DagChunkMeta {
+            region: RegionId(id),
+            quantum: WorkQuantum::default(),
+            heft_rank: 1,
+            lpt_rank: 1,
+            heft_lane: 0,
+            input_sources: Vec::new(),
+            result_count: 1,
+        };
+        let plan = DagSchedulePlan {
+            node: zed_zir::NodeId(0),
+            fork_mode: ForkMode::Inline,
+            chunks: vec![mk(0), mk(1), mk(2)],
+            edges: vec![
+                DagChunkEdge {
+                    from_chunk: 0,
+                    to_chunk: 1,
+                },
+                DagChunkEdge {
+                    from_chunk: 1,
+                    to_chunk: 2,
+                },
+            ],
+            output_sources: vec![(2, 0)],
+        };
+        assert_eq!(dag_plan_topo_order(&plan), vec![0, 1, 2]);
+
+        // Compile inline ParFork CancelOnTrue (Bool) + inline DagSchedule with 2-result Str chunk and duplicate output_sources
+        let sp = Span::synthetic();
+        let bf = EdgeFact::typed(ZirType::Bool);
+        let sf = EdgeFact::typed(ZirType::Str);
+        let mut b = ModuleBuilder::new();
+        let (fr, _) = b.create_region(RegionKind::Function, &[]).unwrap();
+        let (b0, _) = b.create_region(RegionKind::ParForkBranch, &[]).unwrap();
+        let (_, t0) = b
+            .emit_const(b0, ConstVal::Bool(false), bf.clone(), sp)
+            .unwrap();
+        b.set_region_results(b0, &[t0]).unwrap();
+        let (b1, _) = b.create_region(RegionKind::ParForkBranch, &[]).unwrap();
+        let (_, t1) = b
+            .emit_const(b1, ConstVal::Bool(true), bf.clone(), sp)
+            .unwrap();
+        b.set_region_results(b1, &[t1]).unwrap();
+        let _ = b
+            .emit_par_fork(
+                fr,
+                ParForkEmitSpec {
+                    join_mode: JoinMode::CancelOnTrue,
+                    fork_mode: ForkMode::Inline,
+                    spec_arm_mask: 0,
+                    guard: None,
+                    forwarded_inputs: &[],
+                    branches: &[b0, b1],
+                    out_facts: &[bf.clone()],
+                    branch_quanta: vec![WorkQuantum::default(); 2],
+                    cryptosafe: false,
+                    spec_mem_headroom_pct: 100,
+                },
+                sp,
+            )
+            .unwrap();
+
+        for op in [ParBoolOp::And, ParBoolOp::Or] {
+            let (p0, _) = b.create_region(RegionKind::ParBoolBranch, &[]).unwrap();
+            let (_, v0) = b
+                .emit_const(p0, ConstVal::Bool(true), bf.clone(), sp)
+                .unwrap();
+            b.set_region_results(p0, &[v0]).unwrap();
+            let (p1, _) = b.create_region(RegionKind::ParBoolBranch, &[]).unwrap();
+            let (_, v1) = b
+                .emit_const(p1, ConstVal::Bool(false), bf.clone(), sp)
+                .unwrap();
+            b.set_region_results(p1, &[v1]).unwrap();
+            let _ = b
+                .emit_par_bool(fr, op, false, &[], &[p0, p1], bf.clone(), sp)
+                .unwrap();
+        }
+        let (f0, _) = b.create_region(RegionKind::ParForkBranch, &[]).unwrap();
+        let (_, fv0) = b
+            .emit_const(f0, ConstVal::Bool(true), bf.clone(), sp)
+            .unwrap();
+        b.set_region_results(f0, &[fv0]).unwrap();
+        let (f1, _) = b.create_region(RegionKind::ParForkBranch, &[]).unwrap();
+        let (_, fv1) = b
+            .emit_const(f1, ConstVal::Bool(false), bf.clone(), sp)
+            .unwrap();
+        b.set_region_results(f1, &[fv1]).unwrap();
+        let _ = b
+            .emit_par_fork(
+                fr,
+                ParForkEmitSpec {
+                    join_mode: JoinMode::CancelOnFalse,
+                    fork_mode: ForkMode::Inline,
+                    spec_arm_mask: 0,
+                    guard: None,
+                    forwarded_inputs: &[],
+                    branches: &[f0, f1],
+                    out_facts: &[bf.clone()],
+                    branch_quanta: vec![WorkQuantum::default(); 2],
+                    cryptosafe: false,
+                    spec_mem_headroom_pct: 100,
+                },
+                sp,
+            )
+            .unwrap();
+
+        let uf = EdgeFact::typed(ZirType::Unknown);
+        let (u0, _) = b.create_region(RegionKind::ParForkBranch, &[]).unwrap();
+        let (_, uv0) = b
+            .emit_const(u0, ConstVal::Bool(false), uf.clone(), sp)
+            .unwrap();
+        b.set_region_results(u0, &[uv0]).unwrap();
+        let (u1, _) = b.create_region(RegionKind::ParForkBranch, &[]).unwrap();
+        let (_, uv1) = b
+            .emit_const(u1, ConstVal::Bool(true), uf.clone(), sp)
+            .unwrap();
+        b.set_region_results(u1, &[uv1]).unwrap();
+        let _ = b
+            .emit_par_fork(
+                fr,
+                ParForkEmitSpec {
+                    join_mode: JoinMode::CancelOnTrue,
+                    fork_mode: ForkMode::Inline,
+                    spec_arm_mask: 0,
+                    guard: None,
+                    forwarded_inputs: &[],
+                    branches: &[u0, u1],
+                    out_facts: &[uf],
+                    branch_quanta: vec![WorkQuantum::default(); 2],
+                    cryptosafe: false,
+                    spec_mem_headroom_pct: 100,
+                },
+                sp,
+            )
+            .unwrap();
+        let (c0, _) = b.create_region(RegionKind::DagChunk, &[]).unwrap();
+        let (_, s0) = b
+            .emit_const(c0, ConstVal::Str("a".into()), sf.clone(), sp)
+            .unwrap();
+        let (_, s1) = b
+            .emit_const(c0, ConstVal::Str("b".into()), sf.clone(), sp)
+            .unwrap();
+        b.set_region_results(c0, &[s0, s1]).unwrap();
+        let (c1, _) = b.create_region(RegionKind::DagChunk, &[]).unwrap();
+        let (_, s2) = b
+            .emit_const(c1, ConstVal::Str("c".into()), sf.clone(), sp)
+            .unwrap();
+        b.set_region_results(c1, &[s2]).unwrap();
+        let (_, douts) = b
+            .emit_dag_schedule(
+                fr,
+                DagScheduleEmitSpec {
+                    fork_mode: ForkMode::Inline,
+                    guard: None,
+                    outer_inputs: &[],
+                    chunks: vec![
+                        DagChunkMeta {
+                            region: c0,
+                            quantum: WorkQuantum::default(),
+                            heft_rank: 1,
+                            lpt_rank: 1,
+                            heft_lane: 0,
+                            input_sources: Vec::new(),
+                            result_count: 2,
+                        },
+                        DagChunkMeta {
+                            region: c1,
+                            quantum: WorkQuantum::default(),
+                            heft_rank: 1,
+                            lpt_rank: 1,
+                            heft_lane: 0,
+                            input_sources: Vec::new(),
+                            result_count: 1,
+                        },
+                    ],
+                    edges: Vec::new(),
+                    output_sources: vec![(0, 0), (0, 0)],
+                    out_facts: &[sf.clone(), sf],
+                },
+                sp,
+            )
+            .unwrap();
+        b.set_region_results(fr, &[douts[0]]).unwrap();
+        let fid = b.add_function(SymId(1), fr, true, sp).unwrap();
+        let mut z = b.finish();
+        z.entry = Some(fid);
+        let rc = plan_module_rc(&z).expect("rc");
+        let _jit = JitModule::compile(&z, &rc, JitConfig::default()).expect("jit");
+    }
+}

@@ -313,4 +313,58 @@ mod tests {
         );
         assert!(control(&mut s, &Inst::Call(0, 0, vec![]), 1, &labels, &p, &[]).is_err());
     }
+
+    #[test]
+    fn schedule_unfold_batches_and_control_cover_all_ops() {
+        let mut f0 = Function {
+            params: vec![0],
+            slots: 4,
+            ops: vec![
+                Inst::Fork(1, vec![1], vec![0], None),
+                Inst::Eval(
+                    2,
+                    "store",
+                    vec![Arg::Reg(1), Arg::Word(0, 0), Arg::Word(0, 10)],
+                ),
+                Inst::Eval(
+                    3,
+                    "store",
+                    vec![Arg::Reg(1), Arg::Word(0, 2), Arg::Word(0, 20)],
+                ),
+                Inst::Eval(2, "push", vec![Arg::Reg(1), Arg::Word(0, 3)]),
+                Inst::Eval(2, "concat", vec![Arg::Reg(1), Arg::Reg(2)]),
+                Inst::Eval(
+                    2,
+                    "set",
+                    vec![Arg::Reg(1), Arg::Word(0, 0), Arg::Word(0, 9)],
+                ),
+                Inst::Copy(3, Arg::Word(0, 1)),
+                Inst::Eval(2, "alloc", vec![Arg::Word(7, 2)]),
+                Inst::Label(10),
+                Inst::Branch(3, 10, 11),
+                Inst::Label(11),
+                Inst::Jump(12),
+                Inst::Label(12),
+                Inst::Trace(3, zed_zir::NodeId(1)),
+                Inst::Return(2),
+            ],
+        };
+        unfold(&mut f0);
+        let f1 = Function {
+            params: vec![0],
+            slots: 2,
+            ops: vec![Inst::Return(0)],
+        };
+        let prog = Program {
+            functions: vec![f0, f1],
+            entry: 0,
+            str_pool: Vec::new(),
+            cli_entry: false,
+        };
+        let src = device(&prog).expect("device");
+        assert!(src.contains("copy_array(lane,base+2,0,"));
+        assert!(src.contains("copy_array(lane,base+2,1,"));
+        assert!(src.contains("copy_array(lane,base+2,2,"));
+        assert!(src.contains("TRACE(1)"));
+    }
 }

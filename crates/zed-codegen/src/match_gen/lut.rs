@@ -453,3 +453,14 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod c5_lut_tests {
+    use super::*;
+
+    #[test]
+    fn c5_lut_scalar_none() {
+        assert!(const_scalar_to_lut(ConstScalar::Unit).is_none());
+        assert!(const_scalar_to_lut(ConstScalar::F64Bits(0)).is_none());
+    }
+}

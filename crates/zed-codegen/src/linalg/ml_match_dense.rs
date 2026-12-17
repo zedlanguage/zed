@@ -297,3 +297,7 @@ fn infer_other_factor(
             })
     })
 }
+
+#[cfg(test)]
+#[path = "ml_match_dense_tests.rs"]
+mod ml_match_dense_tests;

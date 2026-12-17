@@ -370,3 +370,7 @@ fn region_has_const(m: &ZirModule, root: RegionId, pred: impl Fn(&ConstVal) -> b
     }
     false
 }
+
+#[cfg(test)]
+#[path = "ml_match_scalar_tests.rs"]
+mod ml_match_scalar_tests;

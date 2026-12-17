@@ -464,3 +464,7 @@ fn match_adamw(v: &ZirView<'_>, params: &[ValueId], res: ValueId) -> Option<MlKe
         wd: (1.0 - decay) / lr,
     })
 }
+
+#[cfg(test)]
+#[path = "ml_match_tests.rs"]
+mod ml_match_tests;
