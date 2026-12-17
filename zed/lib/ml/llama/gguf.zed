@@ -3,6 +3,14 @@
 import gguf_wire.{
   GGUF_DEFAULT_ALIGNMENT,
   GGUF_MAGIC,
+  GGUF_TYPE_INT16,
+  GGUF_TYPE_INT32,
+  GGUF_TYPE_INT64,
+  GGUF_TYPE_INT8,
+  GGUF_TYPE_UINT16,
+  GGUF_TYPE_UINT32,
+  GGUF_TYPE_UINT64,
+  GGUF_TYPE_UINT8,
   GGUF_VERSION,
   GgufError,
   GgufHeader,
@@ -12,6 +20,7 @@ import gguf_wire.{
   gguf_encode_kv,
   gguf_encode_tensor_info,
   gguf_err_to_code,
+  gguf_join_bytes,
   gguf_parse_kv,
   gguf_parse_tensor_info,
   gguf_zero_pad,
@@ -95,33 +104,35 @@ gguf_serialize(
       tensor_count: tensors.len,
       kv_count: kvs.len,
     ).serializeBytes;
-    with_kvs = loop i {
-      initial .out = hdr;
+    kv_parts = loop i {
+      initial .acc: [Bytes] = [hdr];
       while i < kvs.len;
-      out' = out ++ gguf_encode_kv(kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: 0));
-    }.out;
-    with_ts = loop i {
-      initial .out = with_kvs;
+      acc' = acc.push(gguf_encode_kv(kvs[i] else #outOfBounds -> GgufKv(key: "", vtype: 0)));
+    }.acc;
+    all_parts = loop i {
+      initial .acc = kv_parts;
       while i < tensors.len;
-      out' = out
-        ++ gguf_encode_tensor_info(
+      acc' = acc.push(
+        gguf_encode_tensor_info(
           tensors[i] else #outOfBounds -> GgufTensorInfo(name: "", dims: [], ggml_type: 0, offset: 0),
-        );
-    }.out;
+        ),
+      );
+    }.acc;
+    with_ts = gguf_join_bytes(all_parts);
     padded_len = gguf_align_up(with_ts.len, alignment);
     with_ts ++ gguf_zero_pad(padded_len - with_ts.len) ++ tensor_data
   }
 }
 
 /// Returns `true` iff GGUF value type tag [vt] is an integer scalar type.
-local gguf_is_int_vtype(vt: int) -> bool = vt == 0
-  || vt == 1
-  || vt == 2
-  || vt == 3
-  || vt == 4
-  || vt == 5
-  || vt == 10
-  || vt == 11;
+local gguf_is_int_vtype(vt: int) -> bool = vt == GGUF_TYPE_UINT8
+  || vt == GGUF_TYPE_INT8
+  || vt == GGUF_TYPE_UINT16
+  || vt == GGUF_TYPE_INT16
+  || vt == GGUF_TYPE_UINT32
+  || vt == GGUF_TYPE_INT32
+  || vt == GGUF_TYPE_UINT64
+  || vt == GGUF_TYPE_INT64;
 
 /// Parses KV entries, tensor descriptors, alignment, and payload slice after [hdr] validation.
 local parse_gguf_body(raw: Bytes, hdr: GgufHeader) -> GgufFile | GgufError {

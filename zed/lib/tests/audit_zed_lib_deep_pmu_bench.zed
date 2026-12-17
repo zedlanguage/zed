@@ -1,0 +1,52 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling & negative-control benchmark suite for `zed/lib/**`
+//! (`PortCaps = []`, executed via `taskset -c 0 zedc bench --dot-assign --require-pmu`).
+
+import codec_wire.{json_bench_linear};
+
+import net.http_types.{http_hex_val, http_lower_byte};
+
+import net.router.{deflate_compress_stream, deflate_decompress_stream, gzip_compress, gzip_decompress};
+
+/// Number of inner repetitions for `O(1)` zero-allocation ASCII/hex normalization.
+local O1_REPS = 1024;
+
+/// `O(n)` DEFLATE compress + octet-validated `deflate_decompress_stream` round-trip (`MustAllocate`).
+bench_alloc_deflate_roundtrip(n: int) -> int {
+  src = for i in 0..<n { bitAnd(i * 13 + 7, 255) };
+  comp = deflate_compress_stream(src, 128);
+  match deflate_decompress_stream(comp) { #badRequest -> 0, out -> out.len }
+}
+
+/// `O(n)` GZIP compress + octet-validated trailer `gzip_decompress` round-trip (`MustAllocate`).
+bench_alloc_gzip_roundtrip(n: int) -> int {
+  src = for i in 0..<n { bitAnd(i * 17 + 3, 255) };
+  gz = gzip_compress(src);
+  match gzip_decompress(gz) { #badRequest -> 0, out -> out.len }
+}
+
+/// `O(n)` RFC 8259 JSON streaming validation (`MustAllocate`).
+bench_alloc_codec_wire_json(n: int) -> int = json_bench_linear(n);
+
+/// Strictly `O(1)` zero-allocation `http_lower_byte` + `http_hex_val` loop (`0 -> 0 B`, `ExpectZero`).
+bench_o1_http_ascii_norm(n: int) -> int {
+  seed = bitAnd(n, 0);
+  loop i {
+    initial .acc = seed;
+    while i < O1_REPS;
+    c = http_lower_byte(65 + bitAnd(i, 15));
+    acc' = acc + http_hex_val(c);
+  }.acc
+}
+
+/// Deliberately quadratic `O(n^2)` negative-control kernel (invoked via `--only quad_neg_control` to prove
+/// fail-closed hardware-PMU rejection of superlinear regressions).
+quad_neg_control(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 11;
+  }.s;
+  acc' = acc + inner;
+}.acc;

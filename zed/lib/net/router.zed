@@ -48,17 +48,14 @@ local RT_CH = { #sp -> 32, #st -> 42, #dt -> 46, #sl -> 47, #co -> 58, #bs -> 92
 
 /// Maps an HTTP method span [sp] in [buf] to `0=GET..6=PATCH`, or `-1` if unknown.
 router_method_id(buf: [int], sp: ByteSpan) -> int {
-  b0 = buf[sp.off] else #outOfBounds -> 0;
-  b1 = buf[sp.off + 1] else #outOfBounds -> 0;
-  b2 = buf[sp.off + 2] else #outOfBounds -> 0;
   if sp.len == 3 {
-    if b0 == 71 && b1 == 69 && b2 == 84 { 0 } else if b0 == 80 && b1 == 85 && b2 == 84 { 2 } else { -1 }
+    if http_span_eq_str(buf, sp, "GET", false) { 0 } else if http_span_eq_str(buf, sp, "PUT", false) {
+      2
+    } else { -1 }
   } else if sp.len == 4 {
-    b3 = buf[sp.off + 3] else #outOfBounds -> 0;
-    if b0 == 80 && b1 == 79 && b2 == 83 && b3 == 84 { 1 } else if b0 == 72
-      && b1 == 69
-      && b2 == 65
-      && b3 == 68 { 4 } else { -1 }
+    if http_span_eq_str(buf, sp, "POST", false) { 1 } else if http_span_eq_str(buf, sp, "HEAD", false) {
+      4
+    } else { -1 }
   } else if sp.len == 5 && http_span_eq_str(buf, sp, "PATCH", false) { 6 } else if sp.len == 6
     && http_span_eq_str(buf, sp, "DELETE", false) { 3 } else if sp.len == 7
     && http_span_eq_str(buf, sp, "OPTIONS", false) { 5 } else { -1 }
@@ -245,7 +242,7 @@ static_confine_path(raw_rel: [int]) -> [int] | #forbidden {
         initial .bad = false;
         while i < dec.len && !bad;
         b = dec[i] else #outOfBounds -> 0;
-        bad' = b < RT_CH[#sp] || b == RT_CH[#bs] || b == RT_CH[#co] || b == RT_CH[#dl];
+        bad' = b < RT_CH[#sp] || b > 255 || b == RT_CH[#bs] || b == RT_CH[#co] || b == RT_CH[#dl];
       }.bad;
       if bad_char { #forbidden } else {
         segs = rt_split_path(dec);
@@ -373,6 +370,13 @@ json_encode_db_row(id: int, random_number: int) -> [int] {
   json_append_kv_int(p0, "randomNumber", random_number, false).push(125)
 }
 
+/// Returns `true` iff `[off, off + n)` in [buf] are all valid unsigned octets (`0..=255`).
+local rt_all_octets(buf: [int], off: int, n: int) -> bool = loop i {
+  initial .ok = true;
+  while i < n && ok;
+  ok' = (buf[off + i] else #outOfBounds -> -1) is int[0..=255];
+}.ok;
+
 /// Appends 32-bit little-endian integer [v] onto [dst].
 local rt_push_u32le(dst: [int], v: int) -> [int] = dst
   .push(bitAnd(v, 255))
@@ -424,7 +428,11 @@ deflate_decompress_stream(raw: [int]) -> [int] | #badRequest {
       bfinal = bitAnd(hdr, 1);
       blen = (raw[pos + 1] else #outOfBounds -> 0) + shl(raw[pos + 2] else #outOfBounds -> 0, 8);
       nlen = (raw[pos + 3] else #outOfBounds -> 0) + shl(raw[pos + 4] else #outOfBounds -> 0, 8);
-      if btype != 0 || shr(hdr, 3) != 0 || bitXor(blen, nlen) != 65535 || pos + 5 + blen > raw.len {
+      if !rt_all_octets(raw, pos, 5)
+        || btype != 0
+        || shr(hdr, 3) != 0
+        || bitXor(blen, nlen) != 65535
+        || pos + 5 + blen > raw.len {
         bad' = true;
       } else {
         out' = loop j {
@@ -466,7 +474,9 @@ gzip_decompress(gz: [int]) -> [int] | #badRequest {
           + shl(gz[t + 5] else #outOfBounds -> 0, 8)
           + shl(gz[t + 6] else #outOfBounds -> 0, 16)
           + shl(gz[t + 7] else #outOfBounds -> 0, 24);
-        if http_crc32(out) == want_crc && bitAnd(out.len, 0xFFFFFFFF) == want_sz then out else #badRequest
+        if rt_all_octets(gz, t, 8)
+          && http_crc32(out) == want_crc
+          && bitAnd(out.len, 0xFFFFFFFF) == want_sz then out else #badRequest
       },
     }
   }
@@ -478,15 +488,12 @@ http_compress_response(resp: HttpResponse, accept_encoding: [int]) -> HttpRespon
   lsp = ByteSpan(off: 0, len: low.len);
   want_gz = http_kmp_find(low, lsp, http_str_bytes("gzip")) >= 0;
   want_df = !want_gz && http_kmp_find(low, lsp, http_str_bytes("deflate")) >= 0;
-  if want_gz {
+  if want_gz || want_df {
+    enc = if want_gz then "gzip" else "deflate";
     nh = resp.headers
-      .push(HttpHeader(name: http_str_bytes("content-encoding"), value: http_str_bytes("gzip")))
+      .push(HttpHeader(name: http_str_bytes("content-encoding"), value: http_str_bytes(enc)))
       .push(HttpHeader(name: http_str_bytes("vary"), value: http_str_bytes("Accept-Encoding")));
-    resp with { headers = nh, body = gzip_compress(resp.body) }
-  } else if want_df {
-    nh = resp.headers
-      .push(HttpHeader(name: http_str_bytes("content-encoding"), value: http_str_bytes("deflate")))
-      .push(HttpHeader(name: http_str_bytes("vary"), value: http_str_bytes("Accept-Encoding")));
-    resp with { headers = nh, body = deflate_compress_stream(resp.body, 16384) }
+    body = if want_gz then gzip_compress(resp.body) else deflate_compress_stream(resp.body, 16384);
+    resp with { headers = nh, body = body }
   } else { resp }
 }

@@ -4,13 +4,18 @@ import gguf.{GGUF_MAX_ALIGNMENT, GgufFile, gguf_get_kv, gguf_get_tensor, gguf_pa
 
 import gguf_wire.{
   GGML_TYPE_F32,
+  GGUF_TYPE_ARRAY,
   GGUF_TYPE_FLOAT64,
+  GGUF_TYPE_INT32,
   GGUF_TYPE_INT64,
   GGUF_TYPE_STRING,
+  GGUF_TYPE_UINT32,
   GgufKv,
   GgufTensorInfo,
   gguf_encode_kv,
+  gguf_join_bytes,
   gguf_parse_kv,
+  gguf_zero_pad,
 };
 
 import model.{LlamaConfig, LlamaLayerWeights, LlamaModel, llama_model_from_gguf, llama_model_to_gguf};
@@ -374,4 +379,66 @@ test_audit_llama_stability_and_dos_guards() -> bool {
     _ -> false,
   };
   num_ok && ops_ok && samp_ok && q_ok && bad_align
+}
+
+/// Audit regression: verifies `O(n)` binary-doubling `gguf_zero_pad`, balanced `gguf_join_bytes`,
+/// `gguf_encode_kv` array round-trip, and multi-KV `gguf_serialize` / `gguf_parse` round-trip.
+test_audit_gguf_balanced_serialize_and_zero_pad() -> bool {
+  pad_n = 4096;
+  z = gguf_zero_pad(pad_n);
+  z_ok = z.len == pad_n && (z[0] else #outOfBounds -> -1) == 0 && (z[pad_n - 1] else #outOfBounds -> -1) == 0;
+  arr_n = 96;
+  arr_vals = for i in 0..<arr_n { i * 7 - 100 };
+  kv_arr = GgufKv(
+    key: "audit.arr",
+    vtype: GGUF_TYPE_ARRAY,
+    arr_elem_type: GGUF_TYPE_INT32,
+    arr_ints: arr_vals,
+  );
+  enc_arr = gguf_encode_kv(kv_arr);
+  arr_ok = match gguf_parse_kv(enc_arr, 0) {
+    (dec, end_p) -> end_p == enc_arr.len
+      && dec.arr_ints.len == arr_n
+      && (dec.arr_ints[arr_n - 1] else #outOfBounds -> 0) == (arr_n - 1) * 7 - 100,
+    _ -> false,
+  };
+  kvs = for i in 0..<arr_n { GgufKv(key: "k", vtype: GGUF_TYPE_UINT32, int_val: i * 3 + 1) };
+  ser = gguf_serialize(kvs, [], Bytes());
+  ser_ok = if ser is Bytes {
+    parsed = gguf_parse(ser);
+    if parsed is GgufFile {
+      parsed.kvs.len == arr_n
+        && (parsed.kvs[arr_n - 1] else #outOfBounds -> GgufKv(key: "", vtype: 0)).int_val
+          == (arr_n - 1) * 3 + 1
+    } else { false }
+  } else { false };
+  z_ok && arr_ok && ser_ok && gguf_join_bytes([]).len == 0
+}
+
+/// Core-0 PMU `O(n)` binary-doubling `gguf_zero_pad` scaling benchmark (`MustAllocate`).
+bench_alloc_gguf_zero_pad(n: int) -> int = gguf_zero_pad(n * 8).len;
+
+/// Core-0 PMU `O(n log n)` balanced-join `gguf_encode_kv` array scaling benchmark (`MustAllocate`).
+bench_alloc_gguf_kv_array_encode(n: int) -> int {
+  arr = for i in 0..<n { i * 5 + 3 };
+  kv = GgufKv(key: "tok.ids", vtype: GGUF_TYPE_ARRAY, arr_elem_type: GGUF_TYPE_INT32, arr_ints: arr);
+  gguf_encode_kv(kv).len
+}
+
+/// Core-0 PMU `O(n log n)` balanced-join `gguf_serialize` multi-KV scaling benchmark (`MustAllocate`).
+bench_alloc_gguf_serialize_multi_kv(n: int) -> int {
+  kvs = for i in 0..<n { GgufKv(key: "k", vtype: GGUF_TYPE_UINT32, int_val: i) };
+  ts: [GgufTensorInfo] = [];
+  match gguf_serialize(kvs, ts, Bytes()) {
+    (#ggufBadMagic
+    | #ggufBadVersion
+    | #ggufTruncated
+    | #ggufBadUtf8
+    | #ggufBadValueType
+    | #ggufBadAlignment
+    | #ggufBadDims
+    | #ggufBadOffset
+    | #ggufChecksumMismatch) -> 0,
+    bs -> bs.len,
+  }
 }

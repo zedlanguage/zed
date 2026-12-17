@@ -101,10 +101,14 @@ fe_sub(a: Fe, b: Fe) -> Fe {
   )
 }
 
+/// Auto-total map of Curve25519 radix-2^25.5 field constants (`mask`, `19`, `a24`).
+local FE_MUL_C = { #mask -> 0x3FF_FFFF, #red19 -> 19, #a24 -> 121665 };
+
 /// Schoolbook 10-limb radix-2^25.5 multiplication mod `2^255 - 19` (every sum `< 2^61 < 2^63`).
 @cryptosafe
 fe_mul(a: Fe, b: Fe) -> Fe {
-  m = 0x3FF_FFFF;
+  m = FE_MUL_C[#mask];
+  r = FE_MUL_C[#red19];
   a0 = bitAnd(a.l0, m);
   a1 = bitAnd(a.l1, m);
   a2 = bitAnd(a.l2, m);
@@ -125,74 +129,60 @@ fe_mul(a: Fe, b: Fe) -> Fe {
   b7 = bitAnd(b.l7, m);
   b8 = bitAnd(b.l8, m);
   b9 = bitAnd(b.l9, m);
-  a1_2 = a1 * 2;
-  a3_2 = a3 * 2;
-  a5_2 = a5 * 2;
-  a7_2 = a7 * 2;
-  a9_2 = a9 * 2;
-  b1_19 = b1 * 19;
-  b2_19 = b2 * 19;
-  b3_19 = b3 * 19;
-  b4_19 = b4 * 19;
-  b5_19 = b5 * 19;
-  b6_19 = b6 * 19;
-  b7_19 = b7 * 19;
-  b8_19 = b8 * 19;
-  b9_19 = b9 * 19;
   t0 = a0 * b0
-    + a1_2 * b9_19
-    + a2 * b8_19
-    + a3_2 * b7_19
-    + a4 * b6_19
-    + (a5_2 * b5_19 + a6 * b4_19 + a7_2 * b3_19 + a8 * b2_19 + a9_2 * b1_19);
+    + a1 * 2 * (b9 * r)
+    + a2 * (b8 * r)
+    + a3 * 2 * (b7 * r)
+    + a4 * (b6 * r)
+    + (a5 * 2 * (b5 * r) + a6 * (b4 * r) + a7 * 2 * (b3 * r) + a8 * (b2 * r) + a9 * 2 * (b1 * r));
   t1 = a0 * b1
     + a1 * b0
-    + a2 * b9_19
-    + a3 * b8_19
-    + a4 * b7_19
-    + (a5 * b6_19 + a6 * b5_19 + a7 * b4_19 + a8 * b3_19 + a9 * b2_19);
+    + a2 * (b9 * r)
+    + a3 * (b8 * r)
+    + a4 * (b7 * r)
+    + (a5 * (b6 * r) + a6 * (b5 * r) + a7 * (b4 * r) + a8 * (b3 * r) + a9 * (b2 * r));
   t2 = a0 * b2
-    + a1_2 * b1
+    + a1 * 2 * b1
     + a2 * b0
-    + a3_2 * b9_19
-    + a4 * b8_19
-    + (a5_2 * b7_19 + a6 * b6_19 + a7_2 * b5_19 + a8 * b4_19 + a9_2 * b3_19);
+    + a3 * 2 * (b9 * r)
+    + a4 * (b8 * r)
+    + (a5 * 2 * (b7 * r) + a6 * (b6 * r) + a7 * 2 * (b5 * r) + a8 * (b4 * r) + a9 * 2 * (b3 * r));
   t3 = a0 * b3
     + a1 * b2
     + a2 * b1
     + a3 * b0
-    + a4 * b9_19
-    + (a5 * b8_19 + a6 * b7_19 + a7 * b6_19 + a8 * b5_19 + a9 * b4_19);
+    + a4 * (b9 * r)
+    + (a5 * (b8 * r) + a6 * (b7 * r) + a7 * (b6 * r) + a8 * (b5 * r) + a9 * (b4 * r));
   t4 = a0 * b4
-    + a1_2 * b3
+    + a1 * 2 * b3
     + a2 * b2
-    + a3_2 * b1
+    + a3 * 2 * b1
     + a4 * b0
-    + (a5_2 * b9_19 + a6 * b8_19 + a7_2 * b7_19 + a8 * b6_19 + a9_2 * b5_19);
+    + (a5 * 2 * (b9 * r) + a6 * (b8 * r) + a7 * 2 * (b7 * r) + a8 * (b6 * r) + a9 * 2 * (b5 * r));
   t5 = a0 * b5
     + a1 * b4
     + a2 * b3
     + a3 * b2
     + a4 * b1
-    + (a5 * b0 + a6 * b9_19 + a7 * b8_19 + a8 * b7_19 + a9 * b6_19);
+    + (a5 * b0 + a6 * (b9 * r) + a7 * (b8 * r) + a8 * (b7 * r) + a9 * (b6 * r));
   t6 = a0 * b6
-    + a1_2 * b5
+    + a1 * 2 * b5
     + a2 * b4
-    + a3_2 * b3
+    + a3 * 2 * b3
     + a4 * b2
-    + (a5_2 * b1 + a6 * b0 + a7_2 * b9_19 + a8 * b8_19 + a9_2 * b7_19);
+    + (a5 * 2 * b1 + a6 * b0 + a7 * 2 * (b9 * r) + a8 * (b8 * r) + a9 * 2 * (b7 * r));
   t7 = a0 * b7
     + a1 * b6
     + a2 * b5
     + a3 * b4
     + a4 * b3
-    + (a5 * b2 + a6 * b1 + a7 * b0 + a8 * b9_19 + a9 * b8_19);
+    + (a5 * b2 + a6 * b1 + a7 * b0 + a8 * (b9 * r) + a9 * (b8 * r));
   t8 = a0 * b8
-    + a1_2 * b7
+    + a1 * 2 * b7
     + a2 * b6
-    + a3_2 * b5
+    + a3 * 2 * b5
     + a4 * b4
-    + (a5_2 * b3 + a6 * b2 + a7_2 * b1 + a8 * b0 + a9_2 * b9_19);
+    + (a5 * 2 * b3 + a6 * b2 + a7 * 2 * b1 + a8 * b0 + a9 * 2 * (b9 * r));
   t9 = a0 * b9 + a1 * b8 + a2 * b7 + a3 * b6 + a4 * b5 + (a5 * b4 + a6 * b3 + a7 * b2 + a8 * b1 + a9 * b0);
   fe_carry_arr([t0, t1, t2, t3, t4, t5, t6, t7, t8, t9])
 }
@@ -200,9 +190,9 @@ fe_mul(a: Fe, b: Fe) -> Fe {
 /// Multiplies `a` by the Curve25519 constant `a24 = (486662 - 2) / 4 = 121665`.
 @cryptosafe
 fe_mul_a24(a: Fe) -> Fe {
-  m = 0x3FF_FFFF;
+  m = FE_MUL_C[#mask];
   aa = fe_to_arr(a);
-  fe_carry_arr(for i in 0..<10 { bitAnd(aa[i] else #outOfBounds -> 0, m) * 121665 })
+  fe_carry_arr(for i in 0..<10 { bitAnd(aa[i] else #outOfBounds -> 0, m) * FE_MUL_C[#a24] })
 }
 
 /// Strictly branchless constant-time swap with nonnegative 26-bit mask (zero secret branches).

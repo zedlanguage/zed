@@ -1,6 +1,6 @@
-// DataFrame public facade (`zed/lib/dataframe.zed`, `PortCaps = []`): canonical dtype/join/agg/codec catalog,
-// O(C) pipeline validator, exact IEEE-754 decimal-to-f64 parser (Clinger + BigInt RNE), and schema-key-bound
-// JSON5/NDJSON readers & canonical RFC 8259 writers.
+//! DataFrame public facade (`zed/lib/dataframe.zed`, `PortCaps = []`): canonical dtype/join/agg/codec
+//! catalog, O(C) pipeline validator, exact IEEE-754 decimal-to-f64 parser (Clinger + BigInt RNE), and
+//! schema-key-bound JSON5/NDJSON readers & canonical RFC 8259 writers.
 
 import dataframe.json_num.{
   DfJsonNorm,

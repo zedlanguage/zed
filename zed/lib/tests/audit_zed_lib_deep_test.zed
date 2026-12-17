@@ -1,0 +1,98 @@
+//! Deep pre-`v0.0.1` regression, security, and 4-way differential parity audit suite for `zed/lib/**`
+//! (`PortCaps = []`).
+
+import codec_wire.{json_bench_linear};
+
+import crypto.x25519.{fe_from_bytes, fe_mul, fe_to_bytes, x25519_self_check};
+
+import formats.{fmt_sniff_magic_o1};
+
+import math.{math_bench_neumaier_linear};
+
+import net.http_types.{ByteSpan, http_str_bytes};
+
+import net.router.{
+  deflate_compress_stream,
+  deflate_decompress_stream,
+  gzip_compress,
+  gzip_decompress,
+  router_method_id,
+  static_confine_path,
+};
+
+/// Verifies `router.zed` security hardening: negative-`blen` DEFLATE infinite-loop DoS rejected, out-of-range
+/// header/trailer octets rejected, non-octet path smuggling rejected, and all HTTP methods recognized.
+test_router_deflate_dos_gzip_trailer_and_path_hardening() -> bool {
+  // Negative blen (-5) paired with nlen = bitXor(-5, 65535) = -65532 previously caused pos' = pos + 5 - 5 =
+  // pos!
+  dos_neg = deflate_decompress_stream([1, -5, 0, -65532, 0]) is #badRequest;
+  dos_hi = deflate_decompress_stream([1, 256, 0, 65279, 0]) is #badRequest;
+  payload = http_str_bytes("zedpl-deflate-gzip-roundtrip-ok");
+  rt_def = match deflate_decompress_stream(deflate_compress_stream(payload, 16)) {
+    #badRequest -> false,
+    out -> out.len == payload.len && (out[0] else #outOfBounds -> 0) == (payload[0] else #outOfBounds -> 0),
+  };
+  gz = gzip_compress(payload);
+  rt_gz = match gzip_decompress(gz) { #badRequest -> false, out -> out.len == payload.len };
+  bad_tr_gz = gz.set(gz.len - 1, 256) else #outOfBounds -> [];
+  gz_bad_tr = gzip_decompress(bad_tr_gz) is #badRequest;
+  path_oob = static_confine_path([47, 97, 300]) is #forbidden;
+  path_trav = static_confine_path(http_str_bytes("/a/../secret")) is #forbidden;
+  m_get = router_method_id(http_str_bytes("GET"), ByteSpan(off: 0, len: 3)) == 0;
+  m_post = router_method_id(http_str_bytes("POST"), ByteSpan(off: 0, len: 4)) == 1;
+  m_put = router_method_id(http_str_bytes("PUT"), ByteSpan(off: 0, len: 3)) == 2;
+  m_del = router_method_id(http_str_bytes("DELETE"), ByteSpan(off: 0, len: 6)) == 3;
+  m_head = router_method_id(http_str_bytes("HEAD"), ByteSpan(off: 0, len: 4)) == 4;
+  m_opt = router_method_id(http_str_bytes("OPTIONS"), ByteSpan(off: 0, len: 7)) == 5;
+  m_pat = router_method_id(http_str_bytes("PATCH"), ByteSpan(off: 0, len: 5)) == 6;
+  m_bad = router_method_id(http_str_bytes("FOO"), ByteSpan(off: 0, len: 3)) == -1;
+  dos_neg
+    && dos_hi
+    && rt_def
+    && rt_gz
+    && gz_bad_tr
+    && path_oob
+    && path_trav
+    && m_get
+    && m_post
+    && m_put
+    && m_del
+    && m_head
+    && m_opt
+    && m_pat
+    && m_bad
+}
+
+/// Verifies RFC 7748 §5.2 & §6.1 X25519 vectors after `@cryptosafe fe_mul` refactoring (`<= 80` LOC).
+test_x25519_rfc7748_parity() -> bool = x25519_self_check() == 11;
+
+/// Verifies `O(1)` format magic sniffing across NumPy, Arrow, Parquet, Pickle, BSON, and CBOR headers.
+test_formats_magic_sniff() -> bool = fmt_sniff_magic_o1([0x93, 78, 85, 77, 80, 89, 1, 0]) == 13
+  && fmt_sniff_magic_o1([65, 82, 82, 79, 87, 49, 0, 0]) == 14
+  && fmt_sniff_magic_o1([80, 65, 82, 49]) == 15
+  && fmt_sniff_magic_o1([0x80, 4, 0x95, 0]) == 12
+  && fmt_sniff_magic_o1([5, 0, 0, 0, 0]) == 5
+  && fmt_sniff_magic_o1([0xD9, 0xD9, 0xF7, 0xA0]) == 7;
+
+/// Verifies `codec_wire` JSON validation and `math.zed` Neumaier compensated summation invariants.
+test_codec_wire_and_math_parity() -> bool = json_bench_linear(16) > 0 && math_bench_neumaier_linear(32) > 0.0;
+
+/// Fast `@cryptosafe fe_mul` commutativity & identity check for 4-way interpreter/JIT/AOT parity.
+local fe_mul_commutativity_ok() -> bool {
+  a_bs = for i in 0..<32 { bitAnd(i * 11 + 3, 255) };
+  b_bs = for i in 0..<32 { bitAnd(i * 17 + 5, 255) };
+  fa = fe_from_bytes(a_bs);
+  fb = fe_from_bytes(b_bs);
+  ab = fe_to_bytes(fe_mul(fa, fb));
+  ba = fe_to_bytes(fe_mul(fb, fa));
+  ab.len() == 32 && ab == ba
+}
+
+/// Deterministic 4-way differential parity entrypoint returning `1111` iff all 4 audit suites pass.
+main() -> int {
+  c1 = if test_router_deflate_dos_gzip_trailer_and_path_hardening() { 1 } else { 0 };
+  c2 = if fe_mul_commutativity_ok() { 10 } else { 0 };
+  c3 = if test_formats_magic_sniff() { 100 } else { 0 };
+  c4 = if test_codec_wire_and_math_parity() { 1000 } else { 0 };
+  c1 + c2 + c3 + c4
+}

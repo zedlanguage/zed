@@ -163,17 +163,40 @@ gguf_code_to_err(code: int[1..=9]) -> GgufError = match code {
   9 -> #ggufChecksumMismatch,
 };
 
-/// Serializes [n] zero padding bytes.
+/// Joins a slice of `Bytes` chunks in `O(total_bytes * log n)` via bottom-up pairwise merging.
+gguf_join_bytes(chunks: [Bytes]) -> Bytes {
+  if chunks.len == 0 { Bytes() } else {
+    fin = loop {
+      initial .cur = chunks;
+      while cur.len > 1;
+      cur' = loop i {
+        initial .nxt: [Bytes] = [];
+        while i * 2 < cur.len;
+        a = cur[i * 2] else #outOfBounds -> Bytes();
+        nxt' = if i * 2 + 1 < cur.len {
+          b = cur[i * 2 + 1] else #outOfBounds -> Bytes();
+          nxt.push(a ++ b)
+        } else { nxt.push(a) };
+      }.nxt;
+    }.cur;
+    fin[0] else #outOfBounds -> Bytes()
+  }
+}
+
+/// Serializes [n] zero padding bytes in `O(n)` via binary doubling (eliminating quadratic `++` copies).
 gguf_zero_pad(n: int) -> Bytes {
-  z8 = LeU64(v: 0).serializeBytes;
-  loop {
-    initial .out = Bytes();
-    initial rem = n;
-    while rem > 0;
-    take = if rem >= 8 then 8 else rem;
-    out' = out ++ z8.slice(0, take);
-    rem' = rem - take;
-  }.out
+  if n <= 0 { Bytes() } else {
+    z1 = LeU64(v: 0).serializeBytes.slice(0, 1);
+    loop {
+      initial .out = Bytes();
+      initial .blk = z1;
+      initial rem = n;
+      while rem > 0;
+      out' = if bitAnd(rem, 1) != 0 then out ++ blk else out;
+      rem' = shr(rem, 1);
+      blk' = if shr(rem, 1) > 0 then blk ++ blk else blk;
+    }.out
+  }
 }
 
 /// Serializes a GGUF length-prefixed UTF-8 string (`u64 len` + raw UTF-8 bytes).
@@ -255,14 +278,15 @@ gguf_encode_kv(kv: GgufKv) -> Bytes {
     is_str = et == GGUF_TYPE_STRING;
     cnt = if is_str then kv.arr_strs.len else kv.arr_ints.len;
     ahdr = hdr ++ gguf_le_bytes(et, 4) ++ gguf_le_bytes(cnt, 8);
-    loop i {
-      initial .out = ahdr;
+    parts = loop i {
+      initial .acc: [Bytes] = [ahdr];
       while i < cnt;
       elem = if is_str { encode_str(kv.arr_strs[i] else #outOfBounds -> "") } else {
         encode_scalar(et, get_int(kv.arr_ints, i, 0), 0.0, "")
       };
-      out' = out ++ elem;
-    }.out
+      acc' = acc.push(elem);
+    }.acc;
+    gguf_join_bytes(parts)
   } else { hdr ++ encode_scalar(kv.vtype, kv.int_val, kv.float_val, kv.str_val) }
 }
 

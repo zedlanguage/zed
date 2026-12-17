@@ -1,6 +1,6 @@
-// Tabular I/O codecs & zero-copy matrix bridge (`zed/lib/dataframe/io_tensor.zed`, `PortCaps = []`): Postel
-// CSV/TSV with BOM/CRLF/scientific floats, overflow-proof 64-bit `ZDF1` wire, tagged tables, and `zscore`,
-// `cov`, `corr`, `matmul`, Cholesky `ols_fit` (JSON5/NDJSON live in `dataframe.zed`).
+//! Tabular I/O codecs & zero-copy matrix bridge (`zed/lib/dataframe/io_tensor.zed`, `PortCaps = []`): Postel
+//! CSV/TSV with BOM/CRLF/scientific floats, overflow-proof 64-bit `ZDF1` wire, tagged tables, and `zscore`,
+//! `cov`, `corr`, `matmul`, Cholesky `ols_fit` (JSON5/NDJSON live in `dataframe.zed`).
 
 import dataframe.io_delim.{IotTable, iot_int_to_f64, iot_read_delim_impl, iot_to_delim_i_impl};
 

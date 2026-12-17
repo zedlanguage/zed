@@ -12,6 +12,7 @@ import gguf_wire.{
   GgufError,
   GgufKv,
   GgufTensorInfo,
+  gguf_join_bytes,
   gguf_le_bytes,
   gguf_read_le,
   gguf_zero_pad,
@@ -186,11 +187,9 @@ llama_generate(
 // --- 3. GGUF v3 Model Pack & Unpack (F32 Tensors) ---
 
 /// Encodes an `[f64]` tensor into little-endian IEEE-754 `f32` bytes.
-local pack_f32_tensor(xs: [f64]) -> Bytes = loop i {
-  initial .out = Bytes();
-  while i < xs.len;
-  out' = out ++ gguf_le_bytes(f64_to_f32_bits(get_f64(xs, i, 0.0)), 4);
-}.out;
+local pack_f32_tensor(xs: [f64]) -> Bytes = gguf_join_bytes(
+  for i in 0..<xs.len { gguf_le_bytes(f64_to_f32_bits(get_f64(xs, i, 0.0)), 4) },
+);
 
 /// Decodes [count] little-endian IEEE-754 `f32` values from `data[off..off + count*4]`.
 local unpack_f32_tensor(data: Bytes, off: int, count: int) -> [f64] | #ggufTruncated = if off < 0
