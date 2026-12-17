@@ -1,0 +1,379 @@
+//! Layer-1 tiny-TCB certificate data model and canonical BLAKE3-256 framing for multi-carrier and codec
+//! fusion (`UMP-8G`).
+//!
+//! Strictly TCB-isolated: depends only on `hash.*`, `intern.*`, and `zir.*` (zero dependency on `opt.*` or
+//! `codegen.*`). Commits pre-ZIR and post-ZIR structural digests, elided intermediate carrier buffers,
+//! left-to-right fallible error order, and `@fuel` accounting under `CARRIER_CODEC_CERT_TAG`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+/// Canonical domain-separated BLAKE3-256 version tag for multi-carrier & codec fusion certificates.
+CARRIER_CODEC_CERT_TAG() -> Utf8String = "zed.verify.carrier_codec_fuse.v1";
+
+/// Wire tag for `#array` carrier (`0`).
+local CARRIER_TAG_ARRAY = 0;
+
+/// Wire tag for `#seq` carrier (`1`).
+local CARRIER_TAG_SEQ = 1;
+
+/// Wire tag for `#bytes` carrier (`2`).
+local CARRIER_TAG_BYTES = 2;
+
+/// Wire tag for `#utf8Str` carrier (`3`).
+local CARRIER_TAG_UTF8_STR = 3;
+
+/// Wire tag for `#stream` carrier (`4`).
+local CARRIER_TAG_STREAM = 4;
+
+/// Wire tag for `#map` carrier (`5`).
+local CARRIER_TAG_MAP = 5;
+
+/// Wire tag for `#set` carrier (`6`).
+local CARRIER_TAG_SET = 6;
+
+/// Wire tag for `#producer` stage (`0`).
+local STAGE_TAG_PRODUCER = 0;
+
+/// Wire tag for `#mapStage` stage (`1`).
+local STAGE_TAG_MAP = 1;
+
+/// Wire tag for `#whereStage` stage (`2`).
+local STAGE_TAG_WHERE = 2;
+
+/// Wire tag for `#codecDecode` stage (`3`).
+local STAGE_TAG_CODEC_DECODE = 3;
+
+/// Wire tag for `#codecEncode` stage (`4`).
+local STAGE_TAG_CODEC_ENCODE = 4;
+
+/// Wire tag for `#utf8Validate` stage (`5`).
+local STAGE_TAG_UTF8_VALIDATE = 5;
+
+/// Wire tag for `#utf8Normalize` stage (`6`).
+local STAGE_TAG_UTF8_NORMALIZE = 6;
+
+/// Wire tag for `#sliceStage` stage (`7`).
+local STAGE_TAG_SLICE = 7;
+
+/// Wire tag for `#foldConsumer` stage (`8`).
+local STAGE_TAG_FOLD_CONSUMER = 8;
+
+/// Wire tag for `#materialize` stage (`9`).
+local STAGE_TAG_MATERIALIZE = 9;
+
+/// Wire tag for `#badEncoding` error atom (`0`).
+local ERR_TAG_BAD_ENCODING = 0;
+
+/// Wire tag for `#truncated` error atom (`1`).
+local ERR_TAG_TRUNCATED = 1;
+
+/// Wire tag for `#outOfBounds` error atom (`2`).
+local ERR_TAG_OUT_OF_BOUNDS = 2;
+
+/// Wire tag for `#elseHandle(tag)` error atom (`3`).
+local ERR_TAG_ELSE_HANDLE = 3;
+
+/// Carrier kinds eligible for zero-allocation multi-stage fusion.
+///
+/// ## Variants
+/// - [#array]: Contiguous persistent array carrier.
+/// - [#seq]: Ordered persistent sequence carrier.
+/// - [#bytes]: Raw byte buffer carrier.
+/// - [#utf8Str]: Validated UTF-8 string carrier.
+/// - [#stream]: Incremental DBSP / pull stream carrier.
+/// - [#map]: Persistent associative map carrier.
+/// - [#set]: Persistent hash/ordered set carrier.
+type CarrierKind = #array | #seq | #bytes | #utf8Str | #stream | #map | #set;
+
+/// Semantic role of one stage inside a fused carrier/codec pipeline.
+///
+/// ## Variants
+/// - [#producer]: Initial source allocation or view producer.
+/// - [#mapStage]: Pure element-wise map transformation.
+/// - [#whereStage]: Pure predicate filter stage.
+/// - [#codecDecode]: Fallible binary/text decoding stage.
+/// - [#codecEncode]: Encoding stage emitting bytes or text.
+/// - [#utf8Validate]: Fallible UTF-8 validation stage (`#badEncoding`).
+/// - [#utf8Normalize]: UAX #15 normalization stage.
+/// - [#sliceStage]: Bounds-checked slice or window stage (`#outOfBounds`).
+/// - [#foldConsumer]: Scalar/accumulator terminal fold (zero terminal carrier allocs).
+/// - [#materialize]: Single terminal carrier materialization (`<= 1` terminal carrier alloc).
+type StageOpKind = #producer
+  | #mapStage
+  | #whereStage
+  | #codecDecode
+  | #codecEncode
+  | #utf8Validate
+  | #utf8Normalize
+  | #sliceStage
+  | #foldConsumer
+  | #materialize;
+
+/// Fallible failure atom whose left-to-right evaluation order must be preserved by fusion.
+///
+/// ## Variants
+/// - [#badEncoding]: Malformed UTF-8 or codec encoding failure.
+/// - [#truncated]: Unexpected end of input buffer.
+/// - [#outOfBounds]: Index or slice out of bounds.
+/// - [#elseHandle]: Custom `ElseHandle` tag identifier.
+type ErrorAtomKind = #badEncoding | #truncated | #outOfBounds | #elseHandle(int);
+
+/// Witness for a single stage in an acyclic carrier/codec fusion pipeline.
+///
+/// ## Fields
+/// - [stage_id]: Unique zero-based stage identifier (`0..stages.len`).
+/// - [carrier]: Carrier kind produced or consumed by this stage.
+/// - [op_kind]: Semantic stage role.
+/// - [pre_node]: Pre-ZIR [NodeId] corresponding to this stage.
+/// - [in_edge]: Pre-ZIR input [ValueId] (`-1` for root producer).
+/// - [out_edge]: Pre-ZIR output [ValueId] produced by this stage.
+/// - [next_stage]: Index of downstream stage (`-1` for terminal stage).
+/// - [may_fail]: Whether this stage can emit failure atoms.
+/// - [error_atoms]: Left-to-right ordered failure atoms emitted by this stage.
+/// - [fuel_cost]: Non-negative `@fuel` units consumed by this stage.
+struct FusionStageWitness {
+  stage_id: int,
+  carrier: CarrierKind,
+  op_kind: StageOpKind,
+  pre_node: NodeId,
+  in_edge: ValueId,
+  out_edge: ValueId,
+  next_stage: int,
+  may_fail: bool,
+  error_atoms: [ErrorAtomKind],
+  fuel_cost: int,
+}
+
+/// Self-contained certificate binding pre-ZIR, post-ZIR, stage chain, non-escaping buffers, error order, and
+/// `@fuel` accounting under `CARRIER_CODEC_CERT_TAG`.
+///
+/// ## Fields
+/// - [pre_digest]: Alpha-invariant BLAKE3-256 digest of pre-fusion ZIR.
+/// - [post_digest]: Alpha-invariant BLAKE3-256 digest of post-fusion ZIR.
+/// - [func_id]: Enclosing [FuncId] in both pre-ZIR and post-ZIR.
+/// - [region_id]: Enclosing [RegionId] in pre-ZIR owning the fused pipeline.
+/// - [stages]: Acyclic left-to-right stage-chain composition witness (`len >= 2`).
+/// - [elided_buffers]: Pre-ZIR intermediate carrier [ValueId]s elided by fusion.
+/// - [expected_error_order]: Flattened left-to-right failure atom sequence preserved by fusion.
+/// - [pre_fuel_budget]: `@fuel` budget before fusion.
+/// - [post_fuel_budget]: `@fuel` budget after fusion.
+/// - [cert_digest]: Framed BLAKE3-256 commitment over all certificate fields.
+struct CarrierCodecFusionCert {
+  pre_digest: Digest,
+  post_digest: Digest,
+  func_id: FuncId,
+  region_id: RegionId,
+  stages: [FusionStageWitness],
+  elided_buffers: [ValueId],
+  expected_error_order: [ErrorAtomKind],
+  pre_fuel_budget: int,
+  post_fuel_budget: int,
+  cert_digest: Digest,
+}
+
+/// Fail-closed error taxonomy for forged or unsound [CarrierCodecFusionCert] instances.
+///
+/// ## Variants
+/// - [#invalidZir]: Pre-ZIR or post-ZIR failed structural hashing/validation.
+/// - [#certDigestMismatch]: Framed certificate commitment does not match payload.
+/// - [#preDigestMismatch]: Pre-ZIR alpha-invariant digest differs from `pre_digest`.
+/// - [#postDigestMismatch]: Post-ZIR alpha-invariant digest differs from `post_digest`.
+/// - [#emptyOrTrivialChain]: Stage chain has fewer than `2` stages.
+/// - [#stageCycleOrOrderInvalid]: Stage chain contains a cycle, backward link, or broken link.
+/// - [#duplicateStageId]: Stage ID is out of range or repeated.
+/// - [#bufferEscapes]: Elided intermediate buffer escapes region or has multiple/external consumers.
+/// - [#cryptosafeViolation]: Enclosing function is marked `@cryptosafe`.
+/// - [#impurePortInChain]: Enclosing fused region contains an impure `#portCall` node.
+/// - [#errorOrderMismatch]: Left-to-right fallible error order or `may_fail` flag disagrees.
+/// - [#fuelBudgetViolation]: Negative stage fuel, insufficient budget, or pre/post `@fuel` drift.
+/// - [#postAllocStillPresent]: Post-ZIR still allocates an un-elided intermediate carrier buffer.
+/// - [#invalidNodeOrValueRef]: Out-of-bounds function, region, node, or value reference.
+type CarrierCodecCertError = #invalidZir(ZirError)
+  | #certDigestMismatch(Utf8String)
+  | #preDigestMismatch
+  | #postDigestMismatch
+  | #emptyOrTrivialChain(int)
+  | #stageCycleOrOrderInvalid(int, int)
+  | #duplicateStageId(int)
+  | #bufferEscapes(ValueId, Utf8String)
+  | #cryptosafeViolation(FuncId)
+  | #impurePortInChain(NodeId)
+  | #errorOrderMismatch(int)
+  | #fuelBudgetViolation(int, int)
+  | #postAllocStillPresent(NodeId)
+  | #invalidNodeOrValueRef(int);
+
+/// Final verdict returned by the Layer-1 tiny-TCB verifier.
+///
+/// ## Variants
+/// - [#proved]: Certificate independently verified; carries canonical `cert_digest`.
+/// - [#rejected]: Certificate rejected fail-closed with exact [CarrierCodecCertError].
+type CarrierCodecVerdict = #proved(Digest) | #rejected(CarrierCodecCertError);
+
+/// Returns the canonical wire tag (`0..=6`) for [carrier].
+carrier_kind_tag(carrier: CarrierKind) -> int = match carrier {
+  #array -> CARRIER_TAG_ARRAY,
+  #seq -> CARRIER_TAG_SEQ,
+  #bytes -> CARRIER_TAG_BYTES,
+  #utf8Str -> CARRIER_TAG_UTF8_STR,
+  #stream -> CARRIER_TAG_STREAM,
+  #map -> CARRIER_TAG_MAP,
+  #set -> CARRIER_TAG_SET,
+};
+
+/// Returns the canonical wire tag (`0..=9`) for [op_kind].
+stage_op_kind_tag(op_kind: StageOpKind) -> int = match op_kind {
+  #producer -> STAGE_TAG_PRODUCER,
+  #mapStage -> STAGE_TAG_MAP,
+  #whereStage -> STAGE_TAG_WHERE,
+  #codecDecode -> STAGE_TAG_CODEC_DECODE,
+  #codecEncode -> STAGE_TAG_CODEC_ENCODE,
+  #utf8Validate -> STAGE_TAG_UTF8_VALIDATE,
+  #utf8Normalize -> STAGE_TAG_UTF8_NORMALIZE,
+  #sliceStage -> STAGE_TAG_SLICE,
+  #foldConsumer -> STAGE_TAG_FOLD_CONSUMER,
+  #materialize -> STAGE_TAG_MATERIALIZE,
+};
+
+/// Returns the canonical wire tag (`0..=3`) for [atom].
+error_atom_kind_tag(atom: ErrorAtomKind) -> int = match atom {
+  #badEncoding -> ERR_TAG_BAD_ENCODING,
+  #truncated -> ERR_TAG_TRUNCATED,
+  #outOfBounds -> ERR_TAG_OUT_OF_BOUNDS,
+  #elseHandle(_) -> ERR_TAG_ELSE_HANDLE,
+};
+
+/// Returns `true` iff two [ErrorAtomKind] values are equal.
+error_atom_kind_eq(a: ErrorAtomKind, b: ErrorAtomKind) -> bool = match (a, b) {
+  (#badEncoding, #badEncoding) -> true,
+  (#truncated, #truncated) -> true,
+  (#outOfBounds, #outOfBounds) -> true,
+  (#elseHandle(x), #elseHandle(y)) -> x == y,
+  _ -> false,
+};
+
+/// Writes one [ErrorAtomKind] into [h] using canonical framed wire encoding.
+local hash_error_atom(h: Hasher, atom: ErrorAtomKind) -> Hasher = match atom {
+  #badEncoding -> h.write_u8(ERR_TAG_BAD_ENCODING),
+  #truncated -> h.write_u8(ERR_TAG_TRUNCATED),
+  #outOfBounds -> h.write_u8(ERR_TAG_OUT_OF_BOUNDS),
+  #elseHandle(tag) -> h.write_u8(ERR_TAG_ELSE_HANDLE).write_u64(tag),
+};
+
+/// Writes a sequence of [ErrorAtomKind] values into [h].
+local hash_error_atom_list(h: Hasher, atoms: [ErrorAtomKind]) -> Hasher {
+  h0 = h.write_u64(atoms.len);
+  loop i {
+    initial .acc = h0;
+    while i < atoms.len;
+    a = atoms[i] else #outOfBounds -> #badEncoding;
+    acc' = hash_error_atom(acc, a);
+  }.acc
+}
+
+/// Writes one [FusionStageWitness] into [h].
+local hash_stage_witness(h: Hasher, st: FusionStageWitness) -> Hasher {
+  h1 = h
+    .write_u32(st.stage_id)
+    .write_u8(carrier_kind_tag(st.carrier))
+    .write_u8(stage_op_kind_tag(st.op_kind))
+    .write_u32(st.pre_node)
+    .write_u64(st.in_edge)
+    .write_u64(st.out_edge)
+    .write_u64(st.next_stage)
+    .write_u8(if st.may_fail then 1 else 0)
+    .write_u64(st.fuel_cost);
+  hash_error_atom_list(h1, st.error_atoms)
+}
+
+/// Computes the canonical framed BLAKE3-256 certificate digest under `CARRIER_CODEC_CERT_TAG`.
+compute_carrier_codec_cert_digest(
+  pre_digest: Digest,
+  post_digest: Digest,
+  func_id: FuncId,
+  region_id: RegionId,
+  stages: [FusionStageWitness],
+  elided_buffers: [ValueId],
+  expected_error_order: [ErrorAtomKind],
+  pre_fuel_budget: int,
+  post_fuel_budget: int,
+) -> Digest {
+  h0 = hasher_new(#zir)
+    .write_str(CARRIER_CODEC_CERT_TAG())
+    .write_bytes(pre_digest.bytes)
+    .write_bytes(post_digest.bytes)
+    .write_u32(func_id)
+    .write_u32(region_id)
+    .write_u64(stages.len);
+  h1 = loop i {
+    initial .acc = h0;
+    while i < stages.len;
+    acc' = match stages[i] { #outOfBounds -> acc, st -> hash_stage_witness(acc, st) };
+  }.acc;
+  h2 = loop i {
+    initial .acc = h1.write_u64(elided_buffers.len);
+    while i < elided_buffers.len;
+    vid = elided_buffers[i] else #outOfBounds -> 0;
+    acc' = acc.write_u32(vid);
+  }.acc;
+  h3 = hash_error_atom_list(h2, expected_error_order);
+  h3.write_u64(pre_fuel_budget).write_u64(post_fuel_budget).finish
+}
+
+/// Builds a canonically signed [CarrierCodecFusionCert] committing to `(pre_mod, post_mod)`.
+build_carrier_codec_cert(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  interner: StringInterner,
+  func_id: FuncId,
+  region_id: RegionId,
+  stages: [FusionStageWitness],
+  elided_buffers: [ValueId],
+  expected_error_order: [ErrorAtomKind],
+  pre_fuel_budget: int,
+  post_fuel_budget: int,
+) -> #ok(CarrierCodecFusionCert) | #err(CarrierCodecCertError) = match alpha_hash_module(pre_mod, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  pre_d -> match alpha_hash_module(post_mod, interner) {
+    #err(e) -> #err(#invalidZir(e)),
+    post_d -> {
+      cd = compute_carrier_codec_cert_digest(
+        pre_d,
+        post_d,
+        func_id,
+        region_id,
+        stages,
+        elided_buffers,
+        expected_error_order,
+        pre_fuel_budget,
+        post_fuel_budget,
+      );
+      #ok(
+        CarrierCodecFusionCert(
+          pre_digest: pre_d,
+          post_digest: post_d,
+          func_id:,
+          region_id:,
+          stages:,
+          elided_buffers:,
+          expected_error_order:,
+          pre_fuel_budget:,
+          post_fuel_budget:,
+          cert_digest: cd,
+        ),
+      )
+    },
+  },
+};

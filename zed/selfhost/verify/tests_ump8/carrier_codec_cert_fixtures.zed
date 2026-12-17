@@ -1,0 +1,356 @@
+//! Shared ZIR and certificate fixture builders for UMP-8G `carrier_codec_cert` tests.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{interner_new, sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.carrier_codec_cert.{
+  CarrierCodecFusionCert,
+  CarrierKind,
+  ErrorAtomKind,
+  FusionStageWitness,
+  build_carrier_codec_cert,
+  compute_carrier_codec_cert_digest,
+};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan, PrimOp};
+
+/// Fuel cost per stage in synthetic test pipelines (`10`).
+STAGE_FUEL() -> int = 10;
+
+/// Total fuel budget for 2-stage pipelines (`20`).
+TWO_STAGE_FUEL() -> int = 20;
+
+/// Total fuel budget for 3-stage pipelines (`30`).
+local THREE_STAGE_FUEL = 30;
+
+/// Total fuel budget for 4-stage pipelines (`40`).
+local FOUR_STAGE_FUEL = 40;
+
+/// Custom `ElseHandle` tag identifier used in codec error-order tests (`42`).
+local ELSE_TAG_DECODE = 42;
+
+/// Sentinel value indicating no stage/value link (`-1`).
+NO_LINK() -> int = -1;
+
+/// Returns the carrier-appropriate allocation primitive for [carrier].
+local carrier_alloc_prim(carrier: CarrierKind) -> PrimOp = match carrier {
+  #array -> #arrayMake,
+  #seq -> #seqMake,
+  #bytes -> #bytesMake,
+  #utf8Str -> #strFromBytes,
+  #stream -> #seqMake,
+  #map -> #mapMake,
+  #set -> #setMake,
+};
+
+/// Builds a minimal post-fusion ZIR module with zero intermediate carrier allocations.
+local mk_fused_post_mod() -> ZirModule {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  zir_module_new() with {
+    entry = #some(0),
+    regions = [Region(kind: #function, params: [], nodes: [0], results: [0])],
+    nodes = [
+      Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 1),
+      ),
+    ],
+    node_spans = [sp],
+    values = [ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none)],
+    edge_facts = [fi],
+    funcs = [FuncDef(name: sym_id(0), body: 0, exported: true, span: sp)],
+    consts = [#int(1)],
+    value_pool = [0],
+  }
+}
+
+/// Builds a valid 2-stage `(pre_mod, post_mod, cert)` for any [carrier] with `#foldConsumer`.
+mk_two_stage_fixture(carrier: CarrierKind) -> (ZirModule, ZirModule, CarrierCodecFusionCert) {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fa = edge_fact_typed(#array(#int));
+  alloc_op = carrier_alloc_prim(carrier);
+  pre_nodes = [
+    Node(region: 0, kind: #constVal(0), inputs: IdSpan(start: 0, len: 0), outputs: IdSpan(start: 0, len: 1)),
+    Node(
+      region: 0,
+      kind: #prim(alloc_op),
+      inputs: IdSpan(start: 1, len: 1),
+      outputs: IdSpan(start: 2, len: 1),
+    ),
+    Node(
+      region: 0,
+      kind: #prim(#arrayLen),
+      inputs: IdSpan(start: 3, len: 1),
+      outputs: IdSpan(start: 4, len: 1),
+    ),
+  ];
+  pre_vals = [
+    ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none),
+    ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none),
+  ];
+  pre_mod = zir_module_new() with {
+    entry = #some(0),
+    regions = [Region(kind: #function, params: [], nodes: [0, 1, 2], results: [2])],
+    nodes = pre_nodes,
+    node_spans = [sp, sp, sp],
+    values = pre_vals,
+    edge_facts = [fi, fa, fi],
+    funcs = [FuncDef(name: sym_id(0), body: 0, exported: true, span: sp)],
+    consts = [#int(1)],
+    value_pool = [0, 0, 1, 1, 2],
+  };
+  post_mod = mk_fused_post_mod();
+  s0 = FusionStageWitness(
+    stage_id: 0,
+    carrier:,
+    op_kind: #producer,
+    pre_node: 1,
+    in_edge: NO_LINK(),
+    out_edge: 1,
+    next_stage: 1,
+    may_fail: false,
+    error_atoms: [],
+    fuel_cost: STAGE_FUEL(),
+  );
+  s1 = FusionStageWitness(
+    stage_id: 1,
+    carrier:,
+    op_kind: #foldConsumer,
+    pre_node: 2,
+    in_edge: 1,
+    out_edge: 2,
+    next_stage: NO_LINK(),
+    may_fail: false,
+    error_atoms: [],
+    fuel_cost: STAGE_FUEL(),
+  );
+  stages = [s0, s1];
+  cert = sign_fixture(pre_mod, post_mod, stages, [1], [], TWO_STAGE_FUEL());
+  (pre_mod, post_mod, cert)
+}
+
+/// Builds the pre-fusion ZIR node list for a 3-stage or 4-stage codec fixture.
+local mk_codec_pre_nodes(four_stage: bool) -> [Node] {
+  n0 = Node(
+    region: 0,
+    kind: #constVal(0),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  n1 = Node(
+    region: 0,
+    kind: #prim(#bytesMake),
+    inputs: IdSpan(start: 1, len: 1),
+    outputs: IdSpan(start: 2, len: 1),
+  );
+  n2 = Node(
+    region: 0,
+    kind: #prim(#strFromBytes),
+    inputs: IdSpan(start: 3, len: 1),
+    outputs: IdSpan(start: 4, len: 1),
+  );
+  if four_stage {
+    [
+      n0,
+      n1,
+      n2,
+      Node(
+        region: 0,
+        kind: #prim(#arrayMake),
+        inputs: IdSpan(start: 5, len: 1),
+        outputs: IdSpan(start: 6, len: 1),
+      ),
+      Node(
+        region: 0,
+        kind: #prim(#arrayLen),
+        inputs: IdSpan(start: 7, len: 1),
+        outputs: IdSpan(start: 8, len: 1),
+      ),
+    ]
+  } else {
+    [
+      n0,
+      n1,
+      n2,
+      Node(
+        region: 0,
+        kind: #prim(#strByteLen),
+        inputs: IdSpan(start: 5, len: 1),
+        outputs: IdSpan(start: 6, len: 1),
+      ),
+    ]
+  }
+}
+
+/// Builds a valid multi-stage codec fixture (`3` or `4` stages) with fallible error ordering.
+mk_codec_chain_fixture(four_stage: bool) -> (ZirModule, ZirModule, CarrierCodecFusionCert) {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fb = edge_fact_typed(#bytes);
+  fs = edge_fact_typed(#str);
+  fa = edge_fact_typed(#array(#int));
+  v_cnt = if four_stage then 5 else 4;
+  pre_vals = loop i {
+    initial .acc: [ValueDef] = [];
+    while i < v_cnt;
+    acc' = acc.push(ValueDef(region: 0, origin: #nodeOutput(i, 0), name: #none));
+  }.acc;
+  pre_mod = zir_module_new() with {
+    entry = #some(0),
+    regions = [
+      Region(
+        kind: #function,
+        params: [],
+        nodes: if four_stage then [0, 1, 2, 3, 4] else [0, 1, 2, 3],
+        results: [v_cnt - 1],
+      ),
+    ],
+    nodes = mk_codec_pre_nodes(four_stage),
+    node_spans = if four_stage then [sp, sp, sp, sp, sp] else [sp, sp, sp, sp],
+    values = pre_vals,
+    edge_facts = if four_stage then [fi, fb, fs, fa, fi] else [fi, fb, fs, fi],
+    funcs = [FuncDef(name: sym_id(0), body: 0, exported: true, span: sp)],
+    consts = [#int(1)],
+    value_pool = if four_stage then [0, 0, 1, 1, 2, 2, 3, 3, 4] else [0, 0, 1, 1, 2, 2, 3],
+  };
+  post_mod = mk_fused_post_mod();
+  stages = mk_codec_stages(four_stage);
+  elided = if four_stage then [1, 2, 3] else [1, 2];
+  errs: [ErrorAtomKind] = if four_stage {
+    [#truncated, #badEncoding, #outOfBounds, #elseHandle(ELSE_TAG_DECODE)]
+  } else { [#truncated, #badEncoding] };
+  fuel = if four_stage then FOUR_STAGE_FUEL else THREE_STAGE_FUEL;
+  (pre_mod, post_mod, sign_fixture(pre_mod, post_mod, stages, elided, errs, fuel))
+}
+
+/// Builds the 3-stage or 4-stage codec witness sequence.
+local mk_codec_stages(four_stage: bool) -> [FusionStageWitness] {
+  st0 = FusionStageWitness(
+    stage_id: 0,
+    carrier: #bytes,
+    op_kind: #codecDecode,
+    pre_node: 1,
+    in_edge: NO_LINK(),
+    out_edge: 1,
+    next_stage: 1,
+    may_fail: true,
+    error_atoms: [#truncated],
+    fuel_cost: STAGE_FUEL(),
+  );
+  st1 = FusionStageWitness(
+    stage_id: 1,
+    carrier: #utf8Str,
+    op_kind: #utf8Validate,
+    pre_node: 2,
+    in_edge: 1,
+    out_edge: 2,
+    next_stage: 2,
+    may_fail: true,
+    error_atoms: [#badEncoding],
+    fuel_cost: STAGE_FUEL(),
+  );
+  if four_stage {
+    st2 = FusionStageWitness(
+      stage_id: 2,
+      carrier: #array,
+      op_kind: #sliceStage,
+      pre_node: 3,
+      in_edge: 2,
+      out_edge: 3,
+      next_stage: 3,
+      may_fail: true,
+      error_atoms: [#outOfBounds, #elseHandle(ELSE_TAG_DECODE)],
+      fuel_cost: STAGE_FUEL(),
+    );
+    st3 = FusionStageWitness(
+      stage_id: 3,
+      carrier: #array,
+      op_kind: #foldConsumer,
+      pre_node: 4,
+      in_edge: 3,
+      out_edge: 4,
+      next_stage: NO_LINK(),
+      may_fail: false,
+      error_atoms: [],
+      fuel_cost: STAGE_FUEL(),
+    );
+    [st0, st1, st2, st3]
+  } else {
+    st2 = FusionStageWitness(
+      stage_id: 2,
+      carrier: #utf8Str,
+      op_kind: #foldConsumer,
+      pre_node: 3,
+      in_edge: 2,
+      out_edge: 3,
+      next_stage: NO_LINK(),
+      may_fail: false,
+      error_atoms: [],
+      fuel_cost: STAGE_FUEL(),
+    );
+    [st0, st1, st2]
+  }
+}
+
+/// Signs a synthetic fixture certificate via `build_carrier_codec_cert`.
+local sign_fixture(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  stages: [FusionStageWitness],
+  elided: [int],
+  errs: [ErrorAtomKind],
+  fuel: int,
+) -> CarrierCodecFusionCert = match build_carrier_codec_cert(
+  pre_mod,
+  post_mod,
+  interner_new(),
+  0,
+  0,
+  stages,
+  elided,
+  errs,
+  fuel,
+  fuel,
+) {
+  #ok(c) -> c,
+  #err(_) -> CarrierCodecFusionCert(
+    pre_digest: digest_zero(),
+    post_digest: digest_zero(),
+    func_id: 0,
+    region_id: 0,
+    stages:,
+    elided_buffers: elided,
+    expected_error_order: errs,
+    pre_fuel_budget: fuel,
+    post_fuel_budget: fuel,
+    cert_digest: digest_zero(),
+  ),
+};
+
+/// Resigns a mutated certificate so structural checks (not just `cert_digest`) are exercised.
+resign_cert(c: CarrierCodecFusionCert) -> CarrierCodecFusionCert {
+  cd = compute_carrier_codec_cert_digest(
+    c.pre_digest,
+    c.post_digest,
+    c.func_id,
+    c.region_id,
+    c.stages,
+    c.elided_buffers,
+    c.expected_error_order,
+    c.pre_fuel_budget,
+    c.post_fuel_budget,
+  );
+  c with { cert_digest = cd }
+}

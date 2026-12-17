@@ -1,0 +1,186 @@
+//! Executable pure-Zed unit and adversarial forgery test suite for UMP-8G `carrier_codec_cert*`.
+//!
+//! Verifies all 7 `CarrierKind`s, 3-stage and 4-stage fallible codec pipelines (`#proved`), and rejects 13
+//! distinct forged certificates fail-closed with exact `CarrierCodecCertError` variants.
+
+import hash.digest.{digest_eq, digest_zero};
+
+import intern.interner.{interner_new, sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.carrier_codec_cert.{CARRIER_CODEC_CERT_TAG, CarrierKind, FusionStageWitness};
+
+import verify.carrier_codec_cert_check.{verify_carrier_codec_cert, verify_carrier_codec_cert_body};
+
+import verify.tests_ump8.carrier_codec_cert_fixtures.{
+  NO_LINK,
+  STAGE_FUEL,
+  TWO_STAGE_FUEL,
+  mk_codec_chain_fixture,
+  mk_two_stage_fixture,
+  resign_cert,
+};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{Node, Region};
+
+import zir.ir_ops.{IdSpan};
+
+/// Tampered constant used to forge a pre/post ZIR structural digest (`255`).
+local TAMPER_VAL = 255;
+
+/// Verifies all 7 `CarrierKind`s and 3-stage/4-stage codecs return `#proved`.
+test_valid_all_carriers_and_codecs() -> bool {
+  tag_ok = CARRIER_CODEC_CERT_TAG() == "zed.verify.carrier_codec_fuse.v1";
+  carriers: [CarrierKind] = [#array, #seq, #bytes, #utf8Str, #stream, #map, #set];
+  all_7 = loop i {
+    initial .ok = true;
+    while i < carriers.len && ok;
+    k = carriers[i] else #outOfBounds -> #array;
+    (pre_m, post_m, cert) = mk_two_stage_fixture(k);
+    ok' = match verify_carrier_codec_cert(pre_m, post_m, interner_new(), cert) {
+      #proved(d) -> digest_eq(d, cert.cert_digest),
+      #rejected(_) -> false,
+    };
+  }.ok;
+  (pre3, post3, cert3) = mk_codec_chain_fixture(false);
+  ok3 = match verify_carrier_codec_cert(pre3, post3, interner_new(), cert3) {
+    #proved(d) -> digest_eq(d, cert3.cert_digest),
+    #rejected(_) -> false,
+  };
+  (pre4, post4, cert4) = mk_codec_chain_fixture(true);
+  ok4 = match verify_carrier_codec_cert(pre4, post4, interner_new(), cert4) {
+    #proved(d) -> digest_eq(d, cert4.cert_digest),
+    #rejected(_) -> false,
+  };
+  tag_ok && all_7 && ok3 && ok4
+}
+
+/// Verifies fail-closed rejection of forged digests, trivial chains, cycles, and duplicate stage IDs (1..6).
+test_forged_digests_and_stage_chains_rejected() -> bool {
+  (pre_m, post_m, base_cert) = mk_two_stage_fixture(#array);
+  it = interner_new();
+  f1 = match verify_carrier_codec_cert(pre_m, post_m, it, base_cert with { cert_digest = digest_zero() }) {
+    #rejected(#certDigestMismatch(_)) -> true,
+    _ -> false,
+  };
+  f2 = match verify_carrier_codec_cert(pre_m with { consts = [#int(TAMPER_VAL)] }, post_m, it, base_cert) {
+    #rejected(#preDigestMismatch) -> true,
+    _ -> false,
+  };
+  f3 = match verify_carrier_codec_cert(pre_m, post_m with { consts = [#int(TAMPER_VAL)] }, it, base_cert) {
+    #rejected(#postDigestMismatch) -> true,
+    _ -> false,
+  };
+  def_s = FusionStageWitness(
+    stage_id: 0,
+    carrier: #array,
+    op_kind: #producer,
+    pre_node: 1,
+    in_edge: NO_LINK(),
+    out_edge: 1,
+    next_stage: 1,
+    may_fail: false,
+    error_atoms: [],
+    fuel_cost: STAGE_FUEL(),
+  );
+  s0 = base_cert.stages[0] else #outOfBounds -> def_s;
+  s1 = base_cert.stages[1] else #outOfBounds -> def_s;
+  f4 = match verify_carrier_codec_cert_body(pre_m, post_m, resign_cert(base_cert with { stages = [s0] })) {
+    #rejected(#emptyOrTrivialChain(_)) -> true,
+    _ -> false,
+  };
+  cyc_cert = resign_cert(base_cert with { stages = [s0, s1 with { next_stage = 0 }] });
+  f5 = match verify_carrier_codec_cert_body(pre_m, post_m, cyc_cert) {
+    #rejected(#stageCycleOrOrderInvalid(_, _)) -> true,
+    _ -> false,
+  };
+  dup_cert = resign_cert(base_cert with { stages = [s0, s1 with { stage_id = 0 }] });
+  f6 = match verify_carrier_codec_cert_body(pre_m, post_m, dup_cert) {
+    #rejected(#duplicateStageId(_)) -> true,
+    _ -> false,
+  };
+  f1 && f2 && f3 && f4 && f5 && f6
+}
+
+/// Verifies fail-closed rejection of escape, fan-out, `@cryptosafe`, ports, error order, fuel, post alloc
+/// (7..13).
+test_forged_escape_isolation_error_fuel_post_alloc_rejected() -> bool {
+  (pre_m, post_m, base_cert) = mk_two_stage_fixture(#array);
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  esc_pre = pre_m with { regions = [Region(kind: #function, params: [], nodes: [0, 1, 2], results: [1])] };
+  f7 = match verify_carrier_codec_cert_body(esc_pre, post_m, base_cert) {
+    #rejected(#bufferEscapes(1, _)) -> true,
+    _ -> false,
+  };
+  extra_nd = Node(
+    region: 0,
+    kind: #prim(#arrayLen),
+    inputs: IdSpan(start: 3, len: 1),
+    outputs: IdSpan(start: 4, len: 1),
+  );
+  fan_pre = pre_m with {
+    nodes = pre_m.nodes.push(extra_nd),
+    node_spans = pre_m.node_spans.push(sp),
+    regions = [Region(kind: #function, params: [], nodes: [0, 1, 2, 3], results: [2])],
+  };
+  f8 = match verify_carrier_codec_cert_body(fan_pre, post_m, base_cert) {
+    #rejected(#bufferEscapes(1, _)) -> true,
+    _ -> false,
+  };
+  f9 = match verify_carrier_codec_cert_body(pre_m with { cryptosafe_funcs = [0] }, post_m, base_cert) {
+    #rejected(#cryptosafeViolation(0)) -> true,
+    _ -> false,
+  };
+  port_nd = Node(
+    region: 0,
+    kind: #portCall(sym_id(1), #read),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  port_pre = pre_m with {
+    nodes = pre_m.nodes.push(port_nd),
+    node_spans = pre_m.node_spans.push(sp),
+    regions = [Region(kind: #function, params: [], nodes: [0, 1, 2, 3], results: [2])],
+  };
+  f10 = match verify_carrier_codec_cert_body(port_pre, post_m, base_cert) {
+    #rejected(#impurePortInChain(3)) -> true,
+    _ -> false,
+  };
+  (pre3, post3, cert3) = mk_codec_chain_fixture(false);
+  bad_err = resign_cert(cert3 with { expected_error_order = [#badEncoding, #truncated] });
+  f11 = match verify_carrier_codec_cert_body(pre3, post3, bad_err) {
+    #rejected(#errorOrderMismatch(_)) -> true,
+    _ -> false,
+  };
+  bad_fuel = resign_cert(base_cert with { post_fuel_budget = TWO_STAGE_FUEL() + 1 });
+  f12 = match verify_carrier_codec_cert_body(pre_m, post_m, bad_fuel) {
+    #rejected(#fuelBudgetViolation(_, _)) -> true,
+    _ -> false,
+  };
+  post_alloc = Node(
+    region: 0,
+    kind: #prim(#arrayMake),
+    inputs: IdSpan(start: 0, len: 1),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  bad_post = post_m with {
+    nodes = post_m.nodes.push(post_alloc),
+    node_spans = post_m.node_spans.push(sp),
+    regions = [Region(kind: #function, params: [], nodes: [0, 1], results: [0])],
+    edge_facts = post_m.edge_facts.push(fi),
+  };
+  f13 = match verify_carrier_codec_cert_body(pre_m, bad_post, base_cert) {
+    #rejected(#postAllocStillPresent(1)) -> true,
+    _ -> false,
+  };
+  f7 && f8 && f9 && f10 && f11 && f12 && f13
+}
+
+/// Entrypoint for 4-way differential parity (`--interp`, `--opt off`, `--opt release`, stripped AOT ELF).
+main() -> bool = test_valid_all_carriers_and_codecs()
+  && test_forged_digests_and_stage_chains_rejected()
+  && test_forged_escape_isolation_error_fuel_post_alloc_rejected();

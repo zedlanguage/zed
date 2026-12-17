@@ -1,0 +1,167 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for UMP-8G
+//! `verify.carrier_codec_cert_check`.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import verify.carrier_codec_cert.{
+  CarrierCodecFusionCert,
+  ErrorAtomKind,
+  FusionStageWitness,
+  carrier_kind_tag,
+  compute_carrier_codec_cert_digest,
+  error_atom_kind_tag,
+};
+
+import verify.carrier_codec_cert_check.{verify_carrier_codec_cert_body};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+/// Sentinel indicating no stage/value link (`-1`).
+local NO_LINK = -1;
+
+/// Fuel units charged per stage in the scaling chain (`1`).
+local UNIT_FUEL = 1;
+
+/// Builds a valid `n`-stage carrier fusion chain (`n >= 2`) in `O(n)` time with `RC=1`.
+local mk_scaling_chain(n: int) -> (ZirModule, ZirModule, CarrierCodecFusionCert) {
+  stages_n = if n < 2 then 2 else n;
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  fa = edge_fact_typed(#array(#int));
+  // n0 = const(1) -> v0; n1..n_{k-1} = arrayMake(v_{i-1}) -> v_i; n_k = arrayLen(v_{k-1}) -> v_k
+  built = loop i {
+    initial .nodes: [Node] = [
+      Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 1),
+      ),
+    ];
+    initial .spans = [sp];
+    initial .vals: [ValueDef] = [ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none)];
+    initial .facts = [fi];
+    initial .pool = [0];
+    initial .rnids = [0];
+    initial .stages: [FusionStageWitness] = [];
+    initial .elided: [int] = [];
+    while i < stages_n;
+    nid = i + 1;
+    is_last = i + 1 == stages_n;
+    in_start = pool.len;
+    out_start = in_start + 1;
+    nd = Node(
+      region: 0,
+      kind: #prim(if is_last then #arrayLen else #arrayMake),
+      inputs: IdSpan(start: in_start, len: 1),
+      outputs: IdSpan(start: out_start, len: 1),
+    );
+    st = FusionStageWitness(
+      stage_id: i,
+      carrier: #array,
+      op_kind: if i == 0 then #producer else if is_last then #foldConsumer else #mapStage,
+      pre_node: nid,
+      in_edge: if i == 0 then NO_LINK else i,
+      out_edge: nid,
+      next_stage: if is_last then NO_LINK else i + 1,
+      may_fail: false,
+      error_atoms: [],
+      fuel_cost: UNIT_FUEL,
+    );
+    nodes' = nodes.push(nd);
+    spans' = spans.push(sp);
+    vals' = vals.push(ValueDef(region: 0, origin: #nodeOutput(nid, 0), name: #none));
+    facts' = facts.push(if is_last then fi else fa);
+    pool' = pool.push(i).push(nid);
+    rnids' = rnids.push(nid);
+    stages' = stages.push(st);
+    elided' = if is_last then elided else elided.push(nid);
+  };
+  pre_mod = zir_module_new() with {
+    entry = #some(0),
+    regions = [Region(kind: #function, params: [], nodes: built.rnids, results: [stages_n])],
+    nodes = built.nodes,
+    node_spans = built.spans,
+    values = built.vals,
+    edge_facts = built.facts,
+    funcs = [FuncDef(name: sym_id(0), body: 0, exported: true, span: sp)],
+    consts = [#int(1)],
+    value_pool = built.pool,
+  };
+  post_mod = mk_scaling_post_mod();
+  cert = mk_scaling_cert(built.stages, built.elided, stages_n);
+  (pre_mod, post_mod, cert)
+}
+
+/// Builds the constant-folded post-fusion ZIR module for the scaling chain.
+local mk_scaling_post_mod() -> ZirModule {
+  sp = span_synthetic();
+  fi = edge_fact_typed(#int);
+  zir_module_new() with {
+    entry = #some(0),
+    regions = [Region(kind: #function, params: [], nodes: [0], results: [0])],
+    nodes = [
+      Node(
+        region: 0,
+        kind: #constVal(0),
+        inputs: IdSpan(start: 0, len: 0),
+        outputs: IdSpan(start: 0, len: 1),
+      ),
+    ],
+    node_spans = [sp],
+    values = [ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none)],
+    edge_facts = [fi],
+    funcs = [FuncDef(name: sym_id(0), body: 0, exported: true, span: sp)],
+    consts = [#int(1)],
+    value_pool = [0],
+  }
+}
+
+/// Signs the certificate for an `n`-stage scaling chain.
+local mk_scaling_cert(stages: [FusionStageWitness], elided: [int], stages_n: int) -> CarrierCodecFusionCert {
+  empty_errs: [ErrorAtomKind] = [];
+  cd = compute_carrier_codec_cert_digest(
+    digest_zero(),
+    digest_zero(),
+    0,
+    0,
+    stages,
+    elided,
+    empty_errs,
+    stages_n,
+    stages_n,
+  );
+  CarrierCodecFusionCert(
+    pre_digest: digest_zero(),
+    post_digest: digest_zero(),
+    func_id: 0,
+    region_id: 0,
+    stages:,
+    elided_buffers: elided,
+    expected_error_order: empty_errs,
+    pre_fuel_budget: stages_n,
+    post_fuel_budget: stages_n,
+    cert_digest: cd,
+  )
+}
+
+/// Linear `O(V + E)` scaling benchmark for UMP-8G `verify_carrier_codec_cert_body` (`1x -> 8x <= 9.0x`).
+bench_alloc_verify_chain_linear(n: int) -> int {
+  (pre_m, post_m, cert) = mk_scaling_chain(n);
+  match verify_carrier_codec_cert_body(pre_m, post_m, cert) { #proved(_) -> 1, #rejected(_) -> -1 }
+}
+
+/// Zero-allocation `O(1)` scaling benchmark for carrier & error-atom wire tags (`1x -> 8x <= 1.5x`, `0 B`).
+bench_o1_carrier_and_error_tags(n: int) -> int {
+  c_tag = carrier_kind_tag(if n mod 2 == 0 then #bytes else #utf8Str);
+  e_tag = error_atom_kind_tag(if n mod 2 == 0 then #badEncoding else #truncated);
+  c_tag + e_tag + 1
+}

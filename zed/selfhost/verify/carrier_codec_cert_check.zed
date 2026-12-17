@@ -1,0 +1,399 @@
+//! Layer-1 tiny-TCB `O(V + E)` verifier for multi-carrier and codec fusion certificates (`UMP-8G`).
+//!
+//! Strictly TCB-isolated: depends only on `ds.*`, `hash.*`, `intern.*`, `zir.*`, and
+//! `verify.carrier_codec_cert` (zero dependency on `opt.*` or `codegen.*`). Independently checks:
+//! 1. Canonical BLAKE3-256 certificate, pre-ZIR, and post-ZIR structural digest integrity.
+//! 2. Acyclic forward stage-chain composition witness (`len >= 2`, distinct stage IDs, linked edges).
+//! 3. Strict `@cryptosafe` and impure `#portCall` isolation.
+//! 4. Strict non-escape & single-consumer linearity of every elided intermediate carrier buffer.
+//! 5. Strict left-to-right fallible error order and `@fuel` budget preservation.
+//! 6. Post-ZIR intermediate allocation-absence witness.
+
+import ds.id.{fill_bools, fill_ints};
+
+import hash.digest.{digest_eq};
+
+import intern.interner.{StringInterner};
+
+import verify.carrier_codec_cert.{
+  CarrierCodecCertError,
+  CarrierCodecFusionCert,
+  CarrierCodecVerdict,
+  ErrorAtomKind,
+  FusionStageWitness,
+  StageOpKind,
+  compute_carrier_codec_cert_digest,
+  error_atom_kind_eq,
+};
+
+import zir.arr.{get_bool, get_int};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule, zir_is_cryptosafe_func, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Minimum number of stages required in a fused carrier/codec pipeline (`2`).
+local MIN_FUSION_STAGES = 2;
+
+/// Sentinel value indicating no upstream/downstream stage or value edge (`-1`).
+local NO_LINK = -1;
+
+/// Maximum carrier allocation nodes permitted in post-ZIR for a `#materialize` terminal (`1`).
+local MAX_MATERIALIZE_ALLOCS = 1;
+
+/// Internal pass/fail check result before wrapping into [CarrierCodecVerdict].
+type CertStepRes = #ok | #err(CarrierCodecCertError);
+
+/// Writes [val] at [idx] in [xs] with `RC=1` in-place mutation.
+local set_bool_rc1(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Writes [val] at [idx] in [xs] with `RC=1` in-place mutation.
+local set_int_rc1(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Returns `true` iff [op] allocates an intermediate carrier buffer.
+is_carrier_alloc_prim(op: PrimOp) -> bool = match op {
+  #arrayMake -> true,
+  #seqMake -> true,
+  #bytesMake -> true,
+  #mapMake -> true,
+  #setMake -> true,
+  #arrayConcat -> true,
+  #bytesConcat -> true,
+  #seqConcat -> true,
+  #strFromBytes -> true,
+  #strFromCodepoint -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapImage -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] is a terminal consumer that materializes at most one carrier buffer.
+local stage_allows_terminal_alloc(op: StageOpKind) -> bool = match op {
+  #materialize -> true,
+  #codecEncode -> true,
+  _ -> false,
+};
+
+/// Verifies canonical `cert_digest`, `pre_digest`, and `post_digest` BLAKE3-256 commitments.
+local verify_digests(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  interner: StringInterner,
+  cert: CarrierCodecFusionCert,
+) -> CertStepRes {
+  expected_cd = compute_carrier_codec_cert_digest(
+    cert.pre_digest,
+    cert.post_digest,
+    cert.func_id,
+    cert.region_id,
+    cert.stages,
+    cert.elided_buffers,
+    cert.expected_error_order,
+    cert.pre_fuel_budget,
+    cert.post_fuel_budget,
+  );
+  if !digest_eq(cert.cert_digest, expected_cd) {
+    #err(#certDigestMismatch("certificate BLAKE3 commitment mismatch"))
+  } else {
+    match alpha_hash_module(pre_mod, interner) {
+      #err(e) -> #err(#invalidZir(e)),
+      pre_d -> if !digest_eq(pre_d, cert.pre_digest) { #err(#preDigestMismatch) } else {
+        match alpha_hash_module(post_mod, interner) {
+          #err(e) -> #err(#invalidZir(e)),
+          post_d -> if !digest_eq(post_d, cert.post_digest) { #err(#postDigestMismatch) } else { #ok },
+        }
+      },
+    }
+  }
+}
+
+/// Checks `@cryptosafe` and `#portCall` isolation on `cert.func_id` and `cert.region_id`.
+local verify_isolation(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  cert: CarrierCodecFusionCert,
+) -> CertStepRes = if cert.func_id < 0
+  || cert.func_id >= pre_mod.funcs.len
+  || cert.func_id >= post_mod.funcs.len { #err(#invalidNodeOrValueRef(cert.func_id)) } else if cert.region_id
+  < 0
+  || cert.region_id >= pre_mod.regions.len {
+  #err(#invalidNodeOrValueRef(cert.region_id))
+} else if zir_is_cryptosafe_func(pre_mod, cert.func_id) || zir_is_cryptosafe_func(post_mod, cert.func_id) {
+  #err(#cryptosafeViolation(cert.func_id))
+} else {
+  pre_nodes = match pre_mod.regions[cert.region_id] { #outOfBounds -> [], r -> r.nodes };
+  pre_chk = scan_region_for_ports(pre_mod, pre_nodes);
+  match pre_chk {
+    #err(e) -> #err(e),
+    #ok -> {
+      post_body = match post_mod.funcs[cert.func_id] { #outOfBounds -> NO_LINK, fd -> fd.body };
+      if post_body < 0 || post_body >= post_mod.regions.len { #err(#invalidNodeOrValueRef(post_body)) } else {
+        post_nodes: [NodeId] = match post_mod.regions[post_body] { #outOfBounds -> [], r -> r.nodes };
+        scan_region_for_ports(post_mod, post_nodes)
+      }
+    },
+  }
+};
+
+/// Scans [nids] in [m] for any impure `#portCall` node in `O(nids.len)`.
+local scan_region_for_ports(m: ZirModule, nids: [NodeId]) -> CertStepRes = loop i {
+  initial .res: CertStepRes = #ok;
+  while i < nids.len && match res { #ok -> true, #err(_) -> false };
+  nid = nids[i] else #outOfBounds -> NO_LINK;
+  res' = if nid < 0 || nid >= m.nodes.len { #err(#invalidNodeOrValueRef(nid)) } else {
+    match m.nodes[nid] {
+      #outOfBounds -> #err(#invalidNodeOrValueRef(nid)),
+      nd -> match nd.kind { #portCall(_, _) -> #err(#impurePortInChain(nid)), _ -> #ok },
+    }
+  };
+}.res;
+
+/// Validates acyclic stage-chain composition, distinct stage IDs, pre-node region membership, and edge links.
+local verify_stage_chain(pre_mod: ZirModule, cert: CarrierCodecFusionCert) -> #ok([bool])
+  | #err(CarrierCodecCertError) {
+  n_stages = cert.stages.len;
+  if n_stages < MIN_FUSION_STAGES { #err(#emptyOrTrivialChain(n_stages)) } else {
+    res = loop i {
+      initial .seen = fill_bools(n_stages, false);
+      initial .chain_nodes = fill_bools(pre_mod.nodes.len, false);
+      initial .prev_out = NO_LINK;
+      initial .err: CertStepRes = #ok;
+      while i < n_stages && match err { #ok -> true, #err(_) -> false };
+      match cert.stages[i] {
+        #outOfBounds -> {
+          err' = #err(#invalidNodeOrValueRef(i));
+        },
+        st -> {
+          sid = st.stage_id;
+          expected_next = if i + 1 < n_stages then i + 1 else NO_LINK;
+          if sid < 0 || sid >= n_stages || get_bool(seen, sid, false) {
+            err' = #err(#duplicateStageId(sid));
+          } else if st.next_stage != expected_next {
+            err' = #err(#stageCycleOrOrderInvalid(i, st.next_stage));
+          } else if st.pre_node < 0 || st.pre_node >= pre_mod.nodes.len {
+            err' = #err(#invalidNodeOrValueRef(st.pre_node));
+          } else {
+            nd_reg = match pre_mod.nodes[st.pre_node] { #outOfBounds -> NO_LINK, nd -> nd.region };
+            if nd_reg != cert.region_id {
+              err' = #err(#invalidNodeOrValueRef(st.pre_node));
+            } else if i > 0 && st.in_edge != prev_out {
+              err' = #err(#stageCycleOrOrderInvalid(i, st.in_edge));
+            } else {
+              seen' = set_bool_rc1(seen, sid, true);
+              chain_nodes' = set_bool_rc1(chain_nodes, st.pre_node, true);
+              prev_out' = st.out_edge;
+            }
+          }
+        },
+      }
+    };
+    match res.err { #err(e) -> #err(e), #ok -> #ok(res.chain_nodes) }
+  }
+}
+
+/// Validates left-to-right fallible error order and `@fuel` budget preservation in `O(S + E_err)`.
+local verify_error_order_and_fuel(cert: CarrierCodecFusionCert) -> CertStepRes {
+  n_stages = cert.stages.len;
+  res = loop i {
+    initial .err_cursor = 0;
+    initial .fuel_sum = 0;
+    initial .status: CertStepRes = #ok;
+    while i < n_stages && match status { #ok -> true, #err(_) -> false };
+    match cert.stages[i] {
+      #outOfBounds -> {
+        status' = #err(#invalidNodeOrValueRef(i));
+      },
+      st -> {
+        if st.fuel_cost < 0 {
+          status' = #err(#fuelBudgetViolation(st.fuel_cost, cert.pre_fuel_budget));
+        } else if !st.may_fail && st.error_atoms.len > 0 {
+          status' = #err(#errorOrderMismatch(err_cursor));
+        } else {
+          sub = loop j {
+            initial .cur = err_cursor;
+            initial .ok = true;
+            while j < st.error_atoms.len && ok;
+            a = st.error_atoms[j] else #outOfBounds -> #badEncoding;
+            ok' = cur < cert.expected_error_order.len
+              && error_atom_kind_eq(a, cert.expected_error_order[cur] else #outOfBounds -> #badEncoding);
+            cur' = cur + 1;
+          };
+          if !sub.ok {
+            status' = #err(#errorOrderMismatch(sub.cur - 1));
+          } else {
+            err_cursor' = sub.cur;
+            fuel_sum' = fuel_sum + st.fuel_cost;
+          }
+        }
+      },
+    }
+  };
+  match res.status {
+    #err(e) -> #err(e),
+    #ok -> if res.err_cursor != cert.expected_error_order.len {
+      #err(#errorOrderMismatch(res.err_cursor))
+    } else if cert.pre_fuel_budget < res.fuel_sum || cert.post_fuel_budget != cert.pre_fuel_budget {
+      #err(#fuelBudgetViolation(cert.pre_fuel_budget, cert.post_fuel_budget))
+    } else { #ok },
+  }
+}
+
+/// Verifies strict non-escape and single-chain-consumer linearity for every elided buffer in `O(V + E)`.
+local verify_elided_buffers_non_escaping(
+  pre_mod: ZirModule,
+  cert: CarrierCodecFusionCert,
+  chain_nodes: [bool],
+) -> CertStepRes {
+  nv = pre_mod.values.len;
+  // 1. Validate all elided buffer IDs and mark `elided_mask`.
+  mk = loop i {
+    initial .mask = fill_bools(nv, false);
+    initial .err: CertStepRes = #ok;
+    while i < cert.elided_buffers.len && match err { #ok -> true, #err(_) -> false };
+    vid = cert.elided_buffers[i] else #outOfBounds -> NO_LINK;
+    if vid < 0 || vid >= nv {
+      err' = #err(#invalidNodeOrValueRef(vid));
+    } else {
+      vreg = match pre_mod.values[vid] { #outOfBounds -> NO_LINK, vd -> vd.region };
+      if vreg != cert.region_id {
+        err' = #err(#bufferEscapes(vid, "elided buffer not defined in fused region"));
+      } else {
+        mask' = set_bool_rc1(mask, vid, true);
+      }
+    }
+  };
+  match mk.err {
+    #err(e) -> #err(e),
+    #ok -> {
+      // 2. Reject any elided buffer escaping via `region.results`.
+      r_res: [ValueId] = match pre_mod.regions[cert.region_id] { #outOfBounds -> [], r -> r.results };
+      esc_res = loop i {
+        initial .st: CertStepRes = #ok;
+        while i < r_res.len && match st { #ok -> true, #err(_) -> false };
+        rv = r_res[i] else #outOfBounds -> NO_LINK;
+        st' = if get_bool(mk.mask, rv, false) {
+          #err(#bufferEscapes(rv, "elided buffer escapes region results"))
+        } else { #ok };
+      }.st;
+      match esc_res {
+        #err(e) -> #err(e),
+        #ok -> scan_pre_nodes_for_buffer_escape(pre_mod, mk.mask, chain_nodes),
+      }
+    },
+  }
+}
+
+/// Single `O(V + E)` scan over `pre_mod.nodes` checking zero external uses and `<= 1` chain use per elided
+/// buffer.
+local scan_pre_nodes_for_buffer_escape(
+  pre_mod: ZirModule,
+  elided_mask: [bool],
+  chain_nodes: [bool],
+) -> CertStepRes {
+  empty_v: [ValueId] = [];
+  loop nid {
+    initial .uses = fill_ints(pre_mod.values.len, 0);
+    initial .st: CertStepRes = #ok;
+    while nid < pre_mod.nodes.len && match st { #ok -> true, #err(_) -> false };
+    in_chain = get_bool(chain_nodes, nid, false);
+    ins = match zir_node_inputs(pre_mod, nid) { #some(xs) -> xs, #none -> empty_v };
+    sub = loop k {
+      initial .u = uses;
+      initial .ok: CertStepRes = #ok;
+      while k < ins.len && match ok { #ok -> true, #err(_) -> false };
+      v = ins[k] else #outOfBounds -> NO_LINK;
+      if get_bool(elided_mask, v, false) {
+        if !in_chain {
+          ok' = #err(#bufferEscapes(v, "elided buffer used outside fused chain"));
+        } else {
+          prev_cnt = get_int(u, v, 0);
+          if prev_cnt >= 1 {
+            ok' = #err(#bufferEscapes(v, "elided buffer has multiple consumers (fan-out)"));
+          } else {
+            u' = set_int_rc1(u, v, prev_cnt + 1);
+          }
+        }
+      }
+    };
+    uses' = sub.u;
+    st' = sub.ok;
+  }.st
+}
+
+/// Verifies post-ZIR allocation-absence witness across the fused function body in `O(V_post)`.
+local verify_post_alloc_absence(post_mod: ZirModule, cert: CarrierCodecFusionCert) -> CertStepRes {
+  if cert.elided_buffers.len == 0 { #ok } else {
+    last_idx = cert.stages.len - 1;
+    allow_term = match cert.stages[last_idx] {
+      #outOfBounds -> false,
+      st -> stage_allows_terminal_alloc(st.op_kind),
+    };
+    max_allocs = if allow_term then MAX_MATERIALIZE_ALLOCS else 0;
+    post_body = match post_mod.funcs[cert.func_id] { #outOfBounds -> NO_LINK, fd -> fd.body };
+    post_nodes: [NodeId] = match post_mod.regions[post_body] { #outOfBounds -> [], r -> r.nodes };
+    loop i {
+      initial .allocs = 0;
+      initial .st: CertStepRes = #ok;
+      while i < post_nodes.len && match st { #ok -> true, #err(_) -> false };
+      nid = post_nodes[i] else #outOfBounds -> NO_LINK;
+      is_alloc = match post_mod.nodes[nid] {
+        #outOfBounds -> false,
+        nd -> match nd.kind { #prim(op) -> is_carrier_alloc_prim(op), _ -> false },
+      };
+      if is_alloc {
+        next_allocs = allocs + 1;
+        if next_allocs > max_allocs {
+          st' = #err(#postAllocStillPresent(nid));
+        } else {
+          allocs' = next_allocs;
+        }
+      }
+    }.st
+  }
+}
+
+/// Independently verifies [cert] against `(pre_mod, post_mod)` in `O(V + E)` time, returning
+/// `#proved(cert.cert_digest)` iff every invariant holds and `#rejected(err)` fail-closed otherwise.
+verify_carrier_codec_cert(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  interner: StringInterner,
+  cert: CarrierCodecFusionCert,
+) -> CarrierCodecVerdict = match verify_digests(pre_mod, post_mod, interner, cert) {
+  #err(e) -> #rejected(e),
+  #ok -> verify_carrier_codec_cert_body(pre_mod, post_mod, cert),
+};
+
+/// Runs all structural, isolation, non-escape, error-order, `@fuel`, and post-allocation checks.
+verify_carrier_codec_cert_body(
+  pre_mod: ZirModule,
+  post_mod: ZirModule,
+  cert: CarrierCodecFusionCert,
+) -> CarrierCodecVerdict = match verify_isolation(pre_mod, post_mod, cert) {
+  #err(e) -> #rejected(e),
+  #ok -> match verify_stage_chain(pre_mod, cert) {
+    #err(e) -> #rejected(e),
+    #ok(chain_nodes) -> match verify_error_order_and_fuel(cert) {
+      #err(e) -> #rejected(e),
+      #ok -> match verify_elided_buffers_non_escaping(pre_mod, cert, chain_nodes) {
+        #err(e) -> #rejected(e),
+        #ok -> match verify_post_alloc_absence(post_mod, cert) {
+          #err(e) -> #rejected(e),
+          #ok -> #proved(cert.cert_digest),
+        },
+      },
+    },
+  },
+};
