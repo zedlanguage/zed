@@ -18,6 +18,8 @@ pub mod bilinear_lower;
 /// Verified `i64` machine-word peephole / superoptimizer rewrite catalog backed by
 /// kernel-checked `verify/lean/ZedVerify.lean` `BitVec 64` theorems (`Step 9C`).
 pub mod bv_peephole;
+/// UMP-8B multi-stage allocation-less push-automaton codec fusion (`Law M6`).
+pub mod codec_fuse;
 /// Certified RVSDG formulation-convergence pass (`R4` Corpus `#27`).
 /// Zero-allocation constant-map lowering (`MapMake` / 0-arg helper maps).
 pub mod const_map_lower;
