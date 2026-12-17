@@ -1,13 +1,17 @@
 //! Recursive direct-call specialization, active-stack knot-tying,
 //! loop-invariant-preserving parameter widening under `D_spec`, clone cap
-//! `K_spec` canonical fallback, and two-level [`MixResidualCache`] integration.
+//! `K_spec` canonical fallback, per-callee fan-out profitability gating,
+//! and two-level [`MixResidualCache`] integration.
 
 #![forbid(unsafe_code)]
+
+pub(crate) mod fanout_gate;
 
 use zed_ds::Id;
 use zed_span::Span;
 use zed_zir::{ApplyTarget, EdgeFact, FuncId, NodeId, RegionId, ValueId};
 
+pub(crate) use self::fanout_gate::{ActiveSpecFrame, SpecFanoutGate, SpecFuncFinish};
 use crate::memo::{CacheInsertRequest, MixL1Key};
 use crate::mix::engine::{MixEngine, MixRegionWork, MixWorkItem, NODE_ARENA_BYTES};
 use crate::mix::local_hash::{extract_pure_const_body, hash_specialized_body, project_spec_params};
@@ -15,31 +19,6 @@ use crate::mix::loop_guard::widen_mix_self_varying_loop_args;
 use crate::mix::structured_par::spec_signatures_compatible;
 use crate::residual_topo::find_region_return_span;
 use crate::spec::SpecArg;
-
-/// Active recursive specialization frame on [`MixEngine::active_specs`].
-#[derive(Clone, Debug)]
-pub(crate) struct ActiveSpecFrame {
-    pub(crate) callee: FuncId,
-    pub(crate) l1_key: MixL1Key,
-    pub(crate) args: Vec<SpecArg>,
-    pub(crate) surviving_params: Vec<usize>,
-    pub(crate) emitted_fid: FuncId,
-}
-
-/// Deferred completion frame popped after a specialized callee body finishes.
-pub(crate) struct SpecFuncFinish {
-    pub(crate) caller_region: RegionId,
-    pub(crate) callee_old_fid: FuncId,
-    pub(crate) emitted_fid: FuncId,
-    pub(crate) emitted_body: RegionId,
-    pub(crate) l1_key: MixL1Key,
-    pub(crate) surviving_params: Vec<usize>,
-    pub(crate) old_ins: Vec<ValueId>,
-    pub(crate) old_outs: Vec<ValueId>,
-    pub(crate) out_facts: Vec<EdgeFact>,
-    pub(crate) span: Span,
-    pub(crate) scope_mark: usize,
-}
 
 impl MixEngine<'_> {
     #[expect(
@@ -71,19 +50,7 @@ impl MixEngine<'_> {
             if !isolated && !self.budget.limit_hit && self.should_specialize_call(callee, old_ins) {
                 return self.specialize_direct_call(rw, callee, old_ins, old_outs, out_facts, span);
             }
-            let mapped = self
-                .base_fids
-                .get(callee.index())
-                .copied()
-                .unwrap_or(callee);
-            self.emit_plain_apply(
-                rw.dst_region,
-                ApplyTarget::Direct(mapped),
-                old_ins,
-                old_outs,
-                out_facts,
-                span,
-            );
+            self.emit_base_apply(rw.dst_region, callee, old_ins, old_outs, out_facts, span);
             return false;
         }
         self.emit_plain_apply(rw.dst_region, target, old_ins, old_outs, out_facts, span);
@@ -120,19 +87,7 @@ impl MixEngine<'_> {
         widen_mix_self_varying_loop_args(self.src, callee, &mut raw_args);
         let mut args = self.apply_recursive_widening(callee, raw_args);
         if args.iter().all(SpecArg::is_dynamic) {
-            let base = self
-                .base_fids
-                .get(callee.index())
-                .copied()
-                .unwrap_or(callee);
-            self.emit_plain_apply(
-                rw.dst_region,
-                ApplyTarget::Direct(base),
-                old_ins,
-                old_outs,
-                out_facts,
-                span,
-            );
+            self.emit_base_apply(rw.dst_region, callee, old_ins, old_outs, out_facts, span);
             return false;
         }
         let mask = self.seeds.spec_masks.get(&callee);
@@ -159,26 +114,34 @@ impl MixEngine<'_> {
         if self.clone_counts.get(callee.index()).copied().unwrap_or(0)
             >= self.config.max_spec_clones
         {
-            let base = self
-                .base_fids
-                .get(callee.index())
-                .copied()
-                .unwrap_or(callee);
-            self.emit_plain_apply(
-                rw.dst_region,
-                ApplyTarget::Direct(base),
-                old_ins,
-                old_outs,
-                out_facts,
-                span,
-            );
+            self.emit_base_apply(rw.dst_region, callee, old_ins, old_outs, out_facts, span);
             return false;
         }
         if let Some(m) = mask {
             args = m.project(&args);
         }
+        let src_m = self.fanout_gate.source_metrics(self.src, callee);
+        let has_cm = old_ins.iter().any(|&v| self.get_const_map_id(v).is_some());
+        let always_allowed =
+            fanout_gate::is_always_allowed_spec(callee, src_m, &args, self.seeds, has_cm);
+        let static_mask = fanout_gate::static_param_mask(&args);
+        if self
+            .fanout_gate
+            .should_skip_prespawn(callee, static_mask, always_allowed)
+        {
+            self.emit_base_apply(rw.dst_region, callee, old_ins, old_outs, out_facts, span);
+            return false;
+        }
         self.spawn_specialized_callee(
-            rw, callee, l1_key, &args, old_ins, old_outs, out_facts, span,
+            rw,
+            callee,
+            l1_key,
+            &args,
+            old_ins,
+            old_outs,
+            out_facts,
+            span,
+            (static_mask, always_allowed),
         )
     }
 
@@ -284,7 +247,7 @@ impl MixEngine<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "spawning a specialized callee threads caller frame, callee, L1 key, args, operands, facts, and span"
+        reason = "spawning specialized callee threads frame, callee, L1 key, args, ops, facts, span, gate"
     )]
     fn spawn_specialized_callee(
         &mut self,
@@ -296,6 +259,7 @@ impl MixEngine<'_> {
         old_outs: &[ValueId],
         out_facts: &[EdgeFact],
         span: Span,
+        gate_info: (u64, bool),
     ) -> bool {
         let Some(fdef) = self.src.funcs.get(callee).copied() else {
             return false;
@@ -354,6 +318,8 @@ impl MixEngine<'_> {
             out_facts: out_facts.to_vec(),
             span,
             scope_mark,
+            static_mask: gate_info.0,
+            always_allowed: gate_info.1,
         }));
         let nodes = self.topo_nodes(fdef.body);
         let mut work = MixRegionWork::normal(fdef.body, emitted_body, callee, nodes);
@@ -375,6 +341,25 @@ impl MixEngine<'_> {
         let folded_const = is_pure
             .then(|| extract_pure_const_body(self.builder.module(), fin.emitted_body))
             .flatten();
+        if !self.fanout_gate.decide_post_fold(
+            self.src,
+            self.builder.module(),
+            fin.callee_old_fid,
+            fin.emitted_body,
+            (fin.static_mask, fin.always_allowed),
+            folded_const.is_some(),
+        ) {
+            self.stats.specialized_funcs = self.stats.specialized_funcs.saturating_sub(1);
+            self.emit_base_apply(
+                fin.caller_region,
+                fin.callee_old_fid,
+                &fin.old_ins,
+                &fin.old_outs,
+                &fin.out_facts,
+                fin.span,
+            );
+            return;
+        }
         let canon_hash = hash_specialized_body(
             self.builder.module(),
             fin.emitted_fid,
@@ -440,7 +425,7 @@ impl MixEngine<'_> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "projected specialized call emission threads region, target func, surviving slots, inputs, outputs, facts, and span"
+        reason = "projected call emission threads region, target, slots, ins, outs, facts, span"
     )]
     fn emit_projected_call(
         &mut self,
@@ -468,6 +453,30 @@ impl MixEngine<'_> {
         );
         let (_, outs) = self.latch_zir(res, (NodeId(0), Vec::new()));
         self.bind_node_outs(old_outs, &outs);
+    }
+
+    fn emit_base_apply(
+        &mut self,
+        dst_region: RegionId,
+        callee: FuncId,
+        old_ins: &[ValueId],
+        old_outs: &[ValueId],
+        out_facts: &[EdgeFact],
+        span: Span,
+    ) {
+        let base = self
+            .base_fids
+            .get(callee.index())
+            .copied()
+            .unwrap_or(callee);
+        self.emit_plain_apply(
+            dst_region,
+            ApplyTarget::Direct(base),
+            old_ins,
+            old_outs,
+            out_facts,
+            span,
+        );
     }
 
     fn emit_plain_apply(

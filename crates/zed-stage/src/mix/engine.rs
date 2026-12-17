@@ -17,7 +17,7 @@ use crate::memo::{MixL1Key, MixResidualCache};
 use crate::mix::env::MixBudget;
 use crate::mix::map_fold::StaticConstMap;
 use crate::mix::prim_fold::CseOperand;
-use crate::mix::spec_call::{ActiveSpecFrame, SpecFuncFinish};
+use crate::mix::spec_call::{ActiveSpecFrame, SpecFanoutGate, SpecFuncFinish};
 use crate::mix::structured::StructuredFinish;
 use crate::mix::trick_emit::TrickChainState;
 use crate::mix::{MixConfig, MixError, MixStats};
@@ -176,12 +176,13 @@ pub(crate) struct MixEngine<'a> {
     pub(crate) local_specs: FastHashMap<MixL1Key, (FuncId, Vec<usize>, Option<ConstVal>)>,
     pub(crate) local_l2: FastHashMap<CanonicalSpecHash, (FuncId, Vec<usize>)>,
     pub(crate) clone_counts: Vec<usize>,
+    pub(crate) fanout_gate: SpecFanoutGate,
     pub(crate) first_err: Option<MixError>,
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "top-level mix pass wires source module, BTA, seeds, L1 context digest, target spec, interner, config, and cache"
+    reason = "top-level mix pass wires module, BTA, seeds, L1 digest, target, interner, config, cache"
 )]
 pub(crate) fn run_mix_pass(
     src: &ZirModule,
@@ -292,6 +293,7 @@ impl<'a> MixEngine<'a> {
             local_specs: FastHashMap::default(),
             local_l2: FastHashMap::default(),
             clone_counts: vec![0; f_count],
+            fanout_gate: SpecFanoutGate::new(f_count),
             first_err: None,
         }
     }
