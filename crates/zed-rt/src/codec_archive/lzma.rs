@@ -223,7 +223,7 @@ impl LzmaState {
         let probs = &mut self.lit_probs[lit_idx * 0x300..(lit_idx + 1) * 0x300];
         let mut sym = 1_usize;
         if self.state >= 7 {
-            let dist = self.reps[0] + 1;
+            let dist = self.reps[0].saturating_add(1);
             let mut match_b = if dist <= local_pos {
                 out[out.len() - dist]
             } else {
@@ -264,15 +264,21 @@ impl LzmaState {
             return Ok(slot);
         }
         let num_direct = ((slot >> 1) - 1) as u32;
-        let mut dist = (2 | (slot & 1)) << num_direct;
+        let mut dist = ((2 | (slot & 1)) as u64) << num_direct;
         if slot < 14 {
-            let base = dist - slot;
-            dist += rc.decode_reverse_tree(&mut self.pos_special[base..], num_direct)? as usize;
+            let base = (dist as usize) - slot;
+            dist += u64::from(rc.decode_reverse_tree(&mut self.pos_special[base..], num_direct)?);
         } else {
-            dist += (rc.decode_direct(num_direct - 4)? as usize) << 4;
-            dist += rc.decode_reverse_tree(&mut self.pos_align, 4)? as usize;
+            dist += u64::from(rc.decode_direct(num_direct - 4)?) << 4;
+            dist += u64::from(rc.decode_reverse_tree(&mut self.pos_align, 4)?);
         }
-        Ok(dist)
+        if dist >= u64::from(u32::MAX) {
+            return Err(lzma2_corrupt(
+                rc.pos,
+                "LZMA distance overflow or EOS sentinel",
+            ));
+        }
+        Ok(dist as usize)
     }
 
     fn decode_rep(
@@ -336,7 +342,7 @@ impl LzmaState {
                 self.reps[0] = self.decode_distance(&mut rc, l)?;
                 l
             };
-            let dist = self.reps[0] + 1;
+            let dist = self.reps[0].saturating_add(1);
             if dist > out.len() - dict_start || out.len() + len > target_len {
                 return Err(lzma2_corrupt(rc.pos, "LZMA match out of range"));
             }

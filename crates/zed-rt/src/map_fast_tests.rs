@@ -322,3 +322,59 @@ fn pmap_inc_or_insert_owned_rejects_cross_heap_invalid_oom_and_preserves_cow_and
     assert_eq!(h1.live_objects(), 0);
     assert_eq!(h2.live_objects(), 0);
 }
+
+#[test]
+fn flat_map_remove_shared_oom_releases_promoted_pmap_without_leaking() {
+    let mut heap = RtHeap::new();
+    let mut map = heap.alloc_flat_map_empty().expect("flat_map");
+    for i in 0..4i64 {
+        map = heap
+            .flat_map_insert_inner(map, Word::int(i), Word::int(i * 10))
+            .expect("ins");
+    }
+    heap.retain_live(map);
+    let base_bytes = heap.stats().live_bytes;
+    for extra in (0..=2048).step_by(8) {
+        heap.max_live_bytes = Some(base_bytes + extra);
+        match heap.flat_map_remove_inner(map, Word::int(2)) {
+            Ok((next, removed)) => {
+                heap.max_live_bytes = None;
+                assert_eq!(removed, Some(Word::int(20)));
+                heap.release_live(next);
+                break;
+            }
+            Err(_) => {
+                heap.max_live_bytes = None;
+            }
+        }
+    }
+    heap.max_live_bytes = None;
+    heap.release_live(map);
+    heap.release_live(map);
+    assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn flat_map_remove_and_promote_empty_and_missing_key_paths() {
+    let mut heap = RtHeap::new();
+    let empty = heap.alloc_flat_map_empty().expect("empty");
+    let (empty, res) = heap
+        .flat_map_remove_inner(empty, Word::int(1))
+        .expect("rm empty");
+    assert_eq!(res, None);
+    let promoted = heap.flat_map_to_pmap_inner(empty).expect("promote empty");
+    heap.release_live(promoted);
+    let map = heap
+        .flat_map_insert_inner(empty, Word::int(1), Word::int(10))
+        .expect("ins");
+    let (map, miss) = heap
+        .flat_map_remove_inner(map, Word::int(99))
+        .expect("rm miss");
+    assert_eq!(miss, None);
+    let (map, hit) = heap
+        .flat_map_remove_inner(map, Word::int(1))
+        .expect("rm hit");
+    assert_eq!(hit, Some(Word::int(10)));
+    heap.release_live(map);
+    assert_eq!(heap.live_objects(), 0);
+}

@@ -149,9 +149,12 @@ impl RtHeap {
                     } else {
                         // SAFETY: Caller guarantees `raw` and all reachable non-sentinel nodes
                         // (`cur`) are valid, live `NichedPairNode` pointers owned by `self`.
-                        let l_res = unsafe { self.niched_pair_get(cur, 0) };
-                        let l = match l_res {
-                            Ok(v) => v,
+                        let pair_res = unsafe {
+                            self.niched_pair_get(cur, 0)
+                                .and_then(|l| self.niched_pair_get(cur, 1).map(|r| (l, r)))
+                        };
+                        let (l, r) = match pair_res {
+                            Ok(pair) => pair,
                             Err(err) => {
                                 for w in vals {
                                     self.release_live(w);
@@ -159,8 +162,6 @@ impl RtHeap {
                                 return Err(err);
                             }
                         };
-                        // SAFETY: `cur` was just validated live by `niched_pair_get(cur, 0)`.
-                        let r = unsafe { self.niched_pair_get(cur, 1)? };
                         stack.push(Step::Build);
                         stack.push(Step::Visit(r));
                         stack.push(Step::Visit(l));

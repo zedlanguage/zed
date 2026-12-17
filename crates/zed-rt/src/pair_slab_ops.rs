@@ -80,7 +80,7 @@ impl RtHeap {
         if let Some(ptr) = niched_ptr_of(old) {
             // SAFETY: `ptr` is a live `NichedPairNode` owned by `&mut self`.
             let rc = unsafe { ptr.as_ref().refcount.load(Ordering::Relaxed) };
-            if rc == 1 {
+            if rc == 1 && old != left && old != right {
                 // SAFETY: `rc == 1` and `&mut self` guarantee exclusive ownership.
                 let (old_l, old_r) = unsafe {
                     let n = ptr.as_ptr();
@@ -92,10 +92,13 @@ impl RtHeap {
                 self.stats.total_reuses = self.stats.total_reuses.saturating_add(1);
                 // SAFETY: Caller guarantees `old` and its children `(old_l, old_r)` are valid
                 // sentinels or live `NichedPairNode` pointers owned by `self`.
-                unsafe {
-                    self.dec_rc_niched_pair(old_l)?;
-                    self.dec_rc_niched_pair(old_r)?;
-                }
+                let (res_l, res_r) = unsafe {
+                    (
+                        self.dec_rc_niched_pair(old_l),
+                        self.dec_rc_niched_pair(old_r),
+                    )
+                };
+                res_l.and(res_r)?;
                 return Ok(old);
             }
         }
@@ -210,6 +213,7 @@ impl RtHeap {
                 return Ok(());
             }
             Err(e) => {
+                drain_niched_work(&mut work, &mut slab_head, &mut freed);
                 self.finish_niched_drop_batch(slab_head, freed);
                 return Err(e);
             }
@@ -234,6 +238,7 @@ impl RtHeap {
                     }
                 },
                 Err(e) => {
+                    drain_niched_work(&mut work, &mut slab_head, &mut freed);
                     self.finish_niched_drop_batch(slab_head, freed);
                     return Err(e);
                 }
@@ -275,6 +280,19 @@ impl RtHeap {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn drain_niched_work(
+    work: &mut Option<NonNull<NichedPairNode>>,
+    slab_head: &mut Option<NonNull<NichedPairNode>>,
+    freed: &mut u64,
+) {
+    while let Some(node) = pop_niched_free(work) {
+        push_niched_free(slab_head, node);
+        *freed += 1;
+    }
+}
+
 #[inline(always)]
 fn next_dead_pair(
     left: u64,
@@ -288,12 +306,18 @@ fn next_dead_pair(
     } else {
         None
     };
-    let r_dead = if let Some(rp) = niched_ptr_of(right)
-        && dec_niched_to_dead_fast(rp)?
-    {
-        Some(rp)
-    } else {
-        None
+    let r_dead = match niched_ptr_of(right) {
+        Some(rp) => match dec_niched_to_dead_fast(rp) {
+            Ok(true) => Some(rp),
+            Ok(false) => None,
+            Err(e) => {
+                if let Some(lp) = l_dead {
+                    push_niched_free(work, lp);
+                }
+                return Err(e);
+            }
+        },
+        None => None,
     };
     match (l_dead, r_dead) {
         (Some(lp), Some(rp)) => {

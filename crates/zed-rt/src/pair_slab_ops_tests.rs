@@ -394,3 +394,39 @@ fn o21_tuple2_slab_local_and_atomic_recycle_drain_and_drop() {
     }
     assert_eq!(heap.live_objects(), 0);
 }
+
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "whitebox test mutates niched pair refcount and calls unsafe niched helpers"
+)]
+fn niched_drop_error_drains_dead_work_and_reuse_guards_self_alias() {
+    let mut heap = RtHeap::new();
+    let left_leaf = heap.alloc_niched_pair(0, 0).expect("left");
+    let bad_right = heap.alloc_niched_pair(0, 0).expect("right");
+    let root = heap.alloc_niched_pair(left_leaf, bad_right).expect("root");
+
+    // Corrupt `bad_right`'s refcount to 0 so `next_dead_pair` errors AFTER `left_leaf` dies,
+    // exercising `push_niched_free(work, lp)` and `drain_niched_work`.
+    let bad_ptr = niched_ptr_of(bad_right).expect("ptr");
+    // SAFETY: `bad_ptr` is a live `NichedPairNode` owned by `heap`; only `refcount` is mutated.
+    unsafe {
+        bad_ptr.as_ref().refcount.store(0, Ordering::Relaxed);
+        assert!(heap.dec_rc_niched_pair(root).is_err());
+        // Restore `bad_right` refcount to 1 and free it so `live_objects()` drops cleanly to 0.
+        bad_ptr.as_ref().refcount.store(1, Ordering::Relaxed);
+        assert_eq!(heap.dec_rc_niched_pair(bad_right), Ok(()));
+    }
+    assert_eq!(heap.live_objects(), 0);
+
+    // Self-alias `reuse_niched_pair(node, node, 0)` must take the non-in-place branch cleanly.
+    let node = heap.alloc_niched_pair(0, 0).expect("node");
+    // SAFETY: `node` is a live `NichedPairNode` owned by `heap`.
+    unsafe {
+        assert_eq!(heap.inc_rc_niched_pair(node), Ok(()));
+        let wrapped = heap.reuse_niched_pair(node, node, 0).expect("wrap");
+        assert_ne!(wrapped, node);
+        assert_eq!(heap.dec_rc_niched_pair(wrapped), Ok(()));
+    }
+    assert_eq!(heap.live_objects(), 0);
+}

@@ -12,11 +12,7 @@ enum PrintTask<'a> {
         rule_idx: u32,
         val: &'a RtGrammarVal,
     },
-    Expr {
-        expr_idx: u32,
-        val: &'a RtGrammarVal,
-        phrase: bool,
-    },
+    Expr(u32, &'a RtGrammarVal, bool),
     Lit(&'a str, bool),
 }
 
@@ -28,9 +24,15 @@ pub(super) fn serialize_text_impl(
     if (rule_idx as usize) >= prog.rules.len() {
         return RtGrammarOutcome::Invalid;
     }
+    let max_steps = prog.exprs.len().max(1).saturating_mul(1024);
+    let mut steps = 0usize;
     let mut out = String::new();
     let mut stack = vec![PrintTask::Rule { rule_idx, val }];
     while let Some(task) = stack.pop() {
+        steps += 1;
+        if steps > max_steps {
+            return RtGrammarOutcome::Invalid;
+        }
         match task {
             PrintTask::Lit(s, phrase) => push_text_token(&mut out, s, phrase),
             PrintTask::Rule { rule_idx: ri, val } => {
@@ -38,11 +40,7 @@ pub(super) fn serialize_text_impl(
                     return RtGrammarOutcome::Invalid;
                 }
             }
-            PrintTask::Expr {
-                expr_idx,
-                val,
-                phrase,
-            } => {
+            PrintTask::Expr(expr_idx, val, phrase) => {
                 if !push_expr_print(prog, expr_idx, val, phrase, &mut out, &mut stack) {
                     return RtGrammarOutcome::Invalid;
                 }
@@ -106,11 +104,7 @@ fn push_rule_print<'a>(
             _ => false,
         },
         RtRuleKind::StructPhrase => {
-            stack.push(PrintTask::Expr {
-                expr_idx: rule.root_expr,
-                val,
-                phrase: true,
-            });
+            stack.push(PrintTask::Expr(rule.root_expr, val, true));
             true
         }
         RtRuleKind::StructBinary => false,
@@ -137,11 +131,7 @@ fn push_expr_print<'a>(
         RtGExpr::Seq { start, len } => {
             let slice = &prog.children[*start as usize..*start as usize + usize::from(*len)];
             for &child in slice.iter().rev() {
-                stack.push(PrintTask::Expr {
-                    expr_idx: child,
-                    val,
-                    phrase,
-                });
+                stack.push(PrintTask::Expr(child, val, phrase));
             }
             true
         }
@@ -150,11 +140,7 @@ fn push_expr_print<'a>(
             let Some(alt) = pick_choice_alt(prog, slice, val, phrase) else {
                 return false;
             };
-            stack.push(PrintTask::Expr {
-                expr_idx: alt,
-                val,
-                phrase,
-            });
+            stack.push(PrintTask::Expr(alt, val, phrase));
             true
         }
         RtGExpr::Item {
@@ -191,11 +177,7 @@ fn push_item_print<'a>(
     let (capture_sym, primary, repeat, sep) = spec;
     let Some(sym) = capture_sym else {
         if matches!(repeat, RtRepeatKind::Once) {
-            stack.push(PrintTask::Expr {
-                expr_idx: primary,
-                val,
-                phrase,
-            });
+            stack.push(PrintTask::Expr(primary, val, phrase));
         }
         return true;
     };
@@ -207,20 +189,12 @@ fn push_item_print<'a>(
     };
     match repeat {
         RtRepeatKind::Once => {
-            stack.push(PrintTask::Expr {
-                expr_idx: primary,
-                val: fval,
-                phrase,
-            });
+            stack.push(PrintTask::Expr(primary, fval, phrase));
             true
         }
         RtRepeatKind::Optional => {
             if !matches!(fval, RtGrammarVal::NoneAtom) {
-                stack.push(PrintTask::Expr {
-                    expr_idx: primary,
-                    val: fval,
-                    phrase,
-                });
+                stack.push(PrintTask::Expr(primary, fval, phrase));
             }
             true
         }
@@ -232,22 +206,14 @@ fn push_item_print<'a>(
                 return false;
             }
             for (idx, item) in items.iter().enumerate().rev() {
-                stack.push(PrintTask::Expr {
-                    expr_idx: primary,
-                    val: item,
-                    phrase,
-                });
+                stack.push(PrintTask::Expr(primary, item, phrase));
                 if idx > 0
                     && let Some(sep_idx) = sep
                 {
                     if let RtGExpr::Literal(s) = &prog.exprs[sep_idx as usize] {
                         stack.push(PrintTask::Lit(s.as_str(), false));
                     } else {
-                        stack.push(PrintTask::Expr {
-                            expr_idx: sep_idx,
-                            val: item,
-                            phrase: false,
-                        });
+                        stack.push(PrintTask::Expr(sep_idx, item, false));
                     }
                 }
             }
@@ -294,9 +260,23 @@ fn resolve_union_record_rule(
     None
 }
 
+fn mark_seen(seen: &mut [bool], eid: u32) -> bool {
+    let slot = &mut seen[eid as usize];
+    if *slot {
+        false
+    } else {
+        *slot = true;
+        true
+    }
+}
+
 fn collect_union_refs(prog: &RtGrammarProgram, root: u32, out: &mut Vec<u32>) {
+    let mut seen = vec![false; prog.exprs.len()];
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
+        if !mark_seen(&mut seen, eid) {
+            continue;
+        }
         match prog.exprs[eid as usize] {
             RtGExpr::RuleRef(ri) => out.push(ri),
             RtGExpr::Choice { start, len } | RtGExpr::Seq { start, len } => {
@@ -336,8 +316,12 @@ fn alt_matches_record(
     fields: &[(u32, RtGrammarVal)],
     alt_syms: &mut Vec<u32>,
 ) -> bool {
+    let mut seen = vec![false; prog.exprs.len()];
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
+        if !mark_seen(&mut seen, eid) {
+            continue;
+        }
         match prog.exprs[eid as usize] {
             RtGExpr::Choice { start, len } => {
                 let slice = &prog.children[start as usize..start as usize + usize::from(len)];
@@ -376,8 +360,12 @@ fn alt_matches_record(
 }
 
 fn alt_matches_str(prog: &RtGrammarProgram, root: u32, s: &str, phrase: bool) -> bool {
+    let mut seen = vec![false; prog.exprs.len()];
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
+        if !mark_seen(&mut seen, eid) {
+            continue;
+        }
         match &prog.exprs[eid as usize] {
             RtGExpr::Literal(lit) => {
                 if s == lit {
@@ -429,9 +417,13 @@ fn alt_matches_str(prog: &RtGrammarProgram, root: u32, s: &str, phrase: bool) ->
 }
 
 fn seq_matches_literal_str(prog: &RtGrammarProgram, slice: &[u32], s: &str, phrase: bool) -> bool {
+    let mut seen = vec![false; prog.exprs.len()];
     let mut buf = String::new();
     let mut stack: Vec<u32> = slice.iter().rev().copied().collect();
     while let Some(eid) = stack.pop() {
+        if !mark_seen(&mut seen, eid) {
+            return false;
+        }
         match &prog.exprs[eid as usize] {
             RtGExpr::Literal(lit) => push_text_token(&mut buf, lit, phrase),
             RtGExpr::Seq { start, len } => {
@@ -461,8 +453,12 @@ const fn char_matches_class(ch: char, cc: RtCharClass) -> bool {
 }
 
 fn collect_expr_captures(prog: &RtGrammarProgram, root: u32, out: &mut Vec<u32>) {
+    let mut seen = vec![false; prog.exprs.len()];
     let mut stack = vec![root];
     while let Some(eid) = stack.pop() {
+        if !mark_seen(&mut seen, eid) {
+            continue;
+        }
         match prog.exprs[eid as usize] {
             RtGExpr::Seq { start, len } | RtGExpr::Choice { start, len } => {
                 let slice = &prog.children[start as usize..start as usize + usize::from(len)];

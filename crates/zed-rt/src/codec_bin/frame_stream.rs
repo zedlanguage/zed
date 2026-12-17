@@ -348,7 +348,7 @@ impl DelimitedDecoder {
                     return Err(BinCodecError::FrameTooLarge {
                         at: self.frame_start,
                         layer: "delimited",
-                        len: (self.max_frame_len + 1) as u64,
+                        len: (self.max_frame_len as u64).saturating_add(1),
                         max: self.max_frame_len as u64,
                     });
                 }

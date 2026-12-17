@@ -120,7 +120,8 @@ pub mod builtin_atom {
     pub const RATE_LIMITED: u32 = 38;
     /// Hardware PMU counter unavailable, denied by capability, or invalid handle (`#pmuUnavailable`).
     pub const PMU_UNAVAILABLE: u32 = 39;
-    /// Hardware PMU counter was kernel-multiplexed (`time_running == 0 || time_running != time_enabled`, `#pmuMultiplexed`).
+    /// Hardware PMU counter was kernel-multiplexed
+    /// (`time_running == 0 || time_running != time_enabled`, `#pmuMultiplexed`).
     pub const PMU_MULTIPLEXED: u32 = 40;
 }
 
@@ -208,8 +209,9 @@ impl Word {
     /// inline `SmallString`/`SmallBytes` payloads.
     ///
     /// # Safety
-    /// If `tag == tag::HEAP_PTR`, `payload` must be an exposed pointer address to a live
-    /// [`crate::RcHeader`] owned by the calling [`crate::RtHeap`].
+    /// - If `tag == tag::HEAP_PTR`, `payload` must be an exposed pointer address to a live
+    ///   [`crate::RcHeader`] owned by the calling [`crate::RtHeap`].
+    /// - If `(tag & 0xFF) == tag::SMALL_STR`, the inline `len` bytes must be valid UTF-8.
     #[expect(
         unsafe_code,
         reason = "unsafe-contract FFI Word constructor from raw register halves"
@@ -406,7 +408,8 @@ impl Word {
         }
     }
 
-    /// Checked inline `i64` Euclidean division (`div`), returning `#divByZero`/`#intOverflow`/`#typeMismatch`.
+    /// Checked inline `i64` Euclidean division (`div`), returning
+    /// `#divByZero`/`#intOverflow`/`#typeMismatch`.
     #[must_use]
     pub const fn div_i64(self, rhs: Self) -> Self {
         match (self.as_int(), rhs.as_int()) {

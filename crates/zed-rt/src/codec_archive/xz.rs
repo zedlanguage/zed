@@ -177,7 +177,7 @@ fn parse_block_header(
         });
     }
     let filter_id = decode_vli(hdr, &mut hpos)?;
-    let prop_len = decode_vli(hdr, &mut hpos)? as usize;
+    let prop_len = decode_vli(hdr, &mut hpos)?;
     if filter_id != FILTER_LZMA2 || prop_len != 1 || hpos + 1 > hdr_size - 4 {
         return Err(ArchiveError::UnsupportedMethod {
             layer: LAYER,

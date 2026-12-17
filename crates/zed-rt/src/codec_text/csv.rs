@@ -256,7 +256,8 @@ enum CsvState {
     AfterQuote { open_pos: TextPosition },
 }
 
-/// Chunk-invariant, bounded-memory RFC-4180 streaming CSV decoder with exact `(byte_offset, line, col)` errors.
+/// Chunk-invariant, bounded-memory RFC-4180 streaming CSV decoder with exact
+/// `(byte_offset, line, col)` errors.
 #[derive(Clone, Debug)]
 pub struct CsvStreamDecoder {
     cfg: CsvConfig,

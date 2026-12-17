@@ -54,6 +54,9 @@ impl RtHeap {
             depth += 1;
             cur = self.read_chunk_node(ptr).right;
         }
+        if depth == 0 {
+            return Ok(None);
+        }
         let last_ptr = spine[depth - 1];
         let last = self.read_chunk_node(last_ptr);
         let Some(updated_root) = self.chunk_radix_push_in_place(last.chunk, val)? else {
@@ -61,13 +64,22 @@ impl RtHeap {
         };
         for &anc_ptr in &spine[..depth - 1] {
             let words = self.words_slice_mut_raw(anc_ptr, CHUNK_TUPLE_LEN);
-            let next_elems = words[CHUNK_SLOT_ELEMS].as_int().unwrap_or(0) + 1;
+            let next_elems = words[CHUNK_SLOT_ELEMS]
+                .as_int()
+                .unwrap_or(0)
+                .saturating_add(1);
             words[CHUNK_SLOT_ELEMS] = Word::int(next_elems);
         }
         {
             let words = self.words_slice_mut_raw(last_ptr, CHUNK_TUPLE_LEN);
-            let next_elems = words[CHUNK_SLOT_ELEMS].as_int().unwrap_or(0) + 1;
-            let next_len = words[CHUNK_SLOT_LEN].as_int().unwrap_or(0) + 1;
+            let next_elems = words[CHUNK_SLOT_ELEMS]
+                .as_int()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let next_len = words[CHUNK_SLOT_LEN]
+                .as_int()
+                .unwrap_or(0)
+                .saturating_add(1);
             words[CHUNK_SLOT_ELEMS] = Word::int(next_elems);
             words[CHUNK_SLOT_LEN] = Word::int(next_len);
             if let Some((new_root, new_shift)) = updated_root {
@@ -128,6 +140,9 @@ impl RtHeap {
                 cur = self.pvec_node_words(ptr)[slot];
                 level -= PVEC_BITS;
             } else {
+                if nlen >= ncap || slot != nlen {
+                    return Ok(None);
+                }
                 let branch = self.alloc_radix_tail_chain(level - PVEC_BITS, val)?;
                 Self::write_word_at(ptr, nlen, branch);
                 self.set_header_len(ptr, (nlen + 1) as u32);
@@ -251,5 +266,31 @@ impl RtHeap {
             leaves.push(tail);
         }
         Ok(PVecView::Leaves(len, leaves))
+    }
+}
+
+#[cfg(test)]
+mod inplace_guard_tests {
+    use crate::pvec::{PVEC_MODE_CHUNK_TREE, PVecRootBody};
+    use crate::{RtHeap, Word};
+
+    #[test]
+    fn chunk_push_in_place_returns_none_on_empty_chunk_tree_root() {
+        let mut heap = RtHeap::new();
+        let body = PVecRootBody {
+            len: 0,
+            shift: PVEC_MODE_CHUNK_TREE,
+            pad: 0,
+            root: Word::unit(),
+            tail: Word::unit(),
+        };
+        let empty = heap.alloc_pvec_root_raw(body).expect("root");
+        let ptr = RtHeap::ptr_of(empty).expect("ptr");
+        let res = heap
+            .chunk_push_in_place(empty, ptr, body, Word::int(7))
+            .expect("guard");
+        assert!(res.is_none());
+        heap.release_live(empty);
+        assert_eq!(heap.live_objects(), 0);
     }
 }

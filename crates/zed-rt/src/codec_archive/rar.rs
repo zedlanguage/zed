@@ -157,15 +157,15 @@ pub(super) fn parse_rar5_file_entry(
     }
     let method = ((read_vint(hdr, &mut hpos)? >> 7) & 7) as u32;
     let _host_os = read_vint(hdr, &mut hpos)?;
-    let name_len = read_vint(hdr, &mut hpos)? as usize;
-    let name_end = hpos.saturating_add(name_len);
+    let name_len_u64 = read_vint(hdr, &mut hpos)?;
     let extra_start = hdr.len() - extra_size;
-    if name_end > extra_start {
+    if name_len_u64 > extra_start.saturating_sub(hpos) as u64 {
         return Err(rar_corrupt(
             hpos,
             "RAR5 file header name/extra out of bounds",
         ));
     }
+    let name_end = hpos + (name_len_u64 as usize);
     let name_bytes = &hdr[hpos..name_end];
     if extra_size > 0 && rar5_extra_has_encryption(&hdr[extra_start..])? {
         return Err(ArchiveError::EncryptedArchive { layer: LAYER });
@@ -206,14 +206,15 @@ fn decode_rar5(data: &[u8], limits: &ArchiveLimits) -> Result<Vec<ArchiveEntry>,
         let expected_hcrc = read_u32_le(data, pos, LAYER)?;
         let crc_start = pos + 4;
         let mut hpos = crc_start;
-        let hdr_size = read_vint(data, &mut hpos)? as usize;
-        let hdr_end = hpos.saturating_add(hdr_size);
-        let hdr_slice = data
-            .get(crc_start..hdr_end)
-            .ok_or(ArchiveError::Truncated {
+        let hdr_size_u64 = read_vint(data, &mut hpos)?;
+        if hdr_size_u64 > (data.len() - hpos) as u64 {
+            return Err(ArchiveError::Truncated {
                 layer: LAYER,
                 at: crc_start as u64,
-            })?;
+            });
+        }
+        let hdr_end = hpos + (hdr_size_u64 as usize);
+        let hdr_slice = &data[crc_start..hdr_end];
         let actual_hcrc = crc32_ieee(hdr_slice);
         if actual_hcrc != expected_hcrc {
             return Err(ArchiveError::CorruptChecksum {
@@ -225,24 +226,28 @@ fn decode_rar5(data: &[u8], limits: &ArchiveLimits) -> Result<Vec<ArchiveEntry>,
         let hdr = &data[..hdr_end];
         let htype = read_vint(hdr, &mut hpos)?;
         let hflags = read_vint(hdr, &mut hpos)?;
-        let extra_size = if (hflags & 1) != 0 {
-            read_vint(hdr, &mut hpos)? as usize
+        let extra_u64 = if (hflags & 1) != 0 {
+            read_vint(hdr, &mut hpos)?
         } else {
             0
         };
-        let data_size = if (hflags & 2) != 0 {
-            read_vint(hdr, &mut hpos)? as usize
+        let data_u64 = if (hflags & 2) != 0 {
+            read_vint(hdr, &mut hpos)?
         } else {
             0
         };
-        if extra_size > hdr.len().saturating_sub(hpos) {
+        if extra_u64 > hdr.len().saturating_sub(hpos) as u64 {
             return Err(rar_corrupt(hpos, "RAR5 extra area exceeds header"));
         }
-        let data_end = hdr_end.saturating_add(data_size);
-        let payload = data.get(hdr_end..data_end).ok_or(ArchiveError::Truncated {
-            layer: LAYER,
-            at: hdr_end as u64,
-        })?;
+        if data_u64 > (data.len() - hdr_end) as u64 {
+            return Err(ArchiveError::Truncated {
+                layer: LAYER,
+                at: hdr_end as u64,
+            });
+        }
+        let extra_size = extra_u64 as usize;
+        let data_end = hdr_end + (data_u64 as usize);
+        let payload = &data[hdr_end..data_end];
         pos = data_end;
         match htype {
             4 => return Err(ArchiveError::EncryptedArchive { layer: LAYER }),
@@ -440,11 +445,7 @@ pub fn rar_decode(data: &[u8], limits: &ArchiveLimits) -> Result<Vec<ArchiveEntr
     } else if data.starts_with(&RAR4_MAGIC) {
         decode_rar4(data, limits)
     } else {
-        Err(ArchiveError::CorruptData {
-            layer: LAYER,
-            at: 0,
-            why: "invalid RAR4/RAR5 magic",
-        })
+        Err(rar_corrupt(0, "invalid RAR4/RAR5 magic"))
     }
 }
 

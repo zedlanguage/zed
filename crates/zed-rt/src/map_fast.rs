@@ -334,7 +334,13 @@ impl RtHeap {
         };
         if !self.is_unique_ptr(ptr) {
             let pmap = self.flat_map_to_pmap_inner(old)?;
-            let res = self.pmap_remove_inner(pmap, key)?;
+            let res = match self.pmap_remove_inner(pmap, key) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.release_live(pmap);
+                    return Err(err);
+                }
+            };
             self.release_live(old);
             return Ok(res);
         }

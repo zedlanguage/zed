@@ -406,7 +406,8 @@ pub(crate) fn release_opt<K, V, M: AugMonoid<K, V>>(
             unsafe_code,
             reason = "taking owned payload of rc == 0 PamNode before dealloc"
         )]
-        // SAFETY: `rc` just reached 0 so no other reference exists; `ptr::read` moves payload before `dealloc`.
+        // SAFETY: `rc` just reached 0 so no other reference exists; `ptr::read` moves payload
+        // before `dealloc`.
         let (owner, left, right) = unsafe {
             let owned = ptr.as_ptr().read();
             dealloc(ptr.as_ptr().cast::<u8>(), layout);

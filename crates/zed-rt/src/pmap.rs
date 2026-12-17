@@ -175,7 +175,8 @@ impl RtHeap {
         Ok(self.pmap_node_meta(root).0)
     }
 
-    /// Looks up `key` in `map` (`O(1)` on `FlatMap`, `O(log N)` on `PMap`) under canonical [`Self::cmp_words`].
+    /// Looks up `key` in `map` (`O(1)` on `FlatMap`, `O(log N)` on `PMap`) under
+    /// canonical [`Self::cmp_words`].
     pub(crate) fn pmap_get_inner(&self, map: Word, key: Word) -> Result<Option<Word>, RtError> {
         if self.is_flat_map_word(map) {
             return self.flat_map_get_inner(map, key);

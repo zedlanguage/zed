@@ -76,7 +76,7 @@ impl RtHeap {
                 Ok(())
             }
             ObjTag::PamSeq => {
-                let mut stack = [Word::int(0); 64];
+                let mut stack = [Word::int(0); crate::pam_types::MAX_WB_DEPTH];
                 let mut sp = 0usize;
                 let mut cur = self.pam_seq_root_inner(arr_word)?;
                 while let Some((_, left, _, _)) = self.pam_seq_step_inner(cur) {

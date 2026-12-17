@@ -224,7 +224,7 @@ pub(super) fn copy_match(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "RAR5 block symbol decoder tracks bitstream, tables, block end, target size, LRU distance cache, last match length, output buffer, and limits"
+    reason = "RAR5 block decoder tracks bitstream, tables, end, size, LRU cache, last len, out, limits"
 )]
 fn decode_block_symbols(
     br: &mut RarBits<'_>,
@@ -264,13 +264,20 @@ fn decode_block_symbols(
                 dslot + 1
             } else {
                 let dbits = ((dslot / 2) - 1) as u32;
-                let base = (2 | (dslot & 1)) << dbits;
+                let base = ((2 | (dslot & 1)) as u64) << dbits;
                 let extra = if dbits >= 4 {
-                    ((br.read_bits(dbits - 4)? as usize) << 4) | usize::from(tables.ldc.decode(br)?)
+                    (u64::from(br.read_bits(dbits - 4)?) << 4) | u64::from(tables.ldc.decode(br)?)
                 } else {
-                    br.read_bits(dbits)? as usize
+                    u64::from(br.read_bits(dbits)?)
                 };
-                base + extra + 1
+                let d64 = base.saturating_add(extra).saturating_add(1);
+                if d64 > out.len() as u64 {
+                    return Err(rar5_corrupt(
+                        br.bit_pos / 8,
+                        "RAR5 match distance out of range",
+                    ));
+                }
+                d64 as usize
             };
             let len = rar5_len_bonus(base_len, dist);
             *last_len = len;
