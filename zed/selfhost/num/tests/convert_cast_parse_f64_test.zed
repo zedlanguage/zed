@@ -1,0 +1,79 @@
+//! Regression tests for `num.convert_cast::parse_f64_str` covering negative zero, fractional digits,
+//! exponents, overflow, and invalid inputs.
+
+import num.convert_cast.{parse_f64_str};
+
+import num.float.{f64_to_bits};
+
+/// Canonical IEEE-754 bit patterns for regression assertions.
+local F64_BITS = {
+  #posZero -> 0x0000_0000_0000_0000,
+  #negZero -> 0x8000_0000_0000_0000,
+  #half -> 0x3FE0_0000_0000_0000,
+  #five -> 0x4014_0000_0000_0000,
+  #pi -> 0x4009_21FB_5444_2D18,
+  #negFrac -> 0xC05E_DD2F_1A9F_BE77,
+  #one -> 0x3FF0_0000_0000_0000,
+  #twoThousandFiveHundred -> 0x40A3_8800_0000_0000,
+  #negSmall -> 0xBF89_9999_9999_999A,
+  #minSubnormal -> 0x0000_0000_0000_0001,
+};
+
+/// Returns `true` iff `parse_f64_str(raw)` produces a finite `f64` with exact IEEE-754 bits [want].
+local expect_bits(raw: Utf8String, want: int) -> bool = match parse_f64_str(raw) {
+  #none -> false,
+  x -> f64_to_bits(x) == want,
+};
+
+/// Returns `true` iff `parse_f64_str(raw)` rejects [raw] with `#none`.
+local expect_none(raw: Utf8String) -> bool = match parse_f64_str(raw) { #none -> true, _ -> false };
+
+/// Verifies signed zero handling (including `-0`, `-0.0`, `-0.0e10`, and negative underflow).
+test_parse_f64_negative_zero() -> bool = expect_bits("0", F64_BITS[#posZero])
+  && expect_bits("+0.0", F64_BITS[#posZero])
+  && expect_bits("-0", F64_BITS[#negZero])
+  && expect_bits("-0.0", F64_BITS[#negZero])
+  && expect_bits("-0.0e10", F64_BITS[#negZero])
+  && expect_bits("-1e-400", F64_BITS[#negZero]);
+
+/// Verifies fractional digit parsing across leading dot, trailing dot, and full precision.
+test_parse_f64_fractional_digits() -> bool = expect_bits("0.5", F64_BITS[#half])
+  && expect_bits(".5", F64_BITS[#half])
+  && expect_bits("5.", F64_BITS[#five])
+  && expect_bits("3.141592653589793", F64_BITS[#pi])
+  && expect_bits("-123.456", F64_BITS[#negFrac]);
+
+/// Verifies scientific-notation exponents including signed exponents and min subnormal.
+test_parse_f64_exponents() -> bool = expect_bits("1e0", F64_BITS[#one])
+  && expect_bits("2.5e+3", F64_BITS[#twoThousandFiveHundred])
+  && expect_bits("-1.25E-2", F64_BITS[#negSmall])
+  && expect_bits("5e-324", F64_BITS[#minSubnormal])
+  && expect_bits("1e-324", F64_BITS[#posZero]);
+
+/// Verifies overflow and non-finite literals are rejected fail-closed with `#none`.
+test_parse_f64_overflow_and_non_finite() -> bool = expect_none("1e309")
+  && expect_none("-1e309")
+  && expect_none("1.8e308")
+  && expect_none("inf")
+  && expect_none("-inf")
+  && expect_none("NaN")
+  && expect_none("nan");
+
+/// Verifies malformed strings are rejected fail-closed with `#none`.
+test_parse_f64_invalid_strings() -> bool = expect_none("")
+  && expect_none(".")
+  && expect_none("-")
+  && expect_none("+")
+  && expect_none("1e")
+  && expect_none("1e+")
+  && expect_none("abc")
+  && expect_none("1.2.3")
+  && expect_none(" 1.0")
+  && expect_none("1.0 ");
+
+/// Entrypoint returning `"ok"` iff all `parse_f64_str` edge-case checks pass.
+main() -> Utf8String = if test_parse_f64_negative_zero()
+  && test_parse_f64_fractional_digits()
+  && test_parse_f64_exponents()
+  && test_parse_f64_overflow_and_non_finite()
+  && test_parse_f64_invalid_strings() { "ok" } else { "fail" };

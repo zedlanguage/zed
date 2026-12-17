@@ -439,7 +439,7 @@ parse_f64_str(raw: Utf8String) -> f64 | #none {
       i' = i + 1;
     };
     p2 = if p1.i < n && (bs.get(p1.i) else #outOfBounds -> 0) == ASCII_DOT {
-      loop {
+      frac = loop {
         initial .i = p1.i + 1;
         initial .st = p1.st;
         initial .saw = p1.saw;
@@ -450,7 +450,8 @@ parse_f64_str(raw: Utf8String) -> f64 | #none {
         st' = push_dec_digit(st, b, true);
         saw' = true;
         i' = i + 1;
-      }
+      };
+      frac
     } else { p1 };
     if !p2.saw { #none } else {
       match parse_opt_dec_exp(bs, p2.i) {
