@@ -21,7 +21,7 @@ import crypto.{valid_octets, sha256_bytes, ct_eq_bytes};
 
 import crypto.x25519.{x25519, x25519_public_key};
 
-/// Auto-total map of RFC 8446 handshake wire constants, message types, and bounds.
+/// Auto-total map of RFC 8446 handshake wire constants, message types, phases, and bounds.
 local HS_C = {
   #recHandshake -> 22,
   #verMajor -> 3,
@@ -32,13 +32,24 @@ local HS_C = {
   #msgCert -> 11,
   #msgCertVerify -> 15,
   #msgFinished -> 20,
+  #phaseNegotiated -> 3,
+  #phaseServerFlight -> 4,
+  #phaseAppTraffic -> 5,
   #byteMask -> 255,
   #u8Mul -> 256,
   #u16Mul -> 65536,
   #shiftByte -> 8,
   #shiftU16 -> 16,
   #shareLen -> 32,
+  #hsHdrLen -> 4,
   #hdrLen -> 5,
+  #encExtLen -> 6,
+  #cvHdrLen -> 8,
+  #minPlainRecord -> 9,
+  #certDerOff -> 11,
+  #certOverhead -> 13,
+  #minCertMsgLen -> 14,
+  #finishedMsgLen -> 36,
   #maxRecord -> 16389,
   #maxDer -> 15000,
   #minSig -> 256,
@@ -50,6 +61,12 @@ local OID_RSA_ENCRYPTION = [42, 134, 72, 134, 247, 13, 1, 1, 1];
 
 /// Empty RFC 8446 EncryptedExtensions handshake message framing (`[8, 0, 0, 2, 0, 0]`).
 local EMPTY_ENC_EXT = [8, 0, 0, 2, 0, 0];
+
+/// RFC 8446 SignatureScheme wire bytes for `rsa_pss_rsae_sha256` (`0x0804`).
+local SIG_ALG_RSA_PSS_SHA256 = [8, 4];
+
+/// RFC 8446 Finished handshake header for a 32-byte SHA-256 verify_data (`[20, 0, 0, 32]`).
+local FINISHED_HDR = [20, 0, 0, 32];
 
 /// Per-direction traffic material. Read and write sequences advance independently.
 struct TlsTraffic { state: TlsSession, write_key: [int], write_iv: [int], read_key: [int], read_iv: [int] }
@@ -75,9 +92,10 @@ local hs_u24(n: int) -> [int] = [
 /// Returns the end offset of the next complete message, or an invalid marker.
 local hs_end(b: [int], p: int, kind: int) -> int {
   n = hs_len(b, p + 1);
-  if p < 0 || p + 4 > b.len() || (b[p] else #outOfBounds -> -1) != kind || n < 0 || n > b.len() - p - 4 {
+  hdr = HS_C[#hsHdrLen];
+  if p < 0 || p + hdr > b.len() || (b[p] else #outOfBounds -> -1) != kind || n < 0 || n > b.len() - p - hdr {
     -1
-  } else { p + 4 + n }
+  } else { p + hdr + n }
 }
 
 /// Constructs a plaintext handshake record containing one hello.
@@ -98,16 +116,18 @@ tls_hello_record(server: bool, random: [int], sid: [int], private_key: [int]) ->
 
 /// Extracts a single plaintext hello from its TLS record.
 local hs_plain(b: [int]) -> [int] {
-  if b.len() < 9
+  hdr = HS_C[#hdrLen];
+  if b.len() < HS_C[#minPlainRecord]
     || b.len() > HS_C[#maxRecord]
     || !valid_octets(b)
     || (b[0] else #outOfBounds -> -1) != HS_C[#recHandshake]
-    || (b[1] else #outOfBounds -> -1) != 3
-    || (b[2] else #outOfBounds -> -1) != 3
-      && ((b[5] else #outOfBounds -> -1) != 1 || (b[2] else #outOfBounds -> -1) != 1)
-    || (b[3] else #outOfBounds -> -1) * HS_C[#u8Mul] + (b[4] else #outOfBounds -> -1) != b.len() - 5 {
+    || (b[1] else #outOfBounds -> -1) != HS_C[#verMajor]
+    || (b[2] else #outOfBounds -> -1) != HS_C[#verMinor12]
+      && ((b[hdr] else #outOfBounds -> -1) != HS_C[#msgClientHello]
+        || (b[2] else #outOfBounds -> -1) != HS_C[#verMinor10])
+    || (b[3] else #outOfBounds -> -1) * HS_C[#u8Mul] + (b[4] else #outOfBounds -> -1) != b.len() - hdr {
     []
-  } else { b.slice(5, 5 + b.len() - 5) }
+  } else { b.slice(hdr, hdr + b.len() - hdr) }
 }
 
 /// Independently validates both hellos, verifies the local public share and derives handshake keys.
@@ -140,9 +160,9 @@ tls_server_certificate_messages(der: [int]) -> [int] {
 
 /// Returns the CertificateVerify input to sign for this negotiated server transcript.
 tls_server_signing_input(hs: TlsSession, der: [int]) -> [int] | #tlsHandshakeFailure {
-  if hs.phase != 3 || der.len() == 0 || der.len() > HS_C[#maxDer] { #tlsHandshakeFailure } else {
-    tls_server_signature_input(hs.transcript.concat(tls_server_certificate_messages(der)))
-  }
+  if hs.phase != HS_C[#phaseNegotiated] || der.len() == 0 || der.len() > HS_C[#maxDer] {
+    #tlsHandshakeFailure
+  } else { tls_server_signature_input(hs.transcript.concat(tls_server_certificate_messages(der))) }
 }
 
 /// Encodes a detached RSA-PSS CertificateVerify signature and the server Finished.
@@ -150,7 +170,7 @@ tls_server_flight(cap: TlsNetCap, hs: TlsSession, der: [int], signature: [int]) 
   | #tlsHandshakeFailure {
   if !cap.can_send
     || !cap.peer_bound
-    || hs.phase != 3
+    || hs.phase != HS_C[#phaseNegotiated]
     || der.len() == 0
     || der.len() > HS_C[#maxDer]
     || signature.len() < HS_C[#minSig]
@@ -160,9 +180,9 @@ tls_server_flight(cap: TlsNetCap, hs: TlsSession, der: [int], signature: [int]) 
     prefix = tls_server_certificate_messages(der);
     cv = hello_message(
       HS_C[#msgCertVerify],
-      [8, 4, shr(signature.len(), HS_C[#shiftByte]), bitAnd(signature.len(), HS_C[#byteMask])].concat(
-        signature,
-      ),
+      SIG_ALG_RSA_PSS_SHA256
+        .concat([shr(signature.len(), HS_C[#shiftByte]), bitAnd(signature.len(), HS_C[#byteMask])])
+        .concat(signature),
     );
     messages = prefix.concat(cv);
     tr = hs.transcript.concat(messages);
@@ -177,7 +197,10 @@ tls_server_flight(cap: TlsNetCap, hs: TlsSession, der: [int], signature: [int]) 
     )
       else (#capabilityDenied | #tlsRecordOverflow | #tlsSeqOverflow) -> ({ session: hs, record: [] });
     if sealed.record.len() == 0 { #tlsHandshakeFailure } else {
-      { pending: sealed.session with { phase = 4, transcript = tr.concat(fin) }, record: sealed.record }
+      {
+        pending: sealed.session with { phase = HS_C[#phaseServerFlight], transcript = tr.concat(fin) },
+        record: sealed.record,
+      }
     }
   }
 }
@@ -187,7 +210,7 @@ local hs_traffic(hs: TlsSession, server: bool) -> TlsTraffic {
   w = tls_application_secret(hs.hs_secret, hs.transcript, server);
   r = tls_application_secret(hs.hs_secret, hs.transcript, !server);
   {
-    state: TlsSession() with { phase = 5 },
+    state: TlsSession() with { phase = HS_C[#phaseAppTraffic] },
     write_key: tls_write_key(w),
     write_iv: tls_write_iv(w),
     read_key: tls_write_key(r),
@@ -212,40 +235,50 @@ local hs_open(cap: TlsNetCap, hs: TlsSession, secret: [int], record: [int]) -> [
 
 /// Extracts the single leaf in the pinned-certificate profile.
 local hs_certificate(b: [int], start: int, end: int) -> [int] {
-  n = hs_len(b, start + 8);
-  if end < start + 14
-    || (b[start + 4] else #outOfBounds -> -1) != 0
-    || hs_len(b, start + 5) != end - start - 8
+  n = hs_len(b, start + HS_C[#cvHdrLen]);
+  if end < start + HS_C[#minCertMsgLen]
+    || (b[start + HS_C[#hsHdrLen]] else #outOfBounds -> -1) != 0
+    || hs_len(b, start + HS_C[#hdrLen]) != end - start - HS_C[#cvHdrLen]
     || n < 1
-    || n != end - start - 13
+    || n != end - start - HS_C[#certOverhead]
     || (b[end - 2] else #outOfBounds -> -1) != 0
-    || (b[end - 1] else #outOfBounds -> -1) != 0 { [] } else { b.slice(start + 11, start + 11 + n) }
+    || (b[end - 1] else #outOfBounds -> -1) != 0 { [] } else {
+    b.slice(start + HS_C[#certDerOff], start + HS_C[#certDerOff] + n)
+  }
 }
 
 /// Validates the pinned leaf, validity, RSA key algorithm, CertificateVerify and Finished.
 local hs_verify(hs: TlsSession, b: [int], pin: [int], now: int) -> bool {
-  cert = hs_end(b, 6, HS_C[#msgCert]);
+  ee_len = HS_C[#encExtLen];
+  cv_hdr = HS_C[#cvHdrLen];
+  hs_hdr = HS_C[#hsHdrLen];
+  cert = hs_end(b, ee_len, HS_C[#msgCert]);
   cv = hs_end(b, cert, HS_C[#msgCertVerify]);
-  if b.slice(0, 6) != EMPTY_ENC_EXT
+  if b.slice(0, ee_len) != EMPTY_ENC_EXT
     || cert < 0
-    || cv < cert + 8
-    || b.len() != cv + 36
-    || b.slice(cv, cv + 4) != [20, 0, 0, 32]
-    || b.slice(cert + 4, cert + 6) != [8, 4]
-    || (b[cert + 6] else #outOfBounds -> -1) * HS_C[#u8Mul] + (b[cert + 7] else #outOfBounds -> -1)
-      != cv - cert - 8 { false } else {
-    der = hs_certificate(b, 6, cert);
+    || cv < cert + cv_hdr
+    || b.len() != cv + HS_C[#finishedMsgLen]
+    || b.slice(cv, cv + hs_hdr) != FINISHED_HDR
+    || b.slice(cert + hs_hdr, cert + ee_len) != SIG_ALG_RSA_PSS_SHA256
+    || (b[cert + ee_len] else #outOfBounds -> -1) * HS_C[#u8Mul]
+      + (b[cert + ee_len + 1] else #outOfBounds -> -1)
+      != cv - cert - cv_hdr { false } else {
+    der = hs_certificate(b, ee_len, cert);
     match tls_parse_certificate(der) {
       #tlsBadCertificate -> false,
       leaf -> {
-        tr = hs.transcript.concat(b.slice(0, 0 + cert));
-        full = tr.concat(b.slice(cert, cert + cv - cert));
+        tr = hs.transcript.concat(b.slice(0, cert));
+        full = tr.concat(b.slice(cert, cv));
         ct_pin(pin, der)
           && leaf.before <= now
           && now <= leaf.after
           && leaf.algorithm == OID_RSA_ENCRYPTION
-          && tls_verify_server_signature(leaf.public_key, tr, b.slice(cert + 8, cert + 8 + cv - cert - 8))
-          && ct_eq_bytes(tls_finished_verify_data(hs.s_hs_secret, full), b.slice(cv + 4, cv + 4 + 32)) == 1
+          && tls_verify_server_signature(leaf.public_key, tr, b.slice(cert + cv_hdr, cv))
+          && ct_eq_bytes(
+            tls_finished_verify_data(hs.s_hs_secret, full),
+            b.slice(cv + hs_hdr, cv + hs_hdr + HS_C[#shareLen]),
+          )
+            == 1
       },
     }
   }
@@ -259,7 +292,9 @@ local ct_pin(pin: [int], der: [int]) -> bool = pin.len() == HS_C[#shareLen]
 /// Verifies the encrypted server flight and emits the client Finished under its handshake epoch.
 tls_client_finish(cap: TlsNetCap, hs: TlsSession, record: [int], pin: [int], now: int) -> TlsClientFlight
   | #tlsHandshakeFailure {
-  if hs.phase != 3 || !cap.can_send || !cap.can_recv || !cap.peer_bound { #tlsHandshakeFailure } else {
+  if hs.phase != HS_C[#phaseNegotiated] || !cap.can_send || !cap.can_recv || !cap.peer_bound {
+    #tlsHandshakeFailure
+  } else {
     b = hs_open(cap, hs, hs.s_hs_secret, record);
     if !hs_verify(hs, b, pin, now) { #tlsHandshakeFailure } else {
       full = hs with { transcript = hs.transcript.concat(b) };
@@ -282,7 +317,9 @@ tls_client_finish(cap: TlsNetCap, hs: TlsSession, record: [int], pin: [int], now
 
 /// Authenticates the peer Finished before enabling server application traffic.
 tls_server_finish(cap: TlsNetCap, pending: TlsSession, record: [int]) -> TlsTraffic | #tlsHandshakeFailure {
-  if pending.phase != 4 || !cap.can_recv || !cap.peer_bound { #tlsHandshakeFailure } else {
+  if pending.phase != HS_C[#phaseServerFlight] || !cap.can_recv || !cap.peer_bound {
+    #tlsHandshakeFailure
+  } else {
     msg = hs_open(cap, pending, pending.c_hs_secret, record);
     expected = hello_message(
       HS_C[#msgFinished],

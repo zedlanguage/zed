@@ -10,12 +10,26 @@ local SIG_C = {
   #byteMask -> 255,
   #byteBits -> 8,
   #sha256Len -> 32,
+  #sha256Mask -> 31,
   #sha256Bits -> 256,
   #pssTrailer -> 0xBC,
+  #pssHashTrailerLen -> 33,
   #pssHashTrailerBits -> 264,
   #rsaPubExp -> 65537,
+  #rsaMinModLen -> 256,
+  #rsaMaxModLen -> 512,
+  #rsaHdrLen -> 9,
+  #rsaOuterOverhead -> 10,
+  #rsaTotalOverhead -> 14,
+  #cvPadLen -> 64,
   #asciiSpace -> 32,
 };
+
+/// DER encoding of RSA public exponent `INTEGER 65537` (`0x02 0x03 0x01 0x00 0x01`).
+local DER_RSA_EXP_65537 = [2, 3, 1, 0, 1];
+
+/// Eight-octet zero prefix for RFC 8017 §9.1.1 EMSA-PSS `M'` encoding.
+local PSS_ZERO_PREFIX = [0, 0, 0, 0, 0, 0, 0, 0];
 
 /// RFC 8446 §4.4.3 server CertificateVerify context string (`"TLS 1.3, server CertificateVerify\0"`).
 local SERVER_CV_CONTEXT = [
@@ -73,8 +87,9 @@ rsa_bytes(n: int, width: int) -> [int] = for i in 0..<width {
 
 /// Reads the DER RSAPublicKey modulus for full-width 2048 through 4096-bit keys with e=65537.
 local rsa_modulus(key: [int], width: int) -> int {
-  outer = width + 10;
+  outer = width + SIG_C[#rsaOuterOverhead];
   inner = width + 1;
+  hdr_len = SIG_C[#rsaHdrLen];
   header = [
     SIG_C[#derSeq],
     SIG_C[#derLen2],
@@ -86,23 +101,26 @@ local rsa_modulus(key: [int], width: int) -> int {
     bitAnd(inner, SIG_C[#byteMask]),
     0,
   ];
-  if !(width is int[256..=512])
-    || key.len() != width + 14
-    || key.slice(0, 9) != header
-    || (key[9] else #outOfBounds -> -1) < SIG_C[#highBit]
-    || bitAnd(key[width + 8] else #outOfBounds -> 0, 1) != 1
-    || key.slice(width + 9, key.len()) != [2, 3, 1, 0, 1] { 0 } else { rsa_integer(key, 9, width) }
+  if width < SIG_C[#rsaMinModLen]
+    || width > SIG_C[#rsaMaxModLen]
+    || key.len() != width + SIG_C[#rsaTotalOverhead]
+    || key.slice(0, hdr_len) != header
+    || (key[hdr_len] else #outOfBounds -> -1) < SIG_C[#highBit]
+    || bitAnd(key[width + hdr_len - 1] else #outOfBounds -> 0, 1) != 1
+    || key.slice(width + hdr_len, key.len()) != DER_RSA_EXP_65537 { 0 } else {
+    rsa_integer(key, hdr_len, width)
+  }
 }
 
 /// Computes the signed CertificateVerify input for the server role.
 tls_server_signature_input(transcript: [int]) -> [int] {
   hash = sha256_bytes(transcript);
-  for _i in 0..<64 { SIG_C[#asciiSpace] }.concat(SERVER_CV_CONTEXT).concat(hash)
+  for _i in 0..<SIG_C[#cvPadLen] { SIG_C[#asciiSpace] }.concat(SERVER_CV_CONTEXT).concat(hash)
 }
 
 /// Computes the PSS message hash with the eight-octet zero prefix and 32-byte salt.
 pss_hash(message: [int], salt: [int]) -> [int] = sha256_bytes(
-  [0, 0, 0, 0, 0, 0, 0, 0].concat(sha256_bytes(message)).concat(salt),
+  PSS_ZERO_PREFIX.concat(sha256_bytes(message)).concat(salt),
 );
 
 /// Computes the leftmost width bytes of MGF1-SHA256 as a big-endian integer. The RSA profile needs at most 15
@@ -115,18 +133,18 @@ pss_mask(width: int, h: [int]) -> int {
     digest = sha256_bytes(h.push(0).push(0).push(0).push(i));
     mask' = shl(mask, SIG_C[#sha256Bits]) + rsa_integer(digest, 0, SIG_C[#sha256Len]);
   };
-  shr(lp.mask, bitAnd(0 - width, 31) * 8)
+  shr(lp.mask, bitAnd(0 - width, SIG_C[#sha256Mask]) * SIG_C[#byteBits])
 }
 
 /// Removes the unused leading bit from a full-width EMSA-PSS data block.
 pss_low_bits(value: int, width: int) -> int = bitAnd(
   value,
-  shl(1, if width > 0 { width * 8 - 1 } else { 0 }) - 1,
+  shl(1, if width > 0 { width * SIG_C[#byteBits] - 1 } else { 0 }) - 1,
 );
 
 /// Checks every RFC 8017 PSS field, including the complete zero padding and the salt delimiter.
 local pss_verify(encoded: int, width: int, message: [int]) -> bool {
-  n = width - 33;
+  n = width - SIG_C[#pssHashTrailerLen];
   low256 = shl(1, SIG_C[#sha256Bits]) - 1;
   h = rsa_bytes(bitAnd(shr(encoded, SIG_C[#byteBits]), low256), SIG_C[#sha256Len]);
   db = pss_low_bits(bitXor(shr(encoded, SIG_C[#pssHashTrailerBits]), pss_mask(n, h)), n);
@@ -157,7 +175,7 @@ local valid_octets(bs: [int]) -> bool = loop i {
   initial .ok = true;
   while i < bs.len() && ok;
   b = bs[i] else #outOfBounds -> -1;
-  ok' = b >= 0 && b <= 255;
+  ok' = b >= 0 && b <= SIG_C[#byteMask];
 }.ok;
 
 /// Verifies RSA-PSS using the public key bytes from the authenticated leaf.

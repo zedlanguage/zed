@@ -32,7 +32,8 @@ local s1_hex_nibble(n: int[0..=15]) -> Utf8String = from_codepoint(
 /// Formats signed 64-bit integer [n] in decimal, handling `INT64_MIN` without signed negation overflow.
 s1_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
   == S1_RPT_I64_MIN then "-9223372036854775808" else if n < 0 then "-" ++ s1_int_to_dec(-n) else if n
-  < 10 then s1_hex_nibble(n mod 10) else s1_int_to_dec(n div 10) ++ s1_hex_nibble(n mod 10);
+  < S1_RPT[#decBase] then s1_hex_nibble(n mod S1_RPT[#decBase]) else s1_int_to_dec(n div S1_RPT[#decBase])
+  ++ s1_hex_nibble(n mod S1_RPT[#decBase]);
 
 /// Strict RFC-8259 JSON string escaper over raw [s] (`\"`, `\\`, `\b`, `\f`, `\n`, `\r`, `\t`, `\u00XX`).
 s1_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
