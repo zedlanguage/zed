@@ -246,6 +246,37 @@ peg_error_display(e: PegError) -> Utf8String = match e {
   #unguardedLeftRecursion(cycle) -> "unguarded left-recursion in PEG cycle: " ++ peg_join(cycle, " -> "),
 };
 
+local PEG_DEC_BASE = 10;
+
+local PEG_ASCII_DIGIT_0 = 48;
+
+local PEG_NIBBLE_MASK = 15;
+
+local PEG_I64_MIN = -9223372036854775808;
+
+/// Concatenates [parts] by pairwise rounds in `O(n log k)`.
+///
+/// ## Params
+/// - [parts]: Substring slices to join in order.
+///
+/// ## Returns
+/// The concatenated string.
+local peg_join_balanced(parts: [Utf8String]) -> Utf8String {
+  done = loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    next = loop k {
+      initial .acc: [Utf8String] = [];
+      while 2 * k < cur.len;
+      a = cur[2 * k] else #outOfBounds -> "";
+      b = cur[2 * k + 1] else #outOfBounds -> "";
+      acc' = acc.push(a ++ b);
+    }.acc;
+    cur' = next;
+  }.cur;
+  done[0] else #outOfBounds -> ""
+}
+
 /// Formats [n] in base 10 iteratively, as Rust `Display` does for integers.
 ///
 /// ## Params
@@ -253,28 +284,29 @@ peg_error_display(e: PegError) -> Utf8String = match e {
 ///
 /// ## Returns
 /// The decimal text, with a leading `-` for negative values.
-peg_int_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
+peg_int_dec(n: int) -> Utf8String = if n == 0 { "0" } else if n == PEG_I64_MIN {
+  "-9223372036854775808"
+} else {
   neg = n < 0;
   digits = loop {
     initial cur = if neg then -n else n;
     initial .rev: [int] = [];
     while cur > 0;
-    rev' = rev.push(cur mod 10);
-    cur' = cur div 10;
+    rev' = rev.push(cur mod PEG_DEC_BASE);
+    cur' = cur div PEG_DEC_BASE;
   }.rev;
   body = loop i {
     initial .out = "";
     while i < digits.len;
     d = digits[digits.len - 1 - i] else #outOfBounds -> 0;
-    out' = out ++ from_codepoint(48 + bitAnd(d, 15));
+    out' = out ++ from_codepoint(PEG_ASCII_DIGIT_0 + bitAnd(d, PEG_NIBBLE_MASK));
   }.out;
   if neg then "-" ++ body else body
 };
 
-/// Joins [parts] with [sep] between consecutive items.
+/// Joins [parts] with [sep] between consecutive items using balanced pairwise concatenation.
 ///
-/// Mirrors `[String]::join`, used by the `Display` impl of `PegError`. The concatenation runs once per item,
-/// so the cost is linear in the total output length.
+/// Mirrors `[String]::join`, used by the `Display` impl of `PegError`.
 ///
 /// ## Params
 /// - [parts]: Strings to join, in order.
@@ -282,13 +314,17 @@ peg_int_dec(n: int) -> Utf8String = if n == 0 { "0" } else {
 ///
 /// ## Returns
 /// The joined string (`""` for an empty list).
-peg_join(parts: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
-  initial .out = "";
-  while i < parts.len;
-  part = parts[i] else #outOfBounds -> "";
-  // The separator goes before every item except the first.
-  out' = if i == 0 then part else out ++ sep ++ part;
-}.out;
+peg_join(parts: [Utf8String], sep: Utf8String) -> Utf8String {
+  if parts.len == 0 { "" } else if parts.len == 1 { parts[0] else #outOfBounds -> "" } else {
+    flat = loop i {
+      initial .acc: [Utf8String] = [];
+      while i < parts.len;
+      part = parts[i] else #outOfBounds -> "";
+      acc' = if i == 0 then acc.push(part) else acc.push(sep).push(part);
+    }.acc;
+    peg_join_balanced(flat)
+  }
+}
 
 /// Returns `true` for the ASCII whitespace bytes of Rust `u8::is_ascii_whitespace`.
 ///

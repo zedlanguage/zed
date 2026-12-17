@@ -109,7 +109,8 @@ lex_recovering_bounded(file: FileId, source: Utf8String, it: StringInterner, max
     bom_errs: [SyntaxError] = if has_bom then [
       #forbiddenBom(SyntaxErrorForbiddenBom(span: make_span(file, 0, 3))),
     ] else [];
-    errors = push_nfc_errors(file, find_non_nfc_spans(bs.slice(pos, n), pos), bom_errs);
+    nfc_bs = if has_bom then bs.slice(pos, n) else bs;
+    errors = push_nfc_errors(file, find_non_nfc_spans(nfc_bs, pos), bom_errs);
     s = Scanner(file:, bytes: bs, pos:, tokens: [], errors:, suppress_outer_string_errors: false);
     (s2, it2) = scanner_run(s, it);
     (it2, Lexed(tokens: s2.tokens.push(make_tok(file, n, n, #eof)), errors: s2.errors))

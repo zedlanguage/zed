@@ -269,12 +269,13 @@ grammar_exec_error_display(e: GrammarExecError) -> Utf8String = match e {
     ++ grammar_mode_as_str(m.requested_mode)
     ++ " operation",
   #syntax(s) -> {
-    joined = loop i {
-      initial .acc = "";
+    flat = loop i {
+      initial .acc: [Utf8String] = [];
       while i < s.expected.len;
       part = s.expected[i] else #outOfBounds -> "";
-      acc' = if i == 0 then part else acc ++ ", " ++ part;
+      acc' = if i == 0 then acc.push(part) else acc.push(", ").push(part);
     }.acc;
+    joined = err_join_balanced(flat);
     "syntax error at " ++ int_to_str(s.pos) ++ " (expected: " ++ joined ++ ")"
   },
   #serializeMismatch(s) -> "serialization schema mismatch in rule `" ++ s.rule ++ "`: " ++ s.detail,
@@ -311,6 +312,33 @@ is_no_verify_err(e: GrammarVerifyError | #none) -> bool = match e { #none -> tru
 /// `true` iff `#ok`.
 is_verify_ok(r: #ok | GrammarVerifyError) -> bool = match r { #ok -> true, _ -> false };
 
+local HEX_NIBBLE_SHIFT = 4;
+
+local HEX_NIBBLE_MASK = 15;
+
+/// Concatenates [parts] by pairwise rounds in `O(n log k)`.
+///
+/// ## Params
+/// - [parts]: Substring slices to join in order.
+///
+/// ## Returns
+/// The concatenated string.
+local err_join_balanced(parts: [Utf8String]) -> Utf8String {
+  done = loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    next = loop k {
+      initial .acc: [Utf8String] = [];
+      while 2 * k < cur.len;
+      a = cur[2 * k] else #outOfBounds -> "";
+      b = cur[2 * k + 1] else #outOfBounds -> "";
+      acc' = acc.push(a ++ b);
+    }.acc;
+    cur' = next;
+  }.cur;
+  done[0] else #outOfBounds -> ""
+}
+
 /// Formats a byte (`0..=255`) as two lowercase hexadecimal digits.
 ///
 /// ## Params
@@ -319,8 +347,8 @@ is_verify_ok(r: #ok | GrammarVerifyError) -> bool = match r { #ok -> true, _ -> 
 /// ## Returns
 /// Two-character lowercase hex string.
 local hex_byte_lower(b: int) -> Utf8String {
-  hi = bitAnd(shr(b, 4), 15);
-  lo = bitAnd(b, 15);
+  hi = bitAnd(shr(b, HEX_NIBBLE_SHIFT), HEX_NIBBLE_MASK);
+  lo = bitAnd(b, HEX_NIBBLE_MASK);
   hex_nib(hi) ++ hex_nib(lo)
 }
 
@@ -331,9 +359,9 @@ local hex_byte_lower(b: int) -> Utf8String {
 ///
 /// ## Returns
 /// Single-character hex string.
-local hex_nib(n: int) -> Utf8String = if n >= 0 && n <= 15 { "0123456789abcdef".slice(n, n + 1) } else {
-  "0"
-};
+local hex_nib(n: int) -> Utf8String = if n >= 0 && n <= HEX_NIBBLE_MASK {
+  "0123456789abcdef".slice(n, n + 1)
+} else { "0" };
 
 /// Formats [s] with Rust `{s:?}` double-quoted escaping for error messages.
 ///
@@ -344,8 +372,8 @@ local hex_nib(n: int) -> Utf8String = if n >= 0 && n <= 15 { "0123456789abcdef".
 /// Quoted and escaped string matching Rust `Debug` for `str`.
 format_debug_str(s: Utf8String) -> Utf8String {
   bs = s.bytes();
-  body = loop i {
-    initial .out = "";
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
     while i < bs.len;
     b = bs[i] else #outOfBounds -> 0;
     chunk = if b == ASCII_DQUOTE { "\\\"" } else if b == ASCII_BACKSLASH { "\\\\" } else if b == ASCII_LF {
@@ -362,13 +390,13 @@ format_debug_str(s: Utf8String) -> Utf8String {
       if b >= ASCII_END {
         w = if b < UTF8_LEAD2_MAX then 2 else if b < UTF8_LEAD3_MAX then 3 else 4;
         seg = str_from_bytes(bs.slice(i, min(i + w, bs.len))) else #badEncoding -> "";
-        out' = out ++ seg;
+        acc' = acc.push(seg);
       } else {
-        out' = out ++ chunk;
+        acc' = acc.push(chunk);
       };
     };
-  }.out;
-  "\"" ++ body ++ "\""
+  }.acc;
+  "\"" ++ err_join_balanced(parts) ++ "\""
 }
 
 /// Formats a non-negative integer as lowercase hexadecimal without leading zeros.
@@ -383,8 +411,8 @@ local hex_u32_lower(v: int) -> Utf8String = if v <= 0 { "0" } else {
     initial cur = v;
     initial .acc: [int] = [];
     while cur > 0;
-    acc' = acc.push(bitAnd(cur, 15));
-    cur' = shr(cur, 4);
+    acc' = acc.push(bitAnd(cur, HEX_NIBBLE_MASK));
+    cur' = shr(cur, HEX_NIBBLE_SHIFT);
   }.acc;
   loop {
     initial k = rev.len - 1;

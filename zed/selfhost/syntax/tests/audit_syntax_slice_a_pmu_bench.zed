@@ -1,0 +1,310 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for `zed/selfhost/syntax/**`
+//! Slice A (`lexer/`, `peg/`, `user_grammar/`, `ast_eq/`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer.rs crates/zed-syntax/src/ast_eq.rs
+//!
+//! Executed pinned to Core 0 via:
+//! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --require-pmu --dot-assign`
+//!
+//! Covers `O(n)` linear scaling (`<= 9.0x` preferred, `< 10.5x` hard cap, `MustAllocate`) for:
+//! 1. `lex_recovering` on `n` statements (no unnecessary BOM slice copy).
+//! 2. `dedent_chunk` + `decode_escapes` on `n` multiline string lines (balanced `O(n log n)` fix).
+//! 3. Packrat `compiled_peg_parse` on `n` backtracking `"aac"` repetitions.
+//! 4. `compiled_ug_parse_bytes` on `n`-element counted binary packet.
+//! 5. Iterative `check_exprs_structurally_equal` on `n`-deep expression trees. Plus `O(1)` zero-allocation
+//!    `CharSet256` (`ExpectZero`) and two fail-closed negative controls.
+
+import ds.id.{u32_max};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{file_id_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
+
+import syntax.ast.expr.{ExprBinary};
+
+import syntax.ast_eq.{check_exprs_structurally_equal};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.lexer.string_dedent.{decode_escapes, dedent_chunk};
+
+import syntax.peg.compile.{compiled_peg_compile};
+
+import syntax.peg.compile_types.{CompiledPeg};
+
+import syntax.peg.engine.{compiled_peg_parse};
+
+import syntax.peg.engine_types.{PegParseResult};
+
+import syntax.peg.parse.{parse_peg};
+
+import syntax.peg.types.{PegGrammar};
+
+import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
+
+import syntax.error.{error_diag_must_escape};
+
+import syntax.lexer.scanner.{is_ascii_hex, is_line_break};
+
+import syntax.peg.types.{peg_is_ascii_ws};
+
+import syntax.user_grammar.charset.{charset_empty};
+
+import syntax.user_grammar.compile_types.{
+  BinItemCountedRepeat,
+  BinItemScalar,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  CompiledUserRule,
+};
+
+import syntax.user_grammar.value.{doc_node_count};
+
+local O1_REPS = 500;
+
+local ASCII_MASK = 0x7F;
+
+local NEG_MOD = 7;
+
+local BITS_8 = 8;
+
+local BITS_32 = 32;
+
+local BYTE_MASK = 0xFF;
+
+local SHIFT_24 = 24;
+
+local SHIFT_16 = 16;
+
+local SHIFT_8 = 8;
+
+/// Repeats [s] [n] times using pairwise doubling in `O(n)`.
+local repeat_str(s: Utf8String, n: int) -> Utf8String = loop {
+  initial left = n;
+  initial .pow = s;
+  initial .out = "";
+  while left > 0;
+  out' = if bitAnd(left, 1) == 1 then out ++ pow else out;
+  pow' = if left > 1 then pow ++ pow else pow;
+  left' = shr(left, 1);
+}.out;
+
+/// Constructs a compiled binary grammar `Pkt { n: u32 with endian(#big), body: u8* with length(n) }`.
+local build_bin_grammar() -> CompiledUserGrammar {
+  (i1, s_pkt) = interner_intern(interner_new(), "Pkt");
+  (i2, s_n) = interner_intern(i1, "n");
+  (i3, s_body) = interner_intern(i2, "body");
+  um = u32_max();
+  ce = charset_empty();
+  cnt_sc = #binScalar(
+    BinItemScalar(
+      field: s_n,
+      scalar: #u32,
+      bits: BITS_32,
+      endian: #big,
+      bitorder: #msb,
+      record_in_scope: true,
+    ),
+  );
+  elem_sc = #binScalar(
+    BinItemScalar(
+      field: s_body,
+      scalar: #u8,
+      bits: BITS_8,
+      endian: #big,
+      bitorder: #msb,
+      record_in_scope: false,
+    ),
+  );
+  rep = #binCountedRepeat(
+    BinItemCountedRepeat(field: s_body, count_field: s_n, elem_bit_width: BITS_8, elem: 1),
+  );
+  CompiledUserGrammar(
+    mode: #binary,
+    interner: i3,
+    sym_to_rule: [0, um, um],
+    rules: [
+      CompiledUserRule(
+        name: s_pkt,
+        kind: #binaryStruct,
+        body: 0,
+        nullable: false,
+        is_left_recursive: false,
+        fixed_bit_width: #none,
+        is_pure_unconstrained_bits: false,
+        first_set: ce,
+        can_continue: ce,
+      ),
+    ],
+    clauses: [#bytesLit(CompiledClauseSlice(start: 0, len: 0))],
+    clause_first: [ce],
+    clause_nullable: [false],
+    clause_continue: [ce],
+    clause_has_rule_ref: [false],
+    children: [],
+    lit_bytes: [],
+    binary_items: [cnt_sc, elem_sc, rep],
+    binary_plans: [#structPlan([0, 2])],
+    constraints: [],
+    use_memo: false,
+  )
+}
+
+/// Linear `O(n)` benchmark (`MustAllocate`): `lex_recovering` on `n` Zed statements.
+///
+/// ## Params
+/// - [n]: Number of repeated statements.
+///
+/// ## Returns
+/// Token count.
+bench_alloc_lex_recovering(n: int) -> int {
+  src = repeat_str("v_1 = 12345 + \"str_1\";\n", n);
+  (_, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+  lexed.tokens.len
+}
+
+/// Linear `O(n)` benchmark (`MustAllocate`): `dedent_chunk` + `decode_escapes` on `n` lines.
+///
+/// ## Params
+/// - [n]: Number of indented lines with escapes.
+///
+/// ## Returns
+/// Decoded byte length.
+bench_alloc_string_dedent(n: int) -> int {
+  chunk = repeat_str("    line\\titem\\n\r\n", n).bytes();
+  (dedented, _) = dedent_chunk(chunk, "    ".bytes(), true, false);
+  match decode_escapes(dedented) { #none -> 0, s -> s.byte_len }
+}
+
+/// Linear `O(n)` benchmark (`MustAllocate`): packrat PEG backtracking on `n` `"aac"` chunks.
+///
+/// ## Params
+/// - [n]: Number of `"aac"` chunks.
+///
+/// ## Returns
+/// Matched length + cache hits.
+bench_alloc_peg_packrat(n: int) -> int {
+  g = parse_peg("S = A*\nA = \"a\" \"a\" \"b\" | \"a\" \"a\" \"c\"\n");
+  if g is PegGrammar {
+    cg = compiled_peg_compile(g);
+    if cg is CompiledPeg {
+      res = compiled_peg_parse(cg, "S", repeat_str("aac", n));
+      if res is PegParseResult { res.matched_len + res.stats.cache_hits } else { -1 }
+    } else { -1 }
+  } else { -1 }
+}
+
+/// Linear `O(n)` benchmark (`MustAllocate`): binary user-grammar decode on `n` counted `u8` elements.
+///
+/// ## Params
+/// - [n]: Number of `u8` payload elements.
+///
+/// ## Returns
+/// Decoded document node count.
+bench_alloc_ug_binary_decode(n: int) -> int {
+  cg = build_bin_grammar();
+  hdr = [
+    bitAnd(shr(n, SHIFT_24), BYTE_MASK),
+    bitAnd(shr(n, SHIFT_16), BYTE_MASK),
+    bitAnd(shr(n, SHIFT_8), BYTE_MASK),
+    bitAnd(n, BYTE_MASK),
+  ];
+  bs = loop i {
+    initial .acc = hdr;
+    while i < n;
+    acc' = acc.push(bitAnd(i, BYTE_MASK));
+  }.acc;
+  match compiled_ug_parse_bytes(cg, "Pkt", bs) { #ok(doc) -> doc_node_count(doc), #err(_) -> -1 }
+}
+
+/// Linear `O(n)` benchmark (`MustAllocate`): iterative `check_exprs_structurally_equal` on depth `n`.
+///
+/// ## Params
+/// - [n]: Expression tree depth.
+///
+/// ## Returns
+/// `1` when structurally equal, `0` otherwise.
+bench_alloc_ast_eq(n: int) -> int {
+  syn = span_synthetic();
+  (ia0, s0a) = interner_intern(interner_new(), "0");
+  (ia1, s1a) = interner_intern(ia0, "1");
+  (ib0, s0b) = interner_intern(interner_new(), "0");
+  (ib1, s1b) = interner_intern(ib0, "1");
+  (a0, ea0) = arena_alloc_expr(arena_new(), #int(s0a), syn);
+  (b0, eb0) = arena_alloc_expr(arena_new(), #int(s0b), syn);
+  built = loop i {
+    initial .a: AstArena = a0;
+    initial .ea = ea0;
+    initial .b: AstArena = b0;
+    initial .eb = eb0;
+    while i < n;
+    (a1, ra) = arena_alloc_expr(a, #int(s1a), syn);
+    (a2, ea2) = arena_alloc_expr(a1, #binary(ExprBinary(op: #add, lhs: ea, rhs: ra)), syn);
+    (b1, rb) = arena_alloc_expr(b, #int(s1b), syn);
+    (b2, eb2) = arena_alloc_expr(b1, #binary(ExprBinary(op: #add, lhs: eb, rhs: rb)), syn);
+    a' = a2;
+    ea' = ea2;
+    b' = b2;
+    eb' = eb2;
+  };
+  match check_exprs_structurally_equal(built.a, ia1, built.ea, built.b, ib1, built.eb) {
+    #ok -> 1,
+    #err(_) -> 0,
+  }
+}
+
+/// Constant-time `O(1)` zero-allocation fast-path benchmark (`ExpectZero`): Slice A scalar classifiers.
+///
+/// ## Params
+/// - [n]: Scaling parameter masked to an ASCII byte to prove `O(1)` invariance.
+///
+/// ## Returns
+/// Accumulated match count.
+bench_o1_scalar_classifiers(n: int) -> int {
+  b = bitAnd(n, ASCII_MASK);
+  loop i {
+    initial .acc = 0;
+    while i < O1_REPS;
+    c1 = if is_ascii_hex(b) then 1 else 0;
+    c2 = if is_line_break(b) then 1 else 0;
+    c3 = if peg_is_ascii_ws(b) then 1 else 0;
+    c4 = if error_diag_must_escape(b) then 1 else 0;
+    acc' = acc + c1 + c2 + c3 + c4;
+  }.acc
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+///
+/// ## Params
+/// - [n]: Input size.
+///
+/// ## Returns
+/// Accumulated checksum.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod NEG_MOD;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control (`ExpectZero`): intentionally allocates a heap array of size [n].
+///
+/// ## Params
+/// - [n]: Number of elements pushed onto the heap array.
+///
+/// ## Returns
+/// Length of the allocated array (`n`).
+bench_zero_neg_unexpected_alloc(n: int) -> int = loop i {
+  initial .xs: [int] = [];
+  while i < n;
+  xs' = xs.push(i);
+}.xs.len;
+
+/// Entry point required by workspace loader.
+main() -> int = bench_o1_scalar_classifiers(64);

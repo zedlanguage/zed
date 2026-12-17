@@ -446,18 +446,20 @@ local dec_counted_repeat(st: DecodeState, cr: BinItemCountedRepeat, push_as_fiel
   base = if st.bases_len > 0 { st.scope_bases[st.bases_len - 1] else #outOfBounds -> 0 } else { 0 };
   match lookup_stack_int(st.int_scope, base, st.int_len, cr.count_field) {
     #none -> dec_field_err(st, "count field", cr.field),
-    count -> if count < 0 { dec_field_err(st, "non-negative count", cr.field) } else if count
-      * cr.elem_bit_width
-      > bit_reader_remaining_bits(st.reader) {
-      dec_field_err(st, "fixed-width counted elements", cr.field)
-    } else {
-      st1 = dec_push_task(
-        st,
-        #finishList(DecFinishList(field: cr.field, item_base: st.values_len, push_as_field:)),
-      );
-      if count > 0 {
-        #ok(dec_push_task(st1, #repeatElem(DecRepeatElem(elem: cr.elem, remaining: count))))
-      } else { #ok(st1) }
+    count -> {
+      rem_bits = bit_reader_remaining_bits(st.reader);
+      if count < 0 { dec_field_err(st, "non-negative count", cr.field) } else if cr.elem_bit_width > 0
+        && count > (rem_bits div cr.elem_bit_width else #divByZero -> 0) {
+        dec_field_err(st, "fixed-width counted elements", cr.field)
+      } else {
+        st1 = dec_push_task(
+          st,
+          #finishList(DecFinishList(field: cr.field, item_base: st.values_len, push_as_field:)),
+        );
+        if count > 0 {
+          #ok(dec_push_task(st1, #repeatElem(DecRepeatElem(elem: cr.elem, remaining: count))))
+        } else { #ok(st1) }
+      }
     },
   }
 }

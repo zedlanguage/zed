@@ -48,6 +48,14 @@ local SPLITMIX_MUL1 = 0xBF58_476D_1CE4_E5B9;
 
 local SPLITMIX_MUL2 = 0x94D0_49BB_1331_11EB;
 
+local MEMO_INIT_CAP = 64;
+
+local VER_INIT_CAP = 16;
+
+local LOAD_NUM = 7;
+
+local LOAD_DEN = 10;
+
 /// Returns an empty memo with 64 entry slots and no version slots.
 ///
 /// Mirrors `SparseMemo::new`.
@@ -55,8 +63,8 @@ local SPLITMIX_MUL2 = 0x94D0_49BB_1331_11EB;
 /// ## Returns
 /// The empty memo.
 memo_new() -> SparseMemo = SparseMemo(
-  keys: fill_ints(64, EMPTY_MEMO_KEY),
-  entries: fill_entries(64),
+  keys: fill_ints(MEMO_INIT_CAP, EMPTY_MEMO_KEY),
+  entries: fill_entries(MEMO_INIT_CAP),
   len: 0,
   ver_keys: [],
   ver_vals: [],
@@ -106,7 +114,7 @@ memo_get(m: SparseMemo, pos: int, rule: RuleId) -> MemoEntry | #none {
 /// ## Returns
 /// The updated memo and the slot index, valid until the next call that may grow the table.
 memo_entry_mut(m: SparseMemo, pos: int, rule: RuleId) -> (SparseMemo, int) {
-  m1 = if (m.len + 1) * 10 >= m.keys.len * 7 then grow_slots(m) else m;
+  m1 = if (m.len + 1) * LOAD_DEN >= m.keys.len * LOAD_NUM then grow_slots(m) else m;
   key = pack_key(pos, rule);
   idx = probe(m1.keys, key, EMPTY_MEMO_KEY);
   // An empty slot becomes a new default entry for the key.
@@ -173,8 +181,8 @@ memo_version(m: SparseMemo, pos: int) -> int = if m.versions_len == 0 { 0 } else
 /// The updated memo and the new version.
 memo_bump_version(m: SparseMemo, pos: int) -> (SparseMemo, int) {
   m1 = if m.ver_keys.len == 0 {
-    m with { ver_keys = fill_ints(16, u32_max()), ver_vals = fill_ints(16, 0) }
-  } else if (m.versions_len + 1) * 10 >= m.ver_keys.len * 7 { grow_versions(m) } else { m };
+    m with { ver_keys = fill_ints(VER_INIT_CAP, u32_max()), ver_vals = fill_ints(VER_INIT_CAP, 0) }
+  } else if (m.versions_len + 1) * LOAD_DEN >= m.ver_keys.len * LOAD_NUM { grow_versions(m) } else { m };
   key = bitAnd(pos, u32_max());
   idx = probe(m1.ver_keys, key, u32_max());
   // A known position wraps its counter; a new one starts at 1.

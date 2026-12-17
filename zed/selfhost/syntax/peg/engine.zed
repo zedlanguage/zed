@@ -50,6 +50,8 @@ import syntax.peg.types.{peg_is_utf8_cont, peg_utf8_width};
 
 import syntax.peg.engine_state.{PegEngine, finish_parse, match_char_class, match_literal, stack_push};
 
+local I32_MAX = 2147483647;
+
 /// Parses [input] from [top_rule] at byte 0.
 ///
 /// Mirrors `CompiledPeg::parse`.
@@ -71,7 +73,7 @@ compiled_peg_parse(g: CompiledPeg, top_rule: Utf8String, input: Utf8String) -> P
   #none -> #unknownTopRule(PegExecErrorUnknownTopRule(name: top_rule)),
   top -> {
     bs = input.bytes();
-    if bs.len > 2147483647 {
+    if bs.len > I32_MAX {
       #tableOverflow(PegExecErrorTableOverflow(rules: compiled_peg_rule_count(g), input_len: bs.len))
     } else {
       e0 = PegEngine(

@@ -125,6 +125,29 @@ opening_break_end(bytes: Bytes, open_end: int, close_start: int) -> int | #none 
     && b1 == ASCII_LF { open_end + 2 } else if is_line_break(b0) { open_end + 1 } else { #none }
 }
 
+/// Concatenates [parts] by pairwise rounds so each byte is copied `O(log k)` times.
+///
+/// ## Params
+/// - [parts]: Substring slices to join in order.
+///
+/// ## Returns
+/// The concatenated string.
+local join_balanced(parts: [Utf8String]) -> Utf8String {
+  done = loop {
+    initial .cur = parts;
+    while cur.len > 1;
+    next = loop k {
+      initial .acc: [Utf8String] = [];
+      while 2 * k < cur.len;
+      a = cur[2 * k] else #outOfBounds -> "";
+      b = cur[2 * k + 1] else #outOfBounds -> "";
+      acc' = acc.push(a ++ b);
+    }.acc;
+    cur' = next;
+  }.cur;
+  done[0] else #outOfBounds -> ""
+}
+
 /// Replaces every CRLF pair and every lone CR with LF.
 ///
 /// Mirrors `string_decode::normalize_line_breaks` (the borrowed fast path returns [s] itself).
@@ -141,12 +164,12 @@ normalize_line_breaks(s: Utf8String) -> Utf8String {
   r = loop {
     initial i = 0;
     initial .run_start = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .saw_cr = false;
     while i < n;
     if (bs[i] else #outOfBounds -> 0) == ASCII_CR {
       crlf = (bs[i + 1] else #outOfBounds -> 0) == ASCII_LF;
-      out' = out ++ bytes_text(bs, run_start, i) ++ "\n";
+      parts' = parts.push(bytes_text(bs, run_start, i)).push("\n");
       run_start' = if crlf then i + 2 else i + 1;
       i' = if crlf then i + 2 else i + 1;
       saw_cr' = true;
@@ -154,7 +177,7 @@ normalize_line_breaks(s: Utf8String) -> Utf8String {
       i' = i + 1;
     };
   };
-  if r.saw_cr then r.out ++ bytes_text(bs, r.run_start, n) else s
+  if r.saw_cr then join_balanced(r.parts.push(bytes_text(bs, r.run_start, n))) else s
 }
 
 /// Returns the end of the line that starts at [pos]: the first CR or LF at or after it, or `bs.len`.
@@ -236,7 +259,7 @@ dedent_chunk(chunk: Bytes, prefix: Bytes, at_line_start: bool, followed_by_hole:
   n = chunk.len;
   r = loop {
     initial .pos = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .at_start = at_line_start;
     while pos < n;
     eol = line_end_at(chunk, pos);
@@ -249,14 +272,14 @@ dedent_chunk(chunk: Bytes, prefix: Bytes, at_line_start: bool, followed_by_hole:
     if at_start {
       is_blank = (has_break || !followed_by_hole) && all_space_or_tab(chunk, pos, eol);
       start = if range_starts_with(chunk, pos, eol, prefix) then pos + prefix.len else pos;
-      out' = if is_blank then out ++ nl else out ++ bytes_text(chunk, start, eol) ++ nl;
+      parts' = if is_blank then parts.push(nl) else parts.push(bytes_text(chunk, start, eol)).push(nl);
     } else {
-      out' = out ++ bytes_text(chunk, pos, eol) ++ nl;
+      parts' = parts.push(bytes_text(chunk, pos, eol)).push(nl);
     };
     at_start' = has_break;
     pos' = eol + brk_len;
   };
-  (r.out, r.at_start)
+  (join_balanced(r.parts), r.at_start)
 }
 
 /// Decodes the escape sequences of a string body.
@@ -275,7 +298,7 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
   r = loop {
     initial i = 0;
     initial .run_start = 0;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     initial .lone = false;
     while i < n && !lone;
     if (bs[i] else #outOfBounds -> 0) != ASCII_BACKSLASH {
@@ -288,12 +311,14 @@ decode_escapes(inner: Utf8String) -> Utf8String | #none {
       // destructuring call in a loop body runs once per binder.
       text_next = decode_one_escape(bs, i + 1);
       (text, next) = text_next;
-      out' = out ++ bytes_text(bs, run_start, i) ++ text;
+      parts' = parts.push(bytes_text(bs, run_start, i)).push(text);
       run_start' = next;
       i' = next;
     };
   };
-  if r.lone then #none else r.out ++ bytes_text(bs, r.run_start, n)
+  if r.lone { #none } else if r.run_start == 0 { inner } else {
+    join_balanced(r.parts.push(bytes_text(bs, r.run_start, n)))
+  }
 }
 
 /// Decodes the escape whose character starts at [j] (right after a backslash).

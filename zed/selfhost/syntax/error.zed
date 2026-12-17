@@ -298,6 +298,18 @@ syntax_error_display(e: SyntaxError) -> Utf8String = match e {
     ++ "with `,` (`else #a -> ..., #b -> ...`) or braces (`else { #a -> ..., #b -> ... }`)",
 };
 
+local HEX_MIN_DIGITS = 4;
+
+local HEX_NIBBLE_MASK = 15;
+
+local HEX_NIBBLE_SHIFT = 4;
+
+local HEX_ALPHA_MIN = 10;
+
+local ASCII_DIGIT_0 = 48;
+
+local ASCII_UPPER_A_OFFSET = 55;
+
 /// Formats a non-negative integer as uppercase hexadecimal padded with zeros to at least four digits.
 ///
 /// Mirrors the Rust format spec `{:04X}` used by `SyntaxError` and `format_diag_char`.
@@ -311,16 +323,16 @@ error_hex_upper4(n: int) -> Utf8String {
   digits = loop {
     initial rem = n;
     initial .rev: [int] = [];
-    while rem > 0 || rev.len < 4;
-    rev' = rev.push(bitAnd(rem, 15));
-    rem' = shr(rem, 4);
+    while rem > 0 || rev.len < HEX_MIN_DIGITS;
+    rev' = rev.push(bitAnd(rem, HEX_NIBBLE_MASK));
+    rem' = shr(rem, HEX_NIBBLE_SHIFT);
   }.rev;
   loop {
     initial i = digits.len - 1;
     initial .out = "";
     while i >= 0;
-    v = bitAnd(digits[i] else #outOfBounds -> 0, 15);
-    out' = out ++ from_codepoint(if v < 10 then 48 + v else 55 + v);
+    v = bitAnd(digits[i] else #outOfBounds -> 0, HEX_NIBBLE_MASK);
+    out' = out ++ from_codepoint(if v < HEX_ALPHA_MIN then ASCII_DIGIT_0 + v else ASCII_UPPER_A_OFFSET + v);
     i' = i - 1;
   }.out
 }

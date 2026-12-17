@@ -32,6 +32,14 @@ local CS_SPACE_CTRL_WORD = 0x2600;
 
 local CS_ALL_BITS_WORD = 0xFFFF_FFFF;
 
+local WORD_HALF_SHIFT = 32;
+
+local LANE_SHIFT = 5;
+
+local LANE_BIT_MASK = 31;
+
+local ASCII_LIMIT = 128;
+
 /// Exact 256-bit ASCII/byte bitmap plus non-ASCII flag for `O(1)` set operations.
 ///
 /// Mirrors `zed_syntax::user_grammar::CharSet256`.
@@ -74,10 +82,10 @@ charset_empty() -> CharSet256 = CharSet256(
 /// ## Returns
 /// Four 64-bit words covering bytes `0..=255`.
 charset_words(cs: CharSet256) -> [int] = [
-  bitOr(cs.w0, shl(cs.w1, 32)),
-  bitOr(cs.w2, shl(cs.w3, 32)),
-  bitOr(cs.w4, shl(cs.w5, 32)),
-  bitOr(cs.w6, shl(cs.w7, 32)),
+  bitOr(cs.w0, shl(cs.w1, WORD_HALF_SHIFT)),
+  bitOr(cs.w2, shl(cs.w3, WORD_HALF_SHIFT)),
+  bitOr(cs.w4, shl(cs.w5, WORD_HALF_SHIFT)),
+  bitOr(cs.w6, shl(cs.w7, WORD_HALF_SHIFT)),
 ];
 
 /// Inserts a single byte [b] (`0..=255`) into [cs].
@@ -91,8 +99,8 @@ charset_words(cs: CharSet256) -> [int] = [
 /// ## Returns
 /// Updated [CharSet256].
 charset_insert_byte(cs: CharSet256, b: int) -> CharSet256 {
-  lane = shr(b, 5);
-  mask = shl(1, bitAnd(b, 31));
+  lane = shr(b, LANE_SHIFT);
+  mask = shl(1, bitAnd(b, LANE_BIT_MASK));
   match lane {
     0 -> cs with { w0 = bitOr(cs.w0, mask) },
     1 -> cs with { w1 = bitOr(cs.w1, mask) },
@@ -115,7 +123,7 @@ charset_insert_byte(cs: CharSet256, b: int) -> CharSet256 {
 ///
 /// ## Returns
 /// Updated [CharSet256].
-charset_insert_char(cs: CharSet256, cp: int) -> CharSet256 = if cp >= 0 && cp < 128 {
+charset_insert_char(cs: CharSet256, cp: int) -> CharSet256 = if cp >= 0 && cp < ASCII_LIMIT {
   charset_insert_byte(cs, cp)
 } else { cs with { non_ascii = true } };
 
@@ -130,8 +138,8 @@ charset_insert_char(cs: CharSet256, cp: int) -> CharSet256 = if cp >= 0 && cp < 
 /// ## Returns
 /// `true` iff [b] is set.
 charset_contains_byte(cs: CharSet256, b: int) -> bool {
-  lane = shr(b, 5);
-  mask = shl(1, bitAnd(b, 31));
+  lane = shr(b, LANE_SHIFT);
+  mask = shl(1, bitAnd(b, LANE_BIT_MASK));
   word = match lane {
     0 -> cs.w0,
     1 -> cs.w1,
@@ -155,7 +163,7 @@ charset_contains_byte(cs: CharSet256, b: int) -> bool {
 ///
 /// ## Returns
 /// `true` iff [cp] matches [cs].
-charset_contains_char(cs: CharSet256, cp: int) -> bool = if cp >= 0 && cp < 128 {
+charset_contains_char(cs: CharSet256, cp: int) -> bool = if cp >= 0 && cp < ASCII_LIMIT {
   charset_contains_byte(cs, cp)
 } else { cs.non_ascii };
 

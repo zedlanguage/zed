@@ -11,6 +11,8 @@ import span.types.{FileId};
 
 import intern.interner.{StringInterner};
 
+import syntax.consts.{ASCII_DQUOTE};
+
 import syntax.token.{Token};
 
 import syntax.error.{SyntaxError};
@@ -79,7 +81,7 @@ decode_string_literal(raw: Utf8String) -> Utf8String | #none {
   bs = raw.bytes();
   n = bs.len;
   ends_triple = n >= 3 && bytes_text(bs, n - 3, n) == "\"\"\"";
-  ends_quote = n >= 1 && (bs[n - 1] else #outOfBounds -> -1) == 34;
+  ends_quote = n >= 1 && (bs[n - 1] else #outOfBounds -> -1) == ASCII_DQUOTE;
   if n >= 6 && bytes_start_with_text(bs, "\"\"\"") && ends_triple {
     match analyze_triple_dedent(bs, 3, n - 3) {
       // No dedent shape: decode the whole body with line breaks normalized.
@@ -89,7 +91,7 @@ decode_string_literal(raw: Utf8String) -> Utf8String | #none {
         decode_escapes(stripped)
       },
     }
-  } else if n >= 2 && (bs[0] else #outOfBounds -> -1) == 34 && ends_quote {
+  } else if n >= 2 && (bs[0] else #outOfBounds -> -1) == ASCII_DQUOTE && ends_quote {
     decode_escapes(bytes_text(bs, 1, n - 1))
   } else { decode_escapes(raw) }
 }

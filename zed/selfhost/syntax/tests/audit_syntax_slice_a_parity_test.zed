@@ -1,0 +1,382 @@
+//! Adversarial soundness, security, and Rust-vs-Zed parity regression suite for `zed/selfhost/syntax/**`
+//! Slice A (`lexer/`, `peg/`, `user_grammar/`, `ast_eq/`, root `*.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/lexer.rs crates/zed-syntax/src/ast_eq.rs, crates/zed-syntax/src/diag.rs
+//!
+//! Mirrors `crates/zed-syntax/tests/audit_syntax_lex_peg_soundness.rs` plus regressions for the Slice A audit
+//! fixes (binary length-prefix overflow guard, signed-`int` negative edit span guard, `i64::MIN` decimal
+//! formatting, balanced string dedent/escape/join).
+
+import ds.id.{u32_max};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import span.types.{BytePos, Span, file_id_new, span_new, span_synthetic};
+
+import syntax.ast.{AstArena, arena_alloc_expr, arena_new};
+
+import syntax.ast.expr.{ExprBinary};
+
+import syntax.ast_eq.{check_exprs_structurally_equal};
+
+import syntax.diag.{SyntaxEdit, syntax_repair_apply, syntax_repair_multi, syntax_repair_single};
+
+import syntax.lexer.{lex, lex_recovering};
+
+import syntax.lexer.literal.{strip_leading_zeros};
+
+import syntax.lexer.string_dedent.{decode_escapes, dedent_chunk, normalize_line_breaks};
+
+import syntax.peg.compile.{compiled_peg_compile};
+
+import syntax.peg.compile_types.{CompiledPeg};
+
+import syntax.peg.engine.{compiled_peg_parse};
+
+import syntax.peg.engine_types.{PegParseResult};
+
+import syntax.peg.parse.{parse_peg};
+
+import syntax.peg.types.{PegGrammar, peg_int_dec, peg_join};
+
+import syntax.token.{Token};
+
+import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
+
+import syntax.user_grammar.binary_validate.{compiled_ug_validate_bytes};
+
+import syntax.user_grammar.charset.{
+  charset_contains_byte,
+  charset_empty,
+  charset_from_char_class,
+  charset_intersects,
+};
+
+import syntax.user_grammar.compile_types.{
+  BinItemCountedRepeat,
+  BinItemScalar,
+  CompiledClauseSlice,
+  CompiledUserGrammar,
+  CompiledUserRule,
+};
+
+import syntax.user_grammar.error.{format_debug_str};
+
+import syntax.user_grammar.float_fmt.{fmt_canon_f64_bits};
+
+import syntax.user_grammar.ir.{ScalarType};
+
+local DEPTH_BLOCK_COMMENT = 64;
+
+local DEPTH_INTERP = 32;
+
+local DEPTH_PEG_OVERFLOW = 300;
+
+local DEPTH_PEG_EXP = 24;
+
+local DEPTH_AST_EQ = 256;
+
+local F64_POS_ZERO = 0x0000_0000_0000_0000;
+
+local F64_NEG_ZERO = -9223372036854775808;
+
+local F64_NAN = 0x7FF8_0000_0000_0000;
+
+local F64_POS_INF = 0x7FF0_0000_0000_0000;
+
+local F64_NEG_INF = -4503599627370496;
+
+local F64_ONE_E_NEG6 = 0x3EB0_C6F7_A0B5_ED8D;
+
+local F64_ONE_E_NEG7 = 0x3E7A_D7F2_9ABC_AF48;
+
+local F64_ONE_E_POS21 = 0x444B_1AE4_D6E2_EF50;
+
+local I64_MIN_VAL = -9223372036854775808;
+
+local BYTE_FF = 0xFF;
+
+local BYTE_7F = 0x7F;
+
+local BITS_8 = 8;
+
+local BITS_32 = 32;
+
+local BITS_64 = 64;
+
+local ASCII_UPPER_A = 65;
+
+local ASCII_DIGIT_5 = 53;
+
+local NEG_START = -1;
+
+local OOB_END = 999;
+
+/// Repeats [s] [n] times using pairwise doubling in `O(n)`.
+local repeat_str(s: Utf8String, n: int) -> Utf8String = loop {
+  initial left = n;
+  initial .pow = s;
+  initial .out = "";
+  while left > 0;
+  out' = if bitAnd(left, 1) == 1 then out ++ pow else out;
+  pow' = if left > 1 then pow ++ pow else pow;
+  left' = shr(left, 1);
+}.out;
+
+/// Constructs a compiled binary grammar `Pkt { n: <count_ty> with endian(#big), body: u8* with length(n) }`.
+local build_counted_bin_grammar(count_ty: ScalarType, count_bits: int) -> CompiledUserGrammar {
+  (i1, s_pkt) = interner_intern(interner_new(), "Pkt");
+  (i2, s_n) = interner_intern(i1, "n");
+  (i3, s_body) = interner_intern(i2, "body");
+  um = u32_max();
+  ce = charset_empty();
+  elem_sc = #binScalar(
+    BinItemScalar(
+      field: s_body,
+      scalar: #u8,
+      bits: BITS_8,
+      endian: #big,
+      bitorder: #msb,
+      record_in_scope: false,
+    ),
+  );
+  cnt_sc = #binScalar(
+    BinItemScalar(
+      field: s_n,
+      scalar: count_ty,
+      bits: count_bits,
+      endian: #big,
+      bitorder: #msb,
+      record_in_scope: true,
+    ),
+  );
+  rep = #binCountedRepeat(
+    BinItemCountedRepeat(field: s_body, count_field: s_n, elem_bit_width: BITS_8, elem: 1),
+  );
+  CompiledUserGrammar(
+    mode: #binary,
+    interner: i3,
+    sym_to_rule: [0, um, um],
+    rules: [
+      CompiledUserRule(
+        name: s_pkt,
+        kind: #binaryStruct,
+        body: 0,
+        nullable: false,
+        is_left_recursive: false,
+        fixed_bit_width: #none,
+        is_pure_unconstrained_bits: false,
+        first_set: ce,
+        can_continue: ce,
+      ),
+    ],
+    clauses: [#bytesLit(CompiledClauseSlice(start: 0, len: 0))],
+    clause_first: [ce],
+    clause_nullable: [false],
+    clause_continue: [ce],
+    clause_has_rule_ref: [false],
+    children: [],
+    lit_bytes: [],
+    binary_items: [cnt_sc, elem_sc, rep],
+    binary_plans: [#structPlan([0, 2])],
+    constraints: [],
+    use_memo: false,
+  )
+}
+
+/// Checks lexer BOM rejection, CRLF/UTF-8 boundaries, malformed escapes, NFC, nesting, and numerics.
+local check_lexer_soundness() -> int {
+  f0 = file_id_new(0);
+  (_, bom_res) = lex(f0, "\u{FEFF}a = 1;", interner_new());
+  ok_bom = match bom_res { #forbiddenBom(_) -> true, _ -> false };
+  (_, ok_res) = lex(f0, "a = 1;\r\n// caf\u{00E9} \u{1F680}\r\nb = \"h\u{00E9}llo\";\r\n", interner_new());
+  ok_utf8 = ok_res is [Token];
+  (_, nfc_lexed) = lex_recovering(f0, "x = \"cafe\u{0301}\";", interner_new());
+  ok_nfc = nfc_lexed.errors.len > 0;
+  bad_esc = [
+    "\"\\u{}\"",
+    "\"\\u{D800}\"",
+    "\"\\u{110000}\"",
+    "\"\\u{1234567}\"",
+    "\"\\q\"",
+    "\"unterminated",
+  ];
+  ok_esc = loop i {
+    initial .ok = true;
+    while ok && i < bad_esc.len;
+    src = bad_esc[i] else #outOfBounds -> "";
+    (_, r) = lex(f0, src, interner_new());
+    ok' = !(r is [Token]);
+  }.ok
+    && match decode_escapes("trailing\\") { #none -> true, _ -> false };
+  nested_c = repeat_str("/* ", DEPTH_BLOCK_COMMENT)
+    ++ "inner"
+    ++ repeat_str(" */", DEPTH_BLOCK_COMMENT)
+    ++ " x = 42;";
+  (_, nc_res) = lex(f0, nested_c, interner_new());
+  ok_nc = nc_res is [Token];
+  deep_i = repeat_str("\"\${", DEPTH_INTERP) ++ "1" ++ repeat_str("}\"", DEPTH_INTERP);
+  (_, di_res) = lex_recovering(f0, deep_i, interner_new());
+  ok_di = di_res.errors.len == 0;
+  bad_nums = ["1__2", "1_", "0x_1", "0b2", "0o8", "1e", "1e+", "0x", "0b"];
+  ok_nums = loop i {
+    initial .ok = true;
+    while ok && i < bad_nums.len;
+    src = bad_nums[i] else #outOfBounds -> "";
+    (_, r) = lex(f0, src, interner_new());
+    ok' = !(r is [Token]);
+  }.ok
+    && strip_leading_zeros("00_001_234.5") == "1234.5"
+    && strip_leading_zeros("000_000") == "0";
+  ok_dedent = normalize_line_breaks("a\r\nb\rc\n") == "a\nb\nc\n"
+    && match decode_escapes("plain_no_escapes") { "plain_no_escapes" -> true, _ -> false }
+    && match decode_escapes("a\\nb\\tc") { "a\nb\tc" -> true, _ -> false }
+    && dedent_chunk("  a\r\n  b\n".bytes(), "  ".bytes(), true, false)[0] == "a\nb\n";
+  if ok_bom && ok_utf8 && ok_nfc && ok_esc && ok_nc && ok_di && ok_nums && ok_dedent then 0 else 1
+}
+
+/// Checks PEG nesting depth cap, packrat exponential-backtracking linearity, LR, and `peg_int_dec`.
+local check_peg_soundness() -> int {
+  deep_spec = "S = "
+    ++ repeat_str("(", DEPTH_PEG_OVERFLOW)
+    ++ "\"a\""
+    ++ repeat_str(")", DEPTH_PEG_OVERFLOW)
+    ++ "\n";
+  ok_depth = match parse_peg(deep_spec) { #syntax(_) -> true, _ -> false };
+  g_exp = parse_peg("S = \"a\" S \"b\" | \"a\" S \"c\" | \"a\"\n");
+  ok_exp = if g_exp is PegGrammar {
+    cg = compiled_peg_compile(g_exp);
+    if cg is CompiledPeg {
+      inp = repeat_str("a", DEPTH_PEG_EXP + 1) ++ repeat_str("c", DEPTH_PEG_EXP);
+      res = compiled_peg_parse(cg, "S", inp);
+      if res is PegParseResult {
+        res.full_match && res.matched_len == inp.byte_len && res.stats.cache_hits > 0
+      } else { false }
+    } else { false }
+  } else { false };
+  g_lr = parse_peg("E = E \"+\" \"n\" | \"n\"\n");
+  ok_lr = if g_lr is PegGrammar {
+    cg = compiled_peg_compile(g_lr);
+    if cg is CompiledPeg {
+      res = compiled_peg_parse(cg, "E", "n+n+n+n+n+n");
+      if res is PegParseResult { res.full_match && res.matched_len == 11 } else { false }
+    } else { false }
+  } else { false };
+  ok_dec = peg_int_dec(0) == "0"
+    && peg_int_dec(42) == "42"
+    && peg_int_dec(-42) == "-42"
+    && peg_int_dec(I64_MIN_VAL) == "-9223372036854775808"
+    && peg_join([], ", ") == ""
+    && peg_join(["a", "b", "c"], " -> ") == "a -> b -> c";
+  if ok_depth && ok_exp && ok_lr && ok_dec then 0 else 2
+}
+
+/// Checks binary OOM/overflow length prefixes, canonical f64 formatting, CharSet256, and debug str.
+local check_user_grammar_soundness() -> int {
+  cg32 = build_counted_bin_grammar(#u32, BITS_32);
+  oom4 = [BYTE_FF, BYTE_FF, BYTE_FF, BYTE_FF];
+  ok_oom32 = match compiled_ug_parse_bytes(cg32, "Pkt", oom4) { #err(#syntax(_)) -> true, _ -> false }
+    && match compiled_ug_validate_bytes(cg32, "Pkt", oom4) { #err(#syntax(_)) -> true, _ -> false };
+  cg64 = build_counted_bin_grammar(#u64, BITS_64);
+  oom8 = [BYTE_7F, BYTE_FF, BYTE_FF, BYTE_FF, BYTE_FF, BYTE_FF, BYTE_FF, BYTE_FF];
+  ok_oom64 = match compiled_ug_parse_bytes(cg64, "Pkt", oom8) { #err(#syntax(_)) -> true, _ -> false }
+    && match compiled_ug_validate_bytes(cg64, "Pkt", oom8) { #err(#syntax(_)) -> true, _ -> false };
+  ok_valid_bin = match compiled_ug_parse_bytes(cg32, "Pkt", [0, 0, 0, 2, ASCII_UPPER_A, ASCII_DIGIT_5]) {
+    #ok(_) -> true,
+    #err(_) -> false,
+  }
+    && match compiled_ug_validate_bytes(cg32, "Pkt", [0, 0, 0, 2, ASCII_UPPER_A, ASCII_DIGIT_5]) {
+      #ok(_) -> true,
+      #err(_) -> false,
+    };
+  ok_f64 = fmt_canon_f64_bits(F64_POS_ZERO) == "0.0"
+    && fmt_canon_f64_bits(F64_NEG_ZERO) == "-0.0"
+    && fmt_canon_f64_bits(F64_NAN) == "nan"
+    && fmt_canon_f64_bits(F64_POS_INF) == "inf"
+    && fmt_canon_f64_bits(F64_NEG_INF) == "-inf"
+    && fmt_canon_f64_bits(F64_ONE_E_NEG6) == "0.000001"
+    && fmt_canon_f64_bits(F64_ONE_E_NEG7) == "1.0e-7"
+    && fmt_canon_f64_bits(F64_ONE_E_POS21) == "1.0e21";
+  alpha = charset_from_char_class(#alpha);
+  digit = charset_from_char_class(#digit);
+  alnum = charset_from_char_class(#alnum);
+  ok_cs = !charset_intersects(alpha, digit)
+    && charset_intersects(alpha, alnum)
+    && charset_contains_byte(alpha, ASCII_UPPER_A)
+    && charset_contains_byte(digit, ASCII_DIGIT_5)
+    && format_debug_str("a\"b\nc") == "\"a\\\"b\\nc\"";
+  if ok_oom32 && ok_oom64 && ok_valid_bin && ok_f64 && ok_cs then 0 else 4
+}
+
+/// Checks iterative `ast_eq` on deep expression trees and mismatch detection at the deepest leaf.
+local check_ast_eq_soundness() -> int {
+  syn = span_synthetic();
+  (ia0, s0a) = interner_intern(interner_new(), "0");
+  (ia1, s1a) = interner_intern(ia0, "1");
+  (ib0, s0b) = interner_intern(interner_new(), "0");
+  (ib1, s1b) = interner_intern(ib0, "1");
+  (ib2, s9b) = interner_intern(ib1, "999999");
+  (a0, ea0) = arena_alloc_expr(arena_new(), #int(s0a), syn);
+  (b0, eb0) = arena_alloc_expr(arena_new(), #int(s0b), syn);
+  (c0, ec0) = arena_alloc_expr(arena_new(), #int(s9b), syn);
+  built = loop i {
+    initial .a: AstArena = a0;
+    initial .ea = ea0;
+    initial .b: AstArena = b0;
+    initial .eb = eb0;
+    initial .c: AstArena = c0;
+    initial .ec = ec0;
+    while i < DEPTH_AST_EQ;
+    (a1, ra) = arena_alloc_expr(a, #int(s1a), syn);
+    (a2, ea2) = arena_alloc_expr(a1, #binary(ExprBinary(op: #add, lhs: ea, rhs: ra)), syn);
+    (b1, rb) = arena_alloc_expr(b, #int(s1b), syn);
+    (b2, eb2) = arena_alloc_expr(b1, #binary(ExprBinary(op: #add, lhs: eb, rhs: rb)), syn);
+    (c1, rc) = arena_alloc_expr(c, #int(s1b), syn);
+    (c2, ec2) = arena_alloc_expr(c1, #binary(ExprBinary(op: #add, lhs: ec, rhs: rc)), syn);
+    a' = a2;
+    ea' = ea2;
+    b' = b2;
+    eb' = eb2;
+    c' = c2;
+    ec' = ec2;
+  };
+  ok_eq = match check_exprs_structurally_equal(built.a, ia1, built.ea, built.b, ib2, built.eb) {
+    #ok -> true,
+    #err(_) -> false,
+  };
+  ok_ne = match check_exprs_structurally_equal(built.a, ia1, built.ea, built.c, ib2, built.ec) {
+    #err(_) -> true,
+    #ok -> false,
+  };
+  if ok_eq && ok_ne then 0 else 8
+}
+
+/// Checks `syntax_repair_apply` rejecting reversed, OOB, negative-start, mid-UTF-8, and overlapping edits.
+local check_diag_repair_soundness() -> int {
+  f0 = file_id_new(0);
+  src = "caf\u{00E9} = 1;";
+  rev = syntax_repair_single("rev", Span(file: f0, start: BytePos(raw: 4), end: BytePos(raw: 2)), "");
+  ok_rev = match syntax_repair_apply(rev, src) { #outOfBounds(_) -> true, _ -> false };
+  oob = syntax_repair_single("oob", span_new(f0, BytePos(raw: 0), BytePos(raw: OOB_END)), "");
+  ok_oob = match syntax_repair_apply(oob, src) { #outOfBounds(_) -> true, _ -> false };
+  neg = syntax_repair_single("neg", Span(file: f0, start: BytePos(raw: NEG_START), end: BytePos(raw: 2)), "");
+  ok_neg = match syntax_repair_apply(neg, src) { #outOfBounds(_) -> true, _ -> false };
+  mid = syntax_repair_single("mid", span_new(f0, BytePos(raw: 4), BytePos(raw: 5)), "e");
+  ok_mid = match syntax_repair_apply(mid, src) { #invalidUtf8Boundary(_) -> true, _ -> false };
+  ov = syntax_repair_multi(
+    "ov",
+    [
+      SyntaxEdit(span: span_new(f0, BytePos(raw: 0), BytePos(raw: 3)), replacement: "a"),
+      SyntaxEdit(span: span_new(f0, BytePos(raw: 2), BytePos(raw: 6)), replacement: "b"),
+    ],
+  );
+  ok_ov = match syntax_repair_apply(ov, src) { #overlappingEdits(_) -> true, _ -> false };
+  if ok_rev && ok_oob && ok_neg && ok_mid && ok_ov then 0 else 16
+}
+
+/// Runs all Slice A soundness and parity checks; returns `0` iff every check passes.
+main() -> int = check_lexer_soundness()
+  + check_peg_soundness()
+  + check_user_grammar_soundness()
+  + check_ast_eq_soundness()
+  + check_diag_repair_soundness();

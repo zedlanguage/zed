@@ -348,7 +348,7 @@ local edit_key_cmp(edits: [SyntaxEdit], a: int, b: int) -> int {
 /// The first failing check, or `#none` when the edit is valid.
 local edit_check(bs: Bytes, start: int, end: int, cursor: int) -> RepairApplyError | #none {
   len = bs.len;
-  if start > end || end > len {
+  if start < 0 || start > end || end > len {
     #outOfBounds(RepairApplyErrorOutOfBounds(start:, end:, len:))
   } else if !is_char_boundary(bs, start) {
     #invalidUtf8Boundary(RepairApplyErrorInvalidUtf8Boundary(offset: start))

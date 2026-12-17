@@ -304,10 +304,11 @@ local val_counted(st: ValidateState, cr: BinItemCountedRepeat, rule: UserRuleId,
     count -> if count < 0 {
       #err(binary_syntax_error(bit_reader_byte_pos(st.reader), "non-negative count", rname))
     } else {
-      needed = count * cr.elem_bit_width;
-      if needed > bit_reader_remaining_bits(st.reader) {
+      rem_bits = bit_reader_remaining_bits(st.reader);
+      if cr.elem_bit_width > 0 && count > (rem_bits div cr.elem_bit_width else #divByZero -> 0) {
         #err(binary_syntax_error(bit_reader_byte_pos(st.reader), "fixed-width counted elements", rname))
       } else if is_pure_bin_item(st.gram, cr.elem) {
+        needed = count * cr.elem_bit_width;
         match bit_reader_skip_bits(st.reader, needed) {
           #none -> #err(binary_syntax_error(bit_reader_byte_pos(st.reader), "binary payload", rname)),
           r2 -> #ok(st with { reader = r2 }),
