@@ -335,6 +335,18 @@ fn fuses_inter_proc_consume_of_produce_with_parity() {
     let mut post = pre.clone();
     let res = fuse_state_machines(&mut post, &interner, &SmFuseConfig::release());
     assert_eq!(res.stats.inter_proc_fusions, 1, "stats={:?}", res.stats);
+    let mut tight_post = pre.clone();
+    let mut tight_cfg = SmFuseConfig::release();
+    tight_cfg.max_module_growth = 0.0;
+    let tight_res = fuse_state_machines(&mut tight_post, &interner, &tight_cfg);
+    assert_eq!(tight_res.stats.total_fusions(), 0);
+    assert!(tight_res.stats.rollbacks >= 1);
+    let mut state_cap_post = pre.clone();
+    let mut state_cap_cfg = SmFuseConfig::release();
+    state_cap_cfg.max_product_state_vars = 0;
+    let state_cap_res = fuse_state_machines(&mut state_cap_post, &interner, &state_cap_cfg);
+    assert_eq!(state_cap_res.stats.total_fusions(), 0);
+    assert!(state_cap_res.stats.rollbacks >= 1);
     assert_eq!(res.stats.total_fusions(), 1);
     assert_eq!(res.certs.len(), 1);
     validate_module(&post).expect("valid");

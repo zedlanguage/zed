@@ -417,3 +417,74 @@ fn covers_consumer_and_product_negative_branches() {
     );
     let _ = (ValueId(0), RegionId(0), arr_ty, i_f);
 }
+
+#[test]
+fn sm_fuse_guarded_gamma_param_and_inter_rollback_cov() {
+    let mut interner = Interner::new();
+    let (sp, i_f, b_f, _, _) = facts();
+    let mut b = ModuleBuilder::new();
+    let (root, rp) = b
+        .create_region(
+            RegionKind::Function,
+            &[
+                ParamSpec::typed(None, ZirType::Bool),
+                ParamSpec::typed(None, ZirType::Int),
+            ],
+        )
+        .expect("root");
+    let _fid = b
+        .add_function(interner.intern("guarded_loop"), root, true, sp)
+        .expect("fn");
+    let (br_zero, bz_p) = b
+        .create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::typed(None, ZirType::Int)],
+        )
+        .expect("bz");
+    b.set_region_results(br_zero, &[bz_p[0]]).expect("bzr");
+
+    let (br_run, br_p) = b
+        .create_region(
+            RegionKind::GammaBranch,
+            &[ParamSpec::typed(None, ZirType::Int)],
+        )
+        .expect("br");
+    let (tbody, tp) = b
+        .create_region(
+            RegionKind::ThetaBody,
+            &[ParamSpec::typed(None, ZirType::Int)],
+        )
+        .expect("tb");
+    let (_, c_false) = b
+        .emit_const(tbody, ConstVal::Bool(false), b_f.clone(), sp)
+        .expect("f");
+    let (_, c_one) = b
+        .emit_const(tbody, ConstVal::Int(Int::one()), i_f.clone(), sp)
+        .expect("1");
+    let (_, next) = b
+        .emit_prim(tbody, PrimOp::Add, &[tp[0], c_one], i_f.clone(), sp)
+        .expect("add");
+    b.set_region_results(tbody, &[c_false, next]).expect("tbr");
+    let (_, theta_outs) = b
+        .emit_theta(br_run, tbody, &[br_p[0]], std::slice::from_ref(&i_f), sp)
+        .expect("th");
+    b.set_region_results(br_run, &[theta_outs[0]]).expect("brr");
+
+    let (g_nid, g_outs) = b
+        .emit_gamma(root, rp[0], &[rp[1]], &[br_zero, br_run], &[i_f], sp)
+        .expect("gm");
+    b.set_region_results(root, &[g_outs[0]]).expect("rr");
+    let mut module = b.finish();
+
+    let ul = super::extract::unwrap_loop_node(&module, g_nid);
+    assert!(ul.is_some());
+    if let Some(u) = ul {
+        assert_eq!(u.init_values, vec![rp[1]]);
+        assert!(!u.gamma_param_map.is_empty());
+    }
+
+    let mut cfg = SmFuseConfig::release();
+    cfg.max_module_growth = 0.0;
+    let out = fuse_state_machines(&mut module, &interner, &cfg);
+    assert_eq!(out.stats.total_fusions(), 0);
+}
