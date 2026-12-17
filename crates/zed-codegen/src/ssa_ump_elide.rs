@@ -34,6 +34,10 @@ pub struct UmpElisionStats {
     pub unique_drops_elided: usize,
     /// Number of `RcOp::Drop` sites lowered to branchless `KnownShared` `rc -= 1`.
     pub shared_drops_elided: usize,
+    /// Number of `RcOp::TryReuse` sites lowered to unconditional `rc == 1` reuse shims.
+    pub reuse_checks_elided: usize,
+    /// Number of `RcOp::DropResidual` sites lowered to `zed_jit_drop_residual_unique_owned`.
+    pub drop_residual_elided: usize,
 }
 
 /// Paired bitmasks identifying `Unique` and `KnownShared` `RcOp::Drop` slots.
@@ -59,6 +63,7 @@ pub(crate) struct UmpLowerState {
     pub(crate) poison_assert: bool,
     pub(crate) active_node: Option<NodeId>,
     stack: StackOriginTracker,
+    pub(crate) unique_dismantled_aggs: FastHashSet<ValueId>,
     pub(crate) stats: UmpElisionStats,
 }
 
@@ -72,11 +77,15 @@ impl UmpLowerState {
     pub(crate) fn build(zir: &ZirModule, rc: &ModuleRcPlan, frame_index: &FrameLowerIndex) -> Self {
         let plan = plan_static_memory(zir, rc).ok();
         let stack = StackOriginTracker::build(zir, frame_index);
+        let unique_dismantled_aggs = plan.as_ref().map_or_default(|p| {
+            crate::ssa_lower_ext::ssa_ump_reuse::collect_unique_dismantled_aggs(zir, rc, p)
+        });
         Self {
             plan,
             poison_assert: env_assert_unique_enabled(),
             active_node: None,
             stack,
+            unique_dismantled_aggs,
             stats: UmpElisionStats::default(),
         }
     }
@@ -377,8 +386,16 @@ pub(crate) fn emit_rc_ops_ump<M: Module>(
                     crate::ssa_restitute::emit_guarded_drop(fl, rid, vid);
                 }
             }
-            RcOp::DropResidual { agg, .. } => {
-                crate::ssa_restitute::emit_unconditional_dec_rc(fl, agg);
+            RcOp::DropResidual {
+                agg,
+                remaining_mask,
+            } => {
+                crate::ssa_lower_ext::ssa_ump_reuse::emit_drop_residual_ump(
+                    fl,
+                    rid,
+                    agg,
+                    remaining_mask,
+                );
             }
             RcOp::TryReuse { from, .. } if active_reuse != Some(from) => {
                 crate::ssa_restitute::emit_unconditional_dec_rc(fl, from);

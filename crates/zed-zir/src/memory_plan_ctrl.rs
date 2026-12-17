@@ -33,7 +33,15 @@ impl Analyzer<'_> {
         match kind {
             NodeKind::Const(_) => self.eval_const_outputs(outs),
             NodeKind::Prim(op) => {
-                self.eval_prim_outputs(rid, op, outs, cow_slot0_unique, in_par, in_crypto);
+                self.eval_prim_outputs(
+                    rid,
+                    op,
+                    !ins.is_empty(),
+                    outs,
+                    cow_slot0_unique,
+                    in_par,
+                    in_crypto,
+                );
             }
             NodeKind::Lambda { body, .. } => {
                 self.eval_lambda_outputs(rid, body, outs, in_par, in_crypto);
@@ -87,16 +95,23 @@ impl Analyzer<'_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates primitive node outputs with input-arity and isolation flags"
+    )]
     fn eval_prim_outputs(
         &mut self,
         rid: RegionId,
         op: crate::ir::PrimOp,
+        has_inputs: bool,
         outs: &[ValueId],
         cow_slot0_unique: bool,
         in_par: bool,
         in_crypto: bool,
     ) {
-        let fresh = !in_par && is_fresh_alloc_prim(op);
+        let fresh = !in_par
+            && (is_fresh_alloc_prim(op)
+                || (matches!(op, crate::ir::PrimOp::AtomWrap(_)) && has_inputs));
         for (idx, &ov) in outs.iter().enumerate() {
             if !value_needs_rc(self.module, ov) {
                 self.define_val(ov, LiveState::scalar());

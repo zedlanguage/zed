@@ -22,7 +22,6 @@ use crate::ssa_lower::{FuncLowerCtx, FuncValMap, LowerModuleCtx, lower_region_ou
 #[cfg(test)]
 pub(crate) use crate::ssa_lower_ext::resolve_mach_srcloc;
 pub(crate) use crate::ssa_lower_ext::{extract_compiled_debug, finish_top_frame_and_fuel};
-use crate::ssa_restitute::{emit_guarded_drop, emit_unconditional_dec_rc};
 use crate::tail_lower::tail_return_call::{emit_tail_borrow_mask_prologue_drops, func_tail_sig};
 use crate::tail_lower::{RegionOutcome, emit_tail_borrowed_exit_drops, seal_tail_loop_header};
 
@@ -199,20 +198,13 @@ pub(crate) fn emit_rc_ops<M: Module>(
     ops: &[RcOp],
     active_reuse: Option<ValueId>,
 ) {
-    for &op in ops {
-        match op {
-            _ if crate::scalar_ret_lower::is_scalar_pair_rc_op(fl, op)
-                || matches!(op, RcOp::Drop(v) if fl.mctx.ext.o15b.borrowed_tuple_gets.contains(&v)) =>
-                {}
-            RcOp::Dup(vid) => crate::ssa_niche_pair::emit_heap_or_niched_inc_rc(fl, vid),
-            RcOp::Drop(vid) => emit_guarded_drop(fl, rid, vid),
-            RcOp::DropResidual { agg, .. } => emit_unconditional_dec_rc(fl, agg),
-            RcOp::TryReuse { from, .. } if active_reuse != Some(from) => {
-                emit_unconditional_dec_rc(fl, from);
-            }
-            RcOp::TryReuse { .. } | RcOp::Restitute { .. } | RcOp::DismantleTake { .. } => {}
-        }
-    }
+    crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(
+        fl,
+        rid,
+        ops,
+        active_reuse,
+        crate::ssa_lower_ext::ssa_ump_elide::UmpDropMasks::default(),
+    );
 }
 
 pub(crate) fn emit_stack_guard_prologue<M: Module>(

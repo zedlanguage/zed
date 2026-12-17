@@ -17,11 +17,12 @@ use zed_zir::{NodeKind, PrimOp, RegionId, ValueId, ZirModule};
 
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::match_plan::collect_cryptosafe_switch_regions;
-use crate::ssa_coll::{emit_record_get_slow, emit_record_with_slow, unbox_owned_word};
+use crate::ssa_coll::{emit_record_with_slow, unbox_owned_word};
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, create_slow_merge, finish_word_merge, guard_step,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_ext::ssa_ump_reuse::emit_record_get_slow_ump;
 use crate::ssa_prim_euclid::emit_heap_guarded_rc_call;
 use crate::ssa_stack_fast::emit_tuple_elem_inc_rc;
 
@@ -171,18 +172,16 @@ pub(crate) fn emit_record_get_fast<M: Module>(
     out_repr: ValRepr,
     dismantle_take: bool,
 ) -> SsaVal {
-    let rec_val = inputs.first().map_or(SsaVal::Unit, |&v| fl.val(v));
+    let c0 = inputs.first().copied();
+    let rec_val = c0.map_or(SsaVal::Unit, |v| fl.val(v));
     let (rt, rp) = box_to_word(&mut fl.builder, rec_val);
     if !in_hot_loop_or_small_module(fl)
-        || inputs
-            .first()
-            .is_some_and(|&v| fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, v))
+        || c0.is_some_and(|v| fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, v))
     {
-        let (st, sp) = emit_record_get_slow(fl, rt, rp, field_id, dismantle_take);
+        let (st, sp) = emit_record_get_slow_ump(fl, c0, (rt, rp), field_id, dismantle_take, true);
         return unbox_owned_word(fl, out_repr, st, sp);
     }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    let c0 = inputs.first().copied();
     let len = guard_heap_tag_nonempty(
         fl,
         c0,
@@ -217,7 +216,7 @@ pub(crate) fn emit_record_get_fast<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (st, sp) = emit_record_get_slow(fl, rt, rp, field_id, dismantle_take);
+    let (st, sp) = emit_record_get_slow_ump(fl, c0, (rt, rp), field_id, dismantle_take, false);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);

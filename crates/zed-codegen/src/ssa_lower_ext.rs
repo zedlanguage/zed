@@ -11,6 +11,8 @@ use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirMo
 pub(crate) mod ssa_theta_pingpong;
 #[path = "ssa_ump_elide.rs"]
 pub(crate) mod ssa_ump_elide;
+#[path = "ssa_ump_reuse.rs"]
+pub(crate) mod ssa_ump_reuse;
 
 use crate::scalar_ret_lower as sr;
 use crate::ssa_entry::{FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue};

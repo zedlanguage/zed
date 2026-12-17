@@ -68,7 +68,7 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
         let sym = if is_tuple {
-            fl.mctx.rt.tuple_reuse
+            crate::ssa_lower_ext::ssa_ump_reuse::select_tuple_reuse_sym(fl, old_vid, ot, op)
         } else {
             fl.mctx.rt.array_reuse
         };
@@ -93,15 +93,15 @@ pub(crate) fn emit_word_seq_alloc<M: Module>(
 
 fn emit_tuple_get_slow<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    tt: Value,
-    tp: Value,
+    tup_vid: Option<ValueId>,
+    (tt, tp): (Value, Value),
     idx: u32,
     dismantle_take: bool,
 ) -> (Value, Value) {
     let idx_v = fl.builder.ins().iconst(types::I64, i64::from(idx));
     let atoms_ptr = fl.atoms_ptr_val();
     let sym = if dismantle_take {
-        fl.mctx.rt.tuple_take
+        crate::ssa_lower_ext::ssa_ump_reuse::select_tuple_take_sym(fl, tup_vid, tt, tp)
     } else {
         fl.mctx.rt.tuple_get
     };
@@ -135,7 +135,8 @@ pub(crate) fn emit_tuple_get<M: Module>(
             && (fl.mctx.ext.o15b.active_borrowed_tuple_get
                 || crate::ssa_flat_mut::in_hot_loop_or_small_module(fl))
     }) else {
-        let (rt, rp) = emit_tuple_get_slow(fl, tt, tp, idx, dismantle_take);
+        let (rt, rp) =
+            emit_tuple_get_slow(fl, inputs.first().copied(), (tt, tp), idx, dismantle_take);
         return unbox_owned_word(fl, out_repr, rt, rp);
     };
     let slow_blk = fl.builder.create_block();
@@ -177,7 +178,7 @@ pub(crate) fn emit_tuple_get<M: Module>(
 
     fl.builder.switch_to_block(slow_blk);
     fl.builder.seal_block(slow_blk);
-    let (st, sp) = emit_tuple_get_slow(fl, tt, tp, idx, false);
+    let (st, sp) = emit_tuple_get_slow(fl, None, (tt, tp), idx, false);
     fl.builder
         .ins()
         .jump(merge_blk, &[BlockArg::Value(st), BlockArg::Value(sp)]);
@@ -303,10 +304,9 @@ pub(crate) fn emit_atom_wrap<M: Module>(
     let call = if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
-        let callee = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.atom_wrap_reuse, fl.builder.func);
+        let sym =
+            crate::ssa_lower_ext::ssa_ump_reuse::select_atom_wrap_reuse_sym(fl, old_vid, ot, op);
+        let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder
             .ins()
             .call(callee, &[fl.ctx_val, atoms_ptr, ot, op, id_v, ptr, len])
@@ -409,10 +409,9 @@ pub(crate) fn emit_record_make<M: Module>(
     let call = if let Some(old_vid) = reuse_from {
         let old_val = fl.val(old_vid);
         let (ot, op) = box_to_word(&mut fl.builder, old_val);
-        let callee = fl
-            .mctx
-            .clif
-            .declare_func_in_func(fl.mctx.rt.record_make_reuse, fl.builder.func);
+        let sym =
+            crate::ssa_lower_ext::ssa_ump_reuse::select_record_make_reuse_sym(fl, old_vid, ot, op);
+        let callee = fl.mctx.clif.declare_func_in_func(sym, fl.builder.func);
         fl.builder
             .ins()
             .call(callee, &[fl.ctx_val, atoms_ptr, ot, op, ptr, len])

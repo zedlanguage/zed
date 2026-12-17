@@ -357,6 +357,29 @@ fn exercise_direct_on_module<M: Module>(clif: &mut M, zir: &ZirModule, rc: &Modu
     let _ = ssa_coll::emit_unary_rt_word(&mut fl, &[], atom_tag_sym, ValRepr::BoxedWord);
     let _ = ssa_coll::emit_atom_wrap(&mut fl, 1, &[p0], Some(p0));
     let _ = ssa_coll::emit_record_make(&mut fl, &[p0, p0], Some(p0));
+    let _ = crate::ssa_lower_ext::ssa_ump_reuse::can_elide_dismantle_take(&fl, None);
+    let _ = crate::ssa_lower_ext::ssa_ump_reuse::can_elide_dismantle_take(&fl, Some(p0));
+    if let Some((nid, _)) = fl.mctx.zir.nodes.iter_enumerated().next() {
+        fl.mctx.ext.ump.active_node = Some(nid);
+        let _ = crate::ssa_lower_ext::ssa_ump_reuse::can_elide_reuse(&fl, p0);
+        let _ = crate::ssa_lower_ext::ssa_ump_reuse::can_elide_dismantle_take(&fl, Some(p0));
+        if let Ok(mut plan) = zed_zir::plan_static_memory(fl.mctx.zir, fl.mctx.rc) {
+            plan.node_elisions.insert(
+                nid,
+                zed_zir::NodeElisionPlan {
+                    unconditional_reuse: true,
+                    ..Default::default()
+                },
+            );
+            fl.mctx.ext.ump.plan = Some(plan);
+            let sym = crate::ssa_lower_ext::ssa_ump_reuse::select_record_make_reuse_sym(
+                &mut fl, p0, vi, vi,
+            );
+            assert_eq!(sym, fl.mctx.rt.ump.record_make_reuse_unique);
+            fl.mctx.ext.ump.plan = None;
+        }
+        fl.mctx.ext.ump.active_node = None;
+    }
     let _ = ssa_coll::emit_record_get_slow(&mut fl, vi, vi, 0, true);
     let _ = ssa_coll::emit_record_get_slow(&mut fl, vi, vi, 0, false);
     let _ = ssa_coll::emit_record_get(&mut fl, &[p0], 0, ValRepr::BoxedWord, false);
