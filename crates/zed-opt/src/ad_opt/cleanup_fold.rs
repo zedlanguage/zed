@@ -1,9 +1,10 @@
-//! Region-local algebraic and aggregate folding for AD ZIR cleanup
-//! (`optimize_ad_module`).
+//! Region-local algebraic, constant, CSE, and aggregate folding for AD ZIR
+//! cleanup (`optimize_ad_module`).
 //!
 //! Handles strict-IEEE and `#reals` zero/unit/neg-one identities,
-//! `TupleGet(TupleMake)`, `RecordGet(RecordMake/RecordWith)`, and
-//! tuple/record eta-reduction in strictly `O(1)` per node.
+//! bit-exact constant deduplication and finite/checked constant folding,
+//! IEEE-754-safe pure CSE, `TupleGet(TupleMake)`, `RecordGet(RecordMake/RecordWith)`,
+//! and tuple/record eta-reduction in strictly `O(1)` per node.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +13,7 @@ use zed_hash::{FastHashMap, FastHashSet};
 use zed_intern::SymId;
 use zed_zir::{ConstVal, JvpMode, NodeId, NodeKind, PrimOp, ValueId, ZirModule, ZirType};
 
+use super::cleanup_cse::{ConstKey, CseKey, build_cse_key, can_reuse_val, try_fold_const_prim};
 use crate::ad_opt::cleanup_pred::{
     any_atom_union, extract_record_key_sym, has_atom_union, is_const_finite_nonneg,
     is_const_neg_one, is_const_neg_zero, is_const_non_neg_zero, is_const_one, is_const_pos_zero,
@@ -23,6 +25,8 @@ use crate::ad_opt::{AdOptConfig, AdOptStats};
 pub(super) struct RegionFoldState {
     pub(super) reg_vals: FastHashSet<ValueId>,
     consts: FastHashMap<ValueId, ConstVal>,
+    const_dedup: FastHashMap<ConstKey, ValueId>,
+    cse: FastHashMap<CseKey, ValueId>,
     tuples: FastHashMap<ValueId, Vec<ValueId>>,
     tuple_gets: FastHashMap<ValueId, (ValueId, u32)>,
     records: FastHashMap<ValueId, FastHashMap<SymId, ValueId>>,
@@ -39,6 +43,8 @@ impl RegionFoldState {
         Self {
             reg_vals,
             consts: FastHashMap::default(),
+            const_dedup: FastHashMap::default(),
+            cse: FastHashMap::default(),
             tuples: FastHashMap::default(),
             tuple_gets: FastHashMap::default(),
             records: FastHashMap::default(),
@@ -48,6 +54,19 @@ impl RegionFoldState {
             nonneg_finite: FastHashSet::default(),
         }
     }
+
+    fn record_const(&mut self, out: ValueId, cv: ConstVal) {
+        if is_const_non_neg_zero(&cv) {
+            self.non_neg_zero.insert(out);
+        }
+        if is_const_finite_nonneg(&cv) {
+            self.nonneg_finite.insert(out);
+        }
+        if let Some(ck) = ConstKey::from_val(&cv) {
+            self.const_dedup.entry(ck).or_insert(out);
+        }
+        self.consts.insert(out, cv);
+    }
 }
 
 pub(super) fn try_alias_node(
@@ -55,6 +74,7 @@ pub(super) fn try_alias_node(
     nid: NodeId,
     config: &AdOptConfig,
     aliases: &mut FastHashMap<ValueId, ValueId>,
+    const_overrides: &mut FastHashMap<NodeId, ConstVal>,
     st: &mut RegionFoldState,
     stats: &mut AdOptStats,
 ) {
@@ -66,16 +86,30 @@ pub(super) fn try_alias_node(
     match kind {
         NodeKind::Const(cid) => {
             if let Some(cv) = src.const_val(cid) {
-                if is_const_non_neg_zero(cv) {
-                    st.non_neg_zero.insert(out);
+                if let Some(ck) = ConstKey::from_val(cv)
+                    && let Some(&prev) = st.const_dedup.get(&ck)
+                    && can_reuse_val(src, &st.reg_vals, prev, out)
+                {
+                    aliases.insert(out, prev);
+                    return;
                 }
-                if is_const_finite_nonneg(cv) {
-                    st.nonneg_finite.insert(out);
-                }
-                st.consts.insert(out, cv.clone());
+                st.record_const(out, cv.clone());
             }
         }
-        NodeKind::Prim(op) => try_alias_prim(src, op, ins, out, config, aliases, st, stats),
+        NodeKind::Prim(op) => {
+            try_alias_prim(
+                src,
+                nid,
+                op,
+                ins,
+                out,
+                config,
+                aliases,
+                const_overrides,
+                st,
+                stats,
+            );
+        }
         _ => {}
     }
 }
@@ -86,11 +120,13 @@ pub(super) fn try_alias_node(
 )]
 fn try_alias_prim(
     src: &ZirModule,
+    nid: NodeId,
     op: PrimOp,
     ins: &[ValueId],
     out: ValueId,
     config: &AdOptConfig,
     aliases: &mut FastHashMap<ValueId, ValueId>,
+    const_overrides: &mut FastHashMap<NodeId, ConstVal>,
     st: &mut RegionFoldState,
     stats: &mut AdOptStats,
 ) {
@@ -160,12 +196,65 @@ fn try_alias_prim(
                 stats.tuple_projections_folded += 1;
             }
         }
-        _ => {
-            if let Some(target) = simplify_scalar_prim(src, op, ins, out, config.mode, aliases, st)
-            {
-                aliases.insert(out, target);
-                stats.identities_folded += 1;
-            }
+        _ => try_alias_scalar(
+            src,
+            nid,
+            op,
+            ins,
+            out,
+            config,
+            aliases,
+            const_overrides,
+            st,
+            stats,
+        ),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies scalar algebraic identity, exact constant fold, and pure CSE"
+)]
+fn try_alias_scalar(
+    src: &ZirModule,
+    nid: NodeId,
+    op: PrimOp,
+    ins: &[ValueId],
+    out: ValueId,
+    config: &AdOptConfig,
+    aliases: &mut FastHashMap<ValueId, ValueId>,
+    const_overrides: &mut FastHashMap<NodeId, ConstVal>,
+    st: &mut RegionFoldState,
+    stats: &mut AdOptStats,
+) {
+    if let Some(target) = simplify_scalar_prim(src, op, ins, out, config.mode, aliases, st) {
+        aliases.insert(out, target);
+        stats.identities_folded += 1;
+        return;
+    }
+    let resolved: Vec<ValueId> = ins.iter().map(|&v| resolve_alias(aliases, v)).collect();
+    if let Some(cv) = try_fold_const_prim(src, op, &resolved, out, &st.consts) {
+        if let Some(ck) = ConstKey::from_val(&cv)
+            && let Some(&prev) = st.const_dedup.get(&ck)
+            && can_reuse_val(src, &st.reg_vals, prev, out)
+        {
+            aliases.insert(out, prev);
+            stats.identities_folded += 1;
+            return;
+        }
+        const_overrides.insert(nid, cv.clone());
+        st.record_const(out, cv);
+        stats.identities_folded += 1;
+        return;
+    }
+    if let Some(key) = build_cse_key(src, op, &resolved, out, config.mode, &st.consts) {
+        if let Some(&prev) = st.cse.get(&key)
+            && can_reuse_val(src, &st.reg_vals, prev, out)
+        {
+            aliases.insert(out, prev);
+            stats.identities_folded += 1;
+        } else {
+            st.cse.insert(key, out);
         }
     }
 }

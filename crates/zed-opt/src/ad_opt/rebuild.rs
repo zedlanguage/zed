@@ -1,6 +1,7 @@
 //! Strictly iterative `ModuleBuilder` reconstruction for AD ZIR modules,
-//! applying region-local value aliases and dead-node filters while preserving
-//! all top-level [`zed_zir::FuncId`] indices 1-to-1 in `O(V + E)` time.
+//! applying region-local value aliases, constant-folded overrides, and
+//! dead-node filters while preserving all top-level [`zed_zir::FuncId`] indices
+//! 1-to-1 in `O(V + E)` time.
 
 #![forbid(unsafe_code)]
 
@@ -13,16 +14,16 @@ use zed_zir::{
     PortOp, PrimOp, RegionId, RegionKind, ValueId, ZirError, ZirModule,
 };
 
-pub(super) struct CopyJob {
-    pub(super) orig_rid: RegionId,
-    pub(super) dst_rid: RegionId,
-    pub(super) dst_params: Vec<ValueId>,
+pub(crate) struct CopyJob {
+    pub(crate) orig_rid: RegionId,
+    pub(crate) dst_rid: RegionId,
+    pub(crate) dst_params: Vec<ValueId>,
 }
 
 /// Latching wrapper over [`ModuleBuilder`] that records the first [`ZirError`]
 /// once and surfaces it cleanly from [`Self::finish`].
 pub(crate) struct AdBuilder {
-    pub(super) inner: ModuleBuilder,
+    pub(crate) inner: ModuleBuilder,
     err: Option<ZirError>,
 }
 
@@ -34,7 +35,7 @@ impl AdBuilder {
         }
     }
 
-    pub(super) fn latch<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
+    pub(crate) fn latch<T>(&mut self, res: Result<T, ZirError>, fallback: T) -> T {
         match res {
             Ok(v) => v,
             Err(e) => {
@@ -220,6 +221,7 @@ impl AdBuilder {
 struct CopyFilter<'a> {
     aliases: &'a FastHashMap<ValueId, ValueId>,
     dead_nodes: &'a FastHashSet<NodeId>,
+    const_overrides: &'a FastHashMap<NodeId, ConstVal>,
     topo_orders: &'a [Vec<NodeId>],
     crypto_regs: &'a [bool],
     par_fork_plan_idx: FastHashMap<NodeId, usize>,
@@ -229,16 +231,26 @@ struct CopyFilter<'a> {
 pub(crate) fn copy_module_into_builder(src: &ZirModule) -> AdBuilder {
     let empty_aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let empty_dead: FastHashSet<NodeId> = FastHashSet::default();
+    let empty_overrides: FastHashMap<NodeId, ConstVal> = FastHashMap::default();
     let topo = super::cleanup::compute_region_topo_orders(src);
     let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
-    rebuild_module_into_builder(src, &empty_aliases, &empty_dead, &topo, &crypto_regs)
+    rebuild_module_into_builder(
+        src,
+        &empty_aliases,
+        &empty_dead,
+        &empty_overrides,
+        &topo,
+        &crypto_regs,
+    )
 }
 
-/// Rebuilds `src` into a fresh [`AdBuilder`] applying `aliases` and skipping `dead_nodes`.
+/// Rebuilds `src` into a fresh [`AdBuilder`] applying `aliases`, `const_overrides`,
+/// and skipping `dead_nodes`.
 pub(crate) fn rebuild_module_into_builder(
     src: &ZirModule,
     aliases: &FastHashMap<ValueId, ValueId>,
     dead_nodes: &FastHashSet<NodeId>,
+    const_overrides: &FastHashMap<NodeId, ConstVal>,
     topo_orders: &[Vec<NodeId>],
     crypto_regs: &[bool],
 ) -> AdBuilder {
@@ -269,6 +281,7 @@ pub(crate) fn rebuild_module_into_builder(
     let filter = CopyFilter {
         aliases,
         dead_nodes,
+        const_overrides,
         topo_orders,
         crypto_regs,
         par_fork_plan_idx: super::rebuild_par::build_par_fork_plan_index(src),
@@ -316,26 +329,31 @@ fn copy_region_filtered(
         let span = src.node_span(nid).unwrap_or(Span::synthetic());
         let orig_in = src.node_inputs(nid).unwrap_or(&[]);
         let orig_out = src.node_outputs(nid).unwrap_or(&[]);
-        let mapped_in: Vec<ValueId> = orig_in
-            .iter()
-            .map(|&v| lookup_mapped_val(b, val_map, filter.aliases, v))
-            .collect();
         let out_facts: Vec<EdgeFact> = orig_out
             .iter()
             .map(|&v| src.edge_fact(v).cloned().unwrap_or_else(EdgeFact::unknown))
             .collect();
-        let dst_outs = emit_copied_node(
-            src,
-            b,
-            job.dst_rid,
-            (nid, kind),
-            &mapped_in,
-            &out_facts,
-            span,
-            is_crypto,
-            &filter.par_fork_plan_idx,
-            worklist,
-        );
+        let dst_outs = if let Some(cv) = filter.const_overrides.get(&nid) {
+            let first = out_facts.first().cloned().unwrap_or_else(EdgeFact::unknown);
+            vec![b.emit_const(job.dst_rid, cv.clone(), first, span)]
+        } else {
+            let mapped_in: Vec<ValueId> = orig_in
+                .iter()
+                .map(|&v| lookup_mapped_val(b, val_map, filter.aliases, v))
+                .collect();
+            emit_copied_node(
+                src,
+                b,
+                job.dst_rid,
+                (nid, kind),
+                &mapped_in,
+                &out_facts,
+                span,
+                is_crypto,
+                &filter.par_fork_plan_idx,
+                worklist,
+            )
+        };
         for (&ov, &dv) in orig_out.iter().zip(dst_outs.iter()) {
             val_map.insert(ov, dv);
         }

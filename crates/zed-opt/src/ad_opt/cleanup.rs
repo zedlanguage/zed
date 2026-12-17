@@ -1,20 +1,28 @@
 //! Strictly iterative `O(V + E)` AD ZIR cleanup pass (`optimize_ad_module`):
 //! strict-IEEE & `#reals` algebraic zero/unit cotangent identities,
+//! bit-exact constant folding & pure CSE, pure AD callee inlining,
 //! `TupleGet(TupleMake)` & `RecordGet(RecordMake/RecordWith)` projection folding,
 //! tuple/record eta-reduction, `Theta`/`Gamma` tuple scalarization, and backward
 //! liveness dead-node elimination preserving `FuncId`s 1-to-1.
 
 #![forbid(unsafe_code)]
 
+#[path = "cleanup_cse.rs"]
+mod cleanup_cse;
 #[path = "cleanup_fold.rs"]
 mod cleanup_fold;
+#[path = "inline_ad.rs"]
+mod inline_ad;
+#[cfg(test)]
+#[path = "inline_ad_tests.rs"]
+mod inline_ad_tests;
 #[path = "scalarize.rs"]
 mod scalarize;
 
 use zed_ds::{DiGraphBuilder, Id, NodeId as DsNodeId, topo_sort};
 use zed_hash::{FastHashMap, FastHashSet};
 use zed_zir::{
-    ApplyTarget, JvpMode, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule,
+    ApplyTarget, ConstVal, JvpMode, NodeId, NodeKind, RegionId, ValueId, ValueOrigin, ZirModule,
     validate_module,
 };
 
@@ -22,6 +30,8 @@ use self::cleanup_fold::{RegionFoldState, try_alias_node};
 use super::cleanup_pred::is_dce_safe_node;
 use super::rebuild::{rebuild_module_into_builder, resolve_alias};
 use super::{AdOptConfig, AdOptError, AdOptResult, AdOptStats};
+
+const MAX_INLINE_ROUNDS: usize = 2;
 
 /// Simplifies AD-generated RVSDG ZIR in strictly iterative `O(V + E)` time,
 /// preserving all top-level [`zed_zir::FuncId`]s 1-to-1 and returning a validated module.
@@ -35,6 +45,14 @@ pub fn optimize_ad_module(
         ..AdOptStats::default()
     };
     let mut cur = run_cleanup_pass(module, config, &mut stats)?;
+    for _ in 0..MAX_INLINE_ROUNDS {
+        let topo = compute_region_topo_orders(&cur);
+        let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(&cur);
+        let Some(inlined) = inline_ad::inline_ad_callees(&cur, &topo, &crypto_regs)? else {
+            break;
+        };
+        cur = run_cleanup_pass(&inlined, config, &mut stats)?;
+    }
     if config.fold_tuple_projections {
         let topo = compute_region_topo_orders(&cur);
         let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(&cur);
@@ -56,9 +74,17 @@ fn run_cleanup_pass(
 ) -> Result<ZirModule, AdOptError> {
     let topo_orders = compute_region_topo_orders(src);
     let crypto_regs = crate::laws::cryptosafe::build_cryptosafe_regions(src);
-    let (aliases, dead_nodes) = analyze_module(src, &topo_orders, &crypto_regs, config, stats);
-    let out = rebuild_module_into_builder(src, &aliases, &dead_nodes, &topo_orders, &crypto_regs)
-        .finish()?;
+    let (aliases, dead_nodes, const_overrides) =
+        analyze_module(src, &topo_orders, &crypto_regs, config, stats);
+    let out = rebuild_module_into_builder(
+        src,
+        &aliases,
+        &dead_nodes,
+        &const_overrides,
+        &topo_orders,
+        &crypto_regs,
+    )
+    .finish()?;
     Ok(out)
 }
 
@@ -98,16 +124,23 @@ pub(super) fn compute_region_topo_orders(src: &ZirModule) -> Vec<Vec<NodeId>> {
 const AD_HELPER_SYM_LO: u32 = 0x7800_0000;
 const AD_HELPER_SYM_HI: u32 = 0x7FFF_FFFF;
 
+type AnalyzeOut = (
+    FastHashMap<ValueId, ValueId>,
+    FastHashSet<NodeId>,
+    FastHashMap<NodeId, ConstVal>,
+);
+
 fn analyze_module(
     src: &ZirModule,
     topo_orders: &[Vec<NodeId>],
     crypto_regs: &[bool],
     config: &AdOptConfig,
     stats: &mut AdOptStats,
-) -> (FastHashMap<ValueId, ValueId>, FastHashSet<NodeId>) {
+) -> AnalyzeOut {
     let reg_modes = compute_region_modes(src, config.mode, crypto_regs);
     let mut aliases: FastHashMap<ValueId, ValueId> = FastHashMap::default();
     let mut dead_nodes: FastHashSet<NodeId> = FastHashSet::default();
+    let mut const_overrides: FastHashMap<NodeId, ConstVal> = FastHashMap::default();
     for (rid, reg) in src.regions.iter_enumerated() {
         if crypto_regs.get(rid.index()).copied().unwrap_or(false) {
             continue;
@@ -121,7 +154,15 @@ fn analyze_module(
             for &ov in src.node_outputs(nid).unwrap_or(&[]) {
                 st.reg_vals.insert(ov);
             }
-            try_alias_node(src, nid, &reg_cfg, &mut aliases, &mut st, stats);
+            try_alias_node(
+                src,
+                nid,
+                &reg_cfg,
+                &mut aliases,
+                &mut const_overrides,
+                &mut st,
+                stats,
+            );
         }
     }
     if config.eliminate_dead_nodes {
@@ -135,13 +176,14 @@ fn analyze_module(
                 &topo_orders[rid.index()],
                 is_crypto,
                 &aliases,
+                &const_overrides,
                 &mut live,
                 &mut dead_nodes,
                 stats,
             );
         }
     }
-    (aliases, dead_nodes)
+    (aliases, dead_nodes, const_overrides)
 }
 
 fn regions_postorder(src: &ZirModule) -> Vec<RegionId> {
@@ -280,6 +322,7 @@ fn mark_dead_nodes_in_region(
     topo_nodes: &[NodeId],
     is_crypto: bool,
     aliases: &FastHashMap<ValueId, ValueId>,
+    const_overrides: &FastHashMap<NodeId, ConstVal>,
     live: &mut FastHashSet<ValueId>,
     dead_nodes: &mut FastHashSet<NodeId>,
     stats: &mut AdOptStats,
@@ -297,8 +340,10 @@ fn mark_dead_nodes_in_region(
         let must_keep =
             is_crypto || !is_dce_safe_node(src, nid) || outs.iter().any(|v| live.contains(v));
         if must_keep {
-            for &iv in src.node_inputs(nid).unwrap_or(&[]) {
-                live.insert(resolve_alias(aliases, iv));
+            if !const_overrides.contains_key(&nid) {
+                for &iv in src.node_inputs(nid).unwrap_or(&[]) {
+                    live.insert(resolve_alias(aliases, iv));
+                }
             }
         } else {
             dead_nodes.insert(nid);

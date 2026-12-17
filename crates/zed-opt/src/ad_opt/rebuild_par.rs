@@ -30,7 +30,7 @@ pub(super) fn alloc_branch_regions(
     clippy::too_many_arguments,
     reason = "dispatches ParBool, ParFork, and DagSchedule reconstruction into AdBuilder"
 )]
-pub(super) fn emit_copied_par_or_dag(
+pub(crate) fn emit_copied_par_or_dag(
     src: &ZirModule,
     b: &mut AdBuilder,
     dst_rid: RegionId,
