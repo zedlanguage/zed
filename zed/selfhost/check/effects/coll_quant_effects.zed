@@ -1,0 +1,223 @@
+//! `@cryptosafe` full-scan marking and backward demand-cone effect checking (`E_PAR_BOOL_WRITES_EXTERNAL` /
+//! `E_PAR_BOOL_ORDER_DEPENDENT_READ` + `@sequential` opt-in) for collection quantifiers
+//! (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/effects/coll_quant_effects.rs
+
+import check.effects.cryptosafe_bind.{CryptoScan};
+
+import check.effects.cryptosafe_prop.{expr_secret_mask};
+
+import check.effects.par_bool_diag.{
+  EffectSiteKind,
+  OperandEffectTrace,
+  emit_cryptosafe_full_scan_note,
+  emit_par_bool_effect_error,
+};
+
+import check.s3_core.env.{CheckEnv, ResolvedView, rv_expr_resolution};
+
+import intern.interner.{StringInterner, interner_resolve};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{AstArena, arena_expr, arena_expr_count, arena_expr_span};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{ParBoolOp};
+
+import syntax.ast.ids.{ExprId};
+
+/// Quantifier effect entry supplied by the typechecker for parallel effect validation.
+struct QuantEffectSite { expr_id: ExprId, is_all: bool, is_pred_quant: bool, arity: int }
+
+/// Marks `@cryptosafe` collection quantifiers, `in`/`not in`/`contains`, and `>< (&&&)`/`>< (|||)`
+/// expressions touching secret operands as full-scan in [full_scan].
+quant_full_scans(
+  ast: AstArena,
+  resolved: ResolvedView,
+  scan: CryptoScan,
+  memo: Map(int, int),
+  full_scan: Set(int),
+) -> (Map(int, int), Set(int)) {
+  n = arena_expr_count(ast);
+  st = loop raw {
+    initial .mm = memo;
+    initial .fs = full_scan;
+    while raw < n;
+    cs_mask = scan.cryptosafe_exprs.get(raw) else #notFound -> 0;
+    if cs_mask != 0 {
+      kids = quant_secret_children(ast, raw);
+      if kids.len > 0 {
+        chk = loop i {
+          initial .m0 = mm;
+          initial .hit = false;
+          while i < kids.len && !hit;
+          kid = kids[i] else #outOfBounds -> 0;
+          dep = expr_secret_mask(ast, resolved, scan, kid, m0);
+          m0' = dep.memo;
+          hit' = bitAnd(dep.mask, cs_mask) != 0;
+        };
+        mm' = chk.m0;
+        fs' = if chk.hit then fs.insert(raw) else fs;
+      };
+    };
+  };
+  (st.mm, st.fs)
+}
+
+local quant_secret_children(ast: AstArena, raw: int) -> [int] = match arena_expr(ast, raw) {
+  #methodCall(mc) -> match mc.args[0] {
+    #outOfBounds -> [mc.receiver],
+    a0 -> match a0.value { #none -> [mc.receiver], v -> [mc.receiver, v] },
+  },
+  #field(f) -> [f.receiver],
+  #binary(b) -> match b.op {
+    #in -> [b.lhs, b.rhs],
+    #notIn -> [b.lhs, b.rhs],
+    #reduce -> [b.lhs, b.rhs],
+    _ -> [],
+  },
+  _ -> [],
+};
+
+/// Returns `true` when [annots] contains `@sequential`.
+has_sequential_annot(annots: [Annot], interner: StringInterner) -> bool = loop i {
+  initial .hit = false;
+  while i < annots.len && !hit;
+  hit' = match annots[i] { #outOfBounds -> false, a -> interner_resolve(interner, a.name) == "sequential" };
+}.hit;
+
+/// Collects expression IDs annotated with `@sequential`.
+collect_sequential_exprs(ast: AstArena, interner: StringInterner) -> Set(int) {
+  n = arena_expr_count(ast);
+  loop raw {
+    initial .out: Set(int) = Set();
+    while raw < n;
+    out' = match arena_expr(ast, raw) {
+      #annotated(a) -> if has_sequential_annot(a.annots, interner) { out.insert(raw).insert(a.expr) } else {
+        out
+      },
+      _ -> out,
+    };
+  }.out
+}
+
+/// Checks parallel collection quantifier [sites] for external writes or order-dependent external reads unless
+/// opted out via `@sequential`, and emits `N_CRYPTOSAFE_PAR_BOOL_FULL_SCAN` notes for secret quantifiers.
+check_coll_quant_effects(
+  env: CheckEnv,
+  ast: AstArena,
+  resolved: ResolvedView,
+  interner: StringInterner,
+  source: Utf8String | #none,
+  full_scan: Set(int),
+  sites: [QuantEffectSite],
+  writes_expr: Set(int),
+  order_read_expr: Set(int),
+  writes_def: Set(int),
+  order_read_def: Set(int),
+) -> CheckEnv {
+  seq_set = collect_sequential_exprs(ast, interner);
+  loop i {
+    initial .cur = env;
+    while i < sites.len;
+    cur' = match sites[i] {
+      #outOfBounds -> cur,
+      site -> check_one_quant_site(
+        cur,
+        ast,
+        resolved,
+        source,
+        full_scan,
+        seq_set,
+        site,
+        writes_expr,
+        order_read_expr,
+        writes_def,
+        order_read_def,
+      ),
+    };
+  }.cur
+}
+
+local check_one_quant_site(
+  env: CheckEnv,
+  ast: AstArena,
+  resolved: ResolvedView,
+  source: Utf8String | #none,
+  full_scan: Set(int),
+  seq_set: Set(int),
+  site: QuantEffectSite,
+  writes_expr: Set(int),
+  order_read_expr: Set(int),
+  writes_def: Set(int),
+  order_read_def: Set(int),
+) -> CheckEnv {
+  par_op: ParBoolOp = if site.is_all then #and else #or;
+  par_span = match arena_expr_span(ast, site.expr_id) { #none -> span_synthetic(), s -> s };
+  env1 = if full_scan.contains(site.expr_id) { emit_cryptosafe_full_scan_note(env, par_span, par_op) } else {
+    env
+  };
+  if !site.is_pred_quant || site.arity == 0 || seq_set.contains(site.expr_id) { env1 } else {
+    pred_opt = match arena_expr(ast, site.expr_id) {
+      #methodCall(mc) -> match mc.args[0] { #outOfBounds -> #none, a0 -> a0.value },
+      _ -> #none,
+    };
+    match pred_opt {
+      #none -> env1,
+      pred_eid -> if seq_set.contains(pred_eid) { env1 } else {
+        (writes, order_dep, site_eid) = inspect_pred_effects(
+          ast,
+          resolved,
+          pred_eid,
+          writes_expr,
+          order_read_expr,
+          writes_def,
+          order_read_def,
+        );
+        if !writes && !order_dep { env1 } else {
+          pred_span = match arena_expr_span(ast, pred_eid) { #none -> par_span, s -> s };
+          site_span = match arena_expr_span(ast, site_eid) { #none -> pred_span, s -> s };
+          site_kind: EffectSiteKind = if writes then #write else #orderDepRead;
+          label = if writes { "external write in quantifier predicate" } else {
+            "order-dependent external read in quantifier predicate"
+          };
+          trace = OperandEffectTrace(
+            operand_index: 0,
+            operand_span: pred_span,
+            site_span:,
+            site_kind:,
+            site_label: label,
+            binding_name: #none,
+            binding_rhs_span: #none,
+            hops: [],
+          );
+          emit_par_bool_effect_error(env1, source, par_span, par_op, trace)
+        }
+      },
+    }
+  }
+}
+
+/// Inspects a quantifier predicate expression for external writes or order-dependent external reads.
+inspect_pred_effects(
+  ast: AstArena,
+  resolved: ResolvedView,
+  pred_eid: ExprId,
+  writes_expr: Set(int),
+  order_read_expr: Set(int),
+  writes_def: Set(int),
+  order_read_def: Set(int),
+) -> (bool, bool, ExprId) {
+  inner = match arena_expr(ast, pred_eid) { #annotated(a) -> a.expr, _ -> pred_eid };
+  match arena_expr(ast, inner) {
+    #lambda(lam) -> (writes_expr.contains(lam.body), order_read_expr.contains(lam.body), lam.body),
+    #name(_) -> match rv_expr_resolution(resolved, inner) {
+      #resSingle(def_id) -> (writes_def.contains(def_id.raw), order_read_def.contains(def_id.raw), inner),
+      _ -> (false, false, inner),
+    },
+    _ -> (writes_expr.contains(inner), order_read_expr.contains(inner), inner),
+  }
+}

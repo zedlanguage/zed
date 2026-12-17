@@ -1,0 +1,337 @@
+//! `zed-kernel` elaboration for Wave Q1 collection quantifiers (`any`, `all`, `none`, `count(p)`), uniform
+//! `isEmpty`/`nonEmpty`, `Array`/`Bytes` membership, and `Set` predicates (`isSubsetOf`, `isDisjoint`)
+//! (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_coll_quant/mod.rs
+
+import check.coll_quant.{CollQuantCarrier, CollQuantKind, QuantCollOp};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import check.elab.kernel_coll_quant.loops.{
+  emit_kbool_loop,
+  emit_kcounted_loop,
+  fetch_kiter_kv,
+  kquant_bool,
+  kquant_int,
+  kquant_let,
+  kquant_prim,
+  kquant_var,
+  prepare_kiter,
+};
+
+import intern.interner.{SymId};
+
+import kernel.term.{MatchArm, pat_alloc};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+/// Emits `zed-kernel` oracle terms matching `lower_coll_quant` 1-for-1.
+emit_kquant_coll_prim(
+  ctx: KernelLowerer,
+  op: QuantCollOp,
+  args: [TermId],
+  unbounded: bool,
+  full_scan: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  a0 = args[0] else #outOfBounds -> TermId(raw: 0);
+  a1 = args[1] else #outOfBounds -> TermId(raw: 0);
+  match op {
+    #collIsEmpty(carrier, negated) -> emit_kis_empty(ctx, a0, carrier, negated, span),
+    #arrayContains -> emit_kseq_contains(ctx, a0, a1, false, false, full_scan, span),
+    #arrayNotContains -> emit_kseq_contains(ctx, a0, a1, false, true, full_scan, span),
+    #bytesContains -> emit_kseq_contains(ctx, a0, a1, true, false, full_scan, span),
+    #bytesNotContains -> emit_kseq_contains(ctx, a0, a1, true, true, full_scan, span),
+    #setIsSubsetOf -> emit_kset_subset(ctx, a0, a1, span),
+    #setIsDisjoint -> emit_kset_disjoint(ctx, a0, a1, span),
+    #collQuant(kind, carrier, arity) -> {
+      pred: TermId | #none = if arity == 0 then #none else a1;
+      emit_kquant(ctx, a0, pred, kind, carrier, arity, unbounded, full_scan, span)
+    },
+    #collCountPred(carrier, arity) -> emit_kcount_pred(ctx, a0, a1, carrier, arity, span),
+  }
+}
+
+local kguard_non_atom(
+  ctx: KernelLowerer,
+  val: TermId,
+  span: Span,
+  build_ok: (KernelLowerer, SymId) -> (KernelLowerer, TermId),
+) -> (KernelLowerer, TermId) {
+  (c1, val_s) = kfresh_sym(ctx);
+  (c2, v1) = kquant_var(c1, val_s, span);
+  (c3, atom_br) = kquant_var(c2, val_s, span);
+  (c4, ok_br) = build_ok(c3, val_s);
+  (ar1, pa) = pat_alloc(c4.arena, #anyAtom(#none));
+  (ar2, pw) = pat_alloc(ar1, #wildcard);
+  arms = [MatchArm(pattern: pa, body: atom_br), MatchArm(pattern: pw, body: ok_br)];
+  (c5, m) = kalloc(c4 with { arena = ar2 }, #matchExpr(v1, arms), span);
+  kquant_let(c5, val_s, val, m, span)
+}
+
+local kcarrier_len_prim(carrier: CollQuantCarrier) -> Prim = match carrier {
+  #array -> #arrayLen,
+  #map -> #count,
+  #set -> #count,
+  #range -> #count,
+  #bytes -> #bytesLen,
+  #str -> #strLen,
+  #intervalSet -> #intervalSetCount,
+};
+
+local emit_kis_empty(
+  ctx: KernelLowerer,
+  coll: TermId,
+  carrier: CollQuantCarrier,
+  negated: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, c_s) -> {
+    (c1, cv) = kquant_var(c, c_s, span);
+    (c2, len) = kquant_prim(c1, kcarrier_len_prim(carrier), [cv], span);
+    (c3, zero) = kquant_int(c2, 0, span);
+    (c4, is_emp) = kquant_prim(c3, #eq, [len, zero], span);
+    if negated { kquant_prim(c4, #not, [is_emp], span) } else { (c4, is_emp) }
+  },
+);
+
+local emit_kseq_contains(
+  ctx: KernelLowerer,
+  coll: TermId,
+  target: TermId,
+  is_bytes: bool,
+  negated: bool,
+  full_scan: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  len_p: Prim = if is_bytes then #bytesLen else #arrayLen;
+  get_p: Prim = if is_bytes then #bytesGet else #tupleGet;
+  kguard_non_atom(
+    ctx,
+    coll,
+    span,
+    (c, c_s) -> kguard_non_atom(
+      c,
+      target,
+      span,
+      (c1, t_s) -> {
+        (c2, cv) = kquant_var(c1, c_s, span);
+        (c3, len) = kquant_prim(c2, len_p, [cv], span);
+        (c4, found) = emit_kbool_loop(
+          c3,
+          len,
+          false,
+          true,
+          full_scan,
+          span,
+          (c5, idx) -> {
+            (c6, cv2) = kquant_var(c5, c_s, span);
+            (c7, el) = kquant_prim(c6, get_p, [cv2, idx], span);
+            (c8, tv) = kquant_var(c7, t_s, span);
+            kquant_prim(c8, #eq, [el, tv], span)
+          },
+        );
+        if negated { kquant_prim(c4, #not, [found], span) } else { (c4, found) }
+      },
+    ),
+  )
+}
+
+local emit_kset_subset(ctx: KernelLowerer, a: TermId, b: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  a,
+  span,
+  (c, a_s) -> kguard_non_atom(
+    c,
+    b,
+    span,
+    (c1, b_s) -> {
+      (c2, av) = kquant_var(c1, a_s, span);
+      (c3, bv) = kquant_var(c2, b_s, span);
+      (c4, la) = kquant_prim(c3, #count, [av], span);
+      (c5, lb) = kquant_prim(c4, #count, [bv], span);
+      (c6, fits) = kquant_prim(c5, #le, [la, lb], span);
+      (c7, elems_s) = kfresh_sym(c6);
+      (c8, av2) = kquant_var(c7, a_s, span);
+      (c9, elems) = kquant_prim(c8, #seqOrderedValues, [av2], span);
+      (c10, ev1) = kquant_var(c9, elems_s, span);
+      (c11, len) = kquant_prim(c10, #arrayLen, [ev1], span);
+      (c12, ok) = emit_kbool_loop(
+        c11,
+        len,
+        true,
+        false,
+        false,
+        span,
+        (c13, idx) -> {
+          (c14, ev2) = kquant_var(c13, elems_s, span);
+          (c15, el) = kquant_prim(c14, #tupleGet, [ev2, idx], span);
+          (c16, bv2) = kquant_var(c15, b_s, span);
+          kquant_prim(c16, #containsKey, [el, bv2], span)
+        },
+      );
+      (c17, scan) = kquant_let(c12, elems_s, elems, ok, span);
+      (c18, fval) = kquant_bool(c17, false, span);
+      kalloc(c18, #ifExpr(fits, scan, fval), span)
+    },
+  ),
+);
+
+local emit_kdisjoint_scan(ctx: KernelLowerer, small_s: SymId, large_s: SymId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, elems_s) = kfresh_sym(ctx);
+  (c2, sv) = kquant_var(c1, small_s, span);
+  (c3, elems) = kquant_prim(c2, #seqOrderedValues, [sv], span);
+  (c4, ev1) = kquant_var(c3, elems_s, span);
+  (c5, len) = kquant_prim(c4, #arrayLen, [ev1], span);
+  (c6, ok) = emit_kbool_loop(
+    c5,
+    len,
+    true,
+    false,
+    false,
+    span,
+    (c7, idx) -> {
+      (c8, ev2) = kquant_var(c7, elems_s, span);
+      (c9, el) = kquant_prim(c8, #tupleGet, [ev2, idx], span);
+      (c10, lv) = kquant_var(c9, large_s, span);
+      (c11, hit) = kquant_prim(c10, #containsKey, [el, lv], span);
+      kquant_prim(c11, #not, [hit], span)
+    },
+  );
+  kquant_let(c6, elems_s, elems, ok, span)
+}
+
+local emit_kset_disjoint(ctx: KernelLowerer, a: TermId, b: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  a,
+  span,
+  (c, a_s) -> kguard_non_atom(
+    c,
+    b,
+    span,
+    (c1, b_s) -> {
+      (c2, av) = kquant_var(c1, a_s, span);
+      (c3, bv) = kquant_var(c2, b_s, span);
+      (c4, la) = kquant_prim(c3, #count, [av], span);
+      (c5, lb) = kquant_prim(c4, #count, [bv], span);
+      (c6, a_le_b) = kquant_prim(c5, #le, [la, lb], span);
+      (c7, then_br) = emit_kdisjoint_scan(c6, a_s, b_s, span);
+      (c8, else_br) = emit_kdisjoint_scan(c7, b_s, a_s, span);
+      kalloc(c8, #ifExpr(a_le_b, then_br, else_br), span)
+    },
+  ),
+);
+
+local emit_kquant(
+  ctx: KernelLowerer,
+  coll: TermId,
+  pred_opt: TermId | #none,
+  kind: CollQuantKind,
+  carrier: CollQuantCarrier,
+  arity: int,
+  unbounded: bool,
+  full_scan: bool,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  is_all = match kind { #all -> true, #any -> false, #none -> false };
+  is_none = match kind { #none -> true, #any -> false, #all -> false };
+  kguard_non_atom(
+    ctx,
+    coll,
+    span,
+    (c, c_s) -> {
+      (c1, p_s, p_bind) = match pred_opt {
+        #none -> (c, #none, #none),
+        pt -> {
+          (ca, ps) = kfresh_sym(c);
+          (ca, ps, pt)
+        },
+      };
+      (c2, src_s, src_bind, len_opt) = prepare_kiter(c1, c_s, carrier, arity, unbounded, span);
+      (c3, res) = emit_kbool_loop(
+        c2,
+        len_opt,
+        is_all,
+        !is_all,
+        full_scan,
+        span,
+        (c4, idx) -> {
+          (c5, k, v) = fetch_kiter_kv(c4, c_s, src_s, carrier, arity, idx, span);
+          match p_s {
+            #none -> (c5, v),
+            ps -> {
+              (c6, pv) = kquant_var(c5, ps, span);
+              call_args = if arity == 2 then [k, v] else [v];
+              kalloc(c6, #app(pv, call_args), span)
+            },
+          }
+        },
+      );
+      (c4, out) = if is_none { kquant_prim(c3, #not, [res], span) } else { (c3, res) };
+      (c5, with_src) = match src_bind { #none -> (c4, out), sb -> kquant_let(c4, src_s, sb, out, span) };
+      match p_s {
+        #none -> (c5, with_src),
+        ps -> match p_bind { #none -> (c5, with_src), pb -> kquant_let(c5, ps, pb, with_src, span) },
+      }
+    },
+  )
+}
+
+local emit_kcount_pred(
+  ctx: KernelLowerer,
+  coll: TermId,
+  pred: TermId,
+  carrier: CollQuantCarrier,
+  arity: int,
+  span: Span,
+) -> (KernelLowerer, TermId) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, c_s) -> {
+    (c1, p_s) = kfresh_sym(c);
+    (c2, src_s, src_bind, len_opt) = prepare_kiter(c1, c_s, carrier, arity, false, span);
+    (c3, zero) = kquant_int(c2, 0, span);
+    (c4, body) = match len_opt {
+      #none -> (c3, zero),
+      len_t -> emit_kcounted_loop(
+        c3,
+        len_t,
+        zero,
+        span,
+        (c5, idx, acc) -> {
+          (c6, acc_s) = kfresh_sym(c5);
+          (c7, k, v) = fetch_kiter_kv(c6, c_s, src_s, carrier, arity, idx, span);
+          (c8, pv) = kquant_var(c7, p_s, span);
+          call_args = if arity == 2 then [k, v] else [v];
+          (c9, cond) = kalloc(c8, #app(pv, call_args), span);
+          (c10, av1) = kquant_var(c9, acc_s, span);
+          (c11, av2) = kquant_var(c10, acc_s, span);
+          (c12, one) = kquant_int(c11, 1, span);
+          (c13, inc) = kquant_prim(c12, #add, [av1, one], span);
+          (c14, next_acc) = kalloc(c13, #ifExpr(cond, inc, av2), span);
+          kquant_let(c14, acc_s, acc, next_acc, span)
+        },
+      ),
+    };
+    (c5, with_src) = match src_bind { #none -> (c4, body), sb -> kquant_let(c4, src_s, sb, body, span) };
+    kquant_let(c5, p_s, pred, with_src, span)
+  },
+);

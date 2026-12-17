@@ -1,0 +1,228 @@
+//! Iterator and short-circuit loop helpers for Wave Q1 kernel lowering (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_coll_quant/loops.rs
+
+import check.coll_quant.{CollQuantCarrier};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
+
+import intern.interner.{SymId};
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId, val_bool, val_int};
+
+import num.int.{int_from_zed};
+
+import span.types.{Span};
+
+/// Unbounded lazy range step cap for kernel oracle evaluation (`1000000`).
+KERNEL_UNBOUNDED_MAX_STEPS = 1000000;
+
+/// Allocates a kernel variable reference term.
+kquant_var(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #var(sym),
+  span,
+);
+
+/// Allocates a kernel primitive call term.
+kquant_prim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) = kalloc(
+  ctx,
+  #prim(prim, args),
+  span,
+);
+
+/// Allocates a kernel integer literal term.
+kquant_int(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+  (va1, iv) = val_int(ctx.va, int_from_zed(n));
+  (ar1, t) = term_alloc_spanned(ctx.arena, #lit(iv), span);
+  (ctx with { va = va1, arena = ar1 }, t)
+}
+
+/// Allocates a kernel boolean literal term.
+kquant_bool(ctx: KernelLowerer, b: bool, span: Span) -> (KernelLowerer, TermId) {
+  (va1, bv) = val_bool(ctx.va, b);
+  (ar1, t) = term_alloc_spanned(ctx.arena, #lit(bv), span);
+  (ctx with { va = va1, arena = ar1 }, t)
+}
+
+/// Allocates a kernel `let` binding term.
+kquant_let(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kalloc(ctx, #letBind(name, value, body), span);
+
+/// Emits a counted kernel `#gen` loop from `0` up to [limit] with initial accumulator [init_v].
+emit_kcounted_loop(
+  ctx: KernelLowerer,
+  limit: TermId,
+  init_v: TermId,
+  span: Span,
+  step_fn: (KernelLowerer, TermId, TermId) -> (KernelLowerer, TermId),
+) -> (KernelLowerer, TermId) {
+  (c1, acc_s) = kfresh_sym(ctx);
+  (c2, idx_s) = kfresh_sym(c1);
+  (c3, idx_v) = kquant_var(c2, idx_s, span);
+  (c4, acc_v) = kquant_var(c3, acc_s, span);
+  (c5, guard) = kquant_prim(c4, #lt, [idx_v, limit], span);
+  (c6, idx_v2) = kquant_var(c5, idx_s, span);
+  (c7, step_body) = step_fn(c6, idx_v2, acc_v);
+  kalloc(c7, #gen(acc_s, idx_s, init_v, guard, step_body, #before), span)
+}
+
+/// Prepares the kernel iteration source symbol, optional binding term, and optional length term.
+prepare_kiter(
+  ctx: KernelLowerer,
+  c_s: SymId,
+  carrier: CollQuantCarrier,
+  arity: int,
+  unbounded: bool,
+  span: Span,
+) -> (KernelLowerer, SymId, TermId | #none, TermId | #none) = match carrier {
+  #array -> {
+    (c1, cv) = kquant_var(ctx, c_s, span);
+    (c2, len) = kquant_prim(c1, #arrayLen, [cv], span);
+    (c2, c_s, #none, len)
+  },
+  #bytes -> {
+    (c1, cv) = kquant_var(ctx, c_s, span);
+    (c2, len) = kquant_prim(c1, #bytesLen, [cv], span);
+    (c2, c_s, #none, len)
+  },
+  #range -> if unbounded { (ctx, c_s, #none, #none) } else {
+    (c1, cv) = kquant_var(ctx, c_s, span);
+    (c2, len) = kquant_prim(c1, #count, [cv], span);
+    (c2, c_s, #none, len)
+  },
+  #str -> {
+    (c1, cv) = kquant_var(ctx, c_s, span);
+    (c2, len) = kquant_prim(c1, #strLen, [cv], span);
+    (c2, c_s, #none, len)
+  },
+  #map -> if arity == 2 {
+    (c1, ks) = kfresh_sym(ctx);
+    (c2, cv) = kquant_var(c1, c_s, span);
+    (c3, bind) = kquant_prim(c2, #mapKeys, [cv], span);
+    (c4, kv) = kquant_var(c3, ks, span);
+    (c5, len) = kquant_prim(c4, #arrayLen, [kv], span);
+    (c5, ks, bind, len)
+  } else {
+    (c1, vs) = kfresh_sym(ctx);
+    (c2, cv) = kquant_var(c1, c_s, span);
+    (c3, bind) = kquant_prim(c2, #seqOrderedValues, [cv], span);
+    (c4, vv) = kquant_var(c3, vs, span);
+    (c5, len) = kquant_prim(c4, #arrayLen, [vv], span);
+    (c5, vs, bind, len)
+  },
+  #set -> {
+    (c1, vs) = kfresh_sym(ctx);
+    (c2, cv) = kquant_var(c1, c_s, span);
+    (c3, bind) = kquant_prim(c2, #seqOrderedValues, [cv], span);
+    (c4, vv) = kquant_var(c3, vs, span);
+    (c5, len) = kquant_prim(c4, #arrayLen, [vv], span);
+    (c5, vs, bind, len)
+  },
+  #intervalSet -> {
+    (c1, vs) = kfresh_sym(ctx);
+    (c2, cv) = kquant_var(c1, c_s, span);
+    (c3, bind) = kquant_prim(c2, #seqOrderedValues, [cv], span);
+    (c4, vv) = kquant_var(c3, vs, span);
+    (c5, len) = kquant_prim(c4, #arrayLen, [vv], span);
+    (c5, vs, bind, len)
+  },
+};
+
+/// Fetches the kernel `(key, value)` terms at index [idx] from prepared source [src_s].
+fetch_kiter_kv(
+  ctx: KernelLowerer,
+  c_s: SymId,
+  src_s: SymId,
+  carrier: CollQuantCarrier,
+  arity: int,
+  idx: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId, TermId) {
+  (c1, sv) = kquant_var(ctx, src_s, span);
+  match carrier {
+    #array -> {
+      (c2, v) = kquant_prim(c1, #tupleGet, [sv, idx], span);
+      (c2, idx, v)
+    },
+    #bytes -> {
+      (c2, v) = kquant_prim(c1, #bytesGet, [sv, idx], span);
+      (c2, idx, v)
+    },
+    #range -> {
+      (c2, v) = kquant_prim(c1, #rangeGet, [sv, idx], span);
+      (c2, idx, v)
+    },
+    #str -> {
+      (c2, v) = kquant_prim(c1, #strCharAt, [sv, idx], span);
+      (c2, idx, v)
+    },
+    #map -> if arity == 2 {
+      (c2, k) = kquant_prim(c1, #tupleGet, [sv, idx], span);
+      (c3, cv) = kquant_var(c2, c_s, span);
+      (c4, v) = kquant_prim(c3, #mapGet, [cv, k], span);
+      (c4, k, v)
+    } else {
+      (c2, v) = kquant_prim(c1, #tupleGet, [sv, idx], span);
+      (c2, idx, v)
+    },
+    #set -> {
+      (c2, v) = kquant_prim(c1, #tupleGet, [sv, idx], span);
+      (c2, v, v)
+    },
+    #intervalSet -> {
+      (c2, v) = kquant_prim(c1, #tupleGet, [sv, idx], span);
+      (c2, idx, v)
+    },
+  }
+}
+
+/// Emits a guarded short-circuit (or constant-time full-scan) Boolean `#gen` loop in `zed-kernel`.
+emit_kbool_loop(
+  ctx: KernelLowerer,
+  len_opt: TermId | #none,
+  init_acc: bool,
+  absorbing: bool,
+  full_scan: bool,
+  span: Span,
+  step_fn: (KernelLowerer, TermId) -> (KernelLowerer, TermId),
+) -> (KernelLowerer, TermId) {
+  (c1, len_t) = match len_opt { #none -> kquant_int(ctx, KERNEL_UNBOUNDED_MAX_STEPS, span), lt -> (ctx, lt) };
+  eff_full = match len_opt { #none -> false, _ -> full_scan };
+  (c2, init_v) = kquant_bool(c1, init_acc, span);
+  (c3, lim_s) = kfresh_sym(c2);
+  (c4, z) = kquant_int(c3, 0, span);
+  (c5, lv1) = kquant_var(c4, lim_s, span);
+  (c6, lv2) = kquant_var(c5, lim_s, span);
+  (c7, has_any) = kquant_prim(c6, #lt, [z, lv1], span);
+  (c8, run_t) = emit_kcounted_loop(
+    c7,
+    lv2,
+    init_v,
+    span,
+    (c, idx, acc) -> {
+      (ca, acc_s) = kfresh_sym(c);
+      (cb, av1) = kquant_var(ca, acc_s, span);
+      (cc, b_term) = step_fn(cb, idx);
+      combine_op: Prim = if absorbing then #or else #and;
+      (cd, next_v) = kquant_prim(cc, combine_op, [av1, b_term], span);
+      (ce, body) = if eff_full { (cd, next_v) } else {
+        (c_a, av2) = kquant_var(cd, acc_s, span);
+        (c_b, av3) = kquant_var(c_a, acc_s, span);
+        (c_c, abs_c) = kquant_bool(c_b, absorbing, span);
+        (c_d, already) = kquant_prim(c_c, #eq, [av2, abs_c], span);
+        kalloc(c_d, #ifExpr(already, av3, next_v), span)
+      };
+      kquant_let(ce, acc_s, acc, body, span)
+    },
+  );
+  (c9, fallback) = kquant_bool(c8, init_acc, span);
+  (c10, guarded) = kalloc(c9, #ifExpr(has_any, run_t, fallback), span);
+  kquant_let(c10, lim_s, len_t, guarded, span)
+}

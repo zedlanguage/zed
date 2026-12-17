@@ -1,0 +1,138 @@
+//! Pure-Zed executable parity test suite for Wave Q1 selfhost mirrors (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/coll_quant.rs
+
+import rt.dbsp_quant.{
+  DbspDeltaEntry,
+  dbsp_witness_apply_delta,
+  dbsp_witness_apply_entry,
+  dbsp_witness_count,
+  dbsp_witness_new,
+  dbsp_witness_present_count,
+  dbsp_witness_query,
+  dbsp_witness_step_delta,
+};
+
+import rt.par_fold_quant.{
+  ParBoolWord,
+  combine_chunk_out,
+  par_bool_words,
+  par_quant_slice,
+  scan_words_chunked,
+  scan_words_serial_range,
+  unbounded_frontier_quant,
+};
+
+/// Predicate checking whether an integer key is even.
+local is_even(x: int) -> bool = bitAnd(x, 1) == 0;
+
+/// Predicate checking whether an integer key is strictly greater than ten.
+local gt_ten(x: int) -> bool = x > 10;
+
+/// Verifies empty DBSP witness counter semantics and single-entry multiplicity transitions.
+test_dbsp_witness_empty_and_transitions() -> bool {
+  c0 = dbsp_witness_new();
+  empty_ok = !dbsp_witness_query(c0, #any)
+    && dbsp_witness_query(c0, #all)
+    && dbsp_witness_query(c0, #none)
+    && dbsp_witness_present_count(c0) == 0
+    && dbsp_witness_count(c0) == 0;
+  c1 = dbsp_witness_apply_entry(c0, 4, 1, is_even);
+  c2 = dbsp_witness_apply_entry(c1, 4, 2, is_even);
+  c3 = dbsp_witness_apply_entry(c2, 5, 1, is_even);
+  c4 = dbsp_witness_apply_entry(c3, 5, 0, is_even);
+  mid_ok = dbsp_witness_present_count(c4) == 2
+    && dbsp_witness_count(c4) == 1
+    && dbsp_witness_query(c4, #any)
+    && !dbsp_witness_query(c4, #all)
+    && !dbsp_witness_query(c4, #none);
+  c5 = dbsp_witness_apply_entry(c4, 4, -3, is_even);
+  c6 = dbsp_witness_apply_entry(c5, 5, -1, is_even);
+  end_ok = dbsp_witness_present_count(c6) == 0
+    && dbsp_witness_count(c6) == 0
+    && !dbsp_witness_query(c6, #any)
+    && dbsp_witness_query(c6, #all)
+    && dbsp_witness_query(c6, #none);
+  empty_ok && mid_ok && end_ok
+}
+
+/// Verifies batch DBSP delta integration and `O(1)` step queries across all quantifier modes.
+test_dbsp_witness_batch_step_delta() -> bool {
+  c0 = dbsp_witness_new();
+  d1: [DbspDeltaEntry] = [{ key: 2, weight: 1 }, { key: 6, weight: 1 }, { key: 8, weight: 2 }];
+  r1 = dbsp_witness_step_delta(c0, d1, #all, is_even);
+  c1 = r1[0];
+  all_even = r1[1];
+  d2: [DbspDeltaEntry] = [{ key: 3, weight: 1 }, { key: 6, weight: -1 }];
+  r2 = dbsp_witness_step_delta(c1, d2, #any, is_even);
+  c2 = r2[0];
+  still_any = r2[1];
+  d3: [DbspDeltaEntry] = [{ key: 2, weight: -1 }, { key: 8, weight: -2 }];
+  r3 = dbsp_witness_step_delta(c2, d3, #none, is_even);
+  c3 = r3[0];
+  now_none = r3[1];
+  c4 = dbsp_witness_apply_delta(c3, [{ key: 3, weight: -1 }], is_even);
+  all_even
+    && still_any
+    && now_none
+    && dbsp_witness_present_count(c3) == 1
+    && dbsp_witness_count(c3) == 0
+    && dbsp_witness_present_count(c4) == 0
+}
+
+/// Verifies `combine_chunk_out` algebraic precedence and `par_bool_words` across worker counts.
+test_par_bool_words_and_combine() -> bool {
+  c_ok = match combine_chunk_out(#identity, #absorbing) { #absorbing -> true, _ -> false }
+    && match combine_chunk_out(#absorbing, #typeErr) { #typeErr -> true, _ -> false }
+    && match combine_chunk_out(#typeErr, #identity) { #typeErr -> true, _ -> false }
+    && match combine_chunk_out(#identity, #identity) { #identity -> true, _ -> false };
+  empty: [ParBoolWord] = [];
+  e_and = match par_bool_words(empty, true, 4) { true -> true, _ -> false };
+  e_or = match par_bool_words(empty, false, 4) { false -> true, _ -> false };
+  ws: [ParBoolWord] = [#boolVal(true), #boolVal(true), #boolVal(false), #boolVal(true), #boolVal(true)];
+  w_and_1 = match par_bool_words(ws, true, 1) { false -> true, _ -> false };
+  w_and_4 = match par_bool_words(ws, true, 4) { false -> true, _ -> false };
+  w_or_4 = match par_bool_words(ws, false, 4) { true -> true, _ -> false };
+  bad: [ParBoolWord] = [#boolVal(true), #otherWord, #boolVal(true)];
+  w_err = match par_bool_words(bad, true, 2) { #typeErr -> true, _ -> false };
+  c_ok && e_and && e_or && w_and_1 && w_and_4 && w_or_4 && w_err
+}
+
+/// Verifies `scan_words_serial_range` and `scan_words_chunked` sub-range equivalence.
+test_par_bool_chunked_scan_equivalence() -> bool {
+  ws: [ParBoolWord] = [#boolVal(true), #boolVal(true), #boolVal(true), #boolVal(false), #boolVal(true)];
+  s_all = scan_words_serial_range(ws, false, 0, 5);
+  c_all = scan_words_chunked(ws, false, 0, 5);
+  s_pre = scan_words_serial_range(ws, false, 0, 3);
+  c_pre = scan_words_chunked(ws, false, 0, 3);
+  ok_abs = match s_all { #absorbing -> true, _ -> false } && match c_all { #absorbing -> true, _ -> false };
+  ok_id = match s_pre { #identity -> true, _ -> false } && match c_pre { #identity -> true, _ -> false };
+  ok_abs && ok_id
+}
+
+/// Verifies `par_quant_slice` short-circuit vs full-scan parity and `unbounded_frontier_quant`.
+test_par_quant_slice_and_frontier() -> bool {
+  xs = [2, 4, 6, 8, 12];
+  ys = [2, 4, 6, 8, 9];
+  s_ok = par_quant_slice(xs, true, false, is_even)
+    && par_quant_slice(xs, true, true, is_even)
+    && !par_quant_slice(ys, true, false, is_even)
+    && !par_quant_slice(ys, true, true, is_even)
+    && par_quant_slice(xs, false, false, gt_ten)
+    && par_quant_slice(xs, false, true, gt_ten)
+    && !par_quant_slice(ys, false, false, gt_ten);
+  f_any = match unbounded_frontier_quant(0, false, 100, gt_ten) { true -> true, _ -> false };
+  f_all = match unbounded_frontier_quant(0, true, 100, is_even) { false -> true, _ -> false };
+  f_cap = match unbounded_frontier_quant(0, false, 5, gt_ten) { #none -> true, _ -> false };
+  s_ok && f_any && f_all && f_cap
+}
+
+/// Combined deterministic smoke workload for 4-way differential AOT ELF parity (returns `31`).
+wave_q1_selfhost_smoke() -> int {
+  b0 = if test_dbsp_witness_empty_and_transitions() then 1 else 0;
+  b1 = if test_dbsp_witness_batch_step_delta() then 2 else 0;
+  b2 = if test_par_bool_words_and_combine() then 4 else 0;
+  b3 = if test_par_bool_chunked_scan_equivalence() then 8 else 0;
+  b4 = if test_par_quant_slice_and_frontier() then 16 else 0;
+  b0 + b1 + b2 + b3 + b4
+}

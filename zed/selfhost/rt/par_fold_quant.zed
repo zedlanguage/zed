@@ -1,0 +1,200 @@
+//! Mirrors: crates/zed-rt/src/par_fold_quant.rs
+//!
+//! Parallel temporal short-circuit boolean reductions (`>< (&&&)` / `>< (|||)`) and collection quantifier
+//! execution over cooperative cancellation chunks (`design/03-03 §3.4.1`).
+
+/// Calibrated fork quantum and frontier chunk constants for parallel short-circuit boolean scans.
+PAR_QUANT_CONSTS = {
+  fork_elems: 4096,
+  chunk_elems: 1024,
+  frontier_init: 64,
+  frontier_max: 4096,
+  cancel_poll_stride: 64,
+};
+
+/// Calibrated fork quantum (`tau_fork`) for parallel short-circuit boolean scans.
+PAR_QUANT_FORK_ELEMS = 4096;
+
+/// Leaf chunk size for work-stealing `CancelGroup` quantifier scans.
+PAR_QUANT_CHUNK_ELEMS = 1024;
+
+/// Initial frontier chunk size for unbounded lazy range quantifiers (`(0..).any(p)`).
+UNBOUNDED_FRONTIER_INIT_CHUNK = 64;
+
+/// Maximum frontier chunk growth cap for unbounded lazy range quantifiers.
+UNBOUNDED_FRONTIER_MAX_CHUNK = 4096;
+
+/// Outcome of scanning a chunk of tagged words for a parallel short-circuit boolean reduction.
+///
+/// ## Variants
+/// - [#identity]: All scanned elements were the identity Boolean (`true` for `&&&`, `false` for `|||`).
+/// - [#absorbing]: Observed the absorbing Boolean (`false` for `&&&`, `true` for `|||`).
+/// - [#typeErr]: Encountered a non-Boolean runtime word.
+type ParBoolWordChunkOut = #identity | #absorbing | #typeErr;
+
+/// Tagged runtime word view for boolean reduction scans.
+///
+/// ## Variants
+/// - [#boolVal]: Boolean runtime word.
+/// - [#otherWord]: Non-Boolean runtime word (triggers `#typeErr`).
+type ParBoolWord = #boolVal(bool) | #otherWord;
+
+/// Combines two chunk scan outcomes (`#typeErr` dominates `#absorbing`, which dominates `#identity`).
+///
+/// ## Params
+/// - [l]: Left chunk outcome.
+/// - [r]: Right chunk outcome.
+///
+/// ## Returns
+/// Combined [ParBoolWordChunkOut].
+combine_chunk_out(l: ParBoolWordChunkOut, r: ParBoolWordChunkOut) -> ParBoolWordChunkOut = match l {
+  #typeErr -> #typeErr,
+  #absorbing -> match r { #typeErr -> #typeErr, #absorbing -> #absorbing, #identity -> #absorbing },
+  #identity -> r,
+};
+
+/// Scans `items[lo..hi]` sequentially, exiting immediately on the absorbing Boolean or non-Boolean word.
+///
+/// ## Params
+/// - [items]: Input slice of tagged words.
+/// - [absorbing]: Absorbing Boolean value (`false` for `&&&`, `true` for `|||`).
+/// - [lo]: Inclusive start index.
+/// - [hi]: Exclusive end index.
+///
+/// ## Returns
+/// [ParBoolWordChunkOut] for the range.
+scan_words_serial_range(
+  items: [ParBoolWord],
+  absorbing: bool,
+  lo: int,
+  hi: int,
+) -> ParBoolWordChunkOut = loop {
+  initial i = lo;
+  initial .out: ParBoolWordChunkOut = #identity;
+  while i < hi && out == #identity;
+  w = items[i] else #outOfBounds -> #otherWord;
+  out' = match w { #boolVal(b) -> if b == absorbing then #absorbing else #identity, #otherWord -> #typeErr };
+  i' = i + 1;
+}.out;
+
+/// Scans `items[lo..hi]` using recursive binary chunk splitting with cooperative cancellation.
+///
+/// ## Params
+/// - [items]: Input slice of tagged words.
+/// - [absorbing]: Absorbing Boolean value.
+/// - [lo]: Inclusive start index.
+/// - [hi]: Exclusive end index.
+///
+/// ## Returns
+/// Combined [ParBoolWordChunkOut] with early cancellation on `#absorbing` or `#typeErr`.
+scan_words_chunked(items: [ParBoolWord], absorbing: bool, lo: int, hi: int) -> ParBoolWordChunkOut {
+  span = hi - lo;
+  if span <= PAR_QUANT_CHUNK_ELEMS { scan_words_serial_range(items, absorbing, lo, hi) } else {
+    mid = lo + span div 2;
+    left = scan_words_chunked(items, absorbing, lo, mid);
+    match left {
+      #identity -> scan_words_chunked(items, absorbing, mid, hi),
+      #absorbing -> #absorbing,
+      #typeErr -> #typeErr,
+    }
+  }
+}
+
+/// Runs short-circuiting parallel boolean reduction (`&&&` when [is_and], `|||` otherwise) over [items].
+///
+/// ## Params
+/// - [items]: Input tagged words.
+/// - [is_and]: `true` for `&&&` (`PAR_AND`), `false` for `|||` (`PAR_OR`).
+/// - [workers]: Resolved worker count (`<= 1` runs serial scan).
+///
+/// ## Returns
+/// Boolean result, or `#typeErr` if any element is not a boolean word.
+par_bool_words(items: [ParBoolWord], is_and: bool, workers: int) -> bool | #typeErr = if items.len == 0 {
+  is_and
+} else {
+  absorbing = !is_and;
+  out = if workers <= 1 || items.len < PAR_QUANT_FORK_ELEMS {
+    scan_words_serial_range(items, absorbing, 0, items.len)
+  } else { scan_words_chunked(items, absorbing, 0, items.len) };
+  match out { #identity -> is_and, #absorbing -> absorbing, #typeErr -> #typeErr }
+};
+
+/// Executes a collection quantifier (`any` when `!is_all`, `all` when `is_all`) over integer slice [items].
+///
+/// When [full_scan] is `true` (`@cryptosafe`), evaluates every element without early exit.
+///
+/// ## Params
+/// - [items]: Slice of integer elements.
+/// - [is_all]: `true` for universal `all`, `false` for existential `any`.
+/// - [full_scan]: `true` to force constant-time full scan without short-circuiting.
+/// - [pred]: Element predicate.
+///
+/// ## Returns
+/// Boolean quantifier result.
+par_quant_slice(items: [int], is_all: bool, full_scan: bool, pred: int -> bool) -> bool = if full_scan {
+  loop i {
+    initial .acc = is_all;
+    while i < items.len;
+    v = items[i] else #outOfBounds -> 0;
+    b = pred(v);
+    acc' = if is_all then acc && b else acc || b;
+  }.acc
+} else {
+  absorbing = !is_all;
+  loop i {
+    initial .res = is_all;
+    initial .done = false;
+    while i < items.len && !done;
+    v = items[i] else #outOfBounds -> 0;
+    hit = pred(v) == absorbing;
+    res' = if hit then absorbing else res;
+    done' = hit;
+  }.res
+};
+
+/// Scans one frontier chunk `[lo..hi)` of an unbounded range `(start..)` for [absorbing].
+///
+/// ## Params
+/// - [start]: Initial integer value of the unbounded range.
+/// - [lo]: Chunk start offset.
+/// - [hi]: Chunk end offset.
+/// - [absorbing]: Absorbing Boolean value.
+/// - [pred]: Integer predicate.
+///
+/// ## Returns
+/// `true` if a witness was found in `[lo..hi)`.
+local scan_frontier_chunk(start: int, lo: int, hi: int, absorbing: bool, pred: int -> bool) -> bool = loop {
+  initial i = lo;
+  initial .found = false;
+  while i < hi && !found;
+  found' = pred(start + i) == absorbing;
+  i' = i + 1;
+}.found;
+
+/// Evaluates a quantifier over an unbounded lazy integer range `(start..)` in bounded expanding frontier
+/// chunks (`64, 128, 256, ..., 4096`), guaranteeing `O(k)` termination for the first witness at offset `k`.
+///
+/// ## Params
+/// - [start]: Initial integer value of the unbounded range.
+/// - [is_all]: `true` for universal `all`, `false` for existential `any`.
+/// - [max_steps]: Maximum number of elements to probe before returning `#none`.
+/// - [pred]: Integer predicate.
+///
+/// ## Returns
+/// Absorbing Boolean on witness discovery within [max_steps], or `#none`.
+unbounded_frontier_quant(start: int, is_all: bool, max_steps: int, pred: int -> bool) -> bool | #none {
+  absorbing = !is_all;
+  st = loop {
+    initial offset = 0;
+    initial chunk = UNBOUNDED_FRONTIER_INIT_CHUNK;
+    initial .hit = false;
+    while offset < max_steps && !hit;
+    raw_end = offset + chunk;
+    end = if raw_end < max_steps then raw_end else max_steps;
+    hit' = scan_frontier_chunk(start, offset, end, absorbing, pred);
+    offset' = end;
+    doubled = chunk * 2;
+    chunk' = if doubled < UNBOUNDED_FRONTIER_MAX_CHUNK then doubled else UNBOUNDED_FRONTIER_MAX_CHUNK;
+  };
+  if st.hit then absorbing else #none
+}

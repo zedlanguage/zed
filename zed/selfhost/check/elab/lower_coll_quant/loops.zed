@@ -1,0 +1,205 @@
+//! Iterator and short-circuit theta-loop helpers for Wave Q1 ZIR lowering (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_quant/loops.rs
+
+import check.coll_quant.{CollQuantCarrier};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_typed, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Returns the canonical typed `EdgeFact` for `int`.
+quant_int_fact() -> EdgeFact = edge_fact_typed(#int);
+
+/// Returns the canonical typed `EdgeFact` for `bool`.
+quant_bool_fact() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Emits an integer constant in [rid].
+quant_emit_int(ctx: ZirLowerer, rid: RegionId, n: int, span: Span) -> (ZirLowerer, ValueId) = zir_emit_const(
+  ctx,
+  rid,
+  #int(n),
+  quant_int_fact(),
+  span,
+);
+
+/// Emits a boolean constant in [rid].
+quant_emit_bool(ctx: ZirLowerer, rid: RegionId, b: bool, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = zir_emit_const(ctx, rid, #bool(b), quant_bool_fact(), span);
+
+/// Prepares the iteration source and optional length edge for [coll] under [carrier].
+prepare_iter_source(
+  ctx: ZirLowerer,
+  br: RegionId,
+  coll: ValueId,
+  carrier: CollQuantCarrier,
+  arity: int,
+  unbounded: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId | #none) = match carrier {
+  #array -> {
+    (c1, len) = zir_emit_prim(ctx, br, #arrayLen, [coll], quant_int_fact(), span);
+    (c1, coll, len)
+  },
+  #bytes -> {
+    (c1, len) = zir_emit_prim(ctx, br, #bytesLen, [coll], quant_int_fact(), span);
+    (c1, coll, len)
+  },
+  #range -> if unbounded { (ctx, coll, #none) } else {
+    (c1, len) = zir_emit_prim(ctx, br, #rangeLen, [coll], quant_int_fact(), span);
+    (c1, coll, len)
+  },
+  #str -> {
+    (c1, len) = zir_emit_prim(ctx, br, #strLen, [coll], quant_int_fact(), span);
+    (c1, coll, len)
+  },
+  #map -> if arity == 2 {
+    (c1, keys) = zir_emit_prim(ctx, br, #mapKeys, [coll], edge_fact_unknown(), span);
+    (c2, len) = zir_emit_prim(c1, br, #arrayLen, [keys], quant_int_fact(), span);
+    (c2, keys, len)
+  } else {
+    (c1, vals) = zir_emit_prim(ctx, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+    (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], quant_int_fact(), span);
+    (c2, vals, len)
+  },
+  #set -> {
+    (c1, vals) = zir_emit_prim(ctx, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+    (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], quant_int_fact(), span);
+    (c2, vals, len)
+  },
+  #intervalSet -> {
+    (c1, vals) = zir_emit_prim(ctx, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+    (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], quant_int_fact(), span);
+    (c2, vals, len)
+  },
+};
+
+/// Fetches the `(key, value)` pair at index [idx] from prepared source [src] under [carrier].
+fetch_iter_kv(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  coll: ValueId,
+  src: ValueId,
+  carrier: CollQuantCarrier,
+  arity: int,
+  idx: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) = match carrier {
+  #array -> {
+    (c1, v) = zir_emit_prim(ctx, reg, #arrayGet, [src, idx], edge_fact_unknown(), span);
+    (c1, idx, v)
+  },
+  #bytes -> {
+    (c1, v) = zir_emit_prim(ctx, reg, #bytesGet, [src, idx], quant_int_fact(), span);
+    (c1, idx, v)
+  },
+  #range -> {
+    (c1, v) = zir_emit_prim(ctx, reg, #rangeGet, [src, idx], quant_int_fact(), span);
+    (c1, idx, v)
+  },
+  #str -> {
+    (c1, v) = zir_emit_prim(ctx, reg, #strCharAt, [src, idx], edge_fact_typed(#str), span);
+    (c1, idx, v)
+  },
+  #map -> if arity == 2 {
+    (c1, k) = zir_emit_prim(ctx, reg, #arrayGet, [src, idx], edge_fact_unknown(), span);
+    (c2, v) = zir_emit_prim(c1, reg, #mapGet, [coll, k], edge_fact_unknown(), span);
+    (c2, k, v)
+  } else {
+    (c1, v) = zir_emit_prim(ctx, reg, #arrayGet, [src, idx], edge_fact_unknown(), span);
+    (c1, idx, v)
+  },
+  #set -> {
+    (c1, v) = zir_emit_prim(ctx, reg, #arrayGet, [src, idx], edge_fact_unknown(), span);
+    (c1, v, v)
+  },
+  #intervalSet -> {
+    (c1, v) = zir_emit_prim(ctx, reg, #arrayGet, [src, idx], edge_fact_unknown(), span);
+    (c1, idx, v)
+  },
+};
+
+local emit_bool_theta_body(
+  ctx: ZirLowerer,
+  run_br: RegionId,
+  zero: ValueId,
+  init_v: ValueId,
+  len_opt: ValueId | #none,
+  absorbing: bool,
+  full_scan: bool,
+  span: Span,
+  step: (ZirLowerer, RegionId, ValueId) -> (ZirLowerer, ValueId),
+) -> (ZirLowerer, ValueId) {
+  (c1, th, ps) = zir_create_region(
+    ctx,
+    #thetaBody,
+    [param_spec_new(quant_int_fact()), param_spec_new(quant_bool_fact())],
+  );
+  idx = ps[0] else #outOfBounds -> 0;
+  acc = ps[1] else #outOfBounds -> 0;
+  (c2, b) = step(c1, th, idx);
+  (c3, acc_next) = if absorbing { zir_emit_prim(c2, th, #or, [acc, b], quant_bool_fact(), span) } else {
+    zir_emit_prim(c2, th, #and, [acc, b], quant_bool_fact(), span)
+  };
+  (c4, one) = quant_emit_int(c3, th, 1, span);
+  (c5, idx_next) = zir_emit_prim(c4, th, #add, [idx, one], quant_int_fact(), span);
+  (c6, not_abs) = if full_scan { quant_emit_bool(c5, th, true, span) } else {
+    (ca, abs_c) = quant_emit_bool(c5, th, absorbing, span);
+    zir_emit_prim(ca, th, #ne, [b, abs_c], quant_bool_fact(), span)
+  };
+  (c7, cont) = match len_opt {
+    #none -> (c6, not_abs),
+    len -> {
+      (ca, in_b) = zir_emit_prim(c6, th, #lt, [idx_next, len], quant_bool_fact(), span);
+      if full_scan { (ca, in_b) } else {
+        zir_emit_prim(ca, th, #and, [in_b, not_abs], quant_bool_fact(), span)
+      }
+    },
+  };
+  c8 = zir_set_region_results(c7, th, [cont, idx_next, acc_next]);
+  (c9, outs) = zir_emit_theta(c8, run_br, th, [zero, init_v], [quant_int_fact(), quant_bool_fact()], span);
+  (c9, outs[1] else #outOfBounds -> init_v)
+}
+
+/// Emits a guarded short-circuit (or constant-time full-scan) Boolean `Theta` loop in [br].
+emit_bool_theta(
+  ctx: ZirLowerer,
+  br: RegionId,
+  len_opt: ValueId | #none,
+  init_acc: bool,
+  absorbing: bool,
+  full_scan: bool,
+  span: Span,
+  step: (ZirLowerer, RegionId, ValueId) -> (ZirLowerer, ValueId),
+) -> (ZirLowerer, ValueId) {
+  (c1, zero) = quant_emit_int(ctx, br, 0, span);
+  (c2, init_v) = quant_emit_bool(c1, br, init_acc, span);
+  match len_opt {
+    #none -> emit_bool_theta_body(c2, br, zero, init_v, #none, absorbing, full_scan, span, step),
+    len -> {
+      (c3, has_any) = zir_emit_prim(c2, br, #lt, [zero, len], quant_bool_fact(), span);
+      (c4, br_skip, _) = zir_create_region(c3, #gammaBranch, []);
+      c5 = zir_set_region_results(c4, br_skip, [init_v]);
+      (c6, br_run, _) = zir_create_region(c5, #gammaBranch, []);
+      (c7, res) = emit_bool_theta_body(c6, br_run, zero, init_v, len, absorbing, full_scan, span, step);
+      c8 = zir_set_region_results(c7, br_run, [res]);
+      zir_emit_gamma(c8, br, has_any, [], [br_skip, br_run], quant_bool_fact(), span)
+    },
+  }
+}

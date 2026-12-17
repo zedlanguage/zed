@@ -1,0 +1,238 @@
+//! Flow-sensitive occurrence narrowing for collection quantifiers and emptiness checks
+//! (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/coll_quant_narrow.rs
+
+import check.coll_ops.map_guarantee.{narrow_map_cond};
+
+import check.narrow_core.{NarrowCtx, apply_narrowed_type, lower_is_test_type, resolve_single_var};
+
+import check.s5b_core.env.{TypeEnv, env_effective_type};
+
+import check.s5b_core.env_tx.{env_mark_unreachable};
+
+import domains.congruence.{cong_top};
+
+import domains.interval.{iv_at_least};
+
+import domains.product.{IntDomain, idom_reduce, idom_singleton};
+
+import domains.core_num.{default_crt_max_bits};
+
+import domains.product.{idom_meet};
+
+import intern.interner.{SymId, interner_resolve};
+
+import resolve.model.{DefId};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.ids.{ExprId};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_set};
+
+import types.arena_intern.{arena_intern};
+
+import types.arena_node.{TypeArena, TypeId, arena_get};
+
+import types.arena_ops.{ty_diff, ty_inter};
+
+/// Combined collection narrowing entrypoint: runs map-guarantee narrowing and collection-quantifier
+/// narrowing.
+narrow_coll_cond(env: TypeEnv, ctx: NarrowCtx, expr_id: ExprId, pol: bool) -> TypeEnv {
+  env1 = narrow_map_cond(env, ctx, expr_id, pol);
+  match arena_expr(ctx.ast, expr_id) {
+    #none -> env1,
+    expr -> {
+      (env2, _changed) = try_narrow_coll_quant(env1, ctx, expr, pol);
+      env2
+    },
+  }
+}
+
+/// Applies collection-quantifier narrowing for `.isEmpty`, `.nonEmpty`, `.any`, `.all`, `.none`, and
+/// `== bool`.
+try_narrow_coll_quant(env: TypeEnv, ctx: NarrowCtx, expr: Expr, pol: bool) -> (TypeEnv, bool) = match expr {
+  #binary(b) -> match b.op {
+    #eq -> narrow_bool_eq(env, ctx, false, b.lhs, b.rhs, pol),
+    #ne -> narrow_bool_eq(env, ctx, true, b.lhs, b.rhs, pol),
+    _ -> (env, false),
+  },
+  #field(f) -> match interner_resolve(ctx.interner, f.field) {
+    #none -> (env, false),
+    name -> narrow_zero_arg_prop(env, ctx, f.receiver, name, pol),
+  },
+  #methodCall(mc) -> match interner_resolve(ctx.interner, mc.method) {
+    #none -> (env, false),
+    name -> if mc.args.len == 0 { narrow_zero_arg_prop(env, ctx, mc.receiver, name, pol) } else if mc.args.len
+      == 1 {
+      match mc.args[0] {
+        #outOfBounds -> (env, false),
+        arg -> match arg.value {
+          #none -> (env, false),
+          pred_id -> narrow_pred_quant(env, ctx, mc.receiver, name, pred_id, pol),
+        },
+      }
+    } else { (env, false) },
+  },
+  _ -> (env, false),
+};
+
+local narrow_bool_eq(env: TypeEnv, ctx: NarrowCtx, is_ne: bool, lhs: ExprId, rhs: ExprId, pol: bool) -> (
+  TypeEnv,
+  bool,
+) {
+  hit = match arena_expr(ctx.ast, rhs) {
+    #bool(b) -> (lhs, b),
+    _ -> match arena_expr(ctx.ast, lhs) { #bool(b) -> (rhs, b), _ -> #none },
+  };
+  match hit {
+    #none -> (env, false),
+    (target_id, lit) -> {
+      eff_pol = (pol != is_ne) == lit;
+      match arena_expr(ctx.ast, target_id) {
+        #none -> (env, false),
+        target -> try_narrow_coll_quant(env, ctx, target, eff_pol),
+      }
+    },
+  }
+}
+
+local narrow_zero_arg_prop(env: TypeEnv, ctx: NarrowCtx, recv: ExprId, name: Utf8String, pol: bool) -> (
+  TypeEnv,
+  bool,
+) = match resolve_var_def(ctx, recv) {
+  #none -> (env, false),
+  def -> if name == "isEmpty" { narrow_len_emptiness(env, def, pol) } else if name == "nonEmpty" {
+    narrow_len_emptiness(env, def, !pol)
+  } else if name == "any" && pol { narrow_len_emptiness(env, def, false) } else { (env, false) },
+};
+
+local narrow_pred_quant(
+  env: TypeEnv,
+  ctx: NarrowCtx,
+  recv: ExprId,
+  name: Utf8String,
+  pred_id: ExprId,
+  pol: bool,
+) -> (TypeEnv, bool) = match resolve_var_def(ctx, recv) {
+  #none -> (env, false),
+  def -> if name == "any" && pol { narrow_len_emptiness(env, def, false) } else if (name == "all"
+    || name == "none")
+    && pol {
+    (env1, extracted) = extract_elem_is_predicate(env, ctx, pred_id);
+    match extracted {
+      #none -> (env1, false),
+      (target_ty, negated) -> {
+        subtract = if name == "all" then negated else !negated;
+        narrow_coll_elem_ty(env1, def, target_ty, subtract)
+      },
+    }
+  } else { (env, false) },
+};
+
+local resolve_var_def(ctx: NarrowCtx, expr: ExprId) -> DefId | #none = match arena_expr(ctx.ast, expr) {
+  #name(_) -> resolve_single_var(ctx.ast, ctx.resolved, expr),
+  #annotated(a) -> resolve_var_def(ctx, a.expr),
+  _ -> #none,
+};
+
+local narrow_len_emptiness(env: TypeEnv, def: DefId, is_empty: bool) -> (
+  TypeEnv,
+  bool,
+) = match env_effective_type(env, def) {
+  #none -> (env, false),
+  cur_ty -> match arena_get(env.arena, cur_ty) {
+    #array(elem, len) -> {
+      constraint_opt: IntDomain | #none = if is_empty { idom_singleton(0) } else {
+        idom_reduce(iv_at_least(1), cong_top(), #none)
+      };
+      match constraint_opt {
+        #none -> (env, false),
+        constraint -> match len {
+          #none -> {
+            r = arena_array_len(env.arena, elem, constraint);
+            (apply_narrowed_type(env with { arena = r.arena }, def, r.id), true)
+          },
+          existing -> match idom_meet(existing, constraint, default_crt_max_bits()) {
+            #none -> (env_mark_unreachable(env), true),
+            #some(d) -> {
+              r = arena_array_len(env.arena, elem, d);
+              (apply_narrowed_type(env with { arena = r.arena }, def, r.id), true)
+            },
+            #refusal(_) -> {
+              r = arena_array_len(env.arena, elem, constraint);
+              (apply_narrowed_type(env with { arena = r.arena }, def, r.id), true)
+            },
+          },
+        },
+      }
+    },
+    _ -> (env, false),
+  },
+};
+
+local extract_elem_is_predicate(env: TypeEnv, ctx: NarrowCtx, pred_id: ExprId) -> (
+  TypeEnv,
+  (TypeId, bool) | #none,
+) = match arena_expr(ctx.ast, pred_id) {
+  #annotated(a) -> extract_elem_is_predicate(env, ctx, a.expr),
+  #lambda(lam) -> if lam.params.len == 1 {
+    match lam.params[0] {
+      #outOfBounds -> (env, #none),
+      p0 -> extract_is_on_param(env, ctx, lam.body, p0.name, false),
+    }
+  } else { (env, #none) },
+  _ -> (env, #none),
+};
+
+local extract_is_on_param(env: TypeEnv, ctx: NarrowCtx, body: ExprId, param_sym: SymId, flip: bool) -> (
+  TypeEnv,
+  (TypeId, bool) | #none,
+) = match arena_expr(ctx.ast, body) {
+  #annotated(a) -> extract_is_on_param(env, ctx, a.expr, param_sym, flip),
+  #unary(u) -> match u.op {
+    #not -> extract_is_on_param(env, ctx, u.operand, param_sym, !flip),
+    #neg -> (env, #none),
+  },
+  #is(it_e) -> match arena_expr(ctx.ast, it_e.expr) {
+    #name(s) -> if s.raw == param_sym.raw {
+      (env1, lowered) = lower_is_test_type(env, ctx.ast, ctx.resolved, ctx.interner, it_e.ty);
+      (env1, (lowered, it_e.negated != flip))
+    } else { (env, #none) },
+    _ -> (env, #none),
+  },
+  _ -> (env, #none),
+};
+
+local refine_elem(arena: TypeArena, elem: TypeId, target_ty: TypeId, subtract: bool) -> (TypeArena, TypeId) {
+  r = if subtract then ty_diff(arena, elem, target_ty) else ty_inter(arena, [elem, target_ty]);
+  (r.arena, r.id)
+}
+
+local narrow_coll_elem_ty(env: TypeEnv, def: DefId, target_ty: TypeId, subtract: bool) -> (
+  TypeEnv,
+  bool,
+) = match env_effective_type(env, def) {
+  #none -> (env, false),
+  cur_ty -> match arena_get(env.arena, cur_ty) {
+    #array(elem, len) -> {
+      (ar1, next_elem) = refine_elem(env.arena, elem, target_ty, subtract);
+      r = match len { #none -> arena_array(ar1, next_elem), d -> arena_array_len(ar1, next_elem, d) };
+      (apply_narrowed_type(env with { arena = r.arena }, def, r.id), true)
+    },
+    #set(elem) -> {
+      (ar1, next_elem) = refine_elem(env.arena, elem, target_ty, subtract);
+      r = arena_set(ar1, next_elem);
+      (apply_narrowed_type(env with { arena = r.arena }, def, r.id), true)
+    },
+    #morphism((guar, perm, val, fin)) -> {
+      (ar1, next_val) = refine_elem(env.arena, val, target_ty, subtract);
+      r = arena_intern(ar1, #morphism((guar, perm, next_val, fin)));
+      (apply_narrowed_type(env with { arena = r.arena }, def, r.id), true)
+    },
+    _ -> (env, false),
+  },
+};

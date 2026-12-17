@@ -1,0 +1,360 @@
+//! RVSDG ZIR lowering for collection quantifiers (`any`, `all`, `none`, `count(p)`), uniform
+//! `isEmpty`/`nonEmpty`, `Array`/`Bytes` membership, and `Set` predicates (`isSubsetOf`, `isDisjoint`)
+//! (`design/03-03 §3.4.1`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_quant/mod.rs
+
+import check.coll_quant.{CollQuantCarrier, CollQuantKind, QuantCollOp};
+
+import check.elab.lower_coll_quant.loops.{
+  emit_bool_theta,
+  fetch_iter_kv,
+  prepare_iter_source,
+  quant_bool_fact,
+  quant_emit_bool,
+  quant_emit_int,
+  quant_int_fact,
+};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+/// Emits canonical RVSDG ZIR for Wave Q1 collection quantifier and predicate operations.
+emit_quant_coll_prim(
+  ctx: ZirLowerer,
+  op: QuantCollOp,
+  args: [ValueId],
+  unbounded: bool,
+  full_scan: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  a0 = args[0] else #outOfBounds -> 0;
+  a1 = args[1] else #outOfBounds -> 0;
+  match op {
+    #collIsEmpty(carrier, negated) -> emit_zir_is_empty(ctx, a0, carrier, negated, fact, span),
+    #arrayContains -> emit_zir_seq_contains(ctx, a0, a1, false, false, full_scan, fact, span),
+    #arrayNotContains -> emit_zir_seq_contains(ctx, a0, a1, false, true, full_scan, fact, span),
+    #bytesContains -> emit_zir_seq_contains(ctx, a0, a1, true, false, full_scan, fact, span),
+    #bytesNotContains -> emit_zir_seq_contains(ctx, a0, a1, true, true, full_scan, fact, span),
+    #setIsSubsetOf -> emit_zir_set_subset(ctx, a0, a1, fact, span),
+    #setIsDisjoint -> emit_zir_set_disjoint(ctx, a0, a1, fact, span),
+    #collQuant(kind, carrier, arity) -> {
+      pred: ValueId | #none = if arity == 0 then #none else a1;
+      emit_zir_quant(ctx, a0, pred, kind, carrier, arity, unbounded, full_scan, fact, span)
+    },
+    #collCountPred(carrier, arity) -> emit_zir_count_pred(ctx, a0, a1, carrier, arity, fact, span),
+  }
+}
+
+local guard_non_atom(
+  ctx: ZirLowerer,
+  reg: RegionId,
+  val: ValueId,
+  out_fact: EdgeFact,
+  span: Span,
+  build_ok: (ZirLowerer, RegionId) -> (ZirLowerer, ValueId),
+) -> (ZirLowerer, ValueId) {
+  (c1, is_a) = zir_emit_prim(ctx, reg, #isAnyAtom, [val], quant_bool_fact(), span);
+  (c2, br_ok, _) = zir_create_region(c1, #gammaBranch, []);
+  (c3, ok_v) = build_ok(c2, br_ok);
+  c4 = zir_set_region_results(c3, br_ok, [ok_v]);
+  (c5, br_atom, _) = zir_create_region(c4, #gammaBranch, []);
+  c6 = zir_set_region_results(c5, br_atom, [val]);
+  zir_emit_gamma(c6, reg, is_a, [], [br_ok, br_atom], out_fact, span)
+}
+
+local carrier_len_prim(carrier: CollQuantCarrier) -> PrimOp = match carrier {
+  #array -> #arrayLen,
+  #map -> #mapLen,
+  #set -> #setLen,
+  #bytes -> #bytesLen,
+  #range -> #rangeLen,
+  #str -> #strLen,
+  #intervalSet -> #strLen,
+};
+
+local emit_zir_is_empty(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  carrier: CollQuantCarrier,
+  negated: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  coll,
+  fact,
+  span,
+  (c, br) -> {
+    (c1, len) = zir_emit_prim(c, br, carrier_len_prim(carrier), [coll], quant_int_fact(), span);
+    (c2, zero) = quant_emit_int(c1, br, 0, span);
+    (c3, is_emp) = zir_emit_prim(c2, br, #eq, [len, zero], quant_bool_fact(), span);
+    if negated { zir_emit_prim(c3, br, #not, [is_emp], fact, span) } else { (c3, is_emp) }
+  },
+);
+
+local emit_zir_seq_contains(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  target: ValueId,
+  is_bytes: bool,
+  negated: bool,
+  full_scan: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  len_op: PrimOp = if is_bytes then #bytesLen else #arrayLen;
+  get_op: PrimOp = if is_bytes then #bytesGet else #arrayGet;
+  guard_non_atom(
+    ctx,
+    ctx.cur_region,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      target,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, len) = zir_emit_prim(c1, br, len_op, [coll], quant_int_fact(), span);
+        (c3, found) = emit_bool_theta(
+          c2,
+          br,
+          len,
+          false,
+          true,
+          full_scan,
+          span,
+          (c4, th, idx) -> {
+            (c5, elem) = zir_emit_prim(c4, th, get_op, [coll, idx], edge_fact_unknown(), span);
+            zir_emit_prim(c5, th, #eq, [elem, target], quant_bool_fact(), span)
+          },
+        );
+        if negated { zir_emit_prim(c3, br, #not, [found], fact, span) } else { (c3, found) }
+      },
+    ),
+  )
+}
+
+local emit_zir_set_subset(ctx: ZirLowerer, a: ValueId, b: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  a,
+  fact,
+  span,
+  (c, br0) -> guard_non_atom(
+    c,
+    br0,
+    b,
+    fact,
+    span,
+    (c1, br) -> {
+      (c2, la) = zir_emit_prim(c1, br, #setLen, [a], quant_int_fact(), span);
+      (c3, lb) = zir_emit_prim(c2, br, #setLen, [b], quant_int_fact(), span);
+      (c4, fits) = zir_emit_prim(c3, br, #le, [la, lb], quant_bool_fact(), span);
+      (c5, br_false, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, fval) = quant_emit_bool(c5, br_false, false, span);
+      c7 = zir_set_region_results(c6, br_false, [fval]);
+      (c8, br_scan, _) = zir_create_region(c7, #gammaBranch, []);
+      (c9, elems) = zir_emit_prim(c8, br_scan, #seqOrderedValues, [a], edge_fact_unknown(), span);
+      (c10, len) = zir_emit_prim(c9, br_scan, #arrayLen, [elems], quant_int_fact(), span);
+      (c11, ok) = emit_bool_theta(
+        c10,
+        br_scan,
+        len,
+        true,
+        false,
+        false,
+        span,
+        (c12, th, i) -> {
+          (c13, el) = zir_emit_prim(c12, th, #arrayGet, [elems, i], edge_fact_unknown(), span);
+          zir_emit_prim(c13, th, #setContains, [b, el], quant_bool_fact(), span)
+        },
+      );
+      c14 = zir_set_region_results(c11, br_scan, [ok]);
+      zir_emit_gamma(c14, br, fits, [], [br_false, br_scan], fact, span)
+    },
+  ),
+);
+
+local emit_disjoint_scan(ctx: ZirLowerer, br: RegionId, small: ValueId, large: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  (c1, elems) = zir_emit_prim(ctx, br, #seqOrderedValues, [small], edge_fact_unknown(), span);
+  (c2, len) = zir_emit_prim(c1, br, #arrayLen, [elems], quant_int_fact(), span);
+  emit_bool_theta(
+    c2,
+    br,
+    len,
+    true,
+    false,
+    false,
+    span,
+    (c3, th, i) -> {
+      (c4, el) = zir_emit_prim(c3, th, #arrayGet, [elems, i], edge_fact_unknown(), span);
+      (c5, hit) = zir_emit_prim(c4, th, #setContains, [large, el], quant_bool_fact(), span);
+      zir_emit_prim(c5, th, #not, [hit], quant_bool_fact(), span)
+    },
+  )
+}
+
+local emit_zir_set_disjoint(ctx: ZirLowerer, a: ValueId, b: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  a,
+  fact,
+  span,
+  (c, br0) -> guard_non_atom(
+    c,
+    br0,
+    b,
+    fact,
+    span,
+    (c1, br) -> {
+      (c2, la) = zir_emit_prim(c1, br, #setLen, [a], quant_int_fact(), span);
+      (c3, lb) = zir_emit_prim(c2, br, #setLen, [b], quant_int_fact(), span);
+      (c4, a_le_b) = zir_emit_prim(c3, br, #le, [la, lb], quant_bool_fact(), span);
+      (c5, br_b, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, rb) = emit_disjoint_scan(c5, br_b, b, a, span);
+      c7 = zir_set_region_results(c6, br_b, [rb]);
+      (c8, br_a, _) = zir_create_region(c7, #gammaBranch, []);
+      (c9, ra) = emit_disjoint_scan(c8, br_a, a, b, span);
+      c10 = zir_set_region_results(c9, br_a, [ra]);
+      zir_emit_gamma(c10, br, a_le_b, [], [br_b, br_a], fact, span)
+    },
+  ),
+);
+
+local emit_zir_quant(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  pred_opt: ValueId | #none,
+  kind: CollQuantKind,
+  carrier: CollQuantCarrier,
+  arity: int,
+  unbounded: bool,
+  full_scan: bool,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  is_all = match kind { #all -> true, #any -> false, #none -> false };
+  is_none = match kind { #none -> true, #any -> false, #all -> false };
+  guard_non_atom(
+    ctx,
+    ctx.cur_region,
+    coll,
+    fact,
+    span,
+    (c, br) -> {
+      (c1, src, len_opt) = prepare_iter_source(c, br, coll, carrier, arity, unbounded, span);
+      (c2, res) = emit_bool_theta(
+        c1,
+        br,
+        len_opt,
+        is_all,
+        !is_all,
+        full_scan,
+        span,
+        (c3, th, idx) -> {
+          (c4, k, v) = fetch_iter_kv(c3, th, coll, src, carrier, arity, idx, span);
+          match pred_opt {
+            #none -> (c4, v),
+            pred -> if arity == 2 {
+              zir_emit_apply(c4, th, #indirect, [pred, k, v], quant_bool_fact(), span)
+            } else { zir_emit_apply(c4, th, #indirect, [pred, v], quant_bool_fact(), span) },
+          }
+        },
+      );
+      if is_none { zir_emit_prim(c2, br, #not, [res], fact, span) } else { (c2, res) }
+    },
+  )
+}
+
+local emit_zir_count_pred(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  pred: ValueId,
+  carrier: CollQuantCarrier,
+  arity: int,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) = guard_non_atom(
+  ctx,
+  ctx.cur_region,
+  coll,
+  fact,
+  span,
+  (c, br) -> {
+    (c1, src, len_opt) = prepare_iter_source(c, br, coll, carrier, arity, false, span);
+    (c2, zero) = quant_emit_int(c1, br, 0, span);
+    match len_opt {
+      #none -> (c2, zero),
+      len -> {
+        (c3, has_any) = zir_emit_prim(c2, br, #lt, [zero, len], quant_bool_fact(), span);
+        (c4, br_skip, _) = zir_create_region(c3, #gammaBranch, []);
+        c5 = zir_set_region_results(c4, br_skip, [zero]);
+        (c6, br_run, _) = zir_create_region(c5, #gammaBranch, []);
+        (c7, th, ps) = zir_create_region(
+          c6,
+          #thetaBody,
+          [param_spec_new(quant_int_fact()), param_spec_new(quant_int_fact())],
+        );
+        idx = ps[0] else #outOfBounds -> 0;
+        acc = ps[1] else #outOfBounds -> 0;
+        (c8, k, v) = fetch_iter_kv(c7, th, coll, src, carrier, arity, idx, span);
+        (c9, b) = if arity == 2 {
+          zir_emit_apply(c8, th, #indirect, [pred, k, v], quant_bool_fact(), span)
+        } else { zir_emit_apply(c8, th, #indirect, [pred, v], quant_bool_fact(), span) };
+        (c10, one) = quant_emit_int(c9, th, 1, span);
+        (c11, inc) = zir_emit_prim(c10, th, #add, [acc, one], quant_int_fact(), span);
+        (c12, br_f, _) = zir_create_region(c11, #gammaBranch, []);
+        c13 = zir_set_region_results(c12, br_f, [acc]);
+        (c14, br_t, _) = zir_create_region(c13, #gammaBranch, []);
+        c15 = zir_set_region_results(c14, br_t, [inc]);
+        (c16, acc_next) = zir_emit_gamma(c15, th, b, [], [br_f, br_t], quant_int_fact(), span);
+        (c17, idx_next) = zir_emit_prim(c16, th, #add, [idx, one], quant_int_fact(), span);
+        (c18, cont) = zir_emit_prim(c17, th, #lt, [idx_next, len], quant_bool_fact(), span);
+        c19 = zir_set_region_results(c18, th, [cont, idx_next, acc_next]);
+        (c20, outs) = zir_emit_theta(
+          c19,
+          br_run,
+          th,
+          [zero, zero],
+          [quant_int_fact(), quant_int_fact()],
+          span,
+        );
+        c21 = zir_set_region_results(c20, br_run, [outs[1] else #outOfBounds -> zero]);
+        zir_emit_gamma(c21, br, has_any, [], [br_skip, br_run], fact, span)
+      },
+    }
+  },
+);
