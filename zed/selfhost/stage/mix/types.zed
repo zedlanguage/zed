@@ -447,6 +447,7 @@ struct MixEngine {
   budget: MixBudget,
   base_fids: [FuncId],
   hint_guard_set: Set(int),
+  remaps_by_node: Map(int, int),
   val_map: [int],
   val_consts: [ConstVal | #none],
   val_const_maps: [StaticConstMap | #none],

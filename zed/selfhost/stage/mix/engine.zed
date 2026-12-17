@@ -258,6 +258,12 @@ local mix_engine_new(
     while i < bta.static_hint_guards.len;
     s' = s.insert(bta.static_hint_guards[i] else #outOfBounds -> -1);
   }.s;
+  remaps_by_node = loop k {
+    initial .m: Map(int, int) = Map();
+    while k < src.remaps.len;
+    idx = src.remaps.len - 1 - k;
+    m' = match src.remaps[idx] { #outOfBounds -> m, rm -> m.set(rm.node, idx) };
+  }.m;
   val_consts = loop i {
     initial .out: [ConstVal | #none] = [];
     while i < v_count;
@@ -284,6 +290,7 @@ local mix_engine_new(
     budget: mix_budget_new(config.limits, config.budget_policy),
     base_fids: [],
     hint_guard_set:,
+    remaps_by_node:,
     val_map: fill_ints(v_count, -1),
     val_consts:,
     val_const_maps:,

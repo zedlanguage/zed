@@ -13,20 +13,14 @@ import zir.memory_plan.{
   static_memory_plan_digest,
 };
 
-/// Bit-width of unboxed 62-bit modular arithmetic (fits in machine `i64` with zero BigInt allocation).
-local BV62_BITS = 62;
-
-/// Unboxed 62-bit modulus (`2^62`).
-local BV62_MOD = 4611686018427387904;
-
-/// Unboxed 62-bit half-modulus (`2^61`).
-local BV62_HALF = 2305843009213693952;
+/// Local integer constants.
+local K = { #bv62_bits -> 62, #bv62_mod -> 4611686018427387904, #bv62_half -> 2305843009213693952 };
 
 /// Projects [x] into signed 62-bit two's-complement space without heap allocation.
 local wrap_i62(x: int) -> int {
-  r = x mod BV62_MOD;
-  u = if r < 0 then r + BV62_MOD else r;
-  if u >= BV62_HALF then u - BV62_MOD else u
+  r = x mod K[#bv62_mod];
+  u = if r < 0 then r + K[#bv62_mod] else r;
+  if u >= K[#bv62_half] then u - K[#bv62_mod] else u
 }
 
 /// Zeroed [StaticMemoryPlanStats] helper.
@@ -45,7 +39,8 @@ local empty_stats() -> StaticMemoryPlanStats = StaticMemoryPlanStats(
 /// O(1) zero-allocation Core-0 PMU benchmark: 2-adic QF_BV collision partner check.
 bench_o1_smt_2adic_witness(n: int[0..=65536]) -> int {
   k = 3;
-  step = shl(1, BV62_BITS - k);
+  shift = K[#bv62_bits] - k;
+  step = if shift is int[0..] then shl(1, shift) else 0;
   i2 = wrap_i62(n + step);
   if i2 != n then 1 else 0
 }

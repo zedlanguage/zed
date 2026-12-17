@@ -20,14 +20,8 @@ import libzed.core.intern as lintern;
 
 import libzed.math.num as lnum;
 
-/// Packing base combining unique interned count with resolved match count.
-local INTERN_PACK_BASE = 100;
-
-/// Initial capacity for small e-graph merge smoke checks.
-local EGRAPH_INIT_CAP = 16;
-
-/// Prime modulus used to synthesize deterministic benchmark payload bytes (`< 256`).
-local BENCH_BYTE_MOD = 251;
+/// Local integer constants.
+local K = { #intern_pack_base -> 100, #egraph_init_cap -> 16, #bench_byte_mod -> 251 };
 
 /// Computes the canonical 64-character lowercase hex BLAKE3 digest of byte slice [bs] via `libzed.core.hash`.
 ///
@@ -77,7 +71,7 @@ rebind_intern_roundtrip(names: [Utf8String]) -> int {
     };
   };
   bcode = lbrand.brand_tag_code(#symIdx);
-  lintern.interner_len(st.it) * INTERN_PACK_BASE + st.matched + bcode
+  lintern.interner_len(st.it) * K[#intern_pack_base] + st.matched + bcode
 }
 
 /// Computes `(gcd, crt_rem)` via `libzed.math.num.{egcd, crt}` (`-1` when moduli are incompatible).
@@ -123,7 +117,7 @@ rebind_topo_and_scc(n: int, srcs: [int], dsts: [int]) -> (int, int) {
 /// ## Returns
 /// `true` when the union merged two distinct e-classes.
 rebind_egraph_merge(c_val: int, v_idx: int) -> bool {
-  g0 = leg.eg_new(EGRAPH_INIT_CAP);
+  g0 = leg.eg_new(K[#egraph_init_cap]);
   na = leg.eg_add_node(g0, leg.eg_op_const(), -1, -1, c_val);
   nb = leg.eg_add_node(na[0], leg.eg_op_var(), -1, -1, v_idx);
   leg.eg_union(nb[0], na[1], nb[1], 1)[1]
@@ -162,7 +156,7 @@ rebind_core_linear_bench(n: int) -> int {
     bs = loop i {
       initial .xs: [int] = [];
       while i < n;
-      xs' = xs.push(i mod BENCH_BYTE_MOD);
+      xs' = xs.push(i mod K[#bench_byte_mod]);
     }.xs;
     dig = lhash.blake3_u8(bs);
     lds.uf_components(uf) + (dig.words[0] else #outOfBounds -> 0)

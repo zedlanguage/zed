@@ -3,7 +3,7 @@
 
 import hash.digest.{Digest, digest_eq, digest_from_hex, digest_zero};
 
-import intern.interner.{interner_new};
+import intern.interner.{StringInterner, interner_new};
 
 import verify.memory_plan_check.{
   MemoryPlanCert,
@@ -11,6 +11,8 @@ import verify.memory_plan_check.{
   compute_memory_plan_cert_digest,
   verify_memory_plan_cert_against_truth,
 };
+
+import zir.ir.{ZirModule};
 
 import zir.builder.{builder_finish, builder_new};
 
@@ -26,23 +28,15 @@ import zir.memory_plan.{
   static_memory_plan_digest,
 };
 
-/// Signed 64-bit minimum (`-2^63`).
-local I64_MIN = -9223372036854775808;
-
-/// Signed 64-bit maximum (`2^63 - 1`).
-local I64_MAX = 9223372036854775807;
-
-/// Bit-width of `int64` modular arithmetic (`2^64`).
-local BV64_BITS = 64;
-
-/// Low-bit mask for signed 64-bit wraparound arithmetic (`2^64 - 1`).
-local BV64_MOD = 18446744073709551616;
-
-/// Half modulus (`2^63`) for signed two's-complement projection.
-local BV64_HALF = 9223372036854775808;
-
-/// Number of deterministic certificate forgery mutations verified.
-local FORGERY_TRIALS = 210;
+/// Local integer constants.
+local K = {
+  #i64_min -> -9223372036854775808,
+  #i64_max -> 9223372036854775807,
+  #bv64_bits -> 64,
+  #bv64_mod -> 18446744073709551616,
+  #bv64_half -> 9223372036854775808,
+  #forgery_trials -> 210,
+};
 
 /// Expected Rust `StaticMemoryPlan::digest()` hex for the pinned cross-language vector.
 local RUST_PLAN_DIGEST_HEX = "384ab5dea733579b1a14527f331b9e0051e1b2dc49401f22eea0be66b85bc50b";
@@ -52,9 +46,9 @@ local RUST_CERT_DIGEST_HEX = "25746164996afc50af5da6ed9d9b9ff1ae67cd6d15015c1f5e
 
 /// Projects an arbitrary-precision integer into signed 64-bit two's-complement space (`[-2^63, 2^63 - 1]`).
 local wrap_i64(x: int) -> int {
-  r = x mod BV64_MOD;
-  u = if r < 0 then r + BV64_MOD else r;
-  if u >= BV64_HALF then u - BV64_MOD else u
+  r = x mod K[#bv64_mod];
+  u = if r < 0 then r + K[#bv64_mod] else r;
+  if u >= K[#bv64_half] then u - K[#bv64_mod] else u
 }
 
 /// Evaluates affine key map `f(i) = (a * i + b) zm 2^64` in signed 64-bit arithmetic.
@@ -63,11 +57,11 @@ local affine_bv64(a: int, b: int, idx: int) -> int = wrap_i64(a * idx + b);
 /// Computes the 2-adic valuation `v_2(a)` (number of trailing zero bits) for non-zero `a`.
 local tz_count(a: int) -> int {
   abs_a = if a < 0 then -a else a;
-  if abs_a == 0 { BV64_BITS } else {
+  if abs_a == 0 { K[#bv64_bits] } else {
     loop {
       initial .cur = abs_a;
       initial .k = 0;
-      while cur mod 2 == 0 && k < BV64_BITS;
+      while cur mod 2 == 0 && k < K[#bv64_bits];
       cur' = cur div 2;
       k' = k + 1;
     }.k
@@ -79,9 +73,9 @@ local tz_count(a: int) -> int {
 /// `#injective` when `a` is odd (bijection on `Z / 2^64 Z`).
 local solve_bv64_collision(a: int, i1: int) -> int | #injective {
   k = tz_count(a);
-  if k <= 0 || k > BV64_BITS { #injective } else {
-    shift = BV64_BITS - k;
-    step = shl(1, shift);
+  if k <= 0 || k > K[#bv64_bits] { #injective } else {
+    shift = K[#bv64_bits] - k;
+    step = if shift is int[0..] then shl(1, shift) else 0;
     wrap_i64(i1 + step)
   }
 }
@@ -89,19 +83,19 @@ local solve_bv64_collision(a: int, i1: int) -> int | #injective {
 /// Verifies QF_BV/QF_LIA key-collision witnesses across even/odd multipliers and `I64_MIN`/`I64_MAX`
 /// wraparound boundaries.
 test_smt_bv64_collision_witnesses() -> bool {
-  evens = [2, 4, 6, 8, 12, 16, 64, 1024, -2, -16, I64_MIN];
+  evens = [2, 4, 6, 8, 12, 16, 64, 1024, -2, -16, K[#i64_min]];
   even_ok = loop i {
     initial .ok = true;
     while i < evens.len && ok;
     a = evens[i] else #outOfBounds -> 2;
     b = i * 37 - 11;
-    i1 = if i mod 2 == 0 then I64_MIN + i else I64_MAX - i;
+    i1 = if i mod 2 == 0 then K[#i64_min] + i else K[#i64_max] - i;
     ok' = match solve_bv64_collision(a, i1) {
       #injective -> false,
       i2 -> i2 != i1 && affine_bv64(a, b, i1) == affine_bv64(a, b, i2),
     };
   }.ok;
-  odds = [1, 3, 5, 7, -1, -9, I64_MAX];
+  odds = [1, 3, 5, 7, -1, -9, K[#i64_max]];
   odd_ok = loop i {
     initial .ok = true;
     while i < odds.len && ok;
@@ -205,6 +199,20 @@ local make_base_plan() -> StaticMemoryPlan = StaticMemoryPlan(
   stats: empty_stats(),
 );
 
+/// Builds a candidate certificate for mutated plan [fp] and verifies fail-closed rejection against [base].
+local verify_forged_plan_rejected(
+  zm: ZirModule,
+  it: StringInterner,
+  base: StaticMemoryPlan,
+  fp: StaticMemoryPlan,
+) -> bool = match build_memory_plan_cert(zm, it, fp) {
+  #err(_) -> true,
+  #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+    #ok -> false,
+    #err(_) -> true,
+  },
+};
+
 /// Applies one deterministic unsound forgery mutation to [base] for trial [t] and verifies fail-closed
 /// rejection by `verify_memory_plan_cert_against_truth`.
 local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanCert, t: int) -> bool {
@@ -223,26 +231,14 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     idx = t mod 4;
     vc = base.value_card.set(idx, #unique) else #outOfBounds -> base.value_card;
     fp = base with { value_card = vc };
-    match build_memory_plan_cert(zm, it, fp) {
-      #err(_) -> true,
-      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
-        #ok -> false,
-        #err(_) -> true,
-      },
-    }
+    verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 2 {
     // Forge StackLocal or RegionArena placement on Register/Heap value.
     idx = t mod 4;
     pl = if t mod 2 == 0 then #stackLocal(0) else #regionArena(0);
     vp = base.value_placement.set(idx, pl) else #outOfBounds -> base.value_placement;
     fp = base with { value_placement = vp };
-    match build_memory_plan_cert(zm, it, fp) {
-      #err(_) -> true,
-      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
-        #ok -> false,
-        #err(_) -> true,
-      },
-    }
+    verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 3 {
     // Forge NodeElisionPlan boolean flags.
     idx = t mod 2;
@@ -253,13 +249,7 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     } else { def_el with { unconditional_dismantle = true } };
     ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> base.node_elisions;
     fp = base with { node_elisions = ne };
-    match build_memory_plan_cert(zm, it, fp) {
-      #err(_) -> true,
-      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
-        #ok -> false,
-        #err(_) -> true,
-      },
-    }
+    verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 4 {
     // Forge NodeElisionPlan drop masks.
     idx = t mod 2;
@@ -273,13 +263,7 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     };
     ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> base.node_elisions;
     fp = base with { node_elisions = ne };
-    match build_memory_plan_cert(zm, it, fp) {
-      #err(_) -> true,
-      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
-        #ok -> false,
-        #err(_) -> true,
-      },
-    }
+    verify_forged_plan_rejected(zm, it, base, fp)
   } else if kind == 5 {
     // Forge RegionElisionPlan entry/exit drop masks.
     idx = t mod 2;
@@ -293,23 +277,11 @@ local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanC
     };
     re = base.region_elisions.set(idx, bad_re) else #outOfBounds -> base.region_elisions;
     fp = base with { region_elisions = re };
-    match build_memory_plan_cert(zm, it, fp) {
-      #err(_) -> true,
-      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
-        #ok -> false,
-        #err(_) -> true,
-      },
-    }
+    verify_forged_plan_rejected(zm, it, base, fp)
   } else {
     // Forge table length mismatch.
     fp = base with { value_card = [#scalar] };
-    match build_memory_plan_cert(zm, it, fp) {
-      #err(_) -> true,
-      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
-        #ok -> false,
-        #err(_) -> true,
-      },
-    }
+    verify_forged_plan_rejected(zm, it, base, fp)
   }
 }
 
@@ -328,7 +300,7 @@ test_210_pure_zed_cert_forgeries_rejected() -> bool {
       };
       all_rej = loop t {
         initial .ok = base_ok;
-        while t < FORGERY_TRIALS && ok;
+        while t < K[#forgery_trials] && ok;
         ok' = check_one_forgery_rejected(base, valid_cert, t);
       }.ok;
       all_rej

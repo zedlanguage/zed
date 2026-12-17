@@ -11,11 +11,8 @@ import zir.error.{ZirError};
 
 import zir.ir_ids.{NodeId, ValueId};
 
-/// Stratum tier code for wave-reactive nodes.
-local STRATUM_TIER_WAVE = 3;
-
-/// Stratum tier code for hot-transient nodes.
-local STRATUM_TIER_HOT = 4;
+/// Local integer constants.
+local K = { #stratum_tier_wave -> 3, #stratum_tier_hot -> 4 };
 
 /// Maximum sentinel depth for hot-transient strata (`u16::MAX`).
 local STRATUM_HOT_DEPTH = 65_535;
@@ -79,8 +76,8 @@ stratum_order_key(s: ChangeStratum) -> (int, int) {
     #staticStratum -> (0, 0),
     #initOnce -> (1, 0),
     #loopInvariant(d) -> (2, d),
-    #waveReactive(d) -> (STRATUM_TIER_WAVE, d),
-    #hotTransient -> (STRATUM_TIER_HOT, STRATUM_HOT_DEPTH),
+    #waveReactive(d) -> (K[#stratum_tier_wave], d),
+    #hotTransient -> (K[#stratum_tier_hot], STRATUM_HOT_DEPTH),
   }
 }
 

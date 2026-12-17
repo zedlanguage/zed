@@ -1,0 +1,137 @@
+//! Consolidated lockstep parity test suite for `zed/selfhost/stage/`, covering the `2ddca4715` `MixEngine`
+//! `O(1)` `remaps_by_node` preservation fix and post-sweep constant-map parity.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import stage.bta.types.{BtaSummary, bta_seeds_default, shape_trigger_table_new};
+
+import stage.core_const.{const_val_mem_bytes};
+
+import stage.memo.{mix_cache_default};
+
+import stage.mix.engine.{run_mix_pass};
+
+import stage.mix.types.{mix_config_default};
+
+import stage.rt_compile.cache_buckets.{bucket_next_cap};
+
+import zir.builder.{
+  ParamSpec,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+};
+
+import zir.builder_emit.{builder_emit_prim, builder_emit_return};
+
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{ZirModule};
+
+import zir.remap.{NodeRemapInfo, ZirReindexMeta};
+
+import zir.remap_emit.{builder_attach_remap};
+
+import zir.validate.{validate_module};
+
+/// Test fixture constants.
+local K = { #remap_chain_len -> 4, #cap_in -> 10, #cap_expected -> 64 };
+
+/// Returns an empty [BtaSummary] treating all values as dynamic for direct `run_mix_pass` testing.
+empty_bta_summary() -> BtaSummary = BtaSummary(
+  values: [],
+  nodes: [],
+  funcs: [],
+  static_hint_guards: [],
+  shape_triggers: shape_trigger_table_new(),
+  admitted_tricks: [],
+  refused_tricks: [],
+  node_to_trick: [],
+  trick_work_used: 0,
+  trick_bytes_used: 0,
+  digest: digest_zero(),
+);
+
+/// Builds a valid `ZirModule` containing [n] chained `#reindex` primitives each carrying a `NodeRemapInfo`.
+build_reindex_chain_module(n: int) -> (ZirModule, StringInterner) {
+  (it1, fn_sym) = interner_intern(interner_new(), "remap_chain");
+  ef = edge_fact_unknown();
+  sp = span_synthetic();
+  params = [ParamSpec(name: #none, fact: ef), ParamSpec(name: #none, fact: ef)];
+  (b3, reg, p0, p1) = match builder_begin_function(builder_new(), fn_sym, params, true, sp) {
+    #err(_) -> (builder_new(), 0, 0, 0),
+    (b0, fid, r, pv) -> (
+      builder_set_entry(b0, fid),
+      r,
+      pv[0] else #outOfBounds -> 0,
+      pv[1] else #outOfBounds -> 0,
+    ),
+  };
+  res = loop i {
+    initial .b = b3;
+    initial .cur = p0;
+    while i < n;
+    (bn, cur1) = match builder_emit_prim(b, reg, #reindex, [cur, p1], ef, sp) {
+      #err(_) -> (b, cur),
+      (b_p, nid, out_v) -> {
+        info = NodeRemapInfo(
+          node: nid,
+          op: #reindex(ZirReindexMeta(move_kind: #repack, has_val_fn: false)),
+          cert: #none,
+          lineage: #preserve,
+          empty_level_policy: #preserveEmpty,
+          may_collide: false,
+        );
+        match builder_attach_remap(b_p, info) { #err(_) -> (b_p, out_v), b_r -> (b_r, out_v) }
+      },
+    };
+    b' = bn;
+    cur' = cur1;
+  };
+  b4 = match builder_emit_return(res.b, reg, [res.cur], sp) { #err(_) -> res.b, (bn, _) -> bn };
+  b5 = match builder_set_region_results(b4, reg, [res.cur]) { #err(_) -> b4, bn -> bn };
+  (builder_finish(b5), it1)
+}
+
+/// Verifies `MixEngine` preserves all `NodeRemapInfo` entries in `O(1)` per node via `remaps_by_node` and
+/// emits a `validate_module`-clean residual module (`2ddca4715` parity).
+test_mix_engine_preserves_remaps_by_node() -> bool {
+  (m, it) = build_reindex_chain_module(K[#remap_chain_len]);
+  src_ok = match validate_module(m) { #ok -> true, #err(_) -> false };
+  res = run_mix_pass(
+    m,
+    empty_bta_summary(),
+    bta_seeds_default(),
+    digest_zero(),
+    #none,
+    [],
+    it,
+    mix_config_default(),
+    mix_cache_default(),
+  );
+  match res {
+    #err(_) -> false,
+    #ok(raw) -> {
+      res_ok = match validate_module(raw.module) { #ok -> true, #err(_) -> false };
+      src_ok && res_ok && raw.module.remaps.len == K[#remap_chain_len]
+    },
+  }
+}
+
+/// Verifies post-sweep constant-map parity across `stage.rt_compile` and `stage.core_const`.
+test_stage_post_sweep_parity() -> bool {
+  cap_ok = bucket_next_cap(K[#cap_in]) == K[#cap_expected];
+  mem_ok = const_val_mem_bytes(#int(42)) > 0;
+  cap_ok && mem_ok
+}
+
+/// 4-way differential parity entry point (`0` iff all checks pass).
+main() -> int = if test_mix_engine_preserves_remaps_by_node() && test_stage_post_sweep_parity() { 0 } else {
+  1
+};

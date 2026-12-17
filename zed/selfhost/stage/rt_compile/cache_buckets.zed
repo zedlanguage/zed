@@ -8,72 +8,54 @@ import ds.id.{set_int};
 
 import hash.digest.{Digest};
 
-/// Digest byte index 3 for 56-bit hash packing.
-local HASH56_B3 = 3;
-
-/// Digest byte index 4 for 56-bit hash packing.
-local HASH56_B4 = 4;
-
-/// Digest byte index 5 for 56-bit hash packing.
-local HASH56_B5 = 5;
-
-/// Digest byte index 6 for 56-bit hash packing.
-local HASH56_B6 = 6;
-
-/// Base-256 radix for big-endian byte packing.
-local BYTE_RADIX = 256;
-
-/// Canonical BLAKE3 digest byte length.
-local DIGEST_BYTES = 32;
-
-/// Minimum open-addressed bucket table capacity.
-local MIN_BUCKETS = 16;
-
-/// Target bucket-to-entry multiplier (`<= 25%` load factor).
-local LOAD_FACTOR = 4;
-
-/// Sentinel value marking an unoccupied open-addressed bucket slot.
-local BUCKET_EMPTY = -1;
-
-/// Sentinel value marking a tombstoned (deleted) open-addressed bucket slot.
-local BUCKET_TOMBSTONE = -2;
-
-/// Distinct out-of-bounds sentinel for the left digest in [digest_eq_from].
-local DIGEST_MISS_A = -1;
-
-/// Distinct out-of-bounds sentinel for the right digest in [digest_eq_from].
-local DIGEST_MISS_B = -2;
+/// Local integer constants.
+local K = {
+  #hash56_b3 -> 3,
+  #hash56_b4 -> 4,
+  #hash56_b5 -> 5,
+  #hash56_b6 -> 6,
+  #byte_radix -> 256,
+  #digest_bytes -> 32,
+  #min_buckets -> 16,
+  #load_factor -> 4,
+  #bucket_empty -> -1,
+  #bucket_tombstone -> -2,
+  #digest_miss_a -> -1,
+  #digest_miss_b -> -2,
+};
 
 /// Packs the first 7 bytes (56 bits) of [d] into a non-negative scalar `int` hash (`O(1)`, zero alloc).
 digest_hash56(d: Digest) -> int {
   b0 = d.bytes[0] else #outOfBounds -> 0;
   b1 = d.bytes[1] else #outOfBounds -> 0;
   b2 = d.bytes[2] else #outOfBounds -> 0;
-  b3 = d.bytes[HASH56_B3] else #outOfBounds -> 0;
-  b4 = d.bytes[HASH56_B4] else #outOfBounds -> 0;
-  b5 = d.bytes[HASH56_B5] else #outOfBounds -> 0;
-  b6 = d.bytes[HASH56_B6] else #outOfBounds -> 0;
-  (((((b0 * BYTE_RADIX + b1) * BYTE_RADIX + b2) * BYTE_RADIX + b3) * BYTE_RADIX + b4) * BYTE_RADIX + b5)
-    * BYTE_RADIX
+  b3 = d.bytes[K[#hash56_b3]] else #outOfBounds -> 0;
+  b4 = d.bytes[K[#hash56_b4]] else #outOfBounds -> 0;
+  b5 = d.bytes[K[#hash56_b5]] else #outOfBounds -> 0;
+  b6 = d.bytes[K[#hash56_b6]] else #outOfBounds -> 0;
+  (((((b0 * K[#byte_radix] + b1) * K[#byte_radix] + b2) * K[#byte_radix] + b3) * K[#byte_radix] + b4)
+    * K[#byte_radix]
+    + b5)
+    * K[#byte_radix]
     + b6
 }
 
 /// Tail-recursive zero-allocation equality on 32-byte digest arrays (`rem` descends `32 -> 0`).
 local digest_eq_from(ab: [int], bb: [int], rem: int[0..=32]) -> bool = if rem <= 0 { true } else {
   idx = rem - 1;
-  va = ab[idx] else #outOfBounds -> DIGEST_MISS_A;
-  vb = bb[idx] else #outOfBounds -> DIGEST_MISS_B;
+  va = ab[idx] else #outOfBounds -> K[#digest_miss_a];
+  vb = bb[idx] else #outOfBounds -> K[#digest_miss_b];
   va == vb && digest_eq_from(ab, bb, idx)
 };
 
 /// Zero-allocation `O(1)` bytewise equality check on two 32-byte `Digest` values.
-digest_eq_fast(a: Digest, b: Digest) -> bool = digest_eq_from(a.bytes, b.bytes, DIGEST_BYTES);
+digest_eq_fast(a: Digest, b: Digest) -> bool = digest_eq_from(a.bytes, b.bytes, K[#digest_bytes]);
 
 /// Computes the next power-of-2 bucket capacity `>= max(16, target_entries * 4)`.
 bucket_next_cap(target_entries: int) -> int {
   loop {
-    initial .c = MIN_BUCKETS;
-    while c < target_entries * LOAD_FACTOR;
+    initial .c = K[#min_buckets];
+    while c < target_entries * K[#load_factor];
     c' = c * 2;
   }.c
 }
@@ -89,10 +71,10 @@ bucket_put_slot(buckets: [int], filled: int, d: Digest, slot_idx: int) -> ([int]
     initial done = false;
     while step < cap && !done;
     idx = bitAnd(start + step, mask);
-    b = bs[idx] else #outOfBounds -> BUCKET_EMPTY;
+    b = bs[idx] else #outOfBounds -> K[#bucket_empty];
     if b < 0 {
       bs' = set_int(bs, idx, slot_idx);
-      fl' = if b == BUCKET_EMPTY then fl + 1 else fl;
+      fl' = if b == K[#bucket_empty] then fl + 1 else fl;
       done' = true;
     };
   };
@@ -110,11 +92,11 @@ bucket_del_slot(buckets: [int], d: Digest, slot_idx: int) -> [int] {
       initial done = false;
       while step < cap && !done;
       idx = bitAnd(start + step, mask);
-      b = bs[idx] else #outOfBounds -> BUCKET_EMPTY;
-      if b == BUCKET_EMPTY {
+      b = bs[idx] else #outOfBounds -> K[#bucket_empty];
+      if b == K[#bucket_empty] {
         done' = true;
       } else if b == slot_idx {
-        bs' = set_int(bs, idx, BUCKET_TOMBSTONE);
+        bs' = set_int(bs, idx, K[#bucket_tombstone]);
         done' = true;
       };
     }.bs

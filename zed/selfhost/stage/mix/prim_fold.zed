@@ -45,6 +45,10 @@ import stage.mix.types.{
   node_arena_bytes,
 };
 
+import zir.builder.{ModuleBuilder};
+
+import zir.remap_emit.{builder_attach_remap};
+
 import zir.builder_emit.{
   builder_emit_const,
   builder_emit_load_param,
@@ -189,7 +193,7 @@ local step_prim(
           #none -> {
             (e3, alg_ok) = try_fold_prim_algebraic(e2, rw, op, old_ins, out0, span);
             if alg_ok { (e3, rw, false) } else {
-              emit_or_cse_prim(e3, rw, op, old_ins, out0, f0, span, isolated)
+              emit_or_cse_prim(e3, rw, nid, op, old_ins, out0, f0, span, isolated)
             }
           },
           folded -> {
@@ -199,13 +203,14 @@ local step_prim(
         }
       }
     }
-  } else { emit_or_cse_prim(eng, rw, op, old_ins, out0, f0, span, isolated) }
+  } else { emit_or_cse_prim(eng, rw, nid, op, old_ins, out0, f0, span, isolated) }
 }
 
 /// Checks region-local pure CSE cache and otherwise emits residual `#prim(op)`.
 local emit_or_cse_prim(
   eng: MixEngine,
   rw: MixRegionWork,
+  nid: NodeId,
   op: PrimOp,
   old_ins: [ValueId],
   out0: ValueId,
@@ -226,9 +231,10 @@ local emit_or_cse_prim(
     e2 = e1 with { budget = bdg1 };
     match builder_emit_prim(e2.builder, rw.dst_region, op, new_ins, f0, span) {
       #err(ze) -> (eng_latch_zir(e2, ze), rw, false),
-      (b2, _, new_out) -> {
+      (b2, new_nid, new_out) -> {
+        (e3, b3) = attach_residual_remap(e2, b2, op, nid, new_nid);
         rw2 = match cse_key { #none -> rw, k -> rw with { pure_cse = rw.pure_cse.set(k, new_out) } };
-        (eng_bind_entry(e2 with { builder = b2 }, out0, new_out, #none), rw2, false)
+        (eng_bind_entry(e3 with { builder = b3 }, out0, new_out, #none), rw2, false)
       },
     }
   }
@@ -428,4 +434,27 @@ local forward_identity_val(eng: MixEngine, rw: MixRegionWork, src: ValueId, out0
   (e1, v) = eng_materialize_val(eng, src, rw.dst_region, span);
   e2 = eng_bind_entry(e1, out0, v, #none);
   (e2 with { stats = e2.stats with { folded_values = e2.stats.folded_values + 1 } }, true)
+}
+
+/// Copies `NodeRemapInfo` from `eng.src.remaps` onto residual remap node [new_nid] in `O(1)` time.
+local attach_residual_remap(
+  eng: MixEngine,
+  b: ModuleBuilder,
+  op: PrimOp,
+  old_nid: NodeId,
+  new_nid: NodeId,
+) -> (MixEngine, ModuleBuilder) {
+  is_remap = match op { #reindex -> true, #group -> true, #discard -> true, #classes -> true, _ -> false };
+  if !is_remap { (eng, b) } else {
+    idx = eng.remaps_by_node.get(old_nid) else #notFound -> -1;
+    if idx < 0 { (eng, b) } else {
+      match eng.src.remaps[idx] {
+        #outOfBounds -> (eng, b),
+        info -> match builder_attach_remap(b, info with { node = new_nid }) {
+          #err(ze) -> (eng_latch_zir(eng, ze), b),
+          b3 -> (eng, b3),
+        },
+      }
+    }
+  }
 }

@@ -366,11 +366,8 @@ local insert_fresh_or_evict(
   }
 }
 
-/// Base byte estimate for one imported deduplicated specialization entry.
-local SHARED_ENTRY_BASE_BYTES = 128;
-
-/// Per-surviving-parameter byte estimate for one imported specialization entry.
-local SHARED_PARAM_SLOT_BYTES = 16;
+/// Local integer constants.
+local K = { #shared_entry_base_bytes -> 128, #shared_param_slot_bytes -> 16 };
 
 /// Seeds Level-2 entries from an existing `SpecDedupTable`.
 mix_cache_absorb_spec_dedup(
@@ -389,7 +386,10 @@ mix_cache_absorb_spec_dedup(
       entry -> match entry.zir_func {
         #none -> (c, imported, err),
         #some(fid) -> {
-          est = sat_add_u64(SHARED_ENTRY_BASE_BYTES, entry.surviving_params.len * SHARED_PARAM_SLOT_BYTES);
+          est = sat_add_u64(
+            K[#shared_entry_base_bytes],
+            entry.surviving_params.len * K[#shared_param_slot_bytes],
+          );
           step = loop j {
             initial .c2 = c;
             initial .imp2 = imported;

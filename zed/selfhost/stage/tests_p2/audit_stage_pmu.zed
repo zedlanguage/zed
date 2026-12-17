@@ -1,0 +1,37 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `zed/selfhost/stage/`, verifying linear `O(n)`
+//! `cache_buckets` insertion scaling and `O(1)` zero-allocation bucket-capacity probing.
+
+import hash.digest.{digest_zero};
+
+import stage.rt_compile.cache_buckets.{bucket_next_cap, bucket_put_slot};
+
+/// Benchmark sizing constants.
+local K = { #min_n -> 16, #mask_offset -> 1, #empty -> -1, #byte_mod -> 256 };
+
+/// Linear `O(n)` `stage.rt_compile.cache_buckets` open-addressed table insertion benchmark
+/// (`1x -> 8x <= 9.0x`, `MustAllocate`).
+bench_alloc_stage_cache_buckets_linear(n: int) -> int {
+  cnt = if n < K[#min_n] then K[#min_n] else n;
+  cap = bucket_next_cap(cnt);
+  init_b = loop i {
+    initial .arr: [int] = [];
+    while i < cap;
+    arr' = arr.push(K[#empty]);
+  }.arr;
+  z = digest_zero();
+  res = loop i {
+    initial .b = init_b;
+    initial .filled = 0;
+    while i < cnt;
+    b0 = z.bytes.set(6, i mod K[#byte_mod]) else #outOfBounds -> z.bytes;
+    b1 = b0.set(1, i div K[#byte_mod] mod K[#byte_mod]) else #outOfBounds -> b0;
+    d = z with { bytes = b1 };
+    (bn, fn1) = bucket_put_slot(b, filled, d, i);
+    b' = bn;
+    filled' = fn1;
+  };
+  res.filled
+}
+
+/// Zero-allocation `O(1)` `cache_buckets.bucket_next_cap` probe (`1x -> 8x <= 1.5x`, `ExpectZero`).
+bench_o1_stage_bucket_probe(n: int) -> int = bucket_next_cap(n + K[#mask_offset]);

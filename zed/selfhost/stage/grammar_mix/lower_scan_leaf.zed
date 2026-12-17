@@ -43,20 +43,14 @@ local SL_ASCII = {
   #dot -> 46,
 };
 
-/// Bits per byte for fixed-width binary scalar scanning.
-local SL_BITS_PER_BYTE = 8;
-
-/// ZIR node budget charge for character-class scan step.
-local SL_CHARGE_CHAR = 3;
-
-/// ZIR node budget charge for integer-literal scan step.
-local SL_CHARGE_INT = 4;
-
-/// Parameter slot index for current scan position / best result.
-local SL_PARAM_POS = 3;
-
-/// Parameter slot index for saved position in alternation retry.
-local SL_PARAM_SAVED = 4;
+/// Local integer constants.
+local K = {
+  #sl_bits_per_byte -> 8,
+  #sl_charge_char -> 3,
+  #sl_charge_int -> 4,
+  #sl_param_pos -> 3,
+  #sl_param_saved -> 4,
+};
 
 /// ASCII bytes of `"true"`.
 local sl_bytes_true() -> [int] = [116, 114, 117, 101];
@@ -171,7 +165,11 @@ emit_match_char_class(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId
   };
   (e10, neg1_y) = gm_emit_i(e9, br_yes, -1);
   (e11, out) = emit_select_int(e10, br_yes, matched, neg1_y, next_p);
-  e12 = em_charge(em_set_results(e11, br_yes, [out]), SL_CHARGE_CHAR, bytes_per_zir_node() * SL_CHARGE_CHAR);
+  e12 = em_charge(
+    em_set_results(e11, br_yes, [out]),
+    K[#sl_charge_char],
+    bytes_per_zir_node() * K[#sl_charge_char],
+  );
   (e13, g) = em_emit_gamma(e12, rid, in_bounds, [env.input, pos], [br_no, br_yes], [gm_int_fact()], sp);
   (e13, gm_nth_or(g, 0, pos))
 }
@@ -186,8 +184,8 @@ emit_match_scalar(
   sc: ScalarType,
 ) -> (ZirEmitter, ValueId) {
   if mode == #binary {
-    bits = match scalar_type_binary_bit_width(sc) { #none -> SL_BITS_PER_BYTE, w -> w };
-    emit_advance_fixed_bytes(em0, rid, env, pos, bits div SL_BITS_PER_BYTE)
+    bits = match scalar_type_binary_bit_width(sc) { #none -> K[#sl_bits_per_byte], w -> w };
+    emit_advance_fixed_bytes(em0, rid, env, pos, bits div K[#sl_bits_per_byte])
   } else {
     match sc {
       #bool -> {
@@ -338,7 +336,7 @@ emit_scan_terminated(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId,
     [gm_nth_or(g, 0, in_b), ti, tl, gm_nth_or(g, 1, tpos), gm_nth_or(g, 2, tpos)],
   );
   (e19, neg1_init) = gm_emit_i(e18, rid, -1);
-  e20 = em_charge(e19, SL_CHARGE_INT, bytes_per_zir_node() * SL_CHARGE_INT);
+  e20 = em_charge(e19, K[#sl_charge_int], bytes_per_zir_node() * K[#sl_charge_int]);
   (e21, outs) = em_emit_theta(
     e20,
     rid,
@@ -347,7 +345,7 @@ emit_scan_terminated(em0: ZirEmitter, rid: RegionId, env: ScanEnv, pos: ValueId,
     [gm_bytes_fact(), gm_int_fact(), gm_int_fact(), gm_int_fact()],
     sp,
   );
-  (e21, gm_nth_or(outs, SL_PARAM_POS, neg1_init))
+  (e21, gm_nth_or(outs, K[#sl_param_pos], neg1_init))
 }
 
 /// Advances [pos] by fixed [width] bytes if `pos + width <= env.len`, else returns `-1`.
@@ -386,7 +384,7 @@ emit_guarded_pos(
   e5 = em_set_results(e4, br_fail, [neg1]);
   (e6, br_ok, bp) = em_create_region(e5, #gammaBranch, ps);
   b_env = scan_env_plain(gm_nth_or(bp, 0, env.input), gm_nth_or(bp, 1, env.len), gm_nth_or(bp, 2, env.depth));
-  (e7, next) = body_fn(e6, br_ok, b_env, gm_nth_or(bp, SL_PARAM_POS, pos));
+  (e7, next) = body_fn(e6, br_ok, b_env, gm_nth_or(bp, K[#sl_param_pos], pos));
   e8 = em_set_results(e7, br_ok, [next]);
   (e9, g) = em_emit_gamma(
     e8,
@@ -475,14 +473,14 @@ emit_choice_step(
     param_spec_new(gm_int_fact()),
   ];
   (e3, br_keep, bp_k) = em_create_region(e2, #gammaBranch, ps);
-  e4 = em_set_results(e3, br_keep, [gm_nth_or(bp_k, SL_PARAM_POS, cur_best)]);
+  e4 = em_set_results(e3, br_keep, [gm_nth_or(bp_k, K[#sl_param_pos], cur_best)]);
   (e5, br_try, bp_t) = em_create_region(e4, #gammaBranch, ps);
   b_env = scan_env_plain(
     gm_nth_or(bp_t, 0, env.input),
     gm_nth_or(bp_t, 1, env.len),
     gm_nth_or(bp_t, 2, env.depth),
   );
-  (e6, next_best) = try_next(e5, br_try, b_env, gm_nth_or(bp_t, SL_PARAM_SAVED, saved_pos));
+  (e6, next_best) = try_next(e5, br_try, b_env, gm_nth_or(bp_t, K[#sl_param_saved], saved_pos));
   e7 = em_charge(em_set_results(e6, br_try, [next_best]), 2, bytes_per_zir_node() * 2);
   (e8, outs) = em_emit_gamma(
     e7,

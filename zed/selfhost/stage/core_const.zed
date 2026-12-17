@@ -41,38 +41,20 @@ import zir.ir_ops.{ConstVal};
 
 import zir.type_test_types.{is_type_test_spec_bytes};
 
-/// Canonical hash tag for `#rat` constants.
-local HASH_TAG_RAT = 3;
-
-/// Canonical hash tag for `#f64` constants.
-local HASH_TAG_F64 = 4;
-
-/// Canonical hash tag for `#f32` constants.
-local HASH_TAG_F32 = 5;
-
-/// Canonical hash tag for `#str` constants.
-local HASH_TAG_STR = 6;
-
-/// Canonical hash tag for `#bytes` constants.
-local HASH_TAG_BYTES = 7;
-
-/// Canonical hash tag for `#atom` constants.
-local HASH_TAG_ATOM = 8;
-
-/// Bit rounding offset for ceiling bit-to-byte conversion.
-local CONST_ROUND_BITS = 7;
-
-/// Number of bits per byte for integer payload accounting.
-local CONST_BITS_PER_BYTE = 8;
-
-/// Base inline footprint in bytes for scalar `ConstVal` variants.
-local CONST_SCALAR_BYTES = 16;
-
-/// Base header footprint in bytes for heap-backed `ConstVal` variants.
-local CONST_HEAP_HDR_BYTES = 24;
-
-/// Base footprint in bytes for rational `ConstVal` variants.
-local CONST_RAT_BASE_BYTES = 32;
+/// Local integer constants.
+local K = {
+  #hash_tag_rat -> 3,
+  #hash_tag_f64 -> 4,
+  #hash_tag_f32 -> 5,
+  #hash_tag_str -> 6,
+  #hash_tag_bytes -> 7,
+  #hash_tag_atom -> 8,
+  #const_round_bits -> 7,
+  #const_bits_per_byte -> 8,
+  #const_scalar_bytes -> 16,
+  #const_heap_hdr_bytes -> 24,
+  #const_rat_base_bytes -> 32,
+};
 
 /// Optional interner handle passed into [hash_const_val].
 type OptStageInterner = #none | #some(StringInterner);
@@ -100,15 +82,15 @@ hash_const_val(h: FramedHasher, val: ConstVal, interner_opt: OptStageInterner) -
     #bool(b) -> h.write_tag(1).write_bool(b),
     #int(n) -> hash_int_canonical(h.write_tag(2), n),
     #rat(r) -> {
-      h1 = hash_int_canonical(h.write_tag(HASH_TAG_RAT), int_to_zed(rat_num(r)));
+      h1 = hash_int_canonical(h.write_tag(K[#hash_tag_rat]), int_to_zed(rat_num(r)));
       hash_int_canonical(h1, int_to_zed(rat_den(r)))
     },
-    #f64(f) -> h.write_tag(HASH_TAG_F64).write_u64(canon_f64_to_bits(f)),
-    #f32(f) -> h.write_tag(HASH_TAG_F32).write_u32(canon_f32_to_bits(f)),
-    #str(s) -> h.write_tag(HASH_TAG_STR).write_str(s),
-    #bytes(bs) -> h.write_tag(HASH_TAG_BYTES).write_bytes(bs),
+    #f64(f) -> h.write_tag(K[#hash_tag_f64]).write_u64(canon_f64_to_bits(f)),
+    #f32(f) -> h.write_tag(K[#hash_tag_f32]).write_u32(canon_f32_to_bits(f)),
+    #str(s) -> h.write_tag(K[#hash_tag_str]).write_str(s),
+    #bytes(bs) -> h.write_tag(K[#hash_tag_bytes]).write_bytes(bs),
     #atom(sym) -> {
-      h1 = h.write_tag(HASH_TAG_ATOM);
+      h1 = h.write_tag(K[#hash_tag_atom]);
       match interner_opt {
         #none -> h1.write_tag(0).write_u32(sym.raw),
         #some(it) -> match interner_resolve(it, sym) {
@@ -125,8 +107,8 @@ local int_payload_bytes(n: int) -> int {
   ni = int_from_zed(n);
   bits = int_bit_len(ni);
   neg_add = if int_is_negative(ni) then 1 else 0;
-  bytes = (bits + CONST_ROUND_BITS) div CONST_BITS_PER_BYTE + neg_add;
-  if int_fits_i64(n) then bytes else CONST_HEAP_HDR_BYTES + bytes
+  bytes = (bits + K[#const_round_bits]) div K[#const_bits_per_byte] + neg_add;
+  if int_fits_i64(n) then bytes else K[#const_heap_hdr_bytes] + bytes
 }
 
 /// Estimates heap/word footprint of [val] in bytes in `O(1)` time for `StageLimits::mem_limit_bytes`.
@@ -140,17 +122,17 @@ local int_payload_bytes(n: int) -> int {
 /// Deterministic byte estimate matching Rust.
 const_val_mem_bytes(val: ConstVal) -> int {
   match val {
-    #unit -> CONST_SCALAR_BYTES,
-    #bool(_) -> CONST_SCALAR_BYTES,
-    #f64(_) -> CONST_SCALAR_BYTES,
-    #f32(_) -> CONST_SCALAR_BYTES,
-    #atom(_) -> CONST_SCALAR_BYTES,
-    #int(n) -> CONST_SCALAR_BYTES + int_payload_bytes(n),
-    #rat(r) -> CONST_RAT_BASE_BYTES
+    #unit -> K[#const_scalar_bytes],
+    #bool(_) -> K[#const_scalar_bytes],
+    #f64(_) -> K[#const_scalar_bytes],
+    #f32(_) -> K[#const_scalar_bytes],
+    #atom(_) -> K[#const_scalar_bytes],
+    #int(n) -> K[#const_scalar_bytes] + int_payload_bytes(n),
+    #rat(r) -> K[#const_rat_base_bytes]
       + int_payload_bytes(int_to_zed(rat_num(r)))
       + int_payload_bytes(int_to_zed(rat_den(r))),
-    #str(s) -> CONST_HEAP_HDR_BYTES + s.byte_len,
-    #bytes(bs) -> CONST_HEAP_HDR_BYTES + bs.len,
+    #str(s) -> K[#const_heap_hdr_bytes] + s.byte_len,
+    #bytes(bs) -> K[#const_heap_hdr_bytes] + bs.len,
   }
 }
 
