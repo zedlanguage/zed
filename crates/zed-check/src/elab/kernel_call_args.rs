@@ -242,10 +242,16 @@ fn split_kernel_phase_bubbles(
     let mut pre_args = Vec::new();
     let mut pre_pols = Vec::new();
     let mut post_pols = policies.to_vec();
+    let mut is_explicit = vec![false; slots.len()];
+    for &slot in explicit_slot_ids {
+        if let Some(flag) = is_explicit.get_mut(slot) {
+            *flag = true;
+        }
+    }
     // Pre-guard ALL Phase-1 explicit bubbling slots in formal slot order so
     // formal-slot bubbling priority matches direct calls without defaults.
     for (slot, maybe_term) in slots.iter().enumerate() {
-        if !explicit_slot_ids.contains(&slot) {
+        if !is_explicit.get(slot).copied().unwrap_or(false) {
             continue;
         }
         if let (Some(&term), Some(pol)) = (maybe_term.as_ref(), policies.get(slot))

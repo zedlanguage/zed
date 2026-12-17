@@ -4,6 +4,7 @@
 //! `with` updates (`R2-01`).
 
 use zed_hash::FastHashMap;
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_kernel::{MatchArm as KMatchArm, Pattern as KPattern, Term, TermId, Value as KValue};
 use zed_resolve::DefId;
@@ -429,14 +430,51 @@ fn bind_kstruct_field(ctx: &mut KernelLowerer<'_>, field: &StructFieldInfo) -> (
         None => ctx.fresh_sym(),
     };
     let mut aliases = Vec::new();
+    let mut aliases_seen = FastHashSet::default();
     for &sp in &field.alias_spans {
         if let Some(&d) = ctx.binder_defs.get(&(field.name, sp)) {
             let asym = def_sym(d);
-            if asym != synth && !aliases.contains(&asym) {
+            if asym != synth && aliases_seen.insert(asym) {
                 aliases.push(asym);
             }
         }
     }
     ctx.bind_scope(field.name, synth);
     (synth, aliases)
+}
+
+#[cfg(test)]
+mod d2_record_cov {
+    use crate::elab::block_plan::expr_always_returns;
+    use crate::elab::reduce_plan::{ParFoldCombiner, recognize_combiner};
+    use zed_intern::Interner;
+    use zed_span::FileId;
+    use zed_syntax::ast::{Decl, Expr};
+    use zed_zir::IntrinsicId;
+
+    #[test]
+    fn reduce_plan_and_block_plan_or_cov() {
+        let mut interner = Interner::new();
+        let src = "idfn(a: int, b: int) -> int = a + b;\nf(c: bool, x: int) -> int { x + 1; if c { return 1; } else { return 2; }; }\ng() -> int = idfn(1, 2);\n";
+        let (p_mod, res, _) = crate::check_module_source(FileId(0), src, &mut interner);
+        for &did in &p_mod.top_decls {
+            if let Some(Decl::Function { body, .. }) = p_mod.arena.decl(did) {
+                let _ = expr_always_returns(&p_mod.arena, *body);
+                if let Some(Expr::Call { callee, .. }) = p_mod.arena.expr(*body) {
+                    assert_eq!(
+                        recognize_combiner(&p_mod.arena, &res, &interner, *callee, |_| Some(
+                            IntrinsicId::MathMinIeee
+                        )),
+                        Some(ParFoldCombiner::Min)
+                    );
+                    assert_eq!(
+                        recognize_combiner(&p_mod.arena, &res, &interner, *callee, |_| Some(
+                            IntrinsicId::MathMaxIeee
+                        )),
+                        Some(ParFoldCombiner::Max)
+                    );
+                }
+            }
+        }
+    }
 }

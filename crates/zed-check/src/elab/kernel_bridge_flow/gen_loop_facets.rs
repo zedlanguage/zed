@@ -71,18 +71,19 @@ pub(crate) fn order_gen_callees_first(ctx: &mut KernelLowerer<'_>) {
         let mut stack = vec![info.body];
         stack.extend(info.params.iter().filter_map(|p| p.default));
         let mut fdeps = Vec::new();
+        let mut fdeps_seen = FastHashSet::default();
         while let Some(eid) = stack.pop() {
             if let Some(cdef) = ctx.typed.selected_call(eid)
                 && cdef != fdef
                 && known.contains(&cdef)
-                && !fdeps.contains(&cdef)
+                && fdeps_seen.insert(cdef)
             {
                 fdeps.push(cdef);
             }
             if let Some(Resolution::Single(cdef)) = ctx.resolved.expr_resolution(eid)
                 && *cdef != fdef
                 && known.contains(cdef)
-                && !fdeps.contains(cdef)
+                && fdeps_seen.insert(*cdef)
             {
                 fdeps.push(*cdef);
             }
@@ -394,4 +395,61 @@ pub(super) fn emit_koob_map_get(
     );
     let b1 = klet(i_s, idx_v, guarded, span, ctx);
     klet(m_s, map_v, b1, span, ctx)
+}
+
+#[cfg(test)]
+mod d2_final_eight_tests {
+    use crate::{CheckConfig, check_module_source_with_config};
+    use zed_intern::Interner;
+    use zed_span::FileId;
+
+    fn run_both(src: &str, cfg: CheckConfig) {
+        let mut interner = Interner::new();
+        let (p, r, t) = check_module_source_with_config(FileId(0), src, &mut interner, cfg);
+        assert!(p.errors.is_empty(), "parse: {:?}", p.errors);
+        assert!(!t.diags.has_errors(), "type: {:?}", t.diags);
+        crate::elab::lower_unit_to_zir(&p.arena, &p.top_decls, &r, &t, &interner).expect("zir");
+        crate::elab::lower_unit_to_kernel(&p.arena, &p.top_decls, &r, &t, &interner)
+            .expect("kernel");
+    }
+
+    #[test]
+    fn d2_close_final_eight() {
+        let src = r#"
+struct BaseA { x: int }
+struct ChildA { import BaseA, x: int = 5, y: int = x + 1 }
+fall(n: int) -> int | #bad = if n < 0 { #bad } else { n };
+mk_bind_lp(n: int) { lp = loop i { initial .acc = 0; while i < n; .acc' = acc + i; }; lp }
+post_div(c: bool) -> int { a = 1; if c { return 2; }; a }
+push_annot(a: int) -> int { @after(a) m.stdout <- "hi"; a }
+close_eight_fn(n: int) -> int | #bad {
+  ch = ChildA();
+  blp = mk_bind_lp(3);
+  for k in [1, 2] { m.log <- "e"; };
+  f1 = for k in [1, 2] { _ = fall(k); k };
+  f2 = for k in [1, 2] { k; _ = fall(k); };
+  lp_pt = loop i { initial acc = 0; while i < 2; acc' = acc + i; acc };
+  lp_ann = loop i { initial .acc = 0; while i < 2; @after(i) m.stdout <- "l"; .acc' = acc + i; };
+  lp_lb = loop i { initial .a = 0; initial .b = 1; while i < 3; prev = lp_lb::frames[i - 1] else #oob -> { .a = 0; .b = 0; }; .a' = prev.a + 1; .b' = prev.b + 1; };
+  ch.y + blp.acc + blp::len + f1.len + f2.len + lp_pt + lp_ann.acc + lp_lb.a + post_div(true) + push_annot(n)
+}
+"#;
+        run_both(src, CheckConfig::default());
+        run_both(
+            "f() -> int { lp = loop i { initial .acc = 0; while i < 3; if i == 0 { { p, q } = { .p = i; .q = i + 1; }; acc' = acc + p + q; } else { acc' = acc + 1; }; }; lp.acc }",
+            CheckConfig::default(),
+        );
+        let mut interner = Interner::new();
+        let (p, r, t) = check_module_source_with_config(
+            FileId(0),
+            "fall(n: int) -> int | #bad = if n < 0 { #bad } else { n };\ng(c: bool) -> int | #bad { for k in [1, 2] { _ = k; }; f1 = for k in [1, 2] { fall(k); @after(k) fall(k); k }; for k in [1, 2] { fall(k) }; if c { a = 1; a; return 2; } else { f1.len } }",
+            &mut interner,
+            CheckConfig {
+                enforce_uniform_blocks: false,
+                dot_assign: false,
+            },
+        );
+        assert!(!t.diags.has_errors(), "{:?}", t.diags);
+        assert!(crate::elab::lower_unit_to_zir(&p.arena, &p.top_decls, &r, &t, &interner).is_ok());
+    }
 }

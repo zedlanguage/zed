@@ -366,3 +366,119 @@ fn emit_kneg_frame_record(
         span,
     )
 }
+
+#[cfg(test)]
+mod d2_inline_edges {
+    use super::*;
+    use crate::elab::ArgSource;
+    use crate::elab::block_elab::stdio_push::{stdio_push_port_sym, stmt_loop_push_or_emit};
+    use crate::elab::kernel_bridge_flow::gen_loop::{eval_karg, try_enter_kgen_or_rec};
+    use crate::{CheckConfig, check_module_source_with_config};
+    use zed_intern::Interner;
+    use zed_span::{BytePos, FileId};
+    use zed_syntax::ast::{AstArena, Expr, ExprId, PushTarget, Stmt};
+
+    #[test]
+    fn self_lookback_and_stdio_gen_loop_edges() {
+        let mut interner = Interner::new();
+        let m = interner.intern("m");
+        let out = interner.intern("stdout");
+        let frames = interner.intern("frames");
+        let bound = interner.intern("bound");
+        let sp = Span::new(FileId(0), BytePos(0), BytePos(1));
+        let mut ast = AstArena::new();
+        let e = ast.alloc_expr(Expr::Bool(true), sp);
+        let keyed = PushTarget {
+            path: vec![out],
+            port: None,
+            keys: vec![e],
+        };
+        assert!(stdio_push_port_sym(&interner, &keyed).is_none());
+        let tgt = PushTarget {
+            path: vec![m],
+            port: Some(out),
+            keys: vec![],
+        };
+        let s_emit = ast.alloc_stmt(
+            Stmt::Emit {
+                target: Some(tgt),
+                value: e,
+            },
+            sp,
+        );
+        assert!(stmt_loop_push_or_emit(&ast, &interner, s_emit).is_some());
+        let (p, r, t) = check_module_source_with_config(
+            FileId(0),
+            "f() -> int = 1;",
+            &mut interner,
+            CheckConfig::default(),
+        );
+        let mut ctx = KernelLowerer::new(&p.arena, &r, &t, &interner);
+        let zero = ctx.arena.alloc_spanned(Term::Lit(Value::Int(0.into())), sp);
+        let _ = emit_kself_lookback_field(&mut ctx, m, 0, out, zero, sp);
+        let _ = emit_kself_lookback_frame(&mut ctx, m, zero, sp);
+        let mut work = Vec::new();
+        let mut vals = Vec::new();
+        assert!(
+            eval_karg(
+                &mut ctx,
+                ArgSource::PreEvalZir(zed_zir::ValueId(0), None),
+                &mut work,
+                &mut vals
+            )
+            .is_ok()
+        );
+        let wf = Expr::WithFacet {
+            base: ExprId(0),
+            facet: bound,
+            args: vec![],
+        };
+        assert!(try_enter_kgen_or_rec(&mut ctx, ExprId(0), &wf, sp, &mut work, &mut vals).is_ok());
+        let fa = Expr::ReadFacet {
+            receiver: ExprId(0),
+            facet: frames,
+        };
+        assert!(try_enter_kgen_or_rec(&mut ctx, ExprId(0), &fa, sp, &mut work, &mut vals).is_ok());
+        let (pr, rr, tr) = check_module_source_with_config(
+            FileId(0),
+            "g() -> int { { p, q } = { .p = 1; .q = 2; }; p + q }",
+            &mut interner,
+            CheckConfig::default(),
+        );
+        let (&rd_sp, _) = tr.blocks.record_destructs.iter().next().unwrap();
+        let mut rctx = KernelLowerer::new(&pr.arena, &rr, &tr, &interner);
+        let z2 = rctx
+            .arena
+            .alloc_spanned(Term::Lit(Value::Int(0.into())), rd_sp);
+        let _ = crate::elab::block_elab::destruct::wrap_ktree_bound(
+            &mut rctx,
+            &[Some(m), None],
+            z2,
+            z2,
+            rd_sp,
+        );
+        let _ =
+            crate::elab::block_elab::destruct::wrap_ktree_bound(&mut rctx, &[Some(m)], z2, z2, sp);
+        let _ = crate::elab::block_elab::destruct::wrap_ktree_bound(
+            &mut rctx,
+            &[Some(m), None],
+            z2,
+            z2,
+            sp,
+        );
+        let d_expr = ast.alloc_decl(zed_syntax::ast::Decl::Expr(e), sp);
+        let s_de = ast.alloc_stmt(Stmt::Decl(d_expr), sp);
+        assert!(crate::elab::block_elab::destruct::stmt_expr_part(&ast, s_de).is_some());
+        let d_bind = ast.alloc_decl(
+            zed_syntax::ast::Decl::Bind {
+                targets: vec![zed_syntax::ast::BindTarget::Name(m)],
+                ty: None,
+                value: e,
+                local: false,
+            },
+            sp,
+        );
+        let s_db = ast.alloc_stmt(Stmt::Decl(d_bind), sp);
+        assert!(crate::elab::block_elab::destruct::stmt_bind_parts(&ast, s_db).is_some());
+    }
+}

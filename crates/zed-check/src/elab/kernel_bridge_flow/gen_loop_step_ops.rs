@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use zed_hash::FastHashMap;
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_kernel::{MatchArm as KMatchArm, Pattern as KPattern, Prim, Term, TermId, Value};
 use zed_resolve::DefId;
@@ -42,6 +43,7 @@ pub(super) fn collect_loop_defs(
         .step_var
         .and_then(|sv| ctx.binder_defs.get(&(sv, loop_span)).copied());
     let mut gen_vars: Vec<Vec<DefId>> = vec![Vec::new(); plan.gen_vars.len()];
+    let mut gen_vars_seen: FastHashSet<(usize, DefId)> = FastHashSet::default();
     if let Some(Expr::Block { stmts, .. }) = ctx.ast.expr(body) {
         for &sid in stmts {
             let Some(Stmt::Initial { target, .. }) = ctx.ast.stmt(sid) else {
@@ -51,7 +53,7 @@ pub(super) fn collect_loop_defs(
             let mut push_gv = |sym: SymId| {
                 if let Some(&idx) = gen_var_idx.get(&sym)
                     && let Some(&d) = ctx.binder_defs.get(&(sym, sspan))
-                    && !gen_vars[idx].contains(&d)
+                    && gen_vars_seen.insert((idx, d))
                 {
                     gen_vars[idx].push(d);
                 }

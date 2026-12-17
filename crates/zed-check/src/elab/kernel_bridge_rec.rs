@@ -7,6 +7,7 @@ mod callees;
 
 use zed_ds::{DiGraph, DiGraphBuilder, NodeId as DsNodeId, tarjan_scc};
 use zed_hash::FastHashMap;
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_kernel::{Prim, Term, TermId, Value};
 use zed_num::Int;
@@ -122,11 +123,14 @@ fn add_item_edges(
             gb.add_edge(src, DsNodeId(dst));
         }
     }
-    for &sym in &deps.pun_syms {
-        if !shadowed_params.iter().any(|p| p.name == sym)
-            && let Some(&dst) = idx.by_name.get(&sym)
-        {
-            gb.add_edge(src, DsNodeId(dst));
+    if !deps.pun_syms.is_empty() {
+        let shadowed: FastHashSet<SymId> = shadowed_params.iter().map(|p| p.name).collect();
+        for &sym in &deps.pun_syms {
+            if !shadowed.contains(&sym)
+                && let Some(&dst) = idx.by_name.get(&sym)
+            {
+                gb.add_edge(src, DsNodeId(dst));
+            }
         }
     }
 }
@@ -327,4 +331,154 @@ pub(crate) fn finish_klambda(
     let lam = self_rec_sym.map_or(raw, |sym| wrap_z_combinator(ctx, sym, raw, arity, span));
     vals.push(lam);
     Ok(())
+}
+
+#[cfg(test)]
+mod d2_unit_cov {
+    use zed_intern::Interner;
+
+    #[test]
+    fn call_reorder_all_branches_cov() {
+        use crate::atom_bubble::AtomBubblePolicy;
+        use crate::elab::call_reorder::{
+            reorder_bubbles_to_written, reorder_kernel_terms, reorder_zir_coll_args,
+            reorder_zir_vals, written_index_for_slot,
+        };
+        use zed_kernel::TermId;
+        use zed_zir::ValueId;
+        let (v0, v1, v2) = (ValueId(10), ValueId(20), ValueId(30));
+        assert_eq!(reorder_zir_vals(None, vec![v0, v1]), vec![v0, v1]);
+        assert_eq!(reorder_zir_vals(Some(&[]), Vec::new()), Vec::new());
+        assert_eq!(reorder_zir_vals(Some(&[1, 0]), vec![v0, v1]), vec![v1, v0]);
+        assert_eq!(
+            reorder_zir_coll_args(None, vec![v0, v1, v2]),
+            vec![v0, v1, v2]
+        );
+        assert_eq!(
+            reorder_zir_coll_args(Some(&[1, 0]), vec![v0, v1, v2]),
+            vec![v0, v2, v1]
+        );
+        assert_eq!(written_index_for_slot(None, 2), 2);
+        assert_eq!(written_index_for_slot(Some(&[1, 0]), 1), 0);
+        let pols = [
+            AtomBubblePolicy::None,
+            AtomBubblePolicy::AllExcept(Vec::new()),
+        ];
+        let reord = reorder_bubbles_to_written(Some(&[1, 0]), Some(&pols));
+        assert_eq!(
+            reord,
+            Some(vec![
+                AtomBubblePolicy::AllExcept(Vec::new()),
+                AtomBubblePolicy::None
+            ])
+        );
+        assert_eq!(reorder_bubbles_to_written(None, Some(&pols)), None);
+        assert_eq!(
+            reorder_kernel_terms(&[1, 0], vec![TermId(1), TermId(2)]),
+            vec![TermId(2), TermId(1)]
+        );
+    }
+
+    #[test]
+    fn r3_plan_flags_combiners_cov() {
+        use crate::elab::r3_plan_flags::compute_scan_lower_info;
+        use crate::order::SeqOrderFact;
+        use crate::scan::CheckedScanPlan;
+        use zed_span::FileId;
+        use zed_syntax::parse_module;
+        use zed_zir::{
+            AssociativeCombiner, AtomicCombiner, ScanAlgebraicProof, ScanDirection,
+            ScanExecutionStrategy, ScanIdentity, ScanPlan, ScanScalarCarrier, ScanSemiring,
+        };
+
+        let mut interner = Interner::new();
+        let p_mod = parse_module(FileId(0), "h() -> int = 1;", &mut interner);
+        let combiners = [
+            (
+                AtomicCombiner::AffineLinear {
+                    semiring: ScanSemiring::MaxAdd,
+                    carrier: ScanScalarCarrier::Int,
+                },
+                ScanIdentity::IntZero,
+            ),
+            (
+                AtomicCombiner::AffineLinear {
+                    semiring: ScanSemiring::MinAdd,
+                    carrier: ScanScalarCarrier::Int,
+                },
+                ScanIdentity::IntZero,
+            ),
+            (
+                AtomicCombiner::AffineLinear {
+                    semiring: ScanSemiring::OrAnd,
+                    carrier: ScanScalarCarrier::Bool,
+                },
+                ScanIdentity::IntZero,
+            ),
+            (
+                AtomicCombiner::MatrixAffine {
+                    semiring: ScanSemiring::AddMul,
+                    carrier: ScanScalarCarrier::Int,
+                    dim: 2,
+                },
+                ScanIdentity::IntZero,
+            ),
+            (
+                AtomicCombiner::FiniteStateMap { states: 4 },
+                ScanIdentity::FsmIdentity { states: 4 },
+            ),
+        ];
+        for (atomic, id) in combiners {
+            let plan = CheckedScanPlan {
+                plan: ScanPlan::new(
+                    ScanDirection::Exclusive,
+                    AssociativeCombiner::Single(atomic),
+                    ScanExecutionStrategy::BlellochParallel,
+                    id,
+                    ScanAlgebraicProof {
+                        associative: true,
+                        commutative: true,
+                        idempotent: false,
+                        has_identity: true,
+                        monotone_non_decreasing: false,
+                        strictly_increasing: false,
+                    },
+                ),
+                output_order: SeqOrderFact::Unknown,
+                refusal: None,
+                rationale: String::new(),
+                explicit_strategy: false,
+            };
+            let info = compute_scan_lower_info(&p_mod.arena, &interner, &plan, None, false);
+            assert_ne!(info.flags, 0);
+        }
+    }
+
+    #[test]
+    fn block_norm_resolve_post_seq_tail_div_cov() {
+        use crate::elab::block_elab::block_norm::resolve_post_seq_tail;
+        use crate::elab::block_plan::BlockEnding;
+        use zed_span::{FileId, Span};
+        use zed_syntax::{
+            ast::{Decl, Expr},
+            parse_module,
+        };
+        let mut interner = Interner::new();
+        let src = "f(c: bool) -> int { if c { return 1; } else { return 2; } }\ng() -> int { { return 1; } }\nh(c: bool) -> { a: int } { a = 1; if c { return { a: 2 }; } else { return { a: 3 }; } }\nk() -> { a: int } { a = 1; { return { a: 2 }; } }\n";
+        let pm = parse_module(FileId(0), src, &mut interner);
+        for &did in &pm.top_decls {
+            if let Some(Decl::Function { body, .. }) = pm.arena.decl(did)
+                && let Some(Expr::Block { tail: Some(t), .. }) = pm.arena.expr(*body)
+            {
+                let mut end = BlockEnding::Tail(Some(*t));
+                let _ = resolve_post_seq_tail(&pm.arena, &mut end, *body, Span::synthetic());
+                let mut e2 = BlockEnding::Tail(None);
+                assert!(
+                    resolve_post_seq_tail(&pm.arena, &mut e2, *body, Span::synthetic()).is_none()
+                );
+            }
+        }
+        let (p, r, t) = crate::check_module_source(FileId(0), src, &mut interner);
+        let _ = crate::elaborate_unit_checked(&p.arena, &p.top_decls, &r, &t, &interner);
+    }
 }
