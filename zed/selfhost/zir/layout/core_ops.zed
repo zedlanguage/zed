@@ -302,15 +302,14 @@ zir_layout_digest(layout: ZirLayout) -> Digest {
 zir_layout_show(layout: ZirLayout) -> Utf8String {
   leaves = flatten_leaves(layout.mode);
   one = layout_dim_one();
-  // Join leaf shapes and strides with `", "` in one pass.
+  // Join leaf shapes and strides with `", "` in O(n) via StrJoin (`concat`).
   parts = loop i {
-    initial .shapes = "";
-    initial .strides = "";
+    initial .shapes: [Utf8String] = [];
+    initial .strides: [Utf8String] = [];
     while i < leaves.len;
     lf = leaves[i] else #outOfBounds -> FlatLeaf(name: #none, shape: one, stride: one);
-    sep = if i == 0 then "" else ", ";
-    shapes' = shapes ++ sep ++ layout_dim_show(lf.shape);
-    strides' = strides ++ sep ++ layout_dim_show(lf.stride);
+    shapes' = shapes.push(layout_dim_show(lf.shape));
+    strides' = strides.push(layout_dim_show(lf.stride));
   };
   suffix = match layout.swizzle {
     #none -> "",
@@ -319,5 +318,5 @@ zir_layout_show(layout: ZirLayout) -> Utf8String {
       #none -> " ∘ gf2(w=" ++ int_dec_str(sw.width_bits) ++ ")",
     },
   };
-  "(" ++ parts.shapes ++ "):(" ++ parts.strides ++ ")" ++ suffix
+  "(" ++ parts.shapes.concat(", ") ++ "):(" ++ parts.strides.concat(", ") ++ ")" ++ suffix
 }

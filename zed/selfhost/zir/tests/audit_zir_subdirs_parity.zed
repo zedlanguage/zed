@@ -1,0 +1,90 @@
+//! Pre-retirement pure-Zed 4-way parity harness for `zed/selfhost/zir/*/` subdirectories (Slice Z1).
+//!
+//! Exercises:
+//! 1. `ad_jvp` & `ad_vjp`: `jvp_config_strict_ieee`, `vjp_config_strict_ieee`, `vjp_config_as_jvp_config`,
+//!    `tangent_val_is_zero`, `tangent_val_is_unit`.
+//! 2. `layout`: `zir_layout_row_major`, `zir_layout_show`, `layout_dim_monomial`, `layout_dim_show`,
+//!    `swizzle_spec_new`, `swizzle_spec_basis_masks`.
+//! 3. `patch_eval`: `PATCH_EVAL_ATOM`, `patch_eval_atoms_canonical`, `checked_i64_add`, `checked_i64_mul`.
+//! 4. `rc_reuse` & `rc_verify`: `reuse_pool_new`, `reuse_pool_clear`, `mode_eq`, `mode_is_owned_at`.
+//! 5. `validate_ports`: `type_has_state`, `is_state_value_ty`, `is_concrete_non_state`.
+
+import intern.interner.{sym_id};
+import zir.ad_jvp.types.{jvp_config_strict_ieee, tangent_val_is_unit, tangent_val_is_zero};
+import zir.ad_vjp.types.{vjp_config_as_jvp_config, vjp_config_strict_ieee};
+import zir.layout.core_ops.{zir_layout_row_major, zir_layout_show};
+import zir.layout.dim.{layout_dim_from_usize, layout_dim_monomial, layout_dim_show};
+import zir.layout.swizzle.{swizzle_spec_basis_masks, swizzle_spec_new};
+import zir.patch_eval.val.{
+  PATCH_EVAL_ATOM,
+  checked_i64_add,
+  checked_i64_mul,
+  patch_eval_atom_overflow,
+  patch_eval_atoms_canonical,
+};
+import zir.rc_reuse.pool.{reuse_pool_clear, reuse_pool_new};
+import zir.rc_verify.base.{mode_eq, mode_is_owned_at};
+import zir.validate_ports.state_graph.{is_concrete_non_state, is_state_value_ty, type_has_state};
+
+/// Verifies `ad_jvp`, `ad_vjp`, `layout`, `patch_eval`, `rc_reuse`, `rc_verify`, and `validate_ports`.
+///
+/// ## Returns
+/// Deterministic checksum `111111` when all subsystem checks pass; `-1` on failure.
+check_zir_subdirs_parity() -> int {
+  // 1. ad_jvp + ad_vjp
+  nd = sym_id(9);
+  jcfg = jvp_config_strict_ieee(nd);
+  vcfg = vjp_config_strict_ieee(nd);
+  j_from_v = vjp_config_as_jvp_config(vcfg);
+  ok_ad = match jcfg.mode { #strictIeee -> true, #reals -> false }
+    && match j_from_v.mode { #strictIeee -> true, #reals -> false }
+    && tangent_val_is_zero(#zero)
+    && tangent_val_is_unit(#unit);
+
+  // 2. layout + swizzle + O(n) StrJoin show
+  dims = [layout_dim_from_usize(4), layout_dim_from_usize(8)];
+  ok_lay = match zir_layout_row_major(dims, [#none, #none]) {
+    #err(_) -> false,
+    lay -> zir_layout_show(lay) == "(4, 8):(8, 1)",
+  };
+  ok_dim = match layout_dim_monomial(3, [0, 1, 2]) {
+    #err(_) -> false,
+    d -> layout_dim_show(d) == "3*d0*d1*d2",
+  };
+  ok_sw = match swizzle_spec_new(2, 0, 2, 4) {
+    #err(_) -> false,
+    sp -> swizzle_spec_basis_masks(sp).len == 4,
+  };
+
+  // 3. patch_eval constant map + checked arithmetic
+  atoms = patch_eval_atoms_canonical();
+  ok_patch = atoms.exists == PATCH_EVAL_ATOM[#exists]
+    && atoms.missing == PATCH_EVAL_ATOM[#missing]
+    && atoms.out_of_bounds == PATCH_EVAL_ATOM[#out_of_bounds]
+    && patch_eval_atom_overflow() == PATCH_EVAL_ATOM[#overflow]
+    && match checked_i64_add(10, 32) { #some(v) -> v == 42, #none -> false }
+    && match checked_i64_mul(6, 7) { #some(v) -> v == 42, #none -> false };
+
+  // 4. rc_reuse + rc_verify
+  pool1 = reuse_pool_clear(reuse_pool_new(8));
+  ok_rc = pool1.candidates.len == 0
+    && mode_eq(#owned, #owned)
+    && !mode_eq(#owned, #borrowed)
+    && mode_is_owned_at([#owned, #borrowed], 0)
+    && !mode_is_owned_at([#owned, #borrowed], 1);
+
+  // 5. validate_ports state graph type predicates
+  st_ty = #state(sym_id(1));
+  ok_ports = type_has_state(#tuple([#int, st_ty]))
+    && is_state_value_ty(st_ty)
+    && is_concrete_non_state(#int)
+    && !is_concrete_non_state(st_ty);
+
+  if ok_ad && ok_lay && ok_dim && ok_sw && ok_patch && ok_rc && ok_ports { 111111 } else { -1 }
+}
+
+/// Standalone 4-way differential entry point.
+///
+/// ## Returns
+/// `111111` when all subdirectory parity checks pass.
+main() -> int = check_zir_subdirs_parity();

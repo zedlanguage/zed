@@ -10,29 +10,32 @@
 import zir.patch.{PatchEditSpec, PatchUpdateOp};
 import zir.arr.{OptInt, opt_int_or};
 
+/// Canonical failure-atom ID table for `PatchPlan` / `SplicePlan` evaluation.
+PATCH_EVAL_ATOM = { #exists -> 4097, #missing -> 4098, #out_of_bounds -> 3, #overflow -> 2 };
+
 /// Canonical `#exists` atom ID matching `zed-rt::PATCH_ATOM_EXISTS` (`0x1001`).
 ///
 /// ## Returns
 /// Integer atom ID `4097`.
-patch_eval_atom_exists() -> int = 4097;
+patch_eval_atom_exists() -> int = PATCH_EVAL_ATOM[#exists];
 
 /// Canonical `#missing` atom ID matching `zed-rt::PATCH_ATOM_MISSING` (`0x1002`).
 ///
 /// ## Returns
 /// Integer atom ID `4098`.
-patch_eval_atom_missing() -> int = 4098;
+patch_eval_atom_missing() -> int = PATCH_EVAL_ATOM[#missing];
 
 /// Canonical `#outOfBounds` atom ID matching `zed-rt::PATCH_ATOM_OUT_OF_BOUNDS` (`3`).
 ///
 /// ## Returns
 /// Integer atom ID `3`.
-patch_eval_atom_oob() -> int = 3;
+patch_eval_atom_oob() -> int = PATCH_EVAL_ATOM[#out_of_bounds];
 
 /// Arithmetic overflow atom ID emitted on checked 64-bit integer overflow (`2`).
 ///
 /// ## Returns
 /// Integer atom ID `2`.
-patch_eval_atom_overflow() -> int = 2;
+patch_eval_atom_overflow() -> int = PATCH_EVAL_ATOM[#overflow];
 
 /// Configurable failure atom IDs for `eval_patch_plan` and `eval_splice_plan`.
 ///

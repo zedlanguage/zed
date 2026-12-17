@@ -26,6 +26,8 @@ import intern.interner.{StringInterner};
 import num.error.{int_dec_str};
 import span.types.{u32_max};
 
+local SECTIONS_K = { #ascii_lower_f -> 102 };
+
 /// Current text format version emitted by `zir.codec_text.encode_text` and accepted by
 /// `zir.codec_text_parse.decode_text_impl`.
 ///
@@ -59,7 +61,7 @@ parse_module_header(lex: TextLexer) -> (TextLexer, #none | #some(FuncId)) | #err
               bad = text_lexer_err(l6, "invalid entry `" ++ tok ++ "`");
               first = tok.byte_at(0) else #outOfBounds -> 0;
               entry: #none | #some(FuncId) | #err(CodecError) = if tok == "none" { #none } else if first
-                != 102 { #err(bad) } else {
+                != SECTIONS_K[#ascii_lower_f] { #err(bad) } else {
                 match parse_uint_bounded(tok.slice(1, tok.len), u32_max()) {
                   #invalid -> #err(bad),
                   f -> #some(f),

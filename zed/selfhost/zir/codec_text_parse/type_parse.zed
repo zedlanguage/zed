@@ -23,6 +23,8 @@ import zir.error.{CodecError};
 import zir.facts.{ZirRecordField, ZirType};
 import intern.interner.{StringInterner, SymId, interner_intern};
 
+local TYPE_PARSE_K = { #ascii_dquote -> 34 };
+
 /// Outcome of attaching a finished type to the frame on top of the stack.
 ///
 /// ## Variants
@@ -338,7 +340,7 @@ local parse_compound_head(
 /// - [stack]: Open frames (unchanged).
 local parse_atom_type(lex: TextLexer, it: StringInterner, stack: [TypeFrame]) -> TypeStep | #err(CodecError) {
   (l0, ob) = text_lexer_peek_byte(lex);
-  is_quote = match ob { #some(b) -> b == 34, #none -> false };
+  is_quote = match ob { #some(b) -> b == TYPE_PARSE_K[#ascii_dquote], #none -> false };
   parsed: (TextLexer, StringInterner, ZirType) | #err(CodecError) = if is_quote {
     match text_lexer_next_string(l0) {
       #err(e) -> #err(e),

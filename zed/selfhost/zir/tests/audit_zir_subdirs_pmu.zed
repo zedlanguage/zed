@@ -1,0 +1,77 @@
+//! Lightweight pure-Zed Core-0 Hardware-PMU scaling harness for `zed/selfhost/zir/*/` (Slice Z1).
+//!
+//! Benchmarks:
+//! 1. `bench_layout_dim_show_only`: `O(n)` `StrJoin` (`layout_dim_show` after removing `O(n^2)` `++`), with
+//!    `make_sym_dim(n)` executed strictly in setup.
+//! 2. `bench_patch_eval_const_map_zero_alloc`: `0 B` constant-map lookups (`PATCH_EVAL_ATOM`) +
+//!    `swizzle_spec_eq`.
+
+import zir.layout.dim.{LayoutDim, layout_dim_from_usize, layout_dim_monomial, layout_dim_show};
+import zir.layout.swizzle.{SwizzleSpec, swizzle_spec_eq};
+import zir.patch_eval.val.{
+  PATCH_EVAL_ATOM,
+  patch_eval_atom_exists,
+  patch_eval_atom_missing,
+  patch_eval_atom_oob,
+  patch_eval_atom_overflow,
+};
+
+/// Setup helper building a symbolic `LayoutDim` with [n] dimension variables (outside measured closure).
+///
+/// ## Params
+/// - [n]: Number of symbolic dimension variables.
+///
+/// ## Returns
+/// Symbolic `LayoutDim` with `n` variables.
+make_sym_dim(n: int) -> LayoutDim {
+  vars = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i mod 10);
+  }.out;
+  match layout_dim_monomial(2, vars) { #err(_) -> layout_dim_from_usize(1), d -> d }
+}
+
+/// Core-0 PMU linear scaling benchmark measuring ONLY `layout_dim_show` (`O(n)` `StrJoin`).
+///
+/// ## Params
+/// - [d]: Pre-built symbolic [LayoutDim].
+///
+/// ## Returns
+/// Byte length of the formatted symbolic monomial string.
+bench_layout_dim_show_only(d: LayoutDim) -> int = layout_dim_show(d).byte_len;
+
+/// Core-0 PMU zero-allocation benchmark for `PATCH_EVAL_ATOM` constant-map lookups + `swizzle_spec_eq`.
+///
+/// ## Params
+/// - [n]: Iteration count.
+///
+/// ## Returns
+/// Accumulated integer checksum.
+bench_patch_eval_const_map_zero_alloc(n: int) -> int {
+  sp_a = SwizzleSpec(bits: 2, base: 0, shift: 2, width_bits: 4);
+  sp_b = SwizzleSpec(bits: 2, base: 0, shift: 2, width_bits: 4);
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    k = i mod 4;
+    atom = if k == 0 { patch_eval_atom_exists() } else if k == 1 { patch_eval_atom_missing() } else if k
+      == 2 { patch_eval_atom_oob() } else { patch_eval_atom_overflow() };
+    eq_bit = if swizzle_spec_eq(sp_a, sp_b) then 1 else 0;
+    acc' = acc + atom + eq_bit;
+  }.acc
+}
+
+/// Entry point verifying both benchmarks and `PATCH_EVAL_ATOM` table values.
+///
+/// ## Returns
+/// `100` on success.
+main() -> int {
+  ok_len = bench_layout_dim_show_only(make_sym_dim(4)) == 13;
+  ok_map = PATCH_EVAL_ATOM[#exists] == 4097
+    && PATCH_EVAL_ATOM[#missing] == 4098
+    && PATCH_EVAL_ATOM[#out_of_bounds] == 3
+    && PATCH_EVAL_ATOM[#overflow] == 2;
+  ok_acc = bench_patch_eval_const_map_zero_alloc(4) == 8204;
+  if ok_len && ok_map && ok_acc { 100 } else { -1 }
+}

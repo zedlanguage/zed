@@ -43,17 +43,22 @@ local K = {
 /// ## Returns
 /// Canonical lowercase hexadecimal string (`"0"` for `n <= 0`).
 local uint_to_hex_lower(n: int) -> Utf8String {
-  // Handle zero directly; otherwise extract base-16 nibbles right-to-left.
+  // Handle zero directly; otherwise extract base-16 nibbles right-to-left and join in O(n).
   if n <= 0 { "0" } else {
-    loop {
+    rev = loop {
       initial rem = n;
-      initial .acc = "";
+      initial .digits: [Utf8String] = [];
       while rem > 0;
       nib = bitAnd(rem, K[#hex_nibble_mask]);
       ch = from_codepoint(if nib < 10 then K[#ascii_digit_0] + nib else K[#ascii_hex_lower_base] + nib);
-      acc' = ch ++ acc;
+      digits' = digits.push(ch);
       rem' = shr(rem, K[#hex_nibble_shift]);
-    }.acc
+    }.digits;
+    loop i {
+      initial .parts: [Utf8String] = [];
+      while i < rev.len;
+      parts' = parts.push(rev[rev.len - 1 - i] else #outOfBounds -> "0");
+    }.parts.concat("")
   }
 }
 

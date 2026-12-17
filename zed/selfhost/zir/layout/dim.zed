@@ -262,14 +262,13 @@ layout_dim_show(d: LayoutDim) -> Utf8String {
   match d {
     #staticDim(v) -> int_dec_str(v),
     #symbolicDim(coeff, vars) -> {
-      // Join formatted variable names with `"*"` and prepend `coeff*` unless `coeff == 1`.
+      // Join formatted variable names with `"*"` in O(n) and prepend `coeff*` unless `coeff == 1`.
       prod = loop i {
-        initial .out = "";
+        initial .parts: [Utf8String] = [];
         while i < vars.len;
         v = vars[i] else #outOfBounds -> 0;
-        piece = layout_dim_var_show(v);
-        out' = if i == 0 then piece else out ++ "*" ++ piece;
-      }.out;
+        parts' = parts.push(layout_dim_var_show(v));
+      }.parts.concat("*");
       if coeff == 1 then prod else int_dec_str(coeff) ++ "*" ++ prod
     },
   }

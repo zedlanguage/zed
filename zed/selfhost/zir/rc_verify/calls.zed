@@ -20,6 +20,8 @@ import intern.interner.{SymId};
 import zir.arr.{get_int};
 import zir.ir_ids.{NodeId, ValueId};
 
+local CALLS_K = { #slot_mask_bits -> 64 };
+
 /// Returns input [slot] of [nid], or value `0` (Rust `node_slot_val`).
 ///
 /// ## Params
@@ -213,7 +215,7 @@ local verify_single_restituted_call(
     start: #ok((Map(int, bool), Map((ValueId, int), bool))) | #err(RcPlanError) = #ok((Map(), Map()));
     derived = loop slot {
       initial res = start;
-      while slot < 64 && match res { #ok(_) -> true, #err(_) -> false };
+      while slot < CALLS_K[#slot_mask_bits] && match res { #ok(_) -> true, #err(_) -> false };
       res' = if bitAnd(site.slot_mask, shl(1, slot)) == 0 { res } else {
         match res {
           #ok(acc) -> verify_restituted_call_slot(m, plan, outcomes, ext, obs, call_nid, inputs, slot, acc),
