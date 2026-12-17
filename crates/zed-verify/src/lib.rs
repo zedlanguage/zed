@@ -33,6 +33,7 @@ pub mod inline_check_codec;
 mod inline_check_replay;
 mod law_replay;
 mod linear;
+pub mod memory_plan_check;
 pub mod par_fork_verify;
 pub mod proof_kernel;
 pub mod proof_replay;
@@ -142,6 +143,10 @@ pub use law_replay::{
 pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
+};
+pub use memory_plan_check::{
+    MEMORY_PLAN_CERT_HASH_TAG, MemoryPlanAuditReport, MemoryPlanCert, MemoryPlanCertError,
+    build_memory_plan_cert, compute_memory_plan_cert_digest, verify_memory_plan_cert,
 };
 pub use par_fork_verify::{
     ParForkVerifyError, ParForkVerifyPolicy, ParForkVerifyReport, verify_par_fork_module,

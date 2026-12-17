@@ -91,6 +91,12 @@ mod keypath_text;
 pub mod layout;
 /// ZIR metadata side-tables for native linalg codegen and AD/symbolic transforms (`R6-02`).
 pub mod linalg_ad_meta;
+/// Unified Memory Plan (UMP) static ownership cardinality, placement, and Perceus elision analysis (`design/05-10`).
+pub mod memory_plan;
+mod memory_plan_ctrl;
+mod memory_plan_eval;
+mod memory_plan_ops;
+mod memory_plan_rc;
 /// Compiler-pushdown ML/tensor kernel plans: fused quantized GEMV/GEMM, multi-pass reduction fusion, batch lifting, and scan checkpointing (`docs/TODO.md` §6.1).
 pub mod ml_kernel;
 mod ml_kernel_fusion;
@@ -303,6 +309,11 @@ pub use layout::{
 };
 pub use linalg_ad_meta::{
     ZirAdKind, ZirAdSite, ZirLinalgOp, ZirLinalgTag, ZirStructuredKind, ad_helper_sym_seed,
+};
+pub use memory_plan::{
+    MEMORY_PLAN_HASH_TAG, MemoryPlanSeedViolation, NodeElisionPlan, RegionElisionPlan, StaticCard,
+    StaticMemoryPlan, StaticMemoryPlanStats, StaticPlacement, plan_static_memory,
+    plan_static_memory_with_seeds, verify_param_seeds_inductive,
 };
 pub use niche::{
     CANON_F64_NAN_BITS, CanonicalNicheContext, CanonicalNicheKind, CanonicalNichePlan,

@@ -1,0 +1,292 @@
+//! Independent tiny-TCB certificate verifier for the Unified Memory Plan (UMP)
+//! (`design/05-compilation-and-runtime/10-unified-memory-plan.md`).
+//!
+//! Mirrors: crates/zed-verify/src/memory_plan_check.rs
+//!
+//! Strictly TCB-isolated: depends only on `hash.*`, `intern.*`, and `zir.*`. Verifies domain-separated
+//! BLAKE3-256 commitments, sound cardinality and placement demotions, and subset elision bitmask checks in
+//! $O(V + E)$ time.
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticCard,
+  StaticMemoryPlan,
+  StaticPlacement,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+  static_card_tag,
+  static_memory_plan_digest,
+};
+
+/// Domain-separated version tag for [MemoryPlanCert] BLAKE3 commitments.
+local MEMORY_PLAN_CERT_HASH_TAG = "zed.verify.memory_plan_cert.v1";
+
+/// Cryptographically framed certificate binding a [ZirModule] to a [StaticMemoryPlan].
+///
+/// ## Fields
+/// - [module_digest]: Alpha-invariant BLAKE3-256 digest of the certified module.
+/// - [plan_digest]: Framed BLAKE3-256 digest of the certified memory plan.
+/// - [cert_digest]: Framed BLAKE3-256 commitment over `(module_digest, plan_digest)`.
+struct MemoryPlanCert { module_digest: Digest, plan_digest: Digest, cert_digest: Digest }
+
+/// Fail-closed error taxonomy for independent [MemoryPlanCert] verification.
+///
+/// ## Variants
+/// - [#invalidZir]: Underlying ZIR module failed hashing or structural validation.
+/// - [#certMismatch]: Digest commitment or table length mismatch.
+/// - [#unsoundCardClaim]: Plan claimed a stronger cardinality than proved.
+/// - [#unsoundPlacementClaim]: Plan claimed a stronger placement than proved.
+/// - [#unsoundNodeElision]: Plan claimed an unproven node elision flag or mask.
+/// - [#unsoundRegionElision]: Plan claimed an unproven region drop elision mask.
+/// - [#unsoundReturnCard]: Plan claimed an unproven function return cardinality.
+type MemoryPlanCertError = #invalidZir(ZirError)
+  | #certMismatch(Utf8String)
+  | #unsoundCardClaim(ValueId, StaticCard, StaticCard)
+  | #unsoundPlacementClaim(ValueId, StaticPlacement, StaticPlacement)
+  | #unsoundNodeElision(NodeId, Utf8String)
+  | #unsoundRegionElision(RegionId, Utf8String)
+  | #unsoundReturnCard(FuncId, int, StaticCard, StaticCard);
+
+/// Computes the framed `Domain::Zir` BLAKE3-256 commitment over `(module_digest, plan_digest)`.
+///
+/// ## Params
+/// - [module_digest]: Module alpha-invariant [Digest].
+/// - [plan_digest]: Plan [Digest].
+///
+/// ## Returns
+/// Framed 256-bit commitment [Digest].
+compute_memory_plan_cert_digest(module_digest: Digest, plan_digest: Digest) -> Digest = hasher_new(#zir)
+  .write_str(MEMORY_PLAN_CERT_HASH_TAG)
+  .write_bytes(module_digest.bytes)
+  .write_bytes(plan_digest.bytes).finish;
+
+/// Builds a [MemoryPlanCert] committing to `(module, plan)`.
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [interner]: Symbol [StringInterner].
+/// - [plan]: Candidate [StaticMemoryPlan].
+///
+/// ## Returns
+/// `#ok(MemoryPlanCert)` or `#err(MemoryPlanCertError)`.
+build_memory_plan_cert(module: ZirModule, interner: StringInterner, plan: StaticMemoryPlan) -> #ok(
+  MemoryPlanCert,
+)
+  | #err(MemoryPlanCertError) = match alpha_hash_module(module, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  mod_d -> {
+    plan_d = static_memory_plan_digest(plan);
+    cert_d = compute_memory_plan_cert_digest(mod_d, plan_d);
+    #ok(MemoryPlanCert(module_digest: mod_d, plan_digest: plan_d, cert_digest: cert_d))
+  },
+};
+
+/// Returns `true` iff [claimed] is identical to or a sound conservative demotion of [proved].
+///
+/// ## Params
+/// - [claimed]: Candidate [StaticCard].
+/// - [proved]: Independently proved [StaticCard].
+///
+/// ## Returns
+/// `true` iff the cardinality claim is sound.
+card_is_sound_demotion(claimed: StaticCard, proved: StaticCard) -> bool = if static_card_tag(claimed)
+  == static_card_tag(proved) { true } else {
+  match claimed {
+    #dynamic -> match proved {
+      #scalar -> false,
+      #borrowed -> true,
+      #unique -> true,
+      #knownShared -> true,
+      #dynamic -> true,
+    },
+    #scalar -> false,
+    #borrowed -> false,
+    #unique -> false,
+    #knownShared -> false,
+  }
+};
+
+/// Returns `true` iff [claimed] placement is identical to or a sound demotion of [proved].
+///
+/// ## Params
+/// - [claimed]: Candidate [StaticPlacement].
+/// - [proved]: Independently proved [StaticPlacement].
+///
+/// ## Returns
+/// `true` iff the placement claim is sound.
+placement_is_sound_demotion(claimed: StaticPlacement, proved: StaticPlacement) -> bool = match (
+  claimed,
+  proved,
+) {
+  (#register, #register) -> true,
+  (#stackLocal(a), #stackLocal(b)) -> a == b,
+  (#regionArena(a), #regionArena(b)) -> a == b,
+  (#heap, #register) -> false,
+  (#heap, #stackLocal(_)) -> true,
+  (#heap, #regionArena(_)) -> true,
+  (#heap, #heap) -> true,
+  (#register, #stackLocal(_)) -> false,
+  (#register, #regionArena(_)) -> false,
+  (#register, #heap) -> false,
+  (#stackLocal(_), #register) -> false,
+  (#stackLocal(_), #regionArena(_)) -> false,
+  (#stackLocal(_), #heap) -> false,
+  (#regionArena(_), #register) -> false,
+  (#regionArena(_), #stackLocal(_)) -> false,
+  (#regionArena(_), #heap) -> false,
+};
+
+/// Checks that every bitmask and boolean elision claim in [claimed] is a subset of [proved].
+///
+/// ## Params
+/// - [nid]: Target [NodeId].
+/// - [claimed]: Candidate [NodeElisionPlan].
+/// - [proved]: Authoritative [NodeElisionPlan].
+///
+/// ## Returns
+/// `#ok` or `#err(MemoryPlanCertError)`.
+check_node_elision_subset(nid: NodeId, claimed: NodeElisionPlan, proved: NodeElisionPlan) -> #ok
+  | #err(MemoryPlanCertError) = if claimed.elide_cow_check && !proved.elide_cow_check {
+  #err(#unsoundNodeElision(nid, "elide_cow_check claimed without static uniqueness proof"))
+} else {
+  if claimed.unconditional_reuse && !proved.unconditional_reuse {
+    #err(#unsoundNodeElision(nid, "unconditional_reuse claimed without static uniqueness proof"))
+  } else {
+    if claimed.unconditional_dismantle && !proved.unconditional_dismantle {
+      #err(#unsoundNodeElision(nid, "unconditional_dismantle claimed without static uniqueness proof"))
+    } else {
+      if bitAnd(claimed.unique_pre_drop_mask, proved.unique_pre_drop_mask) != claimed.unique_pre_drop_mask
+        || bitAnd(claimed.unique_post_drop_mask, proved.unique_post_drop_mask)
+          != claimed.unique_post_drop_mask {
+        #err(#unsoundNodeElision(nid, "unique drop mask bit set on non-unique Drop op"))
+      } else {
+        if bitAnd(claimed.shared_pre_drop_mask, proved.shared_pre_drop_mask) != claimed.shared_pre_drop_mask
+          || bitAnd(claimed.shared_post_drop_mask, proved.shared_post_drop_mask)
+            != claimed.shared_post_drop_mask {
+          #err(#unsoundNodeElision(nid, "shared drop mask bit set on non-KnownShared Drop op"))
+        } else { #ok }
+      }
+    }
+  }
+};
+
+/// Checks that every region drop mask bit in [claimed] is a subset of [proved].
+///
+/// ## Params
+/// - [rid]: Target [RegionId].
+/// - [claimed]: Candidate [RegionElisionPlan].
+/// - [proved]: Authoritative [RegionElisionPlan].
+///
+/// ## Returns
+/// `#ok` or `#err(MemoryPlanCertError)`.
+check_region_elision_subset(rid: RegionId, claimed: RegionElisionPlan, proved: RegionElisionPlan) -> #ok
+  | #err(MemoryPlanCertError) = if bitAnd(claimed.unique_entry_drop_mask, proved.unique_entry_drop_mask)
+  != claimed.unique_entry_drop_mask
+  || bitAnd(claimed.unique_exit_drop_mask, proved.unique_exit_drop_mask) != claimed.unique_exit_drop_mask {
+  #err(#unsoundRegionElision(rid, "unique entry/exit drop mask bit set on non-unique Drop op"))
+} else {
+  if bitAnd(claimed.shared_entry_drop_mask, proved.shared_entry_drop_mask) != claimed.shared_entry_drop_mask
+    || bitAnd(claimed.shared_exit_drop_mask, proved.shared_exit_drop_mask) != claimed.shared_exit_drop_mask {
+    #err(#unsoundRegionElision(rid, "shared entry/exit drop mask bit set on non-KnownShared Drop op"))
+  } else { #ok }
+};
+
+/// Verifies certificate commitments and soundness of [plan] against authoritative [truth].
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [interner]: Symbol [StringInterner].
+/// - [plan]: Candidate [StaticMemoryPlan].
+/// - [truth]: Authoritative [StaticMemoryPlan].
+/// - [cert]: Cryptographic [MemoryPlanCert].
+///
+/// ## Returns
+/// `#ok` or the first fail-closed `#err(MemoryPlanCertError)`.
+verify_memory_plan_cert_against_truth(
+  module: ZirModule,
+  interner: StringInterner,
+  plan: StaticMemoryPlan,
+  truth: StaticMemoryPlan,
+  cert: MemoryPlanCert,
+) -> #ok | #err(MemoryPlanCertError) = match alpha_hash_module(module, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  expected_mod -> if !digest_eq(cert.module_digest, expected_mod) {
+    #err(#certMismatch("module_digest disagrees with alpha_hash_module(module)"))
+  } else {
+    expected_plan = static_memory_plan_digest(plan);
+    if !digest_eq(cert.plan_digest, expected_plan) {
+      #err(#certMismatch("plan_digest disagrees with plan.digest()"))
+    } else {
+      expected_cert = compute_memory_plan_cert_digest(expected_mod, expected_plan);
+      if !digest_eq(cert.cert_digest, expected_cert) {
+        #err(#certMismatch("cert_digest disagrees with framed commitment"))
+      } else { verify_plan_tables_against_truth(plan, truth) }
+    }
+  },
+};
+
+/// Verifies all value, node, and region tables of [plan] against [truth].
+local verify_plan_tables_against_truth(plan: StaticMemoryPlan, truth: StaticMemoryPlan) -> #ok
+  | #err(MemoryPlanCertError) {
+  if plan.value_card.len != truth.value_card.len
+    || plan.value_placement.len != truth.value_placement.len
+    || plan.node_elisions.len != truth.node_elisions.len
+    || plan.region_elisions.len != truth.region_elisions.len {
+    #err(#certMismatch("plan table lengths disagree with authoritative truth"))
+  } else {
+    v_err = loop i {
+      initial .err_out: #none | #some(MemoryPlanCertError) = #none;
+      while i < plan.value_card.len && match err_out { #none -> true, #some(_) -> false };
+      cc = plan.value_card[i] else #outOfBounds -> #dynamic;
+      pc = truth.value_card[i] else #outOfBounds -> #dynamic;
+      cp = plan.value_placement[i] else #outOfBounds -> #heap;
+      pp = truth.value_placement[i] else #outOfBounds -> #heap;
+      err_out' = if !card_is_sound_demotion(cc, pc) { #some(#unsoundCardClaim(i, cc, pc)) } else {
+        if !placement_is_sound_demotion(cp, pp) { #some(#unsoundPlacementClaim(i, cp, pp)) } else { #none }
+      };
+    }.err_out;
+    match v_err { #some(e) -> #err(e), #none -> verify_node_and_region_tables(plan, truth) }
+  }
+}
+
+/// Verifies node and region elision tables of [plan] against [truth].
+local verify_node_and_region_tables(plan: StaticMemoryPlan, truth: StaticMemoryPlan) -> #ok
+  | #err(MemoryPlanCertError) {
+  def_el = node_elision_plan_empty();
+  n_err = loop i {
+    initial .err_out: #none | #some(MemoryPlanCertError) = #none;
+    while i < plan.node_elisions.len && match err_out { #none -> true, #some(_) -> false };
+    ce = plan.node_elisions[i] else #outOfBounds -> def_el;
+    pe = truth.node_elisions[i] else #outOfBounds -> def_el;
+    err_out' = match check_node_elision_subset(i, ce, pe) { #ok -> #none, #err(e) -> #some(e) };
+  }.err_out;
+  match n_err {
+    #some(e) -> #err(e),
+    #none -> {
+      def_re = region_elision_plan_empty();
+      r_err = loop i {
+        initial .err_out: #none | #some(MemoryPlanCertError) = #none;
+        while i < plan.region_elisions.len && match err_out { #none -> true, #some(_) -> false };
+        cr = plan.region_elisions[i] else #outOfBounds -> def_re;
+        pr = truth.region_elisions[i] else #outOfBounds -> def_re;
+        err_out' = match check_region_elision_subset(i, cr, pr) { #ok -> #none, #err(e) -> #some(e) };
+      }.err_out;
+      match r_err { #some(e) -> #err(e), #none -> #ok }
+    },
+  }
+}
