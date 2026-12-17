@@ -120,7 +120,7 @@ pub(crate) fn setup_for_theta_entry(
     ctx: &mut ZirLowerer<'_>,
     st: &mut ForLowerState,
     raw_iter_val: ValueId,
-) -> bool {
+) {
     let int_f = EdgeFact::typed(ZirType::Int);
     let bool_f = EdgeFact::typed(ZirType::Bool);
     for &p in &st.port_syms {
@@ -168,7 +168,6 @@ pub(crate) fn setup_for_theta_entry(
     st.scope_mark = ctx.mark_scope();
     bind_for_elem(ctx, st);
     crate::elab::lower_mut_method::gen_wire::bind_zir_for_mut_wave_var(ctx, st);
-    true
 }
 
 fn open_for_iter_atom_guard(

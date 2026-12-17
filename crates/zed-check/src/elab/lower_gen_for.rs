@@ -23,8 +23,8 @@ use crate::elab::lower_gen_branch::{
     GenTreeState, resume_gen_tree_stmt, resume_gen_tree_val, start_gen_tree,
 };
 use crate::elab::lower_gen_for_ops::{
-    ForBodyItem, ForIterKind, close_for_iter_atom_guard, emit_for_step_lt, finish_for_theta,
-    handle_after_nested_gen, open_for_gamma, open_for_guard_step, setup_for_theta_entry,
+    ForBodyItem, ForIterKind, emit_for_step_lt, finish_for_theta, handle_after_nested_gen,
+    open_for_gamma, open_for_guard_step, setup_for_theta_entry,
 };
 use crate::elab::lower_mut_method::gen_wire::{enter_for_zir_with_wave, schedule_zir_for_exprs};
 
@@ -40,7 +40,7 @@ pub(crate) struct ForGuardGamma {
 pub(crate) enum ForStage {
     Iter,
     AfterNestedGen,
-    Where,
+    Where(ExprId),
     While,
     BodyItems,
     AfterDiscardStmt,
@@ -143,7 +143,6 @@ pub(crate) enum ForAdvance {
         out_fact: Box<EdgeFact>,
         span: Span,
     },
-    Return,
 }
 
 pub(crate) fn advance_for_theta(
@@ -216,7 +215,6 @@ pub(crate) fn advance_for_theta(
                     );
                     return;
                 }
-                ForAdvance::Return => return,
             },
         }
     }
@@ -229,11 +227,9 @@ fn step_for_stage(
 ) -> ForAdvance {
     match st.stage {
         ForStage::Iter => step_for_iter(ctx, st, vals),
-        ForStage::Where => {
-            if let Some(g_expr) = st.guard {
-                let pred = pop_val(vals);
-                open_for_guard_step(ctx, st, g_expr, pred, true, false);
-            }
+        ForStage::Where(g_expr) => {
+            let pred = pop_val(vals);
+            open_for_guard_step(ctx, st, g_expr, pred, true, false);
             schedule_for_while_or_items(st)
         }
         ForStage::While => {
@@ -250,11 +246,13 @@ fn step_for_stage(
         ForStage::BodyItems => step_for_body_items(ctx, st),
         ForStage::AfterDiscardStmt => {
             let v = pop_val(vals);
-            if let Some(plan) = st.pending_discard.take() {
-                apply_zir_for_discard_guard(ctx, st, plan, v);
-            }
             st.stage = ForStage::BodyItems;
-            ForAdvance::Continue
+            st.pending_discard
+                .take()
+                .map_or(ForAdvance::Continue, |plan| {
+                    apply_zir_for_discard_guard(ctx, st, plan, v);
+                    ForAdvance::Continue
+                })
         }
         ForStage::SaveBareBody => {
             st.saved_body_val = Some(pop_val(vals));
@@ -284,7 +282,7 @@ fn step_for_stage(
             st.stage = ForStage::Body;
             ForAdvance::Continue
         }
-        ForStage::AfterNestedGen | ForStage::Body | ForStage::Until => ForAdvance::Return,
+        ForStage::AfterNestedGen | ForStage::Body | ForStage::Until => ForAdvance::Continue,
     }
 }
 
@@ -294,10 +292,7 @@ fn step_for_iter(
     vals: &mut Vec<ValueId>,
 ) -> ForAdvance {
     let raw_iter = pop_val(vals);
-    if !setup_for_theta_entry(ctx, st, raw_iter) {
-        close_for_iter_atom_guard(ctx, st, vals);
-        return ForAdvance::Return;
-    }
+    setup_for_theta_entry(ctx, st, raw_iter);
     if !st.remaining_gens.is_empty() {
         let rem = std::mem::take(&mut st.remaining_gens);
         let guard = st.guard;
@@ -317,7 +312,7 @@ fn step_for_iter(
         };
     }
     if let Some(g_expr) = st.guard {
-        st.stage = ForStage::Where;
+        st.stage = ForStage::Where(g_expr);
         return ForAdvance::PushExprs(vec![g_expr]);
     }
     schedule_for_while_or_items(st)
@@ -404,16 +399,16 @@ fn step_for_break_tree(
     st: &mut ForLowerState,
     val: Option<ValueId>,
 ) -> ForAdvance {
-    if let Some(mut tree) = st.active_tree.take() {
-        let empty_levels: FastHashMap<StmtId, u32> = FastHashMap::default();
-        let step = match val {
-            Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &empty_levels),
-            None => resume_gen_tree_stmt(ctx, &mut tree, &empty_levels),
-        };
-        return crate::elab::lower_gen_break::dispatch_for_break_tree(ctx, st, tree, step);
-    }
-    st.stage = ForStage::BodyItems;
-    ForAdvance::Continue
+    st.active_tree
+        .take()
+        .map_or(ForAdvance::Continue, |mut tree| {
+            let empty_levels: FastHashMap<StmtId, u32> = FastHashMap::default();
+            let step = match val {
+                Some(v) => resume_gen_tree_val(ctx, &mut tree, v, &empty_levels),
+                None => resume_gen_tree_stmt(ctx, &mut tree, &empty_levels),
+            };
+            crate::elab::lower_gen_break::dispatch_for_break_tree(ctx, st, tree, step)
+        })
 }
 
 fn handle_after_for_body(

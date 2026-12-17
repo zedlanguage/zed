@@ -220,20 +220,19 @@ fn step_loop_stage(
         }
         LoopStage::AfterPrimedDirect(upd_idx, proj) => {
             let raw = pop_val(vals);
-            if let Some(upd) = st.parsed.primed_updates.get(upd_idx) {
-                if !matches!(proj, LoopBindProj::Whole)
-                    && let PrimedUpdateKind::Direct { expr, .. } = upd.kind
-                {
-                    st.shared_rhs_cache.insert((st.cur_reg, expr), raw);
-                }
-                let fact = st
-                    .gen_facts
-                    .get(upd.gv_idx)
-                    .cloned()
-                    .unwrap_or_else(EdgeFact::unknown);
-                let val = project_zir_loop_val(ctx, st.cur_reg, raw, proj, fact, upd.span);
-                commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, val);
+            let upd = &st.parsed.primed_updates[upd_idx];
+            if !matches!(proj, LoopBindProj::Whole)
+                && let PrimedUpdateKind::Direct { expr, .. } = upd.kind
+            {
+                st.shared_rhs_cache.insert((st.cur_reg, expr), raw);
             }
+            let fact = st
+                .gen_facts
+                .get(upd.gv_idx)
+                .cloned()
+                .unwrap_or_else(EdgeFact::unknown);
+            let val = project_zir_loop_val(ctx, st.cur_reg, raw, proj, fact, upd.span);
+            commit_primed_val(ctx, st, upd.gv_idx, upd.primed_sym, upd.span, val);
             st.stage = LoopStage::NextItem;
             LoopAdvance::Continue
         }
@@ -319,38 +318,35 @@ fn step_next_item(ctx: &mut ZirLowerer<'_>, st: &mut LoopLowerState) -> LoopAdva
     while let Some(item) = st.pending_items.pop() {
         match item {
             StepItem::Local(slot) => {
-                if let Some(pos) = st.parsed.step_local_by_slot.get(slot).copied().flatten() {
-                    let stmt = &st.parsed.step_local_stmts[pos];
-                    match stmt.kind {
-                        StepLocalKind::Bind { value: expr, .. } => {
-                            if let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr)) {
-                                crate::elab::lower_gen_tree::bind_completed_local_val(
-                                    ctx, st, slot, cached,
-                                );
-                                continue;
-                            }
-                            st.stage = LoopStage::AfterLocalItem(slot);
-                            return LoopAdvance::PushExprs(vec![expr]);
+                let pos = st.parsed.step_local_by_slot[slot].unwrap_or(0);
+                let stmt = &st.parsed.step_local_stmts[pos];
+                match stmt.kind {
+                    StepLocalKind::Bind { value: expr, .. } => {
+                        if let Some(&cached) = st.shared_rhs_cache.get(&(st.cur_reg, expr)) {
+                            crate::elab::lower_gen_tree::bind_completed_local_val(
+                                ctx, st, slot, cached,
+                            );
+                            continue;
                         }
-                        StepLocalKind::Indexed { decl_id, stmt_id } => {
-                            let (name, sp) = (stmt.name, stmt.span);
-                            ctx.cur_region = st.cur_reg;
-                            match exec_zir_loop_indexed_def(ctx, decl_id, stmt_id, name, sp) {
-                                Ok(v) => crate::elab::lower_gen_tree::bind_completed_local_val(
-                                    ctx, st, slot, v,
-                                ),
-                                Err(e) => {
-                                    let _ = ctx.first_err.get_or_insert(e);
-                                }
+                        st.stage = LoopStage::AfterLocalItem(slot);
+                        return LoopAdvance::PushExprs(vec![expr]);
+                    }
+                    StepLocalKind::Indexed { decl_id, stmt_id } => {
+                        let (name, sp) = (stmt.name, stmt.span);
+                        ctx.cur_region = st.cur_reg;
+                        match exec_zir_loop_indexed_def(ctx, decl_id, stmt_id, name, sp) {
+                            Ok(v) => crate::elab::lower_gen_tree::bind_completed_local_val(
+                                ctx, st, slot, v,
+                            ),
+                            Err(e) => {
+                                let _ = ctx.first_err.get_or_insert(e);
                             }
                         }
                     }
                 }
             }
             StepItem::Primed(upd_idx) => {
-                let Some(upd) = st.parsed.primed_updates.get(upd_idx) else {
-                    continue;
-                };
+                let upd = &st.parsed.primed_updates[upd_idx];
                 match upd.kind {
                     PrimedUpdateKind::Direct { expr, proj } => {
                         if !matches!(proj, LoopBindProj::Whole)
