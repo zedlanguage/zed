@@ -345,7 +345,14 @@ classify_scc(
   scc_graphs = loop i {
     initial .gs: [SizeChangeGraph] = [];
     while i < members.len;
-    gs' = match members[i] { #outOfBounds -> gs, m -> gs ++ m.analysis.intra_scc_calls };
+    gs' = match members[i] {
+      #outOfBounds -> gs,
+      m -> loop j {
+        initial .a = gs;
+        while j < m.analysis.intra_scc_calls.len;
+        a' = match m.analysis.intra_scc_calls[j] { #outOfBounds -> a, g -> a.push(g) };
+      }.a,
+    };
   }.gs;
   is_rec = is_recursive_scc || scc_graphs.len > 0;
   scc_bkn = compute_scc_bkn(members, scc_graphs, is_rec);

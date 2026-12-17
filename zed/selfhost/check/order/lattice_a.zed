@@ -7,7 +7,7 @@
 //! `Trivial <= Ordered(strict: true, stable: true) <= Ordered(strict: false, stable: true)`
 //! `<= Ordered(strict: false, stable: false) <= Unknown`.
 
-import check.shared_s1.arr.{s1_int_to_str, s1_join_strs};
+import check.shared_s1.arr.{s1_int_to_str};
 
 import hash.digest.{ContentAddress, digest_eq};
 
@@ -98,7 +98,7 @@ order_key_identity() -> OrderKeyId = order_key_from_canonical("id");
 /// Digested [OrderKeyId].
 order_key_field_path(segments: [Utf8String]) -> OrderKeyId = if segments.len == 0 {
   order_key_identity()
-} else { order_key_from_canonical("field:" ++ s1_join_strs(segments, ".")) };
+} else { order_key_from_canonical("field:" ++ segments.concat(".")) };
 
 /// Canonical tuple index projection chain (`x -> x[0][1]`).
 ///
@@ -113,7 +113,7 @@ order_key_tuple_index(indices: [int]) -> OrderKeyId = if indices.len == 0 { orde
     while i < indices.len;
     out' = out.push(s1_int_to_str(indices[i] else #outOfBounds -> 0));
   }.out;
-  order_key_from_canonical("tuple_idx:" ++ s1_join_strs(segs, "."))
+  order_key_from_canonical("tuple_idx:" ++ segs.concat("."))
 };
 
 /// Canonical named key-extractor function (`sortBy(score)`).
@@ -138,7 +138,7 @@ order_key_tuple_composite(parts: [OrderKeyId]) -> OrderKeyId {
     while i < parts.len;
     out' = out.push((parts[i] else #outOfBounds -> order_key_identity()).canonical);
   }.out;
-  order_key_from_canonical("tuple:(" ++ s1_join_strs(cs, ",") ++ ")")
+  order_key_from_canonical("tuple:(" ++ cs.concat(",") ++ ")")
 }
 
 /// Canonical chunk-representative key for outer chunks produced by `chunkBy(inner)`.
@@ -202,10 +202,10 @@ order_key_surface_lambda_hint(k: OrderKeyId) -> Utf8String {
   } else if n > 10 && k.canonical.slice(0, 10) == "tuple_idx:" {
     segs = k.canonical.slice(10, n).split(".");
     body = loop i {
-      initial .out = "x";
+      initial .parts: [Utf8String] = ["x"];
       while i < segs.len;
-      out' = out ++ "[" ++ (segs[i] else #outOfBounds -> "0") ++ "]";
-    }.out;
+      parts' = parts.push("[").push(segs[i] else #outOfBounds -> "0").push("]");
+    }.parts.concat("");
     "x -> " ++ body
   } else { "x -> x" }
 }

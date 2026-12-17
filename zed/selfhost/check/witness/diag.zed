@@ -49,37 +49,37 @@ format_witness_val(val: WitnessVal, it: StringInterner) -> Utf8String {
   empty_fw: [FmtWitStep] = [];
   loop {
     initial .work: [FmtWitStep] = [#fwVal(val)];
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     while work.len > 0;
     (w_rest, step) = work.pop() else #empty -> (empty_fw, #fwLit(""));
     match step {
       #fwLit(s) -> {
         work' = w_rest;
-        out' = out ++ s;
+        parts' = parts.push(s);
       },
       #fwVal(v) -> match v {
         #wInt(n) -> {
           work' = w_rest;
-          out' = out ++ int_to_str(n);
+          parts' = parts.push(int_to_str(n));
         },
         #wRat(r) -> {
           work' = w_rest;
-          out' = out ++ int_to_str(r.num) ++ "/" ++ int_to_str(r.den);
+          parts' = parts.push(int_to_str(r.num)).push("/").push(int_to_str(r.den));
         },
         #wOpaqueIdx(idx) -> {
           work' = w_rest;
-          out' = out ++ "k" ++ int_to_str(idx);
+          parts' = parts.push("k").push(int_to_str(idx));
         },
         #wOpaqueVal -> {
           work' = w_rest;
-          out' = out ++ "<opaque>";
+          parts' = parts.push("<opaque>");
         },
         #wTag(tag_id, pay) -> {
           nm = match interner_resolve(it, SymId(raw: tag_id)) { #none -> "tag", s -> s };
           empty_tup = match pay { #wTuple(es) -> es.len == 0, _ -> false };
           if empty_tup {
             work' = w_rest;
-            out' = out ++ "#" ++ nm;
+            parts' = parts.push("#").push(nm);
           } else {
             work' = w_rest.push(#fwLit(")")).push(#fwVal(pay)).push(#fwLit("#" ++ nm ++ "("));
           };
@@ -99,7 +99,7 @@ format_witness_val(val: WitnessVal, it: StringInterner) -> Utf8String {
         },
       },
     };
-  }.out
+  }.parts.concat("")
 }
 
 /// Builds closed widening + aggregation repair options when a source span slice is available.

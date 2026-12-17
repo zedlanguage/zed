@@ -1,0 +1,27 @@
+//! Fail-closed negative controls for Core-0 PMU benchmark enforcement (`zedc bench --require-pmu`). Both
+//! benchmarks MUST fail: one violates O(n) scaling (~64x at 8x), the other violates ExpectZero.
+
+/// Deliberate O(n^2) quadratic loop: MUST fail the `1x -> 8x` linear scaling cap.
+bench_neg_quadratic_scan(n: int[0..=65536]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 7;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Deliberate heap allocation inside an `O(1)` (`ExpectZero`) benchmark: MUST fail zero-alloc enforcement.
+bench_o1_neg_unexpected_alloc(n: int[0..=65536]) -> int {
+  xs = loop i {
+    initial .acc: [int] = [];
+    while i < 8;
+    acc' = acc.push(n + i);
+  }.acc;
+  xs.len
+}
+
+/// Entry point returning `0` so the negative-control file itself compiles cleanly.
+main() -> int = if bench_o1_neg_unexpected_alloc(1) == 8 { 0 } else { 1 };

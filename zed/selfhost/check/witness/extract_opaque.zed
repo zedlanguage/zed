@@ -265,12 +265,12 @@ dispatch_nested_lambda(params: [Param], body: ExprId, locals: Map(int, KeyExpr),
 
 /// Dispatches a block `{ stmts; tail }` with scoped local bindings and restore frames.
 local expr_contains_return(ast: AstArena, root: ExprId) -> bool {
+  empty_stk: [ExprId] = [];
   loop {
     initial .stack: [ExprId] = [root];
     initial .found = false;
     while stack.len > 0 && !found;
-    eid = stack[stack.len - 1] else #outOfBounds -> -1;
-    s0 = stack.slice(0, stack.len - 1);
+    (s0, eid) = stack.pop() else #empty -> (empty_stk, -1);
     (found', stack') = match arena_expr(ast, eid) {
       #lambda(_) -> (false, s0),
       #block(blk) -> {

@@ -15,12 +15,11 @@ import intern.interner.{SymId};
 /// ## Returns
 /// Deterministic injective string key.
 sym_path_key(path: [SymId]) -> Utf8String = loop i {
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while i < path.len;
   s = path[i] else #outOfBounds -> SymId(raw: 0);
-  seg = s1_int_to_str(s.raw);
-  out' = if i == 0 then seg else out ++ "." ++ seg;
-}.out;
+  parts' = parts.push(s1_int_to_str(s.raw));
+}.parts.concat(".");
 
 /// Structural equality of two `[SymId]` field paths.
 ///

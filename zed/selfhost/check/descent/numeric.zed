@@ -133,7 +133,7 @@ solved_prove_div_relation(
   dst_lo_param: int | #none,
 ) -> (SizeRel, DescentOrigin) | #none {
   bad_floor = match dst_lo_param { #none -> false, fl -> fl > 0 };
-  if bad_floor { #none } else {
+  if divisor < 2 || bad_floor { #none } else {
     match site.var_ids.get(src_sym.raw) {
       #notFound -> #none,
       sv -> {

@@ -131,15 +131,8 @@ local apply_block_recv_step(idx: ErasedIndex, rk: RecvKind, step: BlockRecvStep)
   _ -> #none,
 };
 
-/// Resolves the [RecvKind] of an expression [root] inside a block with local [b_types] and [b_vars].
-local resolve_block_expr_kind(
-  ast: AstArena,
-  idx: ErasedIndex,
-  st: WalkState,
-  b_types: Map(int, TypeTarget),
-  b_vars: Map(int, RecvKind | #none),
-  root: ExprId,
-) -> RecvKind | #none {
+/// Unwinds receiver projections from [root], returning `(leaf_expr, reversed_steps)`.
+local unwind_block_recv_steps(ast: AstArena, root: ExprId) -> (ExprId, [BlockRecvStep]) {
   unw = loop {
     initial .cur = root;
     initial .steps: [BlockRecvStep] = [];
@@ -191,7 +184,20 @@ local resolve_block_expr_kind(
       },
     };
   };
-  leaf: RecvKind | #none = match arena_expr(ast, unw.cur) {
+  (unw.cur, unw.steps)
+}
+
+/// Resolves the [RecvKind] of an expression [root] inside a block with local [b_types] and [b_vars].
+local resolve_block_expr_kind(
+  ast: AstArena,
+  idx: ErasedIndex,
+  st: WalkState,
+  b_types: Map(int, TypeTarget),
+  b_vars: Map(int, RecvKind | #none),
+  root: ExprId,
+) -> RecvKind | #none {
+  (leaf_id, steps) = unwind_block_recv_steps(ast, root);
+  leaf: RecvKind | #none = match arena_expr(ast, leaf_id) {
     #this -> match st.this_struct { #none -> #none, d -> #struct(d) },
     #record(_) -> #literalRecord,
     #name(s) -> match b_vars.get(s.raw) {
@@ -214,10 +220,10 @@ local resolve_block_expr_kind(
     _ -> #none,
   };
   loop {
-    initial i = unw.steps.len - 1;
+    initial i = steps.len - 1;
     initial .rk: RecvKind | #none = leaf;
     while i >= 0 && rk is not #none;
-    match unw.steps[i] {
+    match steps[i] {
       #outOfBounds -> {
         break;
       },

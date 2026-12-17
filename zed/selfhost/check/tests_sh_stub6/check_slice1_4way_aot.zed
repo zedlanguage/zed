@@ -1,0 +1,22 @@
+//! Lightweight 4-way differential parity & stripped AOT ELF (`< 1 MB`) probe for the `zed/selfhost/check/**`
+//! Slice 1 deep audit (`taint.path_map_a`, `order.lattice_a`, `witness.diag`).
+
+import check.order.lattice_a.{order_key_identity, order_key_surface_lambda_hint, order_key_tuple_index};
+
+import check.taint.path_map_a.{sym_path_key};
+
+import check.witness.diag.{format_witness_val};
+
+import domains.injective.types.{WitnessVal};
+
+import intern.interner.{SymId, interner_new};
+
+/// Entry point returning `0` when all lightweight Slice 1 4-way differential checks pass.
+main() -> int {
+  path_ok = sym_path_key([SymId(raw: 4), SymId(raw: 9), SymId(raw: 12)]) == "4.9.12";
+  id_ok = order_key_surface_lambda_hint(order_key_identity()) == "x -> x";
+  hint_ok = order_key_surface_lambda_hint(order_key_tuple_index([0, 2])) == "x -> x[0][2]";
+  wit_ok = format_witness_val(#wTuple(vals: [#wInt(v: 0), #wInt(v: 1), #wInt(v: 2)]), interner_new())
+    == "(0, 1, 2)";
+  if path_ok && id_ok && hint_ok && wit_ok { 0 } else { 1 }
+}

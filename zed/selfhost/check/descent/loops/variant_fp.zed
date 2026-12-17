@@ -31,7 +31,7 @@ local type PatFpItem = #pat(PatId) | #ptok(Utf8String);
 /// Iteratively fingerprints a pattern [root] into a canonical string token.
 local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8String = loop {
   initial stk: [PatFpItem] = [#pat(root)];
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while stk.len > 0;
   match stk.pop() {
     #empty -> {
@@ -39,19 +39,19 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
     },
     (rest, #ptok(tok)) -> {
       stk' = rest;
-      out' = out ++ tok;
+      parts' = parts.push(tok);
     },
     (rest, #pat(pid)) -> match arena_pat(ast, pid) {
       #wild -> {
         stk' = rest;
-        out' = out ++ "_";
+        parts' = parts.push("_");
       },
       #name(s) -> {
         stk' = rest;
-        out' = out ++ "V" ++ match interner_resolve(it, s) { #none -> "", t -> t };
+        parts' = parts.push("V").push(match interner_resolve(it, s) { #none -> "", t -> t });
       },
       #atom(ap) -> {
-        s1 = out ++ "#" ++ match interner_resolve(it, ap.name) { #none -> "", t -> t } ++ "(";
+        p1 = parts.push("#").push(match interner_resolve(it, ap.name) { #none -> "", t -> t }).push("(");
         s_pos = loop {
           initial i = ap.ordered.len - 1;
           initial .s = rest.push(#ptok(")"));
@@ -73,10 +73,10 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
           };
           i' = i - 1;
         }.s;
-        out' = s1;
+        parts' = p1;
       },
       #or(alts) -> {
-        out' = out ++ "|";
+        parts' = parts.push("|");
         stk' = loop {
           initial i = alts.len - 1;
           initial .s = rest;
@@ -87,22 +87,22 @@ local pat_fingerprint(ast: AstArena, it: StringInterner, root: PatId) -> Utf8Str
       },
       _ -> {
         stk' = rest;
-        out' = out ++ "P" ++ fmt_nat(if pid >= 0 then pid else 0);
+        parts' = parts.push("P").push(fmt_nat(if pid >= 0 then pid else 0));
       },
     },
   };
-}.out;
+}.parts.concat("");
 
 /// Worklist item for canonical expression fingerprinting.
 local type FpItem = #node(ExprId) | #tok(Utf8String);
 
 /// Fingerprints `#else(ee)` arms and pushes branch bodies onto [rest].
-local step_fp_else(ast: AstArena, it: StringInterner, ee: ExprElse, rest: [FpItem], out: Utf8String) -> (
+local step_fp_else(ast: AstArena, it: StringInterner, ee: ExprElse, rest: [FpItem], parts: [Utf8String]) -> (
   [FpItem],
-  Utf8String,
+  [Utf8String],
 ) {
-  pstr = loop i {
-    initial .p = "EL(";
+  p1 = loop i {
+    initial .p = parts.push("EL(");
     while i < ee.arms.len;
     match ee.arms[i] {
       #outOfBounds -> {
@@ -110,7 +110,7 @@ local step_fp_else(ast: AstArena, it: StringInterner, ee: ExprElse, rest: [FpIte
       },
       a -> {
         pt = match a.pat { #none -> "*", pid -> pat_fingerprint(ast, it, pid) };
-        p' = p ++ pt ++ ",";
+        p' = p.push(pt).push(",");
       },
     };
   }.p;
@@ -121,38 +121,38 @@ local step_fp_else(ast: AstArena, it: StringInterner, ee: ExprElse, rest: [FpIte
     s' = match ee.arms[i] { #outOfBounds -> s, a -> s.push(#node(a.body)).push(#tok("->")) };
     i' = i - 1;
   }.s;
-  (s1.push(#node(ee.expr)), out ++ pstr ++ "|")
+  (s1.push(#node(ee.expr)), p1.push("|"))
 }
 
-/// Steps one `#node(eid)` fingerprint item, returning `(next_stack, next_out)`.
-local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem], out: Utf8String) -> (
+/// Steps one `#node(eid)` fingerprint item, returning `(next_stack, next_parts)`.
+local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem], parts: [Utf8String]) -> (
   [FpItem],
-  Utf8String,
+  [Utf8String],
 ) = match arena_expr(ast, eid) {
-  #int(s) -> (rest, out ++ "I" ++ match interner_resolve(it, s) { #none -> "", t -> t } ++ ";"),
-  #bool(b) -> (rest, out ++ (if b then "B1;" else "B0;")),
-  #name(s) -> (rest, out ++ "N" ++ match interner_resolve(it, s) { #none -> "", t -> t } ++ ";"),
-  #atom(s) -> (rest, out ++ "#" ++ match interner_resolve(it, s) { #none -> "", t -> t } ++ ";"),
-  #unary(u) -> (rest.push(#node(u.operand)), out ++ match u.op { #neg -> "U-:", #not -> "U!:" }),
+  #int(s) -> (rest, parts.push("I").push(match interner_resolve(it, s) { #none -> "", t -> t }).push(";")),
+  #bool(b) -> (rest, parts.push(if b then "B1;" else "B0;")),
+  #name(s) -> (rest, parts.push("N").push(match interner_resolve(it, s) { #none -> "", t -> t }).push(";")),
+  #atom(s) -> (rest, parts.push("#").push(match interner_resolve(it, s) { #none -> "", t -> t }).push(";")),
+  #unary(u) -> (rest.push(#node(u.operand)), parts.push(match u.op { #neg -> "U-:", #not -> "U!:" })),
   #binary(b) -> (
     rest.push(#tok(")")).push(#node(b.rhs)).push(#tok(",")).push(#node(b.lhs)),
-    out ++ "(" ++ bin_op_as_str(b.op) ++ ":",
+    parts.push("(").push(bin_op_as_str(b.op)).push(":"),
   ),
   #index(ix) -> (
     rest.push(#tok(")")).push(#node(ix.index)).push(#tok(",")).push(#node(ix.receiver)),
-    out ++ "IX(",
+    parts.push("IX("),
   ),
   #field(f) -> (
     rest.push(#tok(")")).push(#node(f.receiver)),
-    out ++ "FD(" ++ match interner_resolve(it, f.field) { #none -> "", t -> t } ++ ":",
+    parts.push("FD(").push(match interner_resolve(it, f.field) { #none -> "", t -> t }).push(":"),
   ),
   #safeField(f) -> (
     rest.push(#tok(")")).push(#node(f.receiver)),
-    out ++ "SF(" ++ match interner_resolve(it, f.field) { #none -> "", t -> t } ++ ":",
+    parts.push("SF(").push(match interner_resolve(it, f.field) { #none -> "", t -> t }).push(":"),
   ),
   #readFacet(rf) -> (
     rest.push(#tok(")")).push(#node(rf.receiver)),
-    out ++ "RF(" ++ match interner_resolve(it, rf.facet) { #none -> "", t -> t } ++ ":",
+    parts.push("RF(").push(match interner_resolve(it, rf.facet) { #none -> "", t -> t }).push(":"),
   ),
   #methodCall(mc) -> {
     s1 = loop {
@@ -176,22 +176,22 @@ local step_fp_node(ast: AstArena, it: StringInterner, eid: ExprId, rest: [FpItem
       i' = i - 1;
     }.s;
     mn = match interner_resolve(it, mc.method) { #none -> "", t -> t };
-    (s1.push(#node(mc.receiver)), out ++ "MC(" ++ mn ++ ":")
+    (s1.push(#node(mc.receiver)), parts.push("MC(").push(mn).push(":"))
   },
-  #else(ee) -> step_fp_else(ast, it, ee, rest, out),
+  #else(ee) -> step_fp_else(ast, it, ee, rest, parts),
   #block(bl) -> if bl.stmts.len == 0 {
     match bl.tail {
-      #none -> (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";"),
-      t -> (rest.push(#node(t)), out),
+      #none -> (rest, parts.push("E").push(fmt_nat(if eid >= 0 then eid else 0)).push(";")),
+      t -> (rest.push(#node(t)), parts),
     }
-  } else { (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";") },
-  _ -> (rest, out ++ "E" ++ fmt_nat(if eid >= 0 then eid else 0) ++ ";"),
+  } else { (rest, parts.push("E").push(fmt_nat(if eid >= 0 then eid else 0)).push(";")) },
+  _ -> (rest, parts.push("E").push(fmt_nat(if eid >= 0 then eid else 0)).push(";")),
 };
 
 /// Strictly iterative canonical AST fingerprint for branch conditions and invariant atoms.
 cond_fingerprint(ast: AstArena, it: StringInterner, root: ExprId) -> Utf8String = loop {
   initial stk: [FpItem] = [#node(root)];
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   while stk.len > 0;
   match stk.pop() {
     #empty -> {
@@ -200,13 +200,13 @@ cond_fingerprint(ast: AstArena, it: StringInterner, root: ExprId) -> Utf8String 
     (rest, item) -> match item {
       #tok(t) -> {
         stk' = rest;
-        out' = out ++ t;
+        parts' = parts.push(t);
       },
       #node(eid) -> {
-        r = step_fp_node(ast, it, eid, rest, out);
+        r = step_fp_node(ast, it, eid, rest, parts);
         stk' = r[0];
-        out' = r[1];
+        parts' = r[1];
       },
     },
   };
-}.out;
+}.parts.concat("");

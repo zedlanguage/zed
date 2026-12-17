@@ -143,29 +143,38 @@ local collect_stop_bounds(
   }.out
 }
 
-/// Proves floor-division halving decrease `d * V' <= alpha * V + beta < d * V` for `V >= 1`.
+/// Minimum signed 64-bit integer sentinel guarding division overflow.
+I64_MIN_GUARD = -9223372036854775807 - 1;
+
+/// Proves floor-division halving decrease `d * V' <= alpha * V + beta < d * V` in `O(|terms|)` time.
 local check_floor_div_decrease(cand: LinearExpr, assign: Map(Utf8String, StepVal), d: int) -> bool {
   ks = cand.terms.keys();
-  upper_dv = loop i {
-    initial .u = lin_const(cand.const_term * d);
-    while i < ks.len;
-    k = ks[i] else #outOfBounds -> "";
-    coeff = cand.terms.get(k) else #notFound -> 0;
-    u' = match assign.get(k) {
-      #notFound -> lin_add_scaled(u, lin_var(k), coeff * d),
-      #linear(l) -> lin_add_scaled(u, l, coeff * d),
-      #floorDiv(num, _, off) -> {
-        u1 = lin_add_scaled(lin_add_scaled(u, off, coeff * d), num, coeff);
-        if coeff < 0 { u1 with { const_term = u1.const_term + -coeff * (d - 1) } } else { u1 }
-      },
-    };
-  }.u;
-  loop alpha {
-    initial .ok = false;
-    while alpha < d && !ok;
-    res = lin_sub(upper_dv, lin_scale(cand, alpha));
-    ok' = match lin_as_const(res) { #none -> ok, beta -> if beta < d - alpha then true else ok };
-  }.ok
+  if d < 2 || ks.len == 0 { false } else {
+    upper_dv = loop i {
+      initial .u = lin_const(cand.const_term * d);
+      while i < ks.len;
+      k = ks[i] else #outOfBounds -> "";
+      coeff = cand.terms.get(k) else #notFound -> 0;
+      u' = match assign.get(k) {
+        #notFound -> lin_add_scaled(u, lin_var(k), coeff * d),
+        #linear(l) -> lin_add_scaled(u, l, coeff * d),
+        #floorDiv(num, _, off) -> {
+          u1 = lin_add_scaled(lin_add_scaled(u, off, coeff * d), num, coeff);
+          if coeff < 0 { u1 with { const_term = u1.const_term + -coeff * (d - 1) } } else { u1 }
+        },
+      };
+    }.u;
+    k0 = ks[0] else #outOfBounds -> "";
+    c0 = cand.terms.get(k0) else #notFound -> 0;
+    u0 = upper_dv.terms.get(k0) else #notFound -> 0;
+    if c0 == 0 || u0 == I64_MIN_GUARD && c0 == -1 { false } else if u0 mod c0 != 0 { false } else {
+      alpha = u0 div c0;
+      if alpha < 0 || alpha >= d { false } else {
+        res = lin_sub(upper_dv, lin_scale(cand, alpha));
+        match lin_as_const(res) { #none -> false, beta -> beta < d - alpha }
+      }
+    }
+  }
 }
 
 /// Checks decrease of [cand] along one synchronized path assignment [assign].

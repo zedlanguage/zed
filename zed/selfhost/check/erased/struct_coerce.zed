@@ -144,6 +144,26 @@ check_struct_to_record_coercion(
   }
 }
 
+/// Builds O(1) lookup tables of named argument labels and parameter indices for a call site.
+local build_named_param_tables(params: [Param], args: [CallArg]) -> (Map(int, bool), Map(int, int)) {
+  named = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < args.len;
+    m' = match args[i] {
+      #outOfBounds -> m,
+      arg -> match arg.label { #none -> m, lbl -> m.set(lbl.raw, true) },
+    };
+  }.m;
+  by_name = if named.len == 0 { Map() } else {
+    loop i {
+      initial .m: Map(int, int) = Map();
+      while i < params.len;
+      m' = match params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, i) };
+    }.m
+  };
+  (named, by_name)
+}
+
 /// Checks call arguments against formal parameters for runtime struct-to-record coercions.
 check_param_arg_coercions(
   ast: AstArena,
@@ -156,8 +176,10 @@ check_param_arg_coercions(
   ctx: SpecContext,
 ) -> WalkState {
   if spec_context_allows_erased_read(ctx) || args.len == 0 || params.len == 0 { st } else {
+    (named, by_name) = build_named_param_tables(params, args);
     loop i {
       initial .cur = st;
+      initial pos = 0;
       while i < args.len;
       match args[i] {
         #outOfBounds -> {
@@ -171,21 +193,26 @@ check_param_arg_coercions(
             },
             v -> infer_receiver_kind(ast, idx, cur, v),
           };
-          p_opt: Param | #none = match arg.label {
-            #none -> params[i] else #outOfBounds -> #none,
-            lbl -> loop j {
-              initial .found: Param | #none = #none;
-              while j < params.len && found is #none;
-              match params[j] {
-                #outOfBounds -> {
+          (p_opt, next_pos) = match arg.label {
+            #none -> {
+              p0 = loop {
+                initial .k = pos;
+                while k < params.len;
+                skip = match params[k] { #outOfBounds -> false, p -> named.contains(p.name.raw) };
+                if skip {
+                  k' = k + 1;
+                } else {
                   break;
-                },
-                p -> if p.name.raw == lbl.raw {
-                  found' = p;
-                },
-              };
-            }.found,
+                };
+              }.k;
+              (params[p0] else #outOfBounds -> #none, p0 + 1)
+            },
+            lbl -> match by_name.get(lbl.raw) {
+              #notFound -> (#none, pos),
+              pi -> (params[pi] else #outOfBounds -> #none, pos),
+            },
           };
+          pos' = next_pos;
           cur' = match p_opt {
             #none -> cur,
             p -> match p.ty {

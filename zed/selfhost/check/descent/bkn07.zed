@@ -5,7 +5,6 @@
 import check.descent.bkn07_prune.{
   EdgeDomain,
   SccFnParams,
-  bkn_contains_int,
   bkn_edge_domain,
   bkn_edge_rel,
   bkn_filter_cyclic_calls,
@@ -156,15 +155,22 @@ local find_single_fn_swap_level(members: [SccFnParams], graphs: [SizeChangeGraph
   }
 };
 
-/// Filters [cyc] removing indices eliminated by [elim].
-local remove_eliminated(cyc: [int], elim: [int]) -> [int] = loop i {
-  initial .a: [int] = [];
-  while i < cyc.len;
-  ci = cyc[i] else #outOfBounds -> 0;
-  if !bkn_contains_int(elim, ci) {
-    a' = a.push(ci);
-  };
-}.a;
+/// Filters [cyc] removing indices eliminated by [elim] in `O(|cyc| + |elim|)` time.
+local remove_eliminated(cyc: [int], elim: [int]) -> [int] {
+  elim_set = loop i {
+    initial .m: Map(int, bool) = Map();
+    while i < elim.len;
+    m' = m.set(elim[i] else #outOfBounds -> -1, true);
+  }.m;
+  loop i {
+    initial .a: [int] = [];
+    while i < cyc.len;
+    ci = cyc[i] else #outOfBounds -> 0;
+    if !elim_set.contains(ci) {
+      a' = a.push(ci);
+    };
+  }.a
+}
 
 /// Builds a [LexRankLevel] from parameter assignment [assign].
 local build_rank_level(members: [SccFnParams], assign: [int]) -> LexRankLevel {

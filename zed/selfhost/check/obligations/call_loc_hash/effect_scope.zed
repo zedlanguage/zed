@@ -246,6 +246,11 @@ map_iife_param_to_arg(params: [Param], args: [CallArg]) -> [int | #none] {
     while i < params.len;
     m' = m.push(#none);
   }.m;
+  by_name = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < params.len;
+    m' = match params[i] { #outOfBounds -> m, p -> m.set(p.name.raw, i) };
+  }.m;
   loop ai {
     initial .slots = init_map;
     initial .pos = 0;
@@ -255,26 +260,14 @@ map_iife_param_to_arg(params: [Param], args: [CallArg]) -> [int | #none] {
         break;
       },
       arg -> match arg.label {
-        #none -> if pos < params.len {
-          slots' = slots.set(pos, ai) else #outOfBounds -> slots;
+        #none -> if pos < slots.len {
+          slots' = slots.set(pos, ai) else #outOfBounds -> [];
           pos' = pos + 1;
         },
         lbl -> {
-          pidx = loop j {
-            initial .f = -1;
-            while j < params.len;
-            match params[j] {
-              #outOfBounds -> {
-                break;
-              },
-              p -> if p.name.raw == lbl.raw {
-                f' = j;
-                break;
-              },
-            };
-          }.f;
-          if pidx >= 0 {
-            slots' = slots.set(pidx, ai) else #outOfBounds -> slots;
+          pidx = by_name.get(lbl.raw) else #notFound -> -1;
+          if pidx >= 0 && pidx < slots.len {
+            slots' = slots.set(pidx, ai) else #outOfBounds -> [];
           };
         },
       },

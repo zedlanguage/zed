@@ -1,0 +1,217 @@
+//! Pure-Zed parity unit tests, 4-way differential entry point, and Core-0 PMU scaling benchmarks for the
+//! `zed/selfhost/check/**` Slice 1 deep audit.
+
+import check.descent.bkn07.{infer_bkn07_ranking};
+
+import check.descent.bkn07_prune.{SccFnParams};
+
+import check.descent.loops.variant_fp.{cond_fingerprint};
+
+import check.descent.model.{SizeChangeEdge, SizeChangeGraph};
+
+import check.descent.numeric.{SolvedNumericSite, solved_prove_div_relation};
+
+import check.obligations.call_loc_hash.effect_scope.{map_iife_param_to_arg};
+
+import check.order.lattice_a.{
+  order_dir_flip,
+  order_dir_hash_tag,
+  order_key_surface_lambda_hint,
+  order_key_tuple_index,
+  seq_order_is_trivial,
+};
+
+import check.taint.path_map_a.{sym_path_key};
+
+import check.witness.diag.{format_witness_val};
+
+import domains.constraint.{VarId};
+
+import domains.injective.types.{WitnessVal};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_alloc_expr, arena_new};
+
+import syntax.ast.expr.{ExprBinary};
+
+import syntax.ast.expr_ops.{CallArg, Param};
+
+/// Builds a minimal `SolvedNumericSite` with one positive parameter `v0 in [1, 100]`.
+local make_positive_numeric_site() -> SolvedNumericSite {
+  v0 = VarId(id: 0);
+  s0 = SymId(raw: 1);
+  m0: Map(int, VarId) = {};
+  m1 = m0.set(s0.raw, v0);
+  divs: Map(int, (SymId, int)) = {};
+  SolvedNumericSite(
+    var_ids: m1,
+    base_constraints: [],
+    bounds: [#range(lo: #finite(v: 1), hi: #finite(v: 100))],
+    div_sources: divs,
+  )
+}
+
+/// Builds a `Param` list of length `n` with synthetic names `1..=n`.
+local build_params(n: int) -> [Param] = loop i {
+  initial .acc: [Param] = [];
+  while i < n;
+  p = Param(name: SymId(raw: i + 1), ty: #none, default: #none, span: span_synthetic());
+  acc' = acc.push(p);
+}.acc;
+
+/// Builds a reverse-ordered named `CallArg` list of length `n` matching `build_params(n)`.
+local build_rev_named_args(n: int) -> [CallArg] = loop i {
+  initial .acc: [CallArg] = [];
+  while i < n;
+  a = CallArg(label: SymId(raw: n - i), value: i, span: span_synthetic());
+  acc' = acc.push(a);
+}.acc;
+
+/// Builds a `SymId` path of length `n` with fixed-width 8-digit raw IDs.
+local build_sym_path(n: int) -> [SymId] = loop i {
+  initial .acc: [SymId] = [];
+  while i < n;
+  acc' = acc.push(SymId(raw: 10000000 + i));
+}.acc;
+
+/// Builds a `#wTuple` of `n` integer witness values.
+local build_witness_tuple(n: int) -> WitnessVal {
+  elems = loop i {
+    initial .acc: [WitnessVal] = [];
+    while i < n;
+    acc' = acc.push(#wInt(v: i));
+  }.acc;
+  #wTuple(vals: elems)
+}
+
+/// Builds a fixed-width tuple index list `[100000, ..., 100000 + n - 1]`.
+local build_tuple_indices(n: int) -> [int] = loop i {
+  initial .acc: [int] = [];
+  while i < n;
+  acc' = acc.push(100000 + i);
+}.acc;
+
+/// Verifies `solved_prove_div_relation` fails closed for `divisor < 2` and proves strict descent for
+/// `divisor == 2`.
+test_numeric_div_guard() -> bool {
+  site = make_positive_numeric_site();
+  v0 = VarId(id: 0);
+  s0 = SymId(raw: 1);
+  r_zero = match solved_prove_div_relation(site, v0, s0, 0, #none) { #none -> true, _ -> false };
+  r_one = match solved_prove_div_relation(site, v0, s0, 1, #none) { #none -> true, _ -> false };
+  r_neg = match solved_prove_div_relation(site, v0, s0, -2, #none) { #none -> true, _ -> false };
+  r_two = match solved_prove_div_relation(site, v0, s0, 2, #none) {
+    #none -> false,
+    pair -> match pair[0] { #strict -> true, _ -> false },
+  };
+  r_zero && r_one && r_neg && r_two
+}
+
+/// Verifies `infer_bkn07_ranking` synthesizes a 2-level lexicographic ranking using `Map(int, bool)`
+/// elimination.
+test_bkn07_lex_ranking() -> bool {
+  m0 = SccFnParams(def_id: 10, param_names: [SymId(raw: 1), SymId(raw: 2)]);
+  g0 = SizeChangeGraph(
+    call_expr: 1,
+    caller: 10,
+    callee: 10,
+    span: span_synthetic(),
+    edges: [SizeChangeEdge(src_param: 0, dst_param: 0, rel: #strict, origin: #numericDiff)],
+    is_tail_call: true,
+  );
+  g1 = SizeChangeGraph(
+    call_expr: 2,
+    caller: 10,
+    callee: 10,
+    span: span_synthetic(),
+    edges: [
+      SizeChangeEdge(src_param: 0, dst_param: 0, rel: #weak, origin: #numericDiff),
+      SizeChangeEdge(src_param: 1, dst_param: 1, rel: #strict, origin: #numericDiff),
+    ],
+    is_tail_call: true,
+  );
+  match infer_bkn07_ranking([m0], [g0, g1]) { #ok(res) -> res.levels.len == 2, _ -> false }
+}
+
+/// Verifies `map_iife_param_to_arg` maps mixed named and positional arguments without `RC=2` CoW clones.
+test_iife_param_to_arg_mapping() -> bool {
+  params = build_params(3);
+  args = [
+    CallArg(label: SymId(raw: 3), value: 10, span: span_synthetic()),
+    CallArg(label: #none, value: 11, span: span_synthetic()),
+    CallArg(label: #none, value: 12, span: span_synthetic()),
+  ];
+  slots = map_iife_param_to_arg(params, args);
+  s0 = match slots[0] else #outOfBounds -> #none { #none -> -1, v -> v };
+  s1 = match slots[1] else #outOfBounds -> #none { #none -> -1, v -> v };
+  s2 = match slots[2] else #outOfBounds -> #none { #none -> -1, v -> v };
+  slots.len == 3 && s0 == 1 && s1 == 2 && s2 == 0
+}
+
+/// Verifies linear-time `#strJoin` outputs for `sym_path_key`, `order_key_surface_lambda_hint`, and
+/// `format_witness_val`.
+test_str_join_outputs() -> bool {
+  path_ok = sym_path_key([SymId(raw: 4), SymId(raw: 9), SymId(raw: 12)]) == "4.9.12";
+  hint_ok = order_key_surface_lambda_hint(order_key_tuple_index([0, 2])) == "x -> x[0][2]";
+  wit_ok = format_witness_val(build_witness_tuple(3), interner_new()) == "(0, 1, 2)";
+  path_ok && hint_ok && wit_ok
+}
+
+/// Verifies `cond_fingerprint` produces exact deterministic output via `#strJoin`.
+test_cond_fingerprint_output() -> bool {
+  (it1, sa) = interner_intern(interner_new(), "n");
+  (it2, sb) = interner_intern(it1, "0");
+  (ar1, lhs) = arena_alloc_expr(arena_new(), #name(sa), span_synthetic());
+  (ar2, rhs) = arena_alloc_expr(ar1, #int(sb), span_synthetic());
+  (ar3, bin) = arena_alloc_expr(ar2, #binary(ExprBinary(op: #gt, lhs:, rhs:)), span_synthetic());
+  cond_fingerprint(ar3, it2, bin) == "(>:Nn;,I0;)"
+}
+
+/// O(1) zero-allocation PMU benchmark: order lattice comparison and direction flip.
+bench_o1_order_lattice_le(n: int[0..=65536]) -> int {
+  tag = order_dir_hash_tag(order_dir_flip(#asc));
+  if n >= 0 && seq_order_is_trivial(#trivial) { tag } else { 0 }
+}
+
+/// O(n) PMU benchmark: `sym_path_key` using single-pass `.concat(".")` (`#strJoin`).
+bench_alloc_taint_path_key(n: int[0..=65536]) -> int {
+  path = build_sym_path(n);
+  sym_path_key(path).len
+}
+
+/// O(n) PMU benchmark: `map_iife_param_to_arg` using `Map(int, int)` + `RC=1` `.set`.
+bench_alloc_iife_param_map(n: int[0..=65536]) -> int {
+  params = build_params(n);
+  args = build_rev_named_args(n);
+  map_iife_param_to_arg(params, args).len
+}
+
+/// O(n) PMU benchmark: `format_witness_val` on a tuple of `n` witness integers via `.concat("")`.
+bench_alloc_witness_format(n: int[0..=65536]) -> int {
+  val = build_witness_tuple(n);
+  format_witness_val(val, interner_new()).len
+}
+
+/// O(n) PMU benchmark: `order_key_surface_lambda_hint` on an `n`-element tuple index key via `.concat("")`.
+bench_alloc_order_tuple_hint(n: int[0..=65536]) -> int {
+  k = order_key_tuple_index(build_tuple_indices(n));
+  order_key_surface_lambda_hint(k).len
+}
+
+/// 4-way differential parity entry point (returns `0` when all checks pass).
+main() -> int {
+  ok = test_numeric_div_guard()
+    && test_bkn07_lex_ranking()
+    && test_iife_param_to_arg_mapping()
+    && test_str_join_outputs()
+    && test_cond_fingerprint_output()
+    && bench_o1_order_lattice_le(16) == 2
+    && bench_alloc_taint_path_key(8) > 0
+    && bench_alloc_iife_param_map(8) == 8
+    && bench_alloc_witness_format(8) > 0
+    && bench_alloc_order_tuple_hint(8) > 0;
+  if ok { 0 } else { 1 }
+}
