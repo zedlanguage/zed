@@ -10779,3 +10779,459 @@ info: 'ZedVerify.UnifiedMemoryPlan.region_arena_bulk_drop_preserves_external' de
 #print axioms ZedVerify.UnifiedMemoryPlan.region_arena_bulk_drop_preserves_external
 
 end ZedVerify.UnifiedMemoryPlan
+
+namespace ZedVerify.UnifiedMemoryPlanPart2
+
+/-!
+## Unified Memory Plan (UMP-6B Part 2): Remaining Machine-Checked Soundness Laws
+
+Mechanized Lean 4 proofs for the remaining five soundness pillars of the Unified
+Memory Plan (`design/05-compilation-and-runtime/10-unified-memory-plan.md`):
+1. Law M2b — Homomorphic map aggregation deforestation (`UMP-4`)
+2. Law M2c — Map-to-map pipeline fusion (`UMP-4`)
+3. Law M4 — Producer–consumer state-machine product fusion (`UMP-5`)
+4. Inter-procedural SROA field-flattening equivalence (`UMP-3A`)
+5. Poisoned-heap uniqueness oracle soundness (`UMP-1B`)
+-/
+
+/-! ### 1. Law M2b — Homomorphic Map Aggregation Deforestation (`UMP-4`) -/
+
+/-- Insert `(k, v)` into an association-list map, merging duplicate keys with `merge`. -/
+def mapInsertMerge {K V : Type} [DecidableEq K] (merge : V → V → V) :
+    List (K × V) → K → V → List (K × V)
+  | [], k, v => [(k, v)]
+  | (k', v') :: rest, k, v =>
+      if k' = k then (k, merge v' v) :: rest
+      else (k', v') :: mapInsertMerge merge rest k v
+
+/-- Materialize a map from stream `kvs`, combining duplicate key values via `merge`. -/
+def buildMapMerge {K V : Type} [DecidableEq K] (merge : V → V → V)
+    (kvs : List (K × V)) : List (K × V) :=
+  kvs.foldl (fun m kv => mapInsertMerge merge m kv.1 kv.2) []
+
+/-- Aggregate values of a materialized map through `h` using monoid operator `combine`. -/
+def aggMap {K V A : Type} (combine : A → A → A) (h : V → A) (init : A)
+    (m : List (K × V)) : A :=
+  m.foldl (fun acc kv => combine acc (h kv.2)) init
+
+theorem foldl_combine_shift {K V A : Type} (combine : A → A → A) (h : V → A)
+    (h_assoc : ∀ x y z, combine (combine x y) z = combine x (combine y z))
+    (h_comm : ∀ x y, combine x y = combine y x)
+    (m : List (K × V)) (init a : A) :
+    m.foldl (fun acc kv => combine acc (h kv.2)) (combine init a) =
+      combine (m.foldl (fun acc kv => combine acc (h kv.2)) init) a := by
+  induction m generalizing init with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.foldl_cons]
+      have hswap : combine (combine init a) (h kv.2) = combine (combine init (h kv.2)) a := by
+        rw [h_assoc, h_comm a (h kv.2), ← h_assoc]
+      rw [hswap]
+      exact ih (combine init (h kv.2))
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.foldl_combine_shift' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.foldl_combine_shift
+
+theorem aggMap_insertMerge {K V A : Type} [DecidableEq K]
+    (merge : V → V → V) (combine : A → A → A) (h : V → A)
+    (h_assoc : ∀ x y z, combine (combine x y) z = combine x (combine y z))
+    (h_comm : ∀ x y, combine x y = combine y x)
+    (h_hom : ∀ a b, h (merge a b) = combine (h a) (h b))
+    (m : List (K × V)) (init : A) (k : K) (v : V) :
+    aggMap combine h init (mapInsertMerge merge m k v) =
+      combine (aggMap combine h init m) (h v) := by
+  induction m generalizing init with
+  | nil => rfl
+  | cons kv rest ih =>
+      cases kv with
+      | mk k' v' =>
+          simp only [mapInsertMerge, aggMap]
+          by_cases hkq : k' = k
+          · simp only [hkq, ↓reduceIte, List.foldl_cons]
+            rw [h_hom v' v, ← h_assoc init (h v') (h v)]
+            exact foldl_combine_shift combine h h_assoc h_comm rest (combine init (h v')) (h v)
+          · simp only [hkq, ↓reduceIte, List.foldl_cons]
+            exact ih (combine init (h v'))
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.aggMap_insertMerge' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.aggMap_insertMerge
+
+theorem aggMap_foldl_insertMerge {K V A : Type} [DecidableEq K]
+    (merge : V → V → V) (combine : A → A → A) (h : V → A) (empty : A)
+    (h_assoc : ∀ x y z, combine (combine x y) z = combine x (combine y z))
+    (h_comm : ∀ x y, combine x y = combine y x)
+    (h_hom : ∀ a b, h (merge a b) = combine (h a) (h b))
+    (kvs m : List (K × V)) :
+    aggMap combine h empty (kvs.foldl (fun acc kv => mapInsertMerge merge acc kv.1 kv.2) m) =
+      kvs.foldl (fun acc kv => combine acc (h kv.2)) (aggMap combine h empty m) := by
+  induction kvs generalizing m with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.foldl_cons]
+      rw [ih (mapInsertMerge merge m kv.1 kv.2)]
+      rw [aggMap_insertMerge merge combine h h_assoc h_comm h_hom m empty kv.1 kv.2]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.aggMap_foldl_insertMerge' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.aggMap_foldl_insertMerge
+
+/-- Law M2b: Aggregating a monoid homomorphism `h` over a map built with `mapInsertMerge`
+    equals aggregating directly over the raw `(k, v)` stream with zero map allocation. -/
+theorem map_homomorphic_agg_eq {K V A : Type} [DecidableEq K]
+    (merge : V → V → V) (zero : V) (combine : A → A → A) (empty : A) (h : V → A)
+    (h_assoc : ∀ x y z, combine (combine x y) z = combine x (combine y z))
+    (h_comm : ∀ x y, combine x y = combine y x)
+    (h_hom : ∀ a b, h (merge a b) = combine (h a) (h b))
+    (h_zero : h zero = empty)
+    (kvs : List (K × V)) :
+    aggMap combine h empty (buildMapMerge merge kvs) =
+      kvs.foldl (fun acc kv => combine acc (h kv.2)) (h zero) := by
+  rw [h_zero]
+  unfold buildMapMerge
+  exact aggMap_foldl_insertMerge merge combine h empty h_assoc h_comm h_hom kvs []
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.map_homomorphic_agg_eq' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.map_homomorphic_agg_eq
+
+/-! ### 2. Law M2c — Map-to-Map Pipeline Fusion (`UMP-4`) -/
+
+def p2MapInsert {K V : Type} [DecidableEq K] (m : List (K × V)) (k : K) (v : V) : List (K × V) :=
+  (k, v) :: m.filter (fun p => decide (p.1 ≠ k))
+
+def p2BuildMap {K V : Type} [DecidableEq K] (kvs : List (K × V)) : List (K × V) :=
+  kvs.foldl (fun m kv => p2MapInsert m kv.1 kv.2) []
+
+def p2MapLookup {K V : Type} [DecidableEq K] : List (K × V) → K → Option V
+  | [], _ => none
+  | (k', v') :: rest, q => if k' = q then some v' else p2MapLookup rest q
+
+def mapFilter {K V : Type} (p : K → V → Bool) (m : List (K × V)) : List (K × V) :=
+  m.filter (fun kv => p kv.1 kv.2)
+
+def mapValues {K V W : Type} (f : V → W) (m : List (K × V)) : List (K × W) :=
+  m.map (fun kv => (kv.1, f kv.2))
+
+def fusedFilterMap {K V W : Type} (p : K → V → Bool) (f : V → W)
+    (kvs : List (K × V)) : List (K × W) :=
+  kvs.filterMap (fun kv => if p kv.1 kv.2 then some (kv.1, f kv.2) else none)
+
+theorem p2_filter_neq_of_not_mem {K V : Type} [DecidableEq K]
+    (m : List (K × V)) (k : K) (h : k ∉ m.map Prod.fst) :
+    m.filter (fun p => decide (p.1 ≠ k)) = m := by
+  induction m with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.map_cons, List.mem_cons, not_or] at h
+      have hne : kv.1 ≠ k := fun heq => h.1 heq.symm
+      simp only [List.filter_cons, hne, ne_eq, not_false_eq_true, decide_true, ↓reduceIte]
+      rw [ih h.2]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.p2_filter_neq_of_not_mem' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.p2_filter_neq_of_not_mem
+
+theorem p2_buildMap_acc_nodup {K V : Type} [DecidableEq K]
+    (kvs m : List (K × V))
+    (hnodup : (kvs.map Prod.fst).Nodup)
+    (hdisj : ∀ k ∈ kvs.map Prod.fst, k ∉ m.map Prod.fst) :
+    kvs.foldl (fun acc kv => p2MapInsert acc kv.1 kv.2) m = kvs.reverse ++ m := by
+  induction kvs generalizing m with
+  | nil => rfl
+  | cons kv rest ih =>
+      simp only [List.map_cons, List.nodup_cons] at hnodup
+      have hkv_not_in_m : kv.1 ∉ m.map Prod.fst := hdisj kv.1 (by simp)
+      rw [List.foldl_cons]
+      have hstep : p2MapInsert m kv.1 kv.2 = kv :: m := by
+        unfold p2MapInsert
+        rw [p2_filter_neq_of_not_mem m kv.1 hkv_not_in_m]
+      rw [hstep]
+      have hdisj' : ∀ k ∈ rest.map Prod.fst, k ∉ (kv :: m).map Prod.fst := by
+        intro k hk
+        simp only [List.map_cons, List.mem_cons, not_or]
+        refine ⟨?_, hdisj k (by simp [hk])⟩
+        intro heq
+        exact hnodup.1 (heq ▸ hk)
+      rw [ih (kv :: m) hnodup.2 hdisj']
+      simp [List.reverse_cons, List.append_assoc]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.p2_buildMap_acc_nodup' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.p2_buildMap_acc_nodup
+
+theorem fusedFilterMap_mem_keys {K V W : Type} (p : K → V → Bool) (f : V → W)
+    (kvs : List (K × V)) (k : K) :
+    k ∈ (fusedFilterMap p f kvs).map Prod.fst → k ∈ kvs.map Prod.fst := by
+  induction kvs with
+  | nil => intro h; cases h
+  | cons kv rest ih =>
+      unfold fusedFilterMap
+      simp only [List.filterMap_cons]
+      by_cases hp : p kv.1 kv.2 = true
+      · simp only [hp, ↓reduceIte, List.map_cons, List.mem_cons]
+        intro hmem
+        cases hmem with
+        | inl heq => exact Or.inl heq
+        | inr htail => exact Or.inr (ih htail)
+      · simp only [hp, List.map_cons, List.mem_cons]
+        intro hmem
+        exact Or.inr (ih hmem)
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.fusedFilterMap_mem_keys' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.fusedFilterMap_mem_keys
+
+theorem fusedFilterMap_nodup_keys {K V W : Type} (p : K → V → Bool) (f : V → W)
+    (kvs : List (K × V)) (hnodup : (kvs.map Prod.fst).Nodup) :
+    ((fusedFilterMap p f kvs).map Prod.fst).Nodup := by
+  induction kvs with
+  | nil => exact List.nodup_nil
+  | cons kv rest ih =>
+      simp only [List.map_cons, List.nodup_cons] at hnodup
+      unfold fusedFilterMap
+      simp only [List.filterMap_cons]
+      by_cases hp : p kv.1 kv.2 = true
+      · simp only [hp, ↓reduceIte, List.map_cons, List.nodup_cons]
+        refine ⟨?_, ih hnodup.2⟩
+        intro hmem
+        exact hnodup.1 (fusedFilterMap_mem_keys p f rest kv.1 hmem)
+      · simp only [hp]
+        exact ih hnodup.2
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.fusedFilterMap_nodup_keys' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.fusedFilterMap_nodup_keys
+
+theorem mapValues_mapFilter_eq_fusedFilterMap {K V W : Type} (p : K → V → Bool) (f : V → W)
+    (xs : List (K × V)) :
+    mapValues f (mapFilter p xs) = fusedFilterMap p f xs := by
+  induction xs with
+  | nil => rfl
+  | cons kv rest ih =>
+      unfold mapValues mapFilter fusedFilterMap at *
+      simp only [List.filter_cons, List.filterMap_cons]
+      by_cases hp : p kv.1 kv.2 = true
+      · simp only [hp, ↓reduceIte, List.map_cons]
+        rw [ih]
+      · simp only [hp, Bool.false_eq_true, ↓reduceIte]
+        exact ih
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.mapValues_mapFilter_eq_fusedFilterMap' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.mapValues_mapFilter_eq_fusedFilterMap
+
+theorem fusedFilterMap_reverse {K V W : Type} (p : K → V → Bool) (f : V → W)
+    (xs : List (K × V)) :
+    fusedFilterMap p f xs.reverse = (fusedFilterMap p f xs).reverse := by
+  rw [← mapValues_mapFilter_eq_fusedFilterMap, ← mapValues_mapFilter_eq_fusedFilterMap]
+  unfold mapValues mapFilter
+  rw [List.filter_reverse, List.map_reverse]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.fusedFilterMap_reverse' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.fusedFilterMap_reverse
+
+/-- Law M2c: `mapValues f (mapFilter p (p2BuildMap kvs))` has identical lookup semantics for
+    every query key `q` to a single fused pass `p2BuildMap (fusedFilterMap p f kvs)`. -/
+theorem map_to_map_pipeline_eq {K V W : Type} [DecidableEq K]
+    (p : K → V → Bool) (f : V → W) (kvs : List (K × V))
+    (hnodup : (kvs.map Prod.fst).Nodup) (q : K) :
+    p2MapLookup (mapValues f (mapFilter p (p2BuildMap kvs))) q =
+      p2MapLookup (p2BuildMap (fusedFilterMap p f kvs)) q := by
+  have h1 : p2BuildMap kvs = kvs.reverse := by
+    unfold p2BuildMap
+    simpa using p2_buildMap_acc_nodup kvs [] hnodup (by simp)
+  have h2 : p2BuildMap (fusedFilterMap p f kvs) = (fusedFilterMap p f kvs).reverse := by
+    unfold p2BuildMap
+    simpa using p2_buildMap_acc_nodup (fusedFilterMap p f kvs) []
+      (fusedFilterMap_nodup_keys p f kvs hnodup) (by simp)
+  rw [h1, h2, mapValues_mapFilter_eq_fusedFilterMap, fusedFilterMap_reverse]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.map_to_map_pipeline_eq' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.map_to_map_pipeline_eq
+
+/-! ### 3. Law M4 — Producer–Consumer State-Machine Product Fusion (`UMP-5`) -/
+
+inductive ProdStep (Sp A : Type) where
+  | yield (a : A) (next : Sp)
+  | skip (next : Sp)
+  | done
+
+inductive ConsStep (Sc : Type) where
+  | cont (next : Sc)
+  | stop (final : Sc)
+
+def runProducer {Sp A : Type} (stepProd : Sp → ProdStep Sp A) : Nat → Sp → List A
+  | 0, _ => []
+  | fuel + 1, sp =>
+      match stepProd sp with
+      | .yield a sp' => a :: runProducer stepProd fuel sp'
+      | .skip sp' => runProducer stepProd fuel sp'
+      | .done => []
+
+def runConsumer {Sc A : Type} (stepCons : Sc → A → ConsStep Sc) : List A → Sc → Sc
+  | [], sc => sc
+  | a :: rest, sc =>
+      match stepCons sc a with
+      | .cont sc' => runConsumer stepCons rest sc'
+      | .stop sc' => sc'
+
+/-- Unfused execution: materialize the producer's output into `List A`, then consume it. -/
+def runMaterialized {Sp Sc A : Type}
+    (stepProd : Sp → ProdStep Sp A) (stepCons : Sc → A → ConsStep Sc)
+    (fuel : Nat) (sp : Sp) (sc : Sc) : Sc :=
+  runConsumer stepCons (runProducer stepProd fuel sp) sc
+
+/-- Fused product automaton running `(sp, sc)` directly with 0 B intermediate list. -/
+def runFusedProduct {Sp Sc A : Type}
+    (stepProd : Sp → ProdStep Sp A) (stepCons : Sc → A → ConsStep Sc) :
+    Nat → Sp → Sc → Sc
+  | 0, _, sc => sc
+  | fuel + 1, sp, sc =>
+      match stepProd sp with
+      | .yield a sp' =>
+          match stepCons sc a with
+          | .cont sc' => runFusedProduct stepProd stepCons fuel sp' sc'
+          | .stop sc' => sc'
+      | .skip sp' => runFusedProduct stepProd stepCons fuel sp' sc
+      | .done => sc
+
+/-- Law M4: Fused producer–consumer product automaton equals materialized execution
+    for all fuel bounds and initial states, including early exit (`.stop`). -/
+theorem state_machine_product_fusion_eq {Sp Sc A : Type}
+    (stepProd : Sp → ProdStep Sp A) (stepCons : Sc → A → ConsStep Sc)
+    (fuel : Nat) (sp : Sp) (sc : Sc) :
+    runFusedProduct stepProd stepCons fuel sp sc =
+      runMaterialized stepProd stepCons fuel sp sc := by
+  induction fuel generalizing sp sc with
+  | zero => rfl
+  | succ n ih =>
+      unfold runMaterialized
+      simp only [runFusedProduct, runProducer]
+      cases hprod : stepProd sp with
+      | done => rfl
+      | skip sp' =>
+          exact ih sp' sc
+      | yield a sp' =>
+          simp only [runConsumer]
+          cases hcons : stepCons sc a with
+          | stop sc' => rfl
+          | cont sc' =>
+              exact ih sp' sc'
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.state_machine_product_fusion_eq' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.state_machine_product_fusion_eq
+
+/-! ### 4. Inter-Procedural SROA Field-Flattening Equivalence (`UMP-3A`) -/
+
+structure Record3 (A B C : Type) where
+  f1 : A
+  f2 : B
+  f3 : C
+  deriving DecidableEq, Repr
+
+/-- Boxed call: allocate a heap `Record3`, invoke `f_boxed`, and drop the box on return. -/
+def evalBoxedCall {A B C R : Type} (f_boxed : Record3 A B C → R)
+    (a : A) (b : B) (c : C) (liveObjects : Nat) : R × Nat :=
+  let afterAlloc := liveObjects + 1
+  let box : Record3 A B C := { f1 := a, f2 := b, f3 := c }
+  let res := f_boxed box
+  let afterDrop := afterAlloc - 1
+  (res, afterDrop)
+
+/-- Inter-procedural SROA call: pass flat unboxed fields `(a, b, c)` directly in registers. -/
+def evalSroaCall {A B C R : Type} (f_sroa : A → B → C → R)
+    (a : A) (b : B) (c : C) (liveObjects : Nat) : R × Nat :=
+  (f_sroa a b c, liveObjects)
+
+/-- Inter-procedural SROA field-flattening produces bit-for-bit identical output and preserves
+    `liveObjects` compared to heap-boxing, calling `f_boxed`, and dropping the box. -/
+theorem interproc_sroa_field_flatten_eq {A B C R : Type}
+    (f_boxed : Record3 A B C → R) (f_sroa : A → B → C → R)
+    (h_iso : ∀ r : Record3 A B C, f_sroa r.f1 r.f2 r.f3 = f_boxed r)
+    (a : A) (b : B) (c : C) (liveObjects : Nat) :
+    evalSroaCall f_sroa a b c liveObjects = evalBoxedCall f_boxed a b c liveObjects := by
+  have hval : f_sroa a b c = f_boxed { f1 := a, f2 := b, f3 := c } :=
+    h_iso { f1 := a, f2 := b, f3 := c }
+  simp only [evalSroaCall, evalBoxedCall, hval, Nat.add_sub_cancel]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.interproc_sroa_field_flatten_eq' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.interproc_sroa_field_flatten_eq
+
+/-! ### 5. Poisoned-Heap Uniqueness Oracle Soundness (`UMP-1B`) -/
+
+/-- Outcome of `RtHeap::drop_unique_inner` in `crates/zed-rt/src/heap_unique_drop.rs`. -/
+inductive OracleDropResult where
+  | freed
+  | rejected
+  deriving DecidableEq, Repr
+
+/-- Runtime poisoned-heap uniqueness oracle matching `crates/zed-rt/src/heap_unique_drop.rs`. -/
+def dropUniqueOracle (poison : Bool) (rc : Nat) (trips : Nat) : OracleDropResult × Nat :=
+  if poison then
+    if rc == 1 then (.freed, trips)
+    else (.rejected, trips + 1)
+  else
+    (.freed, trips)
+
+/-- When `rc = 1`, the poisoned-heap oracle accepts the unique drop and does not trip. -/
+theorem poison_oracle_accepts_unique (rc trips : Nat) (h : rc = 1) :
+    dropUniqueOracle true rc trips = (.freed, trips) := by
+  subst h
+  rfl
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.poison_oracle_accepts_unique' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.poison_oracle_accepts_unique
+
+/-- When `rc ≠ 1` (aliased `rc ≥ 2`, dead `0`, or immortal), the poisoned-heap oracle
+    fails closed without freeing and increments `trips` by 1. -/
+theorem poison_oracle_rejects_aliased (rc trips : Nat) (h : rc ≠ 1) :
+    dropUniqueOracle true rc trips = (.rejected, trips + 1) := by
+  unfold dropUniqueOracle
+  have hbeq : (rc == 1) = false := by
+    simp [h]
+  simp [hbeq]
+
+/--
+info: 'ZedVerify.UnifiedMemoryPlanPart2.poison_oracle_rejects_aliased' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnifiedMemoryPlanPart2.poison_oracle_rejects_aliased
+
+end ZedVerify.UnifiedMemoryPlanPart2
