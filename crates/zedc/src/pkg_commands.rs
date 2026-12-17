@@ -13,7 +13,7 @@ use zed_driver::{
     format_word_surface, inspect_nan_origin_unit, kernel_to_word, parse_cpu_tiers_flag,
     parse_max_safety, pin_workspace, render_target_blocker, render_unit_opt_remarks,
     render_workspace_diagnostics_with_remarks, validate_target_request,
-    verify_cli_differential_with_mode, verify_differential_with_mode,
+    verify_unit_cli_differential, verify_unit_differential,
 };
 use zed_rt::RtContext;
 use zed_zir::CpuTierSpec;
@@ -157,22 +157,24 @@ pub(crate) fn cmd_check_pkg(opts: &CheckOpts<'_>) -> Result<String> {
 /// Runs `zedc run <file> ...` including `--interp`, `--diff-interp`, and `--debug-nan-origin`.
 pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<String> {
     let remark_filter = RemarkFilter::parse(args.remarks.unwrap_or("none"))?;
-    let (mut ws, source) = run_workspace(args, verify_pins)?;
+    let mut ws = run_workspace(args, verify_pins)?;
     if args.deny_warnings && ws.diagnostics.warning_count() > 0 {
         bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
     }
-    if args.interp {
+    if args.interp || args.diff_interp {
         if ws.has_errors() {
             bail!("{}", ws.render_diagnostics(DiagFormat::Plain));
         }
+        let policy = resolve_run_policy(&ws, args.stack_limit, &args.port);
         let unit = ws.compiled.as_mut().context("missing compiled entry")?;
-        return run_interp_mode(args, unit);
+        return if args.interp {
+            run_interp_mode(args, unit)
+        } else {
+            run_diff_interp_mode(args, unit, &policy)
+        };
     }
     let policy = resolve_run_policy(&ws, args.stack_limit, &args.port);
     let unit = ws.require_compiled()?;
-    if args.diff_interp {
-        return run_diff_interp_mode(args, unit, &source, &policy);
-    }
     if remark_filter.is_enabled() {
         let remarks = render_unit_opt_remarks(
             unit,
@@ -188,21 +190,15 @@ pub(crate) fn cmd_run_pkg(args: &RunArgs<'_>, verify_pins: bool) -> Result<Strin
     })
 }
 
-fn run_workspace(
-    args: &RunArgs<'_>,
-    verify_pins: bool,
-) -> Result<(zed_driver::CompiledWorkspace, String)> {
+fn run_workspace(args: &RunArgs<'_>, verify_pins: bool) -> Result<zed_driver::CompiledWorkspace> {
     let cfg = PackageConfig {
         verify_pins,
         syntax_mode: args.syntax_mode,
         middle_end: args.middle_end,
         ..PackageConfig::default()
     };
-    let (_label, mut source) = read_source(args.file)?;
+    let (_label, source) = read_source(args.file)?;
     let has_shebang = source.starts_with("#!");
-    if has_shebang {
-        source.replace_range(..2, "//");
-    }
     let ws = compile_workspace_file(args.file, cfg)?;
     if has_shebang
         && verify_pins
@@ -214,7 +210,7 @@ fn run_workspace(
     {
         anyhow::bail!("pin verification requires a package entry");
     }
-    Ok((ws, source))
+    Ok(ws)
 }
 
 fn run_interp_mode(args: &RunArgs<'_>, unit: &mut zed_driver::CompiledUnit) -> Result<String> {
@@ -239,8 +235,7 @@ fn run_interp_mode(args: &RunArgs<'_>, unit: &mut zed_driver::CompiledUnit) -> R
 
 fn run_diff_interp_mode(
     args: &RunArgs<'_>,
-    unit: &zed_driver::CompiledUnit,
-    source: &str,
+    unit: &mut zed_driver::CompiledUnit,
     policy: &RuntimePolicy,
 ) -> Result<String> {
     let ocfg = OracleConfig {
@@ -253,6 +248,7 @@ fn run_diff_interp_mode(
         strip_aot: true,
         port_caps: policy.port_caps.clone(),
         main_limits: policy.main_limits,
+        middle_end: args.middle_end,
         ..OracleConfig::default()
     };
     if entry_arity(unit, true) == Some(1) {
@@ -262,19 +258,13 @@ fn run_diff_interp_mode(
         for a in args.cli_args {
             refs.push(a.as_str());
         }
-        let rep = verify_cli_differential_with_mode(
-            "zedc_diff_interp_cli",
-            source,
-            &refs,
-            &ocfg,
-            args.syntax_mode,
-        )?;
+        let rep = verify_unit_cli_differential("zedc_diff_interp_cli", unit, &refs, &ocfg)?;
         return Ok(format!(
             "diff-interp OK (4-way parity verified: exit={}, aot_bytes={})",
             rep.exit_code, rep.aot_size_bytes
         ));
     }
-    let rep = verify_differential_with_mode("zedc_diff_interp", source, &ocfg, args.syntax_mode)?;
+    let rep = verify_unit_differential("zedc_diff_interp", unit, &ocfg)?;
     if args.debug_nan_origin {
         report_nan_origin(args.file, unit, &rep.kernel_canonical);
     }

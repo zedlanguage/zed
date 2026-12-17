@@ -153,6 +153,16 @@ pub fn verify_differential(
     verify_unit(tag, source, config, true, SyntaxMode::DotAssign)
 }
 
+/// Runs the full 4-way differential oracle over a pre-compiled [`CompiledUnit`]:
+/// `zed-kernel == JIT (Pre-PE) == JIT (Post-PE) == standalone AOT ELF`.
+pub fn verify_unit_differential(
+    tag: &str,
+    unit: &mut CompiledUnit,
+    config: &OracleConfig,
+) -> Result<OracleReport, DriverError> {
+    verify_compiled_unit(tag, unit, config, true)
+}
+
 /// Runs the 3-way native parity oracle (`JIT Pre-PE == JIT Post-PE == AOT ELF`)
 /// across both `enable_proof_opts = false` and `enable_proof_opts = true`.
 pub fn verify_native_parity(
@@ -182,6 +192,15 @@ pub(crate) fn verify_unit(
 ) -> Result<OracleReport, DriverError> {
     let cfg = CompileConfig::at(config.middle_end);
     let mut unit = compile_source_with_mode(&format!("{tag}.zed"), source, cfg, mode)?;
+    verify_compiled_unit(tag, &mut unit, config, check_kernel)
+}
+
+fn verify_compiled_unit(
+    tag: &str,
+    unit: &mut CompiledUnit,
+    config: &OracleConfig,
+    check_kernel: bool,
+) -> Result<OracleReport, DriverError> {
     if unit.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: unit.diagnostics.error_count(),
@@ -191,14 +210,10 @@ pub(crate) fn verify_unit(
     let max_check = unit.metrics().max_check_executions;
     let kernel_val = check_kernel
         .then(|| {
-            fuel_bridge::eval_kernel_main_with_policy(
-                &mut unit,
-                &config.port_caps,
-                config.main_limits,
-            )
+            fuel_bridge::eval_kernel_main_with_policy(unit, &config.port_caps, config.main_limits)
         })
         .transpose()?;
-    let native = run_native_tiers(tag, &unit, config, check_kernel)?;
+    let native = run_native_tiers(tag, unit, config, check_kernel)?;
     verify_oracle_invariants(
         max_check,
         kernel_val.as_ref(),
@@ -212,13 +227,13 @@ pub(crate) fn verify_unit(
             enable_proof_opts: !config.enable_proof_opts,
             ..config.clone()
         };
-        let alt = run_native_tiers(&format!("{tag}_alt_po"), &unit, &alt_cfg, false)?;
+        let alt = run_native_tiers(&format!("{tag}_alt_po"), unit, &alt_cfg, false)?;
         verify_oracle_invariants(max_check, None, None, &alt.pre_pe, &alt.post_pe, &alt.aot)?;
         assert_parity("proof-opts off vs on", &native.post_pe, &alt.post_pe)?;
     }
     let kernel_canonical = match &kernel_val {
         Some(k) => {
-            let main_ret = extract_main_return_type(&unit);
+            let main_ret = extract_main_return_type(unit);
             let (raw_k, exact) = format_kernel_canonical_typed(
                 k,
                 main_ret,

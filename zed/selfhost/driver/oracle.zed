@@ -70,7 +70,8 @@ main_limits_effective(limits: MainLimits, fallback_stack: int) -> MainLimits {
   limits with { max_stack_depth = depth }
 }
 
-/// Configuration for 4-way differential verification (`zed_driver::OracleConfig`).
+/// Configuration for 4-way differential verification (`verify_differential`, `verify_unit_differential`,
+/// `zed_driver::OracleConfig`).
 ///
 /// ## Fields
 /// - [stack_limit]: Maximum runtime recursion depth passed to JIT and AOT runs.
@@ -316,4 +317,37 @@ check_standalone_aot_size(strip_aot: bool, aot_size_bytes: int) -> #ok | #err(Dr
       ),
     )
   } else { #ok }
+}
+
+/// Validates pre-compiled unit error count and 4-way parity invariants (`verify_unit_differential`).
+///
+/// Mirrors the pre-compiled unit gate in `oracle::verify_compiled_unit`.
+///
+/// ## Params
+/// - [error_count]: Diagnostic error count on the pre-compiled unit (`0` required).
+/// - [rendered_diags]: Rendered diagnostic text used when `error_count > 0`.
+/// - [max_check]: Maximum per-node checker execution count (`<= 1`).
+/// - [va]: Owning `ValArena`.
+/// - [kernel_val]: Optional kernel `ValId`.
+/// - [jit_val]: Optional decoded JIT `ValId`.
+/// - [pre_pe]: Pre-PE canonical string.
+/// - [post_pe]: Post-PE canonical string.
+/// - [aot]: AOT canonical string.
+///
+/// ## Returns
+/// `#ok` or `#err(DriverError)`.
+verify_unit_differential_invariants(
+  error_count: int,
+  rendered_diags: Utf8String,
+  max_check: int,
+  va: ValArena,
+  kernel_val: ValId | #none,
+  jit_val: ValId | #none,
+  pre_pe: Utf8String,
+  post_pe: Utf8String,
+  aot: Utf8String,
+) -> #ok | #err(DriverError) {
+  if error_count > 0 { #err(#errCompileFailed(error_count, rendered_diags)) } else {
+    verify_oracle_invariants(max_check, va, kernel_val, jit_val, pre_pe, post_pe, aot)
+  }
 }

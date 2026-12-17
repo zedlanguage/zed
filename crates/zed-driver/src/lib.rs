@@ -223,11 +223,11 @@ pub use middle_end::{
 pub use oracle::{
     MAX_STANDALONE_AOT_BYTES, OracleConfig, OracleReport, PortReplayReport, R3OptOracleConfig,
     R3OptOracleReport, inspect_compiled_function, run_r3_opt_differential_oracle,
-    verify_differential, verify_native_parity, verify_port_replay_parity,
+    verify_differential, verify_native_parity, verify_port_replay_parity, verify_unit_differential,
 };
 pub use oracle_cli::{
     CliOracleReport, CliRunOutput, alloc_jit_main_args, build_kernel_main_args, entry_arity,
-    run_jit_with_cli_args, verify_cli_differential_with_mode,
+    run_jit_with_cli_args, verify_cli_differential_with_mode, verify_unit_cli_differential,
 };
 pub use oracle_port::verify_port_replay_with_host;
 pub use pin_ops::{

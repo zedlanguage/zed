@@ -259,3 +259,34 @@ assert_cli_four_way_parity(
     },
   }
 }
+
+/// Validates pre-compiled unit error count and 4-way CLI/stdio parity (`verify_unit_cli_differential`).
+///
+/// Mirrors the pre-compiled unit gate in `oracle_cli::verify_unit_cli_differential`.
+///
+/// ## Params
+/// - [error_count]: Diagnostic error count on the pre-compiled unit (`0` required).
+/// - [rendered_diags]: Rendered diagnostic text used when `error_count > 0`.
+/// - [rep]: Candidate [CliOracleReport] with raw 4-tier outputs.
+/// - [k_code]: Kernel exit code.
+/// - [pre_code]: Pre-PE JIT exit code.
+/// - [post_code]: Post-PE JIT exit code.
+/// - [aot_code]: AOT ELF exit code.
+/// - [strip_aot]: Whether AOT binary was stripped.
+///
+/// ## Returns
+/// `#ok(CliOracleReport)` or `#err(DriverError)`.
+verify_unit_cli_differential_parity(
+  error_count: int,
+  rendered_diags: Utf8String,
+  rep: CliOracleReport,
+  k_code: int,
+  pre_code: int,
+  post_code: int,
+  aot_code: int,
+  strip_aot: bool,
+) -> #ok(CliOracleReport) | #err(DriverError) {
+  if error_count > 0 { #err(#errCompileFailed(error_count, rendered_diags)) } else {
+    assert_cli_four_way_parity(rep, k_code, pre_code, post_code, aot_code, strip_aot)
+  }
+}

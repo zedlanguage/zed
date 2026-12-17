@@ -444,3 +444,55 @@ detect_nan_origin_msg(file: Utf8String, value: Utf8String) -> Utf8String {
     "nan-origin[debug]: detected NaN in `" ++ file ++ "` (value=" ++ value ++ ")"
   } else { "nan-origin[debug]: clean finite result in `" ++ file ++ "` (0 NaN stages)" }
 }
+
+/// Planned differential oracle invocation over a pre-compiled workspace unit (`run_diff_interp_mode`).
+///
+/// ## Fields
+/// - [cli_mode]: `true` when entry arity is `1` (`verify_unit_cli_differential`), else `false`.
+/// - [stack_limit]: Effective recursion depth limit.
+/// - [opt_level]: Effective backend optimization level.
+/// - [enable_proof_opts]: Whether proof-driven lowering optimizations are enabled.
+/// - [middle_end]: Propagated middle-end optimization level.
+/// - [port_caps]: Effective runtime port capabilities.
+/// - [main_limits]: Effective resource limits.
+struct DiffInterpPlan {
+  cli_mode: bool,
+  stack_limit: int,
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  middle_end: MiddleEndLevel,
+  port_caps: PortCaps,
+  main_limits: MainLimits,
+}
+
+/// Builds a [DiffInterpPlan] for `zedc run --diff-interp` over a pre-compiled unit (`run_diff_interp_mode`).
+///
+/// ## Params
+/// - [opt_level]: Backend optimization level.
+/// - [enable_proof_opts]: Whether proof-driven optimizations are enabled.
+/// - [middle_end]: Middle-end optimization level propagated to `OracleConfig`.
+/// - [stack_limit]: Fallback CLI `--stack-limit`.
+/// - [policy]: Resolved [RuntimePolicy].
+/// - [entry_arity]: Compiled entry parameter count (`1` selects CLI mode).
+///
+/// ## Returns
+/// Populated [DiffInterpPlan].
+make_diff_interp_plan(
+  opt_level: OptLevel,
+  enable_proof_opts: bool,
+  middle_end: MiddleEndLevel,
+  stack_limit: int,
+  policy: RuntimePolicy,
+  entry_arity: int,
+) -> DiffInterpPlan {
+  eff_stack = match policy.main_limits.max_stack_depth { #none -> stack_limit, d -> d };
+  DiffInterpPlan(
+    cli_mode: entry_arity == 1,
+    stack_limit: eff_stack,
+    opt_level:,
+    enable_proof_opts:,
+    middle_end:,
+    port_caps: policy.port_caps,
+    main_limits: policy.main_limits,
+  )
+}

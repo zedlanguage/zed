@@ -358,5 +358,105 @@ fn build_pkg_covers_strict_warnings_backend_validation_and_custom_prelude() -> R
         false,
     )?;
     assert!(prel_res.contains("built "));
+    assert!(
+        cmd_run_pkg(
+            &RunArgs {
+                interp: true,
+                debug_nan_origin: true,
+                ..base_run_args(&ok_f, &[])
+            },
+            false,
+        )?
+        .contains("42")
+    );
+    let div0_f = dir.path().join("div0_cov.zed");
+    fs::write(&div0_f, "main() -> int = 1 / 0;\n")?;
+    assert!(
+        cmd_run_pkg(
+            &RunArgs {
+                interp: true,
+                ..base_run_args(&div0_f, &[])
+            },
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        cmd_check_pkg(&CheckOpts {
+            fix_plan: true,
+            max_safety: Some("bogus"),
+            ..base_check_opts(&ok_f)
+        })
+        .is_err()
+    );
+    let bad_out = PathBuf::from("/nonexistent_zedc_dir_cov/out_bin");
+    assert!(
+        cmd_build_pkg(
+            &BuildArgs {
+                cpu_tiers: Some("baseline"),
+                ..base_build_args(&ok_f, &bad_out)
+            },
+            false,
+            None,
+            None,
+            false,
+        )
+        .is_err()
+    );
+    assert!(
+        cmd_run_pkg(
+            &RunArgs {
+                deny_warnings: true,
+                ..base_run_args(&warn_f, &[])
+            },
+            false,
+        )
+        .is_err()
+    );
+    let err_f = dir.path().join("err_cov.zed");
+    fs::write(&err_f, "main() -> int = true;\n")?;
+    let err_unit = zed_driver::compile_source(
+        "err_cov.zed",
+        "main() -> int = true;\n",
+        zed_driver::CompileConfig::default(),
+    )?;
+    super::report_nan_origin(&err_f, &err_unit, "NaN");
+    super::report_nan_origin(&err_f, &err_unit, "42");
+    assert!(
+        cmd_build_pkg(
+            &base_build_args(&ok_f, Path::new("")),
+            false,
+            None,
+            None,
+            false
+        )
+        .is_err()
+    );
+    assert!(cmd_build_pkg(&base_build_args(&err_f, &out_bin), false, None, None, true).is_err());
+    assert!(cmd_build_pkg(&base_build_args(&ok_f, &bad_out), false, None, None, false).is_err());
+    let clib_f = dir.path().join("clib_cov.zed");
+    fs::write(&clib_f, "@export(\"c\") add_c(x: i64) -> i64 = x;\n")?;
+    let clib_out = dir.path().join("clib_cov");
+    let _ = cmd_build_pkg(
+        &BuildArgs {
+            c_library: true,
+            remarks: Some("all"),
+            ..base_build_args(&clib_f, &clib_out)
+        },
+        false,
+        None,
+        None,
+        false,
+    )?;
+    let _ = cmd_build_pkg(
+        &BuildArgs {
+            c_library: true,
+            ..base_build_args(&clib_f, &clib_out)
+        },
+        false,
+        None,
+        None,
+        true,
+    )?;
     Ok(())
 }

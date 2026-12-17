@@ -330,9 +330,21 @@ pub fn verify_cli_differential_with_mode(
     let mut unit = compile_source_with_mode(
         &format!("{tag}.zed"),
         source,
-        CompileConfig::default(),
+        CompileConfig::at(config.middle_end),
         mode,
     )?;
+    verify_unit_cli_differential(tag, &mut unit, cli_args, config)
+}
+
+/// Runs the 4-way CLI/stdio differential oracle (`zed-kernel == Pre-PE JIT ==
+/// Post-PE JIT == standalone stripped `< 1 MB` AOT ELF`) over a pre-compiled
+/// [`CompiledUnit`] for `main(m: MainArgs)`.
+pub fn verify_unit_cli_differential(
+    tag: &str,
+    unit: &mut CompiledUnit,
+    cli_args: &[&str],
+    config: &OracleConfig,
+) -> Result<CliOracleReport, DriverError> {
     if unit.has_errors() {
         return Err(DriverError::CompileFailed {
             error_count: unit.diagnostics.error_count(),
@@ -340,9 +352,9 @@ pub fn verify_cli_differential_with_mode(
         });
     }
     let max_check = unit.metrics().max_check_executions;
-    let (k_out, k_err, k_code) = eval_kernel_cli(&mut unit, cli_args, config)?;
-    let (pre_out, pre_err, pre_code) = run_jit_captured(&unit, cli_args, config, false)?;
-    let (post_out, post_err, post_code) = run_jit_captured(&unit, cli_args, config, true)?;
+    let (k_out, k_err, k_code) = eval_kernel_cli(unit, cli_args, config)?;
+    let (pre_out, pre_err, pre_code) = run_jit_captured(unit, cli_args, config, false)?;
+    let (post_out, post_err, post_code) = run_jit_captured(unit, cli_args, config, true)?;
 
     let tmp = TempDirGuard::new(tag)?;
     let exe_path = tmp.dir.join(format!("{}_cli_aot", tmp.safe_tag));
@@ -357,8 +369,8 @@ pub fn verify_cli_differential_with_mode(
     bcfg.main_limits = config.main_limits;
     bcfg.output_mode = AotOutputMode::PrintResult;
     bcfg.target = config.target;
-    let (res_mod, res_rc) = select_unit_zir(&unit, true)?;
-    let obj = emit_aot_for_unit(&unit, res_mod, res_rc, &bcfg)?;
+    let (res_mod, res_rc) = select_unit_zir(unit, true)?;
+    let obj = emit_aot_for_unit(unit, res_mod, res_rc, &bcfg)?;
     let linked = link_aot_object(&obj, &bcfg)?;
     check_aot_budget(
         config.strip_aot,
