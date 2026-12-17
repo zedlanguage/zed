@@ -174,7 +174,7 @@ impl EvalSession<'_, '_> {
         let prim = Prim::SeqSlice;
         let [seq, a1, a2] = take_n::<3>(args, prim)?;
         if seq.is_atom() || a1.is_atom() || a2.is_atom() {
-            let seq_ok = is_ordered_coll(&self.families, &seq);
+            let seq_ok = is_sliceable(&self.families, &seq);
             let a1_ok = matches!(a1, Value::Int(_) | Value::Range(_));
             let a2_ok = matches!(a2, Value::Int(_) | Value::Unit);
             return propagate_args(
@@ -454,7 +454,12 @@ impl EvalSession<'_, '_> {
             return self.slice_pvec_by_key(root, &bounds, key_fn.as_ref());
         }
         let is_map_like = matches!(coll, Value::Family(_))
-            || matches!(coll, Value::Lazy(fid) if self.families.pvec_root(fid).is_none() && self.families.pbytes_root(fid).is_none());
+            || matches!(
+                coll,
+                Value::Lazy(fid)
+                    if self.families.pvec_root(fid).is_none()
+                        && self.families.pbytes_root(fid).is_none()
+            );
         if is_map_like && (key_fn.is_none() || (kf_id_proj && !kf_may_fail)) {
             let map = self.materialize_coll_entries(prim, "sliceByKey", coll)?;
             let out: BTreeMap<Value, Value> = map
