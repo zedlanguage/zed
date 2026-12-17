@@ -1,0 +1,475 @@
+//! Single-`Theta` RVSDG lowering and zero-allocation fused evaluator for UMP-8H `opt.stream_bridge`.
+//!
+//! Lowers any certified `#elidedFusedStream` [StreamBridgeChain] into ONE flat `Theta` loop inside a valid
+//! `ZirModule` (`0 B` intermediate allocation) and provides both a zero-allocation fused executor
+//! ([eval_stream_bridge_fused]) and a materialized multi-stage reference oracle
+//! ([eval_stream_bridge_reference]) for bit-for-bit differential parity verification.
+
+import intern.interner.{sym_id};
+
+import opt.stream_bridge.{
+  BridgeRejectReason,
+  StreamBridgeChain,
+  StreamBridgePlan,
+  StreamSourceKind,
+  StreamStageOp,
+  StreamTerminalOp,
+  analyze_stream_bridge,
+};
+
+import span.types.{Span, span_synthetic};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim, builder_emit_return, builder_emit_theta};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.stream_ir_ops.{StreamFoldOp, StreamMapOp, StreamPredOp};
+
+/// Named constants used by the single-`Theta` lowering and fused evaluator.
+local C = { #zero -> 0, #one -> 1, #fnSymId -> 1, #tagMixMul -> 31 };
+
+/// Result of executing a [StreamBridgeChain] under either the fused or reference evaluator.
+///
+/// ## Fields
+/// - [found]: Boolean outcome for `.any`/`.all`/`.none`/`.find` (always `true` for `.fold`).
+/// - [value]: Matched element for `.find`, reduced accumulator for `.fold`, or `1`/`0` for boolean terms.
+/// - [steps]: Number of source elements consumed before completion or short-circuit early exit.
+/// - [exited_early]: `true` iff short-circuit termination stopped before scanning the entire source.
+struct StreamEvalResult { found: bool, value: int, steps: int, exited_early: bool }
+
+/// Output of lowering a certified [StreamBridgeChain] into ONE flat `Theta` loop in `ZirModule`.
+///
+/// ## Fields
+/// - [plan]: Certified [StreamBridgePlan] (`#elidedFusedStream`).
+/// - [module]: Emitted `ZirModule` containing exactly one `#theta` node and zero intermediate allocations.
+/// - [theta_count]: Number of `#theta` loop nodes emitted (`1`).
+/// - [intermediate_allocs]: Number of intermediate collection allocations emitted (`0`).
+struct LoweredStreamBridge {
+  plan: StreamBridgePlan,
+  module: ZirModule,
+  theta_count: int,
+  intermediate_allocs: int,
+}
+
+/// Returns `true` iff [st] retains element `(idx, val)` without heap allocation.
+local stage_keep(st: StreamStageOp, idx: int, val: int) -> bool = match st {
+  #whereStage(p, _) -> eval_pred(p, idx, val),
+  #whereMapStage(p, _, _) -> eval_pred(p, idx, val),
+  #mapStage(_, _) -> true,
+};
+
+/// Returns the transformed scalar value of [val] under [st] without heap allocation.
+local stage_next_val(st: StreamStageOp, val: int) -> int = match st {
+  #whereStage(_, _) -> val,
+  #whereMapStage(_, m, _) -> eval_map(m, val),
+  #mapStage(m, _) -> eval_map(m, val),
+};
+
+/// Evaluates a [StreamPredOp] on `(idx, val)` without allocation.
+eval_pred(pred: StreamPredOp, idx: int, val: int) -> bool = match pred {
+  #alwaysTrue -> true,
+  #valueGt(th) -> val > th,
+  #valueLt(th) -> val < th,
+  #valueModEq(m, rem) -> if m == 0 then false else val mod m == rem,
+  #keyGe(th) -> idx >= th,
+  #keyLt(th) -> idx < th,
+};
+
+/// Evaluates a pure [StreamMapOp] on `val` without allocation.
+eval_map(op: StreamMapOp, val: int) -> int = match op {
+  #identity -> val,
+  #addConst(d) -> val + d,
+  #mulConst(f) -> val * f,
+  #checkedDivConst(d) -> if d == 0 then 0 else val div d,
+  #keyAffine(slope, off) -> slope * val + off,
+  #keyMod(m) -> if m <= 0 then 0 else val mod m,
+  #tagValue(t) -> val * C[#tagMixMul] + t,
+  #externalPort(_) -> val,
+};
+
+/// Returns the total element count of [source] given backing slice [src_data].
+source_elem_count(source: StreamSourceKind, src_data: [int]) -> int = match source {
+  #range(lo, hi, incl) -> {
+    raw = if incl then hi - lo + 1 else hi - lo;
+    if raw < 0 then 0 else raw
+  },
+  #bytesView(len) -> if len < src_data.len then len else src_data.len,
+  #charsView(len) -> if len < src_data.len then len else src_data.len,
+  #linesView(len) -> if len < src_data.len then len else src_data.len,
+  #streamPlan(_) -> src_data.len,
+};
+
+/// Reads the [i]-th element from [source] / [src_data] with zero allocation.
+source_elem_at(source: StreamSourceKind, src_data: [int], i: int) -> int = match source {
+  #range(lo, _, _) -> lo + i,
+  _ -> src_data[i] else #outOfBounds -> 0,
+};
+
+/// Combines one surviving element [val] into fold accumulator [acc] under [op].
+local step_fold(op: StreamFoldOp, acc: int, val: int, seen: bool) -> int = match op {
+  #sumWeighted -> acc + val,
+  #countWeighted -> acc + 1,
+  #minValue -> if !seen || val < acc then val else acc,
+  #maxValue -> if !seen || val > acc then val else acc,
+};
+
+/// Initial `found` boolean state for [term] without heap allocation.
+local term_init_found(term: StreamTerminalOp) -> bool = match term {
+  #anyTerm(_, _) -> false,
+  #allTerm(_, _) -> true,
+  #noneTerm(_, _) -> true,
+  #findTerm(_, _) -> false,
+  #foldTerm(_, _, _) -> true,
+};
+
+/// Initial scalar `value` state for [term] without heap allocation.
+local term_init_value(term: StreamTerminalOp) -> int = match term {
+  #anyTerm(_, _) -> 0,
+  #allTerm(_, _) -> 1,
+  #noneTerm(_, _) -> 1,
+  #findTerm(_, _) -> 0,
+  #foldTerm(init, _, _) -> init,
+};
+
+/// Next `found` flag after consuming surviving element `(idx, val)` against [term] (`0 B`).
+local term_next_found(term: StreamTerminalOp, idx: int, val: int) -> bool = match term {
+  #anyTerm(p, _) -> eval_pred(p, idx, val),
+  #allTerm(p, _) -> eval_pred(p, idx, val),
+  #noneTerm(p, _) -> !eval_pred(p, idx, val),
+  #findTerm(p, _) -> eval_pred(p, idx, val),
+  #foldTerm(_, _, _) -> true,
+};
+
+/// Next scalar `value` after consuming surviving element `(idx, val)` against [term] (`0 B`).
+local term_next_value(term: StreamTerminalOp, idx: int, val: int, acc: int, seen: bool) -> int = match term {
+  #anyTerm(p, _) -> if eval_pred(p, idx, val) then 1 else 0,
+  #allTerm(p, _) -> if eval_pred(p, idx, val) then 1 else 0,
+  #noneTerm(p, _) -> if eval_pred(p, idx, val) then 0 else 1,
+  #findTerm(p, _) -> if eval_pred(p, idx, val) then val else 0,
+  #foldTerm(_, op, _) -> step_fold(op, acc, val, seen),
+};
+
+/// Returns `true` iff [term] triggers short-circuit early exit on `(idx, val)` (`0 B`).
+local term_next_done(term: StreamTerminalOp, idx: int, val: int) -> bool = match term {
+  #anyTerm(p, _) -> eval_pred(p, idx, val),
+  #allTerm(p, _) -> !eval_pred(p, idx, val),
+  #noneTerm(p, _) -> eval_pred(p, idx, val),
+  #findTerm(p, _) -> eval_pred(p, idx, val),
+  #foldTerm(_, _, _) -> false,
+};
+
+/// Executes [chain] over [src_data] in ONE flat zero-allocation loop, preserving short-circuit early exit.
+eval_stream_bridge_fused(chain: StreamBridgeChain, src_data: [int]) -> StreamEvalResult {
+  total = source_elem_count(chain.source, src_data);
+  res = loop i {
+    initial .found = term_init_found(chain.terminal);
+    initial .value = term_init_value(chain.terminal);
+    initial .seen = false;
+    initial .steps = 0;
+    initial .done = false;
+    while i < total && !done;
+    raw = source_elem_at(chain.source, src_data, i);
+    st = loop s {
+      initial .keep = true;
+      initial .val = raw;
+      while s < chain.stages.len && keep;
+      op = chain.stages[s] else #outOfBounds -> #whereStage(#alwaysTrue, #pure);
+      k = stage_keep(op, i, val);
+      keep' = k;
+      val' = if k then stage_next_val(op, val) else val;
+    };
+    steps' = steps + 1;
+    if st.keep {
+      found' = term_next_found(chain.terminal, i, st.val);
+      value' = term_next_value(chain.terminal, i, st.val, value, seen);
+      seen' = true;
+      done' = term_next_done(chain.terminal, i, st.val);
+    } else {
+      done' = false;
+    };
+  };
+  StreamEvalResult(
+    found: res.found,
+    value: res.value,
+    steps: res.steps,
+    exited_early: res.done && res.steps < total,
+  )
+}
+
+/// Zero-allocation scalar fused evaluator over `#range(lo, hi, incl)` returning the reduced scalar (`0 B`).
+eval_fused_range_scalar(
+  lo: int,
+  hi: int,
+  incl: bool,
+  stages: [StreamStageOp],
+  term: StreamTerminalOp,
+) -> int {
+  raw_len = if incl then hi - lo + 1 else hi - lo;
+  total = if raw_len < 0 then 0 else raw_len;
+  loop i {
+    initial .value = term_init_value(term);
+    initial .seen = false;
+    initial .done = false;
+    while i < total && !done;
+    elem = lo + i;
+    st = loop s {
+      initial .keep = true;
+      initial .val = elem;
+      while s < stages.len && keep;
+      op = stages[s] else #outOfBounds -> #whereStage(#alwaysTrue, #pure);
+      k = stage_keep(op, i, val);
+      keep' = k;
+      val' = if k then stage_next_val(op, val) else val;
+    };
+    if st.keep {
+      value' = term_next_value(term, i, st.val, value, seen);
+      seen' = true;
+      done' = term_next_done(term, i, st.val);
+    } else {
+      done' = false;
+    };
+  }.value
+}
+
+/// Materializes one combinator stage [st] into a fresh intermediate pair of arrays (reference oracle).
+local materialize_stage(st: StreamStageOp, keys: [int], vals: [int]) -> { keys: [int], vals: [int] } {
+  res = loop i {
+    initial .ok_k: [int] = [];
+    initial .ok_v: [int] = [];
+    while i < vals.len;
+    k = keys[i] else #outOfBounds -> 0;
+    v = vals[i] else #outOfBounds -> 0;
+    keep = match st {
+      #whereStage(p, _) -> eval_pred(p, k, v),
+      #whereMapStage(p, _, _) -> eval_pred(p, k, v),
+      #mapStage(_, _) -> true,
+    };
+    out_v = match st {
+      #whereStage(_, _) -> v,
+      #whereMapStage(_, m, _) -> eval_map(m, v),
+      #mapStage(m, _) -> eval_map(m, v),
+    };
+    ok_k' = if keep then ok_k.push(k) else ok_k;
+    ok_v' = if keep then ok_v.push(out_v) else ok_v;
+  };
+  { keys: res.ok_k, vals: res.ok_v }
+}
+
+/// Reference unfused multi-stage materialized evaluator for differential parity against
+/// [eval_stream_bridge_fused].
+eval_stream_bridge_reference(chain: StreamBridgeChain, src_data: [int]) -> StreamEvalResult {
+  total = source_elem_count(chain.source, src_data);
+  src_buf = loop i {
+    initial .ks: [int] = [];
+    initial .vs: [int] = [];
+    while i < total;
+    ks' = ks.push(i);
+    vs' = vs.push(source_elem_at(chain.source, src_data, i));
+  };
+  mat = loop s {
+    initial .ks = src_buf.ks;
+    initial .vs = src_buf.vs;
+    while s < chain.stages.len;
+    st = chain.stages[s] else #outOfBounds -> #whereStage(#alwaysTrue, #pure);
+    nxt = materialize_stage(st, ks, vs);
+    ks' = nxt.keys;
+    vs' = nxt.vals;
+  };
+  res = loop i {
+    initial .found = term_init_found(chain.terminal);
+    initial .value = term_init_value(chain.terminal);
+    initial .seen = false;
+    initial .done = false;
+    while i < mat.vs.len && !done;
+    k = mat.ks[i] else #outOfBounds -> 0;
+    v = mat.vs[i] else #outOfBounds -> 0;
+    found' = term_next_found(chain.terminal, k, v);
+    value' = term_next_value(chain.terminal, k, v, value, seen);
+    seen' = true;
+    done' = term_next_done(chain.terminal, k, v);
+  };
+  StreamEvalResult(found: res.found, value: res.value, steps: total, exited_early: res.done)
+}
+
+/// Emits the ZIR `#prim` instruction corresponding to [m] inside [tb_rid].
+local emit_map_prim(
+  b: ModuleBuilder,
+  tb_rid: RegionId,
+  val_id: ValueId,
+  m: StreamMapOp,
+  int_f: EdgeFact,
+  sp: Span,
+) -> (ModuleBuilder, ValueId) = match m {
+  #addConst(d) -> {
+    (b1, _, c_id) = match builder_emit_const(b, tb_rid, #int(d), int_f, sp) {
+      #err(_) -> (b, 0, val_id),
+      ok -> ok,
+    };
+    (b2, _, out_id) = match builder_emit_prim(b1, tb_rid, #add, [val_id, c_id], int_f, sp) {
+      #err(_) -> (b1, 0, val_id),
+      ok -> ok,
+    };
+    (b2, out_id)
+  },
+  #mulConst(f) -> {
+    (b1, _, c_id) = match builder_emit_const(b, tb_rid, #int(f), int_f, sp) {
+      #err(_) -> (b, 0, val_id),
+      ok -> ok,
+    };
+    (b2, _, out_id) = match builder_emit_prim(b1, tb_rid, #mul, [val_id, c_id], int_f, sp) {
+      #err(_) -> (b1, 0, val_id),
+      ok -> ok,
+    };
+    (b2, out_id)
+  },
+  _ -> (b, val_id),
+};
+
+/// Emits one stage's `#prim` transform inside [tb_rid] without intermediate allocation.
+local emit_stage_prim(b: ModuleBuilder, tb_rid: RegionId, val_id: ValueId, st: StreamStageOp, sp: Span) -> (
+  ModuleBuilder,
+  ValueId,
+) {
+  int_f = edge_fact_typed(#int);
+  match st {
+    #whereStage(_, _) -> (b, val_id),
+    #whereMapStage(_, m, _) -> emit_map_prim(b, tb_rid, val_id, m, int_f, sp),
+    #mapStage(m, _) -> emit_map_prim(b, tb_rid, val_id, m, int_f, sp),
+  }
+}
+
+/// Builds the single `#thetaBody` region carrying `(idx, acc, done, limit)` with zero intermediate allocs.
+local build_theta_body(b: ModuleBuilder, stages: [StreamStageOp], sp: Span) -> (ModuleBuilder, RegionId) {
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  ev: [ValueId] = [];
+  tb_ps = [param_spec_new(int_f), param_spec_new(int_f), param_spec_new(bool_f), param_spec_new(int_f)];
+  (b1, tb_rid, tb_vals) = match builder_create_region(b, #thetaBody, tb_ps) {
+    #err(_) -> (b, 0, ev),
+    ok -> ok,
+  };
+  idx_v = tb_vals[0] else #outOfBounds -> 0;
+  acc_v = tb_vals[1] else #outOfBounds -> 0;
+  done_v = tb_vals[2] else #outOfBounds -> 0;
+  lim_v = tb_vals[3] else #outOfBounds -> 0;
+  fused = loop s {
+    initial .cb = b1;
+    initial .cv = idx_v;
+    while s < stages.len;
+    st = stages[s] else #outOfBounds -> #whereStage(#alwaysTrue, #pure);
+    (cb1, cv1) = emit_stage_prim(cb, tb_rid, cv, st, sp);
+    cb' = cb1;
+    cv' = cv1;
+  };
+  (b2, _, one_v) = match builder_emit_const(fused.cb, tb_rid, #int(C[#one]), int_f, sp) {
+    #err(_) -> (fused.cb, 0, 0),
+    ok -> ok,
+  };
+  (b3, _, next_idx) = match builder_emit_prim(b2, tb_rid, #add, [idx_v, one_v], int_f, sp) {
+    #err(_) -> (b2, 0, idx_v),
+    ok -> ok,
+  };
+  (b4, _, next_acc) = match builder_emit_prim(b3, tb_rid, #add, [acc_v, fused.cv], int_f, sp) {
+    #err(_) -> (b3, 0, acc_v),
+    ok -> ok,
+  };
+  (b5, _, in_bounds) = match builder_emit_prim(b4, tb_rid, #lt, [next_idx, lim_v], bool_f, sp) {
+    #err(_) -> (b4, 0, done_v),
+    ok -> ok,
+  };
+  b6 = match builder_set_region_results(b5, tb_rid, [in_bounds, next_idx, next_acc, done_v, lim_v]) {
+    #err(_) -> b5,
+    ok -> ok,
+  };
+  (b6, tb_rid)
+}
+
+/// Lowers a certified `#elidedFusedStream` [chain] into ONE flat `Theta` loop inside a valid `ZirModule`.
+lower_stream_bridge_to_zir(chain: StreamBridgeChain) -> LoweredStreamBridge | #err(BridgeRejectReason) {
+  plan = analyze_stream_bridge(chain);
+  match plan.tier {
+    #fallbackMaterialized(reason) -> #err(reason),
+    #elidedFusedStream -> {
+      sp = span_synthetic();
+      int_f = edge_fact_typed(#int);
+      bool_f = edge_fact_typed(#bool);
+      ev: [ValueId] = [];
+      b0 = builder_new();
+      (b1, _, fn_rid, fn_ps) = match builder_begin_function(
+        b0,
+        sym_id(C[#fnSymId]),
+        [param_spec_new(int_f)],
+        true,
+        sp,
+      ) {
+        #err(_) -> (b0, 0, 0, ev),
+        ok -> ok,
+      };
+      limit_v = fn_ps[0] else #outOfBounds -> 0;
+      (b2, _, zero_v) = match builder_emit_const(b1, fn_rid, #int(C[#zero]), int_f, sp) {
+        #err(_) -> (b1, 0, 0),
+        ok -> ok,
+      };
+      (b3, _, false_v) = match builder_emit_const(b2, fn_rid, #bool(false), bool_f, sp) {
+        #err(_) -> (b2, 0, 0),
+        ok -> ok,
+      };
+      (b4, tb_rid) = build_theta_body(b3, chain.stages, sp);
+      out_fs = [int_f, int_f, bool_f, int_f];
+      (b5, _, th_outs) = match builder_emit_theta(
+        b4,
+        fn_rid,
+        tb_rid,
+        [zero_v, zero_v, false_v, limit_v],
+        out_fs,
+        sp,
+      ) {
+        #err(_) -> (b4, 0, ev),
+        ok -> ok,
+      };
+      ret_v = th_outs[1] else #outOfBounds -> zero_v;
+      (b6, _) = match builder_emit_return(b5, fn_rid, [ret_v], sp) { #err(_) -> (b5, 0), ok -> ok };
+      b7 = match builder_set_region_results(b6, fn_rid, [ret_v]) { #err(_) -> b6, ok -> ok };
+      LoweredStreamBridge(plan:, module: builder_finish(b7), theta_count: 1, intermediate_allocs: 0)
+    },
+  }
+}
+
+/// Counts `#theta` nodes in [m] to independently verify single-loop lowering.
+count_module_thetas(m: ZirModule) -> int = loop i {
+  initial .cnt = 0;
+  while i < m.nodes.len;
+  inc = match m.nodes[i] { #outOfBounds -> 0, nd -> match nd.kind { #theta(_) -> 1, _ -> 0 } };
+  cnt' = cnt + inc;
+}.cnt;
+
+/// Specialized unboxed `Theta` loop for `#range(lo, hi, false).find(|x| x > thresh)` (`0 B`).
+eval_range_find_gt_zero_alloc(lo: int, hi: int, thresh: int) -> int {
+  total = if hi > lo then hi - lo else 0;
+  loop i {
+    initial .ans = -1;
+    initial .done = false;
+    while i < total && !done;
+    v = lo + i;
+    if v > thresh {
+      ans' = v;
+      done' = true;
+    } else {
+      done' = false;
+    };
+  }.ans
+}

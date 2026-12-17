@@ -1,0 +1,112 @@
+//! Core-0 Hardware-PMU Scaling Benchmarks (`1x -> 8x`, `ZED_BENCH_REQUIRE_PMU=1`) and fail-closed negative
+//! controls for UMP-8H `opt.stream_bridge`.
+
+import opt.stream_bridge.{
+  StreamBridgeChain,
+  StreamStageOp,
+  StreamTerminalOp,
+  analyze_stream_bridge,
+  stream_bridge_ctx_default,
+  stream_bridge_is_elided,
+};
+
+import opt.stream_bridge_lower.{
+  count_module_thetas,
+  eval_fused_range_scalar,
+  eval_range_find_gt_zero_alloc,
+  lower_stream_bridge_to_zir,
+};
+
+/// Named benchmark constants avoiding bare magic literals.
+local C = { #evenMod -> 2, #mulThree -> 3, #addFive -> 5, #gtFour -> 4, #earlyHit -> 3, #sampleN -> 16 };
+
+/// Hoisted pure combinator pipeline so zero-allocation benchmarks allocate `0 B` per call.
+local FUSED_STAGES: [StreamStageOp] = [
+  #whereStage(#valueModEq(C[#evenMod], 0), #pure),
+  #whereMapStage(#valueGt(C[#gtFour]), #mulConst(C[#mulThree]), #pure),
+  #mapStage(#addConst(C[#addFive]), #pure),
+];
+
+/// Empty stage list hoisted at module scope for `0 B` short-circuit benchmarks.
+local EMPTY_STAGES: [StreamStageOp] = [];
+
+/// Hoisted `.fold` sum terminal (`0 B` allocation).
+local TERM_FOLD_SUM: StreamTerminalOp = #foldTerm(0, #sumWeighted, #pure);
+
+/// Hoisted `.all` full-scan terminal (`0 B` allocation).
+local TERM_ALL_POS: StreamTerminalOp = #allTerm(#valueGt(-1), #pure);
+
+/// O(1) zero-allocation Core-0 PMU benchmark: short-circuit `.find` exits in constant steps (`0 B`).
+bench_o1_short_circuit_early_exit(n: int[0..=65536]) -> int {
+  hi = if n < C[#earlyHit] + 2 then C[#earlyHit] + 2 else n;
+  eval_range_find_gt_zero_alloc(0, hi, C[#earlyHit])
+}
+
+/// O(n) zero-allocation Core-0 PMU benchmark: fused `.where` + `.whereMap` + `.map` + `.fold` (`0 B`).
+bench_fused_range_where_map_fold(n: int[0..=65536]) -> int = eval_fused_range_scalar(
+  0,
+  n,
+  false,
+  FUSED_STAGES,
+  TERM_FOLD_SUM,
+);
+
+/// O(n) zero-allocation Core-0 PMU benchmark: fused `.where` + `.whereMap` + `.map` + `.all` (`0 B`).
+bench_fused_range_all_zero_alloc(n: int[0..=65536]) -> int = eval_fused_range_scalar(
+  0,
+  n,
+  false,
+  FUSED_STAGES,
+  TERM_ALL_POS,
+);
+
+/// O(n) allocating Core-0 PMU benchmark: `n` full `analyze_stream_bridge` + single-`Theta` ZIR lowerings.
+bench_alloc_bridge_analyze_and_lower(n: int[0..=65536]) -> int {
+  chain = StreamBridgeChain(
+    source: #range(0, C[#sampleN], false),
+    stages: FUSED_STAGES,
+    terminal: TERM_FOLD_SUM,
+    ctx: stream_bridge_ctx_default(),
+  );
+  loop i {
+    initial .thetas = 0;
+    while i < n;
+    inc = match lower_stream_bridge_to_zir(chain) {
+      #err(_) -> 0,
+      low -> if stream_bridge_is_elided(low.plan) then count_module_thetas(low.module) else 0,
+    };
+    thetas' = thetas + inc;
+  }.thetas
+}
+
+/// Intentional O(n^2) fail-closed negative control (MUST fail the `1x -> 8x <= 9.0x` work-ratio gate).
+bench_neg_quadratic_stream_scan(n: int[0..=65536]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod C[#mulThree];
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Intentional allocating O(1) fail-closed negative control (MUST fail the `0 B` `ExpectZero` gate).
+bench_o1_neg_unexpected_alloc(n: int[0..=65536]) -> int {
+  chain = StreamBridgeChain(
+    source: #range(0, n, false),
+    stages: EMPTY_STAGES,
+    terminal: TERM_FOLD_SUM,
+    ctx: stream_bridge_ctx_default(),
+  );
+  analyze_stream_bridge(chain).plan_digest.bytes.len
+}
+
+/// Smoke entry point verifying all 4 positive PMU benchmark kernels return expected outputs.
+main() -> int {
+  ok = bench_o1_short_circuit_early_exit(C[#sampleN]) == C[#earlyHit] + 1
+    && bench_fused_range_where_map_fold(C[#sampleN]) > 0
+    && bench_fused_range_all_zero_alloc(C[#sampleN]) == 1
+    && bench_alloc_bridge_analyze_and_lower(4) == 4;
+  if ok then 0 else 1
+}

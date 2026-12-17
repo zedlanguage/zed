@@ -1,0 +1,410 @@
+//! Unit, differential-parity, and fail-closed negative-control tests for UMP-8H `opt.stream_bridge`.
+//!
+//! Exercises all 5 unified sources (`#streamPlan`, `#range`, `#bytesView`, `#charsView`, `#linesView`), all
+//! intermediate combinators (`.where`, `.whereMap`, `.map`), all terminals (`.any`, `.all`, `.none`, `.find`,
+//! `.fold`), single flat `Theta` RVSDG lowering, cost-gated `ParBool`/`ParFork`/`@sequential` boundaries, and
+//! every fail-closed rejection reason.
+
+import hash.digest.{digest_eq};
+
+import opt.stream_bridge.{
+  BridgeRejectReason,
+  ExecutionSchedule,
+  StreamBridgeChain,
+  StreamBridgeContext,
+  StreamStageOp,
+  analyze_stream_bridge,
+  stream_bridge_ctx_default,
+  stream_bridge_is_elided,
+  stream_bridge_reject_reason,
+};
+
+import opt.stream_bridge_lower.{
+  count_module_thetas,
+  eval_stream_bridge_fused,
+  eval_stream_bridge_reference,
+  lower_stream_bridge_to_zir,
+};
+
+import zir.stream_ir.{StreamPlan, StreamStage};
+
+/// Named test constants avoiding bare magic literals.
+local C = {
+  #lowCost -> 512,
+  #highCost -> 8192,
+  #rangeEnd -> 20,
+  #inclEnd -> 10,
+  #evenMod -> 2,
+  #mulThree -> 3,
+  #addFive -> 5,
+  #gtFour -> 4,
+  #gtTen -> 10,
+  #gtTwenty -> 20,
+  #gtHundred -> 100,
+  #ltFive -> 5,
+  #badFuel -> 99,
+  #excessStages -> 65,
+  #badOutputId -> 9,
+  #negLen -> -1,
+};
+
+/// Builds a valid pure 1-stage `StreamPlan` for `#streamPlan` bridge tests.
+local make_valid_stream_plan() -> StreamPlan {
+  s0 = StreamStage(id: 0, region_id: 0, scope: 0, order: #lex, effect: #pure, kind: #source(0, false));
+  StreamPlan(stages: [s0], outputs: [0])
+}
+
+/// Builds an impure 1-stage `StreamPlan` to verify fail-closed `#effectfulStage` rejection.
+local make_impure_stream_plan() -> StreamPlan {
+  s0 = StreamStage(id: 0, region_id: 0, scope: 0, order: #lex, effect: #impure(1), kind: #source(0, false));
+  StreamPlan(stages: [s0], outputs: [0])
+}
+
+/// Builds an invalid `StreamPlan` with an out-of-bounds output ID to verify `#invalidStreamPlan`.
+local make_invalid_stream_plan() -> StreamPlan {
+  s0 = StreamStage(id: 0, region_id: 0, scope: 0, order: #lex, effect: #pure, kind: #source(0, false));
+  StreamPlan(stages: [s0], outputs: [C[#badOutputId]])
+}
+
+/// Checks whether [plan] rejected with the exact expected [reason].
+local is_rejected_with(chain: StreamBridgeChain, expected: BridgeRejectReason) -> bool {
+  plan = analyze_stream_bridge(chain);
+  if stream_bridge_is_elided(plan) { false } else {
+    match stream_bridge_reject_reason(plan) { #some(r) -> r == expected, #none -> false }
+  }
+}
+
+/// Verifies fused vs. reference parity for [chain] over [data] and returns `true` on exact match.
+local check_fused_matches_ref(chain: StreamBridgeChain, data: [int]) -> bool {
+  fused = eval_stream_bridge_fused(chain, data);
+  ref_res = eval_stream_bridge_reference(chain, data);
+  fused.found == ref_res.found && fused.value == ref_res.value
+}
+
+/// Verifies `#range` with `.where` + `.whereMap` + `.map` + `.fold` fuses to 1 flat `Theta` (`0 B`).
+local check_range_multistage_fold() -> bool {
+  chain = StreamBridgeChain(
+    source: #range(0, C[#rangeEnd], false),
+    stages: [
+      #whereStage(#valueModEq(C[#evenMod], 0), #pure),
+      #whereMapStage(#valueGt(C[#gtFour]), #mulConst(C[#mulThree]), #pure),
+      #mapStage(#addConst(C[#addFive]), #pure),
+    ],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  plan = analyze_stream_bridge(chain);
+  ok_plan = stream_bridge_is_elided(plan)
+    && plan.intermediate_allocs == 0
+    && plan.stages_fused == 4
+    && plan.schedule == #singleFlatTheta;
+  ok_eval = check_fused_matches_ref(chain, []);
+  ok_zir = match lower_stream_bridge_to_zir(chain) {
+    #err(_) -> false,
+    low -> low.theta_count == 1
+      && low.intermediate_allocs == 0
+      && count_module_thetas(low.module) == 1
+      && digest_eq(low.plan.plan_digest, plan.plan_digest),
+  };
+  ok_plan && ok_eval && ok_zir
+}
+
+/// Verifies inclusive `#range` and `#fold` modes (`#countWeighted`, `#minValue`, `#maxValue`).
+local check_inclusive_range_folds() -> bool {
+  base_src = #range(1, C[#inclEnd], true);
+  c_cnt = StreamBridgeChain(
+    source: base_src,
+    stages: [#whereStage(#valueModEq(C[#evenMod], 0), #pure)],
+    terminal: #foldTerm(0, #countWeighted, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_min = StreamBridgeChain(
+    source: base_src,
+    stages: [#mapStage(#mulConst(C[#mulThree]), #pure)],
+    terminal: #foldTerm(0, #minValue, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_max = StreamBridgeChain(
+    source: base_src,
+    stages: [#mapStage(#addConst(C[#addFive]), #pure)],
+    terminal: #foldTerm(0, #maxValue, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  r_cnt = eval_stream_bridge_fused(c_cnt, []);
+  r_min = eval_stream_bridge_fused(c_min, []);
+  r_max = eval_stream_bridge_fused(c_max, []);
+  r_cnt.value == 5
+    && r_min.value == 3
+    && r_max.value == 15
+    && check_fused_matches_ref(c_cnt, [])
+    && check_fused_matches_ref(c_min, [])
+    && check_fused_matches_ref(c_max, [])
+}
+
+/// Verifies all 4 faceted/DBSP sources (`#streamPlan`, `#bytesView`, `#charsView`, `#linesView`).
+local check_all_sources_elided() -> bool {
+  data = [3, 6, 9, 12, 15, 18];
+  sp = make_valid_stream_plan();
+  c_sp = StreamBridgeChain(
+    source: #streamPlan(sp),
+    stages: [#whereStage(#valueGt(C[#gtFour]), #pure)],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_b = StreamBridgeChain(
+    source: #bytesView(data.len),
+    stages: [#mapStage(#addConst(1), #pure)],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_c = StreamBridgeChain(
+    source: #charsView(data.len),
+    stages: [#whereMapStage(#valueModEq(C[#evenMod], 0), #mulConst(C[#evenMod]), #pure)],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_l = StreamBridgeChain(
+    source: #linesView(data.len),
+    stages: [],
+    terminal: #foldTerm(0, #countWeighted, #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  stream_bridge_is_elided(analyze_stream_bridge(c_sp))
+    && stream_bridge_is_elided(analyze_stream_bridge(c_b))
+    && stream_bridge_is_elided(analyze_stream_bridge(c_c))
+    && stream_bridge_is_elided(analyze_stream_bridge(c_l))
+    && check_fused_matches_ref(c_sp, data)
+    && check_fused_matches_ref(c_b, data)
+    && check_fused_matches_ref(c_c, data)
+    && check_fused_matches_ref(c_l, data)
+}
+
+/// Verifies strict short-circuit early exit for `.any`, `.all`, `.none`, and `.find`.
+local check_short_circuit_early_exit() -> bool {
+  src = #range(0, C[#rangeEnd], false);
+  stages: [StreamStageOp] = [#mapStage(#mulConst(C[#mulThree]), #pure)];
+  c_any = StreamBridgeChain(
+    source: src,
+    stages:,
+    terminal: #anyTerm(#valueGt(C[#gtTen]), #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_all = StreamBridgeChain(
+    source: src,
+    stages:,
+    terminal: #allTerm(#valueLt(C[#gtTen]), #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_none = StreamBridgeChain(
+    source: src,
+    stages:,
+    terminal: #noneTerm(#valueGt(C[#gtTen]), #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  c_find = StreamBridgeChain(
+    source: src,
+    stages:,
+    terminal: #findTerm(#valueGt(C[#gtTen]), #pure),
+    ctx: stream_bridge_ctx_default(),
+  );
+  r_any = eval_stream_bridge_fused(c_any, []);
+  r_all = eval_stream_bridge_fused(c_all, []);
+  r_none = eval_stream_bridge_fused(c_none, []);
+  r_find = eval_stream_bridge_fused(c_find, []);
+  ok_any = r_any.found && r_any.exited_early && r_any.steps == 5 && check_fused_matches_ref(c_any, []);
+  ok_all = !r_all.found && r_all.exited_early && r_all.steps == 5 && check_fused_matches_ref(c_all, []);
+  ok_none = !r_none.found && r_none.exited_early && r_none.steps == 5 && check_fused_matches_ref(c_none, []);
+  ok_find = r_find.found
+    && r_find.value == 12
+    && r_find.exited_early
+    && r_find.steps == 5
+    && check_fused_matches_ref(c_find, []);
+  ok_any && ok_all && ok_none && ok_find
+}
+
+/// Verifies cost-gated `ParBool` / `ParFork` / `@sequential` schedule selection.
+local check_cost_gated_par_boundaries() -> bool {
+  src = #range(0, C[#rangeEnd], false);
+  base = stream_bridge_ctx_default();
+  p_pb_low = analyze_stream_bridge(
+    StreamBridgeChain(
+      source: src,
+      stages: [],
+      terminal: #anyTerm(#valueGt(C[#gtTen]), #pure),
+      ctx: base with { par_policy = #parBool(#or, C[#lowCost]) },
+    ),
+  );
+  p_pb_high = analyze_stream_bridge(
+    StreamBridgeChain(
+      source: src,
+      stages: [],
+      terminal: #allTerm(#valueLt(C[#gtHundred]), #pure),
+      ctx: base with { par_policy = #parBool(#and, C[#highCost]) },
+    ),
+  );
+  p_pf_low = analyze_stream_bridge(
+    StreamBridgeChain(
+      source: src,
+      stages: [],
+      terminal: #foldTerm(0, #sumWeighted, #pure),
+      ctx: base with { par_policy = #parFork(C[#lowCost]) },
+    ),
+  );
+  p_pf_high = analyze_stream_bridge(
+    StreamBridgeChain(
+      source: src,
+      stages: [],
+      terminal: #foldTerm(0, #sumWeighted, #pure),
+      ctx: base with { par_policy = #parFork(C[#highCost]) },
+    ),
+  );
+  p_pb_low.schedule == #singleFlatTheta
+    && p_pb_high.schedule == #costGatedParBool(#and)
+    && p_pf_low.schedule == #singleFlatTheta
+    && p_pf_high.schedule == #costGatedParFork
+    && !digest_eq(p_pf_low.plan_digest, p_pf_high.plan_digest)
+}
+
+/// Verifies fail-closed rejection for escaping streams, `@cryptosafe`, and `@fuel` drift.
+local check_fail_closed_context_guards() -> bool {
+  src = #range(0, C[#rangeEnd], false);
+  base = stream_bridge_ctx_default();
+  term = #foldTerm(0, #sumWeighted, #pure);
+  c_esc = StreamBridgeChain(source: src, stages: [], terminal: term, ctx: base with { escapes = true });
+  c_cs = StreamBridgeChain(source: src, stages: [], terminal: term, ctx: base with { in_cryptosafe = true });
+  c_fuel_bad = StreamBridgeChain(
+    source: src,
+    stages: [#mapStage(#addConst(1), #pure)],
+    terminal: term,
+    ctx: base with { has_fuel_bound = true, fuel_steps_per_elem = C[#badFuel] },
+  );
+  c_fuel_ok = StreamBridgeChain(
+    source: src,
+    stages: [#mapStage(#addConst(1), #pure)],
+    terminal: term,
+    ctx: base with { has_fuel_bound = true, fuel_steps_per_elem = 2 },
+  );
+  is_rejected_with(c_esc, #escapingStream)
+    && is_rejected_with(c_cs, #cryptosafeBoundary)
+    && is_rejected_with(c_fuel_bad, #fuelDrift)
+    && stream_bridge_is_elided(analyze_stream_bridge(c_fuel_ok))
+}
+
+/// Verifies fail-closed rejection for impure stages, `#externalPort`, `#mayFailPure`, and bad sources.
+local check_fail_closed_purity_and_sources() -> bool {
+  src = #range(0, C[#rangeEnd], false);
+  base = stream_bridge_ctx_default();
+  c_imp_stage = StreamBridgeChain(
+    source: src,
+    stages: [#whereStage(#valueGt(0), #impure(1))],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base,
+  );
+  c_ext_port = StreamBridgeChain(
+    source: src,
+    stages: [#mapStage(#externalPort(1), #pure)],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base,
+  );
+  c_fail_sc = StreamBridgeChain(
+    source: src,
+    stages: [#mapStage(#checkedDivConst(C[#evenMod]), #mayFailPure(1))],
+    terminal: #anyTerm(#valueGt(C[#ltFive]), #pure),
+    ctx: base,
+  );
+  c_imp_sp = StreamBridgeChain(
+    source: #streamPlan(make_impure_stream_plan()),
+    stages: [],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base,
+  );
+  c_inv_sp = StreamBridgeChain(
+    source: #streamPlan(make_invalid_stream_plan()),
+    stages: [],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base,
+  );
+  c_neg_view = StreamBridgeChain(
+    source: #bytesView(C[#negLen]),
+    stages: [],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base,
+  );
+  is_rejected_with(c_imp_stage, #effectfulStage)
+    && is_rejected_with(c_ext_port, #effectfulStage)
+    && is_rejected_with(c_fail_sc, #effectfulStage)
+    && is_rejected_with(c_imp_sp, #effectfulStage)
+    && is_rejected_with(c_inv_sp, #invalidStreamPlan)
+    && is_rejected_with(c_neg_view, #invalidRange)
+}
+
+/// Verifies fail-closed rejection for parallel ordering conflicts and stage-count overflow.
+local check_fail_closed_par_and_limit() -> bool {
+  src = #range(0, C[#rangeEnd], false);
+  base = stream_bridge_ctx_default();
+  c_find_pf = StreamBridgeChain(
+    source: src,
+    stages: [],
+    terminal: #findTerm(#valueGt(C[#ltFive]), #pure),
+    ctx: base with { par_policy = #parFork(C[#highCost]) },
+  );
+  c_fold_pb = StreamBridgeChain(
+    source: src,
+    stages: [],
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base with { par_policy = #parBool(#and, C[#highCost]) },
+  );
+  many = loop i {
+    initial .acc: [StreamStageOp] = [];
+    while i < C[#excessStages];
+    acc' = acc.push(#mapStage(#identity, #pure));
+  }.acc;
+  c_limit = StreamBridgeChain(
+    source: src,
+    stages: many,
+    terminal: #foldTerm(0, #sumWeighted, #pure),
+    ctx: base,
+  );
+  low_err = match lower_stream_bridge_to_zir(c_find_pf) { #err(r) -> r == #parOrderViolation, _ -> false };
+  is_rejected_with(c_find_pf, #parOrderViolation)
+    && is_rejected_with(c_fold_pb, #parBoundaryConflict)
+    && is_rejected_with(c_limit, #stageLimitExceeded)
+    && low_err
+}
+
+@test
+test_range_multistage_fold() -> bool = check_range_multistage_fold();
+
+@test
+test_inclusive_range_folds() -> bool = check_inclusive_range_folds();
+
+@test
+test_all_sources_elided() -> bool = check_all_sources_elided();
+
+@test
+test_short_circuit_early_exit() -> bool = check_short_circuit_early_exit();
+
+@test
+test_cost_gated_par_boundaries() -> bool = check_cost_gated_par_boundaries();
+
+@test
+test_fail_closed_context_guards() -> bool = check_fail_closed_context_guards();
+
+@test
+test_fail_closed_purity_and_sources() -> bool = check_fail_closed_purity_and_sources();
+
+@test
+test_fail_closed_par_and_limit() -> bool = check_fail_closed_par_and_limit();
+
+/// Deterministic 4-way differential & stripped AOT ELF entry point (returns `0` on full pass).
+main() -> int {
+  ok = check_range_multistage_fold()
+    && check_inclusive_range_folds()
+    && check_all_sources_elided()
+    && check_short_circuit_early_exit()
+    && check_cost_gated_par_boundaries()
+    && check_fail_closed_context_guards()
+    && check_fail_closed_purity_and_sources()
+    && check_fail_closed_par_and_limit();
+  if ok then 0 else 1
+}
