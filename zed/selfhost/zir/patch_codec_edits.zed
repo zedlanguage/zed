@@ -64,20 +64,16 @@ type DecodeUpdOpRes = #ok((Reader, PatchUpdateOp)) | #err(PatchPlanError);
 /// - [#err]: [PatchPlanError] codec error.
 type DecodeOptUpdOpRes = #ok((Reader, #none | #some(PatchUpdateOp))) | #err(PatchPlanError);
 
-/// Anti-OOM cap on decoded edit count (`1 << 20`).
-local MAX_PATCH_EDITS = 1048576;
-
-/// Minimum wire byte length of one encoded [PatchEditSpec].
-local MIN_EDIT_WIRE_BYTES = 26;
-
-/// Wire discriminant tags for [PatchUpdateOp] variants.
-local TAG_UPD_IDENTITY = 1;
-
-local TAG_UPD_ADD_CONST = 2;
-
-local TAG_UPD_MUL_CONST = 3;
-
-local TAG_UPD_EMIT_FAILURE_ATOM = 4;
+local K = {
+  #max_patch_edits -> 1048576,
+  #min_edit_wire_bytes -> 26,
+  #tag_upd_identity -> 1,
+  #tag_upd_add_const -> 2,
+  #tag_upd_mul_const -> 3,
+  #tag_upd_emit_failure_atom -> 4,
+  #u64_bits -> 64,
+  #i64_sign_bit -> 63,
+};
 
 /// Appends a tagged optional unsigned 64-bit integer (`0` or `1 + u64_le`) onto [buf].
 ///
@@ -177,12 +173,6 @@ local decode_opt_i64(r: Reader) -> ReadOpt64Res = match decode_opt_u64(r) {
   },
 };
 
-/// Bit width of a 64-bit integer word.
-local U64_BITS = 64;
-
-/// Sign-bit position of a two's-complement 64-bit integer.
-local I64_SIGN_BIT = 63;
-
 /// Reinterprets an unsigned 64-bit value as signed two's-complement (`u64::cast_signed`).
 ///
 /// ## Params
@@ -190,7 +180,7 @@ local I64_SIGN_BIT = 63;
 ///
 /// ## Returns
 /// Value in `i64::MIN..=i64::MAX`.
-local u64_cast_signed(u: int) -> int = if u >= shl(1, I64_SIGN_BIT) then u - shl(1, U64_BITS) else u;
+local u64_cast_signed(u: int) -> int = if u >= shl(1, K[#i64_sign_bit]) then u - shl(1, K[#u64_bits]) else u;
 
 /// Reads a `u64` and reinterprets it as `i64`, mapping reader failures to [PatchPlanError].
 ///
@@ -213,11 +203,11 @@ local read_i64_bits(r: Reader) -> #ok((Reader, int)) | #err(PatchPlanError) = ma
 /// `#ok((next_reader, op))` or `#err(PatchPlanError)`.
 local decode_update_op(r: Reader) -> DecodeUpdOpRes = match reader_read_u8(r) {
   #err(e) -> #err(map_theta_codec_err(e)),
-  (r1, tag) -> if tag == TAG_UPD_IDENTITY { #ok((r1, #identity)) } else if tag == TAG_UPD_ADD_CONST {
+  (r1, tag) -> if tag == K[#tag_upd_identity] { #ok((r1, #identity)) } else if tag == K[#tag_upd_add_const] {
     match read_i64_bits(r1) { #err(e) -> #err(e), #ok(vr) -> #ok((vr[0], #addConst(vr[1]))) }
-  } else if tag == TAG_UPD_MUL_CONST {
+  } else if tag == K[#tag_upd_mul_const] {
     match read_i64_bits(r1) { #err(e) -> #err(e), #ok(vr) -> #ok((vr[0], #mulConst(vr[1]))) }
-  } else if tag == TAG_UPD_EMIT_FAILURE_ATOM {
+  } else if tag == K[#tag_upd_emit_failure_atom] {
     match reader_read_u32(r1) {
       #err(e) -> #err(map_theta_codec_err(e)),
       (r2, id) -> #ok((r2, #emitFailureAtom(id))),
@@ -329,8 +319,8 @@ local decode_one_edit_tail(
 decode_edits(r: Reader, total_len: int) -> DecodeEditsRes = match reader_read_u32(r) {
   #err(e) -> #err(map_theta_codec_err(e)),
   (r0, count) -> {
-    max_by_len = total_len div MIN_EDIT_WIRE_BYTES;
-    if count > MAX_PATCH_EDITS || count > max_by_len {
+    max_by_len = total_len div K[#min_edit_wire_bytes];
+    if count > K[#max_patch_edits] || count > max_by_len {
       #err(#codec("edit count exceeds payload anti-OOM limit"))
     } else {
       st = loop i {

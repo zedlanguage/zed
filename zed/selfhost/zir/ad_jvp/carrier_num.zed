@@ -20,32 +20,17 @@ import num.int.{int_from_zed};
 
 import num.rat.{rat_from_int, rat_zero};
 
-/// Named constant `CN_F64_SIGN_SHIFT`.
-local CN_F64_SIGN_SHIFT = 63;
-
-/// Named constant `CN_F32_SIGN_BIT`.
-local CN_F32_SIGN_BIT = 2147483648;
-
-/// Named constant `CN_F64_FRAC_BITS`.
-local CN_F64_FRAC_BITS = 52;
-
-/// Named constant `CN_F64_EXP_MASK`.
-local CN_F64_EXP_MASK = 2047;
-
-/// Named constant `CN_F64_FRAC_MASK`.
-local CN_F64_FRAC_MASK = 4503599627370495;
-
-/// Named constant `CN_F32_INF_BITS`.
-local CN_F32_INF_BITS = 2139095040;
-
-/// Named constant `CN_F32_QNAN_BITS`.
-local CN_F32_QNAN_BITS = 2143289344;
-
-/// Named constant `CN_F64_EXP_SUBNORM_OFF`.
-local CN_F64_EXP_SUBNORM_OFF = 1075;
-
-/// Named constant `CN_I64_MAX`.
-local CN_I64_MAX = 9223372036854775807;
+local K = {
+  #cn_f64_sign_shift -> 63,
+  #cn_f32_sign_bit -> 2147483648,
+  #cn_f64_frac_bits -> 52,
+  #cn_f64_exp_mask -> 2047,
+  #cn_f64_frac_mask -> 4503599627370495,
+  #cn_f32_inf_bits -> 2139095040,
+  #cn_f32_qnan_bits -> 2143289344,
+  #cn_f64_exp_subnorm_off -> 1075,
+  #cn_i64_max -> 9223372036854775807,
+};
 
 /// Rounds a binary64 value to binary32 with one ties-to-even step.
 ///
@@ -56,18 +41,18 @@ local CN_I64_MAX = 9223372036854775807;
 /// The canonical unsigned 32-bit encoding.
 f32_to_canon_bits(v: f64) -> int {
   bits = f64_to_bits(v);
-  sign = if shr(bits, CN_F64_SIGN_SHIFT) == 0 then 0 else CN_F32_SIGN_BIT;
-  exp = bitAnd(shr(bits, CN_F64_FRAC_BITS), CN_F64_EXP_MASK);
-  frac = bitAnd(bits, CN_F64_FRAC_MASK);
-  if exp == CN_F64_EXP_MASK {
-    if frac == 0 then bitOr(sign, CN_F32_INF_BITS) else CN_F32_QNAN_BITS
+  sign = if shr(bits, K[#cn_f64_sign_shift]) == 0 then 0 else K[#cn_f32_sign_bit];
+  exp = bitAnd(shr(bits, K[#cn_f64_frac_bits]), K[#cn_f64_exp_mask]);
+  frac = bitAnd(bits, K[#cn_f64_frac_mask]);
+  if exp == K[#cn_f64_exp_mask] {
+    if frac == 0 then bitOr(sign, K[#cn_f32_inf_bits]) else K[#cn_f32_qnan_bits]
   } else if exp == 0 {
     // Every binary64 subnormal rounds to signed zero at binary32 precision.
     sign
   } else {
     // The hidden bit and binary exponent describe an exact ratio before narrowing.
-    shift = exp - CN_F64_EXP_SUBNORM_OFF;
-    mantissa = bitOr(shl(1, CN_F64_FRAC_BITS), frac);
+    shift = exp - K[#cn_f64_exp_subnorm_off];
+    mantissa = bitOr(shl(1, K[#cn_f64_frac_bits]), frac);
     num = shl(mantissa, max(shift, 0));
     den = shl(1, max(-shift, 0));
     // `den` is a positive power of two, so the `#zeroDen` arm is never taken.
@@ -105,8 +90,8 @@ canon_f32_from_val(v: f64) -> CanonF32 = canon_f32_from_bits(f32_to_canon_bits(v
 /// ## Returns
 /// `#some(ConstVal)` when representable, or `#none` when [n] overflows signed 64-bit bounds.
 scalar_carrier_int_const(c: ScalarCarrier, n: int) -> #none | #some(ConstVal) {
-  i64_min = -CN_I64_MAX - 1;
-  i64_max = CN_I64_MAX;
+  i64_min = -K[#cn_i64_max] - 1;
+  i64_max = K[#cn_i64_max];
   match c {
     #rat -> #some(#rat(rat_from_int(int_from_zed(n)))),
     #f64 -> if n >= i64_min && n <= i64_max {

@@ -10,7 +10,7 @@ import zir.bytes.{int_fits_i64};
 
 import zir.frames.{FrameWindowPlan};
 
-import intern.interner.{interner_new};
+import intern.interner.{StringInterner, interner_new};
 
 import zir.ir.{ZirModule};
 
@@ -187,19 +187,22 @@ local remap_dynamic_spec_opt(
   }
 }
 
-/// Copies and remaps all specialized attached plan tables from [src] into [dst].
+/// Copies and remaps all specialized attached plan tables from [src] into [dst] using [interner] for
+/// alpha-invariant patch/splice digests.
 ///
 /// ## Params
 /// - [src]: Source [ZirModule].
 /// - [dst]: Destination [ZirModule].
+/// - [interner]: Symbol interner used to compute alpha-invariant dynamic patch/splice digests.
 /// - [map_val]: Remapping callback for `ValueId`s (`#none` drops unmapped dynamic plans).
 /// - [map_func]: Remapping callback for `FuncId`s.
 ///
 /// ## Returns
 /// Updated [ZirModule] with all surviving attached plans copied.
-copy_attached_plans(
+copy_attached_plans_with_interner(
   src: ZirModule,
   dst: ZirModule,
+  interner: StringInterner,
   map_val: ValueId -> OptInt,
   map_func: FuncId -> OptInt,
 ) -> ZirModule {
@@ -229,7 +232,7 @@ copy_attached_plans(
           #none -> acc,
           #some(remapped) -> {
             p1 = plan with { dynamic_delta = #some(remapped) };
-            acc.push(p1 with { digest = compute_patch_plan_digest(p1, interner_new()) })
+            acc.push(p1 with { digest = compute_patch_plan_digest(p1, interner) })
           },
         },
       },
@@ -246,7 +249,7 @@ copy_attached_plans(
           #none -> acc,
           #some(remapped) -> {
             in1 = plan.inner with { dynamic_delta = #some(remapped) };
-            in2 = in1 with { digest = compute_patch_plan_digest(in1, interner_new()) };
+            in2 = in1 with { digest = compute_patch_plan_digest(in1, interner) };
             acc.push(plan with { inner = in2 })
           },
         },
@@ -262,7 +265,31 @@ copy_attached_plans(
   }
 }
 
-/// Copies and remaps all specialized attached plan tables from `src` into `b`.
+/// Copies and remaps all specialized attached plan tables from [src] into [dst].
+///
+/// Prefer [copy_attached_plans_with_interner] when plans carry interned `Atom`/`Record` types.
+copy_attached_plans(
+  src: ZirModule,
+  dst: ZirModule,
+  map_val: ValueId -> OptInt,
+  map_func: FuncId -> OptInt,
+) -> ZirModule {
+  copy_attached_plans_with_interner(src, dst, interner_new(), map_val, map_func)
+}
+
+/// Copies and remaps all specialized attached plan tables from [src] into [b] using [interner] for
+/// alpha-invariant patch/splice digests.
+copy_attached_plans_into_builder_with_interner(
+  src: ZirModule,
+  b: ModuleBuilder,
+  interner: StringInterner,
+  map_val: ValueId -> OptInt,
+  map_func: FuncId -> OptInt,
+) -> ModuleBuilder {
+  b with { module = copy_attached_plans_with_interner(src, b.module, interner, map_val, map_func) }
+}
+
+/// Copies and remaps all specialized attached plan tables from [src] into [b].
 copy_attached_plans_into_builder(
   src: ZirModule,
   b: ModuleBuilder,

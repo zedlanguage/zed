@@ -6,7 +6,7 @@
 
 import zir.error.{ZirError};
 
-import intern.interner.{interner_new};
+import intern.interner.{StringInterner};
 
 import zir.ir.{ZirModule};
 
@@ -107,7 +107,8 @@ local remap_one_par_fork(plan: ParForkPlan, idx: int, node_count: int, maps: Rem
 ///
 /// ## Returns
 /// `#ok(patch_plans)` or `#err(ZirError)`.
-remap_patch_plans(m: ZirModule, maps: RemapTables) -> #ok([PatchPlan]) | #err(ZirError) {
+remap_patch_plans(m: ZirModule, maps: RemapTables, interner: StringInterner) -> #ok([PatchPlan])
+  | #err(ZirError) {
   st = loop idx {
     initial .out: [PatchPlan] = [];
     initial .err: #none | #some(ZirError) = #none;
@@ -121,7 +122,7 @@ remap_patch_plans(m: ZirModule, maps: RemapTables) -> #ok([PatchPlan]) | #err(Zi
           #ok(#none) -> (out, err),
           #ok(#some(ns)) -> {
             p1 = plan with { dynamic_delta = #some(ns) };
-            p2 = p1 with { digest = compute_patch_plan_digest(p1, interner_new()) };
+            p2 = p1 with { digest = compute_patch_plan_digest(p1, interner) };
             (out.push(p2), err)
           },
         },
@@ -140,7 +141,8 @@ remap_patch_plans(m: ZirModule, maps: RemapTables) -> #ok([PatchPlan]) | #err(Zi
 ///
 /// ## Returns
 /// `#ok(splice_plans)` or `#err(ZirError)`.
-remap_splice_plans(m: ZirModule, maps: RemapTables) -> #ok([SplicePlan]) | #err(ZirError) {
+remap_splice_plans(m: ZirModule, maps: RemapTables, interner: StringInterner) -> #ok([SplicePlan])
+  | #err(ZirError) {
   st = loop idx {
     initial .out: [SplicePlan] = [];
     initial .err: #none | #some(ZirError) = #none;
@@ -154,7 +156,7 @@ remap_splice_plans(m: ZirModule, maps: RemapTables) -> #ok([SplicePlan]) | #err(
           #ok(#none) -> (out, err),
           #ok(#some(ns)) -> {
             in1 = plan.inner with { dynamic_delta = #some(ns) };
-            in2 = in1 with { digest = compute_patch_plan_digest(in1, interner_new()) };
+            in2 = in1 with { digest = compute_patch_plan_digest(in1, interner) };
             (out.push(SplicePlan(inner: in2)), err)
           },
         },

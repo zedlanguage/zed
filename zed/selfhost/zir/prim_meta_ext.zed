@@ -1,5 +1,5 @@
 //! Extended payload-free `PrimOp` binary wire tags and canonical S-expression names (`50..=89` and
-//! `91..=108`; tag `90` is reserved for parameterized `#targetHasIntrinsic`).
+//! `91..=129`; tag `90` is reserved for parameterized `#targetHasIntrinsic`).
 //!
 //! Mirrors: crates/zed-zir/src/prim_meta_ext.rs verbatim in pure `SyntaxMode::DotAssign`.
 
@@ -8,18 +8,18 @@ import zir.ir_ops.{PrimOp};
 /// Payload-free primitive metadata pair `(binary_tag, text_name)`.
 ///
 /// ## Fields
-/// - [tag]: Canonical binary wire tag byte (`0..=108`).
+/// - [tag]: Canonical binary wire tag byte (`0..=129`).
 /// - [name]: Canonical S-expression token name.
 struct PrimSimpleMeta { tag: int, name: Utf8String }
 
-/// Returns `(tag, name)` for extended payload-free primitives (`50..=89`, `91..=108`), or `#none` otherwise.
+/// Returns `(tag, name)` for extended payload-free primitives (`50..=89`, `91..=129`), or `#none` otherwise.
 ///
 /// ## Params
 /// - [op]: Primitive operation.
 ///
 /// ## Returns
 /// Matching [PrimSimpleMeta], or `#none`.
-prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
+local prim_ext_meta_lo(op: PrimOp) -> PrimSimpleMeta | #none {
   match op {
     #setMake -> PrimSimpleMeta(tag: 50, name: "set-make"),
     #setInsert -> PrimSimpleMeta(tag: 51, name: "set-insert"),
@@ -62,6 +62,13 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #joinNWay -> PrimSimpleMeta(tag: 87, name: "join-nway"),
     #boxAllocZeroed -> PrimSimpleMeta(tag: 88, name: "box-alloc-zeroed"),
     #writeHoleSlot -> PrimSimpleMeta(tag: 89, name: "write-hole-slot"),
+    _ -> #none,
+  }
+}
+
+/// Returns `(tag, name)` for extended payload-free primitives (`91..=129`), or `#none` otherwise.
+local prim_ext_meta_hi(op: PrimOp) -> PrimSimpleMeta | #none {
+  match op {
     #strFromCodepoint -> PrimSimpleMeta(tag: 91, name: "str-from-codepoint"),
     #strCharAt -> PrimSimpleMeta(tag: 92, name: "str-char-at"),
     #strSlice -> PrimSimpleMeta(tag: 93, name: "str-slice"),
@@ -100,9 +107,22 @@ prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none {
     #grammarSerialize -> PrimSimpleMeta(tag: 120, name: "grammar-serialize"),
     #grammarParseRecover -> PrimSimpleMeta(tag: 121, name: "grammar-parse-recover"),
     #storeOp -> PrimSimpleMeta(tag: 122, name: "store-op"),
+    #collPartWin -> PrimSimpleMeta(tag: 128, name: "coll-part-win"),
     _ -> #none,
   }
 }
+
+/// Returns `(tag, name)` for extended payload-free primitives (`50..=89`, `91..=129`), or `#none` otherwise.
+///
+/// ## Params
+/// - [op]: Primitive operation.
+///
+/// ## Returns
+/// Matching [PrimSimpleMeta], or `#none`.
+prim_ext_simple_meta(op: PrimOp) -> PrimSimpleMeta | #none = match prim_ext_meta_lo(op) {
+  #none -> prim_ext_meta_hi(op),
+  m -> m,
+};
 
 /// Decodes extended binary wire tags `50..=89` in `O(1)` with zero heap allocation.
 local prim_from_ext_tag_lo(tag: int) -> PrimOp | #none = match tag {
@@ -149,7 +169,7 @@ local prim_from_ext_tag_lo(tag: int) -> PrimOp | #none = match tag {
   _ -> #none,
 };
 
-/// Decodes extended binary wire tags `91..=123` in `O(1)` with zero heap allocation.
+/// Decodes extended binary wire tags `91..=129` in `O(1)` with zero heap allocation.
 local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   91 -> #strFromCodepoint,
   92 -> #strCharAt,
@@ -173,6 +193,7 @@ local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   125 -> #strNfd,
   126 -> #strNfkc,
   127 -> #strNfkd,
+  128 -> #collPartWin,
   129 -> #strJoin,
   109 -> #codecApply,
   110 -> #parFold,
@@ -192,8 +213,8 @@ local prim_from_ext_tag_hi(tag: int) -> PrimOp | #none = match tag {
   _ -> #none,
 };
 
-/// Ordered canonical S-expression names aligned with tags `50..=123` (slot `40` is `""`).
-local ext_name_table() -> [Utf8String] {
+/// Ordered canonical S-expression names aligned with tags `50..=89`.
+local ext_name_table_lo() -> [Utf8String] {
   [
     "set-make",
     "set-insert",
@@ -235,7 +256,12 @@ local ext_name_table() -> [Utf8String] {
     "join-nway",
     "box-alloc-zeroed",
     "write-hole-slot",
-    "",
+  ]
+}
+
+/// Ordered canonical S-expression names aligned with tags `91..=129`.
+local ext_name_table_hi() -> [Utf8String] {
+  [
     "str-from-codepoint",
     "str-char-at",
     "str-slice",
@@ -269,10 +295,16 @@ local ext_name_table() -> [Utf8String] {
     "grammar-parse-recover",
     "store-op",
     "cast-float-format",
+    "str-nfc",
+    "str-nfd",
+    "str-nfkc",
+    "str-nfkd",
+    "coll-part-win",
+    "str-join",
   ]
 }
 
-/// Decodes extended binary wire tag (`50..=89` or `91..=123`) in `O(1)` with zero allocation.
+/// Decodes extended binary wire tag (`50..=89` or `91..=129`) in `O(1)` with zero allocation.
 ///
 /// ## Params
 /// - [tag]: Wire discriminant byte.
@@ -291,17 +323,23 @@ prim_from_ext_tag(tag: int) -> PrimOp | #none {
 /// - [name]: S-expression operator token.
 ///
 /// ## Returns
-/// Matching [PrimOp], or `#none`.
+/// Matching [PrimOp], or `#none`. Searches [names] for [name], returning its index or `-1`.
+local find_ext_name(names: [Utf8String], name: Utf8String) -> int {
+  loop i {
+    initial .found = -1;
+    while i < names.len && found < 0;
+    if (names[i] else #outOfBounds -> "") == name {
+      found' = i;
+    };
+  }.found
+}
+
 prim_from_ext_text(name: Utf8String) -> PrimOp | #none {
-  if name == "" { #none } else if name == "str-join" { #strJoin } else {
-    names = ext_name_table();
-    idx = loop i {
-      initial .found = -1;
-      while i < names.len && found < 0;
-      if (names[i] else #outOfBounds -> "") == name {
-        found' = i;
-      };
-    }.found;
-    if idx < 0 { #none } else { prim_from_ext_tag(50 + idx) }
+  if name == "" { #none } else {
+    idx_lo = find_ext_name(ext_name_table_lo(), name);
+    if idx_lo >= 0 { prim_from_ext_tag_lo(50 + idx_lo) } else {
+      idx_hi = find_ext_name(ext_name_table_hi(), name);
+      if idx_hi < 0 { #none } else { prim_from_ext_tag_hi(91 + idx_hi) }
+    }
   }
 }

@@ -28,41 +28,21 @@ import zir.intrinsics.{
 
 import zir.ir_ids.{FuncId};
 
-/// UTF-8 single-byte ASCII upper bound (`0x80`).
-local UTF8_ASCII_LIMIT = 128;
-
-/// UTF-8 two-byte lead upper bound (`0xE0`).
-local UTF8_2B_LIMIT = 224;
-
-/// UTF-8 three-byte lead upper bound (`0xF0`).
-local UTF8_3B_LIMIT = 240;
-
-/// UTF-8 two-byte lead payload mask (`0x1F`).
-local UTF8_2B_MASK = 31;
-
-/// UTF-8 three-byte lead payload mask (`0x0F`).
-local UTF8_3B_MASK = 15;
-
-/// UTF-8 four-byte lead payload mask (`0x07`).
-local UTF8_4B_MASK = 7;
-
-/// UTF-8 continuation payload mask (`0x3F`).
-local UTF8_CONT_MASK = 63;
-
-/// UTF-8 continuation header mask (`0xC0`).
-local UTF8_CONT_TAG_MASK = 192;
-
-/// UTF-8 continuation header value (`0x80`).
-local UTF8_CONT_TAG = 128;
-
-/// UTF-8 1-continuation multiplier (`2^6`).
-local UTF8_SHIFT_1 = 64;
-
-/// UTF-8 2-continuation multiplier (`2^12`).
-local UTF8_SHIFT_2 = 4096;
-
-/// UTF-8 3-continuation multiplier (`2^18`).
-local UTF8_SHIFT_3 = 262144;
+local K = {
+  #utf8_ascii_limit -> 128,
+  #utf8_2b_limit -> 224,
+  #utf8_3b_limit -> 240,
+  #utf8_2b_mask -> 31,
+  #utf8_3b_mask -> 15,
+  #utf8_4b_mask -> 7,
+  #utf8_cont_mask -> 63,
+  #utf8_cont_tag_mask -> 192,
+  #utf8_cont_tag -> 128,
+  #utf8_shift_1 -> 64,
+  #utf8_shift_2 -> 4096,
+  #utf8_shift_3 -> 262144,
+  #ascii_comma -> 44,
+};
 
 /// Target ISA family for exhaustive intrinsic lowering and `--cpu-tiers` dispatch.
 ///
@@ -165,14 +145,16 @@ local is_unicode_ws(cp: int) -> bool {
 local utf8_decode_at(s: Utf8String, pos: int) -> (int, int) {
   b0 = s.byte_at(pos) else #outOfBounds -> 0;
   // Continuation bytes contribute their low 6 bits each.
-  c1 = bitAnd(s.byte_at(pos + 1) else #outOfBounds -> 0, UTF8_CONT_MASK);
-  c2 = bitAnd(s.byte_at(pos + 2) else #outOfBounds -> 0, UTF8_CONT_MASK);
-  c3 = bitAnd(s.byte_at(pos + 3) else #outOfBounds -> 0, UTF8_CONT_MASK);
-  if b0 < UTF8_ASCII_LIMIT { (b0, 1) } else if b0 < UTF8_2B_LIMIT {
-    (bitAnd(b0, UTF8_2B_MASK) * UTF8_SHIFT_1 + c1, 2)
-  } else if b0 < UTF8_3B_LIMIT {
-    (bitAnd(b0, UTF8_3B_MASK) * UTF8_SHIFT_2 + c1 * UTF8_SHIFT_1 + c2, 3)
-  } else { (bitAnd(b0, UTF8_4B_MASK) * UTF8_SHIFT_3 + c1 * UTF8_SHIFT_2 + c2 * UTF8_SHIFT_1 + c3, 4) }
+  c1 = bitAnd(s.byte_at(pos + 1) else #outOfBounds -> 0, K[#utf8_cont_mask]);
+  c2 = bitAnd(s.byte_at(pos + 2) else #outOfBounds -> 0, K[#utf8_cont_mask]);
+  c3 = bitAnd(s.byte_at(pos + 3) else #outOfBounds -> 0, K[#utf8_cont_mask]);
+  if b0 < K[#utf8_ascii_limit] { (b0, 1) } else if b0 < K[#utf8_2b_limit] {
+    (bitAnd(b0, K[#utf8_2b_mask]) * K[#utf8_shift_1] + c1, 2)
+  } else if b0 < K[#utf8_3b_limit] {
+    (bitAnd(b0, K[#utf8_3b_mask]) * K[#utf8_shift_2] + c1 * K[#utf8_shift_1] + c2, 3)
+  } else {
+    (bitAnd(b0, K[#utf8_4b_mask]) * K[#utf8_shift_3] + c1 * K[#utf8_shift_2] + c2 * K[#utf8_shift_1] + c3, 4)
+  }
 }
 
 /// Strips leading and trailing Unicode whitespace from [s], exactly as Rust `str::trim` does.
@@ -202,7 +184,8 @@ local trim_unicode(s: Utf8String) -> Utf8String {
     // Step back over continuation bytes (top two bits `10`) to the lead byte of the last scalar.
     lead = loop {
       initial .k = end - 1;
-      while k > lo && bitAnd(s.byte_at(k) else #outOfBounds -> 0, UTF8_CONT_TAG_MASK) == UTF8_CONT_TAG;
+      while k > lo
+        && bitAnd(s.byte_at(k) else #outOfBounds -> 0, K[#utf8_cont_tag_mask]) == K[#utf8_cont_tag];
       k' = k - 1;
     }.k;
     (cp, _w) = utf8_decode_at(s, lead);
@@ -295,9 +278,6 @@ cpu_tier_from_name(name: Utf8String, arch: TargetArch) -> CpuTierSpec | #err(Utf
   }
 }
 
-/// ASCII byte for `','` separating `--cpu-tiers` entries.
-local ASCII_COMMA = 44;
-
 /// Splits [s] on ASCII comma (`','`) into raw segment strings.
 local split_comma(s: Utf8String) -> [Utf8String] {
   n = s.byte_len;
@@ -315,7 +295,7 @@ local split_comma(s: Utf8String) -> [Utf8String] {
   last_start = loop k {
     initial .pos = 0;
     while k < n;
-    if (s.byte_at(k) else #outOfBounds -> 0) == ASCII_COMMA {
+    if (s.byte_at(k) else #outOfBounds -> 0) == K[#ascii_comma] {
       pos' = k + 1;
     };
   }.pos;

@@ -18,38 +18,19 @@ import zir.rc_plan.{OwnershipMode};
 /// Domain-separated version tag for [StaticMemoryPlan] BLAKE3 digests.
 local MEMORY_PLAN_HASH_TAG = "zed.zir.memory_plan.v1";
 
-/// Wire discriminant tag for `#scalar` (`0`).
-local CARD_TAG_SCALAR = 0;
-
-/// Wire discriminant tag for `#borrowed` (`1`).
-local CARD_TAG_BORROWED = 1;
-
-/// Wire discriminant tag for `#unique` (`2`).
-local CARD_TAG_UNIQUE = 2;
-
-/// Wire discriminant tag for `#knownShared` (`3`).
-local CARD_TAG_KNOWN_SHARED = 3;
-
-/// Wire discriminant tag for `#dynamic` (`4`).
-local CARD_TAG_DYNAMIC = 4;
-
-/// Wire discriminant tag for `#register` placement (`0`).
-local PLACEMENT_TAG_REGISTER = 0;
-
-/// Wire discriminant tag for `#stackLocal` placement (`1`).
-local PLACEMENT_TAG_STACK_LOCAL = 1;
-
-/// Wire discriminant tag for `#regionArena` placement (`2`).
-local PLACEMENT_TAG_REGION_ARENA = 2;
-
-/// Wire discriminant tag for `#heap` placement (`3`).
-local PLACEMENT_TAG_HEAP = 3;
-
-/// Bit shift for `unconditional_reuse` inside elision flag byte (`1`).
-local FLAG_SHIFT_REUSE = 1;
-
-/// Bit shift for `unconditional_dismantle` inside elision flag byte (`2`).
-local FLAG_SHIFT_DISMANTLE = 2;
+local K = {
+  #card_tag_scalar -> 0,
+  #card_tag_borrowed -> 1,
+  #card_tag_unique -> 2,
+  #card_tag_known_shared -> 3,
+  #card_tag_dynamic -> 4,
+  #placement_tag_register -> 0,
+  #placement_tag_stack_local -> 1,
+  #placement_tag_region_arena -> 2,
+  #placement_tag_heap -> 3,
+  #flag_shift_reuse -> 1,
+  #flag_shift_dismantle -> 2,
+};
 
 /// Static ownership cardinality lattice element for a ZIR value edge.
 ///
@@ -165,11 +146,11 @@ struct StaticMemoryPlan {
 /// ## Returns
 /// Wire discriminant byte (`0..=4`).
 static_card_tag(card: StaticCard) -> int = match card {
-  #scalar -> CARD_TAG_SCALAR,
-  #borrowed -> CARD_TAG_BORROWED,
-  #unique -> CARD_TAG_UNIQUE,
-  #knownShared -> CARD_TAG_KNOWN_SHARED,
-  #dynamic -> CARD_TAG_DYNAMIC,
+  #scalar -> K[#card_tag_scalar],
+  #borrowed -> K[#card_tag_borrowed],
+  #unique -> K[#card_tag_unique],
+  #knownShared -> K[#card_tag_known_shared],
+  #dynamic -> K[#card_tag_dynamic],
 };
 
 /// Returns `true` iff [card] is `#unique`.
@@ -272,10 +253,10 @@ region_elision_plan_empty() -> RegionElisionPlan = RegionElisionPlan(
 
 /// Writes a placement entry into [h] matching Rust `StaticMemoryPlan::digest`.
 local hash_placement(h: Hasher, pl: StaticPlacement) -> Hasher = match pl {
-  #register -> h.write_u8(PLACEMENT_TAG_REGISTER),
-  #stackLocal(rid) -> h.write_u8(PLACEMENT_TAG_STACK_LOCAL).write_u32(rid),
-  #regionArena(rid) -> h.write_u8(PLACEMENT_TAG_REGION_ARENA).write_u32(rid),
-  #heap -> h.write_u8(PLACEMENT_TAG_HEAP),
+  #register -> h.write_u8(K[#placement_tag_register]),
+  #stackLocal(rid) -> h.write_u8(K[#placement_tag_stack_local]).write_u32(rid),
+  #regionArena(rid) -> h.write_u8(K[#placement_tag_region_arena]).write_u32(rid),
+  #heap -> h.write_u8(K[#placement_tag_heap]),
 };
 
 /// Writes a nested `[[StaticCard]]` function table into [h].
@@ -324,8 +305,8 @@ static_memory_plan_digest(plan: StaticMemoryPlan) -> Digest {
     while i < plan.node_elisions.len;
     el = plan.node_elisions[i] else #outOfBounds -> def_el;
     b0 = if el.elide_cow_check then 1 else 0;
-    b1 = shl(if el.unconditional_reuse then 1 else 0, FLAG_SHIFT_REUSE);
-    b2 = shl(if el.unconditional_dismantle then 1 else 0, FLAG_SHIFT_DISMANTLE);
+    b1 = shl(if el.unconditional_reuse then 1 else 0, K[#flag_shift_reuse]);
+    b2 = shl(if el.unconditional_dismantle then 1 else 0, K[#flag_shift_dismantle]);
     flags = bitOr(b0, bitOr(b1, b2));
     acc' = acc
       .write_u32(i)

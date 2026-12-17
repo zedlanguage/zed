@@ -15,20 +15,13 @@ import span.types.{u32_max};
 
 import num.rat.{Rat, rat_new, rat_zero};
 
-/// Named constant `BYTES_BITS_PER_BYTE`.
-local BYTES_BITS_PER_BYTE = 8;
-
-/// Named constant `BYTES_BYTE_MASK`.
-local BYTES_BYTE_MASK = 255;
-
-/// Named constant `BYTES_BYTE_BASE`.
-local BYTES_BYTE_BASE = 256;
-
-/// Named constant `BYTES_SIGN_BIT`.
-local BYTES_SIGN_BIT = 128;
-
-/// Named constant `BYTES_F32_WIDTH`.
-local BYTES_F32_WIDTH = 4;
+local K = {
+  #bytes_bits_per_byte -> 8,
+  #bytes_byte_mask -> 255,
+  #bytes_byte_base -> 256,
+  #bytes_sign_bit -> 128,
+  #bytes_f32_width -> 4,
+};
 
 /// Named constant `BYTES_U64_MASK`.
 local bytes_u64_mask() -> int = 18446744073709551615;
@@ -71,12 +64,12 @@ int_fits_u32(v: int) -> bool {
 int_to_le_bytes(v: int, width: int) -> [int] {
   // Clamp byte width to `>= 1` and shift negative inputs into unsigned domain.
   w = if width < 1 then 1 else width;
-  bits = w * BYTES_BITS_PER_BYTE;
+  bits = w * K[#bytes_bits_per_byte];
   u = if v < 0 then v + shl(1, bits) else v;
   loop i {
     initial .out: [int] = [];
     while i < w;
-    out' = out.push(bitAnd(shr(u, i * BYTES_BITS_PER_BYTE), BYTES_BYTE_MASK));
+    out' = out.push(bitAnd(shr(u, i * K[#bytes_bits_per_byte]), K[#bytes_byte_mask]));
   }.out
 }
 
@@ -94,8 +87,8 @@ le_bytes_to_uint(bs: [int], off: int, width: int) -> int {
   loop i {
     initial .acc = 0;
     while i < width;
-    b = bitAnd(bs[off + i] else #outOfBounds -> 0, BYTES_BYTE_MASK);
-    acc' = acc + shl(b, i * BYTES_BITS_PER_BYTE);
+    b = bitAnd(bs[off + i] else #outOfBounds -> 0, K[#bytes_byte_mask]);
+    acc' = acc + shl(b, i * K[#bytes_bits_per_byte]);
   }.acc
 }
 
@@ -112,8 +105,8 @@ le_bytes_to_sint(bs: [int], off: int, width: int) -> int {
   // Clamp byte width to `>= 1` and sign-extend from `2^(8*w - 1)`.
   w = if width < 1 then 1 else width;
   u = le_bytes_to_uint(bs, off, w);
-  sign_bit = shl(1, w * BYTES_BITS_PER_BYTE - 1);
-  if u >= sign_bit then u - shl(1, w * BYTES_BITS_PER_BYTE) else u
+  sign_bit = shl(1, w * K[#bytes_bits_per_byte] - 1);
+  if u >= sign_bit then u - shl(1, w * K[#bytes_bits_per_byte]) else u
 }
 
 /// Converts a single ASCII/UTF-8 byte list (`0..=255`) into a `Utf8String` when valid UTF-8.
@@ -128,7 +121,7 @@ byte_list_to_str(bs: [int]) -> Utf8String | #badEncoding {
   raw = loop i {
     initial .acc = Bytes();
     while i < bs.len;
-    b = bitAnd(bs[i] else #outOfBounds -> 0, BYTES_BYTE_MASK);
+    b = bitAnd(bs[i] else #outOfBounds -> 0, K[#bytes_byte_mask]);
     acc' = acc ++ Bytes(b);
   }.acc;
   str_from_bytes(raw)
@@ -150,12 +143,12 @@ int_to_signed_bytes_be(n: int) -> [int] {
       initial .le: [int] = [];
       initial done = false;
       while !done;
-      byte = bitAnd(cur, BYTES_BYTE_MASK);
+      byte = bitAnd(cur, K[#bytes_byte_mask]);
       le1 = le.push(byte);
       // Arithmetic right shift by 8 bits (floor division by 256).
-      nxt = if cur >= 0 then shr(cur, BYTES_BITS_PER_BYTE) else (cur - byte) div BYTES_BYTE_BASE;
-      sign_ok = if nxt == 0 then byte < BYTES_SIGN_BIT else if nxt == -1 then byte
-        >= BYTES_SIGN_BIT else false;
+      nxt = if cur >= 0 then shr(cur, K[#bytes_bits_per_byte]) else (cur - byte) div K[#bytes_byte_base];
+      sign_ok = if nxt == 0 then byte < K[#bytes_sign_bit] else if nxt == -1 then byte
+        >= K[#bytes_sign_bit] else false;
       le' = le1;
       cur' = nxt;
       if sign_ok {
@@ -182,13 +175,13 @@ int_to_signed_bytes_be(n: int) -> [int] {
 int_from_signed_bytes_be(bs: [int]) -> int {
   // Empty decodes as 0; leading byte sign-extends via negative start when >= 128.
   if bs.len == 0 { 0 } else {
-    first = bitAnd(bs[0] else #outOfBounds -> 0, BYTES_BYTE_MASK);
-    init = if first >= BYTES_SIGN_BIT then first - BYTES_BYTE_BASE else first;
+    first = bitAnd(bs[0] else #outOfBounds -> 0, K[#bytes_byte_mask]);
+    init = if first >= K[#bytes_sign_bit] then first - K[#bytes_byte_base] else first;
     loop i {
       initial .acc = init;
       while i + 1 < bs.len;
-      b = bitAnd(bs[i + 1] else #outOfBounds -> 0, BYTES_BYTE_MASK);
-      acc' = acc * BYTES_BYTE_BASE + b;
+      b = bitAnd(bs[i + 1] else #outOfBounds -> 0, K[#bytes_byte_mask]);
+      acc' = acc * K[#bytes_byte_base] + b;
     }.acc
   }
 }
@@ -244,7 +237,7 @@ rat_from_ints(num: int, den: int) -> Rat | #zeroDen = if den == 0 { #zeroDen } e
 /// ## Returns
 /// `true` iff `bs == [b0, b1, b2, b3]`.
 bytes_eq4(bs: [int], b0: int, b1: int, b2: int, b3: int) -> bool {
-  bs.len == BYTES_F32_WIDTH
+  bs.len == K[#bytes_f32_width]
     && (bs[0] else #outOfBounds -> -1) == b0
     && (bs[1] else #outOfBounds -> -1) == b1
     && (bs[2] else #outOfBounds -> -1) == b2

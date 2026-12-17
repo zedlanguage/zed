@@ -5,6 +5,8 @@
 //!
 //! Node rebuilding (`rebuild_nodes` and its helpers) is in `tree_shake/rebuild_nodes.zed`.
 
+import intern.interner.{StringInterner};
+
 import zir.error.{ZirError};
 
 import zir.facts.{EdgeFact};
@@ -37,10 +39,11 @@ import zir.tree_shake.types.{Reachability, TreeShakeRes, TreeShakeStats};
 ///
 /// ## Returns
 /// `#ok((shaken_module, stats))` or `#err(ZirError)`.
-rebuild_shaken_module(m: ZirModule, reach: Reachability) -> TreeShakeRes = match remap_tables_build(
-  m,
-  reach,
-) {
+rebuild_shaken_module(
+  m: ZirModule,
+  reach: Reachability,
+  interner: StringInterner,
+) -> TreeShakeRes = match remap_tables_build(m, reach) {
   #err(e) -> #err(e),
   #ok(maps0) -> match remap_dag_schedules(m, maps0) {
     #err(e) -> #err(e),
@@ -61,7 +64,7 @@ rebuild_shaken_module(m: ZirModule, reach: Reachability) -> TreeShakeRes = match
           #err(e) -> #err(e),
           #ok(s2) -> match rebuild_values_and_facts(m, maps, s2) {
             #err(e) -> #err(e),
-            #ok(s3) -> match remap_metadata_and_plans(m, maps, s3) {
+            #ok(s3) -> match remap_metadata_and_plans(m, maps, interner, s3) {
               #err(e) -> #err(e),
               #ok(shaken) -> #ok((shaken, shake_stats(m, shaken, maps))),
             },

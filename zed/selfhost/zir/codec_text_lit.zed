@@ -29,47 +29,22 @@ import span.types.{Span};
 
 import zir.bytes.{str_to_byte_list};
 
-/// Named constant `CTL_MAX_INT_BITS`.
-local CTL_MAX_INT_BITS = 13600;
-
-/// Named constant `CTL_TAB`.
-local CTL_TAB = 9;
-
-/// Named constant `CTL_LF`.
-local CTL_LF = 10;
-
-/// Named constant `CTL_CR`.
-local CTL_CR = 13;
-
-/// Named constant `CTL_PRINTABLE_MIN`.
-local CTL_PRINTABLE_MIN = 32;
-
-/// Named constant `CTL_DQUOTE`.
-local CTL_DQUOTE = 34;
-
-/// Named constant `CTL_BACKSLASH`.
-local CTL_BACKSLASH = 92;
-
-/// Named constant `CTL_PRINTABLE_MAX`.
-local CTL_PRINTABLE_MAX = 126;
-
-/// Named constant `CTL_BYTE_MASK`.
-local CTL_BYTE_MASK = 255;
-
-/// Named constant `CTL_NIBBLE_SHIFT`.
-local CTL_NIBBLE_SHIFT = 4;
-
-/// Named constant `CTL_NIBBLE_MASK`.
-local CTL_NIBBLE_MASK = 15;
-
-/// Named constant `CTL_DEC_RADIX`.
-local CTL_DEC_RADIX = 10;
-
-/// Named constant `CTL_ASCII_ZERO`.
-local CTL_ASCII_ZERO = 48;
-
-/// Named constant `CTL_HEX_LOWER_OFF`.
-local CTL_HEX_LOWER_OFF = 87;
+local K = {
+  #ctl_max_int_bits -> 13600,
+  #ctl_tab -> 9,
+  #ctl_lf -> 10,
+  #ctl_cr -> 13,
+  #ctl_printable_min -> 32,
+  #ctl_dquote -> 34,
+  #ctl_backslash -> 92,
+  #ctl_printable_max -> 126,
+  #ctl_byte_mask -> 255,
+  #ctl_nibble_shift -> 4,
+  #ctl_nibble_mask -> 15,
+  #ctl_dec_radix -> 10,
+  #ctl_ascii_zero -> 48,
+  #ctl_hex_lower_off -> 87,
+};
 
 /// Formats [val] in decimal when `bit_len <= 13_600` or linear-time `#x<hex>` / `-#x<hex>`.
 ///
@@ -78,7 +53,7 @@ local CTL_HEX_LOWER_OFF = 87;
 /// ## Params
 /// - [val]: Arbitrary-precision signed integer.
 format_int_text(val: int) -> Utf8String {
-  if int_bit_len(val) > CTL_MAX_INT_BITS {
+  if int_bit_len(val) > K[#ctl_max_int_bits] {
     pfx = if val < 0 then "-#x" else "#x";
     pfx ++ int_to_hex_mag(val)
   } else { int_dec_str(val) }
@@ -101,11 +76,12 @@ format_escaped_str(text: Utf8String) -> Utf8String {
         cur' = TextLexer(bytes: cur.bytes, pos: cur.bytes.len, line: cur.line, col: cur.col);
       },
       (nxt, cp) -> {
-        piece = if cp == CTL_BACKSLASH { "\\\\" } else if cp == CTL_DQUOTE { "\\\"" } else if cp == CTL_LF {
-          "\\n"
-        } else if cp == CTL_CR { "\\r" } else if cp == CTL_TAB { "\\t" } else if cp == 0 { "\\0" } else if cp
-          >= CTL_PRINTABLE_MIN
-          && cp <= CTL_PRINTABLE_MAX { from_codepoint(cp) } else { "\\u{" ++ int_to_hex_mag(cp) ++ "}" };
+        piece = if cp == K[#ctl_backslash] { "\\\\" } else if cp == K[#ctl_dquote] { "\\\"" } else if cp
+          == K[#ctl_lf] { "\\n" } else if cp == K[#ctl_cr] { "\\r" } else if cp == K[#ctl_tab] {
+          "\\t"
+        } else if cp == 0 { "\\0" } else if cp >= 0x20 && cp <= 0x7E { from_codepoint(cp) } else {
+          "\\u{" ++ int_to_hex_mag(cp) ++ "}"
+        };
         cur' = nxt;
         out' = out ++ piece;
       },
@@ -124,11 +100,15 @@ format_hex_bytes(bs: [int]) -> Utf8String {
   loop i {
     initial .out = "";
     while i < bs.len;
-    b = bitAnd(bs[i] else #outOfBounds -> 0, CTL_BYTE_MASK);
-    hi = shr(b, CTL_NIBBLE_SHIFT);
-    lo = bitAnd(b, CTL_NIBBLE_MASK);
-    c1 = from_codepoint(if hi < CTL_DEC_RADIX then CTL_ASCII_ZERO + hi else CTL_HEX_LOWER_OFF + hi);
-    c2 = from_codepoint(if lo < CTL_DEC_RADIX then CTL_ASCII_ZERO + lo else CTL_HEX_LOWER_OFF + lo);
+    b = bitAnd(bs[i] else #outOfBounds -> 0, K[#ctl_byte_mask]);
+    hi = shr(b, K[#ctl_nibble_shift]);
+    lo = bitAnd(b, K[#ctl_nibble_mask]);
+    c1 = from_codepoint(
+      if hi < K[#ctl_dec_radix] then K[#ctl_ascii_zero] + hi else K[#ctl_hex_lower_off] + hi,
+    );
+    c2 = from_codepoint(
+      if lo < K[#ctl_dec_radix] then K[#ctl_ascii_zero] + lo else K[#ctl_hex_lower_off] + lo,
+    );
     out' = out ++ c1 ++ c2;
   }.out
 }

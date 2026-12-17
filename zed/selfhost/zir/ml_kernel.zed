@@ -20,20 +20,20 @@ import zir.ir_ids.{NodeId};
 
 import zir.ml_kernel_fusion.{PhysDim};
 
-/// 4-bit quantized code width.
-local BITS_4 = 4;
-
-/// 8-bit quantized code width / bits per byte.
-local BITS_8 = 8;
-
-/// 16-element quantization group size (NVFP4).
-local GROUP_16 = 16;
-
-/// 32-element quantization group size.
-local GROUP_32 = 32;
-
-/// Bitmask for a single unsigned byte (`0xFF`).
-local BYTE_MASK = 255;
+local K = {
+  #bits_4 -> 4,
+  #bits_8 -> 8,
+  #group_16 -> 16,
+  #group_32 -> 32,
+  #byte_mask -> 255,
+  #e4m3_exp_shift -> 3,
+  #e4m3_exp_mask -> 0xF,
+  #e4m3_man_mask -> 0x7,
+  #e4m3_sign_mask -> 0x80,
+  #e2m1_code_mask -> 0xF,
+  #e2m1_exp_mask -> 0x3,
+  #e2m1_sign_mask -> 0x8,
+};
 
 /// Digest tag for [QuantKernelPlan] (`0xA1`).
 QUANT_PLAN_TAG = 0xA1;
@@ -92,7 +92,7 @@ quant_format_tag(f: QuantFormat) -> int = match f {
   #i2 -> 1,
   #i4 -> 2,
   #i8 -> 3,
-  #q4k -> BITS_4,
+  #q4k -> K[#bits_4],
   #q80 -> 5,
   #fp8E4m3 -> 6,
   #mxFp4 -> 7,
@@ -108,13 +108,13 @@ quant_format_tag(f: QuantFormat) -> int = match f {
 /// `2`, `4`, or `8`.
 quant_format_code_bits(f: QuantFormat) -> int[1..=8] = match f {
   #i2 -> 2,
-  #i4 -> BITS_4,
-  #q4k -> BITS_4,
-  #mxFp4 -> BITS_4,
-  #nvFp4 -> BITS_4,
-  #i8 -> BITS_8,
-  #q80 -> BITS_8,
-  #fp8E4m3 -> BITS_8,
+  #i4 -> K[#bits_4],
+  #q4k -> K[#bits_4],
+  #mxFp4 -> K[#bits_4],
+  #nvFp4 -> K[#bits_4],
+  #i8 -> K[#bits_8],
+  #q80 -> K[#bits_8],
+  #fp8E4m3 -> K[#bits_8],
 };
 
 /// Canonical scale block length (`0` = one per-tensor scale; `QuantFormat::canonical_block`).
@@ -126,13 +126,13 @@ quant_format_code_bits(f: QuantFormat) -> int[1..=8] = match f {
 /// `0`, `16`, or `32`.
 quant_format_canonical_block(f: QuantFormat) -> int = match f {
   #i8 -> 0,
-  #nvFp4 -> GROUP_16,
-  #i2 -> GROUP_32,
-  #i4 -> GROUP_32,
-  #q4k -> GROUP_32,
-  #q80 -> GROUP_32,
-  #fp8E4m3 -> GROUP_32,
-  #mxFp4 -> GROUP_32,
+  #nvFp4 -> K[#group_16],
+  #i2 -> K[#group_32],
+  #i4 -> K[#group_32],
+  #q4k -> K[#group_32],
+  #q80 -> K[#group_32],
+  #fp8E4m3 -> K[#group_32],
+  #mxFp4 -> K[#group_32],
 };
 
 /// `true` when codes decode through a value table instead of integer conversion (`QuantFormat::lut_decoded`).
@@ -165,33 +165,12 @@ quant_format_canonical_codec(f: QuantFormat) -> QuantCodec {
   zp = match f { #i2 -> 2, #i4 -> 8, #q4k -> 8, _ -> 0 };
   raw = match f { #i8 -> true, #q80 -> true, _ -> false };
   QuantCodec(
-    codes_per_word: if raw then 1 else BITS_8 div bits,
+    codes_per_word: if raw then 1 else K[#bits_8] div bits,
     mask: if raw then 0 else shl(1, bits) - 1,
     zero_point: zp,
     lut: quant_format_lut_decoded(f),
   )
 }
-
-/// OCP FP8 `E4M3` exponent bit shift (3 mantissa bits below).
-local E4M3_EXP_SHIFT = 3;
-
-/// OCP FP8 `E4M3` 4-bit exponent field mask (`0xF`).
-local E4M3_EXP_MASK = 0xF;
-
-/// OCP FP8 `E4M3` 3-bit mantissa field mask (`0x7`).
-local E4M3_MAN_MASK = 0x7;
-
-/// OCP FP8 `E4M3` sign bit mask (`0x80`).
-local E4M3_SIGN_MASK = 0x80;
-
-/// OCP FP4 `E2M1` 4-bit code mask (`0xF`).
-local E2M1_CODE_MASK = 0xF;
-
-/// OCP FP4 `E2M1` 2-bit exponent field mask (`0x3`).
-local E2M1_EXP_MASK = 0x3;
-
-/// OCP FP4 `E2M1` sign bit mask (`0x8`).
-local E2M1_SIGN_MASK = 0x8;
 
 /// Exact OCP FP8 `E4M3` decode (bias 7, no infinities, `S.1111.111` is NaN).
 ///
@@ -201,12 +180,12 @@ local E2M1_SIGN_MASK = 0x8;
 /// ## Returns
 /// Exact decoded `f64` value.
 local decode_e4m3(code: int) -> f64 {
-  c = bitAnd(code, BYTE_MASK);
-  exp_v = bitAnd(shr(c, E4M3_EXP_SHIFT), E4M3_EXP_MASK);
-  man = bitAnd(c, E4M3_MAN_MASK);
-  if exp_v == E4M3_EXP_MASK && man == E4M3_MAN_MASK { f64_from_bits(CANON_F64_NAN_BITS) } else {
+  c = bitAnd(code, K[#byte_mask]);
+  exp_v = bitAnd(shr(c, K[#e4m3_exp_shift]), K[#e4m3_exp_mask]);
+  man = bitAnd(c, K[#e4m3_man_mask]);
+  if exp_v == K[#e4m3_exp_mask] && man == K[#e4m3_man_mask] { f64_from_bits(CANON_F64_NAN_BITS) } else {
     mag = if exp_v == 0 then f64_scale_pow2(f64(man), -9) else f64_scale_pow2(f64(8 + man), exp_v - 10);
-    if bitAnd(c, E4M3_SIGN_MASK) == 0 then mag else -mag
+    if bitAnd(c, K[#e4m3_sign_mask]) == 0 then mag else -mag
   }
 }
 
@@ -218,11 +197,11 @@ local decode_e4m3(code: int) -> f64 {
 /// ## Returns
 /// Exact decoded `f64` value.
 local decode_e2m1(code: int) -> f64 {
-  c = bitAnd(code, E2M1_CODE_MASK);
-  exp_v = bitAnd(shr(c, 1), E2M1_EXP_MASK);
+  c = bitAnd(code, K[#e2m1_code_mask]);
+  exp_v = bitAnd(shr(c, 1), K[#e2m1_exp_mask]);
   man = bitAnd(c, 1);
   mag = if exp_v == 0 then f64(man) * 0.5 else f64_scale_pow2(f64(2 + man), exp_v - 2);
-  if bitAnd(c, E2M1_SIGN_MASK) == 0 then mag else -mag
+  if bitAnd(c, K[#e2m1_sign_mask]) == 0 then mag else -mag
 }
 
 /// Exact decoded value of one raw [code] before block scaling (`QuantFormat::decode`).
@@ -247,11 +226,11 @@ quant_format_decode(f: QuantFormat, code: int) -> f64 = match f {
     f64(bitAnd(code, codec.mask) - codec.zero_point)
   },
   #i8 -> {
-    byte = bitAnd(code, BYTE_MASK);
+    byte = bitAnd(code, K[#byte_mask]);
     f64(if byte >= 128 then byte - 256 else byte)
   },
   #q80 -> {
-    byte = bitAnd(code, BYTE_MASK);
+    byte = bitAnd(code, K[#byte_mask]);
     f64(if byte >= 128 then byte - 256 else byte)
   },
   #fp8E4m3 -> decode_e4m3(code),

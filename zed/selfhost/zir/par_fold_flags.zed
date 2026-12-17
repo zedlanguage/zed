@@ -2,44 +2,22 @@
 //!
 //! Mirrors: crates/zed-zir/src/par_fold_flags.rs
 
-/// Named constant `PFF_OP_MAX`.
-local PFF_OP_MAX = 4;
-
-/// Named constant `PFF_OP_AND`.
-local PFF_OP_AND = 5;
-
-/// Named constant `PFF_OP_OR`.
-local PFF_OP_OR = 6;
-
-/// Named constant `PFF_OP_BIT_AND`.
-local PFF_OP_BIT_AND = 7;
-
-/// Named constant `PFF_OP_BIT_OR`.
-local PFF_OP_BIT_OR = 8;
-
-/// Named constant `PFF_OP_BIT_XOR`.
-local PFF_OP_BIT_XOR = 9;
-
-/// Named constant `PFF_OP_PAR_AND`.
-local PFF_OP_PAR_AND = 10;
-
-/// Named constant `PFF_OP_PAR_OR`.
-local PFF_OP_PAR_OR = 11;
-
-/// Named constant `PFF_FLAG_EMPTY_ATOM`.
-local PFF_FLAG_EMPTY_ATOM = 256;
-
-/// Named constant `PFF_OP_MASK`.
-local PFF_OP_MASK = 15;
-
-/// Named constant `PFF_POLICY_SHIFT`.
-local PFF_POLICY_SHIFT = 4;
-
-/// Named constant `PFF_CARRIER_SHIFT`.
-local PFF_CARRIER_SHIFT = 6;
-
-/// Named constant `PFF_RAW_MAX`.
-local PFF_RAW_MAX = 511;
+local K = {
+  #pff_op_max -> 4,
+  #pff_op_and -> 5,
+  #pff_op_or -> 6,
+  #pff_op_bit_and -> 7,
+  #pff_op_bit_or -> 8,
+  #pff_op_bit_xor -> 9,
+  #pff_op_par_and -> 10,
+  #pff_op_par_or -> 11,
+  #pff_flag_empty_atom -> 256,
+  #pff_op_mask -> 15,
+  #pff_policy_shift -> 4,
+  #pff_carrier_shift -> 6,
+  #pff_raw_max -> 511,
+  #pff_two_bit_mask -> 0x3,
+};
 
 /// Combiner opcode for addition (`+`, `1`).
 par_fold_op_add() -> int = 1;
@@ -51,28 +29,28 @@ par_fold_op_mul() -> int = 2;
 par_fold_op_min() -> int = 3;
 
 /// Combiner opcode for maximum (`max`, `4`).
-par_fold_op_max() -> int = PFF_OP_MAX;
+par_fold_op_max() -> int = K[#pff_op_max];
 
 /// Combiner opcode for boolean conjunction (`&&`, `5`).
-par_fold_op_and() -> int = PFF_OP_AND;
+par_fold_op_and() -> int = K[#pff_op_and];
 
 /// Combiner opcode for boolean disjunction (`||`, `6`).
-par_fold_op_or() -> int = PFF_OP_OR;
+par_fold_op_or() -> int = K[#pff_op_or];
 
 /// Combiner opcode for bitwise AND (`7`).
-par_fold_op_bit_and() -> int = PFF_OP_BIT_AND;
+par_fold_op_bit_and() -> int = K[#pff_op_bit_and];
 
 /// Combiner opcode for bitwise OR (`8`).
-par_fold_op_bit_or() -> int = PFF_OP_BIT_OR;
+par_fold_op_bit_or() -> int = K[#pff_op_bit_or];
 
 /// Combiner opcode for bitwise XOR (`9`).
-par_fold_op_bit_xor() -> int = PFF_OP_BIT_XOR;
+par_fold_op_bit_xor() -> int = K[#pff_op_bit_xor];
 
 /// Combiner opcode for parallel boolean conjunction (`&&&`, `10`).
-par_fold_op_par_and() -> int = PFF_OP_PAR_AND;
+par_fold_op_par_and() -> int = K[#pff_op_par_and];
 
 /// Combiner opcode for parallel boolean disjunction (`|||`, `11`).
-par_fold_op_par_or() -> int = PFF_OP_PAR_OR;
+par_fold_op_par_or() -> int = K[#pff_op_par_or];
 
 /// Evaluation policy: canonical balanced binary-decomposition tree (`0`).
 par_fold_policy_canonical_tree() -> int = 0;
@@ -96,7 +74,7 @@ par_fold_carrier_f64() -> int = 2;
 par_fold_carrier_bool() -> int = 3;
 
 /// Flag bit (`256 = 1 << 8`) instructing `#parFold` to return `#empty` on empty input.
-flag_empty_atom() -> int = PFF_FLAG_EMPTY_ATOM;
+flag_empty_atom() -> int = K[#pff_flag_empty_atom];
 
 /// Decoded `#parFold` descriptor carried in operand `1`.
 ///
@@ -106,9 +84,6 @@ flag_empty_atom() -> int = PFF_FLAG_EMPTY_ATOM;
 /// - [carrier]: Element carrier hint (`0..=3`).
 /// - [empty_returns_atom]: `true` when empty input produces `#empty` instead of an identity.
 struct ParFoldFlags { op: int, policy: int, carrier: int, empty_returns_atom: bool }
-
-/// Two-bit field mask (`0x3`) for the packed policy and carrier fields.
-local PFF_TWO_BIT_MASK = 0x3;
 
 /// Encodes [f] into its canonical packed 9-bit non-negative integer flag word.
 ///
@@ -120,10 +95,10 @@ local PFF_TWO_BIT_MASK = 0x3;
 par_fold_flags_encode(f: ParFoldFlags) -> int {
   // Pack op (4b), policy (2b), carrier (2b), and optional empty-atom flag (bit 8).
   base = bitOr(
-    bitAnd(f.op, PFF_OP_MASK),
+    bitAnd(f.op, K[#pff_op_mask]),
     bitOr(
-      shl(bitAnd(f.policy, PFF_TWO_BIT_MASK), PFF_POLICY_SHIFT),
-      shl(bitAnd(f.carrier, PFF_TWO_BIT_MASK), PFF_CARRIER_SHIFT),
+      shl(bitAnd(f.policy, K[#pff_two_bit_mask]), K[#pff_policy_shift]),
+      shl(bitAnd(f.carrier, K[#pff_two_bit_mask]), K[#pff_carrier_shift]),
     ),
   );
   if f.empty_returns_atom then bitOr(base, flag_empty_atom()) else base
@@ -138,10 +113,10 @@ par_fold_flags_encode(f: ParFoldFlags) -> int {
 /// `#some(ParFoldFlags)` when valid, or `#none` on out-of-range op, policy, or high bits.
 par_fold_flags_decode(raw: int) -> #none | #some(ParFoldFlags) {
   // Reject negative integers or bits above bit 8 (`0x1ff = 511`).
-  if raw < 0 || raw > PFF_RAW_MAX { #none } else {
-    op = bitAnd(raw, PFF_OP_MASK);
-    policy = bitAnd(shr(raw, PFF_POLICY_SHIFT), PFF_TWO_BIT_MASK);
-    carrier = bitAnd(shr(raw, PFF_CARRIER_SHIFT), PFF_TWO_BIT_MASK);
+  if raw < 0 || raw > K[#pff_raw_max] { #none } else {
+    op = bitAnd(raw, K[#pff_op_mask]);
+    policy = bitAnd(shr(raw, K[#pff_policy_shift]), K[#pff_two_bit_mask]);
+    carrier = bitAnd(shr(raw, K[#pff_carrier_shift]), K[#pff_two_bit_mask]);
     // Reject unknown combiner opcodes (`0`, `12..=15`) and reserved policy `3`.
     if op < par_fold_op_add() || op > par_fold_op_par_or() || policy > par_fold_policy_exact_f64() {
       #none

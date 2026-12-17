@@ -6,6 +6,8 @@
 //! The attached plan tables are remapped in `tree_shake/meta_plans.zed`. Every dangling reference fails
 //! closed with a `ZirError`.
 
+import intern.interner.{StringInterner};
+
 import zir.error.{ZirError};
 
 import zir.ir.{ZirModule};
@@ -111,7 +113,9 @@ local remap_dag_chunks(chunks: [DagChunkMeta], maps: RemapTables) -> #ok([DagChu
 ///
 /// ## Returns
 /// `#ok(updated_shaken)` or `#err(ZirError)`.
-remap_metadata_and_plans(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> #ok(ZirModule)
+remap_metadata_and_plans(m: ZirModule, maps: RemapTables, interner: StringInterner, shaken: ZirModule) -> #ok(
+  ZirModule,
+)
   | #err(ZirError) = match remap_keypaths(m, maps) {
   #err(e) -> #err(e),
   #ok(kps) -> match remap_remaps(m, maps) {
@@ -120,9 +124,9 @@ remap_metadata_and_plans(m: ZirModule, maps: RemapTables, shaken: ZirModule) -> 
       #err(e) -> #err(e),
       #ok(ddgs) -> match remap_par_fork_plans(m, maps) {
         #err(e) -> #err(e),
-        #ok(pfs) -> match remap_patch_plans(m, maps) {
+        #ok(pfs) -> match remap_patch_plans(m, maps, interner) {
           #err(e) -> #err(e),
-          #ok(pps) -> match remap_splice_plans(m, maps) {
+          #ok(pps) -> match remap_splice_plans(m, maps, interner) {
             #err(e) -> #err(e),
             #ok(sps) -> {
               next = shaken with {

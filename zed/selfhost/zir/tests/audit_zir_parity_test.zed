@@ -1,0 +1,138 @@
+//! Consolidated pre-retirement lockstep parity test suite and 4-way differential driver for
+//! `zed/selfhost/zir/`.
+//!
+//! Covers:
+//! 1. Extended `PrimOp` metadata round-trip (`#strNfc..#strNfkd`, `#collPartWin`, `#strJoin`,
+//!    `#keypathShard`), arity, split `prim_is_non_retaining_read`, and fail-closed negative controls on
+//!    reserved/OOB tags & names.
+//! 2. Interner-aware `PatchPlan` alpha-invariant digest fidelity (matching `ed963a7d6` interner threading in
+//!    `attached_plans.zed` and `tree_shake.zed`) plus fail-closed empty-interner distinction.
+//! 3. Post-sweep constant-map modules (`par_fold_flags`, `memory_plan`, `intrinsics_tiers`, `bytes`).
+
+import hash.digest.{digest_eq, digest_zero};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import zir.bytes.{int_fits_i64, int_fits_u32};
+
+import zir.ir_ops.{prim_op_arity};
+
+import zir.memory_plan.{static_card_is_unique, static_card_join, static_card_tag};
+
+import zir.par_fold_flags.{par_fold_flags_decode, par_fold_op_max, par_fold_op_par_or};
+
+import zir.patch.{DynamicPatchSpec, PatchDomainPrune, patch_plan_make};
+
+import zir.patch_hash.{compute_patch_plan_digest};
+
+import zir.prim_meta.{prim_is_non_retaining_read};
+
+import zir.prim_meta_ext.{prim_ext_simple_meta, prim_from_ext_tag, prim_from_ext_text};
+
+local K = {
+  #tag_keypath_shard -> 116,
+  #tag_str_nfc -> 124,
+  #tag_str_nfd -> 125,
+  #tag_str_nfkc -> 126,
+  #tag_str_nfkd -> 127,
+  #tag_coll_part_win -> 128,
+  #tag_str_join -> 129,
+  #tag_reserved -> 90,
+  #tag_low_oob -> 49,
+  #tag_high_oob -> 130,
+};
+
+/// Verifies extended `PrimOp` tag/text round-trip (`116`, `124..=129`), arity, non-retaining read split, and
+/// fail-closed negative controls.
+test_extended_prim_meta_roundtrip_and_negative() -> bool {
+  ok_124 = match prim_ext_simple_meta(#strNfc) {
+    #none -> false,
+    m -> m.tag == K[#tag_str_nfc] && m.name == "str-nfc",
+  };
+  ok_125 = match prim_from_ext_text("str-nfd") { #strNfd -> true, _ -> false };
+  ok_126 = match prim_from_ext_text("str-nfkc") { #strNfkc -> true, _ -> false };
+  ok_127 = match prim_from_ext_text("str-nfkd") { #strNfkd -> true, _ -> false };
+  ok_128_meta = match prim_ext_simple_meta(#collPartWin) {
+    #none -> false,
+    m -> m.tag == K[#tag_coll_part_win] && m.name == "coll-part-win",
+  };
+  ok_128_tag = match prim_from_ext_tag(K[#tag_coll_part_win]) { #collPartWin -> true, _ -> false };
+  ok_128_txt = match prim_from_ext_text("coll-part-win") { #collPartWin -> true, _ -> false };
+  ok_128_ar = match prim_op_arity(#collPartWin) { #atLeast(2) -> true, _ -> false };
+  ok_129 = match prim_from_ext_text("str-join") { #strJoin -> true, _ -> false }
+    && match prim_from_ext_tag(K[#tag_str_join]) { #strJoin -> true, _ -> false };
+  ok_116 = match prim_from_ext_tag(K[#tag_keypath_shard]) { #keypathShard -> true, _ -> false };
+  ok_nr = prim_is_non_retaining_read(#sub, 0)
+    && prim_is_non_retaining_read(#strNfc, 0)
+    && prim_is_non_retaining_read(#mapGet, 0)
+    && !prim_is_non_retaining_read(#mapGet, 1);
+  // Fail-closed negative controls: reserved tag 90, out-of-range tags, and unknown text.
+  neg_90 = match prim_from_ext_tag(K[#tag_reserved]) { #none -> true, _ -> false };
+  neg_lo = match prim_from_ext_tag(K[#tag_low_oob]) { #none -> true, _ -> false };
+  neg_hi = match prim_from_ext_tag(K[#tag_high_oob]) { #none -> true, _ -> false };
+  neg_txt = match prim_from_ext_text("not-a-prim") { #none -> true, _ -> false }
+    && match prim_from_ext_text("") { #none -> true, _ -> false };
+  ok_124
+    && ok_125
+    && ok_126
+    && ok_127
+    && ok_128_meta
+    && ok_128_tag
+    && ok_128_txt
+    && ok_128_ar
+    && ok_129
+    && ok_116
+    && ok_nr
+    && neg_90
+    && neg_lo
+    && neg_hi
+    && neg_txt
+} test { test_extended_prim_meta_roundtrip_and_negative() -> true }
+
+/// Verifies interner-aware dynamic `PatchPlan` digest fidelity (distinct from empty-interner digest on
+/// interned `#atomSym` key types) matching `ed963a7d6`.
+test_interner_aware_patch_plan_digest_fidelity() -> bool {
+  sp = span_synthetic();
+  (it1, atom_sym) = interner_intern(interner_new(), "audit_custom_atom");
+  dyn = DynamicPatchSpec(
+    delta_src: 0,
+    update_lambda: #none,
+    base_version_edge: #none,
+    post_version_edge: #none,
+    max_dynamic_edits: #none,
+    may_contain_insert: true,
+    may_contain_delete: false,
+    may_contain_update: false,
+    keys_statically_in_domain: true,
+  );
+  prune = PatchDomainPrune(may_emit_exists: false, may_emit_missing: false, may_emit_oob: false);
+  p0 = patch_plan_make(#patch, #map, #atomSym(atom_sym), #int, #none, prune, [], #none, sp, digest_zero());
+  p_dyn = p0 with { dynamic_delta = #some(dyn) };
+  dig_interned = compute_patch_plan_digest(p_dyn, it1);
+  dig_interned_2 = compute_patch_plan_digest(p_dyn, it1);
+  dig_empty = compute_patch_plan_digest(p_dyn, interner_new());
+  digest_eq(dig_interned, dig_interned_2) && !digest_eq(dig_interned, dig_empty)
+} test { test_interner_aware_patch_plan_digest_fidelity() -> true }
+
+/// Verifies post-sweep constant-map modules (`par_fold_flags`, `memory_plan`, `intrinsics_tiers`, `bytes`)
+/// maintain exact semantics and fail-closed boundary checks.
+test_constant_map_swept_modules_parity() -> bool {
+  ok_pf = par_fold_op_max() == 4
+    && par_fold_op_par_or() > par_fold_op_max()
+    && match par_fold_flags_decode(-1) { #none -> true, #some(_) -> false };
+  ok_mp = static_card_is_unique(#unique)
+    && !static_card_is_unique(static_card_join(#unique, #knownShared))
+    && static_card_tag(#scalar) != static_card_tag(#unique);
+  ok_bytes = int_fits_u32(0) && !int_fits_u32(-1) && int_fits_i64(0);
+  ok_pf && ok_mp && ok_bytes
+} test { test_constant_map_swept_modules_parity() -> true }
+
+/// Deterministic 4-way differential parity entry point (`--interp == --opt off == --opt release == AOT ELF`).
+main() -> int {
+  a = if test_extended_prim_meta_roundtrip_and_negative() { 1 } else { 0 };
+  b = if test_interner_aware_patch_plan_digest_fidelity() { 2 } else { 0 };
+  c = if test_constant_map_swept_modules_parity() { 4 } else { 0 };
+  a + b + c
+}

@@ -65,32 +65,19 @@ import intern.interner.{StringInterner};
 
 import span.types.{span_synthetic};
 
-/// ASCII `'F'` (`0x46`).
-local ASCII_F = 70;
-
-/// ASCII `'H'` (`0x48`).
-local ASCII_H = 72;
-
-/// ASCII `'P'` (`0x50`).
-local ASCII_P = 80;
-
-/// ASCII `'T'` (`0x54`).
-local ASCII_T = 84;
-
-/// ASCII `'W'` (`0x57`).
-local ASCII_W = 87;
-
-/// ASCII `'Z'` (`0x5A`).
-local ASCII_Z = 90;
+local K = {
+  #ascii_f -> 70,
+  #ascii_h -> 72,
+  #ascii_p -> 80,
+  #ascii_t -> 84,
+  #ascii_w -> 87,
+  #ascii_z -> 90,
+  #magic_len -> 4,
+  #sha256_bytes -> 32,
+};
 
 /// Witness frame 4-byte magic (`"ZTWF"`).
 local theta_witness_magic() -> [int] = [90, 84, 87, 70];
-
-/// Byte length of 4-byte frame magic headers.
-local MAGIC_LEN = 4;
-
-/// Byte length of a SHA-256 digest.
-local SHA256_BYTES = 32;
 
 /// Magic header of an encoded Theta plan: ASCII `"ZTHP"`.
 THETA_CODEC_MAGIC = [90, 84, 72, 80];
@@ -235,9 +222,9 @@ local decode_i64_vec(r: Reader) -> (Reader, [int]) | #err(ThetaError) {
 /// Decodes the optional `ZTWF` wavefront trailer if unread bytes remain.
 local decode_opt_wavefront(r: Reader) -> (Reader, #none | #some(ThetaWavefrontSpec)) | #err(ThetaError) {
   if reader_is_eof(r) { (r, #none) } else {
-    match reader_read_bytes(r, MAGIC_LEN) {
+    match reader_read_bytes(r, K[#magic_len]) {
       #err(_) -> #err(#codec("trailing bytes after payload")),
-      (r1, tag) -> if !bytes_eq4(tag, ASCII_Z, ASCII_T, ASCII_W, ASCII_F) {
+      (r1, tag) -> if !bytes_eq4(tag, K[#ascii_z], K[#ascii_t], K[#ascii_w], K[#ascii_f]) {
         #err(#codec("trailing bytes after payload"))
       } else {
         match decode_i64_vec(r1) {
@@ -324,7 +311,7 @@ local decode_theta_tail(
         #err(e) -> #err(e),
         (r3, step_count) -> match decode_key_only_split(r3) {
           #err(e) -> #err(e),
-          (r4, key_only_split) -> match reader_read_bytes(r4, SHA256_BYTES) {
+          (r4, key_only_split) -> match reader_read_bytes(r4, K[#sha256_bytes]) {
             #err(e) -> #err(e),
             (r5, dbytes) -> match decode_opt_wavefront(r5) {
               #err(e) -> #err(e),
@@ -367,9 +354,9 @@ local decode_theta_tail(
 decode_theta_plan(bytes: [int], interner: StringInterner) -> (StringInterner, ThetaLoopPlan)
   | #err(ThetaError) {
   r0 = reader_new(bytes);
-  match reader_read_bytes(r0, MAGIC_LEN) {
+  match reader_read_bytes(r0, K[#magic_len]) {
     #err(e) -> #err(e),
-    (r1, magic) -> if !bytes_eq4(magic, ASCII_Z, ASCII_T, ASCII_H, ASCII_P) {
+    (r1, magic) -> if !bytes_eq4(magic, K[#ascii_z], K[#ascii_t], K[#ascii_h], K[#ascii_p]) {
       #err(#codec("bad magic header"))
     } else {
       match reader_read_u16(r1) {

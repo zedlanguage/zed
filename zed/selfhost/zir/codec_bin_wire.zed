@@ -25,50 +25,23 @@ import zir.bytes.{int_fits_i64, int_to_le_bytes, int_to_signed_bytes_be, str_to_
 
 import num.int.{int_to_zed};
 
-/// Bitmask for a single unsigned byte (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Bit width of one byte (`8`).
-local BITS_PER_BYTE = 8;
-
-/// Byte width of a 64-bit little-endian integer.
-local U64_BYTES = 8;
-
-/// Binary wire tag for rational literal.
-local LIT_TAG_RAT = 3;
-
-/// Binary wire tag for `f64` literal.
-local LIT_TAG_F64 = 4;
-
-/// Binary wire tag for `f32` literal.
-local LIT_TAG_F32 = 5;
-
-/// Binary wire tag for string literal.
-local LIT_TAG_STR = 6;
-
-/// Binary wire tag for byte-slice literal.
-local LIT_TAG_BYTES = 7;
-
-/// Binary wire tag for atom literal.
-local LIT_TAG_ATOM = 8;
-
-/// Binary wire tag for `#int` type.
-local TY_TAG_INT = 3;
-
-/// Binary wire tag for `#rat` type.
-local TY_TAG_RAT = 4;
-
-/// Binary wire tag for `#f64` type.
-local TY_TAG_F64 = 5;
-
-/// Binary wire tag for `#f32` type.
-local TY_TAG_F32 = 6;
-
-/// Binary wire tag for `#str` type.
-local TY_TAG_STR = 7;
-
-/// Binary wire tag for `#bytes` type.
-local TY_TAG_BYTES = 8;
+local K = {
+  #byte_mask -> 255,
+  #bits_per_byte -> 8,
+  #u64_bytes -> 8,
+  #lit_tag_rat -> 3,
+  #lit_tag_f64 -> 4,
+  #lit_tag_f32 -> 5,
+  #lit_tag_str -> 6,
+  #lit_tag_bytes -> 7,
+  #lit_tag_atom -> 8,
+  #ty_tag_int -> 3,
+  #ty_tag_rat -> 4,
+  #ty_tag_f64 -> 5,
+  #ty_tag_f32 -> 6,
+  #ty_tag_str -> 7,
+  #ty_tag_bytes -> 8,
+};
 
 /// Four-byte binary magic prefix (`ZIR\0` = `[90, 73, 82, 0]`).
 BINARY_MAGIC = [90, 73, 82, 0];
@@ -162,7 +135,7 @@ sym_encoder_lookup(syms: SymEncoder, sym: SymId) -> int {
 /// - [out]: Byte accumulator.
 /// - [v]: Byte value.
 write_u8(out: [int], v: int) -> [int] {
-  out.push(bitAnd(v, BYTE_MASK))
+  out.push(bitAnd(v, K[#byte_mask]))
 }
 
 /// Appends one boolean wire byte (`0` for `false`, `1` for `true`) onto [out].
@@ -181,7 +154,7 @@ write_bool(out: [int], v: bool) -> [int] {
 /// - [v]: Unsigned 16-bit integer.
 write_u16(out: [int], v: int) -> [int] {
   // Emit low byte then high byte.
-  out.push(bitAnd(v, BYTE_MASK)).push(bitAnd(shr(v, BITS_PER_BYTE), BYTE_MASK))
+  out.push(bitAnd(v, K[#byte_mask])).push(bitAnd(shr(v, K[#bits_per_byte]), K[#byte_mask]))
 }
 
 /// Appends a 32-bit unsigned little-endian integer onto [out].
@@ -191,10 +164,10 @@ write_u16(out: [int], v: int) -> [int] {
 /// - [v]: Unsigned 32-bit integer.
 write_u32(out: [int], v: int) -> [int] {
   // Emit four 8-bit little-endian lanes.
-  b1 = out.push(bitAnd(v, BYTE_MASK));
-  b2 = b1.push(bitAnd(shr(v, BITS_PER_BYTE), BYTE_MASK));
-  b3 = b2.push(bitAnd(shr(v, 2 * BITS_PER_BYTE), BYTE_MASK));
-  b3.push(bitAnd(shr(v, 3 * BITS_PER_BYTE), BYTE_MASK))
+  b1 = out.push(bitAnd(v, K[#byte_mask]));
+  b2 = b1.push(bitAnd(shr(v, K[#bits_per_byte]), K[#byte_mask]));
+  b3 = b2.push(bitAnd(shr(v, 2 * K[#bits_per_byte]), K[#byte_mask]));
+  b3.push(bitAnd(shr(v, 3 * K[#bits_per_byte]), K[#byte_mask]))
 }
 
 /// Appends a 64-bit unsigned little-endian integer onto [out].
@@ -203,7 +176,7 @@ write_u32(out: [int], v: int) -> [int] {
 /// - [out]: Byte accumulator.
 /// - [v]: Unsigned 64-bit integer.
 write_u64(out: [int], v: int) -> [int] {
-  concat_ints(out, int_to_le_bytes(v, U64_BYTES))
+  concat_ints(out, int_to_le_bytes(v, K[#u64_bytes]))
 }
 
 /// Appends a 64-bit signed two's-complement little-endian integer onto [out].
@@ -212,7 +185,7 @@ write_u64(out: [int], v: int) -> [int] {
 /// - [out]: Byte accumulator.
 /// - [v]: Signed 64-bit integer.
 write_i64(out: [int], v: int) -> [int] {
-  concat_ints(out, int_to_le_bytes(v, U64_BYTES))
+  concat_ints(out, int_to_le_bytes(v, K[#u64_bytes]))
 }
 
 /// Appends a `u32`-clamped sequence length prefix onto [out].
@@ -325,12 +298,12 @@ write_const_val(out: [int], val: ConstVal, syms: SymEncoder) -> [int] {
     #unit -> out.push(0),
     #bool(b) -> write_bool(out.push(1), b),
     #int(n) -> write_int(out.push(2), n),
-    #rat(r) -> write_int(write_int(out.push(LIT_TAG_RAT), int_to_zed(r.num)), int_to_zed(r.den)),
-    #f64(f) -> write_u64(out.push(LIT_TAG_F64), f.bits),
-    #f32(f) -> write_u32(out.push(LIT_TAG_F32), f.bits),
-    #str(s) -> write_str_prefixed(out.push(LIT_TAG_STR), s),
-    #bytes(bs) -> write_bytes_prefixed(out.push(LIT_TAG_BYTES), bs),
-    #atom(sym) -> write_u32(out.push(LIT_TAG_ATOM), sym_encoder_lookup(syms, sym)),
+    #rat(r) -> write_int(write_int(out.push(K[#lit_tag_rat]), int_to_zed(r.num)), int_to_zed(r.den)),
+    #f64(f) -> write_u64(out.push(K[#lit_tag_f64]), f.bits),
+    #f32(f) -> write_u32(out.push(K[#lit_tag_f32]), f.bits),
+    #str(s) -> write_str_prefixed(out.push(K[#lit_tag_str]), s),
+    #bytes(bs) -> write_bytes_prefixed(out.push(K[#lit_tag_bytes]), bs),
+    #atom(sym) -> write_u32(out.push(K[#lit_tag_atom]), sym_encoder_lookup(syms, sym)),
   }
 }
 
@@ -437,12 +410,12 @@ local emit_type_step(out: [int], stk: [ZirType], ty: ZirType, syms: SymEncoder) 
     #unknown -> (out.push(0), stk),
     #unit -> (out.push(1), stk),
     #bool -> (out.push(2), stk),
-    #int -> (out.push(TY_TAG_INT), stk),
-    #rat -> (out.push(TY_TAG_RAT), stk),
-    #f64 -> (out.push(TY_TAG_F64), stk),
-    #f32 -> (out.push(TY_TAG_F32), stk),
-    #str -> (out.push(TY_TAG_STR), stk),
-    #bytes -> (out.push(TY_TAG_BYTES), stk),
+    #int -> (out.push(K[#ty_tag_int]), stk),
+    #rat -> (out.push(K[#ty_tag_rat]), stk),
+    #f64 -> (out.push(K[#ty_tag_f64]), stk),
+    #f32 -> (out.push(K[#ty_tag_f32]), stk),
+    #str -> (out.push(K[#ty_tag_str]), stk),
+    #bytes -> (out.push(K[#ty_tag_bytes]), stk),
     #atomAny -> (write_opt_u32(out.push(9), #none), stk),
     #atomSym(s) -> (write_opt_u32(out.push(9), #some(sym_encoder_lookup(syms, s))), stk),
     #state(s) -> (write_u32(out.push(10), sym_encoder_lookup(syms, s)), stk),

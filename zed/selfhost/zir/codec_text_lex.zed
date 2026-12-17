@@ -19,68 +19,29 @@ import zir.arr.{slice_ints};
 
 import zir.bytes.{byte_list_to_str, str_to_byte_list};
 
-/// ASCII space (`0x20`).
-local ASCII_SPACE = 32;
-
-/// ASCII horizontal tab (`0x09`).
-local ASCII_TAB = 9;
-
-/// ASCII line feed (`0x0A`).
-local ASCII_LF = 10;
-
-/// ASCII form feed (`0x0C`).
-local ASCII_FF = 12;
-
-/// ASCII carriage return (`0x0D`).
-local ASCII_CR = 13;
-
-/// ASCII double quote (`"`).
-local ASCII_QUOTE = 34;
-
-/// ASCII hash (`#`).
-local ASCII_HASH = 35;
-
-/// ASCII left parenthesis (`(`).
-local ASCII_LPAREN = 40;
-
-/// ASCII right parenthesis (`)`).
-local ASCII_RPAREN = 41;
-
-/// ASCII plus (`+`).
-local ASCII_PLUS = 43;
-
-/// ASCII minus (`-`).
-local ASCII_MINUS = 45;
-
-/// ASCII digit `'0'`.
-local ASCII_ZERO = 48;
-
-/// ASCII digit `'9'`.
-local ASCII_NINE = 57;
-
-/// ASCII semicolon (`;`).
-local ASCII_SEMI = 59;
-
-/// ASCII uppercase `'A'`.
-local ASCII_UPPER_A = 65;
-
-/// ASCII uppercase `'F'`.
-local ASCII_UPPER_F = 70;
-
-/// ASCII lowercase `'a'`.
-local ASCII_LOWER_A = 97;
-
-/// ASCII lowercase `'f'`.
-local ASCII_LOWER_F = 102;
-
-/// ASCII lowercase `'x'`.
-local ASCII_LOWER_X = 120;
-
-/// Decimal radix base.
-local DEC_BASE = 10;
-
-/// Hexadecimal radix base.
-local HEX_BASE = 16;
+local K = {
+  #ascii_space -> 32,
+  #ascii_tab -> 9,
+  #ascii_lf -> 10,
+  #ascii_ff -> 12,
+  #ascii_cr -> 13,
+  #ascii_quote -> 34,
+  #ascii_hash -> 35,
+  #ascii_lparen -> 40,
+  #ascii_rparen -> 41,
+  #ascii_plus -> 43,
+  #ascii_minus -> 45,
+  #ascii_zero -> 48,
+  #ascii_nine -> 57,
+  #ascii_semi -> 59,
+  #ascii_upper_a -> 65,
+  #ascii_upper_f -> 70,
+  #ascii_lower_a -> 97,
+  #ascii_lower_f -> 102,
+  #ascii_lower_x -> 120,
+  #dec_base -> 10,
+  #hex_base -> 16,
+};
 
 /// Maximum permitted decimal digit count for a text integer literal (`4096`).
 ///
@@ -128,7 +89,7 @@ text_lexer_err(lex: TextLexer, msg: Utf8String) -> CodecError {
 /// ## Params
 /// - [b]: Unsigned byte (`0..=255`).
 local is_ascii_ws(b: int) -> bool {
-  b == ASCII_SPACE || b == ASCII_TAB || b == ASCII_LF || b == ASCII_CR || b == ASCII_FF
+  b == K[#ascii_space] || b == K[#ascii_tab] || b == K[#ascii_lf] || b == K[#ascii_cr] || b == K[#ascii_ff]
 }
 
 /// Advances [lex] by one raw byte, updating `line` and `col` on `\n` (`10`).
@@ -137,7 +98,7 @@ local is_ascii_ws(b: int) -> bool {
 /// - [lex]: Text lexer cursor with `lex.pos < lex.bytes.len`.
 local advance_byte(lex: TextLexer) -> TextLexer {
   b = lex.bytes[lex.pos] else #outOfBounds -> 0;
-  if b == ASCII_LF { TextLexer(bytes: lex.bytes, pos: lex.pos + 1, line: lex.line + 1, col: 1) } else {
+  if b == K[#ascii_lf] { TextLexer(bytes: lex.bytes, pos: lex.pos + 1, line: lex.line + 1, col: 1) } else {
     TextLexer(bytes: lex.bytes, pos: lex.pos + 1, line: lex.line, col: lex.col + 1)
   }
 }
@@ -153,11 +114,11 @@ text_lexer_skip_ws(lex: TextLexer) -> TextLexer {
     initial done = false;
     while cur.pos < n && !done;
     b = cur.bytes[cur.pos] else #outOfBounds -> 0;
-    if b == ASCII_SEMI {
+    if b == K[#ascii_semi] {
       // Skip `;` comment until `\n` or EOF.
       cur' = loop {
         initial .c = cur;
-        while c.pos < n && (c.bytes[c.pos] else #outOfBounds -> ASCII_LF) != ASCII_LF;
+        while c.pos < n && (c.bytes[c.pos] else #outOfBounds -> K[#ascii_lf]) != K[#ascii_lf];
         c' = advance_byte(c);
       }.c;
     } else if is_ascii_ws(b) {
@@ -183,7 +144,7 @@ text_lexer_peek_byte(lex: TextLexer) -> (TextLexer, #none | #some(int)) {
 /// - [lex]: Text lexer cursor.
 text_lexer_peek_lparen(lex: TextLexer) -> (TextLexer, bool) {
   (l1, ob) = text_lexer_peek_byte(lex);
-  hit = match ob { #some(b) -> b == ASCII_LPAREN, #none -> false };
+  hit = match ob { #some(b) -> b == K[#ascii_lparen], #none -> false };
   (l1, hit)
 }
 
@@ -193,7 +154,7 @@ text_lexer_peek_lparen(lex: TextLexer) -> (TextLexer, bool) {
 /// - [lex]: Text lexer cursor.
 text_lexer_peek_rparen(lex: TextLexer) -> (TextLexer, bool) {
   (l1, ob) = text_lexer_peek_byte(lex);
-  hit = match ob { #some(b) -> b == ASCII_RPAREN, #none -> false };
+  hit = match ob { #some(b) -> b == K[#ascii_rparen], #none -> false };
   (l1, hit)
 }
 
@@ -239,7 +200,11 @@ text_lexer_next_atom(lex: TextLexer) -> (TextLexer, Utf8String) | #err(CodecErro
     initial done = false;
     while cur.pos < n && !done;
     b = cur.bytes[cur.pos] else #outOfBounds -> 0;
-    if is_ascii_ws(b) || b == ASCII_LPAREN || b == ASCII_RPAREN || b == ASCII_QUOTE || b == ASCII_SEMI {
+    if is_ascii_ws(b)
+      || b == K[#ascii_lparen]
+      || b == K[#ascii_rparen]
+      || b == K[#ascii_quote]
+      || b == K[#ascii_semi] {
       done' = true;
     } else {
       cur' = advance_byte(cur);
@@ -286,9 +251,9 @@ text_lexer_parse_bool(lex: TextLexer) -> (TextLexer, bool) | #err(CodecError) {
 /// ## Params
 /// - [b]: ASCII byte.
 decode_nibble(b: int) -> int {
-  if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
-    b - ASCII_LOWER_A + DEC_BASE
-  } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + DEC_BASE } else { -1 }
+  if b >= K[#ascii_zero] && b <= K[#ascii_nine] { b - K[#ascii_zero] } else if b >= K[#ascii_lower_a]
+    && b <= K[#ascii_lower_f] { b - K[#ascii_lower_a] + K[#dec_base] } else if b >= K[#ascii_upper_a]
+    && b <= K[#ascii_upper_f] { b - K[#ascii_upper_a] + K[#dec_base] } else { -1 }
 }
 
 /// Parses ASCII decimal digits in `tok[start..]` up to [max_val] (no sign).
@@ -301,10 +266,10 @@ local parse_digits_bounded(tok: Utf8String, start: int, max_val: int) -> int | #
       initial .ok = true;
       while idx < n && ok;
       b = tok.byte_at(idx) else #outOfBounds -> 0;
-      if b < ASCII_ZERO || b > ASCII_NINE {
+      if b < K[#ascii_zero] || b > K[#ascii_nine] {
         ok' = false;
       } else {
-        nxt = acc * DEC_BASE + (b - ASCII_ZERO);
+        nxt = acc * K[#dec_base] + (b - K[#ascii_zero]);
         if nxt > max_val {
           ok' = false;
         } else {
@@ -324,7 +289,7 @@ local parse_digits_bounded(tok: Utf8String, start: int, max_val: int) -> int | #
 /// - [max_val]: Inclusive maximum permitted value.
 parse_uint_bounded(tok: Utf8String, max_val: int) -> int | #invalid {
   n = tok.byte_len;
-  start = if n > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == ASCII_PLUS then 1 else 0;
+  start = if n > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == K[#ascii_plus] then 1 else 0;
   parse_digits_bounded(tok, start, max_val)
 }
 
@@ -360,7 +325,7 @@ text_lexer_parse_i64(lex: TextLexer) -> (TextLexer, int) | #err(CodecError) {
     (l1, tok) -> {
       n = tok.byte_len;
       b0 = if n > 0 then (tok.byte_at(0) else #outOfBounds -> 0) else 0;
-      (neg, start) = if b0 == ASCII_MINUS { (true, 1) } else if b0 == ASCII_PLUS { (false, 1) } else {
+      (neg, start) = if b0 == K[#ascii_minus] { (true, 1) } else if b0 == K[#ascii_plus] { (false, 1) } else {
         (false, 0)
       };
       if start >= n { #err(text_lexer_err(l1, "invalid i64 literal `" ++ tok ++ "`")) } else {
@@ -408,14 +373,14 @@ parse_int_str(tok: Utf8String) -> int | #invalid {
   n = tok.byte_len;
   if n == 0 { #invalid } else {
     b0 = tok.byte_at(0) else #outOfBounds -> 0;
-    (neg, start) = if b0 == ASCII_MINUS { (true, 1) } else if b0 == ASCII_PLUS { (false, 1) } else {
+    (neg, start) = if b0 == K[#ascii_minus] { (true, 1) } else if b0 == K[#ascii_plus] { (false, 1) } else {
       (false, 0)
     };
     rem = n - start;
     // `#x` hex prefix: bytes 35 (`#`) then 120 (`x`).
     p0 = if rem >= 2 then (tok.byte_at(start) else #outOfBounds -> 0) else 0;
     p1 = if rem >= 2 then (tok.byte_at(start + 1) else #outOfBounds -> 0) else 0;
-    if p0 == ASCII_HASH && p1 == ASCII_LOWER_X {
+    if p0 == K[#ascii_hash] && p1 == K[#ascii_lower_x] {
       hex_start = start + 2;
       if hex_start >= n { #invalid } else {
         res = loop {
@@ -427,7 +392,7 @@ parse_int_str(tok: Utf8String) -> int | #invalid {
           if nib < 0 {
             ok' = false;
           } else {
-            acc' = acc * HEX_BASE + nib;
+            acc' = acc * K[#hex_base] + nib;
             idx' = idx + 1;
           };
         };
@@ -440,10 +405,10 @@ parse_int_str(tok: Utf8String) -> int | #invalid {
         initial .ok = true;
         while idx < n && ok;
         b = tok.byte_at(idx) else #outOfBounds -> 0;
-        if b < ASCII_ZERO || b > ASCII_NINE {
+        if b < K[#ascii_zero] || b > K[#ascii_nine] {
           ok' = false;
         } else {
-          acc' = acc * DEC_BASE + (b - ASCII_ZERO);
+          acc' = acc * K[#dec_base] + (b - K[#ascii_zero]);
           idx' = idx + 1;
         };
       };
@@ -462,18 +427,18 @@ parse_int_str(tok: Utf8String) -> int | #invalid {
 parse_int_checked(lex: TextLexer, tok: Utf8String) -> int | #err(CodecError) {
   n = tok.byte_len;
   b0 = if n > 0 then (tok.byte_at(0) else #outOfBounds -> 0) else 0;
-  start = if b0 == ASCII_MINUS || b0 == ASCII_PLUS then 1 else 0;
+  start = if b0 == K[#ascii_minus] || b0 == K[#ascii_plus] then 1 else 0;
   rem = n - start;
   // `#x` hex prefix: bytes 35 (`#`) then 120 (`x`).
   p0 = if rem >= 2 then (tok.byte_at(start) else #outOfBounds -> 0) else 0;
   p1 = if rem >= 2 then (tok.byte_at(start + 1) else #outOfBounds -> 0) else 0;
-  is_hex = p0 == ASCII_HASH && p1 == ASCII_LOWER_X;
+  is_hex = p0 == K[#ascii_hash] && p1 == K[#ascii_lower_x];
   all_dec = if !is_hex && rem > max_decimal_digits() {
     loop i {
       initial .ok = true;
       while i < rem && ok;
       b = tok.byte_at(start + i) else #outOfBounds -> 0;
-      if b < ASCII_ZERO || b > ASCII_NINE {
+      if b < K[#ascii_zero] || b > K[#ascii_nine] {
         ok' = false;
       };
     }.ok

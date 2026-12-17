@@ -1,0 +1,36 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for `zed/selfhost/zir/` (`prim_meta_ext`, `prim_meta`,
+//! and `par_fold_flags`).
+
+import zir.par_fold_flags.{par_fold_op_max};
+
+import zir.prim_meta.{prim_is_non_retaining_read};
+
+import zir.prim_meta_ext.{prim_ext_simple_meta, prim_from_ext_tag};
+
+local K = { #min_n -> 16, #tag_base -> 124, #tag_span -> 6 };
+
+/// Linear `O(n)` scaling benchmark building and querying `n` decoded extended `PrimOp` tags (`MustAllocate`).
+bench_alloc_zir_prim_meta_linear(n: int[0..]) -> int {
+  cnt = if n < K[#min_n] { K[#min_n] } else { n };
+  st = loop i {
+    initial .tags: [int] = [];
+    initial .hits = 0;
+    while i < cnt;
+    t = K[#tag_base] + i mod K[#tag_span];
+    inc = match prim_from_ext_tag(t) {
+      #none -> 0,
+      op -> match prim_ext_simple_meta(op) { #none -> 0, m -> if m.tag == t { 1 } else { 0 } },
+    };
+    tags' = tags.push(t);
+    hits' = hits + inc;
+  };
+  st.hits + st.tags.len
+}
+
+/// Zero-allocation `O(1)` extended `PrimOp` tag + non-retaining-read + flag probe (`1x -> 8x <= 1.5x`,
+/// `ExpectZero`).
+bench_o1_zir_prim_meta_probe(n: int) -> int {
+  t = K[#tag_base] + abs(n) mod K[#tag_span];
+  nr = match prim_from_ext_tag(t) { #none -> 0, op -> if prim_is_non_retaining_read(op, 0) { 1 } else { 0 } };
+  nr + par_fold_op_max()
+}

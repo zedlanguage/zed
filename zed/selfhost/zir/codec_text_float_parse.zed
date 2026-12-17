@@ -11,86 +11,40 @@ import num.float.{CANON_F32_NAN_BITS, CANON_F64_NAN_BITS, CanonF64, canon_f64_fr
 
 import num.float32.{CanonF32, canon_f32_from_bits};
 
-/// Bit width of one 64-bit word.
-local WORD_BITS = 64;
-
-/// Bit width of one hex nibble.
-local NIBBLE_BITS = 4;
-
-/// Bitmask for one hex nibble (`0x0F`).
-local NIBBLE_MASK = 15;
-
-/// Bitmask for one unsigned byte (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Decimal radix base.
-local DEC_BASE = 10;
-
-/// Maximum 7-bit ASCII code point.
-local ASCII_MAX = 127;
-
-/// ASCII case offset (`'a' - 'A'`).
-local ASCII_CASE_DIFF = 32;
-
-/// ASCII plus (`+`).
-local ASCII_PLUS = 43;
-
-/// ASCII minus (`-`).
-local ASCII_MINUS = 45;
-
-/// ASCII decimal point (`.`).
-local ASCII_DOT = 46;
-
-/// ASCII digit `'0'`.
-local ASCII_ZERO = 48;
-
-/// ASCII digit `'9'`.
-local ASCII_NINE = 57;
-
-/// ASCII uppercase `'A'`.
-local ASCII_UPPER_A = 65;
-
-/// ASCII uppercase `'E'`.
-local ASCII_UPPER_E = 69;
-
-/// ASCII uppercase `'Z'`.
-local ASCII_UPPER_Z = 90;
-
-/// Offset for lowercase hex letters (`'a' - 10`).
-local ASCII_HEX_ALPHA_BASE = 87;
-
-/// ASCII lowercase `'e'`.
-local ASCII_LOWER_E = 101;
-
-/// Exponent magnitude cap preventing unbounded integer growth.
-local EXP_MAG_CAP = 1000000;
-
-/// Maximum significant decimal digits tracked before sticky rounding.
-local MAX_SIG_DIGITS = 770;
-
-/// IEEE-754 binary64 exponent bias.
-local F64_EXP_BIAS = 1023;
-
-/// IEEE-754 binary32 exponent bias.
-local F32_EXP_BIAS = 127;
-
-/// IEEE-754 binary64 maximum biased exponent (`0x7FF`).
-local F64_EXP_MAX = 2047;
-
-/// IEEE-754 binary32 maximum biased exponent (`0xFF`).
-local F32_EXP_MAX = 255;
-
-/// IEEE-754 binary64 significand fraction bit width.
-local F64_FRAC_BITS = 52;
-
-/// IEEE-754 binary32 significand fraction bit width.
-local F32_FRAC_BITS = 23;
-
-/// IEEE-754 binary64 sign bit shift.
-local F64_SIGN_SHIFT = 63;
-
-/// IEEE-754 binary32 sign bit shift.
-local F32_SIGN_SHIFT = 31;
+local K = {
+  #word_bits -> 64,
+  #nibble_bits -> 4,
+  #nibble_mask -> 15,
+  #byte_mask -> 255,
+  #dec_base -> 10,
+  #ascii_max -> 127,
+  #ascii_case_diff -> 32,
+  #ascii_plus -> 43,
+  #ascii_minus -> 45,
+  #ascii_dot -> 46,
+  #ascii_zero -> 48,
+  #ascii_nine -> 57,
+  #ascii_upper_a -> 65,
+  #ascii_upper_e -> 69,
+  #ascii_upper_z -> 90,
+  #ascii_hex_alpha_base -> 87,
+  #ascii_lower_e -> 101,
+  #exp_mag_cap -> 1000000,
+  #max_sig_digits -> 770,
+  #f64_exp_bias -> 1023,
+  #f32_exp_bias -> 127,
+  #f64_exp_max -> 2047,
+  #f32_exp_max -> 255,
+  #f64_frac_bits -> 52,
+  #f32_frac_bits -> 23,
+  #f64_sign_shift -> 63,
+  #f32_sign_shift -> 31,
+  #ascii_lower_f -> 102,
+  #ascii_digit_3 -> 51,
+  #ascii_digit_2 -> 50,
+  #f32_inf_exp -> 0xFF,
+  #f32_exp_shift -> 23,
+};
 
 /// Returns the exact binary bit length of `|n|` (`0` when `n == 0`).
 ///
@@ -101,13 +55,13 @@ local F32_SIGN_SHIFT = 31;
 int_bit_len(n: int) -> int {
   mag = if n < 0 then -n else n;
   if mag == 0 { 0 } else {
-    word_hi = shl(1, WORD_BITS);
+    word_hi = shl(1, K[#word_bits]);
     chunk = loop {
       initial .rem = mag;
       initial .bits = 0;
       while rem >= word_hi;
-      rem' = shr(rem, WORD_BITS);
-      bits' = bits + WORD_BITS;
+      rem' = shr(rem, K[#word_bits]);
+      bits' = bits + K[#word_bits];
     };
     loop {
       initial cur = chunk.rem;
@@ -132,15 +86,15 @@ int_to_hex_mag(n: int) -> Utf8String {
       initial cur = mag;
       initial .out: [int] = [];
       while cur > 0;
-      out' = out.push(bitAnd(cur, NIBBLE_MASK));
-      cur' = shr(cur, NIBBLE_BITS);
+      out' = out.push(bitAnd(cur, K[#nibble_mask]));
+      cur' = shr(cur, K[#nibble_bits]);
     }.out;
     len = nibs.len;
     loop i {
       initial .acc = "";
       while i < len;
-      d = bitAnd(nibs[len - 1 - i] else #outOfBounds -> 0, NIBBLE_MASK);
-      ch = from_codepoint(if d < DEC_BASE then ASCII_ZERO + d else ASCII_HEX_ALPHA_BASE + d);
+      d = bitAnd(nibs[len - 1 - i] else #outOfBounds -> 0, K[#nibble_mask]);
+      ch = from_codepoint(if d < K[#dec_base] then K[#ascii_zero] + d else K[#ascii_hex_alpha_base] + d);
       acc' = acc ++ ch;
     }.acc
   }
@@ -174,10 +128,10 @@ local str_ascii_lower(s: Utf8String) -> Utf8String {
   loop i {
     initial .out = "";
     while i < n;
-    b = bitAnd(s.byte_at(i) else #outOfBounds -> 0, BYTE_MASK);
-    lb = if b >= ASCII_UPPER_A && b <= ASCII_UPPER_Z then b + ASCII_CASE_DIFF else b;
+    b = bitAnd(s.byte_at(i) else #outOfBounds -> 0, K[#byte_mask]);
+    lb = if b >= K[#ascii_upper_a] && b <= K[#ascii_upper_z] then b + K[#ascii_case_diff] else b;
     // Non-ASCII bytes map to NUL so they can never complete a special-value word.
-    ch = if lb >= 0 && lb <= ASCII_MAX then from_codepoint(lb) else from_codepoint(0);
+    ch = if lb >= 0 && lb <= K[#ascii_max] then from_codepoint(lb) else from_codepoint(0);
     out' = out ++ ch;
   }.out
 }
@@ -200,7 +154,7 @@ local parse_dec_exp(s: Utf8String, pos: int) -> int | #invalid {
   n = s.byte_len;
   if pos >= n { #invalid } else {
     b0 = s.byte_at(pos) else #outOfBounds -> 0;
-    (neg, start) = if b0 == ASCII_MINUS { (true, pos + 1) } else if b0 == ASCII_PLUS {
+    (neg, start) = if b0 == K[#ascii_minus] { (true, pos + 1) } else if b0 == K[#ascii_plus] {
       (false, pos + 1)
     } else { (false, pos) };
     if start >= n { #invalid } else {
@@ -210,11 +164,11 @@ local parse_dec_exp(s: Utf8String, pos: int) -> int | #invalid {
         initial .ok = true;
         while idx < n && ok;
         b = s.byte_at(idx) else #outOfBounds -> 0;
-        if b < ASCII_ZERO || b > ASCII_NINE {
+        if b < K[#ascii_zero] || b > K[#ascii_nine] {
           ok' = false;
         } else {
-          if mag < EXP_MAG_CAP {
-            mag' = mag * DEC_BASE + (b - ASCII_ZERO);
+          if mag < K[#exp_mag_cap] {
+            mag' = mag * K[#dec_base] + (b - K[#ascii_zero]);
           };
           idx' = idx + 1;
         };
@@ -232,7 +186,7 @@ local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
   n = s.byte_len;
   if n == 0 { #invalid } else {
     b0 = s.byte_at(0) else #outOfBounds -> 0;
-    (neg, start) = if b0 == ASCII_MINUS { (true, 1) } else if b0 == ASCII_PLUS { (false, 1) } else {
+    (neg, start) = if b0 == K[#ascii_minus] { (true, 1) } else if b0 == K[#ascii_plus] { (false, 1) } else {
       (false, 0)
     };
     scan = loop {
@@ -247,8 +201,8 @@ local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
       initial .ok = true;
       while idx < n && ok && !stop_exp;
       b = s.byte_at(idx) else #outOfBounds -> 0;
-      if b >= ASCII_ZERO && b <= ASCII_NINE {
-        d = b - ASCII_ZERO;
+      if b >= K[#ascii_zero] && b <= K[#ascii_nine] {
+        d = b - K[#ascii_zero];
         seen_digit' = true;
         if sig == 0 && d == 0 {
           // A leading zero adds no significant digit, but after the point it still scales the value by 1/10.
@@ -256,8 +210,8 @@ local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
             exp10' = exp10 - 1;
           };
           idx' = idx + 1;
-        } else if sig_digits < MAX_SIG_DIGITS {
-          sig' = sig * DEC_BASE + d;
+        } else if sig_digits < K[#max_sig_digits] {
+          sig' = sig * K[#dec_base] + d;
           sig_digits' = sig_digits + 1;
           if seen_dot {
             exp10' = exp10 - 1;
@@ -272,10 +226,10 @@ local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
           };
           idx' = idx + 1;
         };
-      } else if b == ASCII_DOT && !seen_dot {
+      } else if b == K[#ascii_dot] && !seen_dot {
         seen_dot' = true;
         idx' = idx + 1;
-      } else if b == ASCII_LOWER_E || b == ASCII_UPPER_E {
+      } else if b == K[#ascii_lower_e] || b == K[#ascii_upper_e] {
         stop_exp' = true;
       } else {
         ok' = false;
@@ -287,7 +241,7 @@ local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
         #invalid -> #invalid,
         e_part -> {
           (final_sig, final_digs, final_exp) = if scan.sticky {
-            (scan.sig * DEC_BASE + 1, scan.sig_digits + 1, scan.exp10 + e_part - 1)
+            (scan.sig * K[#dec_base] + 1, scan.sig_digits + 1, scan.exp10 + e_part - 1)
           } else { (scan.sig, scan.sig_digits, scan.exp10 + e_part) };
           DecFloatParts(neg:, sig: final_sig, sig_digits: final_digs, exp10: final_exp)
         },
@@ -303,10 +257,13 @@ local parse_dec_float_parts(s: Utf8String) -> DecFloatParts | #invalid {
 /// - [parts]: Parsed decimal components.
 /// - [is_f64]: `true` for binary64, `false` for binary32.
 local round_dec_to_ieee(parts: DecFloatParts, is_f64: bool) -> int {
-  exp_bias = if is_f64 then F64_EXP_BIAS else F32_EXP_BIAS;
-  exp_max = if is_f64 then F64_EXP_MAX else F32_EXP_MAX;
-  frac_bits = if is_f64 then F64_FRAC_BITS else F32_FRAC_BITS;
-  sign_mask = if !parts.neg then 0 else if is_f64 then shl(1, F64_SIGN_SHIFT) else shl(1, F32_SIGN_SHIFT);
+  exp_bias = if is_f64 then K[#f64_exp_bias] else K[#f32_exp_bias];
+  exp_max = if is_f64 then K[#f64_exp_max] else K[#f32_exp_max];
+  frac_bits = if is_f64 then K[#f64_frac_bits] else K[#f32_frac_bits];
+  sign_mask = if !parts.neg then 0 else if is_f64 then shl(1, K[#f64_sign_shift]) else shl(
+    1,
+    K[#f32_sign_shift],
+  );
   inf_bits = sign_mask + shl(exp_max, frac_bits);
   max_dec_exp = if is_f64 then 310 else 40;
   min_dec_exp = if is_f64 then -326 else -48;
@@ -315,8 +272,8 @@ local round_dec_to_ieee(parts: DecFloatParts, is_f64: bool) -> int {
     + parts.exp10
     > max_dec_exp { inf_bits } else {
     // Exact rational `num / den = sig * 10^exp10`.
-    (num, den) = if parts.exp10 >= 0 { (parts.sig * pow_int(DEC_BASE, parts.exp10), 1) } else {
-      (parts.sig, pow_int(DEC_BASE, -parts.exp10))
+    (num, den) = if parts.exp10 >= 0 { (parts.sig * pow_int(K[#dec_base], parts.exp10), 1) } else {
+      (parts.sig, pow_int(K[#dec_base], -parts.exp10))
     };
     g = int_bit_len(num) - int_bit_len(den);
     (lhs, rhs) = if g >= 0 { (num, shl(den, g)) } else { (shl(num, -g), den) };
@@ -347,7 +304,7 @@ local round_dec_to_ieee(parts: DecFloatParts, is_f64: bool) -> int {
 /// `#posInf`, `#negInf`, `#nan`, or `#finite` when [tok] is not a special value.
 local classify_special(tok: Utf8String) -> #posInf | #negInf | #nan | #finite {
   b0 = tok.byte_at(0) else #outOfBounds -> 0;
-  (neg, start) = if b0 == ASCII_MINUS { (true, 1) } else if b0 == ASCII_PLUS { (false, 1) } else {
+  (neg, start) = if b0 == K[#ascii_minus] { (true, 1) } else if b0 == K[#ascii_plus] { (false, 1) } else {
     (false, 0)
   };
   low = str_ascii_lower(tok.slice(start, tok.len));
@@ -367,8 +324,8 @@ local classify_special(tok: Utf8String) -> #posInf | #negInf | #nan | #finite {
 /// ## Returns
 /// The canonical value, or `#invalid` when Rust would reject the token.
 parse_f64_token(tok: Utf8String) -> CanonF64 | #invalid {
-  pos_inf = shl(F64_EXP_MAX, F64_FRAC_BITS);
-  neg_inf = shl(1, F64_SIGN_SHIFT) + pos_inf;
+  pos_inf = shl(K[#f64_exp_max], K[#f64_frac_bits]);
+  neg_inf = shl(1, K[#f64_sign_shift]) + pos_inf;
   if tok == "nanf64" || tok == "nan" { canon_f64_from_bits(CANON_F64_NAN_BITS) } else if tok == "inff64"
     || tok == "inf"
     || tok == "+inff64"
@@ -397,26 +354,11 @@ local strip_f32_suffix(tok: Utf8String) -> Utf8String {
     b0 = tok.byte_at(n - 3) else #outOfBounds -> 0;
     b1 = tok.byte_at(n - 2) else #outOfBounds -> 0;
     b2 = tok.byte_at(n - 1) else #outOfBounds -> 0;
-    if b0 == ASCII_LOWER_F && b1 == ASCII_DIGIT_3 && b2 == ASCII_DIGIT_2 { tok.slice(0, tok.len - 3) } else {
-      tok
-    }
+    if b0 == K[#ascii_lower_f] && b1 == K[#ascii_digit_3] && b2 == K[#ascii_digit_2] {
+      tok.slice(0, tok.len - 3)
+    } else { tok }
   } else { tok }
 }
-
-/// ASCII byte for `'f'`, `'3'`, and `'2'` in the `f32` literal suffix.
-local ASCII_LOWER_F = 102;
-
-/// ASCII byte for `'3'`.
-local ASCII_DIGIT_3 = 51;
-
-/// ASCII byte for `'2'`.
-local ASCII_DIGIT_2 = 50;
-
-/// IEEE-754 `f32` all-ones biased exponent field (`0xFF`).
-local F32_INF_EXP = 0xFF;
-
-/// IEEE-754 `f32` exponent bit shift (`23`).
-local F32_EXP_SHIFT = 23;
 
 /// Parses a ZIR text `f32` literal token into canonical `CanonF32`.
 ///
@@ -430,8 +372,8 @@ local F32_EXP_SHIFT = 23;
 /// ## Returns
 /// The canonical value, or `#invalid` when Rust would reject the token.
 parse_f32_token(tok: Utf8String) -> CanonF32 | #invalid {
-  pos_inf = shl(F32_INF_EXP, F32_EXP_SHIFT);
-  neg_inf = shl(1, F32_SIGN_SHIFT) + pos_inf;
+  pos_inf = shl(K[#f32_inf_exp], K[#f32_exp_shift]);
+  neg_inf = shl(1, K[#f32_sign_shift]) + pos_inf;
   if tok == "nanf32" || tok == "nan" { canon_f32_from_bits(CANON_F32_NAN_BITS) } else if tok == "inff32"
     || tok == "inf"
     || tok == "+inff32"

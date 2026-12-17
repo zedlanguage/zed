@@ -40,41 +40,20 @@ local is_spec_magic() -> [int] = [90, 69, 68, 73, 83, 1, 0, 0];
 /// Named constant `IS_MAKE_MAGIC`.
 local is_make_magic() -> [int] = [90, 69, 68, 73, 83, 95, 77, 75];
 
-/// Named constant `IS_BITMASK_MAX_SPAN`.
-local IS_BITMASK_MAX_SPAN = 64;
-
-/// Named constant `IS_BITSET_MIN_RANGES`.
-local IS_BITSET_MIN_RANGES = 4;
-
-/// Named constant `IS_BITSET_MAX_SPAN`.
-local IS_BITSET_MAX_SPAN = 4096;
-
-/// Named constant `IS_MAGIC_LEN`.
-local IS_MAGIC_LEN = 8;
-
-/// Named constant `IS_HEADER_BYTES`.
-local IS_HEADER_BYTES = 16;
-
-/// Named constant `IS_INTERVAL_BYTES`.
-local IS_INTERVAL_BYTES = 16;
-
-/// Named constant `IS_U32_BYTES`.
-local IS_U32_BYTES = 4;
-
-/// Named constant `IS_I64_BYTES`.
-local IS_I64_BYTES = 8;
-
-/// Named constant `IS_BITS_PER_BYTE`.
-local IS_BITS_PER_BYTE = 8;
-
-/// Named constant `IS_BYTE_ROUND_MASK`.
-local IS_BYTE_ROUND_MASK = 7;
-
-/// Named constant `IS_INVALID_FLAGS`.
-local IS_INVALID_FLAGS = 255;
-
-/// Named constant `IS_COUNT_OFFSET`.
-local IS_COUNT_OFFSET = 12;
+local C = {
+  #is_bitmask_max_span -> 64,
+  #is_bitset_min_ranges -> 4,
+  #is_bitset_max_span -> 4096,
+  #is_magic_len -> 8,
+  #is_header_bytes -> 16,
+  #is_interval_bytes -> 16,
+  #is_u32_bytes -> 4,
+  #is_i64_bytes -> 8,
+  #is_bits_per_byte -> 8,
+  #is_byte_round_mask -> 7,
+  #is_invalid_flags -> 255,
+  #is_count_offset -> 12,
+};
 
 /// 8-byte domain-separated magic prefix `b"ZEDIS\x01\x00\x00"`.
 interval_set_spec_magic() -> [int] {
@@ -88,17 +67,17 @@ interval_set_make_magic() -> [int] {
 
 /// Maximum total span (`hi - lo + 1`) eligible for a 64-bit bitmask (`64`).
 zir_bitmask64_max_span() -> int {
-  IS_BITMASK_MAX_SPAN
+  C[#is_bitmask_max_span]
 }
 
 /// Maximum disjoint interval count eligible for inline linear unsigned checks (`4`).
 zir_linear_max_intervals() -> int {
-  IS_BITSET_MIN_RANGES
+  C[#is_bitset_min_ranges]
 }
 
 /// Maximum bounded span eligible for a `.rodata` compact bitset (`4096`).
 zir_rodata_bitset_max_span() -> int {
-  IS_BITSET_MAX_SPAN
+  C[#is_bitset_max_span]
 }
 
 /// Minimum prefix interval count required for a dense-prefix split (`3`).
@@ -108,7 +87,7 @@ zir_dense_prefix_min_intervals() -> int {
 
 /// Minimum gap (`tail_lo - prefix_hi`) required for a dense-prefix split (`64`).
 zir_dense_prefix_min_gap() -> int {
-  IS_BITMASK_MAX_SPAN
+  C[#is_bitmask_max_span]
 }
 
 /// Canonical static interval-set membership test descriptor.
@@ -206,22 +185,22 @@ test_interval_set_encode(spec: TestIntervalSetSpec) -> [int] {
   def = ZirInterval(lo: 0, hi: 0);
   flags = (if spec.negated then 1 else 0) + (if spec.constant_time then 2 else 0);
   hdr = concat_ints(interval_set_spec_magic(), [flags, 0, 0, 0]);
-  with_cnt = concat_ints(hdr, int_to_le_bytes(spec.intervals.len, IS_U32_BYTES));
+  with_cnt = concat_ints(hdr, int_to_le_bytes(spec.intervals.len, C[#is_u32_bytes]));
   loop i {
     initial .out = with_cnt;
     while i < spec.intervals.len;
     iv = spec.intervals[i] else #outOfBounds -> def;
-    o1 = concat_ints(out, int_to_le_bytes(iv.lo, IS_I64_BYTES));
-    out' = concat_ints(o1, int_to_le_bytes(iv.hi, IS_I64_BYTES));
+    o1 = concat_ints(out, int_to_le_bytes(iv.lo, C[#is_i64_bytes]));
+    out' = concat_ints(o1, int_to_le_bytes(iv.hi, C[#is_i64_bytes]));
   }.out
 }
 
 /// Compares `bytes[0..8]` against 8-byte magic array [magic].
 local has_magic8(bytes: [int], magic: [int]) -> bool {
-  if bytes.len < IS_MAGIC_LEN { false } else {
+  if bytes.len < C[#is_magic_len] { false } else {
     loop i {
       initial .ok = true;
-      while i < IS_MAGIC_LEN && ok;
+      while i < C[#is_magic_len] && ok;
       if (bytes[i] else #outOfBounds -> -1) != (magic[i] else #outOfBounds -> -2) {
         ok' = false;
       };
@@ -231,25 +210,25 @@ local has_magic8(bytes: [int], magic: [int]) -> bool {
 
 /// Decodes and validates a canonical [TestIntervalSetSpec] from binary [bytes].
 test_interval_set_decode(bytes: [int]) -> TestIntervalSetSpec | #none {
-  if bytes.len < IS_HEADER_BYTES || !has_magic8(bytes, interval_set_spec_magic()) { #none } else {
-    flags = bytes[IS_MAGIC_LEN] else #outOfBounds -> IS_INVALID_FLAGS;
-    r1 = bytes[IS_MAGIC_LEN + 1] else #outOfBounds -> 1;
-    r2 = bytes[IS_MAGIC_LEN + 2] else #outOfBounds -> 1;
-    r3 = bytes[IS_MAGIC_LEN + 3] else #outOfBounds -> 1;
-    count = le_bytes_to_uint(bytes, IS_COUNT_OFFSET, IS_U32_BYTES);
+  if bytes.len < C[#is_header_bytes] || !has_magic8(bytes, interval_set_spec_magic()) { #none } else {
+    flags = bytes[C[#is_magic_len]] else #outOfBounds -> C[#is_invalid_flags];
+    r1 = bytes[C[#is_magic_len] + 1] else #outOfBounds -> 1;
+    r2 = bytes[C[#is_magic_len] + 2] else #outOfBounds -> 1;
+    r3 = bytes[C[#is_magic_len] + 3] else #outOfBounds -> 1;
+    count = le_bytes_to_uint(bytes, C[#is_count_offset], C[#is_u32_bytes]);
     if flags > 3
       || r1 != 0
       || r2 != 0
       || r3 != 0
-      || bytes.len != IS_HEADER_BYTES + count * IS_INTERVAL_BYTES { #none } else {
+      || bytes.len != C[#is_header_bytes] + count * C[#is_interval_bytes] { #none } else {
       def = ZirInterval(lo: 0, hi: 0);
       res = loop i {
         initial .ivs: [ZirInterval] = [];
         initial .ok = true;
         while i < count && ok;
-        off = IS_HEADER_BYTES + i * IS_INTERVAL_BYTES;
-        lo = le_bytes_to_sint(bytes, off, IS_I64_BYTES);
-        hi = le_bytes_to_sint(bytes, off + IS_I64_BYTES, IS_I64_BYTES);
+        off = C[#is_header_bytes] + i * C[#is_interval_bytes];
+        lo = le_bytes_to_sint(bytes, off, C[#is_i64_bytes]);
+        hi = le_bytes_to_sint(bytes, off + C[#is_i64_bytes], C[#is_i64_bytes]);
         cur = ZirInterval(lo:, hi:);
         if lo > hi {
           ok' = false;
@@ -278,7 +257,7 @@ test_interval_set_decode(bytes: [int]) -> TestIntervalSetSpec | #none {
 /// Builds a packed little-endian `.rodata` bitset for intervals over `[base .. base + span)`.
 local build_rodata_bitset(ivs: [ZirInterval], base: int, span: int, negated: bool) -> IntervalLoweringPlan {
   def = ZirInterval(lo: 0, hi: 0);
-  nbytes = (span + IS_BYTE_ROUND_MASK) div IS_BITS_PER_BYTE;
+  nbytes = (span + C[#is_byte_round_mask]) div C[#is_bits_per_byte];
   bs = loop i {
     initial .arr = fill_ints(nbytes, 0);
     while i < ivs.len;
@@ -289,9 +268,9 @@ local build_rodata_bitset(ivs: [ZirInterval], base: int, span: int, negated: boo
       initial bit = start;
       initial .cur = arr;
       while bit <= end;
-      bi = bit div IS_BITS_PER_BYTE;
+      bi = bit div C[#is_bits_per_byte];
       old = cur[bi] else #outOfBounds -> 0;
-      cur' = set_int(cur, bi, bitOr(old, shl(1, bit mod IS_BITS_PER_BYTE)));
+      cur' = set_int(cur, bi, bitOr(old, shl(1, bit mod C[#is_bits_per_byte])));
       bit' = bit + 1;
     }.cur;
     arr' = inner;
@@ -419,7 +398,7 @@ is_interval_set_spec_bytes(bytes: [int]) -> bool {
 
 /// Returns `true` when [bytes] equals the `ZEDIS_MK` constructor marker.
 is_interval_set_make_marker(bytes: [int]) -> bool {
-  bytes.len == IS_MAGIC_LEN && has_magic8(bytes, interval_set_make_magic())
+  bytes.len == C[#is_magic_len] && has_magic8(bytes, interval_set_make_magic())
 }
 
 /// Extracts `ConstVal::Bytes` bytes from [vid] when defined by a 0-output `Const` node.

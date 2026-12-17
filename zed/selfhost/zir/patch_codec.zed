@@ -176,23 +176,11 @@ encode_splice_plan(plan: SplicePlan, interner: StringInterner) -> [int] {
   encode_patch_plan(plan.inner, interner)
 }
 
-/// Decodes and validates the magic header, version, kinds, types, length, and prune flags.
-///
-/// ## Params
-/// - [r]: reader at byte offset `0`.
-/// - [interner]: active string interner.
-///
-/// ## Returns
-/// `#ok(DecodedHeader)` or `#err(PatchPlanError)`. Byte length of the binary patch-plan magic header
-/// (`"ZPAT"`).
-local MAGIC_BYTE_LEN = 4;
-
-/// Byte length of the trailing BLAKE3 digest in an encoded patch plan.
-local DIGEST_BYTE_LEN = 32;
+local K = { #magic_byte_len -> 4, #digest_byte_len -> 32 };
 
 local decode_header(r: Reader, interner: StringInterner) -> DecodeHeaderRes = match reader_read_bytes(
   r,
-  MAGIC_BYTE_LEN,
+  K[#magic_byte_len],
 ) {
   #err(e) -> #err(map_theta_codec_err(e)),
   (r1, mg) -> {
@@ -319,7 +307,7 @@ decode_patch_plan(bytes: [int], interner: StringInterner) -> DecodePatchPlanRes 
     #err(e) -> #err(e),
     #ok(er) -> match decode_opt_dynamic(er[0]) {
       #err(e) -> #err(e),
-      #ok(dr) -> match reader_read_bytes(dr[0], DIGEST_BYTE_LEN) {
+      #ok(dr) -> match reader_read_bytes(dr[0], K[#digest_byte_len]) {
         #err(e) -> #err(map_theta_codec_err(e)),
         (r_end, digest_bytes) -> if !reader_is_eof(r_end) {
           #err(#codec("trailing bytes after payload"))

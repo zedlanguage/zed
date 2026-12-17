@@ -26,17 +26,12 @@ layout_dim_var_show(v: LayoutDimVar) -> Utf8String {
   "d" ++ int_dec_str(v)
 }
 
-/// Four-bit hexadecimal nibble mask (`0xF`).
-local HEX_NIBBLE_MASK = 0xF;
-
-/// Four-bit hexadecimal nibble shift.
-local HEX_NIBBLE_SHIFT = 4;
-
-/// ASCII codepoint for `'0'` (`48`).
-local ASCII_DIGIT_0 = 48;
-
-/// Offset mapping hex nibble `10..=15` to lowercase ASCII `'a'..'f'` (`97 - 10 = 87`).
-local ASCII_HEX_LOWER_BASE = 87;
+local K = {
+  #hex_nibble_mask -> 0xF,
+  #hex_nibble_shift -> 4,
+  #ascii_digit_0 -> 48,
+  #ascii_hex_lower_base -> 87,
+};
 
 /// Formats a non-negative integer [n] in lowercase hexadecimal without `"0x"` prefix.
 ///
@@ -54,10 +49,10 @@ local uint_to_hex_lower(n: int) -> Utf8String {
       initial rem = n;
       initial .acc = "";
       while rem > 0;
-      nib = bitAnd(rem, HEX_NIBBLE_MASK);
-      ch = from_codepoint(if nib < 10 then ASCII_DIGIT_0 + nib else ASCII_HEX_LOWER_BASE + nib);
+      nib = bitAnd(rem, K[#hex_nibble_mask]);
+      ch = from_codepoint(if nib < 10 then K[#ascii_digit_0] + nib else K[#ascii_hex_lower_base] + nib);
       acc' = ch ++ acc;
-      rem' = shr(rem, HEX_NIBBLE_SHIFT);
+      rem' = shr(rem, K[#hex_nibble_shift]);
     }.acc
   }
 }

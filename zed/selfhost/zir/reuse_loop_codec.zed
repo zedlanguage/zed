@@ -42,23 +42,14 @@ import span.types.{u32_max};
 /// Magic bytes identifying a canonical `ReuseLoopPlan` binary payload (`b"ZRLP"`).
 REUSE_LOOP_CODEC_MAGIC: [int] = [0x5A, 0x52, 0x4C, 0x50];
 
-/// Low 32-bit field mask for packed reuse-loop sort keys.
-local CODEC_U32_MASK = 0xFFFF_FFFF;
-
-/// Bit shift placing a 32-bit field in the upper half of a 64-bit sort key.
-local CODEC_U32_SHIFT = 32;
-
-/// Bit shift placing the reuse scope tag in bits `48..55` of sort-key chunk 1.
-local KEY_SCOPE_SHIFT = 48;
-
-/// Bit shift placing the dispatch kind tag (or target layout tag) in bits `40..47`.
-local KEY_TAG_40_SHIFT = 40;
-
-/// Bit shift placing a 16-bit size-class payload above two 8-bit boolean flags.
-local KEY_SIZE_16_SHIFT = 16;
-
-/// Bit shift separating adjacent 8-bit fields in packed sort-key chunks.
-local KEY_BYTE_SHIFT = 8;
+local K = {
+  #codec_u32_mask -> 0xFFFF_FFFF,
+  #codec_u32_shift -> 32,
+  #key_scope_shift -> 48,
+  #key_tag_40_shift -> 40,
+  #key_size_16_shift -> 16,
+  #key_byte_shift -> 8,
+};
 
 /// Current binary schema version for `ReuseLoopPlan`.
 REUSE_LOOP_CODEC_VERSION = 1;
@@ -151,15 +142,15 @@ local hash_reuse_sites(h: Hasher, sites: [ReuseSitePlan]) -> Hasher {
     (tl0, tl1) = layout_pair(s.target_layout);
     (sz0, sz1) = size_class_pair(s.size_class);
     c1' = c1.push(
-      shl(reuse_scope_tag(s.scope), KEY_SCOPE_SHIFT)
-        + shl(reuse_dispatch_kind_tag(s.dispatch), KEY_TAG_40_SHIFT)
-        + shl(fl0, CODEC_U32_SHIFT)
+      shl(reuse_scope_tag(s.scope), K[#key_scope_shift])
+        + shl(reuse_dispatch_kind_tag(s.dispatch), K[#key_tag_40_shift])
+        + shl(fl0, K[#codec_u32_shift])
         + fl1,
     );
-    c2' = c2.push(shl(tl0, KEY_TAG_40_SHIFT) + shl(tl1, KEY_BYTE_SHIFT) + sz0);
+    c2' = c2.push(shl(tl0, K[#key_tag_40_shift]) + shl(tl1, K[#key_byte_shift]) + sz0);
     c3' = c3.push(
-      shl(sz1, KEY_SIZE_16_SHIFT)
-        + shl(bool_u8(s.composes_with_dismantle), KEY_BYTE_SHIFT)
+      shl(sz1, K[#key_size_16_shift])
+        + shl(bool_u8(s.composes_with_dismantle), K[#key_byte_shift])
         + bool_u8(s.respects_restitution),
     );
   };
@@ -237,10 +228,10 @@ local hash_trmc_and_escapes(
     while i < func_escapes.len;
     e = func_escapes[i] else #outOfBounds -> no_escape();
     c1' = c1.push(
-      shl(e.param_count, CODEC_U32_SHIFT)
-        + bitAnd(shr(e.nonescaping_fn_params, CODEC_U32_SHIFT), CODEC_U32_MASK),
+      shl(e.param_count, K[#codec_u32_shift])
+        + bitAnd(shr(e.nonescaping_fn_params, K[#codec_u32_shift]), K[#codec_u32_mask]),
     );
-    c2' = c2.push(bitAnd(e.nonescaping_fn_params, CODEC_U32_MASK));
+    c2' = c2.push(bitAnd(e.nonescaping_fn_params, K[#codec_u32_mask]));
   };
   esc_ord = lex_sort_order(func_escapes.len, [ek.c1, ek.c2]);
   h2 = loop i {

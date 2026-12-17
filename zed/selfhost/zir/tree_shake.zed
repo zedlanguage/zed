@@ -4,6 +4,8 @@
 //! `tree_shake_with_rc`, `map_rc_error`). The work is done by
 //! `tree_shake.{types,reach,tables,meta,meta_plans,rebuild,rebuild_nodes}`.
 
+import intern.interner.{StringInterner, interner_new};
+
 import zir.error.{ZirError};
 
 import zir.ir.{ZirModule};
@@ -50,7 +52,8 @@ compute_reachable_funcs(m: ZirModule, roots: TreeShakeRoots) -> ReachFuncsRes = 
   #ok(reach) -> #ok(reach.funcs),
 };
 
-/// Eliminates unreachable functions, regions, nodes, values, constants, and dead metadata.
+/// Eliminates unreachable functions, regions, nodes, values, constants, and dead metadata, recomputing
+/// dynamic patch/splice digests with [interner].
 ///
 /// Uses an identity fast path when all functions, regions, and nodes survive (`funcs_removed == 0`), avoiding
 /// arena reconstruction.
@@ -58,13 +61,15 @@ compute_reachable_funcs(m: ZirModule, roots: TreeShakeRoots) -> ReachFuncsRes = 
 /// ## Params
 /// - [m]: input `ZirModule`.
 /// - [roots]: root-set selection policy.
+/// - [interner]: symbol interner for alpha-invariant dynamic patch/splice digests.
 ///
 /// ## Returns
 /// `#ok((shaken_module, stats))` or `#err(ZirError)`.
-tree_shake_module(m: ZirModule, roots: TreeShakeRoots) -> TreeShakeRes = match compute_reachability(
-  m,
-  roots,
-) {
+tree_shake_module_with_interner(
+  m: ZirModule,
+  roots: TreeShakeRoots,
+  interner: StringInterner,
+) -> TreeShakeRes = match compute_reachability(m, roots) {
   #err(e) -> #err(e),
   #ok(reach) -> {
     fb = m.funcs.len;
@@ -84,9 +89,25 @@ tree_shake_module(m: ZirModule, roots: TreeShakeRoots) -> TreeShakeRes = match c
         func_remap: remap,
       );
       #ok((m, stats))
-    } else { rebuild_shaken_module(m, reach) }
+    } else { rebuild_shaken_module(m, reach, interner) }
   },
 };
+
+/// Eliminates unreachable functions, regions, nodes, values, constants, and dead metadata.
+///
+/// Prefer [tree_shake_module_with_interner] when plans carry interned `Atom`/`Record` types.
+///
+/// ## Params
+/// - [m]: input `ZirModule`.
+/// - [roots]: root-set selection policy.
+///
+/// ## Returns
+/// `#ok((shaken_module, stats))` or `#err(ZirError)`.
+tree_shake_module(m: ZirModule, roots: TreeShakeRoots) -> TreeShakeRes = tree_shake_module_with_interner(
+  m,
+  roots,
+  interner_new(),
+);
 
 /// Runs [tree_shake_module], re-plans Perceus RC, and verifies RC balance on the result.
 ///

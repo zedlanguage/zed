@@ -105,11 +105,7 @@ trie_make_key(exported: bool, digest: Digest) -> [int] {
   }.out
 }
 
-/// Bit shift extracting the upper 4-bit nibble of a digest byte.
-local NIBBLE_SHIFT = 4;
-
-/// Bit mask extracting the lower 4-bit nibble of a digest byte (`0xF`).
-local NIBBLE_MASK = 0xF;
+local K = { #nibble_shift -> 4, #nibble_mask -> 0xF };
 
 /// Extracts canonical nibble [nibble] (`0..=64`) from 33-byte [key].
 ///
@@ -125,7 +121,7 @@ trie_key_nibble(key: [int], nibble: int) -> int {
   if nibble == 0 { key[0] else #outOfBounds -> 0 } else {
     idx = nibble - 1;
     byte = key[1 + shr(idx, 1)] else #outOfBounds -> 0;
-    if bitAnd(idx, 1) == 0 then shr(byte, NIBBLE_SHIFT) else bitAnd(byte, NIBBLE_MASK)
+    if bitAnd(idx, 1) == 0 then shr(byte, K[#nibble_shift]) else bitAnd(byte, K[#nibble_mask])
   }
 }
 

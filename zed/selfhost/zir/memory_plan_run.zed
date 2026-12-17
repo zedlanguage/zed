@@ -24,11 +24,7 @@ import zir.memory_plan_seeds.{validate_observed_seeds};
 
 import zir.rc_model.{ModuleRcPlan};
 
-/// Maximum inter-procedural fixed-point passes in `analyze_static_memory` (`3`).
-local MAX_FIXED_POINT_PASSES = 3;
-
-/// Number of verification passes in `verify_param_seeds_inductive` (`2`).
-local SEED_VERIFY_PASSES = 2;
+local K = { #max_fixed_point_passes -> 3, #seed_verify_passes -> 2 };
 
 /// Result of [verify_param_seeds_inductive_run].
 type SeedVerifyRes = #ok(StaticMemoryPlan) | #err(MemoryPlanSeedViolation);
@@ -50,7 +46,7 @@ verify_param_seeds_inductive_run(
   a0 = analyzer_new(m, rc, param_seeds, true);
   a1 = loop p {
     initial .cur = a0;
-    while p < SEED_VERIFY_PASSES;
+    while p < K[#seed_verify_passes];
     cur' = run_single_pass(m, rc, cur);
   }.cur;
   match validate_observed_seeds(m, rc, a1.external_root_mask, param_seeds, a1.observed_call_cards) {
@@ -74,7 +70,7 @@ analyze_static_memory(m: ZirModule, rc: ModuleRcPlan, param_seeds: [[StaticCard]
   a1 = loop pass {
     initial .cur = a0;
     initial .done = false;
-    while pass < MAX_FIXED_POINT_PASSES && !done;
+    while pass < K[#max_fixed_point_passes] && !done;
     a_run = run_single_pass(m, rc, cur);
     if pass == 0 {
       (a_ref, _) = refine_seeds_after_pass(a_run, !has_explicit);

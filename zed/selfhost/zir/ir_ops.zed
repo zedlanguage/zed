@@ -242,6 +242,7 @@ type PrimOp = #add
   | #seqSlice
   | #seqSliceByKey
   | #seqSort
+  | #collPartWin
   | #seqChunkBy
   | #seqRangeSummary
   | #seqOrderedValues
@@ -320,6 +321,7 @@ local prim_op_arity_multi(op: PrimOp) -> PrimArity = match op {
   #keypathShow -> #atLeast(1),
   #reindex -> #atLeast(2),
   #seqSort -> #atLeast(2),
+  #collPartWin -> #atLeast(2),
   #boxAllocZeroed -> #atLeast(2),
   #storeOp -> #atLeast(2),
   #seqSliceByKey -> #atLeast(3),
