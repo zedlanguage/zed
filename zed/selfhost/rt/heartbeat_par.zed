@@ -1,0 +1,306 @@
+//! Mirrors: crates/zed-rt/src/heartbeat.rs
+
+import rt.heartbeat.{
+  DcFrame,
+  SplitSpan,
+  TaskPriority,
+  WorkerCtx,
+  canonical_tree_split,
+  heartbeat_scheduler_scope,
+  heartbeat_scheduler_stats,
+  worker_ctx_external,
+  worker_ctx_min_grain,
+  worker_ctx_record_inline_join,
+  worker_ctx_record_promoted_join,
+  worker_ctx_should_promote,
+  worker_ctx_should_promote_coarse,
+  worker_ctx_worker_count,
+};
+
+import rt.heartbeat_clock.{heartbeat_config_deterministic, heartbeat_config_with_workers};
+
+import rt.heartbeat_pool.{heartbeat_scheduler_new};
+
+import rt.word_f64.{f64_to_bits};
+
+/// Iterative worklist frame for `f64` canonical tree reduction.
+type F64DcFrame = #f64RightPending(SplitSpan) | #f64LeftReady(f64);
+
+/// Launches [workers] cooperative driver invocations via `O(log workers)` bisection.
+///
+/// Mirrors `WorkerCtx::run_driver_swarm` / `run_driver_split`, clamping active invocations to
+/// `max(1, min(workers, worker_count))` and returning the sum of driver results.
+worker_ctx_run_driver_swarm(
+  ctx: WorkerCtx,
+  workers: int,
+  priority: TaskPriority,
+  f: (WorkerCtx, int) -> (WorkerCtx, int),
+) -> (WorkerCtx, int) {
+  capped = min(workers, worker_ctx_worker_count(ctx));
+  active = if capped < 1 then 1 else capped;
+  st = loop {
+    initial .c = ctx;
+    initial .stack: [SplitSpan] = [SplitSpan(start: 0, end: active)];
+    initial .acc = 0;
+    while stack.len > 0;
+    (rest_raw, span) = stack.pop() else #empty -> ([], SplitSpan(start: 0, end: 0));
+    rest: [SplitSpan] = rest_raw;
+    len = span.end - span.start;
+    if len <= 1 {
+      (c1, v) = f(c, span.start);
+      c' = c1;
+      stack' = rest;
+      acc' = acc + v;
+    } else {
+      mid = span.start + len div 2;
+      (c1, promote) = worker_ctx_should_promote(c);
+      c2 = if promote then worker_ctx_record_promoted_join(c1) else worker_ctx_record_inline_join(c1);
+      _p = priority;
+      s1 = rest.push(SplitSpan(start: mid, end: span.end)).push(SplitSpan(start: span.start, end: mid));
+      c' = c2;
+      stack' = s1;
+    };
+  };
+  (st.c, st.acc)
+}
+
+/// Applies [f] over every element of [items] using iterative heartbeat bisection.
+///
+/// Mirrors `WorkerCtx::par_for_each_mut`, respecting `min_grain` and `should_promote_coarse`.
+worker_ctx_par_for_each_mut(ctx: WorkerCtx, items: [int], f: int -> int) -> (WorkerCtx, [int]) {
+  if items.len == 0 { (ctx, items) } else {
+    grain = worker_ctx_min_grain(ctx);
+    st = loop {
+      initial .c = ctx;
+      initial .out = items;
+      initial .stack: [SplitSpan] = [SplitSpan(start: 0, end: items.len)];
+      while stack.len > 0;
+      (rest_raw, span) = stack.pop() else #empty -> ([], SplitSpan(start: 0, end: 0));
+      rest: [SplitSpan] = rest_raw;
+      len = span.end - span.start;
+      if len <= grain {
+        out' = loop idx {
+          initial .arr = out;
+          while idx < len;
+          pos = span.start + idx;
+          cur = arr[pos] else #outOfBounds -> 0;
+          arr' = arr.set(pos, f(cur)) else #outOfBounds -> arr;
+        }.arr;
+        stack' = rest;
+      } else {
+        mid = span.start + len div 2;
+        right_len = span.end - mid;
+        (c1, promote) = worker_ctx_should_promote_coarse(c, right_len);
+        c' = if promote then worker_ctx_record_promoted_join(c1) else worker_ctx_record_inline_join(c1);
+        stack' = rest.push(SplitSpan(start: mid, end: span.end)).push(SplitSpan(start: span.start, end: mid));
+      };
+    };
+    (st.c, st.out)
+  }
+}
+
+/// Computes a canonical binary-decomposition reduction over integer [items].
+///
+/// Uses [canonical_tree_split] (`p = max 2^k < n`) on every split so the evaluation tree is strictly
+/// identical across any worker count and heartbeat schedule.
+worker_ctx_par_reduce_canonical_tree(
+  ctx: WorkerCtx,
+  items: [int],
+  identity: int,
+  map_fn: int -> int,
+  combine: (int, int) -> int,
+) -> (WorkerCtx, int) = if items.len == 0 { (ctx, identity) } else {
+  st = loop {
+    initial .c = ctx;
+    initial .frames: [DcFrame] = [];
+    initial .cur_span = SplitSpan(start: 0, end: items.len);
+    initial .spans: [SplitSpan] = [];
+    initial .done = false;
+    initial .result = identity;
+    while !done;
+    down = loop {
+      initial .dc = c;
+      initial .df = frames;
+      initial .ds = spans;
+      initial .sp = cur_span;
+      initial .have_val = false;
+      initial .val = identity;
+      while !have_val;
+      len = sp.end - sp.start;
+      if len <= 1 {
+        val' = map_fn(items[sp.start] else #outOfBounds -> 0);
+        have_val' = true;
+      } else {
+        p = canonical_tree_split(len);
+        mid = sp.start + p;
+        (c1, promote) = worker_ctx_should_promote(dc);
+        dc' = if promote then worker_ctx_record_promoted_join(c1) else worker_ctx_record_inline_join(c1);
+        df' = df.push(#rightPending(ds.len));
+        ds' = ds.push(SplitSpan(start: mid, end: sp.end));
+        sp' = SplitSpan(start: sp.start, end: mid);
+      };
+    };
+    up = loop {
+      initial .uf = down.df;
+      initial .cv = down.val;
+      initial .next_sp = SplitSpan(start: 0, end: 0);
+      initial .finished = false;
+      initial .resume_right = false;
+      while !finished && !resume_right;
+      match uf.pop() {
+        #empty -> {
+          finished' = true;
+        },
+        (rest, #leftReady(lv)) -> {
+          uf' = rest;
+          cv' = combine(lv, cv);
+        },
+        (rest, #rightPending(si)) -> {
+          uf' = rest.push(#leftReady(cv));
+          next_sp' = down.ds[si] else #outOfBounds -> SplitSpan(start: 0, end: 0);
+          resume_right' = true;
+        },
+      };
+    };
+    c' = down.dc;
+    frames' = up.uf;
+    spans' = down.ds;
+    cur_span' = up.next_sp;
+    done' = up.finished;
+    result' = up.cv;
+  };
+  (st.c, st.result)
+};
+
+/// Computes a canonical binary-decomposition reduction over `f64` [items].
+///
+/// Guarantees bit-identical outputs even for non-associative `f64` operations across any worker count and
+/// heartbeat promotion schedule (`design/03-03 §3.4`).
+worker_ctx_par_reduce_canonical_tree_f64(
+  ctx: WorkerCtx,
+  items: [f64],
+  identity: f64,
+  map_fn: f64 -> f64,
+  combine: (f64, f64) -> f64,
+) -> (WorkerCtx, f64) = if items.len == 0 { (ctx, identity) } else {
+  st = loop {
+    initial .c = ctx;
+    initial .frames: [F64DcFrame] = [];
+    initial .cur_span = SplitSpan(start: 0, end: items.len);
+    initial .done = false;
+    initial .result = identity;
+    while !done;
+    down = loop {
+      initial .dc = c;
+      initial .df = frames;
+      initial .sp = cur_span;
+      initial .have_val = false;
+      initial .val = identity;
+      while !have_val;
+      len = sp.end - sp.start;
+      if len <= 1 {
+        val' = map_fn(items[sp.start] else #outOfBounds -> 0.0);
+        have_val' = true;
+      } else {
+        p = canonical_tree_split(len);
+        mid = sp.start + p;
+        (c1, promote) = worker_ctx_should_promote(dc);
+        dc' = if promote then worker_ctx_record_promoted_join(c1) else worker_ctx_record_inline_join(c1);
+        df' = df.push(#f64RightPending(SplitSpan(start: mid, end: sp.end)));
+        sp' = SplitSpan(start: sp.start, end: mid);
+      };
+    };
+    up = loop {
+      initial .uf = down.df;
+      initial .cv = down.val;
+      initial .next_sp = SplitSpan(start: 0, end: 0);
+      initial .finished = false;
+      initial .resume_right = false;
+      while !finished && !resume_right;
+      match uf.pop() {
+        #empty -> {
+          finished' = true;
+        },
+        (rest, #f64LeftReady(lv)) -> {
+          uf' = rest;
+          cv' = combine(lv, cv);
+        },
+        (rest, #f64RightPending(rsp)) -> {
+          uf' = rest.push(#f64LeftReady(cv));
+          next_sp' = rsp;
+          resume_right' = true;
+        },
+      };
+    };
+    c' = down.dc;
+    frames' = up.uf;
+    cur_span' = up.next_sp;
+    done' = up.finished;
+    result' = up.cv;
+  };
+  (st.c, st.result)
+};
+
+/// Self-test verifying driver swarm, `par_for_each_mut`, and bit-identical canonical tree reductions.
+local heartbeat_par_self_test() -> bool {
+  cfg1 = heartbeat_config_deterministic(1, 1);
+  cfg4 = heartbeat_config_deterministic(4, 1);
+  ok_for_each = match heartbeat_scheduler_new(cfg4) {
+    #heartbeatErr(_) -> false,
+    sched -> {
+      ctx = worker_ctx_external(sched.state, false);
+      (c1, ys) = worker_ctx_par_for_each_mut(ctx, [1, 2, 3, 4, 5], x -> x * x);
+      (c2, empty_ys) = worker_ctx_par_for_each_mut(c1, [], x -> x + 1);
+      (c3, swarm_sum) = worker_ctx_run_driver_swarm(c2, 10, #mandatory, (wc, idx) -> (wc, idx + 1));
+      ys == [1, 4, 9, 16, 25] && empty_ys == [] && swarm_sum == 10 && c3.pool.stats.total_joins == 7
+    },
+  };
+  ok_int_red = match heartbeat_scheduler_new(cfg4) {
+    #heartbeatErr(_) -> false,
+    sched -> {
+      (s1, sum_val) = heartbeat_scheduler_scope(
+        sched,
+        ctx -> worker_ctx_par_reduce_canonical_tree(ctx, [10, 20, 30, 40, 50], 0, x -> x, (a, b) -> a + b),
+      );
+      (_s2, empty_val) = heartbeat_scheduler_scope(
+        s1,
+        ctx -> worker_ctx_par_reduce_canonical_tree(ctx, [], 99, x -> x, (a, b) -> a + b),
+      );
+      st = heartbeat_scheduler_stats(s1);
+      sum_val == 150 && empty_val == 99 && st.total_joins == 4
+    },
+  };
+  vals = [1.0e16, 1.0, -1.0e16, 0.3, 0.7, 1.0e-12, 2.5];
+  ok_f64_det = match heartbeat_scheduler_new(cfg1) {
+    #heartbeatErr(_) -> false,
+    s1 -> match heartbeat_scheduler_new(cfg4) {
+      #heartbeatErr(_) -> false,
+      s4 -> {
+        (_c1, r1) = worker_ctx_par_reduce_canonical_tree_f64(
+          worker_ctx_external(s1.state, false),
+          vals,
+          -0.0,
+          x -> x,
+          (a, b) -> a + b,
+        );
+        (_c4, r4) = worker_ctx_par_reduce_canonical_tree_f64(
+          worker_ctx_external(s4.state, false),
+          vals,
+          -0.0,
+          x -> x,
+          (a, b) -> a + b,
+        );
+        f64_to_bits(r1) == f64_to_bits(r4)
+      },
+    },
+  };
+  ok_coarse = match heartbeat_scheduler_new(heartbeat_config_with_workers(2)) {
+    #heartbeatErr(_) -> false,
+    sched -> {
+      ctx = worker_ctx_external(sched.state, false);
+      (c1, ys) = worker_ctx_par_for_each_mut(ctx, [2, 4, 6], x -> x + 1);
+      ys == [3, 5, 7] && c1.pool.stats.total_joins == 0
+    },
+  };
+  ok_for_each && ok_int_red && ok_f64_det && ok_coarse
+} test { heartbeat_par_self_test() -> true }

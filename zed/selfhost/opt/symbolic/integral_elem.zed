@@ -1,9 +1,63 @@
 //! Elementary linear-substitution antiderivative classification (`exp`, `sin`, `cos`, `log`, `1/(a*x+b)`,
 //! `(a*x+b)^n`) and Liouville `#notElementary` witnesses (`design/04-05 §9.2`).
 //!
-//! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs in pure `SyntaxMode::DotAssign` Zed.
+//! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
+
+import num.int.{int_from_zed};
+
+import num.rat.{rat_div, rat_from_int, rat_is_integer};
+
+import opt.symbolic.arena.{SymArena, sym_add, sym_arena_get, sym_div, sym_mul, sym_neg, sym_var};
+
+import opt.symbolic.arena_node.{
+  sn_add,
+  sn_cos,
+  sn_div,
+  sn_exp,
+  sn_log,
+  sn_mul,
+  sn_neg,
+  sn_pow,
+  sn_sin,
+  sn_sub,
+};
 
 import opt.symbolic.integral.{NoClosedFormReason};
+
+import opt.symbolic.integral_elem_eval.{depends_on_var};
+
+import opt.symbolic.integral_elem_rules.{
+  ElemIntOutcome,
+  elem_int_is_ok,
+  elem_int_no_closed_form,
+  elem_int_ok,
+  elem_int_refusal,
+  integrate_div,
+  integrate_exp,
+  integrate_log,
+  integrate_pow,
+  integrate_trig,
+};
+
+import opt.symbolic.poly.{poly_to_sym_expr};
+
+import opt.symbolic.poly_expand.{expand};
+
+import opt.symbolic.poly_map.{PolyTerm, poly_term_empty, sort_poly_terms};
+
+import opt.symbolic.poly_mono.{MonoFactor, Monomial, mono_factor_empty};
+
+import opt.symbolic.poly_ops.{Poly};
+
+import opt.symbolic.types.{
+  WorkBudget,
+  carrier_int,
+  laws_reals,
+  ref_budget_exceeded,
+  ref_invalid_sym_id,
+  refusal_is_err,
+  refusal_ok,
+};
 
 /// Elementary integrand shape matched by the linear-substitution table.
 type ElemShape = #expLinear(int)
@@ -24,16 +78,11 @@ type ElemAntideriv = #expScaled(int)
   | #logScaled(int)
   | #powScaled(int, int);
 
+/// Signed additive term in a flattened sum-of-terms worklist.
+local struct SignedTerm { neg: bool, id: int }
+
 /// Classifies an elementary integrand [shape] in target carrier [is_float] (`true` for `f64`/`f32`, `false`
 /// for exact `int`/`rat`), returning its antiderivative tag or fail-closed [NoClosedFormReason].
-///
-/// ## Params
-/// - [shape]: Matched elementary integrand shape.
-/// - [is_float]: `true` for IEEE float carriers (`f64`/`f32`); `false` for `int`/`rat`.
-/// - [is_int]: `true` specifically for `int` carrier exact-divisibility checks.
-///
-/// ## Returns
-/// Antiderivative recipe [ElemAntideriv] or fail-closed [NoClosedFormReason].
 classify_elem_integral(shape: ElemShape, is_float: bool, is_int: bool) -> ElemAntideriv
   | NoClosedFormReason = match shape {
   #expLinear(a) -> if is_float then #expScaled(a) else #notInCarrier,
@@ -52,3 +101,276 @@ classify_elem_integral(shape: ElemShape, is_float: bool, is_int: bool) -> ElemAn
   #liouvilleQuotient -> #notElementary,
   #other(node_id) -> #outsideFragment(node_id),
 };
+
+/// Integrates a sum/difference/negation tree [root] term-by-term with respect to [var_idx].
+integrate_sum_terms(
+  arena: SymArena,
+  root: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  empty_flat: [SignedTerm] = [];
+  fl = loop {
+    initial .flat = empty_flat;
+    initial stack: [SignedTerm] = [SignedTerm(neg: false, id: root)];
+    initial .err = refusal_ok();
+    while stack.len > 0 && !refusal_is_err(err);
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (s1, item) -> if flat.len > budget.limit {
+        stack' = s1;
+        err' = ref_budget_exceeded("integral", flat.len, budget.limit);
+      } else {
+        match sym_arena_get(arena, item.id) {
+          #none -> {
+            stack' = s1;
+            err' = ref_invalid_sym_id(item.id);
+          },
+          nd -> if nd.tag == sn_add() {
+            stack' = s1
+              .push(SignedTerm(neg: item.neg, id: nd.rhs))
+              .push(SignedTerm(neg: item.neg, id: nd.lhs));
+          } else if nd.tag == sn_sub() {
+            stack' = s1
+              .push(SignedTerm(neg: !item.neg, id: nd.rhs))
+              .push(SignedTerm(neg: item.neg, id: nd.lhs));
+          } else if nd.tag == sn_neg() {
+            stack' = s1.push(SignedTerm(neg: !item.neg, id: nd.lhs));
+          } else {
+            stack' = s1;
+            flat' = flat.push(item);
+          },
+        };
+      },
+    };
+  };
+  if refusal_is_err(fl.err) { elem_int_refusal(arena, fl.err) } else {
+    acc_res = loop i {
+      initial .cur_arena = arena;
+      initial .has_acc = false;
+      initial .acc_id = root;
+      initial .fail_ncf: NoClosedFormReason | #none = #none;
+      initial .fail_ref = refusal_ok();
+      while i < fl.flat.len && !refusal_is_err(fail_ref) && match fail_ncf { #none -> true, _ -> false };
+      st = fl.flat[i] else #outOfBounds -> SignedTerm(neg: false, id: root);
+      step = integrate_atomic_term(cur_arena, st.id, var_idx, carrier, budget);
+      if !elem_int_is_ok(step) {
+        cur_arena' = step.arena;
+        fail_ncf' = step.no_closed_form;
+        fail_ref' = step.refusal;
+      } else {
+        (a1, signed) = if st.neg then sym_neg(step.arena, step.expr) else (step.arena, step.expr);
+        if !has_acc {
+          cur_arena' = a1;
+          has_acc' = true;
+          acc_id' = signed;
+        } else {
+          (a2, sum_id) = sym_add(a1, acc_id, signed);
+          cur_arena' = a2;
+          acc_id' = sum_id;
+        };
+      };
+    };
+    if refusal_is_err(acc_res.fail_ref) { elem_int_refusal(acc_res.cur_arena, acc_res.fail_ref) } else {
+      match acc_res.fail_ncf {
+        #none -> elem_int_ok(acc_res.cur_arena, acc_res.acc_id),
+        reason -> elem_int_no_closed_form(acc_res.cur_arena, reason),
+      }
+    }
+  }
+}
+
+/// Integrates a single non-additive term via constant rule, polynomial expansion, or constant-factor peeling.
+local integrate_atomic_term(
+  arena: SymArena,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  if !depends_on_var(arena, term, var_idx) {
+    (a1, x) = sym_var(arena, var_idx, carrier);
+    (a2, prod) = sym_mul(a1, term, x);
+    elem_int_ok(a2, prod)
+  } else {
+    exp_out = expand(arena, term, laws_reals(), budget);
+    if !refusal_is_err(exp_out.refusal) { emit_poly_integral(exp_out.arena, exp_out.poly, var_idx) } else {
+      (scale_num, scale_den, core) = peel_const_factors(arena, term, var_idx);
+      if scale_num.len > 0 || scale_den.len > 0 {
+        core_out = integrate_elementary_core(arena, core, var_idx, carrier, budget);
+        if !elem_int_is_ok(core_out) { core_out } else {
+          (a1, res_id) = reapply_const_factors(core_out.arena, core_out.expr, scale_num, scale_den);
+          elem_int_ok(a1, res_id)
+        }
+      } else { integrate_elementary_core(arena, core, var_idx, carrier, budget) }
+    }
+  }
+}
+
+/// Peels multiplicative numerator and denominator factors independent of [var_idx] from [root].
+peel_const_factors(arena: SymArena, root: int, var_idx: int) -> ([int], [int], int) {
+  empty_ids: [int] = [];
+  res = loop {
+    initial .num = empty_ids;
+    initial .den = empty_ids;
+    initial .cur = root;
+    initial done = false;
+    while !done;
+    match sym_arena_get(arena, cur) {
+      #none -> {
+        done' = true;
+      },
+      nd -> if nd.tag == sn_mul() && !depends_on_var(arena, nd.lhs, var_idx) {
+        num' = num.push(nd.lhs);
+        cur' = nd.rhs;
+      } else if nd.tag == sn_mul() && !depends_on_var(arena, nd.rhs, var_idx) {
+        num' = num.push(nd.rhs);
+        cur' = nd.lhs;
+      } else if nd.tag == sn_div() && !depends_on_var(arena, nd.rhs, var_idx) {
+        den' = den.push(nd.rhs);
+        cur' = nd.lhs;
+      } else {
+        done' = true;
+      },
+    };
+  };
+  (res.num, res.den, res.cur)
+}
+
+/// Re-applies peeled constant numerator and denominator factors in reverse order around [expr].
+reapply_const_factors(arena: SymArena, expr: int, num: [int], den: [int]) -> (SymArena, int) {
+  after_num = loop i {
+    initial .a = arena;
+    initial .e = expr;
+    while i < num.len;
+    c = num[num.len - 1 - i] else #outOfBounds -> 0;
+    (a1, e1) = sym_mul(a, c, e);
+    a' = a1;
+    e' = e1;
+  };
+  after_den = loop i {
+    initial .a = after_num.a;
+    initial .e = after_num.e;
+    while i < den.len;
+    d = den[den.len - 1 - i] else #outOfBounds -> 0;
+    (a1, e1) = sym_div(a, e, d);
+    a' = a1;
+    e' = e1;
+  };
+  (after_den.a, after_den.e)
+}
+
+/// Integrates a canonical [Poly] with respect to [var_idx] and lowers it back into [arena].
+local emit_poly_integral(arena: SymArena, poly: Poly, var_idx: int) -> ElemIntOutcome {
+  match integrate_poly_in_var(poly, var_idx) {
+    #notElementary -> elem_int_no_closed_form(arena, #notElementary),
+    #notInCarrier -> elem_int_no_closed_form(arena, #notInCarrier),
+    #outsideFragment(at) -> elem_int_no_closed_form(arena, #outsideFragment(at)),
+    int_poly -> {
+      (a1, id, ref) = poly_to_sym_expr(int_poly, arena);
+      if refusal_is_err(ref) then elem_int_refusal(a1, ref) else elem_int_ok(a1, id)
+    },
+  }
+}
+
+/// Integrates every term of multivariate [poly] with respect to [var_idx], checking `int` divisibility.
+integrate_poly_in_var(poly: Poly, var_idx: int) -> Poly | NoClosedFormReason {
+  empty_terms: [PolyTerm] = [];
+  res = loop i {
+    initial .terms = empty_terms;
+    initial .in_carrier = true;
+    while i < poly.terms.len && in_carrier;
+    t = poly.terms[i] else #outOfBounds -> poly_term_empty();
+    (new_mono, next_pow) = bump_mono_var(t.mono, var_idx);
+    denom_rat = rat_from_int(int_from_zed(next_pow));
+    match rat_div(t.coeff, denom_rat) {
+      #divByZero -> {
+        in_carrier' = false;
+      },
+      #nonPositiveModulus -> {
+        in_carrier' = false;
+      },
+      #negativeExponent -> {
+        in_carrier' = false;
+      },
+      #negativeRoot -> {
+        in_carrier' = false;
+      },
+      #nonPositiveDegree -> {
+        in_carrier' = false;
+      },
+      #exponentOverflow(_) -> {
+        in_carrier' = false;
+      },
+      #modulusOverflow(_) -> {
+        in_carrier' = false;
+      },
+      #invalidFloat -> {
+        in_carrier' = false;
+      },
+      new_coeff -> if poly.carrier == carrier_int() && !rat_is_integer(new_coeff) {
+        in_carrier' = false;
+      } else {
+        terms' = terms.push(PolyTerm(mono: new_mono, coeff: new_coeff));
+      },
+    };
+  };
+  if !res.in_carrier { #notInCarrier } else { Poly(carrier: poly.carrier, terms: sort_poly_terms(res.terms)) }
+}
+
+/// Increments the exponent of [var_idx] in sorted [Monomial] [m], returning `(new_mono, new_exp)`.
+local bump_mono_var(m: Monomial, var_idx: int) -> (Monomial, int) {
+  empty_f: [MonoFactor] = [];
+  res = loop i {
+    initial .out = empty_f;
+    initial .inserted = false;
+    initial .new_exp = 1;
+    while i < m.factors.len;
+    f = m.factors[i] else #outOfBounds -> mono_factor_empty();
+    if f.var_idx == var_idx {
+      ne = f.exp + 1;
+      out' = out.push(MonoFactor(var_idx:, exp: ne));
+      inserted' = true;
+      new_exp' = ne;
+    } else if !inserted && f.var_idx > var_idx {
+      out' = out.push(MonoFactor(var_idx:, exp: 1)).push(f);
+      inserted' = true;
+    } else {
+      out' = out.push(f);
+    };
+  };
+  final_factors = if res.inserted { res.out } else { res.out.push(MonoFactor(var_idx:, exp: 1)) };
+  (Monomial(factors: final_factors, total_degree: m.total_degree + 1), res.new_exp)
+}
+
+/// Dispatches a peeled core term to polynomial or elementary linear-substitution antiderivative rules.
+local integrate_elementary_core(
+  arena: SymArena,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  exp_out = expand(arena, term, laws_reals(), budget);
+  if !refusal_is_err(exp_out.refusal) { emit_poly_integral(exp_out.arena, exp_out.poly, var_idx) } else {
+    match sym_arena_get(arena, term) {
+      #none -> elem_int_refusal(arena, ref_invalid_sym_id(term)),
+      nd -> if nd.tag == sn_exp() {
+        integrate_exp(arena, nd.lhs, term, var_idx, carrier, budget)
+      } else if nd.tag == sn_sin() {
+        integrate_trig(arena, nd.lhs, true, term, var_idx, carrier, budget)
+      } else if nd.tag == sn_cos() {
+        integrate_trig(arena, nd.lhs, false, term, var_idx, carrier, budget)
+      } else if nd.tag == sn_log() {
+        integrate_log(arena, nd.lhs, term, var_idx, carrier, budget)
+      } else if nd.tag == sn_div() {
+        integrate_div(arena, nd.lhs, nd.rhs, term, var_idx, carrier, budget)
+      } else if nd.tag == sn_pow() {
+        integrate_pow(arena, nd.lhs, nd.rhs, term, var_idx, carrier, budget)
+      } else { elem_int_no_closed_form(arena, #outsideFragment(term)) },
+    }
+  }
+}

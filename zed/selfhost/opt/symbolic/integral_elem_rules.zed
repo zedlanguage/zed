@@ -1,0 +1,305 @@
+//! Linear-substitution elementary antiderivative rules (`exp`, `sin`, `cos`, `log`, `1/(a*x+b)`, `(a*x+b)^n`)
+//! and Liouville `#notElementary` quotient checks.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
+
+import num.int.{int_from_zed};
+
+import num.rat.{Rat, rat_add, rat_div, rat_from_int, rat_is_integer, rat_is_zero, rat_mul, rat_one, rat_zero};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_arena_get,
+  sym_cos,
+  sym_exp,
+  sym_log,
+  sym_mul,
+  sym_neg,
+  sym_pow,
+  sym_sin,
+  sym_sub,
+};
+
+import opt.symbolic.arena_node.{sn_cos, sn_exp, sn_log, sn_sin};
+
+import opt.symbolic.integral.{NoClosedFormReason};
+
+import opt.symbolic.integral_elem_eval.{const_from_i64, const_i64, depends_on_var, div_by_rat, is_one_node};
+
+import opt.symbolic.poly_expand.{expand};
+
+import opt.symbolic.poly_map.{poly_term_empty};
+
+import opt.symbolic.poly_mono.{mono_factor_empty};
+
+import opt.symbolic.types.{
+  SymRefusal,
+  WorkBudget,
+  carrier_int,
+  carrier_is_float,
+  laws_reals,
+  max_exact_pow_bits,
+  ref_numeric_overflow,
+  refusal_is_err,
+  refusal_ok,
+};
+
+/// Maximum signed 64-bit integer bound (`2^63 - 1`) for checked `n + 1` in [integrate_pow].
+local I64_MAX_EXP = 9223372036854775807;
+
+/// Nonlinear polynomial degree threshold (`>= 2`).
+local NONLINEAR_MIN_DEG = 2;
+
+/// Result of symbolic elementary integration over a [SymArena].
+struct ElemIntOutcome {
+  arena: SymArena,
+  expr: int,
+  no_closed_form: NoClosedFormReason | #none,
+  refusal: SymRefusal,
+}
+
+/// Result of matching a linear substitution argument `a * x + b`.
+local type LinearMatch = #linear(Rat, int) | #nonlinear | #other;
+
+/// Constructs a successful [ElemIntOutcome].
+elem_int_ok(arena: SymArena, expr: int) -> ElemIntOutcome = ElemIntOutcome(
+  arena:,
+  expr:,
+  no_closed_form: #none,
+  refusal: refusal_ok(),
+);
+
+/// Constructs a fail-closed `#noClosedForm` [ElemIntOutcome].
+elem_int_no_closed_form(arena: SymArena, reason: NoClosedFormReason) -> ElemIntOutcome = ElemIntOutcome(
+  arena:,
+  expr: -1,
+  no_closed_form: reason,
+  refusal: refusal_ok(),
+);
+
+/// Constructs a [SymRefusal] failure [ElemIntOutcome].
+elem_int_refusal(arena: SymArena, refusal: SymRefusal) -> ElemIntOutcome = ElemIntOutcome(
+  arena:,
+  expr: -1,
+  no_closed_form: #none,
+  refusal:,
+);
+
+/// Returns `true` iff [out] succeeded with a valid antiderivative node.
+elem_int_is_ok(out: ElemIntOutcome) -> bool = match out.no_closed_form {
+  #none -> !refusal_is_err(out.refusal) && out.expr >= 0,
+  _ -> false,
+};
+
+/// Extracts `#linear(a, arg)` when `arg = a * x + b` (`a != 0`), `#nonlinear` when degree `>= 2`.
+match_linear_in_var(arena: SymArena, arg: int, var_idx: int, budget: WorkBudget) -> (SymArena, LinearMatch) {
+  exp_out = expand(arena, arg, laws_reals(), budget);
+  if refusal_is_err(exp_out.refusal) { (exp_out.arena, #other) } else {
+    scan = loop i {
+      initial .a_coeff = rat_zero();
+      initial .max_deg = 0;
+      initial .has_other_var = false;
+      while i < exp_out.poly.terms.len && !has_other_var;
+      t = exp_out.poly.terms[i] else #outOfBounds -> poly_term_empty();
+      inner = loop j {
+        initial .v_deg = 0;
+        initial .other = false;
+        while j < t.mono.factors.len && !other;
+        f = t.mono.factors[j] else #outOfBounds -> mono_factor_empty();
+        if f.var_idx == var_idx {
+          v_deg' = f.exp;
+        } else {
+          other' = true;
+        };
+      };
+      if inner.other {
+        has_other_var' = true;
+      } else {
+        if inner.v_deg > max_deg {
+          max_deg' = inner.v_deg;
+        };
+        if inner.v_deg == 1 {
+          a_coeff' = rat_add(a_coeff, t.coeff);
+        };
+      };
+    };
+    if scan.has_other_var { (exp_out.arena, #other) } else if scan.max_deg >= NONLINEAR_MIN_DEG {
+      (exp_out.arena, #nonlinear)
+    } else if scan.max_deg == 1 && !rat_is_zero(scan.a_coeff) {
+      (exp_out.arena, #linear(scan.a_coeff, arg))
+    } else { (exp_out.arena, #other) }
+  }
+}
+
+/// Integrates `exp(a*x + b)` or returns `#notElementary` for nonlinear polynomial exponents.
+integrate_exp(
+  arena: SymArena,
+  arg: int,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  (a1, lm) = match_linear_in_var(arena, arg, var_idx, budget);
+  match lm {
+    #linear(a, u) -> if !carrier_is_float(carrier) { elem_int_no_closed_form(a1, #notInCarrier) } else {
+      (a2, eu) = sym_exp(a1, u);
+      (a3, res) = div_by_rat(a2, eu, a, carrier);
+      elem_int_ok(a3, res)
+    },
+    #nonlinear -> elem_int_no_closed_form(a1, #notElementary),
+    #other -> elem_int_no_closed_form(a1, #outsideFragment(term)),
+  }
+}
+
+/// Integrates `sin(a*x + b)` (`is_sin = true`) or `cos(a*x + b)` (`is_sin = false`).
+integrate_trig(
+  arena: SymArena,
+  arg: int,
+  is_sin: bool,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  (a1, lm) = match_linear_in_var(arena, arg, var_idx, budget);
+  match lm {
+    #linear(a, u) -> if !carrier_is_float(carrier) { elem_int_no_closed_form(a1, #notInCarrier) } else {
+      (a2, base) = if is_sin {
+        (at, c) = sym_cos(a1, u);
+        sym_neg(at, c)
+      } else { sym_sin(a1, u) };
+      (a3, res) = div_by_rat(a2, base, a, carrier);
+      elem_int_ok(a3, res)
+    },
+    _ -> elem_int_no_closed_form(a1, #outsideFragment(term)),
+  }
+}
+
+/// Integrates `log(a*x + b)` as `(u * log(u) - u) / a`.
+integrate_log(
+  arena: SymArena,
+  arg: int,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  (a1, lm) = match_linear_in_var(arena, arg, var_idx, budget);
+  match lm {
+    #linear(a, u) -> if !carrier_is_float(carrier) { elem_int_no_closed_form(a1, #notInCarrier) } else {
+      (a2, lu) = sym_log(a1, u);
+      (a3, u_lu) = sym_mul(a2, u, lu);
+      (a4, diff) = sym_sub(a3, u_lu, u);
+      (a5, res) = div_by_rat(a4, diff, a, carrier);
+      elem_int_ok(a5, res)
+    },
+    _ -> elem_int_no_closed_form(a1, #outsideFragment(term)),
+  }
+}
+
+/// Integrates `c / (a*x + b)` and detects Liouville `#notElementary` quotients.
+integrate_div(
+  arena: SymArena,
+  num: int,
+  den: int,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  if !depends_on_var(arena, num, var_idx) {
+    (a1, lm) = match_linear_in_var(arena, den, var_idx, budget);
+    match lm {
+      #linear(a, u) -> if !carrier_is_float(carrier) { elem_int_no_closed_form(a1, #notInCarrier) } else {
+        (a2, lu) = sym_log(a1, u);
+        (a3, scaled) = if is_one_node(a2, num) then (a2, lu) else sym_mul(a2, num, lu);
+        (a4, res) = div_by_rat(a3, scaled, a, carrier);
+        elem_int_ok(a4, res)
+      },
+      _ -> match sym_arena_get(a1, den) {
+        #none -> elem_int_no_closed_form(a1, #outsideFragment(term)),
+        nd -> if nd.tag == sn_log() {
+          (a2, inner_lm) = match_linear_in_var(a1, nd.lhs, var_idx, budget);
+          match inner_lm {
+            #linear(_, _) -> elem_int_no_closed_form(a2, #notElementary),
+            _ -> elem_int_no_closed_form(a2, #outsideFragment(term)),
+          }
+        } else { elem_int_no_closed_form(a1, #outsideFragment(term)) },
+      },
+    }
+  } else {
+    (a1, liou) = is_liouville_quotient(arena, num, den, var_idx, budget);
+    if liou { elem_int_no_closed_form(a1, #notElementary) } else {
+      elem_int_no_closed_form(a1, #outsideFragment(term))
+    }
+  }
+}
+
+/// Returns `true` for canonical non-elementary quotients `sin(u)/v`, `cos(u)/v`, `exp(u)/v` with linear
+/// `u, v`.
+is_liouville_quotient(arena: SymArena, num: int, den: int, var_idx: int, budget: WorkBudget) -> (
+  SymArena,
+  bool,
+) {
+  (a1, den_lm) = match_linear_in_var(arena, den, var_idx, budget);
+  match den_lm {
+    #linear(_, _) -> match sym_arena_get(a1, num) {
+      #none -> (a1, false),
+      nd -> if nd.tag == sn_sin() || nd.tag == sn_cos() || nd.tag == sn_exp() {
+        (a2, num_lm) = match_linear_in_var(a1, nd.lhs, var_idx, budget);
+        match num_lm { #linear(_, _) -> (a2, true), _ -> (a2, false) }
+      } else { (a1, false) },
+    },
+    _ -> (a1, false),
+  }
+}
+
+/// Integrates `(a*x + b)^n` for integer `n`, handling `n == -1` via `log` and checked `n + 1` overflow.
+integrate_pow(
+  arena: SymArena,
+  base: int,
+  exp: int,
+  term: int,
+  var_idx: int,
+  carrier: int,
+  budget: WorkBudget,
+) -> ElemIntOutcome {
+  match const_i64(arena, exp) {
+    #none -> elem_int_no_closed_form(arena, #outsideFragment(term)),
+    n -> {
+      (a1, lm) = match_linear_in_var(arena, base, var_idx, budget);
+      match lm {
+        #linear(a, u) -> if n == -1 {
+          if !carrier_is_float(carrier) { elem_int_no_closed_form(a1, #notInCarrier) } else {
+            (a2, lu) = sym_log(a1, u);
+            (a3, res) = div_by_rat(a2, lu, a, carrier);
+            elem_int_ok(a3, res)
+          }
+        } else if n >= I64_MAX_EXP { elem_int_refusal(a1, ref_numeric_overflow(max_exact_pow_bits())) } else {
+          next_n = n + 1;
+          denom = rat_mul(a, rat_from_int(int_from_zed(next_n)));
+          exact_int_ok = next_n >= 0
+            && match rat_div(rat_one(), denom) {
+              #divByZero -> false,
+              #nonPositiveModulus -> false,
+              #negativeExponent -> false,
+              #negativeRoot -> false,
+              #nonPositiveDegree -> false,
+              #exponentOverflow(_) -> false,
+              #modulusOverflow(_) -> false,
+              #invalidFloat -> false,
+              inv -> rat_is_integer(inv),
+            };
+          if carrier == carrier_int() && !exact_int_ok { elem_int_no_closed_form(a1, #notInCarrier) } else {
+            (a2, exp_id) = const_from_i64(a1, carrier, next_n);
+            (a3, pw) = sym_pow(a2, u, exp_id);
+            (a4, res) = div_by_rat(a3, pw, denom, carrier);
+            elem_int_ok(a4, res)
+          }
+        },
+        _ -> elem_int_no_closed_form(a1, #outsideFragment(term)),
+      }
+    },
+  }
+}

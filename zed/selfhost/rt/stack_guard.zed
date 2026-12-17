@@ -1,101 +1,110 @@
 //! Mirrors: crates/zed-rt/src/stack.rs
 
+import rt.cancel_group.{CancelGroup, cancel_group_cancel, cancel_group_new};
+
+import rt.fuel.{FuelScopeStack, fuel_scope_stack_new};
+
+import rt.heap.{heap_live_objects, heap_new, heap_stats, heap_with_memory_limit};
+
+import rt.heap_raw.{RtHeap};
+
+import rt.pmu_port.{
+  PmuError,
+  PmuRegistry,
+  PmuSample,
+  pmu_registry_close,
+  pmu_registry_open,
+  pmu_registry_scripted,
+  pmu_registry_start,
+  pmu_registry_stop_read,
+};
+
+import rt.port_cap.{PortCaps, port_caps_deny_all};
+
 import rt.word.{Word, word_atom};
 
-import rt.word_atoms.{atom_stack_overflow, u32_max};
+import rt.word_atoms.{atom_alloc_failed, atom_stack_overflow, u32_max};
+
+/// Default maximum call-frame nesting depth (`4096`).
+local DEFAULT_STACK_LIMIT_VAL = 4096;
+
+/// Exact `#[repr(C)]` byte offset of `StackGuard::depth` (`0`).
+local STACK_DEPTH_OFF_VAL = 0;
+
+/// Exact `#[repr(C)]` byte offset of `StackGuard::fast_limit` (`4`).
+local STACK_FAST_LIMIT_OFF_VAL = 4;
+
+/// Exact `#[repr(C)]` byte offset of `StackGuard::peak` (`12`).
+local STACK_PEAK_OFF_VAL = 12;
+
+/// Built-in atom ID for `#timeout` (`10`) when wall-clock or step limit is exceeded.
+local ATOM_LIMIT_TIMEOUT = 10;
+
+/// Built-in atom ID for `#fuelExhausted` / step limit (`19`).
+local ATOM_STEP_LIMIT = 19;
+
+/// Returns the default maximum call-frame nesting depth before returning `#stackOverflow` (`4096`).
+default_stack_limit() -> int = DEFAULT_STACK_LIMIT_VAL;
 
 /// Byte offset of `StackGuard::depth` (`u32`) inside `RtContext`.
-///
-/// ## Returns
-/// Exact `#[repr(C)]` field offset `0`.
-stack_depth_off() -> int = 0;
+stack_depth_off() -> int = STACK_DEPTH_OFF_VAL;
 
 /// Byte offset of `StackGuard::fast_limit` (`u32`) inside `RtContext`.
-///
-/// ## Returns
-/// Exact `#[repr(C)]` field offset `4`.
-stack_fast_limit_off() -> int = 4;
+stack_fast_limit_off() -> int = STACK_FAST_LIMIT_OFF_VAL;
 
 /// Byte offset of `StackGuard::peak` (`u32`) inside `RtContext`.
-///
-/// ## Returns
-/// Exact `#[repr(C)]` field offset `12`.
-stack_peak_off() -> int = 12;
+stack_peak_off() -> int = STACK_PEAK_OFF_VAL;
 
 /// Explicit recursion depth guard returning `#stackOverflow` instead of crashing.
 ///
 /// ## Fields
 /// - [depth]: Current active call depth.
+/// - [fast_limit]: Effective inline fast-path limit (`0` when [fast_disabled] is `true`).
 /// - [limit]: Configured maximum call depth (`u32`).
 /// - [peak]: Peak depth reached during this context's lifetime.
-struct StackGuard { depth: int, limit: int, peak: int }
+/// - [fast_disabled]: `true` when cooperative cancellation forces slow-path checks.
+struct StackGuard { depth: int, fast_limit: int, limit: int, peak: int, fast_disabled: bool }
 
 /// Creates a new [StackGuard] with maximum call depth [limit].
-///
-/// ## Params
-/// - [limit]: Maximum call-frame nesting depth.
-///
-/// ## Returns
-/// Fresh [StackGuard] at depth `0`.
-stack_guard_new(limit: int) -> StackGuard = StackGuard(depth: 0, limit:, peak: 0);
+stack_guard_new(limit: int) -> StackGuard = StackGuard(
+  depth: 0,
+  fast_limit: limit,
+  limit:,
+  peak: 0,
+  fast_disabled: false,
+);
 
-/// Returns the current active call depth of [guard].
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-///
-/// ## Returns
-/// Active depth.
+/// Creates a new [StackGuard] configured with [default_stack_limit].
+stack_guard_default() -> StackGuard = stack_guard_new(default_stack_limit());
+
+/// Returns current active call depth of [guard].
 stack_guard_depth(guard: StackGuard) -> int = guard.depth;
 
-/// Returns the configured maximum call depth of [guard].
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-///
-/// ## Returns
-/// Maximum call-frame nesting depth.
+/// Returns configured maximum call depth of [guard].
 stack_guard_limit(guard: StackGuard) -> int = guard.limit;
 
-/// Returns the peak call depth observed on [guard].
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-///
-/// ## Returns
-/// Peak depth.
+/// Returns peak depth reached during [guard]'s lifetime.
 stack_guard_peak(guard: StackGuard) -> int = guard.peak;
 
-/// Updates the configured maximum call depth of [guard] to [limit].
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-/// - [limit]: New maximum call depth.
-///
-/// ## Returns
-/// Updated [StackGuard].
-stack_guard_set_limit(guard: StackGuard, limit: int) -> StackGuard = guard with { limit = limit };
-
 /// Computes the effective inline fast-path limit for [guard] given [fast_disabled].
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-/// - [fast_disabled]: `true` when a cooperative `CancelToken` is active on `RtContext`.
-///
-/// ## Returns
-/// `0` when [fast_disabled] is `true` (forcing the slow C-ABI check), otherwise `guard.limit`.
 stack_guard_fast_limit(guard: StackGuard, fast_disabled: bool) -> int = if fast_disabled { 0 } else {
   guard.limit
 };
 
+/// Updates the maximum allowed depth on [guard], keeping `fast_limit` consistent with `fast_disabled`.
+stack_guard_set_limit(guard: StackGuard, limit: int) -> StackGuard = guard with {
+  limit = limit,
+  fast_limit = if guard.fast_disabled then 0 else limit,
+};
+
+/// Toggles fast-path suppression on [guard] (set `true` while a `CancelToken` is active).
+stack_guard_set_fast_disabled(guard: StackGuard, disabled: bool) -> StackGuard = guard with {
+  fast_disabled = disabled,
+  fast_limit = if disabled then 0 else guard.limit,
+};
+
 /// Enters one call frame, returning `(updated_guard, word_atom(0))` on success or `(guard, #stackOverflow)`
 /// if `depth + 1 > limit` or `u32` overflow occurs.
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-///
-/// ## Returns
-/// Pair `(updated_guard, status_word)` where `status_word.payload == 0` indicates OK.
 stack_guard_enter(guard: StackGuard) -> (StackGuard, Word) {
   next = guard.depth + 1;
   if next > u32_max() || next > guard.limit { (guard, word_atom(atom_stack_overflow())) } else {
@@ -105,12 +114,265 @@ stack_guard_enter(guard: StackGuard) -> (StackGuard, Word) {
 }
 
 /// Leaves one call frame on [guard] (saturating at `0`).
-///
-/// ## Params
-/// - [guard]: Current [StackGuard].
-///
-/// ## Returns
-/// Updated [StackGuard].
 stack_guard_leave(guard: StackGuard) -> StackGuard = guard with {
   depth = if guard.depth > 0 then guard.depth - 1 else 0,
 };
+
+/// Executes [f] inside a guarded frame, ensuring [stack_guard_leave] runs before returning.
+stack_guard_with_frame(guard: StackGuard, f: StackGuard -> (StackGuard, int)) -> (
+  StackGuard,
+  #ok(int) | #err(Word),
+) {
+  (g1, st) = stack_guard_enter(guard);
+  if st.payload != 0 { (g1, #err(st)) } else {
+    (g2, out) = f(g1);
+    (stack_guard_leave(g2), #ok(out))
+  }
+}
+
+/// Resource limits applied to an [RtContext] (`MainLimits`).
+struct RtMainLimits {
+  max_steps: #none | #some(int),
+  max_wall_ns: #none | #some(int),
+  max_heap_bytes: #none | #some(int),
+  max_stack_depth: #none | #some(int),
+}
+
+/// Creates an unbounded [RtMainLimits] configuration.
+rt_main_limits_unbounded() -> RtMainLimits = RtMainLimits(
+  max_steps: #none,
+  max_wall_ns: #none,
+  max_heap_bytes: #none,
+  max_stack_depth: #none,
+);
+
+/// Deterministic resource-limit tracker state embedded in [RtContext].
+struct RtLimitState { limits: RtMainLimits, steps: int, start_ns: int, accumulated_ns: int }
+
+/// Attached port-host capability & monotonic clock snapshot inside [RtContext].
+struct RtPortState { caps: PortCaps, monotonic_ns: int }
+
+/// Explicit per-execution runtime context mirroring Rust `RtContext` (zero hidden global state).
+struct RtContext {
+  stack: StackGuard,
+  heap: RtHeap,
+  limits: RtLimitState,
+  fuel: FuelScopeStack,
+  pmu: PmuRegistry,
+  cancel_token: #none | #some(CancelGroup),
+  ports: #none | #some(RtPortState),
+  par_fold_workers: #none | #some(int),
+  par_fold_sched_workers: #none | #some(int),
+}
+
+/// Creates a fresh [RtContext] configured from [main_limits].
+rt_context_with_main_limits(main_limits: RtMainLimits) -> RtContext {
+  h = match main_limits.max_heap_bytes { #some(b) -> heap_with_memory_limit(b), #none -> heap_new() };
+  sl = match main_limits.max_stack_depth { #some(d) -> d, #none -> default_stack_limit() };
+  RtContext(
+    stack: stack_guard_new(sl),
+    heap: h,
+    limits: RtLimitState(limits: main_limits, steps: 0, start_ns: 0, accumulated_ns: 0),
+    fuel: fuel_scope_stack_new(),
+    pmu: pmu_registry_scripted(false, []),
+    cancel_token: #none,
+    ports: #none,
+    par_fold_workers: #none,
+    par_fold_sched_workers: #none,
+  )
+}
+
+/// Creates a fresh [RtContext] with the given recursion depth [stack_limit].
+rt_context_new(stack_limit: int) -> RtContext = rt_context_with_main_limits(
+  rt_main_limits_unbounded() with { max_stack_depth = #some(stack_limit) },
+);
+
+/// Creates a fresh [RtContext] with default stack limit (`4096`).
+rt_context_default() -> RtContext = rt_context_new(default_stack_limit());
+
+/// Creates a fresh [RtContext] with both [stack_limit] and [max_live_bytes] heap cap.
+rt_context_with_limits(stack_limit: int, max_live_bytes: int) -> RtContext = rt_context_with_main_limits(
+  rt_main_limits_unbounded() with {
+    max_stack_depth = #some(stack_limit),
+    max_heap_bytes = #some(max_live_bytes),
+  },
+);
+
+/// Returns the explicit parallel-fold worker override configured on [ctx], if any.
+rt_context_par_fold_workers(ctx: RtContext) -> #none | #some(int) = ctx.par_fold_workers;
+
+/// Replaces the explicit parallel-fold worker override on [ctx], returning `(updated_ctx, previous)`.
+rt_context_set_par_fold_workers(ctx: RtContext, workers: #none | #some(int)) -> (
+  RtContext,
+  #none | #some(int),
+) = (ctx with { par_fold_workers = workers }, ctx.par_fold_workers);
+
+/// Ensures the cached per-context parallel-fold scheduler matches [workers], reconfiguring if changed.
+rt_context_ensure_par_fold_scheduler(ctx: RtContext, workers: int) -> (RtContext, int) | #invalidWorkers {
+  if workers <= 0 { #invalidWorkers } else { (ctx with { par_fold_sched_workers = #some(workers) }, workers) }
+}
+
+/// Replaces the cooperative [CancelGroup] token on [ctx] and updates `stack.fast_disabled` accordingly.
+rt_context_set_cancel_token(ctx: RtContext, token: #none | #some(CancelGroup)) -> (
+  RtContext,
+  #none | #some(CancelGroup),
+) {
+  has_tok = match token { #some(_) -> true, #none -> false };
+  next_stack = stack_guard_set_fast_disabled(ctx.stack, has_tok);
+  (ctx with { stack = next_stack, cancel_token = token }, ctx.cancel_token)
+}
+
+/// Returns `true` iff an attached cancel token on [ctx] has been cancelled.
+rt_context_is_cancelled(ctx: RtContext) -> bool = match ctx.cancel_token {
+  #none -> false,
+  #some(g) -> g.root_cancelled,
+};
+
+/// Reanchors wall-clock limit tracking when swapping between clocks, preserving accumulated elapsed time.
+local reanchor_limit_clock(lim: RtLimitState, next_start: int, prev_now: int) -> RtLimitState {
+  delta = if prev_now > lim.start_ns then prev_now - lim.start_ns else 0;
+  lim with { start_ns = next_start, accumulated_ns = lim.accumulated_ns + delta }
+}
+
+/// Replaces the attached [RtPortState] on [ctx] and anchors wall-clock limit tracking cleanly.
+rt_context_set_ports(ctx: RtContext, host: RtPortState) -> RtContext {
+  next_lim = match ctx.ports {
+    #some(prev) -> reanchor_limit_clock(ctx.limits, host.monotonic_ns, prev.monotonic_ns),
+    #none -> ctx.limits with { start_ns = host.monotonic_ns },
+  };
+  ctx with { limits = next_lim, ports = #some(host) }
+}
+
+/// Detaches the attached [RtPortState] from [ctx], carrying elapsed wall-clock budget into fallback clock.
+rt_context_take_ports(ctx: RtContext) -> (RtContext, #none | #some(RtPortState)) = match ctx.ports {
+  #none -> (ctx, #none),
+  #some(old) -> {
+    next_lim = reanchor_limit_clock(ctx.limits, 0, old.monotonic_ns);
+    (ctx with { limits = next_lim, ports = #none }, #some(old))
+  },
+};
+
+/// Advances step tracking by [delta_steps] and checks all configured [RtMainLimits].
+rt_context_check_limits(ctx: RtContext, delta_steps: int, fallback_elapsed_ns: int) -> (
+  RtContext,
+  #ok | #err(Word),
+) {
+  next_steps = ctx.limits.steps + max(0, delta_steps);
+  now_ns = match ctx.ports { #some(h) -> h.monotonic_ns, #none -> max(0, fallback_elapsed_ns) };
+  elapsed_ns = ctx.limits.accumulated_ns + max(0, now_ns - ctx.limits.start_ns);
+  ctx1 = ctx with { limits = ctx.limits with { steps = next_steps } };
+  step_hit = match ctx1.limits.limits.max_steps { #some(m) -> next_steps > m, #none -> false };
+  wall_hit = match ctx1.limits.limits.max_wall_ns { #some(m) -> elapsed_ns > m, #none -> false };
+  heap_hit = match ctx1.limits.limits.max_heap_bytes {
+    #some(m) -> heap_stats(ctx1.heap).live_bytes > m,
+    #none -> false,
+  };
+  stack_hit = match ctx1.limits.limits.max_stack_depth { #some(m) -> ctx1.stack.depth > m, #none -> false };
+  if step_hit { (ctx1, #err(word_atom(ATOM_STEP_LIMIT))) } else if wall_hit {
+    (ctx1, #err(word_atom(ATOM_LIMIT_TIMEOUT)))
+  } else if heap_hit { (ctx1, #err(word_atom(atom_alloc_failed()))) } else if stack_hit {
+    (ctx1, #err(word_atom(atom_stack_overflow())))
+  } else { (ctx1, #ok) }
+}
+
+/// Returns `true` iff [ctx]'s attached port host explicitly grants `PortCaps::pmu`.
+rt_context_has_pmu_cap(ctx: RtContext) -> bool = match ctx.ports { #none -> false, #some(h) -> h.caps.pmu };
+
+/// Opens a capability-gated PMU counter on [ctx] after verifying `PortCaps::pmu`.
+rt_context_pmu_open(ctx: RtContext) -> (RtContext, int) | PmuError = if !rt_context_has_pmu_cap(ctx) {
+  #pmuUnavailable
+} else {
+  match pmu_registry_open(ctx.pmu) {
+    #pmuUnavailable -> #pmuUnavailable,
+    #pmuMultiplexed -> #pmuMultiplexed,
+    (reg1, handle) -> (ctx with { pmu = reg1 }, handle),
+  }
+};
+
+/// Resets and enables PMU counter [handle] on [ctx] after verifying `PortCaps::pmu`.
+rt_context_pmu_start(ctx: RtContext, handle: int) -> RtContext | PmuError = if !rt_context_has_pmu_cap(ctx) {
+  #pmuUnavailable
+} else {
+  match pmu_registry_start(ctx.pmu, handle) {
+    #pmuUnavailable -> #pmuUnavailable,
+    #pmuMultiplexed -> #pmuMultiplexed,
+    reg1 -> ctx with { pmu = reg1 },
+  }
+};
+
+/// Disables and reads validated [PmuSample] from [handle] on [ctx] after verifying `PortCaps::pmu`.
+rt_context_pmu_stop_read(ctx: RtContext, handle: int) -> (RtContext, PmuSample)
+  | PmuError = if !rt_context_has_pmu_cap(ctx) { #pmuUnavailable } else {
+  match pmu_registry_stop_read(ctx.pmu, handle) {
+    #pmuUnavailable -> #pmuUnavailable,
+    #pmuMultiplexed -> #pmuMultiplexed,
+    (reg1, sample) -> (ctx with { pmu = reg1 }, sample),
+  }
+};
+
+/// Closes PMU counter [handle] idempotently on [ctx] after verifying `PortCaps::pmu`.
+rt_context_pmu_close(ctx: RtContext, handle: int) -> RtContext | PmuError = if !rt_context_has_pmu_cap(ctx) {
+  #pmuUnavailable
+} else {
+  match pmu_registry_close(ctx.pmu, handle) {
+    #pmuUnavailable -> #pmuUnavailable,
+    #pmuMultiplexed -> #pmuMultiplexed,
+    reg1 -> ctx with { pmu = reg1 },
+  }
+};
+
+/// Returns cumulative allocated heap bytes on [ctx] after verifying `PortCaps::pmu`.
+rt_context_heap_alloc_bytes(ctx: RtContext) -> int | PmuError = if !rt_context_has_pmu_cap(ctx) {
+  #pmuUnavailable
+} else { heap_stats(ctx.heap).total_alloc_bytes };
+
+/// Returns live RC heap object count on [ctx] after verifying `PortCaps::pmu`.
+rt_context_heap_live_objects(ctx: RtContext) -> int | PmuError = if !rt_context_has_pmu_cap(ctx) {
+  #pmuUnavailable
+} else { heap_live_objects(ctx.heap) };
+
+/// Sample wall-clock limit for self-test (`500`).
+local TEST_WALL_LIMIT = 500;
+
+/// Sample port-host start clock (`1000`).
+local TEST_CLK_START = 1000;
+
+/// Sample port-host advanced clock (`1350`).
+local TEST_CLK_MID = 1350;
+
+/// Sample fallback elapsed time after detaching ports (`200`).
+local TEST_CLK_AFTER = 200;
+
+/// Verifies `StackGuard` frame nesting, fast-limit suppression, cancel token, clock reanchoring, and PMU
+/// gate.
+local stack_guard_self_test() -> bool {
+  g0 = stack_guard_new(2);
+  (g1, r1) = stack_guard_with_frame(
+    g0,
+    (g: StackGuard) -> {
+      (ga, st) = stack_guard_enter(g);
+      if st.payload == 0 then (stack_guard_leave(ga), stack_guard_peak(ga)) else (ga, -1)
+    },
+  );
+  frame_ok = stack_guard_depth(g1) == 0
+    && stack_guard_peak(g1) == 2
+    && match r1 { #ok(p) -> p == 2, _ -> false };
+  g_over = stack_guard_set_limit(g1, 0);
+  (_g2, ov_w) = stack_guard_enter(g_over);
+  over_ok = ov_w.payload == atom_stack_overflow();
+  ctx0 = rt_context_with_main_limits(
+    rt_main_limits_unbounded() with { max_wall_ns = #some(TEST_WALL_LIMIT) },
+  );
+  cg0 = cancel_group_new(1);
+  (ctx1, _prev_tok) = rt_context_set_cancel_token(ctx0, #some(cancel_group_cancel(cg0)));
+  cancel_ok = rt_context_is_cancelled(ctx1) && ctx1.stack.fast_limit == 0;
+  pmu_denied = match rt_context_pmu_open(ctx1) { #pmuUnavailable -> true, _ -> false };
+  pmu_caps = port_caps_deny_all() with { pmu = true };
+  ctx2 = rt_context_set_ports(ctx1, RtPortState(caps: pmu_caps, monotonic_ns: TEST_CLK_START));
+  ctx3 = ctx2 with { ports = #some(RtPortState(caps: pmu_caps, monotonic_ns: TEST_CLK_MID)) };
+  (ctx4, _old_p) = rt_context_take_ports(ctx3);
+  (_ctx5, wall_res) = rt_context_check_limits(ctx4, 0, TEST_CLK_AFTER);
+  wall_ok = match wall_res { #err(w) -> w.payload == ATOM_LIMIT_TIMEOUT, _ -> false };
+  pmu_ok = match rt_context_heap_live_objects(ctx2) { 0 -> true, _ -> false };
+  frame_ok && over_ok && cancel_ok && pmu_denied && wall_ok && pmu_ok
+} test { stack_guard_self_test() -> true }

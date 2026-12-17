@@ -4,11 +4,73 @@
 //!
 //! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
 
+import hash.digest.{Digest};
+
+import hash.fast_map.{FastHashSet, fast_set_contains, fast_set_insert, fast_set_new};
+
+import opt.vectorize.types.{SimdElemKind, SimdTargetSpec};
+
+import zir.facts.{DomainSummary, EdgeFact, ZirType};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ops.{IdSpan, NodeKind};
+
+/// Hard upper bound on connected horizontal SLP tree depth (`16`).
+local SLP_MAX_DEPTH = 16;
+
+/// Hard upper bound on horizontal SIMD lane width per SLP pack (`4`).
+local SLP_MAX_LANES = 4;
+
+/// Minimum lane count to form a SIMD pack (`2`).
+local SLP_MIN_LANES = 2;
+
+/// Scalar cost for `add`, `sub`, and `mul` (`4`).
+local COST_ARITH = 4;
+
+/// Scalar cost for `div` (`14`).
+local COST_DIV = 14;
+
+/// Scalar cost for `sqrt` (`16`).
+local COST_SQRT = 16;
+
+/// Scalar cost for unary/bitwise ops (`2`).
+local COST_UNARY_BIT = 2;
+
+/// Element width in bits for 64-bit carriers (`64`).
+local BITS_64 = 64;
+
+/// Element width in bits for 32-bit carriers (`32`).
+local BITS_32 = 32;
+
+/// Minimum signed 64-bit integer bound (`-2^63`).
+local I64_MIN_LIM = -9223372036854775808;
+
+/// Maximum signed 64-bit integer bound (`2^63 - 1`).
+local I64_MAX_LIM = 9223372036854775807;
+
+/// Self-test vector register width for 128-bit SIMD (`128`).
+local TEST_VEC_128 = 128;
+
+/// Self-test vector register width for 256-bit SIMD (`256`).
+local TEST_VEC_256 = 256;
+
+/// Self-test scalar cost for 2-lane isolated pack (`8`).
+local TEST_ISO_SCALAR = 8;
+
+/// Self-test scalar cost for 2-pack chain (`16`).
+local TEST_CHAIN_SCALAR = 16;
+
+/// Canonical BLAKE3 domain tag for [SlpModulePlan] digests.
+SLP_VEC_PLAN_DOMAIN() -> Utf8String = "zed.opt.slp_vec_plan.v1";
+
 /// Maximum connected horizontal SLP tree depth (`MAX_SLP_TREE_DEPTH`).
-MAX_SLP_TREE_DEPTH() -> int = 16;
+MAX_SLP_TREE_DEPTH() -> int = SLP_MAX_DEPTH;
 
 /// Maximum horizontal SIMD lane width per SLP pack (`MAX_SLP_LANES`).
-MAX_SLP_LANES() -> int = 4;
+MAX_SLP_LANES() -> int = SLP_MAX_LANES;
 
 /// Side-effect-free arithmetic/bitwise operation eligible for horizontal SLP packing (`SlpOp`).
 type SlpOp = #add | #sub | #mul | #div | #sqrt | #neg | #abs | #bitAnd | #bitOr | #bitXor;
@@ -25,7 +87,7 @@ struct SlpCostBreakdown {
   net_savings: int,
 }
 
-/// One profitable, strict-IEEE horizontal SIMD pack (`SlpTreePack`).
+/// One profitable, strict-IEEE horizontal SIMD pack (`SlpTreePack`, compact summary shape).
 struct SlpTreePack {
   pack_id: int,
   topo_depth: int,
@@ -34,6 +96,54 @@ struct SlpTreePack {
   lanes: int,
   tree_group: int,
   cost: SlpCostBreakdown,
+}
+
+/// Full ZIR-bound horizontal SIMD pack emitted by the region SLP analyzer (`SlpTreePack` in Rust).
+struct SlpZirTreePack {
+  pack_id: int,
+  region: RegionId,
+  topo_depth: int,
+  op: SlpOp,
+  elem: SimdElemKind,
+  lanes: int,
+  nodes: [NodeId],
+  outputs: [ValueId],
+  tree_group: int,
+  cost: SlpCostBreakdown,
+}
+
+/// Configuration controlling strict-IEEE horizontal SLP planning (`SlpConfig`).
+struct SlpConfig {
+  target: SimdTargetSpec,
+  is_cryptosafe: bool,
+  secret_values: [ValueId],
+  max_tree_depth: int,
+  min_profit_margin: int,
+}
+
+/// Complete `O(V + E)` strict-IEEE horizontal SLP plan for a [ZirModule] (`SlpModulePlan`).
+struct SlpModulePlan {
+  target: SimdTargetSpec,
+  has_cryptosafe: bool,
+  packs: [SlpZirTreePack],
+  packed_nodes: int,
+  skipped_nodes: int,
+  rejected_unprofitable: int,
+  rejected_overflow: int,
+  rejected_cryptosafe: int,
+  plan_digest: Digest,
+}
+
+/// Builds a strict-IEEE [SlpConfig] for [target] with default profitability floor (`1`).
+slp_config_for_target(target: SimdTargetSpec) -> SlpConfig {
+  empty_secrets: [ValueId] = [];
+  SlpConfig(
+    target:,
+    is_cryptosafe: target.is_cryptosafe_target,
+    secret_values: empty_secrets,
+    max_tree_depth: MAX_SLP_TREE_DEPTH(),
+    min_profit_margin: 1,
+  )
 }
 
 /// Returns operand arity (`1` for unary `sqrt`/`neg`/`abs`, `2` for binary ops).
@@ -54,25 +164,39 @@ slp_op_needs_overflow_proof(op: SlpOp) -> bool = match op {
 
 /// Returns estimated scalar hardware cost per lane in abstract uop/latency units.
 slp_op_scalar_cost(op: SlpOp) -> int = match op {
-  #add -> 4,
-  #sub -> 4,
-  #mul -> 4,
-  #div -> 14,
-  #sqrt -> 16,
-  _ -> 2,
+  #add -> COST_ARITH,
+  #sub -> COST_ARITH,
+  #mul -> COST_ARITH,
+  #div -> COST_DIV,
+  #sqrt -> COST_SQRT,
+  _ -> COST_UNARY_BIT,
+};
+
+/// Returns the stable canonical byte tag (`1..=10`) for [op].
+slp_op_tag(op: SlpOp) -> int = match op {
+  #add -> 1,
+  #sub -> 2,
+  #mul -> 3,
+  #div -> 4,
+  #sqrt -> 5,
+  #neg -> 6,
+  #abs -> 7,
+  #bitAnd -> 8,
+  #bitOr -> 9,
+  #bitXor -> 10,
 };
 
 /// Returns `true` for IEEE floating-point carriers (`#f64`, `#f32`).
 slp_elem_is_float(elem: SlpElem) -> bool = match elem { #f64 -> true, #f32 -> true, _ -> false };
 
 /// Returns element width in bits (`64` or `32`).
-slp_elem_bits(elem: SlpElem) -> int = match elem { #f64 -> 64, #i64 -> 64, _ -> 32 };
+slp_elem_bits(elem: SlpElem) -> int = match elem { #f64 -> BITS_64, #i64 -> BITS_64, _ -> BITS_32 };
 
 /// Computes bounded horizontal lane count (`0` when scalar-only, capped at `MAX_SLP_LANES`).
 slp_target_lanes(vector_bits: int, elem: SlpElem, supports_f64: bool) -> int {
   if elem == #f64 && !supports_f64 { 0 } else {
     raw = vector_bits div slp_elem_bits(elem) else #divByZero -> 0;
-    if raw < 2 { 0 } else if raw > MAX_SLP_LANES() { MAX_SLP_LANES() } else { raw }
+    if raw < SLP_MIN_LANES { 0 } else if raw > MAX_SLP_LANES() { MAX_SLP_LANES() } else { raw }
   }
 }
 
@@ -115,10 +239,195 @@ slp_slot_insert_cost(lanes: int, same_pack: bool, is_splat: bool, all_const: boo
   if same_pack { 0 } else if is_splat || all_const { 1 } else { lanes }
 }
 
+/// Appends all direct child regions of [kind] inside [m] onto [out].
+push_child_regions(m: ZirModule, kind: NodeKind, out: [RegionId]) -> [RegionId] {
+  match kind {
+    #theta(body) -> out.push(body),
+    #lambda(body, _, _) -> out.push(body),
+    #gamma(sp) -> append_region_span(m, sp, out),
+    #parBool(_, _, sp) -> append_region_span(m, sp, out),
+    #parFork(_, _, _, sp) -> append_region_span(m, sp, out),
+    #dagSchedule(_, sp, _) -> append_region_span(m, sp, out),
+    #elseHandle(body, arms_sp, def_arm) -> {
+      o1 = out.push(body);
+      o2 = match zir_else_arms(m, arms_sp) {
+        #none -> o1,
+        #some(arms) -> loop i {
+          initial .acc = o1;
+          while i < arms.len;
+          acc' = match arms[i] { #outOfBounds -> acc, arm -> acc.push(arm.handler) };
+        }.acc,
+      };
+      match def_arm { #none -> o2, #some(d) -> o2.push(d) }
+    },
+    _ -> out,
+  }
+}
+
+/// Appends every `RegionId` in region-pool span [sp] onto [out].
+local append_region_span(m: ZirModule, sp: IdSpan, out: [RegionId]) -> [RegionId] {
+  match zir_region_pool_slice(m, sp) {
+    #none -> out,
+    #some(regs) -> loop i {
+      initial .acc = out;
+      while i < regs.len;
+      acc' = match regs[i] { #outOfBounds -> acc, r -> acc.push(r) };
+    }.acc,
+  }
+}
+
+/// Collects every region reachable from `m.cryptosafe_funcs` into a [FastHashSet].
+collect_cryptosafe_regions(m: ZirModule) -> FastHashSet {
+  empty_r: [RegionId] = [];
+  init_stack = loop i {
+    initial .st = empty_r;
+    while i < m.cryptosafe_funcs.len;
+    st' = match m.cryptosafe_funcs[i] {
+      #outOfBounds -> st,
+      fid -> match m.funcs[fid] { #outOfBounds -> st, fdef -> st.push(fdef.body) },
+    };
+  }.st;
+  loop {
+    initial .out = fast_set_new();
+    initial stack = init_stack;
+    while stack.len > 0;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (s1, rid) -> if fast_set_contains(out, rid) {
+        stack' = s1;
+      } else {
+        out' = fast_set_insert(out, rid);
+        stack' = match m.regions[rid] {
+          #outOfBounds -> s1,
+          reg -> loop j {
+            initial .st = s1;
+            while j < reg.nodes.len;
+            st' = match reg.nodes[j] {
+              #outOfBounds -> st,
+              nid -> match m.nodes[nid] { #outOfBounds -> st, nd -> push_child_regions(m, nd.kind, st) },
+            };
+          }.st,
+        };
+      },
+    };
+  }.out
+}
+
+/// Extracts exact closed signed 64-bit bounds `[lo, hi]` from [dom] when statically proved.
+exact_i64_bounds(dom: DomainSummary) -> #none | #some((int, int)) {
+  if dom.is_bottom { #none } else {
+    iv_res = match dom.interval {
+      #none -> #none,
+      iv -> match iv.lo {
+        #none -> #none,
+        #some(lo) -> match iv.hi {
+          #none -> #none,
+          #some(hi) -> if lo <= hi && lo >= I64_MIN_LIM && hi <= I64_MAX_LIM { #some((lo, hi)) } else {
+            #none
+          },
+        },
+      },
+    };
+    match iv_res {
+      #some(b) -> #some(b),
+      #none -> match dom.congruence {
+        #none -> match dom.finite_set {
+          #none -> #none,
+          #some(vals) -> if vals.len == 0 { #none } else {
+            first = vals[0] else #outOfBounds -> 0;
+            mm = loop i {
+              initial .lo = first;
+              initial .hi = first;
+              while i < vals.len;
+              v = vals[i] else #outOfBounds -> first;
+              if v < lo {
+                lo' = v;
+              };
+              if v > hi {
+                hi' = v;
+              };
+            };
+            if mm.lo >= I64_MIN_LIM && mm.hi <= I64_MAX_LIM then #some((mm.lo, mm.hi)) else #none
+          },
+        },
+        c -> if c.modulus == 0 && c.rem >= I64_MIN_LIM && c.rem <= I64_MAX_LIM {
+          #some((c.rem, c.rem))
+        } else { #none },
+      },
+    }
+  }
+}
+
+/// Looks up exact `i64` bounds for SSA value [vid] in [m].
+local i64_bounds_of(m: ZirModule, vid: ValueId) -> #none | #some((int, int)) {
+  match zir_edge_fact(m, vid) {
+    #none -> #none,
+    #some(f) -> match f.domain { #none -> #none, dom -> exact_i64_bounds(dom) },
+  }
+}
+
+/// Returns `true` iff `i64` operation [op] at node [nid] is statically proved free of signed 64-bit overflow.
+i64_proved_no_overflow(m: ZirModule, nid: NodeId, op: SlpOp, out: EdgeFact) -> bool {
+  out_ok = match out.domain {
+    #none -> false,
+    dom -> match exact_i64_bounds(dom) { #none -> false, #some(_) -> true },
+  };
+  if !out_ok { false } else {
+    match zir_node_inputs(m, nid) {
+      #none -> false,
+      #some(ins) -> if (op == #neg || op == #abs) && ins.len == 1 {
+        a = ins[0] else #outOfBounds -> 0;
+        match i64_bounds_of(m, a) { #none -> false, #some((lo, _)) -> lo > I64_MIN_LIM }
+      } else if (op == #add || op == #sub || op == #mul) && ins.len == SLP_MIN_LANES {
+        a = ins[0] else #outOfBounds -> 0;
+        b = ins[1] else #outOfBounds -> 0;
+        match i64_bounds_of(m, a) {
+          #none -> false,
+          #some((al, ah)) -> match i64_bounds_of(m, b) {
+            #none -> false,
+            #some((bl, bh)) -> if op == #add { al + bl >= I64_MIN_LIM && ah + bh <= I64_MAX_LIM } else if op
+              == #sub { al - bh >= I64_MIN_LIM && ah - bl <= I64_MAX_LIM } else {
+              p1 = al * bl;
+              p2 = al * bh;
+              p3 = ah * bl;
+              p4 = ah * bh;
+              p1 >= I64_MIN_LIM
+                && p1 <= I64_MAX_LIM
+                && p2 >= I64_MIN_LIM
+                && p2 <= I64_MAX_LIM
+                && p3 >= I64_MIN_LIM
+                && p3 <= I64_MAX_LIM
+                && p4 >= I64_MIN_LIM
+                && p4 <= I64_MAX_LIM
+            },
+          },
+        }
+      } else if (op == #bitAnd || op == #bitOr || op == #bitXor) && ins.len == SLP_MIN_LANES {
+        a = ins[0] else #outOfBounds -> 0;
+        b = ins[1] else #outOfBounds -> 0;
+        match i64_bounds_of(m, a) {
+          #none -> false,
+          #some(_) -> match i64_bounds_of(m, b) { #none -> false, #some(_) -> true },
+        }
+      } else { false },
+    }
+  }
+}
+
+/// Checks scalar type equality for the three SLP-eligible carriers (`#f64`, `#f32`, `#int`).
+slp_zir_type_eq(a: ZirType, b: ZirType) -> bool = match a {
+  #f64 -> match b { #f64 -> true, _ -> false },
+  #f32 -> match b { #f32 -> true, _ -> false },
+  #int -> match b { #int -> true, _ -> false },
+  _ -> false,
+};
+
 /// Self-test verifying strict-IEEE SLP legality guards and tree profitability cost model.
 slp_vec_self_test() -> bool {
-  iso = slp_cost_new(8, 4, 4, 2);
-  chain = slp_cost_new(16, 8, 4, 2);
+  iso = slp_cost_new(TEST_ISO_SCALAR, COST_ARITH, COST_ARITH, COST_UNARY_BIT);
+  chain = slp_cost_new(TEST_CHAIN_SCALAR, TEST_ISO_SCALAR, COST_ARITH, COST_UNARY_BIT);
   ok_cost = !slp_tree_is_profitable(iso, 1) && slp_tree_is_profitable(chain, 1);
   ok_crypto = !slp_op_is_legal(#add, #f64, true, false, false, false)
     && !slp_op_is_legal(#div, #f64, true, false, false, false)
@@ -126,12 +435,12 @@ slp_vec_self_test() -> bool {
   ok_secret = !slp_op_is_legal(#add, #i64, false, true, true, false);
   ok_ovf = !slp_op_is_legal(#add, #i64, false, false, false, false)
     && slp_op_is_legal(#add, #i64, false, false, true, false);
-  ok_lanes = slp_target_lanes(128, #f64, true) == 2
-    && slp_target_lanes(256, #f64, true) == 4
-    && slp_target_lanes(128, #f32, true) == 4
+  ok_lanes = slp_target_lanes(TEST_VEC_128, #f64, true) == SLP_MIN_LANES
+    && slp_target_lanes(TEST_VEC_256, #f64, true) == SLP_MAX_LANES
+    && slp_target_lanes(TEST_VEC_128, #f32, true) == SLP_MAX_LANES
     && slp_target_lanes(0, #f64, true) == 0;
-  ok_const = slp_slot_insert_cost(2, false, false, true) == 1
-    && slp_slot_insert_cost(2, false, false, false) == 2
-    && slp_slot_insert_cost(2, true, false, false) == 0;
+  ok_const = slp_slot_insert_cost(SLP_MIN_LANES, false, false, true) == 1
+    && slp_slot_insert_cost(SLP_MIN_LANES, false, false, false) == SLP_MIN_LANES
+    && slp_slot_insert_cost(SLP_MIN_LANES, true, false, false) == 0;
   ok_cost && ok_crypto && ok_secret && ok_ovf && ok_lanes && ok_const
 } test { slp_vec_self_test() -> true }

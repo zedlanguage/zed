@@ -5,15 +5,26 @@
 //! Substitutions are sparse until graph materialization. The two passes over the arenas share fusion replay's
 //! breadth-first numbering.
 
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
 import verify.fuse_check.compact.{compact_flat_edits};
 
 import verify.fuse_check.index_edits.{EditBatch, InsertBefore};
 
 import verify.fuse_check.unique_alias.{downgrade_shared_container_aliases};
 
-import verify.law_replay.index_batch.{ReplayBatch};
+import verify.law_replay.index_batch.{ReplayBatch, replay_batch_new};
 
-import zir.ir.{ZirModule};
+import zir.facts.{edge_fact_unknown};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{id_span_new};
+
+/// Sentinel ID used when a lookup or substitution entry is absent (`-1`).
+local NO_ID = -1;
 
 /// Path-compresses sparse value substitutions, including joins and self-loops.
 ///
@@ -28,7 +39,7 @@ flatten_substitutions(subst: Map(int, int)) -> Map(int, int) {
     initial flat = subst;
     initial done: Map(int, bool) = Map();
     while i < keys.len;
-    start = keys[i] else #outOfBounds -> -1;
+    start = keys[i] else #outOfBounds -> NO_ID;
     if !done.contains(start) {
       // A completed suffix needs only one lookup. The length bound also terminates cyclic input.
       walk = loop {
@@ -78,15 +89,104 @@ flatten_substitutions(subst: Map(int, int)) -> Map(int, int) {
 compact_module(m: ZirModule, batch: ReplayBatch) -> ZirModule {
   flat = flatten_substitutions(batch.subst);
   // Project the sparse tables onto the same arena IDs used for reachability and materialization.
-  replacements = for v in 0..<m.values.len { flat.get(v) else #notFound -> -1 };
+  replacements = for v in 0..<m.values.len { flat.get(v) else #notFound -> NO_ID };
   deleted = for n in 0..<m.nodes.len { batch.dead_nodes.contains(n) };
   insertions = loop i {
     initial out: [InsertBefore] = [];
     while i < batch.insert_before.len;
-    (region, anchor, helper) = batch.insert_before[i] else #outOfBounds -> (-1, -1, -1);
+    (region, anchor, helper) = batch.insert_before[i] else #outOfBounds -> (NO_ID, NO_ID, NO_ID);
     out' = out.push(InsertBefore(region:, anchor:, helper:));
     out'
   };
   edits = EditBatch(subst: replacements, dead_nodes: deleted, insert_before: insertions);
   downgrade_shared_container_aliases(compact_flat_edits(m, edits).module)
 }
+
+/// Builds a two-region ZIR fixture with a live function, an orphan region, a dead node, and a helper node.
+local build_compact_fixture() -> ZirModule {
+  zero = 0;
+  one = 1;
+  two = 2;
+  sp = span_synthetic();
+  ef = edge_fact_unknown();
+  v0 = ValueDef(region: zero, origin: #regionParam(zero, zero), name: #none);
+  v1 = ValueDef(region: zero, origin: #nodeOutput(zero, zero), name: #none);
+  v2 = ValueDef(region: zero, origin: #nodeOutput(two, zero), name: #none);
+  n_dead = Node(
+    region: zero,
+    kind: #constVal(zero),
+    inputs: id_span_new(zero, zero),
+    outputs: id_span_new(zero, one),
+  );
+  n_ret = Node(
+    region: zero,
+    kind: #returnNode,
+    inputs: id_span_new(one, one),
+    outputs: id_span_new(zero, zero),
+  );
+  n_helper = Node(
+    region: zero,
+    kind: #constVal(one),
+    inputs: id_span_new(zero, zero),
+    outputs: id_span_new(two, one),
+  );
+  r_live = Region(kind: #function, params: [zero], nodes: [zero, one], results: [one]);
+  r_orphan = Region(kind: #lambda, params: [], nodes: [], results: []);
+  fn0 = FuncDef(name: sym_id(zero), body: zero, exported: true, span: sp);
+  zir_module_new() with {
+    entry = #some(zero),
+    funcs = [fn0],
+    consts = [#int(zero), #int(one)],
+    regions = [r_live, r_orphan],
+    nodes = [n_dead, n_ret, n_helper],
+    node_spans = [sp, sp, sp],
+    values = [v0, v1, v2],
+    edge_facts = [ef, ef, ef],
+    value_pool = [one, one, two],
+  }
+}
+
+/// Verifies `flatten_substitutions` on non-monotonic chains, joins, self-loops, empty maps, and cycles.
+local check_flatten_substitutions() -> bool {
+  zero = 0;
+  one = 1;
+  two = 2;
+  three = 3;
+  four = 4;
+  five = 5;
+  six = 6;
+  empty: Map(int, int) = Map();
+  s1 = empty.set(zero, two).set(one, three).set(two, one).set(four, four);
+  flat = flatten_substitutions(s1);
+  chain_ok = (flat.get(zero) else #notFound -> NO_ID) == three
+    && (flat.get(one) else #notFound -> NO_ID) == three
+    && (flat.get(two) else #notFound -> NO_ID) == three
+    && !flat.contains(three)
+    && (flat.get(four) else #notFound -> NO_ID) == four;
+  cyc = flatten_substitutions(empty.set(five, six).set(six, five));
+  chain_ok && flatten_substitutions(empty).keys.len == zero && cyc.contains(five) && cyc.contains(six)
+} test { check_flatten_substitutions() -> true }
+
+/// Verifies `compact_module` splices helpers, drops dead nodes, remaps substitutions, and prunes orphans.
+local check_compact_module() -> bool {
+  zero = 0;
+  one = 1;
+  two = 2;
+  m = build_compact_fixture();
+  b0 = replay_batch_new(m, [zero], [zero], [zero]);
+  sub: Map(int, int) = Map();
+  dead: Map(int, bool) = Map();
+  b1 = b0 with {
+    subst = sub.set(one, two),
+    dead_nodes = dead.set(zero, true),
+    insert_before = [(zero, one, two)],
+  };
+  out = compact_module(m, b1);
+  r0_ok = match out.regions[zero] {
+    #outOfBounds -> false,
+    r0 -> r0.nodes.len == two
+      && r0.results.len == one
+      && (r0.results[zero] else #outOfBounds -> NO_ID) == one,
+  };
+  out.regions.len == one && out.nodes.len == two && out.values.len == two && r0_ok
+} test { check_compact_module() -> true }

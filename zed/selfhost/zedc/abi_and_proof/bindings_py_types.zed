@@ -1,0 +1,321 @@
+//! Python 3 `ctypes` identifier escaping, type mapping, and struct/enum emitters.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/bindings_py.rs
+
+import zedc.abi_and_proof.bindings_abi.{CPrim, CTypeArena, CTypeId, ExportManifest, c_type_arena_get};
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced};
+
+import syntax.lexer.scanner.{bytes_text};
+
+/// ASCII byte for `'a'` (`97`).
+local ASCII_LOWER_A = 97;
+
+/// ASCII byte for `'z'` (`122`).
+local ASCII_LOWER_Z = 122;
+
+/// Delta between ASCII lowercase and uppercase letters (`32`).
+local ASCII_CASE_DELTA = 32;
+
+/// ASCII byte for `'_'` (`95`).
+local BYTE_UNDERSCORE = 95;
+
+/// ASCII byte for `'-'` (`45`).
+local BYTE_DASH = 45;
+
+/// Exclusive upper bound for single-byte ASCII codepoints (`128`).
+local ASCII_LIMIT = 128;
+
+/// UTF-8 continuation-byte bitmask (`0xC0 = 192`).
+local UTF8_CONT_MASK = 192;
+
+/// UTF-8 continuation-byte tag value (`0x80 = 128`).
+local UTF8_CONT_TAG = 128;
+
+/// Converts ASCII lowercase letters `'a'..'z'` in [s] to `'A'..'Z'`.
+///
+/// ## Params
+/// - [s]: Input UTF-8 string.
+///
+/// ## Returns
+/// ASCII-uppercased string.
+str_to_ascii_upper(s: Utf8String) -> Utf8String {
+  bs = s.bytes();
+  n = bs.len;
+  parts = loop {
+    initial pos = 0;
+    initial .acc: [Utf8String] = [];
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z {
+      acc' = acc.push(from_codepoint(b - ASCII_CASE_DELTA));
+      pos' = pos + 1;
+    } else if b < ASCII_LIMIT {
+      acc' = acc.push(from_codepoint(b));
+      pos' = pos + 1;
+    } else {
+      end = loop {
+        initial .p = pos + 1;
+        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, UTF8_CONT_MASK) == UTF8_CONT_TAG;
+        p' = p + 1;
+      }.p;
+      acc' = acc.push(bytes_text(bs, pos, end));
+      pos' = end;
+    };
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Converts snake_case or kebab-case [raw] to `PascalCase`, defaulting to `"ZedLib"` when empty.
+///
+/// Mirrors `pascal_case`.
+///
+/// ## Params
+/// - [raw]: Identifier or prefix string.
+///
+/// ## Returns
+/// PascalCase identifier.
+pascal_case(raw: Utf8String) -> Utf8String {
+  bs = raw.bytes();
+  n = bs.len;
+  parts = loop {
+    initial pos = 0;
+    initial cap = true;
+    initial .acc: [Utf8String] = [];
+    while pos < n;
+    b = bs[pos] else #outOfBounds -> 0;
+    if b == BYTE_UNDERSCORE || b == BYTE_DASH {
+      cap' = true;
+      pos' = pos + 1;
+    } else if b < ASCII_LIMIT {
+      ch = if cap && b >= ASCII_LOWER_A && b <= ASCII_LOWER_Z { from_codepoint(b - ASCII_CASE_DELTA) } else {
+        from_codepoint(b)
+      };
+      acc' = acc.push(ch);
+      cap' = false;
+      pos' = pos + 1;
+    } else {
+      end = loop {
+        initial .p = pos + 1;
+        while p < n && bitAnd(bs[p] else #outOfBounds -> 0, UTF8_CONT_MASK) == UTF8_CONT_TAG;
+        p' = p + 1;
+      }.p;
+      acc' = acc.push(bytes_text(bs, pos, end));
+      cap' = false;
+      pos' = end;
+    };
+  }.acc;
+  out = join_balanced(parts);
+  if out.byte_len == 0 then "ZedLib" else out
+}
+
+/// Returns `true` iff [raw] is a Python 3 reserved keyword.
+local is_py_keyword(raw: Utf8String) -> bool = match raw {
+  "False" -> true,
+  "None" -> true,
+  "True" -> true,
+  "and" -> true,
+  "as" -> true,
+  "assert" -> true,
+  "async" -> true,
+  "await" -> true,
+  "break" -> true,
+  "class" -> true,
+  "continue" -> true,
+  "def" -> true,
+  "del" -> true,
+  "elif" -> true,
+  "else" -> true,
+  "except" -> true,
+  "finally" -> true,
+  "for" -> true,
+  "from" -> true,
+  "global" -> true,
+  "if" -> true,
+  "import" -> true,
+  "in" -> true,
+  "is" -> true,
+  "lambda" -> true,
+  "nonlocal" -> true,
+  "not" -> true,
+  "or" -> true,
+  "pass" -> true,
+  "raise" -> true,
+  "return" -> true,
+  "try" -> true,
+  "while" -> true,
+  "with" -> true,
+  "yield" -> true,
+  _ -> false,
+};
+
+/// Escapes Python 3 keywords (and `"self"` when [escape_self] is `true`) with a trailing `_`.
+///
+/// Mirrors `py_ident`.
+///
+/// ## Params
+/// - [raw]: Raw identifier name.
+/// - [escape_self]: When `true`, also escapes `"self"` to `"self_"`.
+///
+/// ## Returns
+/// Safe Python identifier.
+py_ident(raw: Utf8String, escape_self: bool) -> Utf8String = if escape_self && raw == "self"
+  || is_py_keyword(raw) { raw ++ "_" } else { raw };
+
+/// Maps a `CPrim` scalar to its Python `ctypes` type spelling (mirrors `cprim_to_ctypes`).
+///
+/// ## Params
+/// - [p]: C primitive type.
+///
+/// ## Returns
+/// Python `ctypes` attribute path (`"None"`, `"ctypes.c_int64"`, ...).
+cprim_to_ctypes(p: CPrim) -> Utf8String = match p {
+  #void -> "None",
+  #bool -> "ctypes.c_bool",
+  #i8 -> "ctypes.c_int8",
+  #u8 -> "ctypes.c_uint8",
+  #i16 -> "ctypes.c_int16",
+  #u16 -> "ctypes.c_uint16",
+  #i32 -> "ctypes.c_int32",
+  #u32 -> "ctypes.c_uint32",
+  #i64 -> "ctypes.c_int64",
+  #i128 -> "ctypes.c_int64",
+  #u64 -> "ctypes.c_uint64",
+  #u128 -> "ctypes.c_uint64",
+  #cLong -> "ctypes.c_long",
+  #cULong -> "ctypes.c_ulong",
+  #sizeT -> "ctypes.c_size_t",
+  #sSizeT -> "ctypes.c_ssize_t",
+  #ptrDiffT -> "ctypes.c_ssize_t",
+  #f32 -> "ctypes.c_float",
+  #f64 -> "ctypes.c_double",
+  #longDouble -> "ctypes.c_longdouble",
+};
+
+/// Returns the PascalCase struct class name when [tid] is a named `#cStruct` in [manifest], else `#none`.
+local named_struct_cls(arena: CTypeArena, tid: CTypeId, manifest: ExportManifest) -> Utf8String | #none {
+  match manifest.type_plan.name_by_tid.get(tid) {
+    #notFound -> #none,
+    name -> match c_type_arena_get(arena, tid) { #cStruct(_) -> pascal_case(name), _ -> #none },
+  }
+}
+
+/// Maps [tid] inside [arena] to its Python `ctypes` type expression (mirrors `ctype_to_ctypes`).
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [tid]: Type handle.
+/// - [manifest]: Planned `ExportManifest`.
+///
+/// ## Returns
+/// Python `ctypes` type expression.
+ctype_to_ctypes(arena: CTypeArena, tid: CTypeId, manifest: ExportManifest) -> Utf8String {
+  match named_struct_cls(arena, tid, manifest) {
+    #none -> match c_type_arena_get(arena, tid) {
+      #prim(p) -> cprim_to_ctypes(p),
+      #pointer(pi) -> match c_type_arena_get(arena, pi.pointee) {
+        #prim(#void) -> "ctypes.c_void_p",
+        #opaque(_) -> "ctypes.c_void_p",
+        _ -> "ctypes.POINTER(" ++ ctype_to_ctypes(arena, pi.pointee, manifest) ++ ")",
+      },
+      #array(ai) -> "(" ++ ctype_to_ctypes(arena, ai.elem, manifest) ++ " * " ++ diag_int_dec(ai.len) ++ ")",
+      #cEnum(ed) -> cprim_to_ctypes(ed.repr),
+      _ -> "ctypes.c_void_p",
+    },
+    cls -> cls,
+  }
+}
+
+/// Maps [tid] inside [arena] to a Python 3 type annotation hint (mirrors `ctype_to_py_hint`).
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [tid]: Type handle.
+/// - [manifest]: Planned `ExportManifest`.
+///
+/// ## Returns
+/// Python type hint (`"None"`, `"bool"`, `"float"`, `"int"`, or struct class name).
+ctype_to_py_hint(arena: CTypeArena, tid: CTypeId, manifest: ExportManifest) -> Utf8String {
+  match named_struct_cls(arena, tid, manifest) {
+    #none -> match c_type_arena_get(arena, tid) {
+      #prim(#void) -> "None",
+      #prim(#bool) -> "bool",
+      #prim(#f32) -> "float",
+      #prim(#f64) -> "float",
+      #prim(#longDouble) -> "float",
+      _ -> "int",
+    },
+    cls -> cls,
+  }
+}
+
+/// Emits Python `ctypes.Structure` and enum constant class definitions for all ordered types in [manifest].
+///
+/// Mirrors `emit_python_structs`.
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [manifest]: Planned `ExportManifest`.
+///
+/// ## Returns
+/// Python class definitions for exported structs and enums.
+emit_python_structs(arena: CTypeArena, manifest: ExportManifest) -> Utf8String {
+  entries = manifest.type_plan.ordered_types;
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < entries.len;
+    acc' = match entries[i] {
+      #outOfBounds -> acc,
+      entry -> match c_type_arena_get(arena, entry.tid) {
+        #cStruct(sd) -> {
+          py_cls = pascal_case(entry.canonical_name);
+          p0 = acc.push("class " ++ py_cls ++ "(ctypes.Structure):\n");
+          p1 = match sd.attr.pack {
+            #none -> p0,
+            #some(pk) -> p0.push("    _pack_ = " ++ diag_int_dec(pk) ++ "\n"),
+          };
+          p2 = p1.push("    _fields_ = [\n");
+          p3 = loop j {
+            initial .facc = p2;
+            while j < sd.fields.len;
+            facc' = match sd.fields[j] {
+              #outOfBounds -> facc,
+              f -> {
+                ct = ctype_to_ctypes(arena, f.ty, manifest);
+                facc.push("        (\"" ++ f.name ++ "\", " ++ ct ++ "),\n")
+              },
+            };
+          }.facc;
+          p3
+            .push("    ]\n")
+            .push(
+              "assert ctypes.sizeof("
+                ++ py_cls
+                ++ ") == "
+                ++ diag_int_dec(entry.size)
+                ++ ", \"ABI size drift on "
+                ++ py_cls
+                ++ "\"\n\n",
+            )
+        },
+        #cEnum(ed) -> {
+          py_cls = pascal_case(entry.canonical_name);
+          p0 = acc.push("class " ++ py_cls ++ ":\n");
+          p1 = loop j {
+            initial .vacc = p0;
+            while j < ed.variants.len;
+            vacc' = match ed.variants[j] {
+              #outOfBounds -> vacc,
+              v -> vacc.push("    " ++ str_to_ascii_upper(v.name) ++ " = " ++ diag_int_dec(v.value) ++ "\n"),
+            };
+          }.vacc;
+          p1.push("\n")
+        },
+        _ -> acc,
+      },
+    };
+  }.acc;
+  join_balanced(parts)
+}

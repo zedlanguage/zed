@@ -4,9 +4,45 @@
 //!
 //! Mirrors: crates/zedc/src/abi_and_proof/bindings_py.rs
 
+import zedc.abi_and_proof.bindings_abi.{
+  CEnumVariant,
+  CTypeArena,
+  ExportFnSpec,
+  ExportManifest,
+  ExportModuleSpec,
+  ExportParam,
+  ExportedFnPlan,
+  c_arena_enum,
+  c_arena_prim,
+  c_arena_ptr,
+  c_arena_struct,
+  c_field_new,
+  c_type_arena_get,
+  c_type_arena_new,
+  emit_c_declarator,
+  emit_c_header_base,
+  layout_attr_packed,
+  plan_bindings_manifest,
+};
+
 import diag.text_util.{diag_int_dec};
 
-import zedc.core.text.{str_to_ascii_lower};
+import syntax.format.text_util.{join_balanced, str_ends_with};
+
+import zedc.abi_and_proof.bindings_py.{emit_python_bindings};
+
+import zedc.abi_and_proof.bindings_py_types.{cprim_to_ctypes, pascal_case, py_ident, str_to_ascii_upper};
+
+import zedc.core.text.{str_contains, str_join, str_slice_bytes_safe, str_to_ascii_lower, str_trim_end_crlf};
+
+/// Pack alignment (`4`) used in struct packing unit test.
+local TEST_PACK_ALIGN = 4;
+
+/// Sample enum value (`1`) used in unit test.
+local TEST_ENUM_ONE = 1;
+
+/// Sample struct byte size (`16`) used in assertion unit tests.
+local TEST_STRUCT_SIZE = 16;
 
 /// Target language supported by `zedc abi bindings`.
 type BindingsLang = #langC | #langPython;
@@ -111,3 +147,216 @@ is_valid_c11_ident(name: Utf8String) -> bool {
     }
   }
 }
+
+/// Strips trailing suffix [suf] from [s] when present, returning [s] unchanged otherwise.
+local strip_suffix_or_self(s: Utf8String, suf: Utf8String) -> Utf8String = if str_ends_with(s, suf) {
+  str_slice_bytes_safe(s, 0, s.byte_len - suf.byte_len)
+} else { s };
+
+/// Emits C11 `static inline` typed `_call` and `_is_ok` wrappers for exported function [f].
+///
+/// Mirrors `emit_c_typed_wrapper`.
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [manifest]: Planned `ExportManifest`.
+/// - [f]: Exported function plan.
+///
+/// ## Returns
+/// Two C11 `static inline` wrapper lines terminated by `\n`.
+emit_c_typed_wrapper(arena: CTypeArena, manifest: ExportManifest, f: ExportedFnPlan) -> Utf8String {
+  c_sym = f.spec.c_symbol;
+  req = loop i {
+    initial .params: [Utf8String] = [];
+    initial .args: [Utf8String] = [];
+    while i < f.spec.params.len;
+    (np, na) = match f.spec.params[i] {
+      #outOfBounds -> (params, args),
+      p -> if p.has_default { (params, args) } else {
+        decl = match p.contract {
+          #lentUtf8String -> "struct " ++ manifest.prefix ++ "_str " ++ p.name,
+          _ -> emit_c_declarator(arena, p.c_ty, p.name),
+        };
+        (params.push(decl), args.push(p.name))
+      },
+    };
+    params' = np;
+    args' = na;
+  };
+  (all_params, all_args) = match f.opts_struct_name {
+    #none -> (req.params, req.args),
+    #some(opts_name) -> (req.params.push("const struct " ++ opts_name ++ " *opts"), req.args.push("opts")),
+  };
+  p_list = if all_params.len == 0 then "void" else str_join(all_params, ", ");
+  a_list = str_join(all_args, ", ");
+  "static inline struct "
+    ++ f.result_struct_name
+    ++ " "
+    ++ c_sym
+    ++ "_call("
+    ++ p_list
+    ++ ") { return "
+    ++ c_sym
+    ++ "("
+    ++ a_list
+    ++ "); }\nstatic inline bool "
+    ++ c_sym
+    ++ "_is_ok(struct "
+    ++ f.result_struct_name
+    ++ " r) { return r.tag == "
+    ++ f.result_struct_name
+    ++ "_ok; }\n"
+}
+
+/// Emits an ISO C11 header with `static_assert` layout checks, `<pfx>_check_abi`, and typed inline wrappers.
+///
+/// Mirrors `emit_c_bindings`.
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [manifest]: Planned [ExportManifest].
+///
+/// ## Returns
+/// Generated C11 bindings header, or `#err(Utf8String)`.
+emit_c_bindings(arena: CTypeArena, manifest: ExportManifest) -> #ok(Utf8String) | #err(Utf8String) {
+  pfx = manifest.prefix;
+  if !is_valid_c11_ident(pfx) { #err("invalid C11 prefix identifier `" ++ pfx ++ "`") } else {
+    upper = str_to_ascii_upper(pfx);
+    base = emit_c_header_base(arena, manifest, upper);
+    guard = "#endif /* " ++ upper ++ "_H */";
+    trimmed = str_trim_end_crlf(base);
+    body = if str_ends_with(trimmed, guard) { strip_suffix_or_self(trimmed, guard) } else { base };
+    asserts = loop i {
+      initial .acc: [Utf8String] = [
+        body,
+        "\n/* === Zed C11 Typed Wrappers & static_assert Checks === */\n",
+        "#if !defined(__cplusplus)\n#include <assert.h>\n#endif\n#include <string.h>\n",
+        "static_assert(sizeof(struct "
+          ++ pfx
+          ++ "_str) == 2 * sizeof(size_t), \""
+          ++ pfx
+          ++ "_str size\");\n",
+      ];
+      while i < manifest.type_plan.ordered_types.len;
+      acc' = match manifest.type_plan.ordered_types[i] {
+        #outOfBounds -> acc,
+        entry -> match c_type_arena_get(arena, entry.tid) {
+          #cStruct(_) -> acc.push(emit_c11_struct_assert(entry.canonical_name, entry.size) ++ "\n"),
+          _ -> acc,
+        },
+      };
+    }.acc;
+    with_abi = asserts.push(
+      "static inline bool "
+        ++ pfx
+        ++ "_check_abi(void) { return strcmp("
+        ++ pfx
+        ++ "_abi_hash(), "
+        ++ upper
+        ++ "_ABI_HASH) == 0; }\n",
+    );
+    with_fns = loop i {
+      initial .acc = with_abi;
+      while i < manifest.functions.len;
+      acc' = match manifest.functions[i] {
+        #outOfBounds -> acc,
+        f -> acc.push(emit_c_typed_wrapper(arena, manifest, f)),
+      };
+    }.acc;
+    #ok(join_balanced(with_fns.push(guard ++ "\n")))
+  }
+}
+
+/// Emits C11 (`#langC`) or Python 3 `ctypes` (`#langPython`) ABI bindings for [manifest].
+///
+/// Mirrors `emit_bindings`.
+///
+/// ## Params
+/// - [lang]: Target [BindingsLang].
+/// - [arena]: C type arena.
+/// - [manifest]: Planned [ExportManifest].
+///
+/// ## Returns
+/// Generated bindings text, or `#err(Utf8String)`.
+emit_bindings(lang: BindingsLang, arena: CTypeArena, manifest: ExportManifest) -> #ok(Utf8String)
+  | #err(Utf8String) = match lang {
+  #langC -> emit_c_bindings(arena, manifest),
+  #langPython -> #ok(emit_python_bindings(arena, manifest)),
+};
+
+/// Verifies language parsing, helper functions, `py_ident`, `pascal_case`, and `cprim_to_ctypes`.
+local check_bindings_helpers() -> bool {
+  lang_ok = match parse_bindings_lang("C11") { #langC -> true, _ -> false }
+    && match parse_bindings_lang("py") { #langPython -> true, _ -> false }
+    && match parse_bindings_lang("rust") { #err(_) -> true, _ -> false };
+  ident_ok = py_ident("class", false) == "class_"
+    && py_ident("self", true) == "self_"
+    && py_ident("self", false) == "self"
+    && py_ident("value", true) == "value"
+    && pascal_case("my_lib-v2") == "MyLibV2"
+    && pascal_case("") == "ZedLib";
+  prim_ok = cprim_to_ctypes(#void) == "None"
+    && cprim_to_ctypes(#bool) == "ctypes.c_bool"
+    && cprim_to_ctypes(#f64) == "ctypes.c_double"
+    && cprim_to_ctypes(#i128) == "ctypes.c_int64"
+    && cprim_to_ctypes_str("usize") == "ctypes.c_size_t"
+    && emit_c11_struct_assert("pt", TEST_STRUCT_SIZE)
+      == "static_assert(sizeof(struct pt) == 16, \"struct pt size\");"
+    && emit_python_sizeof_assert("Pt", TEST_STRUCT_SIZE)
+      == "assert ctypes.sizeof(Pt) == 16, \"ABI size drift on Pt\"";
+  lang_ok && ident_ok && prim_ok
+} test { check_bindings_helpers() -> true }
+
+/// Verifies end-to-end Python `ctypes` and C11 bindings emission with structs, enums, opts, and defaults.
+local check_emit_bindings_end_to_end() -> bool {
+  (a1, t_i64) = c_arena_prim(c_type_arena_new(), #i64);
+  (a2, t_void) = c_arena_prim(a1, #void);
+  (a3, t_ptr_void) = c_arena_ptr(a2, t_void, true, true);
+  (a4, t_struct) = c_arena_struct(
+    a3,
+    "pair_box",
+    [c_field_new("x", t_i64), c_field_new("y", t_i64)],
+    layout_attr_packed(TEST_PACK_ALIGN),
+  );
+  (arena, t_enum) = c_arena_enum(a4, "mode_kind", #i32, [CEnumVariant(name: "fast", value: TEST_ENUM_ONE)]);
+  spec = ExportModuleSpec(
+    prefix: "pycov",
+    version: "0.1.0",
+    abi_hash: "0123456789abcdef",
+    exported_types: [t_struct, t_enum],
+    functions: [
+      ExportFnSpec(
+        zed_name: "with_opts",
+        c_symbol: "pycov_with_opts",
+        params: [
+          ExportParam(name: "req_s", c_ty: t_ptr_void, contract: #lentUtf8String, has_default: false),
+          ExportParam(name: "opt_s", c_ty: t_ptr_void, contract: #lentUtf8String, has_default: true),
+          ExportParam(name: "opt_n", c_ty: t_i64, contract: #byValueScalarOrStruct, has_default: true),
+        ],
+        ret_c_ty: t_i64,
+        ret_mode: #directValue,
+        failure_atoms: ["bad_arg"],
+      ),
+    ],
+  );
+  manifest = plan_bindings_manifest(arena, spec);
+  py_ok = match emit_bindings(#langPython, arena, manifest) {
+    #err(_) -> false,
+    #ok(py) -> str_contains(py, "has_opt_s")
+      && str_contains(py, "has_opt_n")
+      && str_contains(py, "ZedStr")
+      && str_contains(py, "TAG_BAD_ARG")
+      && str_contains(py, "_pack_ = 4")
+      && str_contains(py, "FAST = 1")
+      && str_contains(py, "class PycovBindings:"),
+  };
+  c_ok = match emit_bindings(#langC, arena, manifest) {
+    #err(_) -> false,
+    #ok(ch) -> str_contains(ch, "static_assert(sizeof(struct pycov_str)")
+      && str_contains(ch, "static_assert(sizeof(struct pair_box) == 16")
+      && str_contains(ch, "pycov_check_abi(void)")
+      && str_contains(ch, "pycov_with_opts_call(")
+      && str_contains(ch, "pycov_with_opts_is_ok("),
+  };
+  py_ok && c_ok
+} test { check_emit_bindings_end_to_end() -> true }

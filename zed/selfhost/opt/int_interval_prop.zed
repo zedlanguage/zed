@@ -9,16 +9,42 @@
 //!
 //! Mirrors: crates/zed-opt/src/contify_scc_cov_tests.rs
 
-import zir.ir_ops.{PrimOp};
+import zir.facts.{EdgeFact, ZirType, domain_summary_from_interval, edge_fact_typed, int_interval_closed};
+
+import zir.ir.{Node, ValueDef, ZirModule, zir_const_val, zir_edge_fact};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{IdSpan, PrimOp};
 
 /// Inclusive signed `i64` interval `[lo, hi]`.
 struct IntInterval { lo: int, hi: int }
+
+/// Auto-total named numeric constants for integer interval propagation.
+local IV_CONST = {
+  #zero -> 0,
+  #one -> 1,
+  #two -> 2,
+  #byteMax -> 255,
+  #maxShl -> 62,
+  #maxShr -> 63,
+  #invalid -> -1,
+};
 
 /// Signed `i64` minimum (`-2^63`).
 i64_min_bound() -> int = -9223372036854775807 - 1;
 
 /// Signed `i64` maximum (`2^63 - 1`).
 i64_max_bound() -> int = 9223372036854775807;
+
+/// Sound runtime upper bound for any in-memory collection length (`2^60`).
+max_runtime_coll_len() -> int = 1152921504606846976;
+
+/// Returns `true` when [ty] is the exact ZIR `#int` type.
+is_zir_int_ty(ty: ZirType) -> bool = match ty { #int -> true, _ -> false };
+
+/// Returns `true` when [v] fits in signed 64-bit integer range.
+fits_i64_scalar(v: int) -> bool = v >= i64_min_bound() && v <= i64_max_bound();
 
 /// Returns `true` when [iv] fits completely inside signed 64-bit integer range.
 interval_fits_i64(iv: IntInterval) -> bool = iv.lo >= i64_min_bound()
@@ -31,46 +57,98 @@ interval_join(a: IntInterval, b: IntInterval) -> IntInterval = IntInterval(
   hi: if a.hi > b.hi then a.hi else b.hi,
 );
 
+/// Computes exact Euclidean quotient `floor(a / d)` for positive divisor `d >= 1`.
+local div_euclid_pos(a: int, d: int) -> int {
+  q = a div d else #divByZero -> IV_CONST[#zero];
+  if a - q * d < IV_CONST[#zero] then q - IV_CONST[#one] else q
+}
+
+/// Computes `2^s` for non-negative shift count `s`.
+local pow2_int(s: int) -> int {
+  loop i {
+    initial .acc = IV_CONST[#one];
+    while i < s;
+    acc' = acc * IV_CONST[#two];
+  }.acc
+}
+
+/// Returns the smallest bitmask `(2^k - 1) >= v` for non-negative `v`, or `0` when `v <= 0`.
+local nonneg_bit_ceil_mask(v: int) -> int {
+  if v <= IV_CONST[#zero] { IV_CONST[#zero] } else {
+    p = loop {
+      initial .cur = IV_CONST[#one];
+      while cur <= v;
+      cur' = cur * IV_CONST[#two];
+    }.cur;
+    p - IV_CONST[#one]
+  }
+}
+
+/// Computes exact closed product bounds for `[alo, ahi] * [blo, bhi]`.
+local mul_bounds(alo: int, ahi: int, blo: int, bhi: int) -> IntInterval {
+  p0 = alo * blo;
+  p1 = alo * bhi;
+  p2 = ahi * blo;
+  p3 = ahi * bhi;
+  lo01 = if p0 < p1 then p0 else p1;
+  lo23 = if p2 < p3 then p2 else p3;
+  hi01 = if p0 > p1 then p0 else p1;
+  hi23 = if p2 > p3 then p2 else p3;
+  IntInterval(lo: if lo01 < lo23 then lo01 else lo23, hi: if hi01 > hi23 then hi01 else hi23)
+}
+
+/// Computes sound closed bounds for `Shl` when shift count lies in `0..=62`.
+local shl_bounds(alo: int, ahi: int, blo: int, bhi: int) -> #none | #some(IntInterval) {
+  if blo < IV_CONST[#zero] || bhi > IV_CONST[#maxShl] { #none } else {
+    #some(mul_bounds(alo, ahi, pow2_int(blo), pow2_int(bhi)))
+  }
+}
+
+/// Computes sound binary operation bounds over closed intervals `[alo, ahi]` and `[blo, bhi]`.
+local prim_binop_bounds(op: PrimOp, alo: int, ahi: int, blo: int, bhi: int) -> #none | #some(IntInterval) {
+  match op {
+    #add -> #some(IntInterval(lo: alo + blo, hi: ahi + bhi)),
+    #sub -> #some(IntInterval(lo: alo - bhi, hi: ahi - blo)),
+    #mul -> #some(mul_bounds(alo, ahi, blo, bhi)),
+    #div -> if blo >= IV_CONST[#one] {
+      d_lo = if alo >= IV_CONST[#zero] then bhi else blo;
+      d_hi = if ahi >= IV_CONST[#zero] then blo else bhi;
+      #some(IntInterval(lo: div_euclid_pos(alo, d_lo), hi: div_euclid_pos(ahi, d_hi)))
+    } else { #none },
+    (#bitOr | #bitXor) -> if alo >= IV_CONST[#zero] && blo >= IV_CONST[#zero] {
+      top = if ahi > bhi then ahi else bhi;
+      #some(IntInterval(lo: IV_CONST[#zero], hi: nonneg_bit_ceil_mask(top)))
+    } else { #none },
+    #shr -> if alo >= IV_CONST[#zero] && blo >= IV_CONST[#zero] && bhi <= IV_CONST[#maxShr] {
+      lo = alo div pow2_int(bhi) else #divByZero -> IV_CONST[#zero];
+      hi = ahi div pow2_int(blo) else #divByZero -> IV_CONST[#zero];
+      #some(IntInterval(lo:, hi:))
+    } else { #none },
+    #shl -> shl_bounds(alo, ahi, blo, bhi),
+    _ -> #none,
+  }
+}
+
 /// Computes sound closed `i64` interval bounds for binary [op] applied to [a] and [b].
 prim_binary_interval(op: PrimOp, a: IntInterval, b: IntInterval) -> #none | #some(IntInterval) {
   cand = match op {
-    #add -> #some(IntInterval(lo: a.lo + b.lo, hi: a.hi + b.hi)),
-    #sub -> #some(IntInterval(lo: a.lo - b.hi, hi: a.hi - b.lo)),
-    #mul -> {
-      p0 = a.lo * b.lo;
-      p1 = a.lo * b.hi;
-      p2 = a.hi * b.lo;
-      p3 = a.hi * b.hi;
-      lo01 = if p0 < p1 then p0 else p1;
-      lo23 = if p2 < p3 then p2 else p3;
-      hi01 = if p0 > p1 then p0 else p1;
-      hi23 = if p2 > p3 then p2 else p3;
-      #some(IntInterval(lo: if lo01 < lo23 then lo01 else lo23, hi: if hi01 > hi23 then hi01 else hi23))
-    },
-    #div -> if b.lo > 0 && b.hi > 0 {
-      d_lo = if a.lo >= 0 then b.hi else b.lo;
-      d_hi = if a.hi >= 0 then b.lo else b.hi;
-      q_lo = a.lo div d_lo else #divByZero -> 0;
-      q_hi = a.hi div d_hi else #divByZero -> 0;
-      #some(IntInterval(lo: q_lo, hi: q_hi))
+    #mod -> if b.lo > IV_CONST[#zero] {
+      #some(IntInterval(lo: IV_CONST[#zero], hi: b.hi - IV_CONST[#one]))
     } else { #none },
-    #mod -> if b.lo > 0 then #some(IntInterval(lo: 0, hi: b.hi - 1)) else #none,
-    #bitAnd -> if a.lo >= 0 && b.lo >= 0 {
-      #some(IntInterval(lo: 0, hi: if a.hi < b.hi then a.hi else b.hi))
-    } else if b.lo >= 0 { #some(IntInterval(lo: 0, hi: b.hi)) } else if a.lo >= 0 {
-      #some(IntInterval(lo: 0, hi: a.hi))
-    } else { #none },
-    _ -> #none,
+    #bitAnd -> if a.lo >= IV_CONST[#zero] && b.lo >= IV_CONST[#zero] {
+      #some(IntInterval(lo: IV_CONST[#zero], hi: if a.hi < b.hi then a.hi else b.hi))
+    } else if b.lo >= IV_CONST[#zero] { #some(IntInterval(lo: IV_CONST[#zero], hi: b.hi)) } else if a.lo
+      >= IV_CONST[#zero] { #some(IntInterval(lo: IV_CONST[#zero], hi: a.hi)) } else { #none },
+    _ -> prim_binop_bounds(op, a.lo, a.hi, b.lo, b.hi),
   };
   match cand { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
 }
 
-/// Sound runtime upper bound for any in-memory collection length (`2^60`).
-max_runtime_coll_len() -> int = 1152921504606846976;
-
 /// Bounds for length primitives (`ArrayLen`, `StrByteLen`, `BytesLen`) independent of operands.
 prim_len_interval(op: PrimOp) -> #none | #some(IntInterval) = match op {
-  (#arrayLen | #strByteLen | #bytesLen) -> #some(IntInterval(lo: 0, hi: max_runtime_coll_len())),
+  (#arrayLen | #strByteLen | #bytesLen) -> #some(
+    IntInterval(lo: IV_CONST[#zero], hi: max_runtime_coll_len()),
+  ),
   _ -> #none,
 };
 
@@ -78,7 +156,7 @@ prim_len_interval(op: PrimOp) -> #none | #some(IntInterval) = match op {
 /// atoms are routed to the arms), so the success slot joins as a closed byte interval.
 else_body_byte_interval(is_else_body: bool, op: PrimOp) -> #none
   | #some(IntInterval) = if !is_else_body then #none else match op {
-  (#strByteAt | #bytesGet) -> #some(IntInterval(lo: 0, hi: 255)),
+  (#strByteAt | #bytesGet) -> #some(IntInterval(lo: IV_CONST[#zero], hi: IV_CONST[#byteMax])),
   _ -> #none,
 };
 
@@ -86,16 +164,247 @@ else_body_byte_interval(is_else_body: bool, op: PrimOp) -> #none
 prim_onesided_interval(op: PrimOp, has_a: bool, a: IntInterval, has_b: bool, b: IntInterval) -> #none
   | #some(IntInterval) {
   cand = match op {
-    #bitAnd -> if has_a && has_b && a.lo >= 0 && b.lo >= 0 {
-      #some(IntInterval(lo: 0, hi: if a.hi < b.hi then a.hi else b.hi))
-    } else if has_b && b.lo >= 0 { #some(IntInterval(lo: 0, hi: b.hi)) } else if has_a && a.lo >= 0 {
-      #some(IntInterval(lo: 0, hi: a.hi))
-    } else { #none },
-    #mod -> if has_b && b.lo > 0 {
-      hi = if has_a && a.lo >= 0 && a.hi < b.hi - 1 then a.hi else b.hi - 1;
-      #some(IntInterval(lo: 0, hi:))
+    #bitAnd -> if has_a && has_b && a.lo >= IV_CONST[#zero] && b.lo >= IV_CONST[#zero] {
+      #some(IntInterval(lo: IV_CONST[#zero], hi: if a.hi < b.hi then a.hi else b.hi))
+    } else if has_b && b.lo >= IV_CONST[#zero] {
+      #some(IntInterval(lo: IV_CONST[#zero], hi: b.hi))
+    } else if has_a && a.lo >= IV_CONST[#zero] { #some(IntInterval(lo: IV_CONST[#zero], hi: a.hi)) } else {
+      #none
+    },
+    #mod -> if has_b && b.lo > IV_CONST[#zero] {
+      hi = if has_a && a.lo >= IV_CONST[#zero] && a.hi < b.hi - IV_CONST[#one] then a.hi else b.hi
+        - IV_CONST[#one];
+      #some(IntInterval(lo: IV_CONST[#zero], hi:))
     } else { #none },
     _ -> #none,
   };
   match cand { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
 }
+
+/// Returns a tight [EdgeFact] for an integer constant [v] if it fits in `i64`.
+///
+/// Mirrors `crates/zed-opt/src/int_interval_prop.rs::int_const_fact`.
+int_const_fact(v: int) -> EdgeFact {
+  base = edge_fact_typed(#int);
+  if fits_i64_scalar(v) {
+    base with { domain = domain_summary_from_interval(int_interval_closed(v, v)) }
+  } else { base }
+}
+
+/// Default empty [Node] sentinel for unreachable out-of-bounds guards.
+local def_node() -> Node = Node(
+  region: IV_CONST[#zero],
+  kind: #returnNode,
+  inputs: IdSpan(start: IV_CONST[#zero], len: IV_CONST[#zero]),
+  outputs: IdSpan(start: IV_CONST[#zero], len: IV_CONST[#zero]),
+);
+
+/// Default empty [ValueDef] sentinel for unreachable out-of-bounds guards.
+local def_value() -> ValueDef = ValueDef(
+  region: IV_CONST[#zero],
+  origin: #regionParam(IV_CONST[#zero], IV_CONST[#zero]),
+  name: #none,
+);
+
+/// Extracts a closed `[lo, hi]` interval for a pure `Int` value [vid] if known to fit `i64`.
+///
+/// Mirrors `crates/zed-opt/src/int_interval_prop.rs::zir_int_closed_i128`.
+zir_int_closed_i128(m: ZirModule, vid: ValueId) -> #none | #some(IntInterval) {
+  match zir_edge_fact(m, vid) {
+    #none -> #none,
+    #some(f) -> if !is_zir_int_ty(f.ty) || f.purity != #pure { #none } else {
+      from_dom = match f.domain {
+        #none -> #none,
+        dom -> {
+          from_iv = match dom.interval {
+            #none -> #none,
+            iv -> match iv.lo {
+              #none -> #none,
+              #some(lo) -> match iv.hi {
+                #none -> #none,
+                #some(hi) -> if fits_i64_scalar(lo) && fits_i64_scalar(hi) {
+                  #some(IntInterval(lo:, hi:))
+                } else { #none },
+              },
+            },
+          };
+          match from_iv {
+            #some(x) -> #some(x),
+            #none -> match dom.finite_set {
+              #none -> #none,
+              #some(fs) -> if fs.len == IV_CONST[#zero] { #none } else {
+                lo = fs[IV_CONST[#zero]] else #outOfBounds -> IV_CONST[#zero];
+                hi = fs[fs.len - IV_CONST[#one]] else #outOfBounds -> IV_CONST[#zero];
+                if fits_i64_scalar(lo) && fits_i64_scalar(hi) { #some(IntInterval(lo:, hi:)) } else { #none }
+              },
+            },
+          }
+        },
+      };
+      match from_dom {
+        #some(x) -> #some(x),
+        #none -> if vid < IV_CONST[#zero] || vid >= m.values.len { #none } else {
+          vd = m.values[vid] else #outOfBounds -> def_value();
+          match vd.origin {
+            #nodeOutput(nid, _) -> if nid < IV_CONST[#zero] || nid >= m.nodes.len { #none } else {
+              nd = m.nodes[nid] else #outOfBounds -> def_node();
+              match nd.kind {
+                #constVal(cid) -> match zir_const_val(m, cid) {
+                  #some(#int(k)) -> if fits_i64_scalar(k) { #some(IntInterval(lo: k, hi: k)) } else { #none },
+                  _ -> #none,
+                },
+                _ -> #none,
+              }
+            },
+            #regionParam(_, _) -> #none,
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Computes a sound closed interval for a pure integer `PrimOp` from its operand intervals in [m].
+///
+/// Mirrors `crates/zed-opt/src/int_interval_prop.rs::prim_int_bounds`.
+prim_int_bounds(m: ZirModule, op: PrimOp, args: [ValueId]) -> #none | #some(IntInterval) {
+  match prim_len_interval(op) {
+    #some(iv) -> #some(iv),
+    #none -> if args.len == IV_CONST[#one] {
+      a0 = args[IV_CONST[#zero]] else #outOfBounds -> IV_CONST[#invalid];
+      match zir_int_closed_i128(m, a0) {
+        #none -> #none,
+        #some(a) -> match op {
+          #neg -> #some(IntInterval(lo: -a.hi, hi: -a.lo)),
+          #abs -> if a.lo >= IV_CONST[#zero] { #some(a) } else if a.hi <= IV_CONST[#zero] {
+            #some(IntInterval(lo: -a.hi, hi: -a.lo))
+          } else {
+            neg_lo = -a.lo;
+            #some(IntInterval(lo: IV_CONST[#zero], hi: if neg_lo > a.hi then neg_lo else a.hi))
+          },
+          _ -> #none,
+        },
+      }
+    } else if args.len == IV_CONST[#two] {
+      a0 = args[IV_CONST[#zero]] else #outOfBounds -> IV_CONST[#invalid];
+      b0 = args[IV_CONST[#one]] else #outOfBounds -> IV_CONST[#invalid];
+      oa = zir_int_closed_i128(m, a0);
+      ob = zir_int_closed_i128(m, b0);
+      match op {
+        #bitAnd -> {
+          zero_iv = IntInterval(lo: IV_CONST[#zero], hi: IV_CONST[#zero]);
+          (ha, va) = match oa { #none -> (false, zero_iv), #some(x) -> (true, x) };
+          (hb, vb) = match ob { #none -> (false, zero_iv), #some(x) -> (true, x) };
+          prim_onesided_interval(#bitAnd, ha, va, hb, vb)
+        },
+        #mod -> {
+          zero_iv = IntInterval(lo: IV_CONST[#zero], hi: IV_CONST[#zero]);
+          (ha, va) = match oa { #none -> (false, zero_iv), #some(x) -> (true, x) };
+          (hb, vb) = match ob { #none -> (false, zero_iv), #some(x) -> (true, x) };
+          prim_onesided_interval(#mod, ha, va, hb, vb)
+        },
+        _ -> match oa {
+          #none -> #none,
+          #some(a) -> match ob { #none -> #none, #some(b) -> prim_binop_bounds(op, a.lo, a.hi, b.lo, b.hi) },
+        },
+      }
+    } else { #none },
+  }
+}
+
+/// Returns `true` when [fact] already carries a closed `i64`-fitting interval.
+has_closed_i64(fact: EdgeFact) -> bool {
+  match fact.domain {
+    #none -> false,
+    dom -> match dom.interval {
+      #none -> false,
+      iv -> match iv.lo {
+        #none -> false,
+        #some(lo) -> match iv.hi { #none -> false, #some(hi) -> fits_i64_scalar(lo) && fits_i64_scalar(hi) },
+      },
+    },
+  }
+}
+
+/// Intersects `[lo, hi]` with any existing open/half-bounded interval on [fact], returning
+/// `(updated, changed)`.
+intersect_into_fact(fact: EdgeFact, lo: int, hi: int) -> (EdgeFact, bool) {
+  (lo1, hi1) = match fact.domain {
+    #none -> (lo, hi),
+    dom -> match dom.interval {
+      #none -> (lo, hi),
+      iv -> {
+        l0 = match iv.lo { #some(el) -> if fits_i64_scalar(el) && el > lo then el else lo, #none -> lo };
+        h0 = match iv.hi { #some(eh) -> if fits_i64_scalar(eh) && eh < hi then eh else hi, #none -> hi };
+        (l0, h0)
+      },
+    },
+  };
+  if lo1 <= hi1 && fits_i64_scalar(lo1) && fits_i64_scalar(hi1) {
+    (fact with { domain = domain_summary_from_interval(int_interval_closed(lo1, hi1)) }, true)
+  } else { (fact, false) }
+}
+
+/// Tightens [fact] with a closed `i64` interval derived from `(op, args)` when [fact] is a pure `Int` lacking
+/// closed `i64` bounds.
+///
+/// Mirrors `crates/zed-opt/src/int_interval_prop.rs::tighten_prim_int_fact`.
+tighten_prim_int_fact(m: ZirModule, op: PrimOp, args: [ValueId], fact: EdgeFact) -> EdgeFact {
+  if !is_zir_int_ty(fact.ty) || fact.purity != #pure || has_closed_i64(fact) { fact } else {
+    match prim_int_bounds(m, op, args) {
+      #none -> fact,
+      #some(iv) -> {
+        (next, _) = intersect_into_fact(fact, iv.lo, iv.hi);
+        next
+      },
+    }
+  }
+}
+
+/// Named test constants for core interval algebra checks.
+local TEST_K = {
+  #three -> 3,
+  #four -> 4,
+  #five -> 5,
+  #six -> 6,
+  #seven -> 7,
+  #eight -> 8,
+  #twelve -> 12,
+  #sixteen -> 16,
+};
+
+/// Pure unit tests for binary/bitwise/shift interval math and `int_const_fact`.
+local int_interval_core_test() -> bool {
+  a = IntInterval(lo: IV_CONST[#zero], hi: IV_CONST[#two]);
+  b = IntInterval(lo: IV_CONST[#one], hi: IV_CONST[#two]);
+  ok_add = match prim_binary_interval(#add, a, b) {
+    #some(iv) -> iv.lo == IV_CONST[#one] && iv.hi == TEST_K[#four],
+    #none -> false,
+  };
+  ok_or = match prim_binary_interval(
+    #bitOr,
+    IntInterval(lo: IV_CONST[#zero], hi: TEST_K[#five]),
+    IntInterval(lo: IV_CONST[#zero], hi: TEST_K[#six]),
+  ) {
+    #some(iv) -> iv.lo == IV_CONST[#zero] && iv.hi == TEST_K[#seven],
+    #none -> false,
+  };
+  ok_shl = match prim_binary_interval(
+    #shl,
+    IntInterval(lo: IV_CONST[#one], hi: TEST_K[#three]),
+    IntInterval(lo: IV_CONST[#one], hi: IV_CONST[#two]),
+  ) {
+    #some(iv) -> iv.lo == IV_CONST[#two] && iv.hi == TEST_K[#twelve],
+    #none -> false,
+  };
+  ok_shr = match prim_binary_interval(
+    #shr,
+    IntInterval(lo: TEST_K[#eight], hi: TEST_K[#sixteen]),
+    IntInterval(lo: IV_CONST[#one], hi: IV_CONST[#two]),
+  ) {
+    #some(iv) -> iv.lo == IV_CONST[#two] && iv.hi == TEST_K[#eight],
+    #none -> false,
+  };
+  ok_cf = has_closed_i64(int_const_fact(IV_CONST[#byteMax]));
+  ok_add && ok_or && ok_shl && ok_shr && ok_cf
+} test { int_interval_core_test() -> true }

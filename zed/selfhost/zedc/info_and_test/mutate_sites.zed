@@ -1,66 +1,213 @@
-//! Deterministic single-site AST mutation rules for `zedc test --mutate [--max-mutants]`.
+//! Deterministic single-site AST mutation collector for `zedc test --mutate [--max-mutants]`.
 //!
-//! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs 1-to-1 (`PortCaps = []`).
+//! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs
 
-/// One deterministic single-site source mutation splice.
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.dot_assign.{SyntaxMode};
+
+import syntax.ast.expr_ops.{BinOp};
+
+import syntax.parser.{parse_module_with_mode};
+
+import zedc.info_and_test.mutate_sites_core as core;
+
+import intern.interner.{SymId, interner_intern};
+
+import span.types.{Span, byte_pos_new, span_new};
+
+import syntax.ast.{arena_alloc_decl, arena_alloc_expr, arena_alloc_stmt, arena_alloc_type, arena_new};
+
+import syntax.ast.decl.{PushTarget, StmtPush};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.decl_item.{Decl, DeclAnnotated, DeclFunction};
+
+import syntax.ast.expr.{ExprBinary, ExprBlock, ExprIf, ExprUnary};
+
+import syntax.ast.expr_ops.{Param};
+
+import syntax.ast.ids.{ExprId};
+
+import zedc.info_and_test.mutate_sites_core.{collect_mutation_sites_from_ast};
+
+/// One deterministic single-site source mutation splice on bytes `[start..end)`.
+type MutationSite = core.MutationSite;
+
+/// Binary operator mutation rule descriptor `(rule, tok, repl)`.
+type BinaryMutRule = core.BinaryMutRule;
+
+/// Maps a binary AST operator [op] to its `(rule, tok, repl)` mutation descriptor, or `#none`.
 ///
-/// ## Fields
-/// - [rule]: Rule tag (`"H1"`, `"H7"`, `"H10"`, `"M_NOT"`, `"M_CONST"`, `"M_GUARD"`).
-/// - [start]: Start byte offset.
-/// - [end]: Exclusive end byte offset.
-/// - [replacement]: Mutated source replacement string.
-struct MutationSite { rule: Utf8String, start: int, end: int, replacement: Utf8String }
+/// Mirrors `binary_mutation`.
+binary_mutation(op: BinOp) -> BinaryMutRule | #none = core.binary_mutation(op);
 
 /// Maps a binary operator token to its mutated replacement, or `#none`.
-///
-/// ## Params
-/// - [op]: Binary operator lexeme (`"+"`, `"-"`, `"*"`, `"<"`, `"<="`, `">"`, `">="`, `"=="`, `"!="`, `"&&"`,
-///   `"||"`).
-///
-/// ## Returns
-/// Mutated operator lexeme, or `#none`.
-binary_mutation_repl(op: Utf8String) -> Utf8String | #none = if op == "+" { "-" } else if op == "-" {
-  "+"
-} else if op == "*" { "+" } else if op == "<" { "<=" } else if op == "<=" { "<" } else if op == ">" {
-  ">="
-} else if op == ">=" { ">" } else if op == "==" { "!=" } else if op == "!=" { "==" } else if op == "&&" {
-  "||"
-} else if op == "||" { "&&" } else { #none };
+binary_mutation_repl(op: Utf8String) -> Utf8String | #none = core.binary_mutation_repl(op);
 
 /// Maps integer literal `"0"` / `"1"` to its constant-flip mutant, or `#none`.
-///
-/// ## Params
-/// - [lit]: Integer literal text.
-///
-/// ## Returns
-/// Flipped constant literal, or `#none`.
-const_mutation_repl(lit: Utf8String) -> Utf8String | #none = if lit == "0" { "1" } else if lit == "1" {
-  "0"
-} else { #none };
+const_mutation_repl(lit: Utf8String) -> Utf8String | #none = core.const_mutation_repl(lit);
 
 /// Wraps guard expression [raw] in a deterministic negation site (`!(raw)`).
-///
-/// ## Params
-/// - [start]: Guard start byte offset.
-/// - [end]: Guard end byte offset.
-/// - [raw]: Original guard expression text.
-///
-/// ## Returns
-/// Guard-negation [MutationSite].
-guard_negation_site(start: int, end: int, raw: Utf8String) -> MutationSite = MutationSite(
-  rule: "M_GUARD",
-  start:,
-  end:,
-  replacement: "!(" ++ raw ++ ")",
+guard_negation_site(start: int, end: int, raw: Utf8String) -> MutationSite = core.guard_negation_site(
+  start,
+  end,
+  raw,
 );
 
 /// Caps [sites] deterministically to at most [max_mutants] entries (`max_mutants < 0` disables cap).
+cap_mutation_sites(sites: [MutationSite], max_mutants: int) -> [MutationSite] = core.cap_mutation_sites(
+  sites,
+  max_mutants,
+);
+
+/// Finds the first byte offset of binary operator [tok] inside [gap] outside `//` and nested `/* */`
+/// comments.
+///
+/// Mirrors `find_binop_outside_comments`.
+find_binop_outside_comments(gap: Utf8String, tok: Utf8String) -> int
+  | #none = core.find_binop_outside_comments(gap, tok);
+
+/// Collects all deterministic single-site mutations across pure testable functions and methods in [source],
+/// sorted by `(start, end, rule, replacement)`.
+///
+/// Mirrors `collect_mutation_sites`.
 ///
 /// ## Params
-/// - [sites]: Ordered mutation sites.
-/// - [max_mutants]: Cap limit (`< 0` = unbounded).
+/// - [source]: Zed source text.
+/// - [mode]: Parser `SyntaxMode`.
 ///
 /// ## Returns
-/// Truncated prefix slice of [sites].
-cap_mutation_sites(sites: [MutationSite], max_mutants: int) -> [MutationSite] = if max_mutants < 0
-  || sites.len <= max_mutants { sites } else { sites.slice(0, max_mutants) };
+/// Sorted, deduplicated list of [MutationSite] entries.
+collect_mutation_sites(source: Utf8String, mode: SyntaxMode) -> [MutationSite] {
+  (it, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), mode);
+  core.collect_mutation_sites_from_ast(parsed.arena, parsed.top_decls, it, source)
+}
+
+/// Expected offset of `+` after nested comments in `check_mutation_helpers`.
+local TEST_COMMENT_PLUS_POS = 23;
+
+/// Sample cap used in `cap_mutation_sites` tests.
+local TEST_CAP = 2;
+
+/// Unbounded cap sentinel (`-1`).
+local TEST_UNBOUNDED_CAP = -1;
+
+/// Sample guard span start byte (`4`).
+local TEST_GUARD_START = 4;
+
+/// Sample guard span end byte (`10`).
+local TEST_GUARD_END = 10;
+
+/// Span offset `1` for test fixture (`"x < 1 !b"`).
+local SP_ONE = 1;
+
+/// Span offset `4` for test fixture (`"x < 1 !b"`).
+local SP_FOUR = 4;
+
+/// Span offset `5` for test fixture (`"x < 1 !b"`).
+local SP_FIVE = 5;
+
+/// Span offset `6` for test fixture (`"x < 1 !b"`).
+local SP_SIX = 6;
+
+/// Span offset `7` for test fixture (`"x < 1 !b"`).
+local SP_SEVEN = 7;
+
+/// Span offset `8` for test fixture (`"x < 1 !b"`).
+local SP_EIGHT = 8;
+
+/// Returns `true` iff any entry in [sites] has matching [rule] and [repl].
+local has_site(sites: [MutationSite], rule: Utf8String, repl: Utf8String) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < sites.len && !hit;
+    ok = match sites[i] { #outOfBounds -> false, s -> s.rule == rule && s.replacement == repl };
+    if ok {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Helper building a `Span` in file `0` from byte offsets [lo]..[hi].
+local mk_span(lo: int, hi: int) -> Span = span_new(file_id_new(0), byte_pos_new(lo), byte_pos_new(hi));
+
+/// Helper building a `#function` `Decl` with [name], [params], and [body].
+local mk_fn(name: SymId, params: [Param], body: ExprId) -> Decl = #function(
+  DeclFunction(is_local: false, name:, params:, ret_ty: #none, body:, tests: []),
+);
+
+/// Verifies `binary_mutation`, `binary_mutation_repl`, `const_mutation_repl`, `guard_negation_site`, and
+/// `find_binop_outside_comments`.
+local check_mutation_helpers() -> bool {
+  div_none = match binary_mutation(#div) { #none -> true, _ -> false };
+  all_ops = match binary_mutation(#lt) { #none -> false, r -> r.rule == "H1" && r.repl == "<=" }
+    && match binary_mutation(#and) { #none -> false, r -> r.rule == "H7" && r.repl == "||" }
+    && match binary_mutation(#mul) { #none -> false, r -> r.rule == "H10" && r.repl == "+" };
+  repl_ok = match binary_mutation_repl("+") { #none -> false, s -> s == "-" }
+    && match binary_mutation_repl("%") { #none -> true, _ -> false }
+    && match const_mutation_repl("0") { #none -> false, s -> s == "1" }
+    && match const_mutation_repl("1") { #none -> false, s -> s == "0" }
+    && match const_mutation_repl("42") { #none -> true, _ -> false };
+  gs = guard_negation_site(TEST_GUARD_START, TEST_GUARD_END, "x > 0");
+  guard_ok = gs.rule == "M_GUARD"
+    && gs.start == TEST_GUARD_START
+    && gs.end == TEST_GUARD_END
+    && gs.replacement == "!(x > 0)";
+  gap_hit = match find_binop_outside_comments(" // +\n /* /* + */ x */ + ", "+") {
+    #none -> false,
+    pos -> pos == TEST_COMMENT_PLUS_POS,
+  };
+  gap_none = match find_binop_outside_comments("no op here", "+") { #none -> true, _ -> false };
+  div_none && all_ops && repl_ok && guard_ok && gap_hit && gap_none
+} test { check_mutation_helpers() -> true }
+
+/// Verifies `collect_mutation_sites_from_ast` on a hand-built AST with binary, unary, const, guard, and
+/// `@foreign`/`test_`/`MainArgs`/`#push` exclusions.
+local check_collect_from_ast() -> bool {
+  src = "x < 1 !b";
+  (it1, sym_x) = interner_intern(interner_new(), "x");
+  (it2, sym_one) = interner_intern(it1, "1");
+  (it3, sym_b) = interner_intern(it2, "b");
+  (it4, sym_fn) = interner_intern(it3, "pure_fn");
+  (it5, sym_test) = interner_intern(it4, "test_fn");
+  (it6, sym_foreign) = interner_intern(it5, "foreign");
+  (it7, sym_main_args) = interner_intern(it6, "MainArgs");
+  (it8, sym_port) = interner_intern(it7, "io_fn");
+  (a1, e_x) = arena_alloc_expr(arena_new(), #name(sym_x), mk_span(0, SP_ONE));
+  (a2, e_1) = arena_alloc_expr(a1, #int(sym_one), mk_span(SP_FOUR, SP_FIVE));
+  (a3, e_lt) = arena_alloc_expr(a2, #binary(ExprBinary(op: #lt, lhs: e_x, rhs: e_1)), mk_span(0, SP_FIVE));
+  (a4, e_b) = arena_alloc_expr(a3, #name(sym_b), mk_span(SP_SEVEN, SP_EIGHT));
+  (a5, e_not) = arena_alloc_expr(a4, #unary(ExprUnary(op: #not, operand: e_b)), mk_span(SP_SIX, SP_EIGHT));
+  (a6, e_if) = arena_alloc_expr(
+    a5,
+    #if(ExprIf(cond: e_lt, then_branch: e_not, else_branch: #none)),
+    mk_span(0, SP_EIGHT),
+  );
+  (a7, d_pure) = arena_alloc_decl(a6, mk_fn(sym_fn, [], e_if), mk_span(0, SP_EIGHT));
+  (a8, d_test) = arena_alloc_decl(a7, mk_fn(sym_test, [], e_1), mk_span(0, SP_FIVE));
+  (a9, d_for_in) = arena_alloc_decl(a8, mk_fn(sym_fn, [], e_1), mk_span(0, SP_FIVE));
+  an = Annot(name: sym_foreign, args: [], has_parens: false, span: mk_span(0, SP_ONE));
+  (a10, d_for) = arena_alloc_decl(
+    a9,
+    #annotated(DeclAnnotated(annots: [an], decl: d_for_in)),
+    mk_span(0, SP_FIVE),
+  );
+  (a11, ty_ma) = arena_alloc_type(a10, #name([sym_main_args]), mk_span(0, SP_ONE));
+  mp = Param(name: sym_x, ty: ty_ma, default: #none, span: mk_span(0, SP_ONE));
+  (a12, d_main) = arena_alloc_decl(a11, mk_fn(sym_fn, [mp], e_1), mk_span(0, SP_FIVE));
+  pt = PushTarget(port: #none, path: [sym_x], keys: []);
+  (a13, st_push) = arena_alloc_stmt(a12, #push(StmtPush(target: pt, value: e_1)), mk_span(0, SP_FIVE));
+  (a14, e_blk) = arena_alloc_expr(a13, #block(ExprBlock(stmts: [st_push], tail: #none)), mk_span(0, SP_FIVE));
+  (a15, d_port) = arena_alloc_decl(a14, mk_fn(sym_port, [], e_blk), mk_span(0, SP_FIVE));
+  sites = collect_mutation_sites_from_ast(a15, [d_pure, d_test, d_for, d_main, d_port], it8, src);
+  has_site(sites, "H1", "<=")
+    && has_site(sites, "M_CONST", "0")
+    && has_site(sites, "M_NOT", "(b)")
+    && has_site(sites, "M_GUARD", "!(x < 1)")
+    && cap_mutation_sites(sites, TEST_CAP).len == TEST_CAP
+    && cap_mutation_sites(sites, TEST_UNBOUNDED_CAP).len == sites.len
+} test { check_collect_from_ast() -> true }

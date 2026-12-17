@@ -1,0 +1,458 @@
+//! SLP connected-tree union-find, cost scoring, profitability emission, and module driver.
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
+
+import hash.fast_map.{FastHashSet, fast_set_contains, fast_set_insert, fast_set_new};
+
+import hash.hasher.{hasher_with_domain};
+
+import opt.slp_vec.{
+  MAX_SLP_TREE_DEPTH,
+  SLP_VEC_PLAN_DOMAIN,
+  SlpConfig,
+  SlpCostBreakdown,
+  SlpModulePlan,
+  SlpZirTreePack,
+  collect_cryptosafe_regions,
+  slp_cost_new,
+  slp_op_arity,
+  slp_op_scalar_cost,
+  slp_op_tag,
+};
+
+import opt.slp_vec_analyze.{
+  BucketItem,
+  CandPack,
+  PlanAcc,
+  build_cand_packs,
+  cand_pack_empty,
+  collect_candidate,
+  compute_topo_depths,
+  plan_acc_new,
+};
+
+import opt.slp_vec_taint.{collect_nested_uses, propagate_secret};
+
+import opt.vectorize.types.{simd_elem_tag, simd_isa_tag};
+
+import zir.ir.{ZirModule, zir_node_inputs};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.remap.{zir_cert_is_affine};
+
+/// Shift used to pack `(pack_idx, lane_idx)` into a single `int` map value (`8`).
+local PACK_LANE_SHIFT = 8;
+
+/// Bit mask for low 8 bits of packed `(pack_idx, lane_idx)` (`255`).
+local LANE_MASK = 255;
+
+/// Accumulator for one union-find connected-tree cost total.
+local struct TreeCostSum { scalar: int, vector: int, insert: int, extract: int }
+
+/// Finds the union-find root of [x] in [parent] with path halving.
+uf_find(parent: [int], x: int) -> ([int], int) {
+  res = loop {
+    initial .p = parent;
+    initial .cur = x;
+    while (p[cur] else #outOfBounds -> cur) != cur;
+    p1 = p[cur] else #outOfBounds -> cur;
+    p2 = p[p1] else #outOfBounds -> p1;
+    p' = p.set(cur, p2) else #outOfBounds -> p;
+    cur' = p2;
+  };
+  (res.p, res.cur)
+}
+
+/// Unions the connected components of [a] and [b] in [parent].
+uf_union(parent: [int], a: int, b: int) -> [int] {
+  (p1, ra) = uf_find(parent, a);
+  (p2, rb) = uf_find(p1, b);
+  if ra != rb then (p2.set(rb, ra) else #outOfBounds -> p2) else p2
+}
+
+/// Returns `true` iff SSA value [vid] is defined by a `NodeKind::Const` node in [m].
+is_const_val(m: ZirModule, vid: ValueId) -> bool {
+  match m.values[vid] {
+    #outOfBounds -> false,
+    vd -> match vd.origin {
+      #nodeOutput(nid, _) -> match m.nodes[nid] {
+        #outOfBounds -> false,
+        nd -> match nd.kind { #constVal(_) -> true, _ -> false },
+      },
+      _ -> false,
+    },
+  }
+}
+
+/// Returns `true` iff [lanes] is non-empty and every lane is a `Const` value.
+all_const_lanes(m: ZirModule, lanes: [ValueId]) -> bool {
+  if lanes.len == 0 { false } else {
+    loop i {
+      initial .ok = true;
+      while i < lanes.len && ok;
+      vid = lanes[i] else #outOfBounds -> 0;
+      ok' = is_const_val(m, vid);
+    }.ok
+  }
+}
+
+/// Returns `#some(pack_idx)` when every lane `i` in [lanes] is output `(pack_idx, i)` of one candidate pack.
+lanes_from_same_pack(lanes: [ValueId], val_to_pack: int ->? int) -> #none | #some(int) {
+  if lanes.len == 0 { #none } else {
+    v0 = lanes[0] else #outOfBounds -> 0;
+    match val_to_pack[v0] {
+      #notFound -> #none,
+      packed0 -> {
+        first_p = shr(packed0, PACK_LANE_SHIFT);
+        first_l = bitAnd(packed0, LANE_MASK);
+        if first_l != 0 { #none } else {
+          all_ok = loop i {
+            initial .ok = true;
+            while i < lanes.len && ok;
+            vid = lanes[i] else #outOfBounds -> 0;
+            ok' = match val_to_pack[vid] {
+              #notFound -> false,
+              pk -> shr(pk, PACK_LANE_SHIFT) == first_p && bitAnd(pk, LANE_MASK) == i,
+            };
+          }.ok;
+          if all_ok then #some(first_p) else #none
+        }
+      },
+    }
+  }
+}
+
+/// Returns `true` iff two `ValueId` lane slices are identical element-for-element.
+local lane_slice_eq(a: [ValueId], b: [ValueId]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .eq = true;
+      while i < a.len && eq;
+      va = a[i] else #outOfBounds -> -1;
+      vb = b[i] else #outOfBounds -> -2;
+      eq' = va == vb;
+    }.eq
+  }
+}
+
+/// Returns `true` iff every element in [lanes] equals `lanes[0]` (uniform splat).
+local is_splat_lanes(lanes: [ValueId]) -> bool {
+  if lanes.len == 0 { true } else {
+    v0 = lanes[0] else #outOfBounds -> 0;
+    loop i {
+      initial .eq = true;
+      while i < lanes.len && eq;
+      vi = lanes[i] else #outOfBounds -> -1;
+      eq' = vi == v0;
+    }.eq
+  }
+}
+
+/// Scores one candidate pack [cp] at index [pi], unioning chained producer packs in [parent0].
+score_one_pack(
+  m: ZirModule,
+  pi: int,
+  cp: CandPack,
+  cands: [CandPack],
+  max_span: int,
+  val_to_pack: int ->? int,
+  scalar_uses: FastHashSet,
+  parent0: [int],
+) -> (SlpCostBreakdown, [int]) {
+  arity = slp_op_arity(cp.op);
+  empty_v: [ValueId] = [];
+  slot_res = loop slot {
+    initial .insert_cost = 0;
+    initial .has_prev = false;
+    initial .prev_lanes = empty_v;
+    initial .parent = parent0;
+    while slot < arity;
+    lanes = loop j {
+      initial .ls = empty_v;
+      while j < cp.nodes.len;
+      nid = cp.nodes[j] else #outOfBounds -> 0;
+      ls' = match zir_node_inputs(m, nid) {
+        #none -> ls,
+        #some(ins) -> match ins[slot] { #outOfBounds -> ls, v -> ls.push(v) },
+      };
+    }.ls;
+    if !(has_prev && lane_slice_eq(prev_lanes, lanes)) {
+      match lanes_from_same_pack(lanes, val_to_pack) {
+        #some(prod_p) -> {
+          prod_depth = match cands[prod_p] { #outOfBounds -> 0, pc -> pc.topo_depth };
+          span = if cp.topo_depth >= prod_depth then cp.topo_depth - prod_depth else 0;
+          if span <= max_span {
+            parent' = uf_union(parent, pi, prod_p);
+          } else if is_splat_lanes(lanes) || all_const_lanes(m, lanes) {
+            insert_cost' = insert_cost + 1;
+          } else {
+            insert_cost' = insert_cost + cp.lanes;
+          };
+        },
+        #none -> if is_splat_lanes(lanes) || all_const_lanes(m, lanes) {
+          insert_cost' = insert_cost + 1;
+        } else {
+          insert_cost' = insert_cost + cp.lanes;
+        },
+      };
+      has_prev' = true;
+      prev_lanes' = lanes;
+    };
+  };
+  extract_cost = loop j {
+    initial .ec = 0;
+    while j < cp.outputs.len;
+    vid = cp.outputs[j] else #outOfBounds -> 0;
+    if fast_set_contains(scalar_uses, vid) {
+      ec' = ec + 1;
+    };
+  }.ec;
+  unit_cost = slp_op_scalar_cost(cp.op);
+  (slp_cost_new(cp.lanes * unit_cost, unit_cost, slot_res.insert_cost, extract_cost), slot_res.parent)
+}
+
+/// Aggregates connected-tree costs and emits every tree meeting `cfg.min_profit_margin`.
+emit_profitable_trees(
+  rid: RegionId,
+  cfg: SlpConfig,
+  cands: [CandPack],
+  costs: [SlpCostBreakdown],
+  parent0: [int],
+  acc0: PlanAcc,
+) -> PlanAcc {
+  n = cands.len;
+  zero_sum = TreeCostSum(scalar: 0, vector: 0, insert: 0, extract: 0);
+  init_sums = loop i {
+    initial .ss: [TreeCostSum] = [];
+    while i < n;
+    ss' = ss.push(zero_sum);
+  }.ss;
+  agg = loop pi {
+    initial .p = parent0;
+    initial .sums = init_sums;
+    while pi < n;
+    (p1, root) = uf_find(p, pi);
+    c = costs[pi] else #outOfBounds -> slp_cost_new(0, 0, 0, 0);
+    cur = sums[root] else #outOfBounds -> zero_sum;
+    next_s = TreeCostSum(
+      scalar: cur.scalar + c.scalar_cost,
+      vector: cur.vector + c.vector_cost,
+      insert: cur.insert + c.insert_cost,
+      extract: cur.extract + c.extract_cost,
+    );
+    p' = p1;
+    sums' = sums.set(root, next_s) else #outOfBounds -> sums;
+  };
+  emitted = loop pi {
+    initial .p = agg.p;
+    initial .groups: int ->? int = Map();
+    initial .next_g = 0;
+    initial .acc = acc0;
+    while pi < n;
+    (p1, root) = uf_find(p, pi);
+    p' = p1;
+    s = agg.sums[root] else #outOfBounds -> zero_sum;
+    tree_cost = slp_cost_new(s.scalar, s.vector, s.insert, s.extract);
+    cp = cands[pi] else #outOfBounds -> cand_pack_empty();
+    if tree_cost.net_savings >= cfg.min_profit_margin {
+      (grp, g1, ng1) = match groups[root] {
+        #notFound -> (next_g, groups.set(root, next_g), next_g + 1),
+        g -> (g, groups, next_g),
+      };
+      groups' = g1;
+      next_g' = ng1;
+      c_pi = costs[pi] else #outOfBounds -> slp_cost_new(0, 0, 0, 0);
+      pack = SlpZirTreePack(
+        pack_id: acc.packs.len,
+        region: rid,
+        topo_depth: cp.topo_depth,
+        op: cp.op,
+        elem: cp.elem,
+        lanes: cp.lanes,
+        nodes: cp.nodes,
+        outputs: cp.outputs,
+        tree_group: grp,
+        cost: c_pi,
+      );
+      acc' = acc with { packs = acc.packs.push(pack), packed_nodes = acc.packed_nodes + cp.lanes };
+    } else {
+      acc' = acc with {
+        rejected_unprofitable = acc.rejected_unprofitable + 1,
+        skipped_nodes = acc.skipped_nodes + cp.lanes,
+      };
+    };
+  };
+  emitted.acc
+}
+
+/// Scores all candidate packs in [rid], links connected SLP trees, and emits profitable trees into [acc0].
+score_and_emit(m: ZirModule, rid: RegionId, cfg: SlpConfig, cands: [CandPack], acc0: PlanAcc) -> PlanAcc {
+  if cands.len == 0 { acc0 } else {
+    idx = loop pi {
+      initial .v2p: int ->? int = Map();
+      initial .pset = fast_set_new();
+      while pi < cands.len;
+      cp = cands[pi] else #outOfBounds -> cand_pack_empty();
+      v2p' = loop li {
+        initial .mp = v2p;
+        while li < cp.outputs.len;
+        vid = cp.outputs[li] else #outOfBounds -> 0;
+        mp' = mp.set(vid, shl(pi, PACK_LANE_SHIFT) + li);
+      }.mp;
+      pset' = loop li {
+        initial .ps = pset;
+        while li < cp.nodes.len;
+        nid = cp.nodes[li] else #outOfBounds -> 0;
+        ps' = fast_set_insert(ps, nid);
+      }.ps;
+    };
+    scalar_uses = collect_scalar_uses(m, rid, idx.pset);
+    init_parent = loop i {
+      initial .p: [int] = [];
+      while i < cands.len;
+      p' = p.push(i);
+    }.p;
+    max_span = if cfg.max_tree_depth > MAX_SLP_TREE_DEPTH() then MAX_SLP_TREE_DEPTH() else cfg.max_tree_depth;
+    scored = loop pi {
+      initial .costs: [SlpCostBreakdown] = [];
+      initial .parent = init_parent;
+      while pi < cands.len;
+      cp = cands[pi] else #outOfBounds -> cand_pack_empty();
+      (cb, p1) = score_one_pack(m, pi, cp, cands, max_span, idx.v2p, scalar_uses, parent);
+      costs' = costs.push(cb);
+      parent' = p1;
+    };
+    emit_profitable_trees(rid, cfg, cands, scored.costs, scored.parent, acc0)
+  }
+}
+
+/// Collects all SSA values consumed by region results or unpacked/nested scalar nodes in [rid].
+local collect_scalar_uses(m: ZirModule, rid: RegionId, packed_set: FastHashSet) -> FastHashSet {
+  match m.regions[rid] {
+    #outOfBounds -> fast_set_new(),
+    reg -> {
+      s0 = loop i {
+        initial .s = fast_set_new();
+        while i < reg.results.len;
+        s' = match reg.results[i] { #outOfBounds -> s, rv -> fast_set_insert(s, rv) };
+      }.s;
+      loop i {
+        initial .s = s0;
+        while i < reg.nodes.len;
+        s' = match reg.nodes[i] {
+          #outOfBounds -> s,
+          nid -> if fast_set_contains(packed_set, nid) { s } else {
+            s1 = match zir_node_inputs(m, nid) {
+              #none -> s,
+              #some(ins) -> loop j {
+                initial .ss = s;
+                while j < ins.len;
+                ss' = match ins[j] { #outOfBounds -> ss, iv -> fast_set_insert(ss, iv) };
+              }.ss,
+            };
+            collect_nested_uses(m, nid, s1)
+          },
+        };
+      }.s
+    },
+  }
+}
+
+/// Runs straight-line horizontal SLP analysis on one eligible region [rid] of [m].
+plan_region_slp(
+  m: ZirModule,
+  rid: RegionId,
+  cfg: SlpConfig,
+  reg_crypto: bool,
+  non_affine: FastHashSet,
+  acc0: PlanAcc,
+) -> PlanAcc {
+  match m.regions[rid] {
+    #outOfBounds -> acc0,
+    reg -> {
+      eligible = match reg.kind {
+        #function -> true,
+        #thetaBody -> true,
+        #gammaBranch -> true,
+        #lambda -> true,
+        _ -> false,
+      };
+      if !eligible { acc0 } else {
+        secret = propagate_secret(m, rid, cfg.secret_values);
+        depths = compute_topo_depths(m, rid, reg.nodes);
+        empty_b: [BucketItem] = [];
+        collected = loop idx {
+          initial .items = empty_b;
+          initial .acc = acc0;
+          while idx < reg.nodes.len;
+          nid = reg.nodes[idx] else #outOfBounds -> 0;
+          d = depths[idx] else #outOfBounds -> 0;
+          (i1, a1) = collect_candidate(m, nid, d, cfg, reg_crypto, secret, non_affine, items, acc);
+          items' = i1;
+          acc' = a1;
+        };
+        (cands, acc1) = build_cand_packs(cfg, collected.items, collected.acc);
+        score_and_emit(m, rid, cfg, cands, acc1)
+      }
+    },
+  }
+}
+
+/// Runs the strictly iterative `O(V + E)` Strict-IEEE Horizontal SLP planner across [m].
+plan_strict_ieee_slp(m: ZirModule, cfg: SlpConfig) -> SlpModulePlan {
+  non_affine = loop i {
+    initial .na = fast_set_new();
+    while i < m.remaps.len;
+    na' = match m.remaps[i] {
+      #outOfBounds -> na,
+      r -> match r.cert {
+        #none -> na,
+        #some(c) -> if !zir_cert_is_affine(c) then fast_set_insert(na, r.node) else na,
+      },
+    };
+  }.na;
+  crypto_regions = collect_cryptosafe_regions(m);
+  global_crypto = cfg.is_cryptosafe || cfg.target.is_cryptosafe_target;
+  has_cryptosafe = global_crypto || m.cryptosafe_funcs.len > 0;
+  acc = loop rid {
+    initial .a = plan_acc_new();
+    while rid < m.regions.len;
+    reg_crypto = global_crypto || fast_set_contains(crypto_regions, rid);
+    a' = plan_region_slp(m, rid, cfg, reg_crypto, non_affine, a);
+  }.a;
+  h0 = hasher_with_domain(SLP_VEC_PLAN_DOMAIN())
+    .write_bytes([simd_isa_tag(cfg.target.isa), if has_cryptosafe then 1 else 0])
+    .write_u32(cfg.target.vector_bits)
+    .write_u64(acc.packs.len);
+  h1 = loop i {
+    initial .h = h0;
+    while i < acc.packs.len;
+    h' = match acc.packs[i] {
+      #outOfBounds -> h,
+      p -> {
+        hp = h
+          .write_u32(p.region)
+          .write_u32(p.topo_depth)
+          .write_bytes([slp_op_tag(p.op), simd_elem_tag(p.elem), p.lanes]);
+        loop j {
+          initial .hh = hp;
+          while j < p.nodes.len;
+          hh' = match p.nodes[j] { #outOfBounds -> hh, nid -> hh.write_u32(nid) };
+        }.hh
+      },
+    };
+  }.h;
+  digest = h1.write_u64(acc.skipped_nodes).finish;
+  SlpModulePlan(
+    target: cfg.target,
+    has_cryptosafe:,
+    packs: acc.packs,
+    packed_nodes: acc.packed_nodes,
+    skipped_nodes: acc.skipped_nodes,
+    rejected_unprofitable: acc.rejected_unprofitable,
+    rejected_overflow: acc.rejected_overflow,
+    rejected_cryptosafe: acc.rejected_cryptosafe,
+    plan_digest: digest,
+  )
+}

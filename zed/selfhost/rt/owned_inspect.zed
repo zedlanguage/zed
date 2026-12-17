@@ -1,10 +1,33 @@
 //! Mirrors: crates/zed-rt/src/owned_inspect.rs
 
-import rt.heap_coll.{RtInterval};
+import num.float.{f64_from_bits};
 
-import rt.heap_raw.{RtHeap};
+import rt.bytes.{heap_bytes_slice_from_ptr};
 
-import rt.heap_tags.{RtError};
+import rt.flat_vec.{heap_flat_to_words};
+
+import rt.heap.{heap_header, heap_new};
+
+import rt.heap_coll.{RangeBody, RtInterval, heap_expect_slot_tag};
+
+import rt.heap_pam_seq.{heap_pam_seq_to_vec};
+
+import rt.heap_raw.{RcHeader, RtHeap, heap_ptr_of, heap_word_from_ptr};
+
+import rt.heap_tags.{
+  RtError,
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_bytes_buf,
+  obj_tag_bytes_slice,
+  obj_tag_closure,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_record,
+  obj_tag_tuple,
+  rt_err_ref_count,
+  rt_err_tag_mismatch,
+};
 
 import rt.interval_set.{
   heap_interval_set_contains,
@@ -14,7 +37,335 @@ import rt.interval_set.{
   heap_interval_set_total_len,
 };
 
-import rt.owned_core.{WordRef, heap_check_ref};
+import rt.objects.{heap_array_items};
+
+import rt.owned_core.{WordRef, heap_check_ref, heap_wrap_allocated};
+
+import rt.pmap.{heap_pmap_entries};
+
+import rt.pset.{heap_pset_to_vec};
+
+import rt.pvec.{heap_pvec_to_vec};
+
+import rt.range.{heap_range_body};
+
+import rt.rope.{heap_rope_to_string};
+
+import rt.word.{
+  Word,
+  word_as_atom,
+  word_as_bool,
+  word_as_f64_bits,
+  word_as_int,
+  word_atom,
+  word_is_heap_ptr,
+  word_is_int,
+  word_is_unit,
+  word_int,
+  word_unit,
+};
+
+import rt.word_atoms.{Ord, tag_atom, tag_bool, tag_f64, u64_bits_to_i64};
+
+import rt.word_cmp.{heap_cmp_words};
+
+import rt.word_small.{
+  word_is_small_bytes,
+  word_is_small_str,
+  word_is_valid_scalar,
+  word_small_bytes,
+  word_unpack_small_bytes,
+};
+
+/// Creates a [WordRef] for an immediate scalar [word] (valid for any heap borrow).
+word_ref_from_scalar(_heap: RtHeap, word: Word) -> WordRef | RtError = if !word_is_valid_scalar(word) {
+  rt_err_ref_count("cannot wrap raw heap pointer or unknown tag as scalar WordRef")
+} else { WordRef(word:, heap_id: 0, generation: 0) };
+
+/// Constructs an immediate bare atom [WordRef].
+word_ref_atom(_heap: RtHeap, id: int) -> WordRef = WordRef(word: word_atom(id), heap_id: 0, generation: 0);
+
+/// Wraps a child [word] read from a validated object in [heap] into a generation-bound [WordRef].
+word_ref_from_heap_child(heap: RtHeap, word: Word) -> WordRef {
+  ow = heap_wrap_allocated(heap, word);
+  WordRef(word: ow.word, heap_id: ow.heap_id, generation: ow.generation)
+}
+
+/// Maps an array of raw child [Word]s in [heap] into generation-bound [WordRef]s.
+local wrap_child_words(heap: RtHeap, items: [Word]) -> [WordRef] = loop i {
+  initial .out: [WordRef] = [];
+  while i < items.len;
+  w = items[i] else #outOfBounds -> word_unit();
+  out' = out.push(word_ref_from_heap_child(heap, w));
+}.out;
+
+/// Returns the underlying raw [Word] value (no pointer dereference).
+word_ref_as_word(r: WordRef) -> Word = r.word;
+
+/// Returns the discriminant tag of [r].
+word_ref_tag(r: WordRef) -> int = r.word.tag;
+
+/// Returns the raw payload bits of [r].
+word_ref_payload_bits(r: WordRef) -> int = r.word.payload;
+
+/// Returns `true` iff [r] is unit `()`.
+word_ref_is_unit(r: WordRef) -> bool = word_is_unit(r.word);
+
+/// Returns `true` iff [r] is a boolean.
+word_ref_is_bool(r: WordRef) -> bool = r.word.tag == tag_bool();
+
+/// Returns `true` iff [r] is an inline `i64`.
+word_ref_is_int(r: WordRef) -> bool = word_is_int(r.word);
+
+/// Returns `true` iff [r] is an inline `f64`.
+word_ref_is_f64(r: WordRef) -> bool = r.word.tag == tag_f64();
+
+/// Returns `true` iff [r] is a bare atom.
+word_ref_is_atom(r: WordRef) -> bool = r.word.tag == tag_atom();
+
+/// Returns `true` iff [r] is an inline `SmallString` (`0..=14` UTF-8 bytes).
+word_ref_is_small_str(r: WordRef) -> bool = word_is_small_str(r.word);
+
+/// Returns `true` iff [r] is an inline `SmallBytes` (`0..=14` bytes).
+word_ref_is_small_bytes(r: WordRef) -> bool = word_is_small_bytes(r.word);
+
+/// Returns `true` iff [r] references an RC-managed heap object.
+word_ref_is_heap_ptr(r: WordRef) -> bool = word_is_heap_ptr(r.word);
+
+/// Extracts an inline `i64` if [r] is tagged `INT`.
+word_ref_as_int(r: WordRef) -> int | #none = word_as_int(r.word);
+
+/// Extracts a `bool` if [r] is tagged `BOOL`.
+word_ref_as_bool(r: WordRef) -> bool | #none = word_as_bool(r.word);
+
+/// Extracts raw canonical `f64` bits if [r] is tagged `F64`.
+word_ref_as_f64_bits(r: WordRef) -> int | #none = word_as_f64_bits(r.word);
+
+/// Extracts an `f64` if [r] is tagged `F64`.
+word_ref_as_f64(r: WordRef) -> f64 | #none = match word_as_f64_bits(r.word) {
+  #none -> #none,
+  bits -> f64_from_bits(bits),
+};
+
+/// Extracts a bare atom ID if [r] is tagged `ATOM`.
+word_ref_as_atom(r: WordRef) -> int | #none = word_as_atom(r.word);
+
+/// Reads the [RcHeader] of a live value referenced by [r].
+inspect_header(heap: RtHeap, r: WordRef) -> RcHeader | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_header(heap, w),
+};
+
+/// Returns the `ObjTag` discriminant of a live heap object referenced by [r].
+inspect_obj_tag(heap: RtHeap, r: WordRef) -> int | RtError = match inspect_header(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  hdr -> hdr.tag,
+};
+
+/// Materializes a rope string referenced by [r] into a [Utf8String].
+inspect_rope_to_string(heap: RtHeap, r: WordRef) -> Utf8String | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_rope_to_string(heap, w),
+};
+
+/// Returns borrowed element references of a `Tuple` referenced by [r].
+inspect_tuple_items(heap: RtHeap, r: WordRef) -> [WordRef] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_tuple()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> wrap_child_words(heap, slot.words.slice(0, slot.hdr.len)),
+    },
+  },
+};
+
+/// Returns borrowed element references of a flat `Array` referenced by [r].
+inspect_array_items(heap: RtHeap, r: WordRef) -> [WordRef] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_array_items(heap, w) { #rtErr(e) -> #rtErr(e), items -> wrap_child_words(heap, items) },
+};
+
+/// Returns borrowed element references of a flat unboxed array (`FlatI64`/`FlatF64`).
+inspect_flat_items(heap: RtHeap, r: WordRef) -> [WordRef] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_flat_to_words(heap, w) { #rtErr(e) -> #rtErr(e), items -> wrap_child_words(heap, items) },
+};
+
+/// Reads the signed `i64` elements of a `FlatI64` array referenced by [r].
+inspect_flat_i64_slice(heap: RtHeap, r: WordRef) -> [int] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_flat_i64()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> loop i {
+        initial .out: [int] = [];
+        while i < slot.hdr.len;
+        out' = out.push(u64_bits_to_i64(slot.ints[i] else #outOfBounds -> 0));
+      }.out,
+    },
+  },
+};
+
+/// Reads the `f64` elements of a `FlatF64` array referenced by [r].
+inspect_flat_f64_slice(heap: RtHeap, r: WordRef) -> [f64] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_flat_f64()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> loop i {
+        initial .out: [f64] = [];
+        while i < slot.hdr.len;
+        out' = out.push(f64_from_bits(slot.ints[i] else #outOfBounds -> 0));
+      }.out,
+    },
+  },
+};
+
+/// Returns borrowed element references of a persistent `PVec` referenced by [r].
+inspect_pvec_items(heap: RtHeap, r: WordRef) -> [WordRef] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_pvec_to_vec(heap, w) { #rtErr(e) -> #rtErr(e), items -> wrap_child_words(heap, items) },
+};
+
+/// Returns borrowed element references of a persistent `PamSeq` referenced by [r].
+inspect_pam_seq_items(heap: RtHeap, r: WordRef) -> [WordRef] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_pam_seq_to_vec(heap, w) { #rtErr(e) -> #rtErr(e), items -> wrap_child_words(heap, items) },
+};
+
+/// Returns the byte slice of a `SmallBytes`, `BytesBuf`, or `BytesSlice` referenced by [r].
+inspect_bytes(heap: RtHeap, r: WordRef) -> [int] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> if word_is_small_bytes(w) { word_unpack_small_bytes(w) } else {
+    match heap_ptr_of(w) {
+      #rtErr(e) -> #rtErr(e),
+      addr -> match heap_header(heap, w) {
+        #rtErr(e) -> #rtErr(e),
+        hdr -> if hdr.tag == obj_tag_bytes_slice() || hdr.tag == obj_tag_bytes_buf() {
+          heap_bytes_slice_from_ptr(heap, addr)
+        } else { rt_err_tag_mismatch(obj_tag_bytes_slice(), hdr.tag) },
+      },
+    }
+  },
+};
+
+/// Returns sorted `(field_id, value_ref)` pairs of a `Record` referenced by [r].
+inspect_record_fields(heap: RtHeap, r: WordRef) -> [(int, WordRef)] | RtError = match heap_check_ref(
+  heap,
+  r,
+) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_record()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> loop i {
+        initial .out: [(int, WordRef)] = [];
+        while i < slot.hdr.len;
+        fid = slot.ints[i] else #outOfBounds -> 0;
+        val = slot.words[i] else #outOfBounds -> word_unit();
+        out' = out.push((fid, word_ref_from_heap_child(heap, val)));
+      }.out,
+    },
+  },
+};
+
+/// Returns sorted `(key_ref, val_ref)` entries of a `PMap` referenced by [r].
+inspect_pmap_entries(heap: RtHeap, r: WordRef) -> [(WordRef, WordRef)] | RtError = match heap_check_ref(
+  heap,
+  r,
+) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_pmap_entries(heap, w) {
+    #rtErr(e) -> #rtErr(e),
+    entries -> loop i {
+      initial .out: [(WordRef, WordRef)] = [];
+      while i < entries.len;
+      (k, v) = entries[i] else #outOfBounds -> (word_unit(), word_unit());
+      out' = out.push((word_ref_from_heap_child(heap, k), word_ref_from_heap_child(heap, v)));
+    }.out,
+  },
+};
+
+/// Returns sorted element references of a `PSet` referenced by [r].
+inspect_pset_items(heap: RtHeap, r: WordRef) -> [WordRef] | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_pset_to_vec(heap, w) { #rtErr(e) -> #rtErr(e), items -> wrap_child_words(heap, items) },
+};
+
+/// Extracts `(atom_id, payload_ref)` from an `AtomPayload` referenced by [r].
+inspect_atom_payload(heap: RtHeap, r: WordRef) -> (int, WordRef) | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_atom_payload()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> {
+        pay = slot.words[0] else #outOfBounds -> word_unit();
+        (slot.hdr.len, word_ref_from_heap_child(heap, pay))
+      },
+    },
+  },
+};
+
+/// Extracts `(fn_ptr, arity, capture_refs)` from a live `Closure` referenced by [r].
+inspect_closure_parts(heap: RtHeap, r: WordRef) -> (int, int, [WordRef]) | RtError = match heap_check_ref(
+  heap,
+  r,
+) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_closure()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> {
+        fn_ptr = slot.ints[0] else #outOfBounds -> 0;
+        caps = wrap_child_words(heap, slot.words.slice(0, slot.hdr.len));
+        (fn_ptr, slot.hdr.aux, caps)
+      },
+    },
+  },
+};
+
+/// Extracts `(sign, limbs)` from a boxed `BigInt` referenced by [r].
+inspect_bigint(heap: RtHeap, r: WordRef) -> (int, [int]) | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> match heap_ptr_of(w) {
+    #rtErr(e) -> #rtErr(e),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_bigint()) {
+      #rtErr(e) -> #rtErr(e),
+      slot -> {
+        sign = match slot.hdr.aux { 0 -> 0, 1 -> 1, _ -> -1 };
+        (sign, slot.ints.slice(0, slot.hdr.len))
+      },
+    },
+  },
+};
+
+/// Reads the [RangeBody] descriptor of a `Range` referenced by [r].
+inspect_range(heap: RtHeap, r: WordRef) -> RangeBody | RtError = match heap_check_ref(heap, r) {
+  #rtErr(e) -> #rtErr(e),
+  w -> heap_range_body(heap, w),
+};
+
+/// Compares two live values under Zed's canonical total key ordering.
+inspect_cmp_words(heap: RtHeap, a: WordRef, b: WordRef) -> Ord | RtError = match heap_check_ref(heap, a) {
+  #rtErr(e) -> #rtErr(e),
+  wa -> match heap_check_ref(heap, b) { #rtErr(e) -> #rtErr(e), wb -> heap_cmp_words(heap, wa, wb) },
+};
+
+/// Returns `true` iff two live values are canonically key-equivalent.
+inspect_words_eq(heap: RtHeap, a: WordRef, b: WordRef) -> bool | RtError = match inspect_cmp_words(
+  heap,
+  a,
+  b,
+) {
+  #rtErr(e) -> #rtErr(e),
+  ord -> ord == #eq,
+};
 
 /// Validates the borrowed handle before reading the interval set.
 inspect_interval_set(heap: RtHeap, r: WordRef) -> [RtInterval] | RtError = match heap_check_ref(heap, r) {
@@ -51,3 +402,27 @@ interval_set_total_len_ref(heap: RtHeap, r: WordRef) -> int | RtError = match he
   #rtErr(e) -> #rtErr(e),
   w -> heap_interval_set_total_len(heap, w),
 };
+
+/// Self-test covering scalar `WordRef` helpers, inline `SmallBytes`, and heap-pointer rejection.
+local owned_inspect_scalar_test() -> bool {
+  h0 = heap_new();
+  ok_scalar = match word_ref_from_scalar(h0, word_int(42)) {
+    #rtErr(_) -> false,
+    r -> word_ref_is_int(r)
+      && !word_ref_is_heap_ptr(r)
+      && word_ref_as_int(r) == 42
+      && word_ref_as_bool(r) == #none,
+  };
+  ar = word_ref_atom(h0, 9);
+  ok_atom = word_ref_is_atom(ar) && word_ref_as_atom(ar) == 9;
+  ok_reject = match word_ref_from_scalar(h0, heap_word_from_ptr(1)) { #rtErr(_) -> true, _ -> false };
+  ok_sb = match word_small_bytes([10, 20]) {
+    #none -> false,
+    sbw -> match word_ref_from_scalar(h0, sbw) {
+      #rtErr(_) -> false,
+      sbr -> word_ref_is_small_bytes(sbr)
+        && match inspect_bytes(h0, sbr) { #rtErr(_) -> false, bs -> bs == [10, 20] },
+    },
+  };
+  ok_scalar && ok_atom && ok_reject && ok_sb
+} test { owned_inspect_scalar_test() -> true }

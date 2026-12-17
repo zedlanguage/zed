@@ -1,6 +1,40 @@
+//! Loop-preserving specialization guard for AST (`spec`) and ZIR (`mix`) self-tail-recursive functions.
+//!
 //! Mirrors: crates/zed-stage/src/spec/loop_guard.rs
 //!
 //! Mirrors: crates/zed-stage/src/mix/loop_guard.rs
+
+import intern.interner.{sym_id};
+
+import resolve.model.{DefId};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_expr};
+
+import syntax.ast.expr_ops.{CallArg};
+
+import syntax.ast.ids.{ExprId};
+
+import stage.p2_core.ast_util.{push_expr_children};
+
+import stage.spec.{SpecArg, spec_arg_is_dynamic};
+
+import stage.spec.eval.{EvalEnv};
+
+import stage.spec.mask.{FnParamInfo, match_arg_param_slot, resolve_direct_fn};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+/// Auto-total threshold constants for the non-trivial self-recursive loop guard.
+local LOOP_GUARD_LIMITS = { #minArity -> 4, #highArity -> 6, #minBodySize -> 40, #gammaPredSkip -> 1 };
+
+/// Sentinel index for missing or out-of-range slots.
+local INVALID_SLOT() -> int = -1;
 
 /// Returns `true` when a self-recursive function meets the non-trivial loop threshold (`arity >= 6` or
 /// `arity >= 4 && body_size >= 40`) so specializing on self-varying parameters would split a single
@@ -14,7 +48,8 @@
 /// ## Returns
 /// `true` iff self-varying loop parameters should be widened on dynamic calls.
 is_nontrivial_self_loop(arity: int, body_size: int, has_self_call: bool) -> bool = has_self_call
-  && (arity >= 6 || arity >= 4 && body_size >= 40);
+  && (arity >= LOOP_GUARD_LIMITS[#highArity]
+    || arity >= LOOP_GUARD_LIMITS[#minArity] && body_size >= LOOP_GUARD_LIMITS[#minBodySize]);
 
 /// Widens self-varying parameter slots to `false` (dynamic) when [is_static] contains at least one dynamic
 /// argument and the callee satisfies [is_nontrivial_self_loop].
@@ -52,3 +87,366 @@ widen_self_varying_static_mask(
     }.out
   }
 }
+
+/// Returns `true` when [args] contains at least one `#dynamic` argument.
+local has_any_dynamic_spec_arg(args: [SpecArg]) -> bool {
+  loop i {
+    initial .found = false;
+    while i < args.len && !found;
+    arg = args[i] else #outOfBounds -> #dynamic;
+    if spec_arg_is_dynamic(arg) {
+      found' = true;
+    };
+  }.found
+}
+
+/// Builds a `[bool]` vector of length [n] filled with `false`.
+local make_false_vec(n: int) -> [bool] {
+  loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out' = out.push(false);
+  }.out
+}
+
+/// Applies per-parameter [varying] flags to [slots], widening varying entries to `#dynamic`.
+local apply_varying_widen(slots: [SpecArg], varying: [bool]) -> [SpecArg] {
+  loop i {
+    initial .out: [SpecArg] = [];
+    while i < slots.len;
+    cur = slots[i] else #outOfBounds -> #dynamic;
+    is_var = varying[i] else #outOfBounds -> false;
+    out' = out.push(if is_var then #dynamic else cur);
+  }.out
+}
+
+/// Checks whether call argument [arg] is a direct pass-through reference to formal parameter [expected_def].
+local arg_passes_through_param(env: EvalEnv, arg: CallArg, expected_def: int) -> bool {
+  if expected_def < 0 { false } else {
+    match arg.value {
+      #none -> match arg.label {
+        #none -> false,
+        lbl -> match env.resolved.def_names.get(expected_def) { #notFound -> false, dn -> dn.raw == lbl.raw },
+      },
+      val_eid -> match arena_expr(env.ast, val_eid) {
+        #name(_) -> match env.resolved.expr_defs.get(val_eid) {
+          #notFound -> false,
+          d -> d.raw == expected_def,
+        },
+        _ -> false,
+      },
+    }
+  }
+}
+
+/// Marks any parameter slot `i` as varying if the self-call argument for slot `i` is not a direct
+/// pass-through reference to parameter `i` itself (including omitted default arguments).
+///
+/// Mirrors `crates/zed-stage/src/spec/loop_guard.rs::mark_self_call_varying`.
+local mark_self_call_varying(env: EvalEnv, info: FnParamInfo, args: [CallArg], varying: [bool]) -> [bool] {
+  n = varying.len;
+  st = loop idx {
+    initial .seen = make_false_vec(n);
+    initial .v = varying;
+    while idx < args.len;
+    (seen', v') = match args[idx] {
+      #outOfBounds -> (seen, v),
+      arg -> {
+        slot = match_arg_param_slot(info, arg, idx);
+        if slot < 0 || slot >= n { (seen, v) } else {
+          seen1 = seen.set(slot, true) else #outOfBounds -> seen;
+          expected_def = info.param_defs[slot] else #outOfBounds -> INVALID_SLOT();
+          v1 = if arg_passes_through_param(env, arg, expected_def) { v } else {
+            v.set(slot, true) else #outOfBounds -> v
+          };
+          (seen1, v1)
+        }
+      },
+    };
+  };
+  loop slot {
+    initial .out = st.v;
+    while slot < n;
+    was_seen = st.seen[slot] else #outOfBounds -> false;
+    out' = if was_seen then out else out.set(slot, true) else #outOfBounds -> out;
+  }.out
+}
+
+/// Returns per-parameter self-variation flags for a non-trivial AST self-recursive function, or `#none` when
+/// the function is small, low-arity, or non-self-recursive.
+///
+/// Mirrors `crates/zed-stage/src/spec/loop_guard.rs::spec_self_varying_loop_params`.
+spec_self_varying_loop_params(env: EvalEnv, callee_def: DefId) -> #none | #some([bool]) {
+  def_fi = FnParamInfo(def: DefId(raw: 0), decl: 0, body: INVALID_SLOT(), param_defs: [], param_names: []);
+  match env.fn_by_def.get(callee_def.raw) {
+    #notFound -> #none,
+    fi -> {
+      info = env.fns[fi] else #outOfBounds -> def_fi;
+      arity = info.param_defs.len;
+      if arity < LOOP_GUARD_LIMITS[#minArity] { #none } else {
+        empty_stk: [ExprId] = [];
+        st = loop {
+          initial .stack: [ExprId] = [info.body];
+          initial .varying = make_false_vec(arity);
+          initial .has_self = false;
+          initial .expr_count = 0;
+          while stack.len > 0;
+          (stk1, eid) = stack.pop() else #empty -> (empty_stk, INVALID_SLOT());
+          expr_count' = expr_count + 1;
+          (has_self', varying') = match arena_expr(env.ast, eid) {
+            #call(c) -> match resolve_direct_fn(env.resolved, eid, c.callee) {
+              #none -> (has_self, varying),
+              target -> if target.raw == callee_def.raw {
+                (true, mark_self_call_varying(env, info, c.args, varying))
+              } else { (has_self, varying) },
+            },
+            _ -> (has_self, varying),
+          };
+          stack' = push_expr_children(env.ast, eid, stk1);
+        };
+        if is_nontrivial_self_loop(arity, st.expr_count, st.has_self) { #some(st.varying) } else { #none }
+      }
+    },
+  }
+}
+
+/// Widens self-varying loop parameters to `#dynamic` on dynamic AST specialization calls to prevent
+/// mutual-recursion clone explosion while preserving small-loop specialization.
+///
+/// Mirrors `crates/zed-stage/src/spec/loop_guard.rs::widen_self_varying_loop_args`.
+widen_self_varying_loop_args(
+  env: EvalEnv,
+  callee_def: DefId,
+  raw_args: [SpecArg],
+  proj: [SpecArg],
+) -> [SpecArg] {
+  if !has_any_dynamic_spec_arg(raw_args) { proj } else {
+    match spec_self_varying_loop_params(env, callee_def) {
+      #none -> proj,
+      #some(varying) -> apply_varying_widen(proj, varying),
+    }
+  }
+}
+
+/// Default empty `Region` sentinel for unreachable out-of-bounds guards.
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Default empty `Node` sentinel for unreachable out-of-bounds guards.
+local def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Default empty `FuncDef` sentinel for unreachable out-of-bounds guards.
+local def_func() -> FuncDef = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+
+/// Propagates root-parameter identity mappings into a nested ZIR region's parameters.
+///
+/// Mirrors `crates/zed-stage/src/mix/loop_guard.rs::propagate_region_params`.
+local propagate_region_params(
+  src: ZirModule,
+  region: RegionId,
+  fwd_args: [ValueId],
+  param_idx: Map(int, int),
+) -> Map(int, int) {
+  if region < 0 || region >= src.regions.len { param_idx } else {
+    breg = src.regions[region] else #outOfBounds -> def_region();
+    lim = if breg.params.len < fwd_args.len then breg.params.len else fwd_args.len;
+    loop i {
+      initial .pm = param_idx;
+      while i < lim;
+      bp = breg.params[i] else #outOfBounds -> INVALID_SLOT();
+      fv = fwd_args[i] else #outOfBounds -> INVALID_SLOT();
+      pm' = match pm.get(fv) { #notFound -> pm, pi -> pm.set(bp, pi) };
+    }.pm
+  }
+}
+
+/// Drops the leading predicate input from [ins] to yield forwarded branch inputs for `#gamma`.
+local drop_first_val(ins: [ValueId]) -> [ValueId] {
+  skip = LOOP_GUARD_LIMITS[#gammaPredSkip];
+  loop i {
+    initial .out: [ValueId] = [];
+    while i + skip < ins.len;
+    v = ins[i + skip] else #outOfBounds -> INVALID_SLOT();
+    out' = out.push(v);
+  }.out
+}
+
+/// Propagates parameter mappings and pushes all branch regions [branches] onto [work].
+local enqueue_branch_regions(
+  src: ZirModule,
+  branches: [RegionId],
+  fwd_args: [ValueId],
+  param_idx: Map(int, int),
+  work: [RegionId],
+) -> (Map(int, int), [RegionId]) {
+  st = loop i {
+    initial .pm = param_idx;
+    initial .w = work;
+    while i < branches.len;
+    br = branches[i] else #outOfBounds -> INVALID_SLOT();
+    pm' = propagate_region_params(src, br, fwd_args, pm);
+    w' = w.push(br);
+  };
+  (st.pm, st.w)
+}
+
+/// Marks per-parameter variation flags for a direct self-call ZIR node.
+local mark_zir_self_call(ins: [ValueId], param_idx: Map(int, int), varying: [bool]) -> [bool] {
+  loop i {
+    initial .v = varying;
+    while i < v.len;
+    same = if i < ins.len {
+      val = ins[i] else #outOfBounds -> INVALID_SLOT();
+      match param_idx.get(val) { #notFound -> false, pi -> pi == i }
+    } else { false };
+    v' = if same then v else v.set(i, true) else #outOfBounds -> v;
+  }.v
+}
+
+/// Walks one ZIR region's nodes to update self-call variation flags, parameter map, and worklist.
+local walk_zir_region_nodes(
+  src: ZirModule,
+  callee: FuncId,
+  nodes: [int],
+  param_idx: Map(int, int),
+  varying: [bool],
+  has_self: bool,
+  work: [RegionId],
+) -> (Map(int, int), [bool], bool, [RegionId]) {
+  empty_vals: [ValueId] = [];
+  empty_regs: [RegionId] = [];
+  empty_arms: [ElseArm] = [];
+  st = loop i {
+    initial .pm = param_idx;
+    initial .v = varying;
+    initial .hs = has_self;
+    initial .w = work;
+    while i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> INVALID_SLOT();
+    (pm', v', hs', w') = if nid < 0 || nid >= src.nodes.len { (pm, v, hs, w) } else {
+      nd = src.nodes[nid] else #outOfBounds -> def_node();
+      ins = match zir_node_inputs(src, nid) { #none -> empty_vals, #some(xs) -> xs };
+      match nd.kind {
+        #apply(target) -> match target {
+          #direct(tid) -> if tid == callee { (pm, mark_zir_self_call(ins, pm, v), true, w) } else {
+            (pm, v, hs, w)
+          },
+          #indirect -> (pm, v, hs, w),
+        },
+        #gamma(branches) -> {
+          brs = match zir_region_pool_slice(src, branches) { #none -> empty_regs, #some(xs) -> xs };
+          (pm1, w1) = enqueue_branch_regions(src, brs, drop_first_val(ins), pm, w);
+          (pm1, v, hs, w1)
+        },
+        #parBool(_, _, branches) -> {
+          brs = match zir_region_pool_slice(src, branches) { #none -> empty_regs, #some(xs) -> xs };
+          (pm1, w1) = enqueue_branch_regions(src, brs, ins, pm, w);
+          (pm1, v, hs, w1)
+        },
+        #parFork(_, _, _, branches) -> {
+          brs = match zir_region_pool_slice(src, branches) { #none -> empty_regs, #some(xs) -> xs };
+          (pm1, w1) = enqueue_branch_regions(src, brs, ins, pm, w);
+          (pm1, v, hs, w1)
+        },
+        #elseHandle(body, arms, default_arm) -> {
+          arm_list: [ElseArm] = match zir_else_arms(src, arms) { #none -> empty_arms, #some(xs) -> xs };
+          brs0 = loop j {
+            initial .acc: [RegionId] = [body];
+            while j < arm_list.len;
+            acc' = match arm_list[j] { #outOfBounds -> acc, a -> acc.push(a.handler) };
+          }.acc;
+          brs1 = match default_arm { #none -> brs0, #some(d) -> brs0.push(d) };
+          (pm1, w1) = enqueue_branch_regions(src, brs1, ins, pm, w);
+          (pm1, v, hs, w1)
+        },
+        #theta(body) -> (pm, v, hs, w.push(body)),
+        _ -> (pm, v, hs, w),
+      }
+    };
+  };
+  (st.pm, st.v, st.hs, st.w)
+}
+
+/// Returns per-parameter self-variation flags for a non-trivial ZIR self-recursive function (`>= 4` params
+/// and `>= 40` nodes, or `>= 6` params), or `#none` otherwise.
+///
+/// Mirrors `crates/zed-stage/src/mix/loop_guard.rs::self_varying_loop_params`.
+self_varying_loop_params(src: ZirModule, callee: FuncId) -> #none | #some([bool]) {
+  if callee < 0 || callee >= src.funcs.len { #none } else {
+    fdef = src.funcs[callee] else #outOfBounds -> def_func();
+    if fdef.body < 0 || fdef.body >= src.regions.len { #none } else {
+      root_reg = src.regions[fdef.body] else #outOfBounds -> def_region();
+      arity = root_reg.params.len;
+      if arity < LOOP_GUARD_LIMITS[#minArity] { #none } else {
+        init_pm = loop i {
+          initial .pm: Map(int, int) = Map();
+          while i < arity;
+          pv = root_reg.params[i] else #outOfBounds -> INVALID_SLOT();
+          pm' = pm.set(pv, i);
+        }.pm;
+        empty_work: [RegionId] = [];
+        st = loop {
+          initial .work: [RegionId] = [fdef.body];
+          initial .pm = init_pm;
+          initial .varying = make_false_vec(arity);
+          initial .has_self = false;
+          initial .node_count = 0;
+          while work.len > 0;
+          (w0, rid) = work.pop() else #empty -> (empty_work, INVALID_SLOT());
+          (pm', varying', has_self', work', node_count') = if rid < 0 || rid >= src.regions.len {
+            (pm, varying, has_self, w0, node_count)
+          } else {
+            reg = src.regions[rid] else #outOfBounds -> def_region();
+            (pm1, v1, hs1, w1) = walk_zir_region_nodes(src, callee, reg.nodes, pm, varying, has_self, w0);
+            (pm1, v1, hs1, w1, node_count + reg.nodes.len)
+          };
+        };
+        if is_nontrivial_self_loop(arity, st.node_count, st.has_self) { #some(st.varying) } else { #none }
+      }
+    }
+  }
+}
+
+/// Widens self-varying loop parameters to `#dynamic` on dynamic calls in ZIR `mix`.
+///
+/// Mirrors `crates/zed-stage/src/mix/loop_guard.rs::widen_mix_self_varying_loop_args`.
+widen_mix_self_varying_loop_args(src: ZirModule, callee: FuncId, raw_args: [SpecArg]) -> [SpecArg] {
+  if !has_any_dynamic_spec_arg(raw_args) { raw_args } else {
+    match self_varying_loop_params(src, callee) {
+      #none -> raw_args,
+      #some(varying) -> apply_varying_widen(raw_args, varying),
+    }
+  }
+}
+
+/// Pure unit tests for threshold and static-mask widening helpers.
+local loop_guard_mask_test() -> bool {
+  small = !is_nontrivial_self_loop(3, 100, true);
+  mid_small = !is_nontrivial_self_loop(4, 39, true);
+  mid_ok = is_nontrivial_self_loop(4, 40, true);
+  high_ok = is_nontrivial_self_loop(6, 1, true);
+  no_self = !is_nontrivial_self_loop(6, 100, false);
+  widened = widen_self_varying_static_mask(
+    [true, true, false, true, true, true],
+    [false, true, true, false, false, true],
+    10,
+    true,
+  );
+  kept_all_static = widen_self_varying_static_mask(
+    [true, true, true, true, true, true],
+    [false, true, true, false, false, true],
+    10,
+    true,
+  );
+  ok_w = (widened[0] else #outOfBounds -> false)
+    && !(widened[1] else #outOfBounds -> true)
+    && !(widened[2] else #outOfBounds -> true)
+    && (widened[3] else #outOfBounds -> false)
+    && !(widened[5] else #outOfBounds -> true);
+  ok_all = kept_all_static[1] else #outOfBounds -> false;
+  small && mid_small && mid_ok && high_ok && no_self && ok_w && ok_all
+} test { loop_guard_mask_test() -> true }

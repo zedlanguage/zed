@@ -1,19 +1,58 @@
 //! Mirrors: crates/zed-rt/src/codec_bin/frame.rs
 
+import rt.bytes.{heap_bytes_slice_from_ptr};
+
 import rt.codec_bin_core.{
   BinCodecError,
   BinCursor,
   Endian,
   LengthWidth,
   bin_cursor_base_pos,
+  bin_cursor_new,
+  bin_cursor_with_base_offset,
   bin_err_bad_encoding,
+  bin_err_budget_exceeded,
   bin_err_frame_too_large,
   bin_err_invalid_config,
   bin_err_truncated,
   length_width_byte_len,
 };
 
+import rt.heap.{heap_alloc_raw, heap_inc_rc, heap_new, heap_with_memory_limit};
+
+import rt.heap_coll.{BytesSliceBody, heap_expect_slot_tag, slot_read_bytes_slice};
+
+import rt.heap_raw.{RtHeap, heap_ptr_of, heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{RtError, obj_tag_bytes_slice};
+
+import rt.owned.{heap_alloc_bytes_owned};
+
+import rt.owned_core.{OwnedWord, heap_check_owned, heap_wrap_allocated};
+
 import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
+
+import rt.word.{Word, word_unit};
+
+import rt.word_atoms.{mask_u64, u64_max};
+
+/// Fixed allocation size in bytes for a `BytesSlice` descriptor header (`32`).
+local BYTES_SLICE_DESC_BYTES = 32;
+
+/// Bits per byte (`8`).
+local BITS_PER_BYTE = 8;
+
+/// Single-byte mask (`255`).
+local BYTE_MASK = 255;
+
+/// Maximum unsigned 8-bit length (`255`).
+local U8_MAX = 255;
+
+/// Maximum unsigned 16-bit length (`65535`).
+local U16_MAX = 65535;
+
+/// Maximum unsigned 32-bit length (`4294967295`).
+local U32_MAX = 4294967295;
 
 /// Zero-copy borrowed frame slice carrying exact base offset in `B`.
 ///
@@ -22,168 +61,287 @@ import rt.rt_core_io_ports_rvc_owned.{saturating_add_u64};
 /// - [bytes]: Frame payload bytes.
 struct FrameSlice { base_offset: int, bytes: [int] }
 
-/// Maximum payload length representable by [width].
-local length_width_max_len(width: LengthWidth) -> int = match width {
-  #w1 -> 255,
-  #w2 -> 65535,
-  #w4 -> 4294967295,
-  #w8 -> 9223372036854775807,
-};
+/// Zero-copy reference-counted [OwnedWord] (`ObjTag::BytesSlice`) frame view sharing the input buffer.
+///
+/// ## Fields
+/// - [base_offset]: Exact payload start byte offset in base byte stream `B`.
+/// - [bytes]: Owned `BytesSlice` handle.
+struct HeapFrameSlice { base_offset: int, bytes: OwnedWord }
 
-/// Appends all bytes of [src] onto [out].
-local append_bytes(out: [int], src: [int]) -> [int] = loop i {
+/// Returns the maximum payload length representable by [width].
+length_width_max_len(width: LengthWidth) -> int {
+  match width { #w1 -> U8_MAX, #w2 -> U16_MAX, #w4 -> U32_MAX, #w8 -> u64_max() }
+} test { #w1 -> 255, #w2 -> 65535, #w4 -> 4294967295 }
+
+/// Appends every byte of [src] onto [out].
+local extend_bytes(out: [int], src: [int]) -> [int] = loop i {
   initial .acc = out;
   while i < src.len;
   acc' = acc.push(src[i] else #outOfBounds -> 0);
 }.acc;
 
-/// Appends a [width]-byte length header encoding [len] in [endian] byte order onto [out].
-local push_length_header(out: [int], len: int, width: LengthWidth, endian: Endian) -> [int] {
+/// Reads exactly [n] bytes from [cursor] or fails with [#binTruncated].
+local cursor_read_exact(cursor: BinCursor, n: int, layer: Utf8String) -> (BinCursor, [int]) | BinCodecError {
+  have = if cursor.buf.len >= cursor.pos then cursor.buf.len - cursor.pos else 0;
+  if have < n { bin_err_truncated(bin_cursor_base_pos(cursor), layer, n, have) } else {
+    end = cursor.pos + n;
+    slice = cursor.buf.slice(cursor.pos, end);
+    (cursor with { pos = end }, slice)
+  }
+}
+
+/// Validates declared frame length [len] against [max_frame_len] and `u64::MAX`.
+checked_frame_len(len: int, max_frame_len: int, header_at: int) -> int | BinCodecError = if len
+  > max_frame_len
+  || len < 0
+  || len > u64_max() { bin_err_frame_too_large(header_at, "lengthPrefixed", len, max_frame_len) } else {
+  len
+};
+
+/// Appends an unsigned length prefix header of [width] bytes in [endian] byte order onto [out].
+write_length_header(len: int, width: LengthWidth, endian: Endian, out: [int]) -> [int] {
   n = length_width_byte_len(width);
+  v = mask_u64(len);
   loop i {
     initial .acc = out;
     while i < n;
-    shift_bytes = match endian { #little -> i, #big -> n - 1 - i };
-    sh = shift_bytes * 8;
-    acc' = acc.push(if sh >= 0 then bitAnd(shr(len, sh), 255) else 0);
+    raw_sh = match endian { #big -> (n - 1 - i) * BITS_PER_BYTE, #little -> i * BITS_PER_BYTE };
+    sh = if raw_sh >= 0 then raw_sh else 0;
+    acc' = acc.push(bitAnd(shr(v, sh), BYTE_MASK));
   }.acc
 }
 
-/// Decodes a [width]-byte unsigned length header at `buf[pos .. pos + n]` in [endian] byte order.
-local read_length_header(buf: [int], pos: int, width: LengthWidth, endian: Endian) -> int {
+/// Reads an unsigned length prefix header of [width] bytes in [endian] byte order from [bytes].
+read_length_header(bytes: [int], width: LengthWidth, endian: Endian) -> int {
   n = length_width_byte_len(width);
   loop i {
     initial .acc = 0;
     while i < n;
-    b = bitAnd(buf[pos + i] else #outOfBounds -> 0, 255);
-    acc' = match endian { #big -> bitOr(shl(acc, 8), b), #little -> bitOr(acc, shl(b, i * 8)) };
+    b = bitAnd(bytes[i] else #outOfBounds -> 0, BYTE_MASK);
+    raw_sh = match endian { #big -> (n - 1 - i) * BITS_PER_BYTE, #little -> i * BITS_PER_BYTE };
+    sh = if raw_sh >= 0 then raw_sh else 0;
+    acc' = bitOr(acc, shl(b, sh));
   }.acc
 }
 
-/// Encodes a fixed-size frame verifying `payload.len == frame_len`.
-///
-/// ## Params
-/// - [payload]: Frame payload bytes.
-/// - [frame_len]: Exact required payload length (`>= 0`).
-/// - [out]: Destination byte buffer.
-///
-/// ## Returns
-/// Extended byte buffer, or [BinCodecError].
-encode_fixed_size(payload: [int], frame_len: int, out: [int]) -> [int] | BinCodecError = if frame_len < 0 {
-  bin_err_invalid_config("fixed_size", "frame_len must be non-negative")
-} else if payload.len != frame_len {
-  bin_err_bad_encoding(0, "fixed_size", "payload length does not match fixed frame_len")
-} else { append_bytes(out, payload) };
+/// Allocates a zero-copy child `ObjTag::BytesSlice` over `[start, end)` of validated [raw] slice word.
+local heap_bytes_subslice(heap: RtHeap, raw: Word, start: int, end: int) -> (RtHeap, Word)
+  | RtError = match heap_ptr_of(raw) {
+  #rtErr(e) -> #rtErr(e),
+  addr -> match heap_expect_slot_tag(heap, addr, obj_tag_bytes_slice()) {
+    #rtErr(e) -> #rtErr(e),
+    slot -> {
+      body = slot_read_bytes_slice(slot);
+      sub_len = end - start;
+      hdr = rc_header_new(obj_tag_bytes_slice(), 0, 0, 0, 0, 0);
+      if sub_len <= 0 {
+        match heap_alloc_raw(heap, hdr, [word_unit()], [], [0, 0]) {
+          #rtErr(e) -> #rtErr(e),
+          (h1, saddr) -> (h1, heap_word_from_ptr(saddr)),
+        }
+      } else {
+        match heap_inc_rc(heap, body.buf) {
+          #rtErr(e) -> #rtErr(e),
+          h1 -> match heap_alloc_raw(h1, hdr, [body.buf], [], [body.offset + start, sub_len]) {
+            #rtErr(e) -> #rtErr(e),
+            (h2, saddr) -> (h2, heap_word_from_ptr(saddr)),
+          },
+        }
+      }
+    },
+  },
+};
 
-/// Decodes one fixed-size frame of exact length [frame_len] from [cursor].
-///
-/// ## Params
-/// - [cursor]: Active cursor.
-/// - [frame_len]: Exact required payload length (`>= 0`).
-///
-/// ## Returns
-/// Pair `(advanced_cursor, FrameSlice)`, or [BinCodecError].
-decode_fixed_size_slice(cursor: BinCursor, frame_len: int) -> (BinCursor, FrameSlice)
-  | BinCodecError = if frame_len < 0 {
-  bin_err_invalid_config("fixed_size", "frame_len must be non-negative")
-} else {
-  start_off = bin_cursor_base_pos(cursor);
-  have = cursor.buf.len - cursor.pos;
-  if have < frame_len { bin_err_truncated(start_off, "fixed_size", frame_len, have) } else {
-    slice = cursor.buf.slice(cursor.pos, cursor.pos + frame_len);
-    (cursor with { pos = cursor.pos + frame_len }, FrameSlice(base_offset: start_off, bytes: slice))
+/// Encodes one fixed-size [payload] of exact length [size] onto [out].
+encode_fixed_size(payload: [int], size: int, out: [int]) -> [int] | BinCodecError = if size <= 0 {
+  bin_err_invalid_config("fixedSize", "frame size must be >= 1")
+} else if payload.len != size {
+  bin_err_invalid_config("fixedSize", "payload length does not match fixed frame size")
+} else { extend_bytes(out, payload) };
+
+/// Decodes one `fixedSize(size)` frame as a zero-copy borrowed [FrameSlice].
+decode_fixed_size_slice(cursor: BinCursor, size: int) -> (BinCursor, FrameSlice) | BinCodecError = if size
+  <= 0 { bin_err_invalid_config("fixedSize", "frame size must be >= 1") } else {
+  base_offset = bin_cursor_base_pos(cursor);
+  match cursor_read_exact(cursor, size, "fixedSize") {
+    (next_cur, bytes) -> (next_cur, FrameSlice(base_offset:, bytes:)),
+    err -> err,
   }
 };
 
-/// Encodes one length-prefixed frame verifying `payload.len <= max_frame_len` and width range.
-///
-/// ## Params
-/// - [payload]: Frame payload bytes.
-/// - [width]: Header byte width (`#w1`, `#w2`, `#w4`, `#w8`).
-/// - [endian]: Header endianness (`#big` or `#little`).
-/// - [max_frame_len]: Maximum permitted payload length.
-/// - [out]: Destination byte buffer.
-///
-/// ## Returns
-/// Extended byte buffer, or [BinCodecError].
+/// Decodes one `fixedSize(size)` frame from an [RtHeap] `BytesSlice` into a zero-copy [HeapFrameSlice].
+decode_fixed_size_heap(heap: RtHeap, input: OwnedWord, cursor: int, base_offset: int, size: int) -> (
+  RtHeap,
+  int,
+  HeapFrameSlice,
+)
+  | BinCodecError = if size <= 0 { bin_err_invalid_config("fixedSize", "frame size must be >= 1") } else {
+  match heap_check_owned(heap, input) {
+    #rtErr(_) -> bin_err_invalid_config("fixedSize", "input Bytes handle does not belong to RtHeap"),
+    raw -> match heap_ptr_of(raw) {
+      #rtErr(_) -> bin_err_invalid_config("fixedSize", "input handle is not a BytesSlice"),
+      addr -> match heap_expect_slot_tag(heap, addr, obj_tag_bytes_slice()) {
+        #rtErr(_) -> bin_err_invalid_config("fixedSize", "input handle is not a BytesSlice"),
+        slot -> {
+          total_len = slot_read_bytes_slice(slot).len;
+          have = if total_len >= cursor then total_len - cursor else 0;
+          if have < size {
+            bin_err_truncated(saturating_add_u64(base_offset, cursor), "fixedSize", size, have)
+          } else {
+            end = cursor + size;
+            match heap_bytes_subslice(heap, raw, cursor, end) {
+              #rtErr(_) -> bin_err_budget_exceeded(
+                saturating_add_u64(base_offset, cursor),
+                "fixedSize",
+                BYTES_SLICE_DESC_BYTES,
+              ),
+              (h1, sliced) -> (
+                h1,
+                end,
+                HeapFrameSlice(
+                  base_offset: saturating_add_u64(base_offset, cursor),
+                  bytes: heap_wrap_allocated(h1, sliced),
+                ),
+              ),
+            }
+          }
+        },
+      },
+    },
+  }
+};
+
+/// Encodes a `lengthPrefixed(width, endian)` frame rejecting payloads exceeding [max_frame_len].
 encode_length_prefixed(
   payload: [int],
   width: LengthWidth,
   endian: Endian,
   max_frame_len: int,
   out: [int],
-) -> [int] | BinCodecError = if max_frame_len < 0 {
-  bin_err_invalid_config("length_prefixed", "max_frame_len must be non-negative")
-} else if payload.len > max_frame_len {
-  bin_err_frame_too_large(0, "length_prefixed", payload.len, max_frame_len)
-} else if payload.len > length_width_max_len(width) {
-  bin_err_frame_too_large(0, "length_prefixed", payload.len, length_width_max_len(width))
-} else { append_bytes(push_length_header(out, payload.len, width, endian), payload) };
+) -> [int] | BinCodecError {
+  if max_frame_len < 0 {
+    bin_err_invalid_config("lengthPrefixed", "max_frame_len must be non-negative")
+  } else {
+    len = payload.len;
+    cap = min(max_frame_len, length_width_max_len(width));
+    if len > cap { bin_err_frame_too_large(0, "lengthPrefixed", len, cap) } else {
+      with_hdr = write_length_header(len, width, endian, out);
+      extend_bytes(with_hdr, payload)
+    }
+  }
+}
 
-/// Decodes one length-prefixed frame from [cursor].
-///
-/// ## Params
-/// - [cursor]: Active cursor.
-/// - [width]: Header byte width (`#w1`, `#w2`, `#w4`, `#w8`).
-/// - [endian]: Header endianness (`#big` or `#little`).
-/// - [max_frame_len]: Maximum permitted payload length.
-///
-/// ## Returns
-/// Pair `(advanced_cursor, FrameSlice)`, or [BinCodecError].
+/// Decodes one `lengthPrefixed` frame as a zero-copy borrowed [FrameSlice].
 decode_length_prefixed_slice(cursor: BinCursor, width: LengthWidth, endian: Endian, max_frame_len: int) -> (
   BinCursor,
   FrameSlice,
 )
   | BinCodecError {
-  if max_frame_len < 0 {
-    bin_err_invalid_config("length_prefixed", "max_frame_len must be non-negative")
-  } else {
-    hdr_len = length_width_byte_len(width);
-    hdr_off = bin_cursor_base_pos(cursor);
-    have = cursor.buf.len - cursor.pos;
-    if have < hdr_len { bin_err_truncated(hdr_off, "length_prefixed", hdr_len, have) } else {
-      flen = read_length_header(cursor.buf, cursor.pos, width, endian);
-      if flen > max_frame_len {
-        bin_err_frame_too_large(hdr_off, "length_prefixed", flen, max_frame_len)
-      } else {
-        body_start = cursor.pos + hdr_len;
-        body_off = saturating_add_u64(hdr_off, hdr_len);
-        body_have = cursor.buf.len - body_start;
-        if body_have < flen { bin_err_truncated(body_off, "length_prefixed", flen, body_have) } else {
-          slice = cursor.buf.slice(body_start, body_start + flen);
-          (cursor with { pos = body_start + flen }, FrameSlice(base_offset: body_off, bytes: slice))
-        }
+  header_at = bin_cursor_base_pos(cursor);
+  match cursor_read_exact(cursor, length_width_byte_len(width), "lengthPrefixed") {
+    (c1, hdr) -> {
+      len = read_length_header(hdr, width, endian);
+      match checked_frame_len(len, max_frame_len, header_at) {
+        (len_ok is int) -> {
+          payload_base = bin_cursor_base_pos(c1);
+          match cursor_read_exact(c1, len_ok, "lengthPrefixed") {
+            (c2, bytes) -> (c2, FrameSlice(base_offset: payload_base, bytes:)),
+            err -> err,
+          }
+        },
+        err -> err,
       }
+    },
+    err -> err,
+  }
+}
+
+/// Parses `(payload_start, payload_end)` bounds for a `lengthPrefixed` frame inside [full].
+local parse_length_prefixed_bounds(
+  full: [int],
+  header_start: int,
+  base_offset: int,
+  width: LengthWidth,
+  endian: Endian,
+  max_frame_len: int,
+) -> (int, int) | BinCodecError {
+  header_at = saturating_add_u64(base_offset, header_start);
+  hdr_bytes = length_width_byte_len(width);
+  have_hdr = if full.len >= header_start then full.len - header_start else 0;
+  if have_hdr < hdr_bytes { bin_err_truncated(header_at, "lengthPrefixed", hdr_bytes, have_hdr) } else {
+    hdr = full.slice(header_start, header_start + hdr_bytes);
+    len = read_length_header(hdr, width, endian);
+    match checked_frame_len(len, max_frame_len, header_at) {
+      (len_ok is int) -> {
+        p_start = header_start + hdr_bytes;
+        have_pay = if full.len >= p_start then full.len - p_start else 0;
+        if have_pay < len_ok {
+          bin_err_truncated(saturating_add_u64(base_offset, p_start), "lengthPrefixed", len_ok, have_pay)
+        } else { (p_start, p_start + len_ok) }
+      },
+      err -> err,
     }
   }
 }
 
-/// Encodes one delimiter-terminated frame verifying payload length and absence of embedded [delimiter].
-///
-/// ## Params
-/// - [payload]: Frame payload bytes.
-/// - [delimiter]: Terminator byte (`0..=255`).
-/// - [max_frame_len]: Maximum permitted payload length.
-/// - [out]: Destination byte buffer.
-///
-/// ## Returns
-/// Extended byte buffer, or [BinCodecError].
-encode_delimited(payload: [int], delimiter: int, max_frame_len: int, out: [int]) -> [int] | BinCodecError {
-  if max_frame_len < 0 {
-    bin_err_invalid_config("delimited", "max_frame_len must be non-negative")
-  } else if payload.len > max_frame_len {
-    bin_err_frame_too_large(0, "delimited", payload.len, max_frame_len)
-  } else {
-    bad_idx = loop i {
-      initial .found = -1;
-      while i < payload.len && found < 0;
-      found' = if (payload[i] else #outOfBounds -> -1) == delimiter then i else -1;
-    }.found;
-    if bad_idx >= 0 { bin_err_bad_encoding(bad_idx, "delimited", "payload contains delimiter byte") } else {
-      append_bytes(out, payload).push(bitAnd(delimiter, 255))
-    }
+/// Decodes one `lengthPrefixed` frame from an [RtHeap] `BytesSlice` into a zero-copy [HeapFrameSlice].
+decode_length_prefixed_heap(
+  heap: RtHeap,
+  input: OwnedWord,
+  cursor: int,
+  base_offset: int,
+  width: LengthWidth,
+  endian: Endian,
+  max_frame_len: int,
+) -> (RtHeap, int, HeapFrameSlice) | BinCodecError = match heap_check_owned(heap, input) {
+  #rtErr(_) -> bin_err_invalid_config("lengthPrefixed", "input Bytes handle does not belong to RtHeap"),
+  raw -> match heap_ptr_of(raw) {
+    #rtErr(_) -> bin_err_invalid_config("lengthPrefixed", "input handle is not a BytesSlice"),
+    addr -> match heap_expect_slot_tag(heap, addr, obj_tag_bytes_slice()) {
+      #rtErr(_) -> bin_err_invalid_config("lengthPrefixed", "input handle is not a BytesSlice"),
+      _slot -> {
+        full = heap_bytes_slice_from_ptr(heap, addr);
+        match parse_length_prefixed_bounds(full, cursor, base_offset, width, endian, max_frame_len) {
+          (p_start, p_end) -> match heap_bytes_subslice(heap, raw, p_start, p_end) {
+            #rtErr(_) -> bin_err_budget_exceeded(
+              saturating_add_u64(base_offset, p_start),
+              "lengthPrefixed",
+              BYTES_SLICE_DESC_BYTES,
+            ),
+            (h1, sliced) -> (
+              h1,
+              p_end,
+              HeapFrameSlice(
+                base_offset: saturating_add_u64(base_offset, p_start),
+                bytes: heap_wrap_allocated(h1, sliced),
+              ),
+            ),
+          },
+          err -> err,
+        }
+      },
+    },
+  },
+};
+
+/// Encodes a `delimited(delimiter)` frame, rejecting payloads containing [delimiter] or exceeding max.
+encode_delimited(payload: [int], delimiter: int, max_frame_len: int, out: [int]) -> [int]
+  | BinCodecError = if max_frame_len < 0 {
+  bin_err_invalid_config("delimited", "max_frame_len must be non-negative")
+} else if payload.len > max_frame_len {
+  bin_err_frame_too_large(0, "delimited", payload.len, max_frame_len)
+} else {
+  hit = loop i {
+    initial .pos = -1;
+    while i < payload.len && pos < 0;
+    if (payload[i] else #outOfBounds -> -1) == delimiter {
+      pos' = i;
+    };
+  }.pos;
+  if hit >= 0 { bin_err_bad_encoding(hit, "delimited", "payload contains frame delimiter byte") } else {
+    extend_bytes(out, payload).push(bitAnd(delimiter, BYTE_MASK))
   }
-}
+};
 
 /// Decodes one delimited frame terminated by [delimiter] from [cursor].
 ///
@@ -221,3 +379,69 @@ decode_delimited_slice(cursor: BinCursor, delimiter: int, max_frame_len: int) ->
     }
   }
 }
+
+/// Self-test covering fixedSize, lengthPrefixed, and delimited codecs (slice + zero-copy heap).
+local bin_frame_self_test() -> bool {
+  ok_fixed = match encode_fixed_size([1, 2, 3], 3, []) {
+    (buf is [int]) -> match decode_fixed_size_slice(bin_cursor_with_base_offset(buf, 10), 3) {
+      (c1, fs) -> fs.base_offset == 10 && fs.bytes == [1, 2, 3] && c1.pos == 3,
+      _ -> false,
+    },
+    _ -> false,
+  };
+  ok_fixed_err = match encode_fixed_size([1], 0, []) { #binInvalidConfig(_) -> true, _ -> false }
+    && match decode_fixed_size_slice(bin_cursor_new([1, 2]), 3) {
+      #binTruncated(e) -> e.need == 3 && e.have == 2,
+      _ -> false,
+    };
+  ok_lp = match encode_length_prefixed([9, 8, 7], #w2, #big, 16, []) {
+    (buf is [int]) -> buf == [0, 3, 9, 8, 7]
+      && match decode_length_prefixed_slice(bin_cursor_with_base_offset(buf, 100), #w2, #big, 16) {
+        (c1, fs) -> fs.base_offset == 102 && fs.bytes == [9, 8, 7] && c1.pos == 5,
+        _ -> false,
+      },
+    _ -> false,
+  };
+  ok_lp_le = match encode_length_prefixed([4, 5], #w4, #little, 16, []) {
+    (buf is [int]) -> buf == [2, 0, 0, 0, 4, 5]
+      && match decode_length_prefixed_slice(bin_cursor_new(buf), #w4, #little, 16) {
+        (_c, fs) -> fs.bytes == [4, 5],
+        _ -> false,
+      },
+    _ -> false,
+  };
+  ok_delim = match encode_delimited([65, 66], 10, 8, []) {
+    (buf is [int]) -> buf == [65, 66, 10]
+      && match decode_delimited_slice(bin_cursor_new(buf), 10, 8) {
+        (c1, fs) -> fs.bytes == [65, 66] && c1.pos == 3,
+        _ -> false,
+      },
+    _ -> false,
+  };
+  ok_delim_err = match encode_delimited([65, 10, 66], 10, 8, []) {
+    #binBadEncoding(e) -> e.at == 1,
+    _ -> false,
+  };
+  ok_heap = match heap_alloc_bytes_owned(heap_new(), [0, 2, 11, 22, 33, 44]) {
+    #rtErr(_) -> false,
+    (h1, ow) -> match decode_length_prefixed_heap(h1, ow, 0, 50, #w2, #big, 10) {
+      (h2, cur2, hfs1) -> cur2 == 4
+        && hfs1.base_offset == 52
+        && match decode_fixed_size_heap(h2, ow, cur2, 50, 2) {
+          (h3, cur3, hfs2) -> cur3 == 6
+            && hfs2.base_offset == 54
+            && match heap_ptr_of(hfs2.bytes.word) {
+              #rtErr(_) -> false,
+              a2 -> heap_bytes_slice_from_ptr(h3, a2) == [33, 44],
+            },
+          _ -> false,
+        },
+      _ -> false,
+    },
+  };
+  ok_oom = match heap_alloc_bytes_owned(heap_with_memory_limit(128), [1, 2, 3, 4]) {
+    #rtErr(_) -> false,
+    (h1, ow) -> match decode_fixed_size_heap(h1, ow, 0, 0, 2) { #binBudgetExceeded(_) -> true, _ -> false },
+  };
+  ok_fixed && ok_fixed_err && ok_lp && ok_lp_le && ok_delim && ok_delim_err && ok_heap && ok_oom
+} test { bin_frame_self_test() -> true }

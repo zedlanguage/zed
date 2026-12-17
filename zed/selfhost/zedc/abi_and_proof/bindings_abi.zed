@@ -1,0 +1,412 @@
+//! Self-contained C11 ABI type arena, export manifest, and base header emitter for `zedc abi bindings`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/bindings.rs
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced};
+
+import zedc.core.text.{str_join};
+
+/// Scalar byte sizes for SysV AMD64 C primitives.
+local SIZE_1 = 1;
+
+/// Two-byte scalar size (`i16` / `u16`).
+local SIZE_2 = 2;
+
+/// Four-byte scalar size (`i32` / `u32` / `f32`).
+local SIZE_4 = 4;
+
+/// Eight-byte scalar/pointer size (`i64` / `u64` / `f64` / pointer).
+local SIZE_8 = 8;
+
+/// Sixteen-byte scalar size (`i128` / `u128` / `long double`).
+local SIZE_16 = 16;
+
+/// C11 primitive scalar kind.
+type CPrim = #void
+  | #bool
+  | #i8
+  | #u8
+  | #i16
+  | #u16
+  | #i32
+  | #u32
+  | #i64
+  | #i128
+  | #u64
+  | #u128
+  | #cLong
+  | #cULong
+  | #sizeT
+  | #sSizeT
+  | #ptrDiffT
+  | #f32
+  | #f64
+  | #longDouble;
+
+/// Index into a [CTypeArena].
+type CTypeId = int;
+
+/// One named field inside a C struct declaration.
+struct CField { name: Utf8String, ty: CTypeId }
+
+/// Optional packing attribute on a C struct.
+struct LayoutAttr { pack: #none | #some(int) }
+
+/// C struct declaration descriptor.
+struct CStructDecl { name: Utf8String, fields: [CField], attr: LayoutAttr }
+
+/// One named variant inside a C enum declaration.
+struct CEnumVariant { name: Utf8String, value: int }
+
+/// C enum declaration descriptor.
+struct CEnumDecl { name: Utf8String, repr: CPrim, variants: [CEnumVariant] }
+
+/// C pointer type descriptor.
+struct CPtrInfo { pointee: CTypeId, is_const: bool, is_nullable: bool }
+
+/// C fixed-length array type descriptor.
+struct CArrayInfo { elem: CTypeId, len: int }
+
+/// Tagged C-ABI type descriptor stored in [CTypeArena].
+type CTypeDesc = #prim(CPrim)
+  | #pointer(CPtrInfo)
+  | #array(CArrayInfo)
+  | #cStruct(CStructDecl)
+  | #cEnum(CEnumDecl)
+  | #opaque(Utf8String);
+
+/// Flat arena of C-ABI type descriptors.
+struct CTypeArena { entries: [CTypeDesc] }
+
+/// Parameter marshaling contract for an exported C function.
+type ExportParamContract = #byValueScalarOrStruct | #lentUtf8String;
+
+/// Return value marshaling mode for an exported C function.
+type ExportRetMode = #directValue | #contiguousDagArena | #dlPackReadOnlyTensor(Utf8String);
+
+/// Single parameter specification for an exported function.
+struct ExportParam { name: Utf8String, c_ty: CTypeId, contract: ExportParamContract, has_default: bool }
+
+/// Exported function specification prior to planning.
+struct ExportFnSpec {
+  zed_name: Utf8String,
+  c_symbol: Utf8String,
+  params: [ExportParam],
+  ret_c_ty: CTypeId,
+  ret_mode: ExportRetMode,
+  failure_atoms: [Utf8String],
+}
+
+/// Planned exported type entry with canonical name and solved byte size.
+struct ExportedTypeEntry { tid: CTypeId, canonical_name: Utf8String, size: int }
+
+/// Planned exported types in deterministic order plus lookup map by [CTypeId].
+struct ExportTypePlan { ordered_types: [ExportedTypeEntry], name_by_tid: Map(CTypeId, Utf8String) }
+
+/// Planned exported function with derived opts/result struct names.
+struct ExportedFnPlan {
+  spec: ExportFnSpec,
+  opts_struct_name: #none | #some(Utf8String),
+  result_struct_name: Utf8String,
+  needs_arena_return: bool,
+}
+
+/// Full planned export manifest consumed by C11 and Python `ctypes` binding emitters.
+struct ExportManifest {
+  prefix: Utf8String,
+  version: Utf8String,
+  abi_hash: Utf8String,
+  type_plan: ExportTypePlan,
+  functions: [ExportedFnPlan],
+}
+
+/// Module export specification input to [plan_bindings_manifest].
+struct ExportModuleSpec {
+  prefix: Utf8String,
+  version: Utf8String,
+  abi_hash: Utf8String,
+  exported_types: [CTypeId],
+  functions: [ExportFnSpec],
+}
+
+/// Creates an empty [CTypeArena].
+c_type_arena_new() -> CTypeArena = CTypeArena(entries: []);
+
+/// Looks up [tid] in [arena], defaulting to `#prim(#void)` if out of bounds.
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [tid]: Type handle.
+///
+/// ## Returns
+/// Stored [CTypeDesc].
+c_type_arena_get(arena: CTypeArena, tid: CTypeId) -> CTypeDesc = match arena.entries[tid] {
+  #outOfBounds -> #prim(#void),
+  d -> d,
+};
+
+/// Constructs a [CField].
+c_field_new(name: Utf8String, ty: CTypeId) -> CField = CField(name:, ty:);
+
+/// Constructs a packed [LayoutAttr] with alignment [pack].
+layout_attr_packed(pack: int) -> LayoutAttr = LayoutAttr(pack: #some(pack));
+
+/// Interns a primitive type into [arena].
+c_arena_prim(arena: CTypeArena, p: CPrim) -> (CTypeArena, CTypeId) {
+  tid = arena.entries.len;
+  (CTypeArena(entries: arena.entries.push(#prim(p))), tid)
+}
+
+/// Interns a pointer type into [arena].
+c_arena_ptr(arena: CTypeArena, pointee: CTypeId, is_const: bool, is_nullable: bool) -> (CTypeArena, CTypeId) {
+  tid = arena.entries.len;
+  info = CPtrInfo(pointee:, is_const:, is_nullable:);
+  (CTypeArena(entries: arena.entries.push(#pointer(info))), tid)
+}
+
+/// Interns a struct declaration into [arena].
+c_arena_struct(arena: CTypeArena, name: Utf8String, fields: [CField], attr: LayoutAttr) -> (
+  CTypeArena,
+  CTypeId,
+) {
+  tid = arena.entries.len;
+  decl = CStructDecl(name:, fields:, attr:);
+  (CTypeArena(entries: arena.entries.push(#cStruct(decl))), tid)
+}
+
+/// Interns an enum declaration into [arena].
+c_arena_enum(arena: CTypeArena, name: Utf8String, repr: CPrim, variants: [CEnumVariant]) -> (
+  CTypeArena,
+  CTypeId,
+) {
+  tid = arena.entries.len;
+  decl = CEnumDecl(name:, repr:, variants:);
+  (CTypeArena(entries: arena.entries.push(#cEnum(decl))), tid)
+}
+
+/// Returns the byte size of primitive [p] on LP64 targets.
+local cprim_size(p: CPrim) -> int = match p {
+  #void -> 0,
+  #bool -> SIZE_1,
+  #i8 -> SIZE_1,
+  #u8 -> SIZE_1,
+  #i16 -> SIZE_2,
+  #u16 -> SIZE_2,
+  #i32 -> SIZE_4,
+  #u32 -> SIZE_4,
+  #f32 -> SIZE_4,
+  #i128 -> SIZE_16,
+  #u128 -> SIZE_16,
+  #longDouble -> SIZE_16,
+  _ -> SIZE_8,
+};
+
+/// Computes the solved byte size of [tid] in [arena] (respecting packed struct fields).
+ctype_size(arena: CTypeArena, tid: CTypeId) -> int = match c_type_arena_get(arena, tid) {
+  #prim(p) -> cprim_size(p),
+  #pointer(_) -> SIZE_8,
+  #array(ai) -> ctype_size(arena, ai.elem) * ai.len,
+  #cEnum(ed) -> cprim_size(ed.repr),
+  #opaque(_) -> 0,
+  #cStruct(sd) -> loop i {
+    initial .acc = 0;
+    while i < sd.fields.len;
+    acc' = match sd.fields[i] { #outOfBounds -> acc, f -> acc + ctype_size(arena, f.ty) };
+  }.acc,
+};
+
+/// Returns the ISO C11 spelling for primitive [p].
+cprim_to_c11(p: CPrim) -> Utf8String = match p {
+  #void -> "void",
+  #bool -> "bool",
+  #i8 -> "int8_t",
+  #u8 -> "uint8_t",
+  #i16 -> "int16_t",
+  #u16 -> "uint16_t",
+  #i32 -> "int32_t",
+  #u32 -> "uint32_t",
+  #i64 -> "int64_t",
+  #i128 -> "__int128",
+  #u64 -> "uint64_t",
+  #u128 -> "unsigned __int128",
+  #cLong -> "long",
+  #cULong -> "unsigned long",
+  #sizeT -> "size_t",
+  #sSizeT -> "ssize_t",
+  #ptrDiffT -> "ptrdiff_t",
+  #f32 -> "float",
+  #f64 -> "double",
+  #longDouble -> "long double",
+};
+
+/// Emits a C11 declarator for [tid] named [name].
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [tid]: Type handle.
+/// - [name]: Variable or parameter identifier.
+///
+/// ## Returns
+/// C11 declarator string (e.g. `"int64_t x"` or `"const void *p"`).
+emit_c_declarator(arena: CTypeArena, tid: CTypeId, name: Utf8String) -> Utf8String {
+  match c_type_arena_get(arena, tid) {
+    #prim(p) -> cprim_to_c11(p) ++ " " ++ name,
+    #pointer(pi) -> {
+      q = if pi.is_const then "const " else "";
+      base = match c_type_arena_get(arena, pi.pointee) {
+        #prim(p) -> cprim_to_c11(p),
+        #cStruct(sd) -> "struct " ++ sd.name,
+        #opaque(n) -> "struct " ++ n,
+        _ -> "void",
+      };
+      q ++ base ++ " *" ++ name
+    },
+    #array(ai) -> emit_c_declarator(arena, ai.elem, name) ++ "[" ++ diag_int_dec(ai.len) ++ "]",
+    #cStruct(sd) -> "struct " ++ sd.name ++ " " ++ name,
+    #cEnum(ed) -> cprim_to_c11(ed.repr) ++ " " ++ name,
+    #opaque(n) -> "struct " ++ n ++ " *" ++ name,
+  }
+}
+
+/// Plans an [ExportManifest] from [arena] and [spec].
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [spec]: Module export specification.
+///
+/// ## Returns
+/// Planned [ExportManifest].
+plan_bindings_manifest(arena: CTypeArena, spec: ExportModuleSpec) -> ExportManifest {
+  tp = loop i {
+    initial .ordered: [ExportedTypeEntry] = [];
+    initial .names: Map(CTypeId, Utf8String) = Map();
+    while i < spec.exported_types.len;
+    (no, nn) = match spec.exported_types[i] {
+      #outOfBounds -> (ordered, names),
+      tid -> {
+        cname = match c_type_arena_get(arena, tid) {
+          #cStruct(sd) -> sd.name,
+          #cEnum(ed) -> ed.name,
+          #opaque(n) -> n,
+          _ -> "ty_" ++ diag_int_dec(tid),
+        };
+        entry = ExportedTypeEntry(tid:, canonical_name: cname, size: ctype_size(arena, tid));
+        (ordered.push(entry), names.set(tid, cname))
+      },
+    };
+    ordered' = no;
+    names' = nn;
+  };
+  fns = loop i {
+    initial .acc: [ExportedFnPlan] = [];
+    while i < spec.functions.len;
+    acc' = match spec.functions[i] {
+      #outOfBounds -> acc,
+      f -> {
+        has_def = loop j {
+          initial .found = false;
+          while j < f.params.len && !found;
+          found' = match f.params[j] { #outOfBounds -> false, p -> p.has_default };
+        }.found;
+        opts_name = if has_def then #some(f.c_symbol ++ "_opts") else #none;
+        needs_arena = match f.ret_mode { #contiguousDagArena -> true, _ -> false };
+        acc.push(
+          ExportedFnPlan(
+            spec: f,
+            opts_struct_name: opts_name,
+            result_struct_name: f.c_symbol ++ "_result",
+            needs_arena_return: needs_arena,
+          ),
+        )
+      },
+    };
+  }.acc;
+  ExportManifest(
+    prefix: spec.prefix,
+    version: spec.version,
+    abi_hash: spec.abi_hash,
+    type_plan: ExportTypePlan(ordered_types: tp.ordered, name_by_tid: tp.names),
+    functions: fns,
+  )
+}
+
+/// Emits the base C11 header (include guard, standard headers, exported structs, prototypes) for [manifest].
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [manifest]: Planned [ExportManifest].
+/// - [upper]: ASCII-uppercased prefix string for include guard and ABI hash macro.
+///
+/// ## Returns
+/// Base C11 header terminated by `#endif /* <UPPER>_H */\n`.
+emit_c_header_base(arena: CTypeArena, manifest: ExportManifest, upper: Utf8String) -> Utf8String {
+  pfx = manifest.prefix;
+  hdr = "#ifndef "
+    ++ upper
+    ++ "_H\n#define "
+    ++ upper
+    ++ "_H\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#define "
+    ++ upper
+    ++ "_ABI_HASH \""
+    ++ manifest.abi_hash
+    ++ "\"\nstruct "
+    ++ pfx
+    ++ "_str { size_t len; const uint8_t *ptr; };\nconst char *"
+    ++ pfx
+    ++ "_abi_hash(void);\nvoid "
+    ++ pfx
+    ++ "_free(void *ptr);\n";
+  structs = loop i {
+    initial .acc: [Utf8String] = [hdr];
+    while i < manifest.type_plan.ordered_types.len;
+    acc' = match manifest.type_plan.ordered_types[i] {
+      #outOfBounds -> acc,
+      entry -> match c_type_arena_get(arena, entry.tid) {
+        #cStruct(sd) -> {
+          fparts = loop j {
+            initial .fa: [Utf8String] = ["struct " ++ sd.name ++ " { "];
+            while j < sd.fields.len;
+            fa' = match sd.fields[j] {
+              #outOfBounds -> fa,
+              fl -> fa.push(emit_c_declarator(arena, fl.ty, fl.name) ++ "; "),
+            };
+          }.fa;
+          acc.push(join_balanced(fparts) ++ "};\n")
+        },
+        _ -> acc,
+      },
+    };
+  }.acc;
+  protos = loop i {
+    initial .acc = structs;
+    while i < manifest.functions.len;
+    acc' = match manifest.functions[i] {
+      #outOfBounds -> acc,
+      f -> {
+        p_strs = loop j {
+          initial .pa: [Utf8String] = [];
+          while j < f.spec.params.len;
+          pa' = match f.spec.params[j] {
+            #outOfBounds -> pa,
+            p -> if p.has_default { pa } else {
+              decl = match p.contract {
+                #lentUtf8String -> "struct " ++ pfx ++ "_str " ++ p.name,
+                _ -> emit_c_declarator(arena, p.c_ty, p.name),
+              };
+              pa.push(decl)
+            },
+          };
+        }.pa;
+        p_all = match f.opts_struct_name {
+          #none -> p_strs,
+          #some(oname) -> p_strs.push("const struct " ++ oname ++ " *opts"),
+        };
+        plist = if p_all.len == 0 then "void" else str_join(p_all, ", ");
+        acc.push("struct " ++ f.result_struct_name ++ " " ++ f.spec.c_symbol ++ "(" ++ plist ++ ");\n")
+      },
+    };
+  }.acc;
+  join_balanced(protos.push("#endif /* " ++ upper ++ "_H */\n"))
+}

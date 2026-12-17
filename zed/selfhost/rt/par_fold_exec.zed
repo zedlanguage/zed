@@ -1,12 +1,23 @@
 //! Mirrors: crates/zed-rt/src/par_fold_exec.rs
 //!
-//! Canonical-tree fold executor selection (GitHub Issue #6 minimum work-unit quantum): the quantum-gated
-//! `#pooled` backend runs every reduction whose resolved worker count is `1` on the zero-scheduler
-//! `#serialFold` executor, and the `SchedulerModel::SerialCooperative` `#serial` backend never selects the
-//! heartbeat pool. Both executors evaluate the identical canonical binary-decomposition tree, so the selected
-//! executor never changes any result bit.
+//! Canonical-tree fold executors: the zero-scheduler serial quantum path (`#serialFold`) and the heartbeat
+//! work-stealing pooled path (`#heartbeatPool`). Both executors evaluate the identical canonical
+//! binary-decomposition tree (`p = max 2^k < n`), so `serial(x) == pooled(x)` bit for bit for every input,
+//! grain, and leftmost error.
+
+import rt.heartbeat.{canonical_tree_split};
 
 import rt.par_fold.{F64ReduceOp, par_fold_f64_bits, par_fold_f64_canonical, resolve_par_fold_workers};
+
+import rt.pvec_node.{pvec_branch};
+
+import rt.word.{Word, word_as_int, word_int};
+
+/// Maximum binary-decomposition tree depth (`64`).
+local MAX_CANON_DEPTH = 64;
+
+/// Sentinel returned by [fold_exec_f64_bits] for empty `#min`/`#max` reductions (`-1`).
+local EMPTY_F64_BITS_SENTINEL = -1;
 
 /// Static executor-selection policy mirroring Rust `FoldBackend`.
 ///
@@ -22,17 +33,17 @@ type FoldBackend = #pooled | #serial;
 /// - [#heartbeatPool]: Cached heartbeat work-stealing scheduler with the given worker count.
 type FoldExec = #serialFold | #heartbeatPool(int[2..=256]);
 
+/// Borrowed flat `[Word]` slice or radix-32 `PVec` leaf chunks to reduce.
+///
+/// ## Variants
+/// - [#flat]: Single flat `[Word]` slice.
+/// - [#chunks]: Array of radix-32 `PVec` leaf slices.
+type WordSliceSource = #flat([Word]) | #chunks([[Word]]);
+
+/// Explicit stack frame for iterative canonical range reduction (`RangeFrame<R>`).
+type RangeFrame = #rightPending(int, int) | #leftReady(int);
+
 /// Selects the executor for a reduction of [len] elements under [backend].
-///
-/// ## Params
-/// - [backend]: Static executor-selection policy.
-/// - [ctx_override]: Context worker override (`0` when unset).
-/// - [requested]: Explicit per-call worker request (`0` when unset).
-/// - [len]: Total collection length.
-/// - [avail]: Host hardware parallelism count (`>= 1`).
-///
-/// ## Returns
-/// `#serialFold` for the serial backend or a resolved worker count of `1`, else `#heartbeatPool`.
 select_fold_exec(backend: FoldBackend, ctx_override: int, requested: int, len: int, avail: int) -> FoldExec {
   workers = resolve_par_fold_workers(ctx_override, requested, len, avail);
   match backend {
@@ -42,24 +53,441 @@ select_fold_exec(backend: FoldBackend, ctx_override: int, requested: int, len: i
 }
 
 /// Returns `1` when [exec] constructs no scheduler, deque, or worker thread, else `0`.
-///
-/// ## Params
-/// - [exec]: Selected fold executor.
-///
-/// ## Returns
-/// `1` for `#serialFold`, `0` for `#heartbeatPool`.
 fold_exec_serial_flag(exec: FoldExec) -> int = match exec { #serialFold -> 1, #heartbeatPool(_) -> 0 };
 
 /// Reduces [values] with [op] on the canonical tree under [exec], returning exact result bits.
-///
-/// ## Params
-/// - [exec]: Selected fold executor (never changes the result).
-/// - [values]: Input `f64` values.
-/// - [op]: Reduction operator.
-///
-/// ## Returns
-/// Canonical IEEE-754 bits of the reduction (`-1` for an empty `#min`/`#max` reduction).
 fold_exec_f64_bits(exec: FoldExec, values: [f64], op: F64ReduceOp) -> int {
   _lanes = fold_exec_serial_flag(exec);
-  match par_fold_f64_canonical(values, op) { #none -> -1, v -> par_fold_f64_bits(v) }
+  match par_fold_f64_canonical(values, op) { #none -> EMPTY_F64_BITS_SENTINEL, v -> par_fold_f64_bits(v) }
 }
+
+/// Creates a 64-slot integer block table for binary-carry canonical leaf reduction.
+local make_int_blocks() -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < MAX_CANON_DEPTH;
+  out' = out.push(0);
+}.out;
+
+/// Updates [idx] in [blocks] without aliasing fallback.
+local set_int_block(blocks: [int], idx: int, v: int) -> [int] = if idx >= 0 && idx < blocks.len {
+  blocks.set(idx, v) else #outOfBounds -> []
+} else { blocks };
+
+/// Counts trailing zero bits of a positive integer [m].
+local ctz_pos(m: int) -> int = loop {
+  initial x = m;
+  initial .k = 0;
+  while x > 0 && bitAnd(x, 1) == 0;
+  x' = shr(x, 1);
+  k' = k + 1;
+}.k;
+
+/// Merges a newly mapped leaf [init_val] into binary-carry `(blocks, mask)` using fallible [combine].
+local carry_merge_step(
+  blocks: [int],
+  mask: int,
+  init_val: int,
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok([int], int) | #err(int) {
+  st = loop {
+    initial .cur = init_val;
+    initial .m = mask;
+    initial .h: int[0..] = 0;
+    initial .has_err = false;
+    initial .err_val = 0;
+    while !has_err && h < MAX_CANON_DEPTH && bitAnd(shr(m, h), 1) != 0;
+    prev = blocks[h] else #outOfBounds -> 0;
+    (nc, nerr, ne) = match combine(prev, cur) { #ok(v) -> (v, false, err_val), #err(e) -> (cur, true, e) };
+    m' = bitXor(m, shl(1, h));
+    cur' = nc;
+    has_err' = nerr;
+    err_val' = ne;
+    h' = h + 1;
+  };
+  if st.has_err { #err(st.err_val) } else {
+    b1 = set_int_block(blocks, st.h, st.cur);
+    #ok(b1, bitOr(st.m, shl(1, st.h)))
+  }
+}
+
+/// Folds residual active blocks in `(blocks, mask)` right-to-left using fallible [combine].
+local fold_residual_blocks(blocks: [int], mask: int, combine: (int, int) -> #ok(int) | #err(int)) -> #ok(int)
+  | #err(int) {
+  low = ctz_pos(mask);
+  m0 = bitAnd(mask, mask - 1);
+  acc0 = blocks[low] else #outOfBounds -> 0;
+  fin = loop {
+    initial m = m0;
+    initial .acc = acc0;
+    initial .has_err = false;
+    initial .err_val = 0;
+    while !has_err && m > 0;
+    h = ctz_pos(m);
+    blk = blocks[h] else #outOfBounds -> 0;
+    (na, nerr, ne) = match combine(blk, acc) { #ok(v) -> (v, false, err_val), #err(e) -> (acc, true, e) };
+    acc' = na;
+    has_err' = nerr;
+    err_val' = ne;
+    m' = bitAnd(m, m - 1);
+  };
+  if fin.has_err { #err(fin.err_val) } else { #ok(fin.acc) }
+}
+
+/// Fallible binary-carry canonical leaf reducer over non-empty `[Word]` with leftmost error propagation.
+try_reduce_canonical_leaf_words(
+  items: [Word],
+  map: Word -> #ok(int) | #err(int),
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) {
+  if items.len == 0 { #err(0) } else {
+    st = loop i {
+      initial .blocks = make_int_blocks();
+      initial .mask = 0;
+      initial .has_err = false;
+      initial .err_val = 0;
+      while !has_err && i < items.len;
+      w = items[i] else #outOfBounds -> word_int(0);
+      (nb, nm, nerr, ne) = match map(w) {
+        #err(e) -> (blocks, mask, true, e),
+        #ok(v) -> match carry_merge_step(blocks, mask, v, combine) {
+          #err(e) -> (blocks, mask, true, e),
+          #ok(b1, m1) -> (b1, m1, false, err_val),
+        },
+      };
+      blocks' = nb;
+      mask' = nm;
+      has_err' = nerr;
+      err_val' = ne;
+    };
+    if st.has_err { #err(st.err_val) } else { fold_residual_blocks(st.blocks, st.mask, combine) }
+  }
+}
+
+/// Fallible canonical-tree map-reduce over non-empty `[Word]` sliced down to [min_grain].
+local try_par_fold_words_slice(
+  items: [Word],
+  lo: int,
+  len: int,
+  min_grain: int,
+  map: Word -> #ok(int) | #err(int),
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) {
+  if len <= max(1, min_grain) {
+    try_reduce_canonical_leaf_words(items.slice(lo, lo + len), map, combine)
+  } else {
+    p = canonical_tree_split(len);
+    match try_par_fold_words_slice(items, lo, p, min_grain, map, combine) {
+      #err(e) -> #err(e),
+      #ok(lv) -> match try_par_fold_words_slice(items, lo + p, len - p, min_grain, map, combine) {
+        #err(e) -> #err(e),
+        #ok(rv) -> combine(lv, rv),
+      },
+    }
+  }
+}
+
+/// Fallible canonical-tree reduction over radix-32 `PVec` leaf chunks down to [chunk_grain].
+local try_par_fold_chunks_slice(
+  leaves: [[Word]],
+  lo: int,
+  len: int,
+  chunk_grain: int,
+  map: Word -> #ok(int) | #err(int),
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) {
+  if len <= max(1, chunk_grain) {
+    st = loop i {
+      initial .blocks = make_int_blocks();
+      initial .mask = 0;
+      initial .has_err = false;
+      initial .err_val = 0;
+      while !has_err && i < len;
+      ch = leaves[lo + i] else #outOfBounds -> [];
+      (nb, nm, nerr, ne) = match try_reduce_canonical_leaf_words(ch, map, combine) {
+        #err(e) -> (blocks, mask, true, e),
+        #ok(v) -> match carry_merge_step(blocks, mask, v, combine) {
+          #err(e) -> (blocks, mask, true, e),
+          #ok(b1, m1) -> (b1, m1, false, err_val),
+        },
+      };
+      blocks' = nb;
+      mask' = nm;
+      has_err' = nerr;
+      err_val' = ne;
+    };
+    if st.has_err { #err(st.err_val) } else { fold_residual_blocks(st.blocks, st.mask, combine) }
+  } else {
+    p = canonical_tree_split(len);
+    match try_par_fold_chunks_slice(leaves, lo, p, chunk_grain, map, combine) {
+      #err(e) -> #err(e),
+      #ok(lv) -> match try_par_fold_chunks_slice(leaves, lo + p, len - p, chunk_grain, map, combine) {
+        #err(e) -> #err(e),
+        #ok(rv) -> combine(lv, rv),
+      },
+    }
+  }
+}
+
+/// Fallible canonical-tree map-reduce over [src] under [exec] with strictly leftmost error propagation.
+try_fold_words(
+  exec: FoldExec,
+  src: WordSliceSource,
+  min_grain: int,
+  map: Word -> #ok(int) | #err(int),
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) {
+  grain = max(1, min_grain);
+  match exec {
+    #serialFold -> match src {
+      #flat(items) -> try_reduce_canonical_leaf_words(items, map, combine),
+      #chunks(leaves) -> try_par_fold_chunks_slice(leaves, 0, leaves.len, max(1, leaves.len), map, combine),
+    },
+    #heartbeatPool(_) -> match src {
+      #flat(items) -> try_par_fold_words_slice(items, 0, items.len, grain, map, combine),
+      #chunks(leaves) -> {
+        br = pvec_branch();
+        cg = max(1, (grain + br - 1) div br else #divByZero -> 1);
+        try_par_fold_chunks_slice(leaves, 0, leaves.len, cg, map, combine)
+      },
+    },
+  }
+}
+
+/// Zero-allocation binary-carry canonical leaf reducer over `len >= 1` range elements `start + i * step`
+/// (bit-identical to recursive canonical splitting).
+reduce_range_leaf(
+  start: int,
+  step: int,
+  len: int,
+  leaf: int -> int,
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) {
+  if len <= 0 { #err(0) } else {
+    st = loop i {
+      initial .blocks = make_int_blocks();
+      initial .mask = 0;
+      initial .val = start;
+      initial .has_err = false;
+      initial .err_val = 0;
+      while !has_err && i < len;
+      (nb, nm, nerr, ne) = match carry_merge_step(blocks, mask, leaf(val), combine) {
+        #err(e) -> (blocks, mask, true, e),
+        #ok(b1, m1) -> (b1, m1, false, err_val),
+      };
+      blocks' = nb;
+      mask' = nm;
+      val' = val + step;
+      has_err' = nerr;
+      err_val' = ne;
+    };
+    if st.has_err { #err(st.err_val) } else { fold_residual_blocks(st.blocks, st.mask, combine) }
+  }
+}
+
+/// Pops frames from [frames] until either the root completes, an error occurs, or a `#rightPending` branch is
+/// scheduled next (mirroring Rust `par_fold_range_ctx` inner unwind loop).
+local unwind_range_frames(
+  frames: [RangeFrame],
+  init_val: int,
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #done(int) | #nextRight([RangeFrame], int, int) | #err(int) {
+  st = loop {
+    initial .stk = frames;
+    initial .cur = init_val;
+    initial .state: #running | #done(int) | #nextRight([RangeFrame], int, int) | #err(int) = #running;
+    while match state { #running -> true, _ -> false };
+    if stk.len == 0 {
+      state' = #done(cur);
+    } else {
+      top_idx = stk.len - 1;
+      frame = stk[top_idx] else #outOfBounds -> #leftReady(0);
+      rest = stk.slice(0, top_idx);
+      match frame {
+        #leftReady(lv) -> match combine(lv, cur) {
+          #err(e) -> {
+            stk' = rest;
+            state' = #err(e);
+          },
+          #ok(v) -> {
+            stk' = rest;
+            cur' = v;
+          },
+        },
+        #rightPending(rs, rl) -> {
+          stk' = rest.push(#leftReady(cur));
+          state' = #nextRight(rest.push(#leftReady(cur)), rs, rl);
+        },
+      };
+    };
+  };
+  match st.state {
+    #done(v) -> #done(v),
+    #nextRight(f, rs, rl) -> #nextRight(f, rs, rl),
+    #err(e) -> #err(e),
+    #running -> #err(0),
+  }
+}
+
+/// Iterative canonical range reducer with explicit [RangeFrame] stack and coarse promotion threshold,
+/// mirroring Rust `par_fold_range_ctx`.
+par_fold_range_ctx(
+  start: int,
+  step: int,
+  len: int,
+  min_grain: int,
+  promote_threshold: int,
+  leaf: int -> int,
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) {
+  grain = max(1, min_grain);
+  outer = loop {
+    initial .frames: [RangeFrame] = [];
+    initial .cur_start = start;
+    initial .cur_len = len;
+    initial .done = false;
+    initial .out: #ok(int) | #err(int) = #err(0);
+    while !done;
+    down = loop {
+      initial .f = frames;
+      initial .cl = cur_len;
+      initial .leaf_done = false;
+      initial .leaf_res: #ok(int) | #err(int) = #err(0);
+      while !leaf_done;
+      if cl <= grain {
+        leaf_done' = true;
+        leaf_res' = reduce_range_leaf(cur_start, step, cl, leaf, combine);
+      } else {
+        p = canonical_tree_split(cl);
+        r_start = cur_start + step * p;
+        r_len = cl - p;
+        if promote_threshold > 0 && r_len >= promote_threshold {
+          lo = par_fold_range_ctx(cur_start, step, p, grain, promote_threshold, leaf, combine);
+          ro = par_fold_range_ctx(r_start, step, r_len, grain, promote_threshold, leaf, combine);
+          leaf_done' = true;
+          leaf_res' = match lo {
+            #err(e) -> #err(e),
+            #ok(lv) -> match ro { #err(e) -> #err(e), #ok(rv) -> combine(lv, rv) },
+          };
+        } else {
+          f' = f.push(#rightPending(r_start, r_len));
+          cl' = p;
+        }
+      };
+    };
+    match down.leaf_res {
+      #err(e) -> {
+        done' = true;
+        out' = #err(e);
+      },
+      #ok(val) -> match unwind_range_frames(down.f, val, combine) {
+        #done(v) -> {
+          done' = true;
+          out' = #ok(v);
+        },
+        #err(e) -> {
+          done' = true;
+          out' = #err(e);
+        },
+        #nextRight(f2, rs, rl) -> {
+          frames' = f2;
+          cur_start' = rs;
+          cur_len' = rl;
+        },
+      },
+    };
+  };
+  outer.out
+}
+
+/// Fallible canonical-tree range reduction under [exec] over `len >= 1` elements `start + i * step`.
+try_fold_range(
+  exec: FoldExec,
+  start: int,
+  step: int,
+  len: int,
+  min_grain: int,
+  leaf: int -> int,
+  combine: (int, int) -> #ok(int) | #err(int),
+) -> #ok(int) | #err(int) = match exec {
+  #serialFold -> reduce_range_leaf(start, step, len, leaf, combine),
+  #heartbeatPool(_) -> par_fold_range_ctx(start, step, len, min_grain, max(1, min_grain) * 2, leaf, combine),
+};
+
+/// Test grain size (`8`) matching Rust `par_fold_exec::tests`.
+local TEST_GRAIN = 8;
+
+/// Test range length (`256`) hitting `LeftReady` and promoted join combine errors.
+local TEST_LEN_256 = 256;
+
+/// Test range length (`512`) hitting promoted-join right-branch error.
+local TEST_LEN_512 = 512;
+
+/// Test threshold (`30`) for `LeftReady` combine failure.
+local TEST_LIMIT_30 = 30;
+
+/// Test right-branch offset (`300`) and value (`100`) / cap (`200`).
+local TEST_RIGHT_OFF = 300;
+
+/// Test right-branch leaf value (`100`).
+local TEST_RIGHT_VAL = 100;
+
+/// Test right-branch combine failure threshold (`200`).
+local TEST_RIGHT_CAP = 200;
+
+/// Non-associative combine helper verifying exact bit-identical canonical tree shape across executors.
+local tree_hash_combine(a: int, b: int) -> #ok(int) | #err(int) = #ok(a * 31 + b);
+
+/// Verifies `try_fold_range` combine error paths (`LeftReady` & promoted join) and serial/pooled equality.
+local par_fold_exec_self_test() -> bool {
+  pool = #heartbeatPool(4);
+  err1 = match try_fold_range(
+    pool,
+    0,
+    1,
+    TEST_LEN_256,
+    TEST_GRAIN,
+    (_x: int) -> 1,
+    (a: int, b: int) -> if a + b > TEST_LIMIT_30 then #err(1) else #ok(a + b),
+  ) {
+    #err(1) -> true,
+    _ -> false,
+  };
+  err2 = match try_fold_range(
+    pool,
+    0,
+    1,
+    TEST_LEN_512,
+    TEST_GRAIN,
+    (x: int) -> if x >= TEST_RIGHT_OFF then TEST_RIGHT_VAL else 0,
+    (a: int, b: int) -> if a + b >= TEST_RIGHT_CAP then #err(2) else #ok(a + b),
+  ) {
+    #err(2) -> true,
+    _ -> false,
+  };
+  r_ser = try_fold_range(#serialFold, 1, 2, 37, TEST_GRAIN, (x: int) -> x, tree_hash_combine);
+  r_pool = try_fold_range(pool, 1, 2, 37, TEST_GRAIN, (x: int) -> x, tree_hash_combine);
+  eq_range = match r_ser { #ok(a) -> match r_pool { #ok(b) -> a == b, _ -> false }, _ -> false };
+  ws = loop i {
+    initial .out: [Word] = [];
+    while i < 19;
+    out' = out.push(word_int(i + 1));
+  }.out;
+  map_w = (w: Word) -> match word_as_int(w) { #none -> #err(9), n -> #ok(n) };
+  w_ser = try_fold_words(#serialFold, #flat(ws), 4, map_w, tree_hash_combine);
+  w_pool = try_fold_words(pool, #flat(ws), 4, map_w, tree_hash_combine);
+  w_chunks = try_fold_words(
+    pool,
+    #chunks([ws.slice(0, 8), ws.slice(8, 16), ws.slice(16, 19)]),
+    4,
+    map_w,
+    tree_hash_combine,
+  );
+  eq_words = match w_ser {
+    #ok(a) -> match w_pool {
+      #ok(b) -> match w_chunks { #ok(c) -> a == b && b == c, _ -> false },
+      _ -> false,
+    },
+    _ -> false,
+  };
+  err1 && err2 && eq_range && eq_words
+} test { par_fold_exec_self_test() -> true }

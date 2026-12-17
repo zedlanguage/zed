@@ -1,7 +1,23 @@
 //! Outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint` query extraction from resolved units
-//! (`R9-02c/scope-graph-resolver`).
+//! and `AstArena` (`R9-02c/scope-graph-resolver`).
 //!
 //! Mirrors: crates/zed-resolve/src/export_hash_queries.rs
+
+import resolve.deps.ast.{AstArena};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_resolve_or_empty};
+
+import resolve.export_hash_queries_ast.{
+  QueryCtx,
+  QueryKeyAcc,
+  collect_ast_expr_queries,
+  collect_type_pat_stmt_queries,
+  is_strictly_local_resolution,
+  push_query_key,
+  qualified_receiver_units,
+  query_key_acc_new,
+  symbol_query_key_lt,
+};
 
 import resolve.export_hash_symbol.{
   SymbolQueryEntry,
@@ -13,7 +29,30 @@ import resolve.export_hash_symbol.{
   unit_symbol_queries_from_entries,
 };
 
-import resolve.model.{DefKind, Namespace};
+import resolve.imports_walk.{extract_all_imports_from_ast};
+
+import resolve.lookup.{
+  ResolvedUnit,
+  resolved_unit_def,
+  resolved_unit_expr_resolutions,
+  resolved_unit_overload_candidates,
+  resolved_unit_pat_resolutions,
+  resolved_unit_type_resolutions,
+};
+
+import resolve.model.{DefId, DefKind, Namespace, Resolution};
+
+import resolve.overload_slice.{candidate_view_to_vec};
+
+import resolve.unit_exports.{ImportItem, ImportSpec, import_spec_qualifier};
+
+import span.types.{span_synthetic};
+
+/// Threshold length below which a key slice is already sorted.
+local SORT_BASE_LEN = 1;
+
+/// Midpoint divisor for bottom-up merge sort.
+local HALF_DIVISOR = 2;
 
 /// Lightweight descriptor of one cross-unit symbol reference collected during resolution.
 struct CrossUnitRefSpec { target_unit: Utf8String, symbol_name: Utf8String, namespace: Namespace }
@@ -73,3 +112,336 @@ is_strictly_local_def_kind(same_unit: bool, kind: DefKind) -> bool = match kind 
   #dkPrelude(_) -> false,
   _ -> same_unit,
 };
+
+/// Formats a dotted `SymId` path into a canonical `"a.b.c"` string.
+///
+/// Mirrors `export_hash_queries::format_dotted`.
+format_dotted(interner: StringInterner, path: [SymId]) -> Utf8String = loop i {
+  initial .out = "";
+  while i < path.len;
+  seg = path[i] else #outOfBounds -> SymId(raw: 0);
+  piece = interner_resolve_or_empty(interner, seg);
+  out' = if i == 0 then piece else out ++ "." ++ piece;
+}.out;
+
+/// Maps a [DefKind] to its canonical [Namespace], falling back to [fallback] for imports and prelude defs.
+///
+/// Mirrors `export_hash_queries::def_kind_namespace`.
+def_kind_namespace(kind: DefKind, fallback: Namespace) -> Namespace = match kind {
+  #dkStruct -> #nsType,
+  #dkType -> #nsType,
+  #dkTypeParam -> #nsType,
+  #dkValue -> #nsValue,
+  #dkFunc -> #nsValue,
+  #dkMethod(_) -> #nsValue,
+  #dkParam -> #nsValue,
+  #dkLocal -> #nsValue,
+  #dkField(_) -> #nsValue,
+  #dkImport(_) -> fallback,
+  #dkPrelude(_) -> fallback,
+};
+
+/// Checks whether [items] already contains string [needle].
+local str_list_contains(items: [Utf8String], needle: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < items.len && !found;
+  cur = items[i] else #outOfBounds -> "";
+  found' = cur == needle;
+}.found;
+
+/// Result of scanning all AST imports for outgoing query collection.
+struct ImportQueryState {
+  alias_to_unit: Map(int, [Utf8String]),
+  whole_unit_targets: [Utf8String],
+  keys: QueryKeyAcc,
+}
+
+/// Collects outgoing selective-import queries and populates whole-unit alias and target tables.
+///
+/// Mirrors `export_hash_queries::collect_import_queries`.
+local collect_import_queries(
+  arena: AstArena,
+  top_decls: [int],
+  interner: StringInterner,
+  acc: QueryKeyAcc,
+) -> ImportQueryState {
+  specs = extract_all_imports_from_ast(arena, top_decls);
+  dummy_spec = ImportSpec(path: [], target: #impUnit(-1), pin: -1, span: span_synthetic());
+  dummy_item = ImportItem(original: SymId(raw: 0), local_name: SymId(raw: 0), span: span_synthetic());
+  empty_u: [Utf8String] = [];
+  st = loop i {
+    initial .alias_map: Map(int, [Utf8String]) = Map();
+    initial .whole_seen: Set(Utf8String) = Set();
+    initial .whole_targets: [Utf8String] = [];
+    initial .cur_acc = acc;
+    while i < specs.len;
+    spec = specs[i] else #outOfBounds -> dummy_spec;
+    dotted = format_dotted(interner, spec.path);
+    match spec.target {
+      #impUnit(_) -> {
+        (whole_seen', whole_targets') = if whole_seen.contains(dotted) { (whole_seen, whole_targets) } else {
+          (whole_seen.insert(dotted), whole_targets.push(dotted))
+        };
+        alias_map' = match import_spec_qualifier(spec) {
+          #none -> alias_map,
+          qual -> {
+            existing = alias_map.get(qual.raw) else #notFound -> empty_u;
+            if str_list_contains(existing, dotted) { alias_map } else {
+              alias_map.set(qual.raw, existing.push(dotted))
+            }
+          },
+        };
+      },
+      #impSelective(items) -> {
+        cur_acc' = loop j {
+          initial .ka = cur_acc;
+          while j < items.len;
+          item = items[j] else #outOfBounds -> dummy_item;
+          sym_str = interner_resolve_or_empty(interner, item.original);
+          k1 = push_query_key(ka, dotted, sym_str, #nsValue);
+          ka' = push_query_key(k1, dotted, sym_str, #nsType);
+        }.ka;
+      },
+    };
+  };
+  ImportQueryState(alias_to_unit: st.alias_map, whole_unit_targets: st.whole_targets, keys: st.cur_acc)
+}
+
+/// Records one cross-unit definition reference if [def_id] belongs to a distinct non-prelude unit.
+local record_resolved_def(
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  def_id: DefId,
+  fallback_ns: Namespace,
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc = match resolved_unit_def(resolved, def_id) {
+  #none -> acc,
+  info -> if info.unit.raw == resolved.unit.raw { acc } else {
+    is_prel = match info.kind { #dkPrelude(_) -> true, _ -> false };
+    if is_prel { acc } else {
+      match unit_names.get(info.unit.raw) {
+        #notFound -> acc,
+        target_unit -> {
+          ns = def_kind_namespace(info.kind, fallback_ns);
+          push_query_key(acc, target_unit, interner_resolve_or_empty(interner, info.name), ns)
+        },
+      }
+    }
+  },
+};
+
+/// Visits a single [Resolution], recording every referenced cross-unit definition.
+local visit_resolution(
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  res: Resolution,
+  ns: Namespace,
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc = match res {
+  #resSingle(id) -> record_resolved_def(resolved, interner, unit_names, id, ns, acc),
+  #resOverload(set_id) -> {
+    cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, set_id));
+    loop i {
+      initial .cur = acc;
+      while i < cands.len;
+      cand = cands[i] else #outOfBounds -> DefId(raw: 0);
+      cur' = record_resolved_def(resolved, interner, unit_names, cand, ns, cur);
+    }.cur
+  },
+  #resUfcs(ufcs) -> {
+    cands = candidate_view_to_vec(resolved_unit_overload_candidates(resolved, ufcs.candidates));
+    loop i {
+      initial .cur = acc;
+      while i < cands.len;
+      cand = cands[i] else #outOfBounds -> DefId(raw: 0);
+      cur' = record_resolved_def(resolved, interner, unit_names, cand, ns, cur);
+    }.cur
+  },
+  #resUnitQual(_) -> acc,
+  #resError -> acc,
+};
+
+/// Visits a sorted `(node_id, Resolution)` entry list in namespace [ns].
+local visit_res_entries(
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  entries: [(int, Resolution)],
+  ns: Namespace,
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc = loop i {
+  initial .cur = acc;
+  while i < entries.len;
+  pair = entries[i] else #outOfBounds -> (0, #resError);
+  (_, res) = pair;
+  cur' = visit_resolution(resolved, interner, unit_names, res, ns, cur);
+}.cur;
+
+/// Visits every resolution stored in a `(node_id, slot_idx) -> Resolution` side table.
+local visit_pair_res_map(
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  mp: Map((int, int), Resolution),
+  ns: Namespace,
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc {
+  ks = mp.keys();
+  loop i {
+    initial .cur = acc;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> (0, 0);
+    cur' = match mp.get(k) {
+      #notFound -> cur,
+      res -> visit_resolution(resolved, interner, unit_names, res, ns, cur),
+    };
+  }.cur
+}
+
+/// Collects all outgoing cross-unit queries recorded in [resolved]'s resolution tables.
+///
+/// Mirrors `export_hash_queries::collect_resolved_def_queries`.
+local collect_resolved_def_queries(
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  acc: QueryKeyAcc,
+) -> QueryKeyAcc {
+  a1 = visit_res_entries(
+    resolved,
+    interner,
+    unit_names,
+    resolved_unit_expr_resolutions(resolved),
+    #nsValue,
+    acc,
+  );
+  a2 = visit_res_entries(
+    resolved,
+    interner,
+    unit_names,
+    resolved_unit_type_resolutions(resolved),
+    #nsType,
+    a1,
+  );
+  a3 = visit_res_entries(
+    resolved,
+    interner,
+    unit_names,
+    resolved_unit_pat_resolutions(resolved),
+    #nsType,
+    a2,
+  );
+  a4 = visit_pair_res_map(resolved, interner, unit_names, resolved.tables.call_arg_pun_res, #nsValue, a3);
+  a5 = visit_pair_res_map(resolved, interner, unit_names, resolved.tables.record_field_pun_res, #nsValue, a4);
+  visit_pair_res_map(resolved, interner, unit_names, resolved.tables.struct_import_res, #nsValue, a5)
+}
+
+/// Merges two sorted [SymbolQueryKey] slices in canonical `Ord` order.
+local merge_sorted_keys(a: [SymbolQueryKey], b: [SymbolQueryKey]) -> [SymbolQueryKey] {
+  dummy = SymbolQueryKey(target_unit: "", symbol_name: "", namespace: #nsValue);
+  loop {
+    initial i = 0;
+    initial j = 0;
+    initial .out: [SymbolQueryKey] = [];
+    while i < a.len || j < b.len;
+    if i < a.len && j < b.len {
+      ka = a[i] else #outOfBounds -> dummy;
+      kb = b[j] else #outOfBounds -> dummy;
+      if symbol_query_key_lt(ka, kb) {
+        out' = out.push(ka);
+        i' = i + 1;
+      } else {
+        out' = out.push(kb);
+        j' = j + 1;
+      };
+    } else if i < a.len {
+      out' = out.push(a[i] else #outOfBounds -> dummy);
+      i' = i + 1;
+    } else {
+      out' = out.push(b[j] else #outOfBounds -> dummy);
+      j' = j + 1;
+    };
+  }.out
+}
+
+/// Deterministically sorts [keys] in `O(n log n)` matching Rust `BTreeSet<SymbolQueryKey>`.
+local sort_query_keys(keys: [SymbolQueryKey]) -> [SymbolQueryKey] = if keys.len <= SORT_BASE_LEN {
+  keys
+} else {
+  mid = keys.len div HALF_DIVISOR;
+  left = sort_query_keys(keys.slice(0, mid));
+  right = sort_query_keys(keys.slice(mid, keys.len));
+  merge_sorted_keys(left, right)
+};
+
+/// Extracts exact resolved outgoing `(target_unit, symbol_name, Namespace) -> DefFingerprint` queries
+/// directly from a parsed [arena], [top_decls], and completed [resolved] unit.
+///
+/// Mirrors `export_hash_queries::extract_unit_symbol_queries` in full `O((E + T + P + Q) log Q)` time.
+///
+/// ## Params
+/// - [arena]: Parsed surface `AstArena` for the unit.
+/// - [top_decls]: Top-level raw `DeclId`s in source order.
+/// - [resolved]: Completed `ResolvedUnit` for the unit.
+/// - [interner]: Shared `StringInterner`.
+/// - [unit_names]: Canonical unit path names keyed by raw `UnitId`.
+/// - [wildcard_units]: Canonical dotted names of wildcard-imported upstream units.
+/// - [upstream]: Upstream `UnitExportFingerprints` keyed by canonical unit path.
+///
+/// ## Returns
+/// Deterministic canonically sorted [UnitSymbolQueries] capturing every observed upstream fingerprint.
+extract_unit_symbol_queries_from_ast(
+  arena: AstArena,
+  top_decls: [int],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+  unit_names: Map(int, Utf8String),
+  wildcard_units: [Utf8String],
+  upstream: Map(Utf8String, UnitExportFingerprints),
+) -> UnitSymbolQueries {
+  imp_state = collect_import_queries(arena, top_decls, interner, query_key_acc_new());
+  after_defs = collect_resolved_def_queries(resolved, interner, unit_names, imp_state.keys);
+  qctx = QueryCtx(
+    arena:,
+    resolved:,
+    interner:,
+    unit_names:,
+    alias_to_unit: imp_state.alias_to_unit,
+    wildcard_units:,
+  );
+  after_exprs = collect_ast_expr_queries(qctx, imp_state.whole_unit_targets, after_defs);
+  after_all = collect_type_pat_stmt_queries(qctx, after_exprs);
+  sorted_keys = sort_query_keys(after_all.keys);
+  absent = def_fingerprint_absent();
+  dummy = SymbolQueryKey(target_unit: "", symbol_name: "", namespace: #nsValue);
+  entries = loop i {
+    initial .out: [SymbolQueryEntry] = [];
+    while i < sorted_keys.len;
+    key = sorted_keys[i] else #outOfBounds -> dummy;
+    fp = match upstream[key.target_unit] {
+      #notFound -> absent,
+      fps -> unit_export_fingerprint_get(fps, key.symbol_name, key.namespace),
+    };
+    out' = out.push(SymbolQueryEntry(key:, fingerprint: fp));
+  }.out;
+  unit_symbol_queries_from_entries(entries)
+}
+
+/// Re-exports [qualified_receiver_units] for callers importing `resolve.export_hash_queries`.
+///
+/// Mirrors `export_hash_queries::qualified_receiver_units`.
+query_qualified_receiver_units(
+  arena: AstArena,
+  receiver: int,
+  alias_to_unit: Map(int, [Utf8String]),
+) -> [Utf8String] | #none = qualified_receiver_units(arena, receiver, alias_to_unit);
+
+/// Re-exports [is_strictly_local_resolution] for callers importing `resolve.export_hash_queries`.
+///
+/// Mirrors `export_hash_queries::is_strictly_local_resolution`.
+query_is_strictly_local_resolution(
+  resolved: ResolvedUnit,
+  res: Resolution | #none,
+) -> bool = is_strictly_local_resolution(resolved, res);

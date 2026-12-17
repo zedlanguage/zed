@@ -1,0 +1,450 @@
+//! Core AST-based mutation site collector and helpers for `zedc.info_and_test.mutate_sites`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs
+
+import diag.text_util.{str_cmp_bytes};
+
+import intern.interner.{StringInterner, interner_resolve, interner_resolve_or_empty};
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_ty};
+
+import syntax.ast.decl_annot.{Annot};
+
+import syntax.ast.expr_ops.{BinOp, Param};
+
+import syntax.ast.ids.{DeclId, ExprId};
+
+import syntax.format.text_util.{str_starts_with};
+
+import zedc.core.text.{str_slice_bytes_safe};
+
+import zedc.info_and_test.mutate_sites_walk.{WalkNode, body_has_port_push, push_expr_kids, push_stmt_kids};
+
+/// ASCII byte for `'/'` (`47`).
+local BYTE_SLASH = 47;
+
+/// ASCII byte for `'*'` (`42`).
+local BYTE_STAR = 42;
+
+/// ASCII byte for `'\n'` (`10`).
+local BYTE_NEWLINE = 10;
+
+/// Sentinel byte returned when indexing out of bounds (`-1`).
+local NO_BYTE = -1;
+
+/// Length of two-byte comment delimiters (`//`, `/*`, `*/`).
+local COMMENT_DELIM_LEN = 2;
+
+/// One deterministic single-site source mutation splice on bytes `[start..end)`.
+///
+/// ## Fields
+/// - [rule]: Rule tag (`"H1"`, `"H7"`, `"H10"`, `"M_NOT"`, `"M_CONST"`, `"M_GUARD"`).
+/// - [start]: Start byte offset.
+/// - [end]: Exclusive end byte offset.
+/// - [replacement]: Mutated source replacement string.
+struct MutationSite { rule: Utf8String, start: int, end: int, replacement: Utf8String }
+
+/// Binary operator mutation rule descriptor `(rule, tok, repl)`.
+///
+/// ## Fields
+/// - [rule]: Mutation rule family (`"H1"`, `"H7"`, `"H10"`).
+/// - [tok]: Source operator token lexeme.
+/// - [repl]: Mutated replacement lexeme.
+struct BinaryMutRule { rule: Utf8String, tok: Utf8String, repl: Utf8String }
+
+/// Maps a binary AST operator [op] to its `(rule, tok, repl)` mutation descriptor, or `#none`.
+///
+/// Mirrors `binary_mutation`.
+binary_mutation(op: BinOp) -> BinaryMutRule | #none = match op {
+  #lt -> BinaryMutRule(rule: "H1", tok: "<", repl: "<="),
+  #le -> BinaryMutRule(rule: "H1", tok: "<=", repl: "<"),
+  #gt -> BinaryMutRule(rule: "H1", tok: ">", repl: ">="),
+  #ge -> BinaryMutRule(rule: "H1", tok: ">=", repl: ">"),
+  #eq -> BinaryMutRule(rule: "H1", tok: "==", repl: "!="),
+  #ne -> BinaryMutRule(rule: "H1", tok: "!=", repl: "=="),
+  #and -> BinaryMutRule(rule: "H7", tok: "&&", repl: "||"),
+  #or -> BinaryMutRule(rule: "H7", tok: "||", repl: "&&"),
+  #add -> BinaryMutRule(rule: "H10", tok: "+", repl: "-"),
+  #sub -> BinaryMutRule(rule: "H10", tok: "-", repl: "+"),
+  #mul -> BinaryMutRule(rule: "H10", tok: "*", repl: "+"),
+  _ -> #none,
+};
+
+/// Maps a binary operator token to its mutated replacement, or `#none`.
+binary_mutation_repl(op: Utf8String) -> Utf8String | #none = match op {
+  "+" -> "-",
+  "-" -> "+",
+  "*" -> "+",
+  "<" -> "<=",
+  "<=" -> "<",
+  ">" -> ">=",
+  ">=" -> ">",
+  "==" -> "!=",
+  "!=" -> "==",
+  "&&" -> "||",
+  "||" -> "&&",
+  _ -> #none,
+};
+
+/// Maps integer literal `"0"` / `"1"` to its constant-flip mutant, or `#none`.
+const_mutation_repl(lit: Utf8String) -> Utf8String | #none = match lit { "0" -> "1", "1" -> "0", _ -> #none };
+
+/// Wraps guard expression [raw] in a deterministic negation site (`!(raw)`).
+guard_negation_site(start: int, end: int, raw: Utf8String) -> MutationSite = MutationSite(
+  rule: "M_GUARD",
+  start:,
+  end:,
+  replacement: "!(" ++ raw ++ ")",
+);
+
+/// Caps [sites] deterministically to at most [max_mutants] entries (`max_mutants < 0` disables cap).
+cap_mutation_sites(sites: [MutationSite], max_mutants: int) -> [MutationSite] = if max_mutants < 0
+  || sites.len <= max_mutants { sites } else { sites.slice(0, max_mutants) };
+
+/// Returns `true` iff [b] starting at byte [pos] matches all bytes of [tb].
+local bytes_match_at(b: Bytes, pos: int, tb: Bytes) -> bool {
+  if pos + tb.len > b.len { false } else {
+    loop j {
+      initial .ok = true;
+      while j < tb.len && ok;
+      a = b[pos + j] else #outOfBounds -> NO_BYTE;
+      c = tb[j] else #outOfBounds -> NO_BYTE;
+      if a != c {
+        ok' = false;
+      };
+    }.ok
+  }
+}
+
+/// Skips a nested `/* ... */` block comment starting right after its opening `/*` at [start].
+local skip_block_comment(b: Bytes, start: int) -> int {
+  loop {
+    initial .i = start;
+    initial depth = 1;
+    while i + 1 < b.len && depth > 0;
+    c0 = b[i] else #outOfBounds -> NO_BYTE;
+    c1 = b[i + 1] else #outOfBounds -> NO_BYTE;
+    if c0 == BYTE_SLASH && c1 == BYTE_STAR {
+      depth' = depth + 1;
+      i' = i + COMMENT_DELIM_LEN;
+    } else if c0 == BYTE_STAR && c1 == BYTE_SLASH {
+      depth' = depth - 1;
+      i' = i + COMMENT_DELIM_LEN;
+    } else {
+      i' = i + 1;
+    };
+  }.i
+}
+
+/// Finds the first byte offset of binary operator [tok] inside [gap] outside `//` and nested `/* */`
+/// comments.
+///
+/// Mirrors `find_binop_outside_comments`.
+find_binop_outside_comments(gap: Utf8String, tok: Utf8String) -> int | #none {
+  b = gap.bytes();
+  tb = tok.bytes();
+  res = loop {
+    initial i = 0;
+    initial .hit = NO_BYTE;
+    while i < b.len && hit < 0;
+    c0 = b[i] else #outOfBounds -> NO_BYTE;
+    c1 = if i + 1 < b.len { b[i + 1] else #outOfBounds -> NO_BYTE } else { NO_BYTE };
+    if c0 == BYTE_SLASH && c1 == BYTE_SLASH {
+      i' = loop {
+        initial .k = i + COMMENT_DELIM_LEN;
+        while k < b.len && (b[k] else #outOfBounds -> NO_BYTE) != BYTE_NEWLINE;
+        k' = k + 1;
+      }.k;
+    } else if c0 == BYTE_SLASH && c1 == BYTE_STAR {
+      i' = skip_block_comment(b, i + COMMENT_DELIM_LEN);
+    } else if bytes_match_at(b, i, tb) {
+      hit' = i;
+    } else {
+      i' = i + 1;
+    };
+  }.hit;
+  if res < 0 then #none else res
+}
+
+/// Unwraps nested `#annotated` declaration wrappers around [id].
+local unwrap_annotated_id(ast: AstArena, id: DeclId) -> DeclId {
+  loop {
+    initial .cur = id;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> {
+        cur' = ad.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.cur
+}
+
+/// Returns `true` iff any annotation in [annots] is named `"foreign"`.
+local annots_have_foreign(annots: [Annot], it: StringInterner) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < annots.len && !hit;
+    found = match annots[i] {
+      #outOfBounds -> false,
+      a -> match interner_resolve(it, a.name) { #none -> false, nm -> nm == "foreign" },
+    };
+    if found {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Returns `true` iff declaration [id] carries `@foreign` on any wrapping annotation layer.
+local has_foreign_annot(ast: AstArena, id: DeclId, it: StringInterner) -> bool {
+  loop {
+    initial cur = id;
+    initial .hit = false;
+    initial done = false;
+    while !done;
+    match arena_decl(ast, cur) {
+      #annotated(ad) -> if annots_have_foreign(ad.annots, it) {
+        hit' = true;
+        done' = true;
+      } else {
+        cur' = ad.decl;
+      },
+      _ -> {
+        done' = true;
+      },
+    };
+  }.hit
+}
+
+/// Returns `true` iff any parameter in [params] has named type `"MainArgs"`.
+local params_have_main_args(ast: AstArena, it: StringInterner, params: [Param]) -> bool {
+  loop i {
+    initial .hit = false;
+    while i < params.len && !hit;
+    is_main = match params[i] {
+      #outOfBounds -> false,
+      p -> match p.ty {
+        #none -> false,
+        tid -> match arena_ty(ast, tid) {
+          #name(segs) -> segs.len == 1
+            && match segs[0] {
+              #outOfBounds -> false,
+              sym -> interner_resolve_or_empty(it, sym) == "MainArgs",
+            },
+          _ -> false,
+        },
+      },
+    };
+    if is_main {
+      hit' = true;
+    };
+  }.hit
+}
+
+/// Appends a guard negation site for [guard] onto [sites] when its span is valid.
+local push_guard_negation(
+  ast: AstArena,
+  source: Utf8String,
+  guard: ExprId,
+  sites: [MutationSite],
+) -> [MutationSite] = match arena_expr_span(ast, guard) {
+  #none -> sites,
+  sp -> {
+    lo = sp.start.raw;
+    hi = sp.end.raw;
+    if lo < 0 || hi < lo || hi > source.byte_len { sites } else {
+      sites.push(guard_negation_site(lo, hi, str_slice_bytes_safe(source, lo, hi)))
+    }
+  },
+};
+
+/// Emits any mutation sites directly anchored at expression [eid] (mirrors `emit_expr_site`).
+local emit_expr_site(
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String,
+  eid: ExprId,
+  sites: [MutationSite],
+) -> [MutationSite] = match arena_expr(ast, eid) {
+  #binary(b) -> match binary_mutation(b.op) {
+    #none -> sites,
+    rule -> {
+      lo = match arena_expr_span(ast, b.lhs) { #none -> 0, sp -> sp.end.raw };
+      hi = match arena_expr_span(ast, b.rhs) { #none -> 0, sp -> sp.start.raw };
+      if lo < 0 || hi < lo || hi > source.byte_len { sites } else {
+        gap = str_slice_bytes_safe(source, lo, hi);
+        match find_binop_outside_comments(gap, rule.tok) {
+          #none -> sites,
+          rel -> sites.push(
+            MutationSite(
+              rule: rule.rule,
+              start: lo + rel,
+              end: lo + rel + rule.tok.byte_len,
+              replacement: rule.repl,
+            ),
+          ),
+        }
+      }
+    },
+  },
+  #unary(u) -> if u.op == #not {
+    match arena_expr_span(ast, eid) {
+      #none -> sites,
+      sp -> match arena_expr_span(ast, u.operand) {
+        #none -> sites,
+        osp -> {
+          lo = osp.start.raw;
+          hi = osp.end.raw;
+          if lo < 0 || hi < lo || hi > source.byte_len { sites } else {
+            inner = str_slice_bytes_safe(source, lo, hi);
+            sites.push(
+              MutationSite(
+                rule: "M_NOT",
+                start: sp.start.raw,
+                end: sp.end.raw,
+                replacement: "(" ++ inner ++ ")",
+              ),
+            )
+          }
+        },
+      },
+    }
+  } else { sites },
+  #int(sym) -> match arena_expr_span(ast, eid) {
+    #none -> sites,
+    sp -> match interner_resolve(it, sym) {
+      #none -> sites,
+      lit -> match const_mutation_repl(lit) {
+        #none -> sites,
+        r -> sites.push(MutationSite(rule: "M_CONST", start: sp.start.raw, end: sp.end.raw, replacement: r)),
+      },
+    },
+  },
+  #if(ie) -> push_guard_negation(ast, source, ie.cond, sites),
+  #match(m) -> loop i {
+    initial .acc = sites;
+    while i < m.arms.len;
+    acc' = match m.arms[i] {
+      #outOfBounds -> acc,
+      arm -> match arm.guard { #none -> acc, g -> push_guard_negation(ast, source, g, acc) },
+    };
+  }.acc,
+  _ -> sites,
+};
+
+/// Collects all mutation sites reachable from function/method body [root] iteratively.
+local collect_body_sites(
+  ast: AstArena,
+  it: StringInterner,
+  source: Utf8String,
+  root: ExprId,
+  sites: [MutationSite],
+) -> [MutationSite] {
+  loop {
+    initial stack: [WalkNode] = [#walkExpr(root)];
+    initial .acc = sites;
+    while stack.len > 0;
+    last_idx = stack.len - 1;
+    rest = stack.slice(0, last_idx);
+    match stack[last_idx] {
+      #outOfBounds -> {
+        stack' = [];
+      },
+      #walkExpr(eid) -> {
+        acc' = emit_expr_site(ast, it, source, eid, acc);
+        stack' = push_expr_kids(ast, eid, rest);
+      },
+      #walkStmt(sid) -> {
+        stack' = push_stmt_kids(ast, sid, rest);
+      },
+    };
+  }.acc
+}
+
+/// Compares two [MutationSite] values by `(start, end, rule, replacement)`.
+local site_cmp(a: MutationSite, b: MutationSite) -> int {
+  if a.start != b.start { a.start - b.start } else if a.end != b.end { a.end - b.end } else {
+    rc = str_cmp_bytes(a.rule, b.rule);
+    if rc != 0 then rc else str_cmp_bytes(a.replacement, b.replacement)
+  }
+}
+
+/// Sorts [sites] by `(start, end, rule, replacement)` and deduplicates `(start, end, replacement)`.
+local sort_and_dedup_sites(sites: [MutationSite]) -> [MutationSite] {
+  sorted = loop i {
+    initial .acc: [MutationSite] = [];
+    while i < sites.len;
+    acc' = match sites[i] {
+      #outOfBounds -> acc,
+      item -> {
+        pos = loop j {
+          initial .p = 0;
+          while j < acc.len;
+          less = match acc[j] { #outOfBounds -> false, cur -> site_cmp(cur, item) <= 0 };
+          if less {
+            p' = j + 1;
+          };
+        }.p;
+        acc.slice(0, pos).push(item) ++ acc.slice(pos, acc.len)
+      },
+    };
+  }.acc;
+  loop i {
+    initial .out: [MutationSite] = [];
+    while i < sorted.len;
+    out' = match sorted[i] {
+      #outOfBounds -> out,
+      cur -> if out.len == 0 { out.push(cur) } else {
+        dup = match out[out.len - 1] {
+          #outOfBounds -> false,
+          prev -> prev.start == cur.start && prev.end == cur.end && prev.replacement == cur.replacement,
+        };
+        if dup then out else out.push(cur)
+      },
+    };
+  }.out
+}
+
+/// Collects sorted, deduplicated mutation sites from already-parsed [ast], [top_decls], [it], and [source].
+collect_mutation_sites_from_ast(
+  ast: AstArena,
+  top_decls: [DeclId],
+  it: StringInterner,
+  source: Utf8String,
+) -> [MutationSite] {
+  raw_sites = loop i {
+    initial .acc: [MutationSite] = [];
+    while i < top_decls.len;
+    acc' = match top_decls[i] {
+      #outOfBounds -> acc,
+      raw_id -> if has_foreign_annot(ast, raw_id, it) { acc } else {
+        inner = unwrap_annotated_id(ast, raw_id);
+        match arena_decl(ast, inner) {
+          #function(f) -> {
+            fname = interner_resolve_or_empty(it, f.name);
+            skip = str_starts_with(fname, "test_")
+              || str_starts_with(fname, "prop_")
+              || str_starts_with(fname, "__zed_u")
+              || params_have_main_args(ast, it, f.params)
+              || body_has_port_push(ast, f.body);
+            if skip then acc else collect_body_sites(ast, it, source, f.body, acc)
+          },
+          #method(m) -> {
+            fname = interner_resolve_or_empty(it, m.name);
+            skip = str_starts_with(fname, "test_")
+              || str_starts_with(fname, "prop_")
+              || str_starts_with(fname, "__zed_u")
+              || params_have_main_args(ast, it, m.params)
+              || body_has_port_push(ast, m.body);
+            if skip then acc else collect_body_sites(ast, it, source, m.body, acc)
+          },
+          _ -> acc,
+        }
+      },
+    };
+  }.acc;
+  sort_and_dedup_sites(raw_sites)
+}

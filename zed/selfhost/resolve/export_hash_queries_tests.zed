@@ -1,0 +1,481 @@
+//! Unit tests for `resolve.export_hash_queries` and `resolve.export_hash_queries_ast`
+//! (`R9-02c/scope-graph-resolver`).
+//!
+//! Mirrors: crates/zed-resolve/src/export_hash_queries.rs
+
+import hash.digest.{digest_eq};
+
+import hash.hasher.{hasher_new};
+
+import resolve.deps.ast.{
+  AstArena,
+  ast_arena_new,
+  ast_push_decl,
+  ast_push_expr,
+  ast_push_pat,
+  ast_push_stmt,
+  ast_push_type,
+};
+
+import resolve.deps.ast_decl.{
+  AstDeclImport,
+  AstDeclInterface,
+  AstDeclMethod,
+  AstDeclPush,
+  AstDeclStruct,
+  AstStructFieldImport,
+};
+
+import resolve.deps.ast_expr.{AstExprCall, AstExprField, AstExprInfixCall, AstRecordField};
+
+import resolve.deps.ast_ops.{AstCallArg};
+
+import resolve.deps.ast_stmt.{AstPushTarget, AstStmtPush};
+
+import resolve.deps.ast_ty.{AstPatCtor};
+
+import resolve.deps.intern.{StringInterner, SymId, interner_intern, interner_new};
+
+import resolve.export_hash_queries.{
+  CrossUnitRefSpec,
+  def_kind_namespace,
+  extract_unit_symbol_queries,
+  extract_unit_symbol_queries_from_ast,
+  format_dotted,
+  is_strictly_local_def_kind,
+  query_is_strictly_local_resolution,
+  query_qualified_receiver_units,
+};
+
+import resolve.export_hash_queries_ast.{symbol_query_key_lt};
+
+import resolve.export_hash_symbol.{
+  DefFingerprint,
+  SymbolQueryEntry,
+  SymbolQueryKey,
+  UnitExportFingerprints,
+  UnitSymbolQueries,
+  def_fingerprint_absent,
+  def_fingerprint_is_absent,
+  ns_index,
+  unit_export_fingerprints_empty,
+};
+
+import resolve.lookup.{ResolvedUnit};
+
+import resolve.model.{DefId, DefImportInfo, DefInfo, Namespace, Resolution, ScopeId, UnitId};
+
+import resolve.overload_arena.{OverloadArena};
+
+import resolve.unit_exports.{unit_exports_new};
+
+import resolve.walk_tables.{ResolutionTables};
+
+import span.types.{span_synthetic};
+
+/// Out-of-bounds test handle for negative lookup checks.
+local OOB_TEST_ID = 99999;
+
+/// Sentinel negative ID indicating a punned field or argument without an explicit value expression.
+local PUNNED_VALUE_ID = -1;
+
+/// Synthetic unit ID for the current compilation unit under test.
+local CUR_UNIT_RAW = 0;
+
+/// Synthetic unit ID for an imported upstream compilation unit.
+local UPSTREAM_UNIT_RAW = 1;
+
+/// Synthetic BLAKE3 tag for building distinct test fingerprints.
+local TEST_FP_TAG = 7;
+
+/// Bundle of interned test symbols for AST query extraction tests.
+struct TestSyms {
+  it: StringInterner,
+  pkg: SymId,
+  math: SymId,
+  m: SymId,
+  util: SymId,
+  helper: SymId,
+  sin: SymId,
+  vec2: SymId,
+  wild_val: SymId,
+  loc_val: SymId,
+  pun_rec: SymId,
+  pun_arg: SymId,
+  op: SymId,
+  port: SymId,
+  ctor: SymId,
+  recv: SymId,
+  base: SymId,
+  iface: SymId,
+}
+
+/// Constructed AST + resolved-unit fixture for end-to-end query extraction tests.
+struct QueryTestFixture {
+  arena: AstArena,
+  top_decls: [int],
+  resolved: ResolvedUnit,
+  interner: StringInterner,
+}
+
+/// Builds a synthetic non-absent [DefFingerprint] from [label].
+local make_test_fp(label: Utf8String) -> DefFingerprint = DefFingerprint(
+  digest: hasher_new(#module).write_tag(TEST_FP_TAG).write_str(label).finish,
+);
+
+/// Builds an empty [ResolutionTables] value for test fixtures.
+local empty_tables() -> ResolutionTables = ResolutionTables(
+  expr_res: Map(),
+  type_res: Map(),
+  pat_res: Map(),
+  decl_defs: Map(),
+  decl_all_defs: Map(),
+  call_arg_pun_res: Map(),
+  record_field_pun_res: Map(),
+  struct_import_res: Map(),
+);
+
+/// Checks whether [queries] contains an entry matching `(unit, sym, ns)`.
+local queries_has(queries: UnitSymbolQueries, unit: Utf8String, sym: Utf8String, ns: Namespace) -> bool {
+  dummy = SymbolQueryEntry(
+    key: SymbolQueryKey(target_unit: "", symbol_name: "", namespace: #nsValue),
+    fingerprint: def_fingerprint_absent(),
+  );
+  loop i {
+    initial .found = false;
+    while i < queries.entries.len && !found;
+    e = queries.entries[i] else #outOfBounds -> dummy;
+    found' = e.key.target_unit == unit
+      && e.key.symbol_name == sym
+      && ns_index(e.key.namespace) == ns_index(ns);
+  }.found
+}
+
+/// Checks that [queries.entries] is strictly ascending under [symbol_query_key_lt].
+local queries_is_sorted(queries: UnitSymbolQueries) -> bool {
+  dummy = SymbolQueryEntry(
+    key: SymbolQueryKey(target_unit: "", symbol_name: "", namespace: #nsValue),
+    fingerprint: def_fingerprint_absent(),
+  );
+  loop i {
+    initial .ok = true;
+    while i + 1 < queries.entries.len && ok;
+    a = queries.entries[i] else #outOfBounds -> dummy;
+    b = queries.entries[i + 1] else #outOfBounds -> dummy;
+    ok' = symbol_query_key_lt(a.key, b.key);
+  }.ok
+}
+
+/// Interns all symbol names used by the end-to-end AST query test fixture.
+local intern_test_syms() -> TestSyms {
+  (i1, pkg) = interner_intern(interner_new(), "pkg");
+  (i2, math) = interner_intern(i1, "math");
+  (i3, m) = interner_intern(i2, "m");
+  (i4, util) = interner_intern(i3, "util");
+  (i5, helper) = interner_intern(i4, "helper");
+  (i6, sin) = interner_intern(i5, "sin");
+  (i7, vec2) = interner_intern(i6, "Vec2");
+  (i8, wild_val) = interner_intern(i7, "wild_val");
+  (i9, loc_val) = interner_intern(i8, "loc_val");
+  (i10, pun_rec) = interner_intern(i9, "pun_rec");
+  (i11, pun_arg) = interner_intern(i10, "pun_arg");
+  (i12, op) = interner_intern(i11, "combine");
+  (i13, port) = interner_intern(i12, "out_port");
+  (i14, ctor) = interner_intern(i13, "Point");
+  (i15, recv) = interner_intern(i14, "Recv");
+  (i16, base) = interner_intern(i15, "Base");
+  (i17, iface) = interner_intern(i16, "Iface");
+  TestSyms(
+    it: i17,
+    pkg:,
+    math:,
+    m:,
+    util:,
+    helper:,
+    sin:,
+    vec2:,
+    wild_val:,
+    loc_val:,
+    pun_rec:,
+    pun_arg:,
+    op:,
+    port:,
+    ctor:,
+    recv:,
+    base:,
+    iface:,
+  )
+}
+
+/// Builds the AST expressions, types, patterns, and push statements for the end-to-end fixture.
+local push_expr_and_ty_nodes(a0: AstArena, s: TestSyms) -> (AstArena, int, int) {
+  sp = span_synthetic();
+  (a1, e_m) = ast_push_expr(a0, #exprName(s.m), sp);
+  (a2, _) = ast_push_expr(a1, #exprField(AstExprField(receiver: e_m, field: s.sin)), sp);
+  (a3, _) = ast_push_expr(a2, #exprName(s.wild_val), sp);
+  (a4, e_loc) = ast_push_expr(a3, #exprName(s.loc_val), sp);
+  (a5, _) = ast_push_expr(
+    a4,
+    #exprRecord([AstRecordField(name: s.pun_rec, value: PUNNED_VALUE_ID, span: sp)]),
+    sp,
+  );
+  (a6, _) = ast_push_expr(
+    a5,
+    #exprCall(
+      AstExprCall(callee: e_loc, args: [AstCallArg(label: s.pun_arg, value: PUNNED_VALUE_ID, span: sp)]),
+    ),
+    sp,
+  );
+  (a7, _) = ast_push_expr(a6, #exprInfixCall(AstExprInfixCall(op: s.op, lhs: e_loc, rhs: e_loc)), sp);
+  (a8, _) = ast_push_type(a7, #tyName([s.m, s.vec2]), sp);
+  (a9, _) = ast_push_pat(a8, #patCtor(AstPatCtor(path: [s.m, s.ctor], fields: [])), sp);
+  (a10, _) = ast_push_stmt(
+    a9,
+    #stmtPush(AstStmtPush(target: AstPushTarget(path: [s.m, s.port], port: #none, keys: []), value: e_loc)),
+    sp,
+  );
+  (a10, e_m, e_loc)
+}
+
+/// Builds the full [QueryTestFixture] combining imports, expressions, decls, and `ResolvedUnit`.
+local build_query_test_fixture() -> QueryTestFixture {
+  sp = span_synthetic();
+  s = intern_test_syms();
+  a0 = ast_arena_new(#dotAssign);
+  (a1, d_imp1) = ast_push_decl(
+    a0,
+    #declImport(AstDeclImport(path: [s.pkg, s.math], kind: #importUnit(s.m), pin: #none)),
+    sp,
+  );
+  (a2, d_imp2) = ast_push_decl(
+    a1,
+    #declImport(AstDeclImport(path: [s.pkg, s.util], kind: #importSelective([s.helper]), pin: #none)),
+    sp,
+  );
+  (a3, e_m, e_loc) = push_expr_and_ty_nodes(a2, s);
+  (a4, d_meth) = ast_push_decl(
+    a3,
+    #declMethod(
+      AstDeclMethod(
+        local_kw: false,
+        receiver: s.recv,
+        name: s.sin,
+        params: [],
+        ret_ty: PUNNED_VALUE_ID,
+        body: e_loc,
+        tests: [],
+      ),
+    ),
+    sp,
+  );
+  (a5, d_st) = ast_push_decl(
+    a4,
+    #declStruct(
+      AstDeclStruct(
+        local_kw: false,
+        name: s.ctor,
+        type_params: [],
+        fields: [#sfImport(AstStructFieldImport(path: [s.m, s.base], args: [], span: sp))],
+      ),
+    ),
+    sp,
+  );
+  (a6, d_if) = ast_push_decl(
+    a5,
+    #declInterface(
+      AstDeclInterface(
+        local_kw: false,
+        name: s.iface,
+        type_params: [],
+        members: [#ifImport(AstStructFieldImport(path: [s.m, s.iface], args: [], span: sp))],
+      ),
+    ),
+    sp,
+  );
+  (a7, d_push) = ast_push_decl(
+    a6,
+    #declPush(AstDeclPush(target: AstPushTarget(path: [s.m, s.port], port: #none, keys: []), value: e_loc)),
+    sp,
+  );
+  resolved = build_query_test_resolved(s, e_m, e_loc);
+  QueryTestFixture(
+    arena: a7,
+    top_decls: [d_imp1, d_imp2, d_meth, d_st, d_if, d_push],
+    resolved:,
+    interner: s.it,
+  )
+}
+
+/// Builds the [ResolvedUnit] table for [build_query_test_fixture].
+local build_query_test_resolved(s: TestSyms, e_m: int, e_loc: int) -> ResolvedUnit {
+  sp = span_synthetic();
+  def_local = DefInfo(
+    name: s.loc_val,
+    kind: #dkParam,
+    visibility: #visLocal,
+    unit: UnitId(raw: CUR_UNIT_RAW),
+    scope: ScopeId(raw: 0),
+    span: sp,
+    is_top: false,
+  );
+  def_upstream = DefInfo(
+    name: s.sin,
+    kind: #dkFunc,
+    visibility: #visPublic,
+    unit: UnitId(raw: UPSTREAM_UNIT_RAW),
+    scope: ScopeId(raw: 0),
+    span: sp,
+    is_top: true,
+  );
+  er0: Map(int, Resolution) = Map();
+  er1 = er0.set(e_m, #resUnitQual(UnitId(raw: UPSTREAM_UNIT_RAW))).set(e_loc, #resSingle(DefId(raw: 0)));
+  ResolvedUnit(
+    unit: UnitId(raw: CUR_UNIT_RAW),
+    root_scope: ScopeId(raw: 0),
+    defs: [def_local, def_upstream],
+    scopes: [],
+    overloads: OverloadArena(chains: [], entries: []),
+    exports: unit_exports_new(),
+    tables: empty_tables() with { expr_res = er1 },
+    errors: [],
+  )
+}
+
+/// Verifies helper edge branches matching Rust `export_hash_queries::tests::query_helper_edge_branches`.
+local test_query_helper_edge_branches() -> bool {
+  sp = span_synthetic();
+  (it1, sym_a) = interner_intern(interner_new(), "pkg");
+  (it2, sym_b) = interner_intern(it1, "math");
+  (arena1, eid_lit) = ast_push_expr(ast_arena_new(#dotAssign), #exprBool(true), sp);
+  (arena2, eid_name) = ast_push_expr(arena1, #exprName(sym_b), sp);
+  empty_alias: Map(int, [Utf8String]) = Map();
+  alias_map = empty_alias.set(sym_b.raw, ["pkg.math"]);
+
+  no_lit = match query_qualified_receiver_units(arena2, eid_lit, alias_map) { #none -> true, _ -> false };
+  no_oob = match query_qualified_receiver_units(arena2, OOB_TEST_ID, alias_map) { #none -> true, _ -> false };
+  hit_name = match query_qualified_receiver_units(arena2, eid_name, alias_map) {
+    #none -> false,
+    us -> us.len == 1,
+  };
+
+  local_param_def = DefInfo(
+    name: sym_a,
+    kind: #dkParam,
+    visibility: #visLocal,
+    unit: UnitId(raw: CUR_UNIT_RAW),
+    scope: ScopeId(raw: 0),
+    span: sp,
+    is_top: false,
+  );
+  same_func_def = DefInfo(
+    name: sym_b,
+    kind: #dkFunc,
+    visibility: #visPublic,
+    unit: UnitId(raw: CUR_UNIT_RAW),
+    scope: ScopeId(raw: 0),
+    span: sp,
+    is_top: true,
+  );
+  resolved = ResolvedUnit(
+    unit: UnitId(raw: CUR_UNIT_RAW),
+    root_scope: ScopeId(raw: 0),
+    defs: [local_param_def, same_func_def],
+    scopes: [],
+    overloads: OverloadArena(chains: [], entries: []),
+    exports: unit_exports_new(),
+    tables: empty_tables(),
+    errors: [],
+  );
+
+  oob_not_local = !query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: OOB_TEST_ID)));
+  param_is_local = query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: 0)));
+  func_not_local = !query_is_strictly_local_resolution(resolved, #resSingle(DefId(raw: 1)));
+
+  prel_ns = ns_index(def_kind_namespace(#dkPrelude(false), #nsType)) == ns_index(#nsType);
+  imp_info = DefImportInfo(target_unit: UnitId(raw: CUR_UNIT_RAW), target_def: PUNNED_VALUE_ID);
+  imp_ns = ns_index(def_kind_namespace(#dkImport(imp_info), #nsValue)) == ns_index(#nsValue);
+  struct_ns = ns_index(def_kind_namespace(#dkStruct, #nsValue)) == ns_index(#nsType);
+  dotted_ok = format_dotted(it2, [sym_a, sym_b]) == "pkg.math";
+  kind_local_ok = is_strictly_local_def_kind(false, #dkLocal)
+    && !is_strictly_local_def_kind(true, #dkFunc)
+    && is_strictly_local_def_kind(true, #dkValue);
+
+  no_lit
+    && no_oob
+    && hit_name
+    && oob_not_local
+    && param_is_local
+    && func_not_local
+    && prel_ns
+    && imp_ns
+    && struct_ns
+    && dotted_ok
+    && kind_local_ok
+}
+
+/// Verifies backward-compatible [extract_unit_symbol_queries] deduplication and fingerprint lookup.
+local test_extract_from_ref_specs() -> bool {
+  fp_sin = make_test_fp("pkg.math::sin");
+  base_fps = unit_export_fingerprints_empty();
+  math_fps = base_fps with { value_fps = base_fps.value_fps.set("sin", fp_sin) };
+  upstream: Map(Utf8String, UnitExportFingerprints) = Map();
+  upstream2 = upstream.set("pkg.math", math_fps);
+  refs = [
+    CrossUnitRefSpec(target_unit: "pkg.math", symbol_name: "sin", namespace: #nsValue),
+    CrossUnitRefSpec(target_unit: "pkg.math", symbol_name: "sin", namespace: #nsValue),
+    CrossUnitRefSpec(target_unit: "pkg.math", symbol_name: "missing", namespace: #nsType),
+  ];
+  q = extract_unit_symbol_queries(refs, upstream2);
+  dummy = SymbolQueryEntry(
+    key: SymbolQueryKey(target_unit: "", symbol_name: "", namespace: #nsValue),
+    fingerprint: def_fingerprint_absent(),
+  );
+  e0 = q.entries[0] else #outOfBounds -> dummy;
+  e1 = q.entries[1] else #outOfBounds -> dummy;
+  q.entries.len == 2
+    && digest_eq(e0.fingerprint.digest, fp_sin.digest)
+    && def_fingerprint_is_absent(e1.fingerprint)
+}
+
+/// Verifies full AST + ResolvedUnit extraction covering imports, member access, types, patterns, push
+/// targets, wildcards, strictly-local suppression, and canonical sorting.
+local test_extract_unit_symbol_queries_from_ast() -> bool {
+  fx = build_query_test_fixture();
+  unames0: Map(int, Utf8String) = Map();
+  unit_names = unames0.set(UPSTREAM_UNIT_RAW, "pkg.math");
+  fp_sin = make_test_fp("pkg.math::sin");
+  base_fps = unit_export_fingerprints_empty();
+  math_fps = base_fps with { value_fps = base_fps.value_fps.set("sin", fp_sin) };
+  up0: Map(Utf8String, UnitExportFingerprints) = Map();
+  upstream = up0.set("pkg.math", math_fps);
+
+  queries = extract_unit_symbol_queries_from_ast(
+    fx.arena,
+    fx.top_decls,
+    fx.resolved,
+    fx.interner,
+    unit_names,
+    ["pkg.prelude"],
+    upstream,
+  );
+
+  queries_is_sorted(queries)
+    && queries_has(queries, "pkg.math", "sin", #nsValue)
+    && queries_has(queries, "pkg.math", "Vec2", #nsType)
+    && queries_has(queries, "pkg.math", "Point", #nsType)
+    && queries_has(queries, "pkg.math", "out_port", #nsValue)
+    && queries_has(queries, "pkg.math", "Base", #nsType)
+    && queries_has(queries, "pkg.math", "Iface", #nsType)
+    && queries_has(queries, "pkg.util", "helper", #nsValue)
+    && queries_has(queries, "pkg.util", "helper", #nsType)
+    && queries_has(queries, "pkg.prelude", "wild_val", #nsValue)
+    && queries_has(queries, "pkg.prelude", "pun_rec", #nsValue)
+    && queries_has(queries, "pkg.prelude", "pun_arg", #nsValue)
+    && queries_has(queries, "pkg.prelude", "combine", #nsValue)
+    && queries_has(queries, "pkg.prelude", "Recv", #nsType)
+    && !queries_has(queries, "pkg.prelude", "loc_val", #nsValue)
+} test {
+  test_query_helper_edge_branches() -> true,
+  test_extract_from_ref_specs() -> true,
+  test_extract_unit_symbol_queries_from_ast() -> true,
+}

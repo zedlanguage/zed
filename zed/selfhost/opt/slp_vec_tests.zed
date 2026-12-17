@@ -1,0 +1,149 @@
+//! Executable pure-Zed unit tests for `opt.slp_vec`, `opt.slp_vec_analyze`, and `opt.slp_vec_score`.
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
+
+import opt.slp_vec.{slp_config_for_target};
+
+import opt.slp_vec_score.{plan_strict_ieee_slp};
+
+import opt.vectorize.types.{simd_target_avx2, simd_target_neon};
+
+import span.types.{span_synthetic};
+
+import intern.interner.{sym_id};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_record_cryptosafe,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+
+import zir.facts.{domain_summary_from_interval, edge_fact_typed, int_interval_closed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir.{ZirModule};
+
+/// Named integer constants for ZIR SLP fixture tests.
+local T = { #zero -> 0, #one -> 1, #two -> 2, #four -> 4, #ten -> 10 };
+
+/// Builds a 2-lane chained `f64` SLP tree (`(a0+b0)*c0` and `(a1+b1)*c1`) with 4 parameters.
+local build_chained_f64_module() -> ZirModule {
+  ev: [ValueId] = [];
+  sp = span_synthetic();
+  f64_f = edge_fact_typed(#f64);
+  b0 = builder_new();
+  ps = [param_spec_new(f64_f), param_spec_new(f64_f), param_spec_new(f64_f), param_spec_new(f64_f)];
+  (b1, _, rid, p) = match builder_begin_function(b0, sym_id(T[#one]), ps, true, sp) {
+    #err(_) -> (b0, T[#zero], T[#zero], ev),
+    ok -> ok,
+  };
+  a0 = p[0] else #outOfBounds -> 0;
+  b_0 = p[1] else #outOfBounds -> 0;
+  a1 = p[2] else #outOfBounds -> 0;
+  b_1 = p[3] else #outOfBounds -> 0;
+  (b2, _, s0) = match builder_emit_prim(b1, rid, #add, [a0, b_0], f64_f, sp) {
+    #err(_) -> (b1, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b3, _, s1) = match builder_emit_prim(b2, rid, #add, [a1, b_1], f64_f, sp) {
+    #err(_) -> (b2, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b4, _, m0) = match builder_emit_prim(b3, rid, #mul, [s0, s0], f64_f, sp) {
+    #err(_) -> (b3, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b5, _, m1) = match builder_emit_prim(b4, rid, #mul, [s1, s1], f64_f, sp) {
+    #err(_) -> (b4, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b6 = match builder_set_region_results(b5, rid, [m0, m1]) { #err(_) -> b5, ok -> ok };
+  builder_finish(b6)
+}
+
+/// Verifies profitable 2-lane chained `f64` SLP packing and connected `tree_group` unioning.
+local slp_chained_f64_profitable_test() -> bool {
+  m = build_chained_f64_module();
+  cfg = slp_config_for_target(simd_target_neon());
+  plan = plan_strict_ieee_slp(m, cfg);
+  plan.packs.len == T[#two]
+    && plan.packed_nodes == T[#four]
+    && plan.rejected_unprofitable == T[#zero]
+    && match plan.packs[0] {
+      #outOfBounds -> false,
+      p0 -> match plan.packs[1] { #outOfBounds -> false, p1 -> p0.tree_group == p1.tree_group },
+    }
+} test { slp_chained_f64_profitable_test() -> true }
+
+/// Verifies `@cryptosafe` rejection of float packs and `i64` overflow proof acceptance/rejection.
+local slp_cryptosafe_and_i64_overflow_test() -> bool {
+  ev: [ValueId] = [];
+  sp = span_synthetic();
+  f64_f = edge_fact_typed(#f64);
+  b0 = builder_new();
+  (b1, fid, rid, p) = match builder_begin_function(
+    b0,
+    sym_id(T[#one]),
+    [param_spec_new(f64_f), param_spec_new(f64_f)],
+    true,
+    sp,
+  ) {
+    #err(_) -> (b0, T[#zero], T[#zero], ev),
+    ok -> ok,
+  };
+  b2 = builder_record_cryptosafe(b1, fid);
+  x0 = p[0] else #outOfBounds -> 0;
+  x1 = p[1] else #outOfBounds -> 0;
+  (b3, _, s0) = match builder_emit_prim(b2, rid, #add, [x0, x0], f64_f, sp) {
+    #err(_) -> (b2, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b4, _, s1) = match builder_emit_prim(b3, rid, #add, [x1, x1], f64_f, sp) {
+    #err(_) -> (b3, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b5 = match builder_set_region_results(b4, rid, [s0, s1]) { #err(_) -> b4, ok -> ok };
+  mc = builder_finish(b5);
+  pc = plan_strict_ieee_slp(mc, slp_config_for_target(simd_target_avx2()));
+  ok_crypto = pc.has_cryptosafe && pc.packs.len == T[#zero] && pc.rejected_cryptosafe == T[#two];
+  bounded_f = edge_fact_typed(#int) with {
+    domain = domain_summary_from_interval(int_interval_closed(T[#zero], T[#ten])),
+  };
+  unbounded_f = edge_fact_typed(#int);
+  c0 = builder_new();
+  (c1, _, crid, cp) = match builder_begin_function(
+    c0,
+    sym_id(T[#two]),
+    [param_spec_new(bounded_f), param_spec_new(unbounded_f)],
+    true,
+    sp,
+  ) {
+    #err(_) -> (c0, T[#zero], T[#zero], ev),
+    ok -> ok,
+  };
+  bp0 = cp[0] else #outOfBounds -> 0;
+  up1 = cp[1] else #outOfBounds -> 0;
+  (c2, _, k10) = match builder_emit_const(c1, crid, #int(T[#ten]), bounded_f, sp) {
+    #err(_) -> (c1, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (c3, _, bad0) = match builder_emit_prim(c2, crid, #add, [up1, k10], unbounded_f, sp) {
+    #err(_) -> (c2, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (c4, _, bad1) = match builder_emit_prim(c3, crid, #add, [up1, bp0], unbounded_f, sp) {
+    #err(_) -> (c3, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  c5 = match builder_set_region_results(c4, crid, [bad0, bad1]) { #err(_) -> c4, ok -> ok };
+  mo = builder_finish(c5);
+  po = plan_strict_ieee_slp(mo, slp_config_for_target(simd_target_neon()));
+  ok_ovf = po.packs.len == T[#zero] && po.rejected_overflow == T[#two];
+  ok_crypto && ok_ovf
+} test { slp_cryptosafe_and_i64_overflow_test() -> true }

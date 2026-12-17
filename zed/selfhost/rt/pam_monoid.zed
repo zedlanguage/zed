@@ -2,7 +2,43 @@
 
 import rt.pam_f64.{ExactF64Acc, NumericWordError};
 
-import rt.pam_types.{PamVal};
+import rt.pam_types.{PamVal, pam_val_cmp};
+
+import rt.word.{Word, word_as_f64_bits, word_as_int, word_atom, word_int};
+
+import rt.word_atoms.{tag_atom, tag_f64, tag_heap_ptr, tag_int, tag_small_bytes, tag_small_str, tag_unit};
+
+import rt.word_f64.{f64_to_bits};
+
+/// Bit width of signed `i128` wrapping summation (`128`).
+local I128_BITS = 128;
+
+/// Bit index of the signed `i128` sign bit (`127`).
+local I128_SIGN_BIT = 127;
+
+/// Maximum binary-decomposition tree depth (`64`).
+local CANON_F64_DEPTH = 64;
+
+/// IEEE-754 binary64 sign bit shift (`63`).
+local F64_SIGN_SHIFT = 63;
+
+/// IEEE-754 binary64 exponent shift (`52`).
+local F64_EXP_SHIFT = 52;
+
+/// IEEE-754 binary64 exponent bitmask (`0x7ff = 2047`).
+local F64_EXP_MASK = 2047;
+
+/// IEEE-754 binary64 exponent bias (`1023`).
+local F64_EXP_BIAS = 1023;
+
+/// IEEE-754 binary64 subnormal minimum exponent (`-1074`).
+local F64_SUBNORMAL_EXP = -1074;
+
+/// IEEE-754 binary64 mantissa implicit leading bit (`1 << 52`).
+local F64_IMPLICIT_BIT = 4503599627370496;
+
+/// IEEE-754 binary64 mantissa bitmask (`(1 << 52) - 1`).
+local F64_MANT_MASK = 4503599627370495;
 
 /// Universal associative summary value stored in every PAM node.
 ///
@@ -42,18 +78,112 @@ struct PamMonoid {
   combine: (PamSummary, PamSummary) -> PamSummary,
 }
 
+/// Exact right-to-left binary-decomposition `f64` reducer (`design/03-03 §3.4`).
+///
+/// ## Fields
+/// - [blocks]: Fixed 64-slot table of power-of-two subtree sums (`blocks[h]` holds a `2^h` block).
+/// - [mask]: Bitmask of populated block heights (numerically equal to total elements pushed).
+struct CanonicalF64Sum { blocks: [f64], mask: int }
+
+/// Wraps an arbitrary-precision integer [x] to signed two's-complement 128-bit range (`i128::wrapping_add`).
+local wrap_i128(x: int) -> int {
+  mod128 = shl(1, I128_BITS);
+  sign_bit = shl(1, I128_SIGN_BIT);
+  u = bitAnd(x, mod128 - 1);
+  if u >= sign_bit then u - mod128 else u
+}
+
+/// Returns the synthetic `Word` tag discriminant corresponding to a [PamVal] variant.
+local pam_val_word_tag(v: PamVal) -> int = match v {
+  #unit -> tag_unit(),
+  #int(_) -> tag_int(),
+  #f64(_) -> tag_f64(),
+  #word(w) -> w.tag,
+  #atom(_) -> tag_atom(),
+  #str(_) -> tag_small_str(),
+  #bytes(_) -> tag_small_bytes(),
+  (#pair(_, _) | #patchOk(_) | #patchAtom(_) | #slot(_)) -> tag_heap_ptr(),
+};
+
+/// Computes `2.0^e` as an exact IEEE-754 `f64` via binary exponentiation.
+local pow2_f64(e: int) -> f64 {
+  neg = e < 0;
+  steps = if neg then -e else e;
+  step_base = if neg then 0.5 else 2.0;
+  loop {
+    initial rem = steps;
+    initial base = step_base;
+    initial .acc = 1.0;
+    while rem > 0;
+    acc' = if bitAnd(rem, 1) != 0 then acc * base else acc;
+    base' = base * base;
+    rem' = shr(rem, 1);
+  }.acc
+}
+
+/// Reconstructs an IEEE-754 `f64` from its unsigned 64-bit bit pattern [bits].
+local f64_from_bits(bits: int) -> f64 {
+  neg = bitAnd(shr(bits, F64_SIGN_SHIFT), 1) != 0;
+  exp = bitAnd(shr(bits, F64_EXP_SHIFT), F64_EXP_MASK);
+  mant = bitAnd(bits, F64_MANT_MASK);
+  mag = if exp == F64_EXP_MASK { if mant == 0 then 1.0 / 0.0 else 0.0 / 0.0 } else if exp == 0 {
+    if mant == 0 { 0.0 } else {
+      loop k {
+        initial .sum = 0.0;
+        initial m = mant;
+        while k < F64_EXP_SHIFT && m > 0;
+        sum' = if bitAnd(m, 1) != 0 then sum + pow2_f64(F64_SUBNORMAL_EXP + k) else sum;
+        m' = shr(m, 1);
+      }.sum
+    }
+  } else {
+    sig = bitOr(F64_IMPLICIT_BIT, mant);
+    unbiased = exp - F64_EXP_BIAS - F64_EXP_SHIFT;
+    loop k {
+      initial .sum = 0.0;
+      initial m = sig;
+      while k <= F64_EXP_SHIFT && m > 0;
+      sum' = if bitAnd(m, 1) != 0 then sum + pow2_f64(unbiased + k) else sum;
+      m' = shr(m, 1);
+    }.sum
+  };
+  if !(mag == mag) then mag else if neg then -mag else mag
+}
+
+/// Canonicalizes any NaN value to Zed's quiet canonical NaN payload.
+canon_f64(value: f64) -> f64 = if !(value == value) then 0.0 / 0.0 else value;
+
+/// Fallible projection of [w] into a signed 64-bit integer matching `TryAsI64 for Word`.
+word_try_as_i64(w: Word) -> #ok(int) | #err(NumericWordError) = match word_as_int(w) {
+  #none -> #err(NumericWordError(expected: "int", actual_tag: w.tag)),
+  n -> #ok(n),
+};
+
+/// Fallible projection of [w] into an IEEE-754 `f64` matching `TryAsF64 for Word`.
+word_try_as_f64(w: Word) -> #ok(f64) | #err(NumericWordError) = match word_as_f64_bits(w) {
+  #none -> #err(NumericWordError(expected: "f64", actual_tag: w.tag)),
+  bits -> #ok(f64_from_bits(bits)),
+};
+
+/// Fallible projection of [v] into a signed 64-bit integer for `CheckedSumI64`.
+pam_val_try_as_i64(v: PamVal) -> #ok(int) | #err(NumericWordError) = match v {
+  #int(n) -> #ok(n),
+  #word(w) -> word_try_as_i64(w),
+  _ -> #err(NumericWordError(expected: "int", actual_tag: pam_val_word_tag(v))),
+};
+
+/// Total projection of [v] into a signed 64-bit integer for `SumI64`.
+pam_val_as_i64(v: PamVal) -> int = match pam_val_try_as_i64(v) { #ok(n) -> n, #err(_) -> 0 };
+
+/// Fallible projection of [v] into an IEEE-754 `f64` for `CheckedExactF64Sum`.
+pam_val_try_as_f64(v: PamVal) -> #ok(f64) | #err(NumericWordError) = match v {
+  #f64(x) -> #ok(x),
+  #word(w) -> word_try_as_f64(w),
+  _ -> #err(NumericWordError(expected: "f64", actual_tag: pam_val_word_tag(v))),
+};
+
 /// Computes a node summary from optional left/right child summaries and the node's own `(key, val)` entry
 /// without redundant identity combines.
-///
-/// ## Params
-/// - [m]: Active [PamMonoid].
-/// - [left]: Optional left subtree summary.
-/// - [key]: Node key.
-/// - [val]: Node value.
-/// - [right]: Optional right subtree summary.
-///
-/// ## Returns
-/// Combined subtree [PamSummary].
 combine_node_summary(
   m: PamMonoid,
   left: PamSummary | #none,
@@ -69,11 +199,174 @@ combine_node_summary(
 }
 
 /// Zero-sized augmentation monoid (`SizeOnly`) maintaining only native subtree sizes.
-///
-/// ## Returns
-/// `SizeOnly` [PamMonoid].
 monoid_size_only() -> PamMonoid = PamMonoid(
   identity: () -> #unit,
   from_entry: (_k: PamVal, _v: PamVal) -> #unit,
   combine: (_l: PamSummary, _r: PamSummary) -> #unit,
 );
+
+/// Exact wrapping signed 128-bit integer summation monoid (`SumI64`).
+monoid_sum_i64() -> PamMonoid = PamMonoid(
+  identity: () -> #sumI64(0),
+  from_entry: (_k: PamVal, v: PamVal) -> #sumI64(wrap_i128(pam_val_as_i64(v))),
+  combine: (left: PamSummary, right: PamSummary) -> match left {
+    #sumI64(l) -> match right { #sumI64(r) -> #sumI64(wrap_i128(l + r)), _ -> left },
+    _ -> right,
+  },
+);
+
+/// Checked associative signed 128-bit integer summation monoid (`CheckedSumI64`), propagating the leftmost
+/// [NumericWordError] associatively.
+monoid_checked_sum_i64() -> PamMonoid = PamMonoid(
+  identity: () -> #checkedSumOk(0),
+  from_entry: (_k: PamVal, v: PamVal) -> match pam_val_try_as_i64(v) {
+    #ok(n) -> #checkedSumOk(wrap_i128(n)),
+    #err(e) -> #checkedSumErr(e),
+  },
+  combine: (left: PamSummary, right: PamSummary) -> match left {
+    #checkedSumErr(e) -> #checkedSumErr(e),
+    #checkedSumOk(l) -> match right {
+      #checkedSumOk(r) -> #checkedSumOk(wrap_i128(l + r)),
+      #checkedSumErr(e) -> #checkedSumErr(e),
+      _ -> left,
+    },
+    _ -> right,
+  },
+);
+
+/// Associative and idempotent `(min, max)` semilattice over entry values (`MinMax`).
+monoid_min_max() -> PamMonoid = PamMonoid(
+  identity: () -> #minMaxEmpty,
+  from_entry: (_k: PamVal, v: PamVal) -> #minMax(lo: v, hi: v),
+  combine: (left: PamSummary, right: PamSummary) -> match left {
+    #minMaxEmpty -> right,
+    #minMax(lmin, lmax) -> match right {
+      #minMaxEmpty -> left,
+      #minMax(rmin, rmax) -> {
+        lo = if pam_val_cmp(lmin, rmin) != #gt then lmin else rmin;
+        hi = if pam_val_cmp(lmax, rmax) != #lt then lmax else rmax;
+        #minMax(lo:, hi:)
+      },
+      _ -> left,
+    },
+    _ -> right,
+  },
+);
+
+/// Composite augmentation monoid pairing two independent [PamMonoid] dictionaries (`PairMonoid<A, B>`).
+monoid_pair(a: PamMonoid, b: PamMonoid) -> PamMonoid {
+  id_a = a.identity;
+  id_b = b.identity;
+  fe_a = a.from_entry;
+  fe_b = b.from_entry;
+  cb_a = a.combine;
+  cb_b = b.combine;
+  PamMonoid(
+    identity: () -> #pair(id_a(), id_b()),
+    from_entry: (k: PamVal, v: PamVal) -> #pair(fe_a(k, v), fe_b(k, v)),
+    combine: (left: PamSummary, right: PamSummary) -> match left {
+      #pair(la, lb) -> match right { #pair(ra, rb) -> #pair(cb_a(la, ra), cb_b(lb, rb)), _ -> left },
+      _ -> right,
+    },
+  )
+}
+
+/// Creates a 64-entry zeroed block buffer for [CanonicalF64Sum].
+local make_zero_f64_blocks() -> [f64] = loop i {
+  initial .out: [f64] = [];
+  while i < CANON_F64_DEPTH;
+  out' = out.push(0.0);
+}.out;
+
+/// Counts trailing zero bits of a positive integer [m].
+local ctz_positive(m: int) -> int = loop {
+  initial x = m;
+  initial .k = 0;
+  while x > 0 && bitAnd(x, 1) == 0;
+  x' = shr(x, 1);
+  k' = k + 1;
+}.k;
+
+/// Creates an empty canonical binary-decomposition accumulator (`finish() == -0.0`).
+canonical_f64_sum_new() -> CanonicalF64Sum = CanonicalF64Sum(blocks: make_zero_f64_blocks(), mask: 0);
+
+/// Returns the number of elements pushed into [acc] so far.
+canonical_f64_sum_len(acc: CanonicalF64Sum) -> int = acc.mask;
+
+/// Returns `true` iff zero elements have been pushed into [acc].
+canonical_f64_sum_is_empty(acc: CanonicalF64Sum) -> bool = acc.mask == 0;
+
+/// Pushes the next `f64` [value] into [acc] in canonical order, merging complete power-of-two blocks on
+/// carry.
+canonical_f64_sum_push(acc: CanonicalF64Sum, value: f64) -> CanonicalF64Sum {
+  st = loop {
+    initial .cur = canon_f64(value);
+    initial .m = acc.mask;
+    initial .h: int[0..] = 0;
+    while h < CANON_F64_DEPTH && bitAnd(shr(m, h), 1) != 0;
+    prev = acc.blocks[h] else #outOfBounds -> 0.0;
+    m' = bitXor(m, shl(1, h));
+    cur' = canon_f64(prev + cur);
+    h' = h + 1;
+  };
+  if st.h < CANON_F64_DEPTH {
+    next_blocks = acc.blocks.set(st.h, st.cur) else #outOfBounds -> acc.blocks;
+    CanonicalF64Sum(blocks: next_blocks, mask: bitOr(st.m, shl(1, st.h)))
+  } else { CanonicalF64Sum(blocks: acc.blocks, mask: st.m) }
+}
+
+/// Folds active power-of-two blocks right-to-left, yielding the bit-identical `design/03-03 §3.4` sum (`-0.0`
+/// if empty).
+canonical_f64_sum_finish(acc: CanonicalF64Sum) -> f64 = if acc.mask == 0 { -0.0 } else {
+  low = ctz_positive(acc.mask);
+  rem0 = bitAnd(acc.mask, acc.mask - 1);
+  val0 = acc.blocks[low] else #outOfBounds -> 0.0;
+  loop {
+    initial rem = rem0;
+    initial .cur = val0;
+    while rem > 0;
+    h = ctz_positive(rem);
+    blk = acc.blocks[h] else #outOfBounds -> 0.0;
+    cur' = canon_f64(blk + cur);
+    rem' = bitAnd(rem, rem - 1);
+  }.cur
+};
+
+/// Reduces [values] bit-identically to `design/03-03 §3.4` binary-decomposition summation.
+canonical_f64_sum_reduce_slice(values: [f64]) -> f64 {
+  acc = loop i {
+    initial .st = canonical_f64_sum_new();
+    while i < values.len;
+    v = values[i] else #outOfBounds -> 0.0;
+    st' = canonical_f64_sum_push(st, v);
+  }.st;
+  canonical_f64_sum_finish(acc)
+}
+
+/// Verifies `SumI64`, `CheckedSumI64`, `MinMax`, `PairMonoid`, `combine_node_summary`, and `CanonicalF64Sum`.
+local pam_monoid_self_test() -> bool {
+  sum_m = monoid_sum_i64();
+  s_comb = combine_node_summary(sum_m, #sumI64(10), #int(1), #int(20), #sumI64(30));
+  sum_ok = match s_comb { #sumI64(v) -> v == 60, _ -> false };
+  chk_m = monoid_checked_sum_i64();
+  fe_chk = chk_m.from_entry;
+  cb_chk = chk_m.combine;
+  e1 = fe_chk(#int(0), #word(word_atom(7)));
+  e2 = fe_chk(#int(1), #str("bad"));
+  ok_v = fe_chk(#int(2), #word(word_int(5)));
+  chk_ok = match cb_chk(cb_chk(ok_v, e1), e2) {
+    #checkedSumErr(err) -> err.actual_tag == tag_atom(),
+    _ -> false,
+  };
+  mm_m = monoid_min_max();
+  pair_m = monoid_pair(sum_m, mm_m);
+  fe_p = pair_m.from_entry;
+  cb_p = pair_m.combine;
+  p_res = cb_p(fe_p(#int(0), #int(8)), fe_p(#int(1), #int(3)));
+  pair_ok = match p_res { #pair(#sumI64(11), #minMax(lo: #int(3), hi: #int(8))) -> true, _ -> false };
+  empty_bits = f64_to_bits(canonical_f64_sum_reduce_slice([]));
+  neg_zero_ok = empty_bits == f64_to_bits(-0.0);
+  tree3 = canonical_f64_sum_reduce_slice([0.1, 0.2, 0.3]);
+  tree3_ok = f64_to_bits(tree3) == f64_to_bits(0.1 + 0.2 + 0.3);
+  sum_ok && chk_ok && pair_ok && neg_zero_ok && tree3_ok
+} test { pam_monoid_self_test() -> true }

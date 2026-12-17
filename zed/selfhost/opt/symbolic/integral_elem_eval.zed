@@ -1,0 +1,473 @@
+//! Elementary integral node predicates, constant helpers, and `f64` numerical certification evaluator.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
+
+import hash.fast_map.{fast_set_contains, fast_set_insert, fast_set_new};
+
+import num.float.{
+  CanonF64,
+  canon_f64_new,
+  f32_bits_to_f64,
+  f64_from_bits,
+  f64_scale_pow2,
+  f64_to_bits,
+  int_to_f64_exact,
+};
+
+import num.float32.{canon_f32_from_bits};
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.rat.{Rat, rat_eq, rat_from_int, rat_is_integer, rat_is_zero, rat_neg, rat_one};
+
+import num.rat.float_conv.{rat_to_f32_rne_bits, rat_to_f64_rne};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_arena_get,
+  sym_div,
+  sym_f32,
+  sym_f64,
+  sym_i64,
+  sym_int,
+  sym_neg,
+  sym_rat,
+};
+
+import opt.symbolic.arena_node.{
+  SymNode,
+  sn_add,
+  sn_const_f32,
+  sn_const_f64,
+  sn_const_int,
+  sn_const_rat,
+  sn_cos,
+  sn_div,
+  sn_exp,
+  sn_log,
+  sn_mul,
+  sn_neg,
+  sn_pow,
+  sn_sin,
+  sn_sub,
+  sn_var,
+  sym_node_children,
+};
+
+import opt.symbolic.types.{carrier_bool, carrier_f32, carrier_f64, carrier_int, carrier_rat};
+
+/// Probe value substituted for free variables other than the integration variable in [eval_f64].
+local OTHER_VAR_PROBE_VAL = 1.23;
+
+/// Upper magnitude bound for exact integer extraction from `f64` constants (`1e9`).
+local F64_INT_LIMIT = 1000000000.0;
+
+/// Upper magnitude bound for exact integer extraction from `f32` constants (`1e6`).
+local F32_INT_LIMIT = 1000000.0;
+
+/// Minimum signed 64-bit integer bound (`-2^63`).
+local I64_MIN_VAL = -9223372036854775808;
+
+/// Maximum signed 64-bit integer bound (`2^63 - 1`).
+local I64_MAX_VAL = 9223372036854775807;
+
+/// Upper overflow threshold for `exp(x)` in IEEE `f64`.
+local EXP_OVERFLOW_X = 709.782712893384;
+
+/// Lower underflow threshold for `exp(x)` in IEEE `f64`.
+local EXP_UNDERFLOW_X = -745.1332191019412;
+
+/// Reciprocal of `ln(2)` (`log2(e)`).
+local INV_LN2 = 1.4426950408889634;
+
+/// High part of `ln(2)` for Cody-Waite range reduction.
+local LN2_HI = 0.6931471803691238;
+
+/// Low part of `ln(2)` for Cody-Waite range reduction.
+local LN2_LO = 1.9082149292705877e-10;
+
+/// Full `ln(2)` constant for logarithm reconstruction.
+local LN2_FULL = 0.6931471805599453;
+
+/// Reciprocal of `pi / 2` (`2 / pi`).
+local TWO_OVER_PI = 0.6366197723675814;
+
+/// High part of `pi / 2` for quadrant range reduction.
+local HALF_PI_HI = 1.5707963267341256;
+
+/// Low part of `pi / 2` for quadrant range reduction.
+local HALF_PI_LO = 6.077100506506192e-11;
+
+/// Taylor series iteration count for `exp(r)`.
+local EXP_SERIES_TERMS = 24;
+
+/// Taylor series iteration count for `sin(r)` and `cos(r)`.
+local TRIG_SERIES_TERMS = 12;
+
+/// Atanh series iteration count for `ln(m)`.
+local LN_SERIES_TERMS = 20;
+
+/// Coarse step block size (`1024.0`) for float-to-int rounding.
+local QUAD_BLOCK = 1024.0;
+
+/// Integer equivalent of [QUAD_BLOCK] (`1024`) and integer-power fast-path exponent cap.
+local QUAD_BLOCK_INT = 1024;
+
+/// Quadrant modulus (`4`).
+local QUAD_MOD = 4;
+
+/// Quadrant decrement remainder (`3`).
+local QUAD_DEC = 3;
+
+/// Bit mask for low 2 bits of quadrant index (`3`).
+local QUAD_MASK = 3;
+
+/// IEEE `f64` exponent shift (`52`).
+local F64_EXP_SHIFT = 52;
+
+/// IEEE `f64` biased exponent mask (`0x7ff = 2047`).
+local F64_EXP_MASK = 2047;
+
+/// IEEE `f64` exponent bias (`1023`).
+local F64_EXP_BIAS = 1023;
+
+/// IEEE `f64` mantissa mask (`2^52 - 1`).
+local F64_MANT_MASK = 4503599627370495;
+
+/// IEEE `f64` exponent bits for `1.0` (`1023 << 52`).
+local F64_ONE_EXP_BITS = 4607182418800017408;
+
+/// Square root of 2 used to center `ln` mantissa around `1.0`.
+local SQRT2_VAL = 1.4142135623730951;
+
+/// Integer constant `2` for series denominators.
+local TWO_INT = 2;
+
+/// Float constant `0.5` for rounding.
+local HALF_F64 = 0.5;
+
+/// Float constant `2.0` for `atanh` scaling and subnormal normalization.
+local TWO_F64 = 2.0;
+
+/// Subnormal exponent shift (`54`) for `ln` normalization.
+local SUBNORMAL_SHIFT = 54;
+
+/// Postorder stack frame for iterative [eval_f64] traversal.
+struct EvalFrame { id: int, ready: bool }
+
+/// Returns the nearest integer to finite `f64` [x] as an `int`.
+local f64_round_to_int(x: f64) -> int {
+  if x >= 0.0 {
+    loop {
+      initial cur = x + HALF_F64;
+      initial .acc = 0;
+      while cur >= 1.0;
+      if cur >= QUAD_BLOCK {
+        cur' = cur - QUAD_BLOCK;
+        acc' = acc + QUAD_BLOCK_INT;
+      } else {
+        cur' = cur - 1.0;
+        acc' = acc + 1;
+      };
+    }.acc
+  } else { -f64_round_to_int(-x) }
+}
+
+/// Computes `exp(x)` in IEEE `f64` via Cody-Waite range reduction and Taylor series.
+f64_exp(x: f64) -> f64 {
+  if x != x { x } else if x > EXP_OVERFLOW_X { 1.0 / 0.0 } else if x < EXP_UNDERFLOW_X { 0.0 } else {
+    k = f64_round_to_int(x * INV_LN2);
+    kf = int_to_f64_exact(k);
+    r = x - kf * LN2_HI - kf * LN2_LO;
+    s = loop n {
+      initial term = 1.0;
+      initial .acc = 1.0;
+      while n < EXP_SERIES_TERMS;
+      t1 = term * r / int_to_f64_exact(n + 1);
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    f64_scale_pow2(s, k)
+  }
+}
+
+/// Computes `ln(x)` in IEEE `f64` via exponent extraction and `atanh` series.
+f64_ln(x: f64) -> f64 {
+  if x != x || x < 0.0 { 0.0 / 0.0 } else if x == 0.0 { -1.0 / 0.0 } else if x == 1.0 / 0.0 { x } else {
+    bits0 = f64_to_bits(x);
+    exp0 = bitAnd(shr(bits0, F64_EXP_SHIFT), F64_EXP_MASK);
+    (ne, nm) = if exp0 == 0 {
+      scaled = f64_scale_pow2(x, SUBNORMAL_SHIFT);
+      sb = f64_to_bits(scaled);
+      se = bitAnd(shr(sb, F64_EXP_SHIFT), F64_EXP_MASK) - F64_EXP_BIAS - SUBNORMAL_SHIFT;
+      sm = f64_from_bits(bitOr(bitAnd(sb, F64_MANT_MASK), F64_ONE_EXP_BITS));
+      (se, sm)
+    } else { (exp0 - F64_EXP_BIAS, f64_from_bits(bitOr(bitAnd(bits0, F64_MANT_MASK), F64_ONE_EXP_BITS))) };
+    (e, m) = if nm > SQRT2_VAL then (ne + 1, nm / TWO_F64) else (ne, nm);
+    t = (m - 1.0) / (m + 1.0);
+    t2 = t * t;
+    sum = loop n {
+      initial p = t;
+      initial .acc = 0.0;
+      while n < LN_SERIES_TERMS;
+      acc' = acc + p / int_to_f64_exact(TWO_INT * n + 1);
+      p' = p * t2;
+    }.acc;
+    int_to_f64_exact(e) * LN2_FULL + TWO_F64 * sum
+  }
+}
+
+/// Computes `(sin(x), cos(x))` in IEEE `f64` via quadrant Cody-Waite reduction and Taylor series.
+f64_sincos(x: f64) -> (f64, f64) {
+  if x != x || x == 1.0 / 0.0 || x == -1.0 / 0.0 {
+    nan = 0.0 / 0.0;
+    (nan, nan)
+  } else {
+    q = f64_round_to_int(x * TWO_OVER_PI);
+    qf = int_to_f64_exact(q);
+    r = x - qf * HALF_PI_HI - qf * HALF_PI_LO;
+    r2 = r * r;
+    sv = loop n {
+      initial term = r;
+      initial .acc = r;
+      while n < TRIG_SERIES_TERMS;
+      d = int_to_f64_exact((TWO_INT * n + TWO_INT) * (TWO_INT * n + QUAD_DEC));
+      t1 = -term * r2 / d;
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    cv = loop n {
+      initial term = 1.0;
+      initial .acc = 1.0;
+      while n < TRIG_SERIES_TERMS;
+      d = int_to_f64_exact((TWO_INT * n + 1) * (TWO_INT * n + TWO_INT));
+      t1 = -term * r2 / d;
+      term' = t1;
+      acc' = acc + t1;
+    }.acc;
+    q_mod = (q mod QUAD_MOD + QUAD_MOD) mod QUAD_MOD;
+    match bitAnd(q_mod, QUAD_MASK) { 0 -> (sv, cv), 1 -> (cv, -sv), 2 -> (-sv, -cv), _ -> (-cv, sv) }
+  }
+}
+
+/// Computes `a^b` in IEEE `f64` using exact integer exponentiation when `b` is an integer, else
+/// `exp(b*ln(a))`.
+f64_powf(a: f64, b: f64) -> f64 {
+  if b == 0.0 { 1.0 } else if a == 1.0 { 1.0 } else {
+    bi = f64_round_to_int(b);
+    abs_bi = if bi < 0 then -bi else bi;
+    if int_to_f64_exact(bi) == b && abs_bi < QUAD_BLOCK_INT {
+      neg_exp = bi < 0;
+      res = loop {
+        initial base = a;
+        initial exp = abs_bi;
+        initial .acc = 1.0;
+        while exp > 0;
+        if bitAnd(exp, 1) == 1 {
+          acc' = acc * base;
+        };
+        base' = base * base;
+        exp' = shr(exp, 1);
+      }.acc;
+      if neg_exp then 1.0 / res else res
+    } else if a > 0.0 { f64_exp(b * f64_ln(a)) } else { 0.0 / 0.0 }
+  }
+}
+
+/// Evaluates symbolic expression [root] at `var_idx = x` in IEEE `f64` for numerical certification.
+eval_f64(arena: SymArena, root: int, var_idx: int, x: f64) -> f64 | #none {
+  empty_vals: [f64] = [];
+  res = loop {
+    initial stack: [EvalFrame] = [EvalFrame(id: root, ready: false)];
+    initial .vals: [f64] = empty_vals;
+    initial .failed = false;
+    while stack.len > 0 && !failed;
+    match stack.pop() {
+      #empty -> {
+        failed' = true;
+      },
+      (s1, frame) -> match sym_arena_get(arena, frame.id) {
+        #none -> {
+          stack' = s1;
+          failed' = true;
+        },
+        nd -> if !frame.ready {
+          kids = sym_node_children(nd);
+          s2 = s1.push(EvalFrame(id: frame.id, ready: true));
+          stack' = loop i {
+            initial .st = s2;
+            while i < kids.len;
+            idx = kids.len - 1 - i;
+            k = kids[idx] else #outOfBounds -> 0;
+            st' = st.push(EvalFrame(id: k, ready: false));
+          }.st;
+        } else {
+          stack' = s1;
+          match eval_ready_node(nd, var_idx, x, vals) {
+            #none -> {
+              failed' = true;
+            },
+            next_vals -> {
+              vals' = next_vals;
+            },
+          };
+        },
+      },
+    };
+  };
+  if res.failed { #none } else { match res.vals.pop() { #empty -> #none, (_, v) -> v } }
+}
+
+/// Evaluates a single postorder-ready [SymNode] using the operand value stack [vals].
+local eval_ready_node(nd: SymNode, var_idx: int, x: f64, vals: [f64]) -> [f64] | #none {
+  t = nd.tag;
+  if t == sn_var() { vals.push(if nd.var_idx == var_idx then x else OTHER_VAR_PROBE_VAL) } else if t
+    == sn_const_int() { vals.push(rat_to_f64_rne(rat_from_int(int_from_zed(nd.int_val)))) } else if t
+    == sn_const_rat() { vals.push(rat_to_f64_rne(nd.rat_val)) } else if t == sn_const_f64() {
+    vals.push(f64_from_bits(nd.int_val))
+  } else if t == sn_const_f32() { vals.push(f32_bits_to_f64(nd.int_val)) } else if t == sn_neg()
+    || t == sn_exp()
+    || t == sn_log()
+    || t == sn_sin()
+    || t == sn_cos() {
+    match vals.pop() {
+      #empty -> #none,
+      (v1, a) -> {
+        out = if t == sn_neg() { -a } else if t == sn_exp() { f64_exp(a) } else if t == sn_log() {
+          f64_ln(a)
+        } else {
+          (sv, cv) = f64_sincos(a);
+          if t == sn_sin() then sv else cv
+        };
+        v1.push(out)
+      },
+    }
+  } else if t == sn_add() || t == sn_sub() || t == sn_mul() || t == sn_div() || t == sn_pow() {
+    match vals.pop() {
+      #empty -> #none,
+      (v1, b) -> match v1.pop() {
+        #empty -> #none,
+        (v2, a) -> {
+          out = if t == sn_add() { a + b } else if t == sn_sub() { a - b } else if t == sn_mul() {
+            a * b
+          } else if t == sn_div() { a / b } else { f64_powf(a, b) };
+          v2.push(out)
+        },
+      },
+    }
+  } else { #none }
+}
+
+/// Returns `true` iff [root] contains any occurrence of variable [var_idx].
+depends_on_var(arena: SymArena, root: int, var_idx: int) -> bool {
+  loop {
+    initial seen = fast_set_new();
+    initial stack: [int] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    match stack.pop() {
+      #empty -> {
+        break;
+      },
+      (s1, id) -> if fast_set_contains(seen, id) {
+        stack' = s1;
+      } else {
+        seen' = fast_set_insert(seen, id);
+        match sym_arena_get(arena, id) {
+          #none -> {
+            stack' = s1;
+          },
+          nd -> if nd.tag == sn_var() && nd.var_idx == var_idx {
+            stack' = s1;
+            found' = true;
+          } else {
+            kids = sym_node_children(nd);
+            stack' = loop i {
+              initial .st = s1;
+              while i < kids.len;
+              k = kids[i] else #outOfBounds -> 0;
+              st' = st.push(k);
+            }.st;
+          },
+        };
+      },
+    };
+  }.found
+}
+
+/// Divides symbolic expression [expr] by exact rational [a] in [carrier], avoiding redundant `/ 1`.
+div_by_rat(arena: SymArena, expr: int, a: Rat, carrier: int) -> (SymArena, int) {
+  if rat_eq(a, rat_one()) { (arena, expr) } else if rat_eq(a, rat_neg(rat_one())) {
+    sym_neg(arena, expr)
+  } else {
+    (a1, c) = if carrier == carrier_int() || carrier == carrier_bool() {
+      sym_int(arena, int_to_zed(a.num))
+    } else if carrier == carrier_rat() { sym_rat(arena, a) } else if carrier == carrier_f64() {
+      sym_f64(arena, canon_f64_new(rat_to_f64_rne(a)))
+    } else if carrier == carrier_f32() { sym_f32(arena, canon_f32_from_bits(rat_to_f32_rne_bits(a))) } else {
+      sym_int(arena, int_to_zed(a.num))
+    };
+    sym_div(a1, expr, c)
+  }
+}
+
+/// Extracts an exact signed 64-bit integer from constant node [id] when representable.
+const_i64(arena: SymArena, id: int) -> int | #none {
+  match sym_arena_get(arena, id) {
+    #none -> #none,
+    nd -> if nd.tag == sn_const_int() {
+      if nd.int_val >= I64_MIN_VAL && nd.int_val <= I64_MAX_VAL then nd.int_val else #none
+    } else if nd.tag == sn_const_rat() {
+      if rat_is_integer(nd.rat_val) {
+        v = int_to_zed(nd.rat_val.num);
+        if v >= I64_MIN_VAL && v <= I64_MAX_VAL then v else #none
+      } else { #none }
+    } else if nd.tag == sn_const_f64() {
+      fv = f64_from_bits(nd.int_val);
+      afv = if fv < 0.0 then -fv else fv;
+      if fv == fv && afv < F64_INT_LIMIT {
+        ri = f64_round_to_int(fv);
+        if int_to_f64_exact(ri) == fv then ri else #none
+      } else { #none }
+    } else if nd.tag == sn_const_f32() {
+      fv = f32_bits_to_f64(nd.int_val);
+      afv = if fv < 0.0 then -fv else fv;
+      if fv == fv && afv < F32_INT_LIMIT {
+        ri = f64_round_to_int(fv);
+        if int_to_f64_exact(ri) == fv then ri else #none
+      } else { #none }
+    } else { #none },
+  }
+}
+
+/// Interns signed integer [v] as a constant node in [carrier].
+const_from_i64(arena: SymArena, carrier: int, v: int) -> (SymArena, int) {
+  if carrier == carrier_int() || carrier == carrier_bool() { sym_i64(arena, v) } else if carrier
+    == carrier_rat() { sym_rat(arena, rat_from_int(int_from_zed(v))) } else if carrier == carrier_f64() {
+    sym_f64(arena, canon_f64_new(int_to_f64_exact(v)))
+  } else if carrier == carrier_f32() {
+    sym_f32(arena, canon_f32_from_bits(rat_to_f32_rne_bits(rat_from_int(int_from_zed(v)))))
+  } else { sym_i64(arena, v) }
+}
+
+/// Returns `true` iff [id] is a literal numeric zero constant in any numeric carrier.
+is_zero_node(arena: SymArena, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if nd.tag == sn_const_int() { nd.int_val == 0 } else if nd.tag == sn_const_rat() {
+      rat_is_zero(nd.rat_val)
+    } else if nd.tag == sn_const_f64() { f64_from_bits(nd.int_val) == 0.0 } else if nd.tag == sn_const_f32() {
+      f32_bits_to_f64(nd.int_val) == 0.0
+    } else { false },
+  }
+}
+
+/// Returns `true` iff [id] is a floating-point constant equal to `1.0`.
+is_one_node(arena: SymArena, id: int) -> bool {
+  match sym_arena_get(arena, id) {
+    #none -> false,
+    nd -> if nd.tag == sn_const_f64() { f64_from_bits(nd.int_val) == 1.0 } else if nd.tag == sn_const_f32() {
+      f32_bits_to_f64(nd.int_val) == 1.0
+    } else { false },
+  }
+}

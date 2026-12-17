@@ -1,0 +1,166 @@
+//! Nested-region value-use walker and forward `#secret` taint propagation for horizontal SLP.
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
+
+import hash.fast_map.{FastHashSet, fast_set_contains, fast_set_insert, fast_set_new};
+
+import opt.slp_vec.{push_child_regions};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Collects every `ValueId` referenced inside nested child regions of node [nid].
+collect_nested_uses(m: ZirModule, nid: NodeId, out_set: FastHashSet) -> FastHashSet {
+  empty_r: [RegionId] = [];
+  init_work = match m.nodes[nid] { #outOfBounds -> empty_r, nd -> push_child_regions(m, nd.kind, empty_r) };
+  loop {
+    initial .acc = out_set;
+    initial work = init_work;
+    while work.len > 0;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (w1, crid) -> match m.regions[crid] {
+        #outOfBounds -> {
+          work' = w1;
+        },
+        creg -> {
+          a1 = loop i {
+            initial .s = acc;
+            while i < creg.results.len;
+            s' = match creg.results[i] { #outOfBounds -> s, rv -> fast_set_insert(s, rv) };
+          }.s;
+          step = loop j {
+            initial .s = a1;
+            initial .w = w1;
+            while j < creg.nodes.len;
+            (s1, w2) = match creg.nodes[j] {
+              #outOfBounds -> (s, w),
+              cnid -> {
+                ns = match zir_node_inputs(m, cnid) {
+                  #none -> s,
+                  #some(ins) -> loop k {
+                    initial .ss = s;
+                    while k < ins.len;
+                    ss' = match ins[k] { #outOfBounds -> ss, iv -> fast_set_insert(ss, iv) };
+                  }.ss,
+                };
+                nw = match m.nodes[cnid] { #outOfBounds -> w, cnd -> push_child_regions(m, cnd.kind, w) };
+                (ns, nw)
+              },
+            };
+            s' = s1;
+            w' = w2;
+          };
+          acc' = step.s;
+          work' = step.w;
+        },
+      },
+    };
+  }.acc
+}
+
+/// Returns `true` iff any value referenced inside nested child regions of [nid] is in [tainted].
+local nested_uses_hit_secret(m: ZirModule, nid: NodeId, tainted: FastHashSet) -> bool {
+  empty_r: [RegionId] = [];
+  init_work = match m.nodes[nid] { #outOfBounds -> empty_r, nd -> push_child_regions(m, nd.kind, empty_r) };
+  loop {
+    initial work = init_work;
+    initial .hit = false;
+    while work.len > 0 && !hit;
+    match work.pop() {
+      #empty -> {
+        break;
+      },
+      (w1, crid) -> match m.regions[crid] {
+        #outOfBounds -> {
+          work' = w1;
+        },
+        creg -> {
+          res_hit = loop i {
+            initial .h = false;
+            while i < creg.results.len && !h;
+            h' = match creg.results[i] { #outOfBounds -> false, rv -> fast_set_contains(tainted, rv) };
+          }.h;
+          if res_hit {
+            hit' = true;
+            work' = w1;
+          } else {
+            step = loop j {
+              initial .h = false;
+              initial .w = w1;
+              while j < creg.nodes.len && !h;
+              (nh, nw) = match creg.nodes[j] {
+                #outOfBounds -> (false, w),
+                cnid -> {
+                  in_hit = match zir_node_inputs(m, cnid) {
+                    #none -> false,
+                    #some(ins) -> loop k {
+                      initial .ih = false;
+                      while k < ins.len && !ih;
+                      ih' = match ins[k] { #outOfBounds -> false, iv -> fast_set_contains(tainted, iv) };
+                    }.ih,
+                  };
+                  if in_hit { (true, w) } else {
+                    (
+                      false,
+                      match m.nodes[cnid] { #outOfBounds -> w, cnd -> push_child_regions(m, cnd.kind, w) },
+                    )
+                  }
+                },
+              };
+              h' = nh;
+              w' = nw;
+            };
+            hit' = step.h;
+            work' = step.w;
+          };
+        },
+      },
+    };
+  }.hit
+}
+
+/// Forward-propagates `#secret` taint across straight-line region [rid] from [seeds].
+propagate_secret(m: ZirModule, rid: RegionId, seeds: [ValueId]) -> FastHashSet {
+  init_set = loop i {
+    initial .s = fast_set_new();
+    while i < seeds.len;
+    s' = match seeds[i] { #outOfBounds -> s, v -> fast_set_insert(s, v) };
+  }.s;
+  if seeds.len == 0 { init_set } else {
+    match m.regions[rid] {
+      #outOfBounds -> init_set,
+      reg -> loop i {
+        initial .tainted = init_set;
+        while i < reg.nodes.len;
+        tainted' = match reg.nodes[i] {
+          #outOfBounds -> tainted,
+          nid -> {
+            direct_sec = match zir_node_inputs(m, nid) {
+              #none -> false,
+              #some(ins) -> loop j {
+                initial .h = false;
+                while j < ins.len && !h;
+                h' = match ins[j] { #outOfBounds -> false, iv -> fast_set_contains(tainted, iv) };
+              }.h,
+            };
+            secret_in = direct_sec || nested_uses_hit_secret(m, nid, tainted);
+            if !secret_in { tainted } else {
+              match zir_node_outputs(m, nid) {
+                #none -> tainted,
+                #some(outs) -> loop j {
+                  initial .ts = tainted;
+                  while j < outs.len;
+                  ts' = match outs[j] { #outOfBounds -> ts, ov -> fast_set_insert(ts, ov) };
+                }.ts,
+              }
+            }
+          },
+        };
+      }.tainted,
+    }
+  }
+}

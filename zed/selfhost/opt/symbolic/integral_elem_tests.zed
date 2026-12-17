@@ -1,0 +1,142 @@
+//! Executable pure-Zed unit tests for `opt.symbolic.integral_elem`, `integral_elem_rules`, and `eval`.
+//!
+//! Mirrors: crates/zed-opt/src/symbolic/integral_elem.rs
+
+import num.float.{canon_f64_new};
+
+import opt.symbolic.arena.{
+  SymArena,
+  sym_add,
+  sym_arena_new,
+  sym_cos,
+  sym_div,
+  sym_exp,
+  sym_f64,
+  sym_i64,
+  sym_log,
+  sym_mul,
+  sym_pow,
+  sym_sin,
+  sym_sub,
+  sym_var,
+};
+
+import opt.symbolic.integral_elem.{classify_elem_integral, integrate_sum_terms};
+
+import opt.symbolic.integral_elem_eval.{const_i64, depends_on_var, eval_f64, is_one_node, is_zero_node};
+
+import opt.symbolic.integral_elem_rules.{elem_int_is_ok};
+
+import opt.symbolic.types.{carrier_f64, carrier_int, work_budget_default};
+
+/// Probe point for numerical antiderivative verification (`1.5`).
+local PROBE_X = 1.5;
+
+/// Finite-difference step size (`1e-6`).
+local FD_STEP = 0.000001;
+
+/// Finite-difference tolerance (`1e-4`).
+local FD_TOL = 0.0001;
+
+/// Helper factor `2.0` for central difference `2 * h`.
+local TWO_F = 2.0;
+
+/// Helper constant `3.0` for test expressions.
+local THREE_F = 3.0;
+
+/// Sample integer constant `5` for `const_i64` verification.
+local SAMPLE_INT = 5;
+
+/// Checks central finite difference `(F(x+h) - F(x-h)) / (2h) ~= f(x)` for antiderivative [anti] of [expr].
+local approx_deriv_matches(arena: SymArena, expr: int, anti: int, var_idx: int, x: f64) -> bool {
+  match eval_f64(arena, expr, var_idx, x) {
+    #none -> false,
+    fx -> match eval_f64(arena, anti, var_idx, x + FD_STEP) {
+      #none -> false,
+      fp -> match eval_f64(arena, anti, var_idx, x - FD_STEP) {
+        #none -> false,
+        fm -> {
+          fd = (fp - fm) / (TWO_F * FD_STEP);
+          diff = fd - fx;
+          (if diff < 0.0 then -diff else diff) < FD_TOL
+        },
+      },
+    },
+  }
+}
+
+/// Verifies linear-substitution integration of `exp`, `sin`, `cos`, `log`, `1/(a*x+b)`, `(a*x+b)^n`, and
+/// sums.
+local elementary_rules_test() -> bool {
+  a0 = sym_arena_new();
+  (a1, x) = sym_var(a0, 0, carrier_f64());
+  (a2, c2) = sym_f64(a1, canon_f64_new(TWO_F));
+  (a3, c1) = sym_f64(a2, canon_f64_new(1.0));
+  (a4, c3) = sym_f64(a3, canon_f64_new(THREE_F));
+  (a5, two_x) = sym_mul(a4, c2, x);
+  (a6, lin) = sym_add(a5, two_x, c1);
+  (a7, e_lin) = sym_exp(a6, lin);
+  (a8, s_lin) = sym_sin(a7, lin);
+  (a9, co_lin) = sym_cos(a8, lin);
+  (a10, l_lin) = sym_log(a9, lin);
+  (a11, inv_lin) = sym_div(a10, c1, lin);
+  (a12, pow_lin) = sym_pow(a11, lin, c3);
+  (a13, scaled_exp) = sym_mul(a12, c3, e_lin);
+  (a14, sum_expr) = sym_sub(a13, scaled_exp, s_lin);
+  b = work_budget_default();
+  o_exp = integrate_sum_terms(a14, e_lin, 0, carrier_f64(), b);
+  o_sin = integrate_sum_terms(o_exp.arena, s_lin, 0, carrier_f64(), b);
+  o_cos = integrate_sum_terms(o_sin.arena, co_lin, 0, carrier_f64(), b);
+  o_log = integrate_sum_terms(o_cos.arena, l_lin, 0, carrier_f64(), b);
+  o_inv = integrate_sum_terms(o_log.arena, inv_lin, 0, carrier_f64(), b);
+  o_pow = integrate_sum_terms(o_inv.arena, pow_lin, 0, carrier_f64(), b);
+  o_sum = integrate_sum_terms(o_pow.arena, sum_expr, 0, carrier_f64(), b);
+  elem_int_is_ok(o_exp)
+    && approx_deriv_matches(o_exp.arena, e_lin, o_exp.expr, 0, PROBE_X)
+    && elem_int_is_ok(o_sin)
+    && approx_deriv_matches(o_sin.arena, s_lin, o_sin.expr, 0, PROBE_X)
+    && elem_int_is_ok(o_cos)
+    && approx_deriv_matches(o_cos.arena, co_lin, o_cos.expr, 0, PROBE_X)
+    && elem_int_is_ok(o_log)
+    && approx_deriv_matches(o_log.arena, l_lin, o_log.expr, 0, PROBE_X)
+    && elem_int_is_ok(o_inv)
+    && approx_deriv_matches(o_inv.arena, inv_lin, o_inv.expr, 0, PROBE_X)
+    && elem_int_is_ok(o_pow)
+    && approx_deriv_matches(o_pow.arena, pow_lin, o_pow.expr, 0, PROBE_X)
+    && elem_int_is_ok(o_sum)
+    && approx_deriv_matches(o_sum.arena, sum_expr, o_sum.expr, 0, PROBE_X)
+} test { elementary_rules_test() -> true }
+
+/// Verifies Liouville `#notElementary` witnesses, `#notInCarrier` refusals, and node predicate helpers.
+local liouville_and_helpers_test() -> bool {
+  a0 = sym_arena_new();
+  (a1, x) = sym_var(a0, 0, carrier_f64());
+  (a2, x2) = sym_mul(a1, x, x);
+  (a3, exp_x2) = sym_exp(a2, x2);
+  (a4, sin_x) = sym_sin(a3, x);
+  (a5, sin_over_x) = sym_div(a4, sin_x, x);
+  (a6, c1) = sym_f64(a5, canon_f64_new(1.0));
+  (a7, log_x) = sym_log(a6, x);
+  (a8, inv_log_x) = sym_div(a7, c1, log_x);
+  b = work_budget_default();
+  o1 = integrate_sum_terms(a8, exp_x2, 0, carrier_f64(), b);
+  o2 = integrate_sum_terms(o1.arena, sin_over_x, 0, carrier_f64(), b);
+  o3 = integrate_sum_terms(o2.arena, inv_log_x, 0, carrier_f64(), b);
+  ok_liou = match o1.no_closed_form { #notElementary -> true, _ -> false }
+    && match o2.no_closed_form { #notElementary -> true, _ -> false }
+    && match o3.no_closed_form { #notElementary -> true, _ -> false };
+  (a9, xi) = sym_var(o3.arena, 0, carrier_int());
+  (a10, exp_xi) = sym_exp(a9, xi);
+  o4 = integrate_sum_terms(a10, exp_xi, 0, carrier_int(), b);
+  ok_car = match o4.no_closed_form { #notInCarrier -> true, _ -> false };
+  (a11, z0) = sym_i64(o4.arena, 0);
+  (a12, n5) = sym_i64(a11, SAMPLE_INT);
+  ok_pred = is_zero_node(a12, z0)
+    && is_one_node(a12, c1)
+    && depends_on_var(a12, sin_x, 0)
+    && !depends_on_var(a12, n5, 0)
+    && match const_i64(a12, n5) { #none -> false, v -> v == SAMPLE_INT }
+    && match classify_elem_integral(#expLinear(2), true, false) { #expScaled(2) -> true, _ -> false }
+    && match classify_elem_integral(#liouvilleQuotient, true, false) { #notElementary -> true, _ -> false };
+  ok_liou && ok_car && ok_pred
+} test { liouville_and_helpers_test() -> true }

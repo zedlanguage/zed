@@ -2,7 +2,21 @@
 //!
 //! Mirrors: crates/zed-verify/src/trace_order_error.rs
 
-import hash.digest.{Digest};
+/// ASCII `'0'` codepoint for decimal formatting.
+local ASCII_ZERO_CP = 48;
+
+/// Decimal radix for integer formatting.
+local DEC_RADIX = 10;
+
+/// Formats a non-negative integer [n] in base-10 decimal notation.
+local fmt_nat_dec(n: int[0..]) -> Utf8String = if n < DEC_RADIX { from_codepoint(ASCII_ZERO_CP + n) } else {
+  fmt_nat_dec(n div DEC_RADIX) ++ from_codepoint(ASCII_ZERO_CP + n mod DEC_RADIX)
+};
+
+/// Formats a signed integer [n] in canonical base-10 decimal notation.
+trace_int_dec(n: int) -> Utf8String = if n < 0 { "-" ++ fmt_nat_dec(0 - n) } else { fmt_nat_dec(n) };
+
+import hash.digest.{Digest, digest_zero};
 
 import verify.cert_error.{CertError};
 
@@ -86,3 +100,302 @@ type TraceOrderError = #toDigestMismatch
 
 /// Unit result type returning `#ok` or `#err(TraceOrderError)`.
 type TraceCheckRes = #ok | #err(TraceOrderError);
+
+/// Formats an SSA value handle as `"v<id>"` matching `ValueId::Display`.
+local fmt_val(v: int) -> Utf8String = "v" ++ trace_int_dec(v);
+
+/// Formats a function handle as `"f<id>"` matching `FuncId::Display`.
+local fmt_func(f: int) -> Utf8String = "f" ++ trace_int_dec(f);
+
+/// Formats a [CertError] into a concise human-readable codec message.
+local fmt_cert_error(err: CertError) -> Utf8String = match err {
+  #badMagic -> "bad magic",
+  #unsupportedVersion(v) -> "unsupported version " ++ trace_int_dec(v),
+  #wrongKind(exp, got) -> "wrong kind (expected "
+    ++ trace_int_dec(exp)
+    ++ ", got "
+    ++ trace_int_dec(got)
+    ++ ")",
+  #truncated(off) -> "truncated at offset " ++ trace_int_dec(off),
+  #trailingBytes(off) -> "trailing bytes at offset " ++ trace_int_dec(off),
+  #nonCanonicalVarint(off) -> "non-canonical varint at offset " ++ trace_int_dec(off),
+  #varintOutOfRange(off) -> "varint out of range at offset " ++ trace_int_dec(off),
+  #nonCanonicalInt(off) -> "non-canonical int at offset " ++ trace_int_dec(off),
+  #invalidTag(off, tag) -> "invalid tag " ++ trace_int_dec(tag) ++ " at offset " ++ trace_int_dec(off),
+  #lengthExceedsInput(off, n) -> "length "
+    ++ trace_int_dec(n)
+    ++ " exceeds input at offset "
+    ++ trace_int_dec(off),
+  #initialHashMismatch -> "initial hash mismatch",
+  #brokenChain(step) -> "broken chain at step " ++ trace_int_dec(step),
+  #finalHashMismatch -> "final hash mismatch",
+  #unsortedMatchedNodes(step) -> "unsorted matched nodes at step " ++ trace_int_dec(step),
+  #emptyFusionSet(step) -> "empty fusion set at step " ++ trace_int_dec(step),
+  #unsortedFusionSet(step) -> "unsorted fusion set at step " ++ trace_int_dec(step),
+  #overlappingFusionSets(step, n) -> "overlapping fusion sets at step "
+    ++ trace_int_dec(step)
+    ++ " node "
+    ++ trace_int_dec(n),
+  #linear(step, _) -> "linear witness error at step " ++ trace_int_dec(step),
+  #nonCanonicalLawSides(step) -> "non-canonical law sides at step " ++ trace_int_dec(step),
+};
+
+/// Formats a [TerminationVerifyError] into a concise summary for `#toTerminationVerificationFailed`.
+local fmt_term_error(err: TerminationVerifyError) -> Utf8String = match err {
+  #digestMismatch -> "termination certificate digest mismatch",
+  #emptyScc(id) -> "empty SCC " ++ trace_int_dec(id),
+  #notAcyclic -> "call graph is not acyclic",
+  #zeroFuelBound -> "zero fuel bound",
+  #codec(c) -> "codec error: " ++ fmt_cert_error(c),
+  _ -> "termination verification rejected",
+};
+
+/// Wraps a [CertError] into `#toCodec`, mirroring `From<CertError> for TraceOrderError`.
+///
+/// ## Params
+/// - [err]: Binary certificate codec error.
+///
+/// ## Returns
+/// `#toCodec(err)`.
+trace_order_error_from_codec(err: CertError) -> TraceOrderError = #toCodec(err);
+
+/// Formats the Tier-3, stream, and codec variants of [TraceOrderError].
+local trace_order_error_show_tail(err: TraceOrderError) -> Utf8String = match err {
+  #toDuplicateGenLagWitness(v) -> "duplicate GenLagWitness for value " ++ fmt_val(v),
+  #toInvalidGenLag(p) -> "Tier3GenLag on value "
+    ++ fmt_val(p.value)
+    ++ " has invalid bounds min_lag="
+    ++ trace_int_dec(p.min_lag)
+    ++ ", max_window="
+    ++ trace_int_dec(p.max_window),
+  #toUngroundedGenLag(p) -> "Tier3GenLag on value "
+    ++ fmt_val(p.value)
+    ++ " (min_lag="
+    ++ trace_int_dec(p.min_lag)
+    ++ ", max_window="
+    ++ trace_int_dec(p.max_window)
+    ++ ") is not grounded by bound frame/theta retention",
+  #toDuplicateHyperplaneWitness(s) -> "duplicate HyperplaneWitness schedule_id " ++ trace_int_dec(s),
+  #toInvalidHyperplaneWitness(p) -> "invalid HyperplaneWitness " ++ trace_int_dec(p.id) ++ ": " ++ p.detail,
+  #toNonPositiveHyperplaneDot(p) -> "HyperplaneWitness "
+    ++ trace_int_dec(p.schedule_id)
+    ++ " dependence vector "
+    ++ trace_int_dec(p.dep_index)
+    ++ " has non-positive dot product",
+  #toMissingHyperplaneWitness(v, s) -> "Tier3Hyperplane on value "
+    ++ fmt_val(v)
+    ++ " references missing schedule "
+    ++ trace_int_dec(s),
+  #toUngroundedHyperplane(p) -> "Tier3Hyperplane on value "
+    ++ fmt_val(p.value)
+    ++ " (schedule "
+    ++ trace_int_dec(p.id)
+    ++ ") is not grounded: "
+    ++ p.detail,
+  #toDuplicateTerminationCert(s) -> "duplicate TerminationCert for SCC " ++ trace_int_dec(s),
+  #toMissingTerminationCert(v, s) -> "Tier3RecCall on value "
+    ++ fmt_val(v)
+    ++ " references missing TerminationCert for SCC "
+    ++ trace_int_dec(s),
+  #toUngroundedRecCall(v, s) -> "Tier3RecCall on value "
+    ++ fmt_val(v)
+    ++ " is not a direct call to a verified member of SCC "
+    ++ trace_int_dec(s),
+  #toUncertifiedRecursiveScc(f) -> "recursive function "
+    ++ fmt_func(f)
+    ++ " belongs to an uncertified call-graph SCC",
+  #toTerminationVerificationFailed(p) -> "TerminationCert for SCC "
+    ++ trace_int_dec(p.scc_id)
+    ++ " failed verification: "
+    ++ fmt_term_error(p.source),
+  #toDuplicateWaveDelayWitness(v) -> "duplicate WaveDelayWitness for value " ++ fmt_val(v),
+  #toInvalidWaveDelay(p) -> "Tier3WaveDelay on value "
+    ++ fmt_val(p.value)
+    ++ " at scope "
+    ++ trace_int_dec(p.delta_scope)
+    ++ " has invalid min_delay="
+    ++ trace_int_dec(p.min_delay),
+  #toUngroundedWaveDelay(p) -> "Tier3WaveDelay on value "
+    ++ fmt_val(p.value)
+    ++ " (scope="
+    ++ trace_int_dec(p.delta_scope)
+    ++ ", min_delay="
+    ++ trace_int_dec(p.min_delay)
+    ++ ") is not grounded by bound stream stage",
+  #toInvalidStreamScope(p) -> "stream plan "
+    ++ trace_int_dec(p.plan_index)
+    ++ " stage "
+    ++ trace_int_dec(p.stage)
+    ++ " violates scope or stage invariant: "
+    ++ p.detail,
+  #toZeroDelayStreamCycle(p) -> "stream plan "
+    ++ trace_int_dec(p.plan_index)
+    ++ " contains zero-delay cycle through stage "
+    ++ trace_int_dec(p.stage),
+  #toCodec(c) -> "trace order certificate codec error: " ++ fmt_cert_error(c),
+  _ -> "",
+};
+
+/// Formats [err] into its canonical `Display` diagnostic message matching `TraceOrderError`.
+///
+/// ## Params
+/// - [err]: Structured [TraceOrderError] value.
+///
+/// ## Returns
+/// Human-readable error message matching the Rust `#[error(...)]` string.
+trace_order_error_show(err: TraceOrderError) -> Utf8String = match err {
+  #toDigestMismatch -> "trace order certificate digest mismatch",
+  #toModuleAlphaHashMismatch(_) -> "trace order certificate module alpha hash mismatch",
+  #toInvalidZirModule(detail) -> "target ZIR module failed structural validation: " ++ detail,
+  #toEmptyDdgRanks(n) -> "module has "
+    ++ trace_int_dec(n)
+    ++ " executable node(s) but zero DDG rank annotations",
+  #toOutOfBoundsValue(p) -> "DDG rank references out-of-range value "
+    ++ fmt_val(p.value)
+    ++ " (module has "
+    ++ trace_int_dec(p.count)
+    ++ " values)",
+  #toDuplicateValueRank(v) -> "duplicate DDG rank annotation for value " ++ fmt_val(v),
+  #toSelfReferentialRank(v) -> "DDG rank for value " ++ fmt_val(v) ++ " self-references itself as source",
+  #toUnrankedSource(p) -> "DDG rank for value "
+    ++ fmt_val(p.value)
+    ++ " names unranked source value "
+    ++ fmt_val(p.other),
+  #toNonIncreasingVersionRank(p) -> "DDG edge "
+    ++ fmt_val(p.other)
+    ++ " -> "
+    ++ fmt_val(p.value)
+    ++ " does not strictly advance VersionRank",
+  #toUngroundedBranchInduced(v) -> "Tier2BranchInduced on value "
+    ++ fmt_val(v)
+    ++ " is not grounded in Gamma/ElseHandle",
+  #toFutureVersionedRead(p) -> "Tier2VersionedRead on value "
+    ++ fmt_val(p.value)
+    ++ " reads future epoch "
+    ++ trace_int_dec(p.ver_epoch)
+    ++ " > value epoch "
+    ++ trace_int_dec(p.other_epoch),
+  #toVersionedReadWithoutRankedSource(v) -> "Tier2VersionedRead on value "
+    ++ fmt_val(v)
+    ++ " has no ranked source value",
+  #toVersionedReadSourceEpochMismatch(p) -> "Tier2VersionedRead on value "
+    ++ fmt_val(p.value)
+    ++ " claims epoch "
+    ++ trace_int_dec(p.ver_epoch)
+    ++ " but source has epoch "
+    ++ trace_int_dec(p.other_epoch),
+  #toDuplicateDisjointWitness(w) -> "duplicate DisjointWriteWitness id " ++ trace_int_dec(w),
+  #toInvalidDisjointWitness(p) -> "invalid DisjointWriteWitness " ++ trace_int_dec(p.id) ++ ": " ++ p.detail,
+  #toMissingDisjointWitness(v, w) -> "Tier2DisjointWrite on value "
+    ++ fmt_val(v)
+    ++ " references missing witness "
+    ++ trace_int_dec(w),
+  #toUngroundedDisjointWrite(p) -> "Tier2DisjointWrite on value "
+    ++ fmt_val(p.value)
+    ++ " (witness "
+    ++ trace_int_dec(p.id)
+    ++ ") is not grounded: "
+    ++ p.detail,
+  other -> trace_order_error_show_tail(other),
+};
+
+/// Verifies Display formatting for Tier-1 and Tier-2 `TraceOrderError` variants.
+local check_trace_order_show_head() -> bool {
+  d = digest_zero();
+  one = 1;
+  two = 2;
+  three = 3;
+  five = 5;
+  ten = 10;
+  trace_order_error_show(#toDigestMismatch) == "trace order certificate digest mismatch"
+    && trace_order_error_show(#toModuleAlphaHashMismatch(ToDigestPair(expected: d, found: d)))
+      == "trace order certificate module alpha hash mismatch"
+    && trace_order_error_show(#toInvalidZirModule("bad dom"))
+      == "target ZIR module failed structural validation: bad dom"
+    && trace_order_error_show(#toEmptyDdgRanks(three))
+      == "module has 3 executable node(s) but zero DDG rank annotations"
+    && trace_order_error_show(#toOutOfBoundsValue(ToValCount(value: five, count: three)))
+      == "DDG rank references out-of-range value v5 (module has 3 values)"
+    && trace_order_error_show(#toDuplicateValueRank(one)) == "duplicate DDG rank annotation for value v1"
+    && trace_order_error_show(#toSelfReferentialRank(two))
+      == "DDG rank for value v2 self-references itself as source"
+    && trace_order_error_show(#toUnrankedSource(ToValPair(value: two, other: one)))
+      == "DDG rank for value v2 names unranked source value v1"
+    && trace_order_error_show(#toNonIncreasingVersionRank(ToValPair(value: two, other: one)))
+      == "DDG edge v1 -> v2 does not strictly advance VersionRank"
+    && trace_order_error_show(#toUngroundedBranchInduced(three))
+      == "Tier2BranchInduced on value v3 is not grounded in Gamma/ElseHandle"
+    && trace_order_error_show(
+      #toFutureVersionedRead(ToVerReadErr(value: one, ver_epoch: ten, other_epoch: two)),
+    )
+      == "Tier2VersionedRead on value v1 reads future epoch 10 > value epoch 2"
+    && trace_order_error_show(#toVersionedReadWithoutRankedSource(one))
+      == "Tier2VersionedRead on value v1 has no ranked source value"
+    && trace_order_error_show(
+      #toVersionedReadSourceEpochMismatch(ToVerReadErr(value: one, ver_epoch: five, other_epoch: two)),
+    )
+      == "Tier2VersionedRead on value v1 claims epoch 5 but source has epoch 2"
+    && trace_order_error_show(#toDuplicateDisjointWitness(three)) == "duplicate DisjointWriteWitness id 3"
+    && trace_order_error_show(#toInvalidDisjointWitness(ToIdDetailErr(id: two, detail: "dup")))
+      == "invalid DisjointWriteWitness 2: dup"
+    && trace_order_error_show(#toMissingDisjointWitness(one, three))
+      == "Tier2DisjointWrite on value v1 references missing witness 3"
+    && trace_order_error_show(
+      #toUngroundedDisjointWrite(ToValIdDetailErr(value: one, id: two, detail: "no node")),
+    )
+      == "Tier2DisjointWrite on value v1 (witness 2) is not grounded: no node"
+} test { check_trace_order_show_head() -> true }
+
+/// Verifies Display formatting for Tier-3, stream, and codec `TraceOrderError` variants.
+local check_trace_order_show_tail() -> bool {
+  zero = 0;
+  one = 1;
+  two = 2;
+  three = 3;
+  four = 4;
+  trace_order_error_show(#toDuplicateGenLagWitness(one)) == "duplicate GenLagWitness for value v1"
+    && trace_order_error_show(#toInvalidGenLag(ToGenLagErr(value: one, min_lag: zero, max_window: two)))
+      == "Tier3GenLag on value v1 has invalid bounds min_lag=0, max_window=2"
+    && trace_order_error_show(#toUngroundedGenLag(ToGenLagErr(value: one, min_lag: one, max_window: two)))
+      == "Tier3GenLag on value v1 (min_lag=1, max_window=2) is not grounded by bound frame/theta retention"
+    && trace_order_error_show(#toDuplicateHyperplaneWitness(three))
+      == "duplicate HyperplaneWitness schedule_id 3"
+    && trace_order_error_show(#toInvalidHyperplaneWitness(ToIdDetailErr(id: two, detail: "dim=0")))
+      == "invalid HyperplaneWitness 2: dim=0"
+    && trace_order_error_show(#toNonPositiveHyperplaneDot(ToDotErr(schedule_id: two, dep_index: one)))
+      == "HyperplaneWitness 2 dependence vector 1 has non-positive dot product"
+    && trace_order_error_show(#toMissingHyperplaneWitness(one, four))
+      == "Tier3Hyperplane on value v1 references missing schedule 4"
+    && trace_order_error_show(
+      #toUngroundedHyperplane(ToValIdDetailErr(value: one, id: two, detail: "no theta")),
+    )
+      == "Tier3Hyperplane on value v1 (schedule 2) is not grounded: no theta"
+    && trace_order_error_show(#toDuplicateTerminationCert(one)) == "duplicate TerminationCert for SCC 1"
+    && trace_order_error_show(#toMissingTerminationCert(two, one))
+      == "Tier3RecCall on value v2 references missing TerminationCert for SCC 1"
+    && trace_order_error_show(#toUngroundedRecCall(two, one))
+      == "Tier3RecCall on value v2 is not a direct call to a verified member of SCC 1"
+    && trace_order_error_show(#toUncertifiedRecursiveScc(three))
+      == "recursive function f3 belongs to an uncertified call-graph SCC"
+    && trace_order_error_show(
+      #toTerminationVerificationFailed(ToTermFailErr(scc_id: one, source: #notAcyclic)),
+    )
+      == "TerminationCert for SCC 1 failed verification: call graph is not acyclic"
+    && trace_order_error_show(#toDuplicateWaveDelayWitness(two)) == "duplicate WaveDelayWitness for value v2"
+    && trace_order_error_show(
+      #toInvalidWaveDelay(ToWaveDelayErr(value: one, delta_scope: two, min_delay: zero)),
+    )
+      == "Tier3WaveDelay on value v1 at scope 2 has invalid min_delay=0"
+    && trace_order_error_show(
+      #toUngroundedWaveDelay(ToWaveDelayErr(value: one, delta_scope: two, min_delay: one)),
+    )
+      == "Tier3WaveDelay on value v1 (scope=2, min_delay=1) is not grounded by bound stream stage"
+    && trace_order_error_show(
+      #toInvalidStreamScope(ToStreamScopeErr(plan_index: zero, stage: three, detail: "unbalanced")),
+    )
+      == "stream plan 0 stage 3 violates scope or stage invariant: unbalanced"
+    && trace_order_error_show(#toZeroDelayStreamCycle(ToStreamCycleErr(plan_index: one, stage: two)))
+      == "stream plan 1 contains zero-delay cycle through stage 2"
+    && trace_order_error_show(trace_order_error_from_codec(#badMagic))
+      == "trace order certificate codec error: bad magic"
+} test { check_trace_order_show_tail() -> true }

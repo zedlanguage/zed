@@ -1,0 +1,406 @@
+//! Internal `O(V + E)` region analysis, secret taint propagation, topological depth, and candidate packing.
+//!
+//! Mirrors: crates/zed-opt/src/slp_vec/analyze.rs
+
+import hash.fast_map.{FastHashSet, fast_set_contains};
+
+import opt.slp_vec.{
+  MAX_SLP_LANES,
+  SlpConfig,
+  SlpOp,
+  SlpZirTreePack,
+  i64_proved_no_overflow,
+  slp_op_arity,
+  slp_op_is_var_latency,
+  slp_op_needs_overflow_proof,
+  slp_op_tag,
+  slp_zir_type_eq,
+};
+
+import opt.vectorize.types.{SimdElemKind, simd_elem_is_float, simd_elem_tag, simd_target_lanes_for};
+
+import zir.facts.{ZirType};
+
+import zir.ir.{ZirModule, zir_edge_fact, zir_intrinsic_of, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+/// Minimum horizontal lane count per SLP pack (`2`).
+local MIN_PACK_LANES = 2;
+
+/// Wide horizontal lane count per SLP pack (`4`).
+local WIDE_PACK_LANES = 4;
+
+/// Bit shift for packing `(depth, op_tag, elem_tag)` into a deterministic sortable bucket key.
+local KEY_DEPTH_SHIFT = 8;
+
+/// Bit shift for `op_tag` inside a packed bucket key (`4`).
+local KEY_OP_SHIFT = 4;
+
+/// Accumulator tracking planned packs and rejection counters across regions (`PlanAcc`).
+struct PlanAcc {
+  packs: [SlpZirTreePack],
+  packed_nodes: int,
+  skipped_nodes: int,
+  rejected_unprofitable: int,
+  rejected_overflow: int,
+  rejected_cryptosafe: int,
+}
+
+/// Candidate horizontal pack of `2` or `4` isomorphic scalar nodes (`CandPack`).
+struct CandPack {
+  topo_depth: int,
+  op: SlpOp,
+  elem: SimdElemKind,
+  lanes: int,
+  nodes: [NodeId],
+  outputs: [ValueId],
+}
+
+/// Bucket entry storing a candidate `(node, output)` pair with its sortable bucket key.
+struct BucketItem { key: int, depth: int, op: SlpOp, elem: SimdElemKind, nid: NodeId, out_vid: ValueId }
+
+/// Constructs an empty [PlanAcc].
+plan_acc_new() -> PlanAcc {
+  ep: [SlpZirTreePack] = [];
+  PlanAcc(
+    packs: ep,
+    packed_nodes: 0,
+    skipped_nodes: 0,
+    rejected_unprofitable: 0,
+    rejected_overflow: 0,
+    rejected_cryptosafe: 0,
+  )
+}
+
+/// Returns an empty sentinel [CandPack] for typed array-indexing fallbacks.
+cand_pack_empty() -> CandPack {
+  en: [NodeId] = [];
+  ev: [ValueId] = [];
+  CandPack(topo_depth: 0, op: #add, elem: #f64, lanes: 0, nodes: en, outputs: ev)
+}
+
+/// Encodes `(depth, op, elem)` into a strictly order-preserving integer sort key.
+slp_bucket_key(depth: int, op: SlpOp, elem: SimdElemKind) -> int = shl(depth, KEY_DEPTH_SHIFT)
+  + shl(slp_op_tag(op), KEY_OP_SHIFT)
+  + simd_elem_tag(elem);
+
+/// Classifies node [nid] with output type [ty] into an SLP `(SlpOp, SimdElemKind)` pair when eligible.
+classify_node(m: ZirModule, nid: NodeId, ty: ZirType) -> #none | #some((SlpOp, SimdElemKind)) {
+  match m.nodes[nid] {
+    #outOfBounds -> #none,
+    nd -> {
+      elem_opt = match ty { #f64 -> #some(#f64), #f32 -> #some(#f32), #int -> #some(#i64), _ -> #none };
+      match elem_opt {
+        #none -> #none,
+        #some(elem) -> match nd.kind {
+          #prim(op) -> match op {
+            #add -> #some((#add, elem)),
+            #sub -> #some((#sub, elem)),
+            #mul -> #some((#mul, elem)),
+            #div -> if simd_elem_is_float(elem) then #some((#div, elem)) else #none,
+            #neg -> #some((#neg, elem)),
+            #abs -> #some((#abs, elem)),
+            #bitAnd -> if elem == #i64 then #some((#bitAnd, elem)) else #none,
+            #bitOr -> if elem == #i64 then #some((#bitOr, elem)) else #none,
+            #bitXor -> if elem == #i64 then #some((#bitXor, elem)) else #none,
+            _ -> #none,
+          },
+          #apply(#direct(fid)) -> if simd_elem_is_float(elem) {
+            match zir_intrinsic_of(m, fid) { #some(#mathSqrt) -> #some((#sqrt, elem)), _ -> #none }
+          } else { #none },
+          _ -> #none,
+        },
+      }
+    },
+  }
+}
+
+/// Computes Kahn topological depths for [nodes] inside region [rid] (`O(V + E)`).
+compute_topo_depths(m: ZirModule, rid: RegionId, nodes: [NodeId]) -> [int] {
+  k = nodes.len;
+  idx_map = loop i {
+    initial .mp: int ->? int = Map();
+    while i < k;
+    mp' = match nodes[i] { #outOfBounds -> mp, nid -> mp.set(nid, i) };
+  }.mp;
+  (adj, indeg) = build_topo_graph(m, rid, nodes, idx_map);
+  run_kahn_depths(k, adj, indeg)
+}
+
+/// Builds adjacency lists and in-degree array for intra-region dependencies among [nodes].
+local build_topo_graph(m: ZirModule, rid: RegionId, nodes: [NodeId], idx_map: int ->? int) -> (
+  [[int]],
+  [int],
+) {
+  k = nodes.len;
+  empty_e: [int] = [];
+  init_adj = loop i {
+    initial .a: [[int]] = [];
+    while i < k;
+    a' = a.push(empty_e);
+  }.a;
+  init_indeg = loop i {
+    initial .d: [int] = [];
+    while i < k;
+    d' = d.push(0);
+  }.d;
+  res = loop dst {
+    initial .adj = init_adj;
+    initial .indeg = init_indeg;
+    while dst < k;
+    nid = nodes[dst] else #outOfBounds -> 0;
+    (na, nd) = match zir_node_inputs(m, nid) {
+      #none -> (adj, indeg),
+      #some(ins) -> {
+        inner = loop j {
+          initial .a = adj;
+          initial .d = indeg;
+          while j < ins.len;
+          iv = ins[j] else #outOfBounds -> 0;
+          (a1, d1) = match m.values[iv] {
+            #outOfBounds -> (a, d),
+            vd -> if vd.region == rid {
+              match vd.origin {
+                #nodeOutput(src_n, _) -> match idx_map[src_n] {
+                  #notFound -> (a, d),
+                  src -> if src != dst {
+                    cur_list = a[src] else #outOfBounds -> empty_e;
+                    a2 = a.set(src, cur_list.push(dst)) else #outOfBounds -> a;
+                    cur_in = d[dst] else #outOfBounds -> 0;
+                    d2 = d.set(dst, cur_in + 1) else #outOfBounds -> d;
+                    (a2, d2)
+                  } else { (a, d) },
+                },
+                _ -> (a, d),
+              }
+            } else { (a, d) },
+          };
+          a' = a1;
+          d' = d1;
+        };
+        (inner.a, inner.d)
+      },
+    };
+    adj' = na;
+    indeg' = nd;
+  };
+  (res.adj, res.indeg)
+}
+
+/// Executes Kahn's BFS queue to compute longest-path topological depths from [adj] and [indeg0].
+local run_kahn_depths(k: int, adj: [[int]], indeg0: [int]) -> [int] {
+  empty_i: [int] = [];
+  init_depths = loop i {
+    initial .ds = empty_i;
+    while i < k;
+    ds' = ds.push(0);
+  }.ds;
+  init_q = loop i {
+    initial .q = empty_i;
+    while i < k;
+    ind = indeg0[i] else #outOfBounds -> 1;
+    if ind == 0 {
+      q' = q.push(i);
+    };
+  }.q;
+  loop {
+    initial .depths = init_depths;
+    initial indeg = indeg0;
+    initial q = init_q;
+    initial head = 0;
+    while head < q.len;
+    u = q[head] else #outOfBounds -> 0;
+    head' = head + 1;
+    nd = (depths[u] else #outOfBounds -> 0) + 1;
+    nbrs = adj[u] else #outOfBounds -> empty_i;
+    step = loop j {
+      initial .ds = depths;
+      initial .ind = indeg;
+      initial .qq = q;
+      while j < nbrs.len;
+      v = nbrs[j] else #outOfBounds -> 0;
+      cur_d = ds[v] else #outOfBounds -> 0;
+      if nd > cur_d {
+        ds' = ds.set(v, nd) else #outOfBounds -> ds;
+      };
+      next_in = (ind[v] else #outOfBounds -> 1) - 1;
+      ind' = ind.set(v, next_in) else #outOfBounds -> ind;
+      if next_in == 0 {
+        qq' = qq.push(v);
+      };
+    };
+    depths' = step.ds;
+    indeg' = step.ind;
+    q' = step.qq;
+  }.depths
+}
+
+/// Filters candidate node [nid] and appends it to [items] or updates rejection counters in [acc].
+collect_candidate(
+  m: ZirModule,
+  nid: NodeId,
+  depth: int,
+  cfg: SlpConfig,
+  reg_crypto: bool,
+  secret: FastHashSet,
+  non_affine: FastHashSet,
+  items: [BucketItem],
+  acc: PlanAcc,
+) -> ([BucketItem], PlanAcc) {
+  match zir_node_outputs(m, nid) {
+    #none -> (items, acc),
+    #some(outs) -> if outs.len != 1 { (items, acc) } else {
+      out_vid = outs[0] else #outOfBounds -> 0;
+      match zir_edge_fact(m, out_vid) {
+        #none -> (items, acc),
+        #some(fact) -> match classify_node(m, nid, fact.ty) {
+          #none -> (items, acc),
+          #some((op, elem)) -> match zir_node_inputs(m, nid) {
+            #none -> (items, acc),
+            #some(ins) -> {
+              all_same_ty = ins.len == slp_op_arity(op)
+                && loop i {
+                  initial .ok = true;
+                  while i < ins.len && ok;
+                  iv = ins[i] else #outOfBounds -> 0;
+                  ok' = match zir_edge_fact(m, iv) {
+                    #none -> false,
+                    #some(f) -> slp_zir_type_eq(f.ty, fact.ty),
+                  };
+                }.ok;
+              if !all_same_ty { (items, acc) } else {
+                is_sec = fast_set_contains(secret, out_vid)
+                  || loop i {
+                    initial .h = false;
+                    while i < ins.len && !h;
+                    iv = ins[i] else #outOfBounds -> 0;
+                    h' = fast_set_contains(secret, iv);
+                  }.h;
+                if fast_set_contains(non_affine, nid) || fact.purity == #impure {
+                  (items, acc with { skipped_nodes = acc.skipped_nodes + 1 })
+                } else if (reg_crypto || is_sec) && (simd_elem_is_float(elem) || slp_op_is_var_latency(op))
+                  || is_sec {
+                  (
+                    items,
+                    acc with {
+                      rejected_cryptosafe = acc.rejected_cryptosafe + 1,
+                      skipped_nodes = acc.skipped_nodes + 1,
+                    },
+                  )
+                } else if elem == #i64
+                  && slp_op_needs_overflow_proof(op)
+                  && !i64_proved_no_overflow(m, nid, op, fact) {
+                  (
+                    items,
+                    acc with {
+                      rejected_overflow = acc.rejected_overflow + 1,
+                      skipped_nodes = acc.skipped_nodes + 1,
+                    },
+                  )
+                } else {
+                  raw_lanes = simd_target_lanes_for(cfg.target, elem);
+                  max_lanes = if raw_lanes > MAX_SLP_LANES() then MAX_SLP_LANES() else raw_lanes;
+                  if elem == #f64 && !cfg.target.supports_f64 || max_lanes < MIN_PACK_LANES {
+                    (items, acc with { skipped_nodes = acc.skipped_nodes + 1 })
+                  } else {
+                    k = slp_bucket_key(depth, op, elem);
+                    (items.push(BucketItem(key: k, depth:, op:, elem:, nid:, out_vid:)), acc)
+                  }
+                }
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Groups sorted [BucketItem]s by `(depth, op, elem)` into 4-lane and 2-lane [CandPack]s.
+build_cand_packs(cfg: SlpConfig, raw_items: [BucketItem], acc0: PlanAcc) -> ([CandPack], PlanAcc) {
+  sorted = sort_bucket_items(raw_items);
+  empty_c: [CandPack] = [];
+  res = loop {
+    initial .cands = empty_c;
+    initial .acc = acc0;
+    initial pos = 0;
+    while pos < sorted.len;
+    first = sorted[pos]
+      else #outOfBounds -> BucketItem(key: 0, depth: 0, op: #add, elem: #f64, nid: 0, out_vid: 0);
+    end = loop {
+      initial .e = pos + 1;
+      while e < sorted.len;
+      cur = sorted[e] else #outOfBounds -> first;
+      if cur.key == first.key {
+        e' = e + 1;
+      } else {
+        break;
+      };
+    }.e;
+    raw_lanes = simd_target_lanes_for(cfg.target, first.elem);
+    max_lanes = if raw_lanes > MAX_SLP_LANES() then MAX_SLP_LANES() else raw_lanes;
+    inner = loop {
+      initial .cs = cands;
+      initial .p = pos;
+      while end - p >= MIN_PACK_LANES;
+      width = if max_lanes >= WIDE_PACK_LANES && end - p >= WIDE_PACK_LANES { WIDE_PACK_LANES } else {
+        MIN_PACK_LANES
+      };
+      empty_ids: [int] = [];
+      pack_io = loop lane {
+        initial .ns = empty_ids;
+        initial .vs = empty_ids;
+        while lane < width;
+        it = sorted[p + lane] else #outOfBounds -> first;
+        ns' = ns.push(it.nid);
+        vs' = vs.push(it.out_vid);
+      };
+      cs' = cs.push(
+        CandPack(
+          topo_depth: first.depth,
+          op: first.op,
+          elem: first.elem,
+          lanes: width,
+          nodes: pack_io.ns,
+          outputs: pack_io.vs,
+        ),
+      );
+      p' = p + width;
+    };
+    cands' = inner.cs;
+    acc' = acc with { skipped_nodes = acc.skipped_nodes + (end - inner.p) };
+    pos' = end;
+  };
+  (res.cands, res.acc)
+}
+
+/// Deterministically sorts [BucketItem]s by `(key, nid)` via insertion sort.
+local sort_bucket_items(items: [BucketItem]) -> [BucketItem] {
+  empty_b: [BucketItem] = [];
+  loop i {
+    initial .out = empty_b;
+    while i < items.len;
+    cur = items[i]
+      else #outOfBounds -> BucketItem(key: 0, depth: 0, op: #add, elem: #f64, nid: 0, out_vid: 0);
+    out' = insert_bucket_item(out, cur);
+  }.out
+}
+
+/// Inserts [cur] into sorted [BucketItem] slice [arr] maintaining ascending `(key, nid)` order.
+local insert_bucket_item(arr: [BucketItem], cur: BucketItem) -> [BucketItem] {
+  empty_b: [BucketItem] = [];
+  res = loop i {
+    initial .out = empty_b;
+    initial .placed = false;
+    while i < arr.len;
+    it = arr[i] else #outOfBounds -> cur;
+    if !placed && (it.key > cur.key || it.key == cur.key && it.nid > cur.nid) {
+      out' = out.push(cur).push(it);
+      placed' = true;
+    } else {
+      out' = out.push(it);
+    };
+  };
+  if res.placed then res.out else res.out.push(cur)
+}

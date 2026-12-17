@@ -1,0 +1,215 @@
+//! Executable ZIR unit tests for closed `i64` integer interval propagation (`Wave O21`).
+//!
+//! Mirrors: crates/zed-opt/src/int_interval_prop_tests.rs
+//!
+//! Mirrors: crates/zed-opt/src/int_interval_prop_byte_tests.rs
+
+import intern.interner.{sym_id};
+
+import opt.int_interval_prop.{
+  IntInterval,
+  i64_max_bound,
+  int_const_fact,
+  interval_fits_i64,
+  prim_binary_interval,
+  tighten_prim_int_fact,
+  zir_int_closed_i128,
+};
+
+import opt.int_interval_prop_pass.{propagate_int_intervals_validated};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_const, builder_emit_else_handle, builder_emit_gamma, builder_emit_prim};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir_ids.{ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+/// Named numeric constants for interval propagation test cases.
+local T = {
+  #zero -> 0,
+  #one -> 1,
+  #two -> 2,
+  #three -> 3,
+  #five -> 5,
+  #ten -> 10,
+  #twenty -> 20,
+  #thirty -> 30,
+  #byteMax -> 255,
+  #negOne -> -1,
+};
+
+/// Verifies `Const`, `Prim` (`Add`, `Mul`, `Neg`, `Abs`, `ArrayLen`), and `Gamma` join propagation in ZIR.
+local propagate_const_prim_gamma_test() -> bool {
+  ev: [ValueId] = [];
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  b0 = builder_new();
+  ps = [param_spec_new(edge_fact_typed(#bool)), param_spec_new(edge_fact_typed(#array(#int)))];
+  (b1, _, fn_reg, params) = match builder_begin_function(b0, sym_id(T[#one]), ps, true, sp) {
+    #err(_) -> (b0, T[#zero], T[#zero], ev),
+    ok -> ok,
+  };
+  p_cond = params[T[#zero]] else #outOfBounds -> T[#negOne];
+  p_arr = params[T[#one]] else #outOfBounds -> T[#negOne];
+  (b2, _, c10) = match builder_emit_const(b1, fn_reg, #int(T[#ten]), int_f, sp) {
+    #err(_) -> (b1, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b3, _, c20) = match builder_emit_const(b2, fn_reg, #int(T[#twenty]), int_f, sp) {
+    #err(_) -> (b2, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b4, _, v_sum) = match builder_emit_prim(b3, fn_reg, #add, [c10, c20], int_f, sp) {
+    #err(_) -> (b3, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b5, _, v_neg) = match builder_emit_prim(b4, fn_reg, #neg, [c10], int_f, sp) {
+    #err(_) -> (b4, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b6, _, v_abs) = match builder_emit_prim(b5, fn_reg, #abs, [v_neg], int_f, sp) {
+    #err(_) -> (b5, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b7, _, v_len) = match builder_emit_prim(b6, fn_reg, #arrayLen, [p_arr], int_f, sp) {
+    #err(_) -> (b6, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b8, br_t, _) = match builder_create_region(b7, #gammaBranch, []) {
+    #err(_) -> (b7, T[#zero], ev),
+    ok -> ok,
+  };
+  (b9, _, ct) = match builder_emit_const(b8, br_t, #int(T[#five]), int_f, sp) {
+    #err(_) -> (b8, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b10 = match builder_set_region_results(b9, br_t, [ct]) { #err(_) -> b9, ok -> ok };
+  (b11, br_f, _) = match builder_create_region(b10, #gammaBranch, []) {
+    #err(_) -> (b10, T[#zero], ev),
+    ok -> ok,
+  };
+  (b12, _, cf) = match builder_emit_const(b11, br_f, #int(T[#thirty]), int_f, sp) {
+    #err(_) -> (b11, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b13 = match builder_set_region_results(b12, br_f, [cf]) { #err(_) -> b12, ok -> ok };
+  (b14, _, g_outs) = match builder_emit_gamma(b13, fn_reg, p_cond, ev, [br_t, br_f], [int_f], sp) {
+    #err(_) -> (b13, T[#zero], ev),
+    ok -> ok,
+  };
+  g_out = g_outs[T[#zero]] else #outOfBounds -> T[#negOne];
+  b15 = match builder_set_region_results(b14, fn_reg, [g_out]) { #err(_) -> b14, ok -> ok };
+  m0 = builder_finish(b15);
+  (m1, tightened) = propagate_int_intervals_validated(m0);
+  ok_sum = match zir_int_closed_i128(m1, v_sum) {
+    #some(iv) -> iv.lo == T[#thirty] && iv.hi == T[#thirty],
+    #none -> false,
+  };
+  ok_abs = match zir_int_closed_i128(m1, v_abs) {
+    #some(iv) -> iv.lo == T[#ten] && iv.hi == T[#ten],
+    #none -> false,
+  };
+  ok_len = match zir_int_closed_i128(m1, v_len) {
+    #some(iv) -> iv.lo == T[#zero] && iv.hi > T[#zero],
+    #none -> false,
+  };
+  ok_gamma = match zir_int_closed_i128(m1, g_out) {
+    #some(iv) -> iv.lo == T[#five] && iv.hi == T[#thirty],
+    #none -> false,
+  };
+  tightened > T[#zero] && ok_sum && ok_abs && ok_len && ok_gamma
+} test { propagate_const_prim_gamma_test() -> true }
+
+/// Verifies `ElseHandle` wrapping `StrByteAt` tightens the joined output to `[-1, 255]`.
+local propagate_else_handle_byte_test() -> bool {
+  ev: [ValueId] = [];
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  str_f = edge_fact_typed(#str);
+  b0 = builder_new();
+  ps = [param_spec_new(str_f), param_spec_new(int_f)];
+  (b1, _, fn_reg, params) = match builder_begin_function(b0, sym_id(T[#two]), ps, true, sp) {
+    #err(_) -> (b0, T[#zero], T[#zero], ev),
+    ok -> ok,
+  };
+  (b2, body_reg, bp) = match builder_create_region(b1, #elseBody, ps) {
+    #err(_) -> (b1, T[#zero], ev),
+    ok -> ok,
+  };
+  b_s = bp[T[#zero]] else #outOfBounds -> T[#negOne];
+  b_i = bp[T[#one]] else #outOfBounds -> T[#negOne];
+  (b3, _, v_byte) = match builder_emit_prim(b2, body_reg, #strByteAt, [b_s, b_i], int_f, sp) {
+    #err(_) -> (b2, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b4 = match builder_set_region_results(b3, body_reg, [v_byte]) { #err(_) -> b3, ok -> ok };
+  (b5, arm_reg, _) = match builder_create_region(b4, #elseHandler, ps) {
+    #err(_) -> (b4, T[#zero], ev),
+    ok -> ok,
+  };
+  (b6, _, v_fb) = match builder_emit_const(b5, arm_reg, #int(T[#negOne]), int_f, sp) {
+    #err(_) -> (b5, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b7 = match builder_set_region_results(b6, arm_reg, [v_fb]) { #err(_) -> b6, ok -> ok };
+  arm = ElseArm(atom: sym_id(T[#three]), handler: arm_reg);
+  (b8, _, eh_outs) = match builder_emit_else_handle(b7, fn_reg, body_reg, [arm], #none, params, [int_f], sp) {
+    #err(_) -> (b7, T[#zero], ev),
+    ok -> ok,
+  };
+  eh_out = eh_outs[T[#zero]] else #outOfBounds -> T[#negOne];
+  b9 = match builder_set_region_results(b8, fn_reg, [eh_out]) { #err(_) -> b8, ok -> ok };
+  m0 = builder_finish(b9);
+  (m1, tightened) = propagate_int_intervals_validated(m0);
+  ok_eh = match zir_int_closed_i128(m1, eh_out) {
+    #some(iv) -> iv.lo == T[#negOne] && iv.hi == T[#byteMax],
+    #none -> false,
+  };
+  tightened > T[#zero] && ok_eh
+} test { propagate_else_handle_byte_test() -> true }
+
+/// Verifies `tighten_prim_int_fact` and `i64` overflow rejection on `prim_binary_interval`.
+local tighten_and_overflow_test() -> bool {
+  ev: [ValueId] = [];
+  sp = span_synthetic();
+  b0 = builder_new();
+  (b1, _, fn_reg, _) = match builder_begin_function(b0, sym_id(T[#one]), [], true, sp) {
+    #err(_) -> (b0, T[#zero], T[#zero], ev),
+    ok -> ok,
+  };
+  (b2, _, c5) = match builder_emit_const(b1, fn_reg, #int(T[#five]), int_const_fact(T[#five]), sp) {
+    #err(_) -> (b1, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  (b3, _, c10) = match builder_emit_const(b2, fn_reg, #int(T[#ten]), int_const_fact(T[#ten]), sp) {
+    #err(_) -> (b2, T[#zero], T[#zero]),
+    ok -> ok,
+  };
+  b4 = match builder_set_region_results(b3, fn_reg, [c5]) { #err(_) -> b3, ok -> ok };
+  m = builder_finish(b4);
+  tf = tighten_prim_int_fact(m, #mul, [c5, c10], edge_fact_typed(#int));
+  ok_t = match tf.domain {
+    #none -> false,
+    dom -> match dom.interval {
+      #none -> false,
+      iv -> match iv.lo { #some(lo) -> lo == T[#five] * T[#ten], #none -> false },
+    },
+  };
+  big = IntInterval(lo: i64_max_bound(), hi: i64_max_bound());
+  ok_ovf = match prim_binary_interval(#add, big, big) { #none -> true, #some(_) -> false };
+  ok_fit = interval_fits_i64(big);
+  ok_t && ok_ovf && ok_fit
+} test { tighten_and_overflow_test() -> true }

@@ -1,0 +1,259 @@
+//! Mirrors: crates/zed-rt/src/owned_inspect.rs
+
+import rt.flat_vec.{heap_alloc_flat_f64_bits, heap_alloc_flat_i64};
+
+import rt.heap.{heap_alloc_raw, heap_fresh, heap_new};
+
+import rt.heap_coll.{RtInterval};
+
+import rt.heap_pam_seq.{heap_alloc_pam_seq};
+
+import rt.heap_raw.{heap_word_from_ptr, rc_header_new};
+
+import rt.heap_tags.{
+  obj_tag_atom_payload,
+  obj_tag_bigint,
+  obj_tag_closure,
+  obj_tag_record,
+  obj_tag_rope_leaf,
+};
+
+import rt.interval_set.{heap_alloc_interval_set};
+
+import rt.objects.{heap_alloc_array, heap_alloc_tuple};
+
+import rt.owned.{heap_alloc_bytes_owned, heap_alloc_range_owned};
+
+import rt.owned_core.{owned_word_as_ref};
+
+import rt.owned_inspect.{
+  inspect_array_items,
+  inspect_atom_payload,
+  inspect_bigint,
+  inspect_bytes,
+  inspect_closure_parts,
+  inspect_cmp_words,
+  inspect_flat_f64_slice,
+  inspect_flat_i64_slice,
+  inspect_flat_items,
+  inspect_header,
+  inspect_interval_set,
+  inspect_obj_tag,
+  inspect_pam_seq_items,
+  inspect_pmap_entries,
+  inspect_pset_items,
+  inspect_pvec_items,
+  inspect_range,
+  inspect_record_fields,
+  inspect_rope_to_string,
+  inspect_tuple_items,
+  inspect_words_eq,
+  interval_set_contains_ct_ref,
+  interval_set_contains_ref,
+  interval_set_count_ref,
+  interval_set_total_len_ref,
+  word_ref_as_int,
+  word_ref_atom,
+  word_ref_from_heap_child,
+};
+
+import rt.pmap.{heap_alloc_pmap};
+
+import rt.pset.{heap_alloc_pset};
+
+import rt.pvec.{heap_alloc_pvec};
+
+import rt.rope.{heap_alloc_rope_str};
+
+import rt.word.{word_int};
+
+import rt.word_f64.{f64_to_bits};
+
+/// Tests rope, tuple, array, flat unboxed slices, bytes, range, and interval set inspection.
+local owned_inspect_seq_and_bytes_test() -> bool {
+  h0 = heap_new();
+  ar = word_ref_atom(h0, 1);
+  ok_rope = match heap_alloc_rope_str(h0, "hello") {
+    #rtErr(_) -> false,
+    (h1, rw) -> {
+      rr = word_ref_from_heap_child(h1, rw);
+      h_ok = match inspect_header(h1, rr) { #rtErr(_) -> false, hdr -> hdr.refcount == 1 };
+      t_ok = match inspect_obj_tag(h1, rr) { #rtErr(_) -> false, tag -> tag == obj_tag_rope_leaf() };
+      s_ok = match inspect_rope_to_string(h1, rr) { #rtErr(_) -> false, s -> s == "hello" };
+      h_ok && t_ok && s_ok
+    },
+  };
+  ok_seq = match heap_alloc_tuple(h0, [word_int(1), word_int(2)]) {
+    #rtErr(_) -> false,
+    (h1, tw) -> {
+      t_ok = match inspect_tuple_items(h1, word_ref_from_heap_child(h1, tw)) {
+        #rtErr(_) -> false,
+        xs -> xs.len == 2 && word_ref_as_int(xs[1] else #outOfBounds -> ar) == 2,
+      };
+      match heap_alloc_array(h1, [word_int(7)]) {
+        #rtErr(_) -> false,
+        (h2, aw) -> {
+          a_ok = match inspect_array_items(h2, word_ref_from_heap_child(h2, aw)) {
+            #rtErr(_) -> false,
+            xs -> xs.len == 1,
+          };
+          match heap_alloc_flat_i64(h2, [-5, 9], 2) {
+            #rtErr(_) -> false,
+            (h3, fiw) -> {
+              fir = word_ref_from_heap_child(h3, fiw);
+              fi_ok = match inspect_flat_i64_slice(h3, fir) { #rtErr(_) -> false, xs -> xs == [-5, 9] };
+              fw_ok = match inspect_flat_items(h3, fir) { #rtErr(_) -> false, xs -> xs.len == 2 };
+              match heap_alloc_flat_f64_bits(h3, [f64_to_bits(1.5)], 1) {
+                #rtErr(_) -> false,
+                (h4, ffw) -> {
+                  ff_ok = match inspect_flat_f64_slice(h4, word_ref_from_heap_child(h4, ffw)) {
+                    #rtErr(_) -> false,
+                    xs -> xs == [1.5],
+                  };
+                  t_ok && a_ok && fi_ok && fw_ok && ff_ok
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  };
+  ok_bytes_rng = match heap_alloc_bytes_owned(h0, [3, 4, 5]) {
+    #rtErr(_) -> false,
+    (h1, bow) -> match owned_word_as_ref(h1, bow) {
+      #rtErr(_) -> false,
+      br -> {
+        b_ok = match inspect_bytes(h1, br) { #rtErr(_) -> false, bs -> bs == [3, 4, 5] };
+        match heap_alloc_range_owned(h1, 1, 10, 2, true) {
+          #rtErr(_) -> false,
+          (h2, rng_ow) -> match owned_word_as_ref(h2, rng_ow) {
+            #rtErr(_) -> false,
+            rng_r -> {
+              r_ok = match inspect_range(h2, rng_r) {
+                #rtErr(_) -> false,
+                rb -> rb.start == 1 && rb.end == 10 && rb.step == 2,
+              };
+              b_ok && r_ok
+            },
+          },
+        }
+      },
+    },
+  };
+  ok_rope && ok_seq && ok_bytes_rng
+} test { owned_inspect_seq_and_bytes_test() -> true }
+
+/// Tests persistent collections (`PVec`, `PamSeq`, `PMap`, `PSet`) and interval-set inspection.
+local owned_inspect_persistent_test() -> bool {
+  h0 = heap_new();
+  ok_pv = match heap_alloc_pvec(h0, [word_int(11), word_int(22)]) {
+    #rtErr(_) -> false,
+    (h1, w) -> match inspect_pvec_items(h1, word_ref_from_heap_child(h1, w)) {
+      #rtErr(_) -> false,
+      xs -> xs.len == 2,
+    },
+  };
+  ok_ps = match heap_alloc_pam_seq(h0, [word_int(12)]) {
+    #rtErr(_) -> false,
+    (h1, w) -> match inspect_pam_seq_items(h1, word_ref_from_heap_child(h1, w)) {
+      #rtErr(_) -> false,
+      xs -> xs.len == 1,
+    },
+  };
+  ok_pm = match heap_alloc_pmap(h0, [(word_int(1), word_int(99))]) {
+    #rtErr(_) -> false,
+    (h1, w) -> match inspect_pmap_entries(h1, word_ref_from_heap_child(h1, w)) {
+      #rtErr(_) -> false,
+      es -> es.len == 1,
+    },
+  };
+  ok_pset = match heap_alloc_pset(h0, [word_int(8), word_int(3)]) {
+    #rtErr(_) -> false,
+    (h1, w) -> match inspect_pset_items(h1, word_ref_from_heap_child(h1, w)) {
+      #rtErr(_) -> false,
+      xs -> xs.len == 2,
+    },
+  };
+  ok_is = match heap_alloc_interval_set(h0, [RtInterval(lo: 2, hi: 5), RtInterval(lo: 10, hi: 12)]) {
+    #rtErr(_) -> false,
+    (h1, isw) -> {
+      isr = word_ref_from_heap_child(h1, isw);
+      c1 = match inspect_interval_set(h1, isr) { #rtErr(_) -> false, ivs -> ivs.len == 2 };
+      c2 = match interval_set_contains_ref(h1, isr, 4) { #rtErr(_) -> false, v -> v };
+      c3 = match interval_set_contains_ct_ref(h1, isr, 7) { #rtErr(_) -> false, v -> !v };
+      c4 = match interval_set_count_ref(h1, isr) { #rtErr(_) -> false, n -> n == 2 };
+      c5 = match interval_set_total_len_ref(h1, isr) { #rtErr(_) -> false, n -> n == 7 };
+      c1 && c2 && c3 && c4 && c5
+    },
+  };
+  ok_pv && ok_ps && ok_pm && ok_pset && ok_is
+} test { owned_inspect_persistent_test() -> true }
+
+/// Tests record, atom payload, closure, bigint, word ordering, and cross-heap provenance rejection.
+local owned_inspect_objects_and_cmp_test() -> bool {
+  (id1, h0) = heap_fresh(1);
+  (_id2, h_other) = heap_fresh(id1);
+  ok_rec = match heap_alloc_raw(h0, rc_header_new(obj_tag_record(), 0, 0, 1, 1, 0), [word_int(55)], [], [7]) {
+    #rtErr(_) -> false,
+    (h1, addr) -> {
+      rr = word_ref_from_heap_child(h1, heap_word_from_ptr(addr));
+      r_ok = match inspect_record_fields(h1, rr) {
+        #rtErr(_) -> false,
+        fs -> {
+          (fid, _vr) = fs[0] else #outOfBounds -> (0, rr);
+          fs.len == 1 && fid == 7
+        },
+      };
+      cross_err = match inspect_record_fields(h_other, rr) { #rtErr(_) -> true, _ -> false };
+      r_ok && cross_err
+    },
+  };
+  ok_ap = match heap_alloc_raw(
+    h0,
+    rc_header_new(obj_tag_atom_payload(), 0, 0, 13, 1, 0),
+    [word_int(88)],
+    [],
+    [],
+  ) {
+    #rtErr(_) -> false,
+    (h1, addr) -> match inspect_atom_payload(h1, word_ref_from_heap_child(h1, heap_word_from_ptr(addr))) {
+      #rtErr(_) -> false,
+      (aid, pay) -> aid == 13 && word_ref_as_int(pay) == 88,
+    },
+  };
+  ok_cl = match heap_alloc_raw(
+    h0,
+    rc_header_new(obj_tag_closure(), 2, 0, 1, 1, 0),
+    [word_int(9)],
+    [],
+    [4096],
+  ) {
+    #rtErr(_) -> false,
+    (h1, addr) -> match inspect_closure_parts(h1, word_ref_from_heap_child(h1, heap_word_from_ptr(addr))) {
+      #rtErr(_) -> false,
+      (fp, arity, caps) -> fp == 4096 && arity == 2 && caps.len == 1,
+    },
+  };
+  ok_bi = match heap_alloc_raw(h0, rc_header_new(obj_tag_bigint(), 1, 0, 1, 1, 0), [], [], [12345]) {
+    #rtErr(_) -> false,
+    (h1, addr) -> match inspect_bigint(h1, word_ref_from_heap_child(h1, heap_word_from_ptr(addr))) {
+      #rtErr(_) -> false,
+      (sign, limbs) -> sign == 1 && limbs == [12345],
+    },
+  };
+  ok_cmp = match heap_alloc_rope_str(h0, "alpha") {
+    #rtErr(_) -> false,
+    (h1, w1) -> match heap_alloc_rope_str(h1, "beta") {
+      #rtErr(_) -> false,
+      (h2, w2) -> {
+        r1 = word_ref_from_heap_child(h2, w1);
+        r2 = word_ref_from_heap_child(h2, w2);
+        c_lt = match inspect_cmp_words(h2, r1, r2) { #rtErr(_) -> false, ord -> ord == #lt };
+        c_eq = match inspect_words_eq(h2, r1, r1) { #rtErr(_) -> false, v -> v };
+        c_lt && c_eq
+      },
+    },
+  };
+  ok_rec && ok_ap && ok_cl && ok_bi && ok_cmp
+} test { owned_inspect_objects_and_cmp_test() -> true }

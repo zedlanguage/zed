@@ -1,28 +1,83 @@
 //! Mirrors: crates/zed-rt/src/port_io_reason.rs
 
+import num.error.{int_dec_str};
+
+import rt.port_io_reason_errno.{errno_to_io_reason};
+
+import rt.word.{Word, word_atom};
+
+import rt.word_atoms.{atom_io_error, atom_not_found, u64_max};
+
+/// Built-in atom ID for `#timeout` (`10`).
+local ATOM_TIMEOUT = 10;
+
+/// Built-in atom ID for `#ok` (`15`).
+local ATOM_OK = 15;
+
+/// Built-in atom ID for `#full` (`16`).
+local ATOM_FULL = 16;
+
+/// Built-in atom ID for `#notAFile` (`20`).
+local ATOM_IO_NOT_A_FILE = 20;
+
+/// Built-in atom ID for `#notADirectory` (`21`).
+local ATOM_IO_NOT_A_DIRECTORY = 21;
+
+/// Built-in atom ID for `#denied` (`22`).
+local ATOM_IO_DENIED = 22;
+
+/// Built-in atom ID for `#exists` (`23`).
+local ATOM_IO_EXISTS = 23;
+
+/// Built-in atom ID for `#busy` (`24`).
+local ATOM_IO_BUSY = 24;
+
+/// Built-in atom ID for `#noSpace` (`25`).
+local ATOM_IO_NO_SPACE = 25;
+
+/// Built-in atom ID for `#limit` (`26`).
+local ATOM_IO_LIMIT = 26;
+
+/// Built-in atom ID for `#tooLarge` (`27`).
+local ATOM_IO_TOO_LARGE = 27;
+
+/// Built-in atom ID for `#badName` (`28`).
+local ATOM_IO_BAD_NAME = 28;
+
+/// Built-in atom ID for `#notExecutable` (`29`).
+local ATOM_IO_NOT_EXECUTABLE = 29;
+
+/// Built-in atom ID for `#refused` (`30`).
+local ATOM_IO_REFUSED = 30;
+
+/// Built-in atom ID for `#unreachable` (`31`).
+local ATOM_IO_UNREACHABLE = 31;
+
+/// Built-in atom ID for `#lost` (`32`).
+local ATOM_IO_LOST = 32;
+
+/// Built-in atom ID for `#deviceError` (`33`).
+local ATOM_IO_DEVICE_ERROR = 33;
+
+/// Built-in atom ID for `#unsupported` (`34`).
+local ATOM_IO_UNSUPPORTED = 34;
+
+/// Built-in atom ID for `#other` (`35`).
+local ATOM_IO_OTHER = 35;
+
+/// Exact cardinality of the closed `IoReason` union (`17`).
+local IO_REASON_CARDINALITY = 17;
+
+/// Sample unclassified errno code used in unit tests (`42`).
+local TEST_OTHER_CODE = 42;
+
+/// Internal OS-layer fault that must never escape as a user-visible [IoReason].
+type IoReasonFault = #interrupted | #badFileDescriptor | #badAddress;
+
 /// Canonical closed 17-variant I/O failure reason.
 ///
 /// Exactly five variants ([#busy], [#limit], [#refused], [#unreachable], [#lost]) are transiently retryable;
 /// `EINTR` is retried inside the OS layer and absent here.
-///
-/// ## Variants
-/// - [#notFound]: Target file, directory, or resource does not exist.
-/// - [#notAFile]: Operation expected a regular file (`EISDIR`).
-/// - [#notADirectory]: Path prefix component is not a directory (`ENOTDIR`).
-/// - [#denied]: Operating system denied access or write permission.
-/// - [#exists]: Target already exists or directory is non-empty.
-/// - [#busy]: Resource is transiently busy (retryable).
-/// - [#noSpace]: Storage device or quota has no free space.
-/// - [#limit]: File-descriptor or OS resource limit reached (retryable).
-/// - [#tooLarge]: File or datagram exceeds OS size limits.
-/// - [#badName]: Filename or path contains illegal characters or exceeds name limit.
-/// - [#notExecutable]: File is not a valid executable.
-/// - [#refused]: Remote peer refused the connection (retryable).
-/// - [#unreachable]: Remote host or network is unreachable (retryable).
-/// - [#lost]: Connection or pipe was reset or broken mid-operation (retryable).
-/// - [#deviceError]: Hardware or underlying block/device I/O failure.
-/// - [#unsupported]: Operation is unsupported on this OS or filesystem.
-/// - [#other]: Unclassified OS error carrying its platform error code.
 type IoReason = #notFound
   | #notAFile
   | #notADirectory
@@ -41,14 +96,76 @@ type IoReason = #notFound
   | #unsupported
   | #other(int);
 
+/// Platform-independent I/O error classification mirroring `std::io::ErrorKind`.
+type IoErrorKind = #interrupted
+  | #notFound
+  | #isADirectory
+  | #notADirectory
+  | #permissionDenied
+  | #readOnlyFilesystem
+  | #alreadyExists
+  | #directoryNotEmpty
+  | #wouldBlock
+  | #resourceBusy
+  | #executableFileBusy
+  | #deadlock
+  | #storageFull
+  | #outOfMemory
+  | #quotaExceeded
+  | #fileTooLarge
+  | #invalidFilename
+  | #invalidInput
+  | #connectionRefused
+  | #networkUnreachable
+  | #hostUnreachable
+  | #networkDown
+  | #connectionReset
+  | #connectionAborted
+  | #notConnected
+  | #brokenPipe
+  | #unexpectedEof
+  | #timedOut
+  | #unsupported
+  | #crossesDevices
+  | #otherKind;
+
+/// Structured I/O error record carrying optional raw OS `errno` and [IoErrorKind].
+struct IoErrorInfo { raw_os_error: #none | #some(int), kind: IoErrorKind }
+
+/// Behavior for unread failing acknowledgments on an output port.
+type FailureAction = #bubble | #abortWave;
+
+/// Acknowledgment produced by every `out <- v` push.
+type PortAck = #ok | #ioError(IoReason) | #timeout | #full;
+
+/// Absolute `CLOCK_MONOTONIC` nanosecond deadline that never resets on `EINTR` or spurious wakeups.
+struct MonotonicDeadline { deadline_ns: int }
+
+/// Returns the exact cardinality (`17`) of the closed [IoReason] union.
+io_reason_variant_count() -> int = IO_REASON_CARDINALITY;
+
+/// Returns all 16 payload-free [IoReason] variants in canonical declaration order.
+io_reason_unit_variants() -> [IoReason] = [
+  #notFound,
+  #notAFile,
+  #notADirectory,
+  #denied,
+  #exists,
+  #busy,
+  #noSpace,
+  #limit,
+  #tooLarge,
+  #badName,
+  #notExecutable,
+  #refused,
+  #unreachable,
+  #lost,
+  #deviceError,
+  #unsupported,
+];
+
 /// Returns `true` iff [r] belongs to the closed retryable subset
 /// `{#busy, #limit, #refused, #unreachable, #lost}`.
-///
-/// ## Params
-/// - [r]: Classified [IoReason].
-///
-/// ## Returns
-/// `true` iff automatic retry is allowed for [r].
 io_reason_is_retryable(r: IoReason) -> bool = match r {
   (#busy | #limit | #refused | #unreachable | #lost) -> true,
   (#notFound
@@ -63,4 +180,223 @@ io_reason_is_retryable(r: IoReason) -> bool = match r {
   | #deviceError
   | #unsupported
   | #other(_)) -> false,
+} test {
+  #busy -> true,
+  #limit -> true,
+  #refused -> true,
+  #unreachable -> true,
+  #lost -> true,
+  #notFound -> false,
+}
+
+/// Returns the canonical built-in atom identifier (`u32`) for [r].
+io_reason_atom_id(r: IoReason) -> int = match r {
+  #notFound -> atom_not_found(),
+  #notAFile -> ATOM_IO_NOT_A_FILE,
+  #notADirectory -> ATOM_IO_NOT_A_DIRECTORY,
+  #denied -> ATOM_IO_DENIED,
+  #exists -> ATOM_IO_EXISTS,
+  #busy -> ATOM_IO_BUSY,
+  #noSpace -> ATOM_IO_NO_SPACE,
+  #limit -> ATOM_IO_LIMIT,
+  #tooLarge -> ATOM_IO_TOO_LARGE,
+  #badName -> ATOM_IO_BAD_NAME,
+  #notExecutable -> ATOM_IO_NOT_EXECUTABLE,
+  #refused -> ATOM_IO_REFUSED,
+  #unreachable -> ATOM_IO_UNREACHABLE,
+  #lost -> ATOM_IO_LOST,
+  #deviceError -> ATOM_IO_DEVICE_ERROR,
+  #unsupported -> ATOM_IO_UNSUPPORTED,
+  #other(_) -> ATOM_IO_OTHER,
 };
+
+/// Returns the canonical surface Zed atom name (without leading `#`) for [r].
+io_reason_atom_name(r: IoReason) -> Utf8String = match r {
+  #notFound -> "notFound",
+  #notAFile -> "notAFile",
+  #notADirectory -> "notADirectory",
+  #denied -> "denied",
+  #exists -> "exists",
+  #busy -> "busy",
+  #noSpace -> "noSpace",
+  #limit -> "limit",
+  #tooLarge -> "tooLarge",
+  #badName -> "badName",
+  #notExecutable -> "notExecutable",
+  #refused -> "refused",
+  #unreachable -> "unreachable",
+  #lost -> "lost",
+  #deviceError -> "deviceError",
+  #unsupported -> "unsupported",
+  #other(_) -> "other",
+};
+
+/// Packs the atom discriminant of [r] into an inline bare [Word].
+io_reason_to_atom_word(r: IoReason) -> Word = word_atom(io_reason_atom_id(r));
+
+/// Formats [r] using canonical surface display syntax (`#<name>` or `#other(<code>)`).
+io_reason_display(r: IoReason) -> Utf8String = match r {
+  #other(code) -> "#other(" ++ int_dec_str(code) ++ ")",
+  _ -> "#" ++ io_reason_atom_name(r),
+} test { #notFound -> "#notFound", #other(TEST_OTHER_CODE) -> "#other(42)" }
+
+/// Maps a raw POSIX `errno` [code] into [IoReason], rejecting internal OS faults (`EINTR`, `EBADF`, `EFAULT`)
+/// that must never leak to user programs.
+io_reason_from_raw_os_error(code: int) -> #ok(IoReason) | #err(IoReasonFault) = errno_to_io_reason(code);
+
+/// Maps an [IoErrorKind] with fallback numeric [code] into [IoReason], rejecting `#interrupted`.
+io_reason_from_error_kind(kind: IoErrorKind, code: int) -> #ok(IoReason) | #err(IoReasonFault) = match kind {
+  #interrupted -> #err(#interrupted),
+  #notFound -> #ok(#notFound),
+  #isADirectory -> #ok(#notAFile),
+  #notADirectory -> #ok(#notADirectory),
+  (#permissionDenied | #readOnlyFilesystem) -> #ok(#denied),
+  (#alreadyExists | #directoryNotEmpty) -> #ok(#exists),
+  (#wouldBlock | #resourceBusy | #executableFileBusy | #deadlock) -> #ok(#busy),
+  #storageFull -> #ok(#noSpace),
+  (#outOfMemory | #quotaExceeded) -> #ok(#limit),
+  #fileTooLarge -> #ok(#tooLarge),
+  (#invalidFilename | #invalidInput) -> #ok(#badName),
+  #connectionRefused -> #ok(#refused),
+  (#networkUnreachable | #hostUnreachable | #networkDown) -> #ok(#unreachable),
+  (#connectionReset | #connectionAborted | #notConnected | #brokenPipe | #unexpectedEof | #timedOut) -> #ok(
+    #lost,
+  ),
+  (#unsupported | #crossesDevices) -> #ok(#unsupported),
+  #otherKind -> #ok(#other(code)),
+};
+
+/// Maps an [IoErrorInfo] into [IoReason], checking `raw_os_error` first and falling back to `kind`.
+io_reason_from_io_error(err: IoErrorInfo) -> #ok(IoReason) | #err(IoReasonFault) = match err.raw_os_error {
+  #some(code) -> io_reason_from_raw_os_error(code),
+  #none -> io_reason_from_error_kind(err.kind, 0),
+};
+
+/// Returns the default [FailureAction] (`#bubble`).
+failure_action_default() -> FailureAction = #bubble;
+
+/// Returns `true` iff [ack] succeeded (`#ok`).
+port_ack_is_ok(ack: PortAck) -> bool = match ack { #ok -> true, _ -> false };
+
+/// Returns `true` iff [ack] represents a failure (`#ioError`, `#timeout`, `#full`).
+port_ack_is_failure(ack: PortAck) -> bool = !port_ack_is_ok(ack);
+
+/// Returns `true` iff automatic `retry` may retry [ack] (`#timeout` or retryable [IoReason] only).
+port_ack_is_retryable(ack: PortAck) -> bool = match ack {
+  #timeout -> true,
+  #ioError(reason) -> io_reason_is_retryable(reason),
+  (#ok | #full) -> false,
+} test { #ok -> false, #full -> false, #timeout -> true, #ioError(#busy) -> true, #ioError(#denied) -> false }
+
+/// Packs the top-level acknowledgment atom discriminant of [ack] into an inline [Word].
+port_ack_to_atom_word(ack: PortAck) -> Word = word_atom(
+  match ack { #ok -> ATOM_OK, #ioError(_) -> atom_io_error(), #timeout -> ATOM_TIMEOUT, #full -> ATOM_FULL },
+);
+
+/// Returns `true` iff leaving [ack] unread must bubble out of the enclosing block under [action].
+port_ack_should_bubble_when_unread(ack: PortAck, action: FailureAction) -> bool = port_ack_is_failure(ack)
+  && match action { #bubble -> true, #abortWave -> false };
+
+/// Anchors an absolute [MonotonicDeadline] at `now_ns + timeout_ns` (saturating at `u64_max()`).
+monotonic_deadline_after(now_ns: int, timeout_ns: int) -> MonotonicDeadline {
+  dur = if timeout_ns < 0 then 0 else timeout_ns;
+  sum = now_ns + dur;
+  clamped = if sum > u64_max() then u64_max() else sum;
+  MonotonicDeadline(deadline_ns: clamped)
+}
+
+/// Returns the strictly positive remaining nanoseconds before [dl] at [now_ns], or `#none` once elapsed.
+monotonic_deadline_remaining(dl: MonotonicDeadline, now_ns: int) -> #none | #some(int) = if dl.deadline_ns
+  > now_ns { #some(dl.deadline_ns - now_ns) } else { #none };
+
+/// Returns `true` iff [dl] has elapsed at [now_ns].
+monotonic_deadline_is_expired(
+  dl: MonotonicDeadline,
+  now_ns: int,
+) -> bool = match monotonic_deadline_remaining(dl, now_ns) { #none -> true, #some(_) -> false };
+
+/// Retries fallible operation [op] whenever it returns `#err(#interrupted)` (`EINTR`), preventing
+/// `#interrupted` from ever surfacing to callers.
+retry_on_eintr(op: int -> #ok(int) | #err(IoErrorKind)) -> #ok(int) | #err(IoErrorKind) {
+  st = loop attempt {
+    initial .done = false;
+    initial .out: #ok(int) | #err(IoErrorKind) = #err(#otherKind);
+    while !done;
+    res = op(attempt);
+    (n_done, n_out) = match res { #err(#interrupted) -> (false, out), other -> (true, other) };
+    done' = n_done;
+    out' = n_out;
+  };
+  st.out
+}
+
+/// Deterministic clock-injected `EINTR` retry loop bounded by one absolute [MonotonicDeadline].
+retry_on_eintr_with_clock(
+  timeout_ns: #none | #some(int),
+  clock_at: int -> int,
+  op: (int, #none | #some(int)) -> #ok(int) | #err(IoErrorKind),
+) -> #ok(int) | #err(IoErrorKind) {
+  start_ns = clock_at(0);
+  dl: #none | #some(MonotonicDeadline) = match timeout_ns {
+    #none -> #none,
+    #some(d) -> #some(monotonic_deadline_after(start_ns, d)),
+  };
+  st = loop attempt {
+    initial .done = false;
+    initial .out: #ok(int) | #err(IoErrorKind) = #err(#timedOut);
+    while !done;
+    rem: #none | #some(int) | #expired = match dl {
+      #none -> #none,
+      #some(d) -> match monotonic_deadline_remaining(d, clock_at(attempt + 1)) {
+        #none -> #expired,
+        #some(r) -> #some(r),
+      },
+    };
+    (n_done, n_out) = match rem {
+      #expired -> (true, #err(#timedOut)),
+      #none -> match op(attempt, #none) { #err(#interrupted) -> (false, out), other -> (true, other) },
+      #some(r) -> match op(attempt, #some(r)) { #err(#interrupted) -> (false, out), other -> (true, other) },
+    };
+    done' = n_done;
+    out' = n_out;
+  };
+  st.out
+}
+
+/// Verifies `MonotonicDeadline`, `PortAck`, `IoErrorInfo`, and `EINTR` retry monotonicity end to end.
+local port_io_reason_self_test() -> bool {
+  units = io_reason_unit_variants();
+  cnt_ok = units.len + 1 == io_reason_variant_count();
+  dl = monotonic_deadline_after(1000, 500);
+  dl_ok = !monotonic_deadline_is_expired(dl, 1499) && monotonic_deadline_is_expired(dl, 1500);
+  eintr_ok = match retry_on_eintr((a: int) -> if a < 3 then #err(#interrupted) else #ok(77)) {
+    #ok(v) -> v == 77,
+    _ -> false,
+  };
+  budget_expired = match retry_on_eintr_with_clock(
+    #some(100),
+    (tick: int) -> 1000 + tick * 40,
+    (attempt: int, _rem: #none | #some(int)) -> if attempt < 10 then #err(#interrupted) else #ok(1),
+  ) {
+    #err(#timedOut) -> true,
+    _ -> false,
+  };
+  budget_succeeds = match retry_on_eintr_with_clock(
+    #some(100),
+    (tick: int) -> 1000 + tick * 25,
+    (attempt: int, rem: #none | #some(int)) -> if attempt < 2 { #err(#interrupted) } else {
+      match rem { #some(r) -> #ok(r), #none -> #err(#otherKind) }
+    },
+  ) {
+    #ok(r) -> r == 25,
+    _ -> false,
+  };
+  io_err_ok = match io_reason_from_io_error(IoErrorInfo(raw_os_error: #none, kind: #storageFull)) {
+    #ok(#noSpace) -> true,
+    _ -> false,
+  };
+  bubble_ok = port_ack_should_bubble_when_unread(#timeout, failure_action_default())
+    && !port_ack_should_bubble_when_unread(#timeout, #abortWave)
+    && !port_ack_should_bubble_when_unread(#ok, #bubble);
+  cnt_ok && dl_ok && eintr_ok && budget_expired && budget_succeeds && io_err_ok && bubble_ok
+} test { port_io_reason_self_test() -> true }

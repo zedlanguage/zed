@@ -1,5 +1,9 @@
 //! Mirrors: crates/zed-rt/src/port_types.rs
 
+import rt.port_io_reason.{IoReason};
+
+import rt.text_ws.{trim_ws_bytes};
+
 /// Output port commit strength governing durability and retry/hedge legality.
 ///
 /// ## Variants
@@ -11,36 +15,391 @@ type CommitStrength = #transactional | #idempotent | #raw;
 /// Returns `true` iff `retry` and `hedge` policies may attach to [strength].
 ///
 /// Strictly `false` for [#raw].
-///
-/// ## Params
-/// - [strength]: Output port [CommitStrength].
-///
-/// ## Returns
-/// `true` for [#transactional] and [#idempotent], `false` for [#raw].
-commit_strength_allows_retry_or_hedge(strength: CommitStrength) -> bool = match strength {
-  #transactional -> true,
-  #idempotent -> true,
-  #raw -> false,
-};
+commit_strength_allows_retry_or_hedge(strength: CommitStrength) -> bool {
+  match strength { #transactional -> true, #idempotent -> true, #raw -> false }
+} test { #transactional -> true, #idempotent -> true, #raw -> false }
+
+/// Returns `true` iff unique-constraint remap collisions may discharge via `| #collision`.
+commit_strength_allows_collision_discharge(strength: CommitStrength) -> bool {
+  match strength { #transactional -> true, #idempotent -> false, #raw -> false }
+} test { #transactional -> true, #idempotent -> false, #raw -> false }
 
 /// Returns the canonical surface atom name (without leading `#`) for [strength].
-///
-/// ## Params
-/// - [strength]: Output port [CommitStrength].
-///
-/// ## Returns
-/// `"transactional"`, `"idempotent"`, or `"raw"`.
-commit_strength_atom_name(strength: CommitStrength) -> Utf8String = match strength {
-  #transactional -> "transactional",
-  #idempotent -> "idempotent",
-  #raw -> "raw",
+commit_strength_atom_name(strength: CommitStrength) -> Utf8String {
+  match strength { #transactional -> "transactional", #idempotent -> "idempotent", #raw -> "raw" }
+} test { #transactional -> "transactional", #idempotent -> "idempotent", #raw -> "raw" }
+
+/// Pure-region kind enclosing a port operation (`design/03-01 §1.5 T-Port`, `design/03-06 §6.6`).
+type PurityRegionTag = #fam | #reindex | #discard | #fold | #fix;
+
+/// Five normative port commutation classes (`design/03-06 §6.6`).
+type CommutesClass = #all | #interchangeable | #keypath | #distinctKeys | #none;
+
+/// Returns the canonical surface atom name (without leading `#`) for [cls].
+commutes_class_atom_name(cls: CommutesClass) -> Utf8String {
+  match cls {
+    #all -> "all",
+    #interchangeable -> "interchangeable",
+    #keypath -> "keypath",
+    #distinctKeys -> "distinctKeys",
+    #none -> "none",
+  }
+} test {
+  #all -> "all",
+  #interchangeable -> "interchangeable",
+  #keypath -> "keypath",
+  #distinctKeys -> "distinctKeys",
+  #none -> "none",
+}
+
+/// Checks whether a port with commutation class [cls] may execute inside pure region [region].
+commutes_class_allows_in_pure_region(
+  cls: CommutesClass,
+  region: PurityRegionTag,
+  is_push: bool,
+  is_log: bool,
+) -> bool = match region {
+  (#fam | #reindex | #discard) -> is_push && is_log
+    || match cls { (#all | #keypath | #interchangeable | #distinctKeys) -> true, #none -> false },
+  (#fold | #fix) -> if is_push { is_log || cls == #all } else {
+    match cls { (#all | #distinctKeys | #keypath) -> true, (#interchangeable | #none) -> false }
+  },
 };
 
-/// Port buffer overflow policy.
-///
-/// ## Variants
-/// - [#block]: Threadlessly suspend producer until buffer space opens.
-/// - [#dropOldest]: Evict oldest unread entry (push ports only).
-/// - [#dropNewest]: Drop the incoming entry (push ports only).
-/// - [#full]: Reject the push immediately with `#full` acknowledgment.
+/// Port buffer overflow policy (`design/03-06 §6.9`).
 type OverflowPolicy = #block | #dropOldest | #dropNewest | #full;
+
+/// Returns `true` iff [policy] may suspend the caller (`#block`).
+overflow_policy_is_blocking(policy: OverflowPolicy) -> bool {
+  policy == #block
+} test { #block -> true, #dropOldest -> false, #dropNewest -> false, #full -> false }
+
+/// Returns the canonical surface atom name (without leading `#`) for [policy].
+overflow_policy_atom_name(policy: OverflowPolicy) -> Utf8String {
+  match policy {
+    #block -> "block",
+    #dropOldest -> "dropOldest",
+    #dropNewest -> "dropNewest",
+    #full -> "full",
+  }
+} test { #block -> "block", #dropOldest -> "dropOldest", #dropNewest -> "dropNewest", #full -> "full" }
+
+/// Six normative port buffer kinds from the `design/03-06 §6.9` overflow policy table.
+type PortKind = #pausableInput | #listen | #output | #call | #nonPausingSource | #signals;
+
+/// Default overflow policy declared by [kind] (`#none` when mandatory or fixed by runtime).
+port_kind_default_overflow(kind: PortKind) -> OverflowPolicy | #none {
+  match kind {
+    (#pausableInput | #listen | #output | #call) -> #block,
+    (#nonPausingSource | #signals) -> #none,
+  }
+} test {
+  #pausableInput -> #block,
+  #listen -> #block,
+  #output -> #block,
+  #call -> #block,
+  #nonPausingSource -> #none,
+  #signals -> #none,
+}
+
+/// Returns `true` iff [policy] is allowed for [kind] (`design/03-06 §6.9`).
+port_kind_permits_overflow(kind: PortKind, policy: OverflowPolicy) -> bool = match kind {
+  #pausableInput -> match policy { (#block | #dropOldest | #dropNewest) -> true, #full -> false },
+  #listen -> match policy { (#block | #dropNewest) -> true, (#dropOldest | #full) -> false },
+  #output -> true,
+  #call -> match policy { (#block | #full) -> true, (#dropOldest | #dropNewest) -> false },
+  #nonPausingSource -> match policy { (#dropOldest | #dropNewest) -> true, (#block | #full) -> false },
+  #signals -> false,
+};
+
+/// Returns `true` iff `with coalesce(...)` is permitted for [kind].
+port_kind_permits_coalesce(kind: PortKind) -> bool {
+  match kind { (#pausableInput | #listen | #nonPausingSource) -> true, (#output | #call | #signals) -> false }
+} test {
+  #pausableInput -> true,
+  #listen -> true,
+  #nonPausingSource -> true,
+  #output -> false,
+  #call -> false,
+  #signals -> false,
+}
+
+/// Structural direction and interaction mode of a capability port (`design/03-06 §6.2`).
+type PortDirection = #inStream | #outStream | #pull | #store;
+
+/// Returns `true` iff [dir] represents a push-driven input stream.
+port_direction_is_push_input(dir: PortDirection) -> bool {
+  dir == #inStream
+} test { #inStream -> true, #outStream -> false, #pull -> false, #store -> false }
+
+/// Returns `true` iff [dir] accepts `port <- v` push statements.
+port_direction_accepts_push(dir: PortDirection) -> bool {
+  match dir { (#outStream | #store) -> true, (#inStream | #pull) -> false }
+} test { #inStream -> false, #outStream -> true, #pull -> false, #store -> true }
+
+/// Unread failing acknowledgment behavior (`Bubble` vs `AbortWave`).
+type FailureAction = #bubble | #abortWave;
+
+/// Push acknowledgment returned by an output or store port (`port_io_reason.rs::PortAck`).
+type PortAck = #ok | #ioError(IoReason) | #timeout | #full;
+
+/// Validation errors for [StreamDescriptor] and [PortDescriptor].
+type PortDescriptorError = #disallowedOverflowPolicy(PortKind, OverflowPolicy)
+  | #missingNonPausingPolicy(PortKind)
+  | #blockingInNonblockingPort
+  | #coalesceOnNonPushPort
+  | #zeroConcurrency
+  | #zeroBound;
+
+/// Stream/buffer configuration for an `InStream`, `OutStream`, `Pull`, or `Store` port.
+struct StreamDescriptor {
+  direction: PortDirection,
+  kind: PortKind,
+  bound: int | #none,
+  overflow: OverflowPolicy | #none,
+  has_coalesce: bool,
+  has_timeout: bool,
+  nonblocking: bool,
+}
+
+/// Resolves the effective overflow policy (`sd.overflow` or `port_kind_default_overflow(sd.kind)`).
+stream_descriptor_effective_overflow(sd: StreamDescriptor) -> OverflowPolicy | #none = match sd.overflow {
+  #none -> port_kind_default_overflow(sd.kind),
+  p -> p,
+};
+
+/// Validates overflow, `coalesce`, `@nonblocking`, and bound invariants on [sd].
+stream_descriptor_validate(sd: StreamDescriptor) -> #ok | PortDescriptorError {
+  is_zero_bound = match sd.bound { #none -> false, n -> n == 0 };
+  if is_zero_bound { #zeroBound } else if sd.has_coalesce
+    && (!port_direction_is_push_input(sd.direction) || !port_kind_permits_coalesce(sd.kind)) {
+    #coalesceOnNonPushPort
+  } else {
+    ov_err: #ok | PortDescriptorError = match sd.overflow {
+      #none -> #ok,
+      p -> if !port_kind_permits_overflow(sd.kind, p) then #disallowedOverflowPolicy(sd.kind, p) else #ok,
+    };
+    match ov_err {
+      #ok -> {
+        no_ov = match sd.overflow { #none -> true, (#block | #dropOldest | #dropNewest | #full) -> false };
+        if sd.kind == #nonPausingSource && no_ov && !sd.has_coalesce {
+          #missingNonPausingPolicy(sd.kind)
+        } else {
+          eff_block = match stream_descriptor_effective_overflow(sd) {
+            #block -> true,
+            (#none | #dropOldest | #dropNewest | #full) -> false,
+          };
+          if sd.nonblocking && eff_block then #blockingInNonblockingPort else #ok
+        }
+      },
+      err -> err,
+    }
+  }
+}
+
+/// Complete runtime descriptor for a capability port (`design/03-06`).
+struct PortDescriptor {
+  name: Utf8String,
+  stream: StreamDescriptor,
+  commit_strength: CommitStrength,
+  commutes: CommutesClass,
+  failure_action: FailureAction,
+  is_log: bool,
+  concurrency: int | #none,
+}
+
+/// Validates all stream, overflow, nonblocking, and concurrency invariants on [pd].
+port_descriptor_validate(pd: PortDescriptor) -> #ok | PortDescriptorError {
+  is_zero_conc = match pd.concurrency { #none -> false, k -> k == 0 };
+  if is_zero_conc then #zeroConcurrency else stream_descriptor_validate(pd.stream)
+}
+
+/// Returns `true` iff `retry` or `hedge` is permitted on [pd].
+port_descriptor_allows_retry_or_hedge(pd: PortDescriptor) -> bool = commit_strength_allows_retry_or_hedge(
+  pd.commit_strength,
+);
+
+/// Returns `true` iff [ack] can legally be produced by pushing to [pd] (`design/03-01 §1.5 T-Port`).
+port_descriptor_admits_ack(pd: PortDescriptor, ack: PortAck) -> bool = match ack {
+  (#ok | #ioError(_)) -> true,
+  #timeout -> pd.stream.has_timeout,
+  #full -> match stream_descriptor_effective_overflow(pd.stream) {
+    #full -> true,
+    (#none | #block | #dropOldest | #dropNewest) -> false,
+  },
+};
+
+/// Returns `true` iff operations on [pd] are permitted inside pure region [region].
+port_descriptor_allows_in_pure_region(
+  pd: PortDescriptor,
+  region: PurityRegionTag,
+  is_push: bool,
+) -> bool = commutes_class_allows_in_pure_region(pd.commutes, region, is_push, pd.is_log);
+
+/// Validation errors for [ResourceConsumeContract].
+type ResourceContractError = #emptyConsumers(Utf8String)
+  | #duplicateConsumer(Utf8String, Utf8String)
+  | #emptyElseMessage(Utf8String);
+
+/// Runtime metadata describing a linear `with mustConsume(by:, else:)` resource token contract plus optional
+/// Step-2 `with onAbort(fn)` abnormal teardown.
+struct ResourceConsumeContract {
+  type_name: Utf8String,
+  consumers: [Utf8String],
+  else_msg: Utf8String,
+  on_abort: Utf8String | #none,
+}
+
+/// Returns `true` iff [s] contains only ASCII whitespace characters.
+local is_blank_str(s: Utf8String) -> bool {
+  bs = loop i {
+    initial .out: [int] = [];
+    while i < s.byte_len;
+    out' = out.push(s.byte_at(i) else #outOfBounds -> 0);
+  }.out;
+  trim_ws_bytes(bs).len == 0
+}
+
+/// Returns the first duplicate string in [items], or `#none` when all entries are unique.
+local find_duplicate_str(items: [Utf8String]) -> Utf8String | #none = loop i {
+  initial .dup: Utf8String | #none = #none;
+  while i < items.len && match dup { #none -> true, _ -> false };
+  cur = items[i] else #outOfBounds -> "";
+  seen = loop j {
+    initial .hit = false;
+    while j < i && !hit;
+    prev = items[j] else #outOfBounds -> "";
+    if prev == cur {
+      hit' = true;
+    };
+  }.hit;
+  if seen {
+    dup' = cur;
+  };
+}.dup;
+
+/// Constructs and validates a [ResourceConsumeContract].
+resource_consume_contract_new(
+  type_name: Utf8String,
+  consumers: [Utf8String],
+  else_msg: Utf8String,
+  on_abort: Utf8String | #none,
+) -> ResourceConsumeContract | ResourceContractError = if consumers.len == 0 {
+  #emptyConsumers(type_name)
+} else {
+  match find_duplicate_str(consumers) {
+    #none -> if is_blank_str(else_msg) { #emptyElseMessage(type_name) } else {
+      ResourceConsumeContract(type_name:, consumers:, else_msg:, on_abort:)
+    },
+    dup -> #duplicateConsumer(type_name, dup),
+  }
+};
+
+/// Returns `true` iff [name] is an authorized normal consumer in `by: [...]`.
+resource_consume_contract_is_valid_consumer(c: ResourceConsumeContract, name: Utf8String) -> bool = loop i {
+  initial .found = false;
+  while i < c.consumers.len && !found;
+  cur = c.consumers[i] else #outOfBounds -> "";
+  if cur == name {
+    found' = true;
+  };
+}.found;
+
+/// Returns `false` unconditionally: neither normal scope exit nor `onAbort` satisfies `mustConsume`.
+resource_consume_contract_satisfies_normal_drop(_c: ResourceConsumeContract) -> bool = false;
+
+/// Returns the optional Step-2 abnormal stop-release handler name.
+resource_consume_contract_abort_handler(c: ResourceConsumeContract) -> Utf8String | #none = c.on_abort;
+
+/// Self-test covering commutation, overflow tables, descriptor validation, and acks.
+local port_types_descriptor_test() -> bool {
+  ok_comm = commutes_class_allows_in_pure_region(#none, #fam, true, true)
+    && !commutes_class_allows_in_pure_region(#none, #fam, true, false)
+    && commutes_class_allows_in_pure_region(#interchangeable, #discard, false, false)
+    && !commutes_class_allows_in_pure_region(#interchangeable, #fold, false, false)
+    && commutes_class_allows_in_pure_region(#distinctKeys, #fix, false, false)
+    && !commutes_class_allows_in_pure_region(#distinctKeys, #fix, true, false)
+    && commutes_class_allows_in_pure_region(#all, #fold, true, false);
+  sd_ok = StreamDescriptor(
+    direction: #outStream,
+    kind: #output,
+    bound: 8,
+    overflow: #full,
+    has_coalesce: false,
+    has_timeout: true,
+    nonblocking: true,
+  );
+  pd_ok = PortDescriptor(
+    name: "orders",
+    stream: sd_ok,
+    commit_strength: #transactional,
+    commutes: #keypath,
+    failure_action: #abortWave,
+    is_log: false,
+    concurrency: 4,
+  );
+  ok_pd = port_descriptor_validate(pd_ok) == #ok
+    && port_descriptor_allows_retry_or_hedge(pd_ok)
+    && port_descriptor_admits_ack(pd_ok, #ok)
+    && port_descriptor_admits_ack(pd_ok, #ioError(#busy))
+    && port_descriptor_admits_ack(pd_ok, #timeout)
+    && port_descriptor_admits_ack(pd_ok, #full)
+    && port_descriptor_allows_in_pure_region(pd_ok, #fam, false)
+    && !port_descriptor_allows_in_pure_region(pd_ok, #fold, true);
+  ok_errs = stream_descriptor_validate(sd_ok with { bound = 0 }) == #zeroBound
+    && stream_descriptor_validate(sd_ok with { has_coalesce = true }) == #coalesceOnNonPushPort
+    && stream_descriptor_validate(sd_ok with { overflow = #block }) == #blockingInNonblockingPort
+    && stream_descriptor_validate(
+      StreamDescriptor(
+        direction: #inStream,
+        kind: #nonPausingSource,
+        bound: #none,
+        overflow: #none,
+        has_coalesce: false,
+        has_timeout: false,
+        nonblocking: false,
+      ),
+    )
+      == #missingNonPausingPolicy(#nonPausingSource)
+    && stream_descriptor_validate(
+      StreamDescriptor(
+        direction: #inStream,
+        kind: #signals,
+        bound: #none,
+        overflow: #dropOldest,
+        has_coalesce: false,
+        has_timeout: false,
+        nonblocking: false,
+      ),
+    )
+      == #disallowedOverflowPolicy(#signals, #dropOldest)
+    && port_descriptor_validate(pd_ok with { concurrency = 0 }) == #zeroConcurrency;
+  ok_comm && ok_pd && ok_errs
+} test { port_types_descriptor_test() -> true }
+
+/// Self-test covering linear `mustConsume` / `onAbort` contract validation and queries.
+local port_types_contract_test() -> bool {
+  ok_rc = match resource_consume_contract_new("StoreTxn", ["commit", "rollback"], "close txn", "abort_txn") {
+    ResourceConsumeContract(type_name:, consumers:, else_msg:, on_abort:) -> {
+      c = ResourceConsumeContract(type_name:, consumers:, else_msg:, on_abort:);
+      resource_consume_contract_is_valid_consumer(c, "commit")
+        && !resource_consume_contract_is_valid_consumer(c, "drop")
+        && !resource_consume_contract_satisfies_normal_drop(c)
+        && resource_consume_contract_abort_handler(c) == "abort_txn"
+    },
+    _ -> false,
+  };
+  ok_e1 = match resource_consume_contract_new("T", [], "msg", #none) {
+    #emptyConsumers(t) -> t == "T",
+    _ -> false,
+  };
+  ok_e2 = match resource_consume_contract_new("T", ["a", "a"], "msg", #none) {
+    #duplicateConsumer(t, d) -> t == "T" && d == "a",
+    _ -> false,
+  };
+  ok_e3 = match resource_consume_contract_new("T", ["a"], "   \t\n", #none) {
+    #emptyElseMessage(t) -> t == "T",
+    _ -> false,
+  };
+  ok_rc && ok_e1 && ok_e2 && ok_e3
+} test { port_types_contract_test() -> true }

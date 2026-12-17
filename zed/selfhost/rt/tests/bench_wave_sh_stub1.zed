@@ -1,0 +1,80 @@
+//! Hardware-PMU `1x -> 8x` scaling and 4-way parity driver for Wave SH-STUB-1 upgraded modules. Mirrors:
+//! crates/zed-rt/src/heartbeat.rs
+
+import rt.heartbeat.{canonical_tree_split};
+
+import rt.pam_f64.{
+  exact_f64_acc_combine,
+  exact_f64_acc_from_bits,
+  exact_f64_acc_identity,
+  exact_f64_acc_to_bits,
+};
+
+import rt.port_io_reason.{io_reason_is_retryable};
+
+import rt.port_io_reason_errno.{errno_to_io_reason};
+
+import rt.port_types.{CommitStrength, commit_strength_allows_retry_or_hedge};
+
+/// IEEE-754 bit pattern for `1.0_f64`.
+F64_ONE_BITS = 4607182418800017408;
+
+/// IEEE-754 bit pattern for `0.25_f64`.
+F64_QUARTER_BITS = 4598175219545276416;
+
+/// POSIX `EAGAIN` errno code.
+ERRNO_EAGAIN = 11;
+
+/// POSIX `ETIMEDOUT` errno code.
+ERRNO_ETIMEDOUT = 110;
+
+/// Bitmask for deterministic 16-bit fold.
+FOLD_MASK = 65535;
+
+/// Parity workload size.
+PARITY_N = 32;
+
+/// Linear `O(n)` Kulisch superaccumulator benchmark (`rt.pam_f64`).
+bench_pam_f64_kulisch(n: int[0..]) -> int {
+  one = exact_f64_acc_from_bits(F64_ONE_BITS);
+  quarter = exact_f64_acc_from_bits(F64_QUARTER_BITS);
+  acc = loop i {
+    initial .cur = exact_f64_acc_identity();
+    while i < n;
+    term = if i mod 2 == 0 { one } else { quarter };
+    cur' = exact_f64_acc_combine(cur, term);
+  }.cur;
+  exact_f64_acc_to_bits(acc)
+}
+
+/// Linear `O(n)` canonical tree-split & errno/port-type classification benchmark.
+bench_rt_classify(n: int[0..]) -> int {
+  cs: CommitStrength = #idempotent;
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    sp = canonical_tree_split(i + 2);
+    r_ok = match errno_to_io_reason(if i mod 2 == 0 { ERRNO_EAGAIN } else { ERRNO_ETIMEDOUT }) {
+      #ok(r) -> if io_reason_is_retryable(r) { 1 } else { 0 },
+      #err(_) -> 0,
+    };
+    c_ok = if commit_strength_allows_retry_or_hedge(cs) { 1 } else { 0 };
+    acc' = acc + sp + r_ok + c_ok;
+  }.acc
+}
+
+/// Constant `O(1)` canonical tree-split & port-type predicate benchmark.
+bench_rt_o1(n: int[0..]) -> int {
+  cs: CommitStrength = #idempotent;
+  sp = canonical_tree_split(n + 2);
+  c_ok = if commit_strength_allows_retry_or_hedge(cs) { 1 } else { 0 };
+  sp + c_ok
+}
+
+/// Deterministic 4-way parity entry point exercising upgraded Wave SH-STUB-1 subsystems.
+main() -> int {
+  a = bitAnd(bench_pam_f64_kulisch(PARITY_N), FOLD_MASK);
+  c = bench_rt_classify(PARITY_N);
+  o = bench_rt_o1(PARITY_N);
+  a + c + o
+}

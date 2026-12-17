@@ -1,0 +1,145 @@
+//! Mirrors: crates/zed-rt/src/pvec/lazy_flat_seq.rs
+
+import rt.flat_vec.{heap_alloc_flat_i64};
+
+import rt.heap.{heap_live_objects, heap_new, heap_release_live, heap_retain_live, heap_stats};
+
+import rt.heap_coll.{PVecRootBody};
+
+import rt.heap_raw.{heap_opt_ptr};
+
+import rt.pvec.lazy_flat.{lazy_flat_get, pvec_mode_lazy_flat};
+
+import rt.pvec.lazy_flat_seq.{lazy_flat_pop, lazy_flat_push};
+
+import rt.pvec_node.{heap_alloc_pvec_root_raw, heap_pvec_root_body, pvec_bits, pvec_branch};
+
+import rt.word.{word_int, word_raw_eq, word_unit};
+
+/// Test value pushed across the 32-element radix boundary (`3200`).
+local TEST_GROW_VAL = 3200;
+
+/// Test value pushed into a second shared branch (`777`).
+local TEST_SHARED_VAL = 777;
+
+/// Test value pushed sequentially in place (`888`).
+local TEST_INPLACE_VAL = 888;
+
+/// Builds `[0, 1, ..., n - 1]` for test fixtures.
+local iota_ints(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(i);
+}.out;
+
+/// Verifies `lazy_flat_push` grows radix shift from `0` to `5` when crossing `32` elements and pops cleanly.
+test_lazy_flat_push_grow_and_pop() -> bool {
+  h0 = heap_new();
+  n = pvec_branch();
+  match heap_alloc_flat_i64(h0, iota_ints(n), n) {
+    #rtErr(_) -> false,
+    (h1, flat) -> {
+      b0 = PVecRootBody(len: n, root: word_unit(), tail: flat, shift: 0, pad: pvec_mode_lazy_flat());
+      match heap_alloc_pvec_root_raw(h1, b0) {
+        #rtErr(_) -> false,
+        (h2, r0) -> match lazy_flat_push(h2, r0, heap_opt_ptr(r0), b0, word_int(TEST_GROW_VAL)) {
+          #rtErr(_) -> false,
+          (h3, r1) -> match heap_pvec_root_body(h3, r1) {
+            #rtErr(_) -> false,
+            (a1, b1) -> {
+              grew_ok = b1.len == n + 1
+                && b1.shift == pvec_bits()
+                && word_raw_eq(lazy_flat_get(h3, b1, 0), word_int(0))
+                && word_raw_eq(lazy_flat_get(h3, b1, n), word_int(TEST_GROW_VAL));
+              match lazy_flat_push(h3, r1, a1, b1, word_int(TEST_INPLACE_VAL)) {
+                #rtErr(_) -> false,
+                (h4, r2) -> match heap_pvec_root_body(h4, r2) {
+                  #rtErr(_) -> false,
+                  (_a2, b2) -> {
+                    reused_ok = word_raw_eq(r2, r1)
+                      && heap_stats(h4).total_reuses > heap_stats(h3).total_reuses
+                      && word_raw_eq(lazy_flat_get(h4, b2, n + 1), word_int(TEST_INPLACE_VAL));
+                    match lazy_flat_pop(h4, r2, b2) {
+                      #rtErr(_) -> false,
+                      (h5, r3, pop1) -> {
+                        pop_ok = word_raw_eq(pop1, word_int(TEST_INPLACE_VAL));
+                        h6 = heap_release_live(h5, r3);
+                        grew_ok && reused_ok && pop_ok && heap_live_objects(h6) == 0
+                      },
+                    }
+                  },
+                },
+              }
+            },
+          },
+        },
+      }
+    },
+  }
+} test { test_lazy_flat_push_grow_and_pop() -> true }
+
+/// Verifies shared (`rc > 1`) `lazy_flat_push` and `lazy_flat_pop` preserve the retained snapshot.
+test_lazy_flat_shared_persistence() -> bool {
+  h0 = heap_new();
+  match heap_alloc_flat_i64(h0, iota_ints(4), 4) {
+    #rtErr(_) -> false,
+    (h1, flat) -> {
+      b0 = PVecRootBody(len: 4, root: word_unit(), tail: flat, shift: 0, pad: pvec_mode_lazy_flat());
+      match heap_alloc_pvec_root_raw(h1, b0) {
+        #rtErr(_) -> false,
+        (h2, snap) -> {
+          h3 = heap_retain_live(h2, snap);
+          match lazy_flat_push(h3, snap, heap_opt_ptr(snap), b0, word_int(TEST_SHARED_VAL)) {
+            #rtErr(_) -> false,
+            (h4, pushed) -> match heap_pvec_root_body(h4, pushed) {
+              #rtErr(_) -> false,
+              (_ap, bp) -> {
+                h5 = heap_retain_live(h4, pushed);
+                match lazy_flat_pop(h5, pushed, bp) {
+                  #rtErr(_) -> false,
+                  (h6, popped_vec, popped_val) -> match heap_pvec_root_body(h6, snap) {
+                    #rtErr(_) -> false,
+                    (_as, bs) -> {
+                      snap_ok = bs.len == 4 && word_raw_eq(lazy_flat_get(h6, bs, 3), word_int(3));
+                      val_ok = word_raw_eq(popped_val, word_int(TEST_SHARED_VAL));
+                      h7 = heap_release_live(
+                        heap_release_live(heap_release_live(h6, popped_vec), pushed),
+                        snap,
+                      );
+                      snap_ok && val_ok && heap_live_objects(h7) == 0
+                    },
+                  },
+                }
+              },
+            },
+          }
+        },
+      }
+    },
+  }
+} test { test_lazy_flat_shared_persistence() -> true }
+
+/// Verifies popping a 1-element lazy-flat vector transitions cleanly to an empty standard `PVec`.
+test_lazy_flat_pop_to_empty() -> bool {
+  h0 = heap_new();
+  match heap_alloc_flat_i64(h0, [TEST_SHARED_VAL], 1) {
+    #rtErr(_) -> false,
+    (h1, flat) -> {
+      b0 = PVecRootBody(len: 1, root: word_unit(), tail: flat, shift: 0, pad: pvec_mode_lazy_flat());
+      match heap_alloc_pvec_root_raw(h1, b0) {
+        #rtErr(_) -> false,
+        (h2, r0) -> match lazy_flat_pop(h2, r0, b0) {
+          #rtErr(_) -> false,
+          (h3, empty, popped) -> match heap_pvec_root_body(h3, empty) {
+            #rtErr(_) -> false,
+            (_ae, be) -> {
+              ok = be.len == 0 && be.pad == 0 && word_raw_eq(popped, word_int(TEST_SHARED_VAL));
+              h4 = heap_release_live(h3, empty);
+              ok && heap_live_objects(h4) == 0
+            },
+          },
+        },
+      }
+    },
+  }
+} test { test_lazy_flat_pop_to_empty() -> true }

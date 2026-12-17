@@ -1,0 +1,246 @@
+//! Iterative AST traversal helpers for `zedc.info_and_test.mutate_sites`.
+//!
+//! Mirrors: crates/zedc/src/info_and_test/mutate_sites.rs
+
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+
+import syntax.ast.expr.{Expr};
+
+import syntax.ast.expr_ops.{CallArg, ElseArm, FieldUpdate, MatchArm, RecordField};
+
+import syntax.ast.ids.{ExprId, StmtId};
+
+/// Explicit worklist item for iterative AST expression and statement traversal.
+type WalkNode = #walkExpr(ExprId) | #walkStmt(StmtId);
+
+/// Pushes an array of `ExprId` handles onto [stack] in reverse order so pops visit left-to-right.
+local push_exprs_rev(stack: [WalkNode], xs: [ExprId]) -> [WalkNode] {
+  loop {
+    initial i = xs.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match xs[i] { #outOfBounds -> acc, eid -> acc.push(#walkExpr(eid)) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes an array of `StmtId` handles onto [stack] in reverse order.
+local push_stmts_rev(stack: [WalkNode], xs: [StmtId]) -> [WalkNode] {
+  loop {
+    initial i = xs.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match xs[i] { #outOfBounds -> acc, sid -> acc.push(#walkStmt(sid)) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes present `CallArg.value` expressions onto [stack] in reverse order.
+local push_call_args_rev(stack: [WalkNode], args: [CallArg]) -> [WalkNode] {
+  loop {
+    initial i = args.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match args[i] {
+      #outOfBounds -> acc,
+      arg -> match arg.value { #none -> acc, eid -> acc.push(#walkExpr(eid)) },
+    };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes `MatchArm` bodies and optional guards onto [stack] in reverse order.
+local push_match_arms_rev(stack: [WalkNode], arms: [MatchArm]) -> [WalkNode] {
+  loop {
+    initial i = arms.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match arms[i] {
+      #outOfBounds -> acc,
+      arm -> {
+        s1 = acc.push(#walkExpr(arm.body));
+        match arm.guard { #none -> s1, g -> s1.push(#walkExpr(g)) }
+      },
+    };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes `ElseArm` bodies onto [stack] in reverse order.
+local push_else_arms_rev(stack: [WalkNode], arms: [ElseArm]) -> [WalkNode] {
+  loop {
+    initial i = arms.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match arms[i] { #outOfBounds -> acc, arm -> acc.push(#walkExpr(arm.body)) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes `FieldUpdate.value` expressions onto [stack] in reverse order.
+local push_updates_rev(stack: [WalkNode], updates: [FieldUpdate]) -> [WalkNode] {
+  loop {
+    initial i = updates.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match updates[i] { #outOfBounds -> acc, u -> acc.push(#walkExpr(u.value)) };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes present `RecordField.value` expressions onto [stack] in reverse order.
+local push_record_fields_rev(stack: [WalkNode], fields: [RecordField]) -> [WalkNode] {
+  loop {
+    initial i = fields.len - 1;
+    initial .acc = stack;
+    while i >= 0;
+    acc' = match fields[i] {
+      #outOfBounds -> acc,
+      f -> match f.value { #none -> acc, eid -> acc.push(#walkExpr(eid)) },
+    };
+    i' = i - 1;
+  }.acc
+}
+
+/// Pushes secondary `Expr` variant children onto [stack] (mirrors `push_expr_kids_ext`).
+local push_expr_kids_ext(expr: Expr, stack: [WalkNode]) -> [WalkNode] = match expr {
+  #else(e) -> push_else_arms_rev(stack, e.arms).push(#walkExpr(e.expr)),
+  #tuple(xs) -> push_exprs_rev(stack, xs),
+  #array(xs) -> push_exprs_rev(stack, xs),
+  #parBool(p) -> push_exprs_rev(stack, p.operands),
+  #with(w) -> push_updates_rev(stack, w.updates).push(#walkExpr(w.base)),
+  #index(ix) -> stack.push(#walkExpr(ix.index)).push(#walkExpr(ix.receiver)),
+  #infixCall(ic) -> stack.push(#walkExpr(ic.rhs)).push(#walkExpr(ic.lhs)),
+  #loop(lp) -> stack.push(#walkExpr(lp.body)),
+  #is(ie) -> stack.push(#walkExpr(ie.expr)),
+  #readFacet(rf) -> stack.push(#walkExpr(rf.receiver)),
+  #without(wo) -> stack.push(#walkExpr(wo.base)),
+  #annotated(ae) -> stack.push(#walkExpr(ae.expr)),
+  #for(fe) -> {
+    s1 = stack.push(#walkExpr(fe.body));
+    s2 = match fe.guard { #none -> s1, g -> s1.push(#walkExpr(g)) };
+    loop {
+      initial i = fe.gens.len - 1;
+      initial .acc = s2;
+      while i >= 0;
+      acc' = match fe.gens[i] { #outOfBounds -> acc, g -> acc.push(#walkExpr(g.iter)) };
+      i' = i - 1;
+    }.acc
+  },
+  #range(re) -> {
+    s1 = match re.end { #none -> stack, e -> stack.push(#walkExpr(e)) };
+    s1.push(#walkExpr(re.start))
+  },
+  #record(fields) -> push_record_fields_rev(stack, fields),
+  _ -> stack,
+};
+
+/// Pushes all child expressions and statements of [eid] onto [stack] (mirrors `push_expr_kids`).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [eid]: Parent expression handle.
+/// - [stack]: Iterative worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_expr_kids(ast: AstArena, eid: ExprId, stack: [WalkNode]) -> [WalkNode] = match arena_expr(ast, eid) {
+  #none -> stack,
+  #binary(b) -> stack.push(#walkExpr(b.rhs)).push(#walkExpr(b.lhs)),
+  #unary(u) -> stack.push(#walkExpr(u.operand)),
+  #lambda(l) -> stack.push(#walkExpr(l.body)),
+  #withFacet(wf) -> stack.push(#walkExpr(wf.base)),
+  #field(f) -> stack.push(#walkExpr(f.receiver)),
+  #safeField(sf) -> stack.push(#walkExpr(sf.receiver)),
+  #if(ie) -> {
+    s1 = match ie.else_branch { #none -> stack, eb -> stack.push(#walkExpr(eb)) };
+    s1.push(#walkExpr(ie.then_branch)).push(#walkExpr(ie.cond))
+  },
+  #match(m) -> push_match_arms_rev(stack, m.arms).push(#walkExpr(m.scrutinee)),
+  #block(blk) -> {
+    s1 = match blk.tail { #none -> stack, t -> stack.push(#walkExpr(t)) };
+    push_stmts_rev(s1, blk.stmts)
+  },
+  #call(c) -> push_call_args_rev(stack, c.args).push(#walkExpr(c.callee)),
+  #methodCall(mc) -> push_call_args_rev(stack, mc.args).push(#walkExpr(mc.receiver)),
+  #mutMethodCall(mmc) -> push_call_args_rev(stack, mmc.args).push(#walkExpr(mmc.receiver)),
+  other -> push_expr_kids_ext(other, stack),
+};
+
+/// Pushes all child expressions of statement [sid] onto [stack] (mirrors `push_stmt_kids`).
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [sid]: Statement handle.
+/// - [stack]: Iterative worklist stack.
+///
+/// ## Returns
+/// Updated worklist stack.
+push_stmt_kids(ast: AstArena, sid: StmtId, stack: [WalkNode]) -> [WalkNode] = match arena_stmt(ast, sid) {
+  #none -> stack,
+  #bind(b) -> stack.push(#walkExpr(b.value)),
+  #initial(init) -> stack.push(#walkExpr(init.value)),
+  #while(v) -> stack.push(#walkExpr(v)),
+  #until(v) -> stack.push(#walkExpr(v)),
+  #expr(v) -> stack.push(#walkExpr(v)),
+  #push(p) -> stack.push(#walkExpr(p.value)),
+  #emit(e) -> stack.push(#walkExpr(e.value)),
+  #return(exprs) -> push_exprs_rev(stack, exprs),
+  #indexedDef(ix) -> {
+    s1 = loop {
+      initial i = ix.boundaries.len - 1;
+      initial .acc = stack;
+      while i >= 0;
+      acc' = match ix.boundaries[i] { #outOfBounds -> acc, b -> acc.push(#walkExpr(b.value)) };
+      i' = i - 1;
+    }.acc;
+    s1.push(#walkExpr(ix.value))
+  },
+  #decl(did) -> match arena_decl(ast, did) {
+    #function(f) -> stack.push(#walkExpr(f.body)),
+    #bind(b) -> stack.push(#walkExpr(b.value)),
+    _ -> stack,
+  },
+  _ -> stack,
+};
+
+/// Returns `true` iff any statement reachable from [root] pushes to or emits onto a port.
+///
+/// Mirrors `body_has_port_push`.
+///
+/// ## Params
+/// - [ast]: Parsed `AstArena`.
+/// - [root]: Function or method body expression handle.
+///
+/// ## Returns
+/// `true` when [root] contains a `#push` or targeted `#emit` statement.
+body_has_port_push(ast: AstArena, root: ExprId) -> bool {
+  loop {
+    initial stack: [WalkNode] = [#walkExpr(root)];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    last_idx = stack.len - 1;
+    rest = stack.slice(0, last_idx);
+    match stack[last_idx] {
+      #outOfBounds -> {
+        stack' = [];
+      },
+      #walkExpr(eid) -> {
+        stack' = push_expr_kids(ast, eid, rest);
+      },
+      #walkStmt(sid) -> {
+        is_port = match arena_stmt(ast, sid) {
+          #push(_) -> true,
+          #emit(e) -> match e.target { #none -> false, _ -> true },
+          _ -> false,
+        };
+        if is_port {
+          found' = true;
+          stack' = [];
+        } else {
+          stack' = push_stmt_kids(ast, sid, rest);
+        };
+      },
+    };
+  }.found
+}

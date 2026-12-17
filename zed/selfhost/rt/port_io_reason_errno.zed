@@ -1,0 +1,205 @@
+//! Mirrors: crates/zed-rt/src/port_io_reason.rs
+
+/// POSIX `EPERM` (`1`).
+local ERRNO_EPERM = 1;
+
+/// POSIX `ENOENT` (`2`).
+local ERRNO_ENOENT = 2;
+
+/// POSIX `EINTR` (`4`).
+local ERRNO_EINTR = 4;
+
+/// POSIX `EIO` (`5`).
+local ERRNO_EIO = 5;
+
+/// POSIX `ENXIO` (`6`).
+local ERRNO_ENXIO = 6;
+
+/// POSIX `ENOEXEC` (`8`).
+local ERRNO_ENOEXEC = 8;
+
+/// POSIX `EBADF` (`9`).
+local ERRNO_EBADF = 9;
+
+/// POSIX `EAGAIN` (`11`).
+local ERRNO_EAGAIN = 11;
+
+/// POSIX `ENOMEM` (`12`).
+local ERRNO_ENOMEM = 12;
+
+/// POSIX `EACCES` (`13`).
+local ERRNO_EACCES = 13;
+
+/// POSIX `EFAULT` (`14`).
+local ERRNO_EFAULT = 14;
+
+/// POSIX `EBUSY` (`16`).
+local ERRNO_EBUSY = 16;
+
+/// POSIX `EEXIST` (`17`).
+local ERRNO_EEXIST = 17;
+
+/// POSIX `EXDEV` (`18`).
+local ERRNO_EXDEV = 18;
+
+/// POSIX `ENODEV` (`19`).
+local ERRNO_ENODEV = 19;
+
+/// POSIX `ENOTDIR` (`20`).
+local ERRNO_ENOTDIR = 20;
+
+/// POSIX `EISDIR` (`21`).
+local ERRNO_EISDIR = 21;
+
+/// POSIX `EINVAL` (`22`).
+local ERRNO_EINVAL = 22;
+
+/// POSIX `ENFILE` (`23`).
+local ERRNO_ENFILE = 23;
+
+/// POSIX `EMFILE` (`24`).
+local ERRNO_EMFILE = 24;
+
+/// POSIX `ETXTBSY` (`26`).
+local ERRNO_ETXTBSY = 26;
+
+/// POSIX `EFBIG` (`27`).
+local ERRNO_EFBIG = 27;
+
+/// POSIX `ENOSPC` (`28`).
+local ERRNO_ENOSPC = 28;
+
+/// POSIX `EROFS` (`30`).
+local ERRNO_EROFS = 30;
+
+/// POSIX `EPIPE` (`32`).
+local ERRNO_EPIPE = 32;
+
+/// POSIX `ENAMETOOLONG` (`36`).
+local ERRNO_ENAMETOOLONG = 36;
+
+/// POSIX `ENOSYS` (`38`).
+local ERRNO_ENOSYS = 38;
+
+/// POSIX `ENOTEMPTY` (`39`).
+local ERRNO_ENOTEMPTY = 39;
+
+/// POSIX `EILSEQ` (`84`).
+local ERRNO_EILSEQ = 84;
+
+/// POSIX `EMSGSIZE` (`90`).
+local ERRNO_EMSGSIZE = 90;
+
+/// POSIX `EOPNOTSUPP` (`95`).
+local ERRNO_EOPNOTSUPP = 95;
+
+/// POSIX `ENETDOWN` (`100`).
+local ERRNO_ENETDOWN = 100;
+
+/// POSIX `ENETUNREACH` (`101`).
+local ERRNO_ENETUNREACH = 101;
+
+/// POSIX `ECONNABORTED` (`103`).
+local ERRNO_ECONNABORTED = 103;
+
+/// POSIX `ECONNRESET` (`104`).
+local ERRNO_ECONNRESET = 104;
+
+/// POSIX `ENOTCONN` (`107`).
+local ERRNO_ENOTCONN = 107;
+
+/// POSIX `ESHUTDOWN` (`108`).
+local ERRNO_ESHUTDOWN = 108;
+
+/// POSIX `ETIMEDOUT` (`110`).
+local ERRNO_ETIMEDOUT = 110;
+
+/// POSIX `ECONNREFUSED` (`111`).
+local ERRNO_ECONNREFUSED = 111;
+
+/// POSIX `EHOSTDOWN` (`112`).
+local ERRNO_EHOSTDOWN = 112;
+
+/// POSIX `EHOSTUNREACH` (`113`).
+local ERRNO_EHOSTUNREACH = 113;
+
+/// POSIX `EDQUOT` (`122`).
+local ERRNO_EDQUOT = 122;
+
+/// Unclassified fallback errno sample for unit tests (`999`).
+local ERRNO_SAMPLE_OTHER = 999;
+
+/// Internal OS-layer fault that must never escape as a user-visible `IoReason`.
+type IoReasonFault = #interrupted | #badFileDescriptor | #badAddress;
+
+/// Canonical closed 17-variant I/O failure reason.
+///
+/// Exactly five variants ([#busy], [#limit], [#refused], [#unreachable], [#lost]) are transiently retryable;
+/// `EINTR` is retried inside the OS layer and absent here.
+type IoReason = #notFound
+  | #notAFile
+  | #notADirectory
+  | #denied
+  | #exists
+  | #busy
+  | #noSpace
+  | #limit
+  | #tooLarge
+  | #badName
+  | #notExecutable
+  | #refused
+  | #unreachable
+  | #lost
+  | #deviceError
+  | #unsupported
+  | #other(int);
+
+/// Classifies network, device, and unsupported POSIX `errno` values.
+local classify_net_or_dev_errno(code: int) -> #ok(IoReason) | #err(IoReasonFault) {
+  if code == ERRNO_ECONNREFUSED { #ok(#refused) } else if code == ERRNO_ENETDOWN
+    || code == ERRNO_ENETUNREACH
+    || code == ERRNO_EHOSTDOWN
+    || code == ERRNO_EHOSTUNREACH { #ok(#unreachable) } else if code == ERRNO_EPIPE
+    || code == ERRNO_ECONNABORTED
+    || code == ERRNO_ECONNRESET
+    || code == ERRNO_ENOTCONN
+    || code == ERRNO_ESHUTDOWN
+    || code == ERRNO_ETIMEDOUT { #ok(#lost) } else if code == ERRNO_EIO
+    || code == ERRNO_ENXIO
+    || code == ERRNO_ENODEV { #ok(#deviceError) } else if code == ERRNO_ENOSYS
+    || code == ERRNO_EOPNOTSUPP
+    || code == ERRNO_EXDEV { #ok(#unsupported) } else { #ok(#other(code)) }
+}
+
+/// Maps a raw POSIX `errno` [code] into [IoReason], rejecting internal OS faults (`EINTR`, `EBADF`, `EFAULT`)
+/// that must never leak to user programs.
+errno_to_io_reason(code: int) -> #ok(IoReason) | #err(IoReasonFault) {
+  if code == ERRNO_EINTR { #err(#interrupted) } else if code == ERRNO_EBADF {
+    #err(#badFileDescriptor)
+  } else if code == ERRNO_EFAULT { #err(#badAddress) } else if code == ERRNO_ENOENT {
+    #ok(#notFound)
+  } else if code == ERRNO_EISDIR { #ok(#notAFile) } else if code == ERRNO_ENOTDIR {
+    #ok(#notADirectory)
+  } else if code == ERRNO_EPERM || code == ERRNO_EACCES || code == ERRNO_EROFS { #ok(#denied) } else if code
+    == ERRNO_EEXIST
+    || code == ERRNO_ENOTEMPTY { #ok(#exists) } else if code == ERRNO_EBUSY
+    || code == ERRNO_EAGAIN
+    || code == ERRNO_ETXTBSY { #ok(#busy) } else if code == ERRNO_ENOSPC || code == ERRNO_EDQUOT {
+    #ok(#noSpace)
+  } else if code == ERRNO_EMFILE || code == ERRNO_ENFILE || code == ERRNO_ENOMEM { #ok(#limit) } else if code
+    == ERRNO_EFBIG
+    || code == ERRNO_EMSGSIZE { #ok(#tooLarge) } else if code == ERRNO_EINVAL
+    || code == ERRNO_ENAMETOOLONG
+    || code == ERRNO_EILSEQ { #ok(#badName) } else if code == ERRNO_ENOEXEC { #ok(#notExecutable) } else {
+    classify_net_or_dev_errno(code)
+  }
+} test {
+  ERRNO_EINTR -> #err(#interrupted),
+  ERRNO_EBADF -> #err(#badFileDescriptor),
+  ERRNO_EFAULT -> #err(#badAddress),
+  ERRNO_ENOENT -> #ok(#notFound),
+  ERRNO_EAGAIN -> #ok(#busy),
+  ERRNO_ECONNREFUSED -> #ok(#refused),
+  ERRNO_ETIMEDOUT -> #ok(#lost),
+  ERRNO_SAMPLE_OTHER -> #ok(#other(ERRNO_SAMPLE_OTHER)),
+}

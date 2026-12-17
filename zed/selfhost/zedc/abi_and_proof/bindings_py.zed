@@ -1,0 +1,314 @@
+//! Python 3 `ctypes` ABI bindings generator for `zedc abi bindings --lang python`.
+//!
+//! Mirrors: crates/zedc/src/abi_and_proof/bindings_py.rs
+
+import zedc.abi_and_proof.bindings_abi.{
+  CTypeArena,
+  ExportManifest,
+  ExportParam,
+  ExportedFnPlan,
+  c_type_arena_get,
+};
+
+import diag.text_util.{diag_int_dec};
+
+import syntax.format.text_util.{join_balanced};
+
+import zedc.abi_and_proof.bindings_py_types.{
+  ctype_to_ctypes,
+  ctype_to_py_hint,
+  emit_python_structs,
+  pascal_case,
+  py_ident,
+  str_to_ascii_upper,
+};
+
+import zedc.core.text.{str_join};
+
+/// First user failure-atom tag value (`TAG_OK = 0`, `TAG_INVALID_ARGUMENT = 1`, atoms start at `2`).
+local FAILURE_TAG_BASE = 2;
+
+/// Emits `_fields_` tail for a function's `ctypes.Structure` result wrapper.
+local py_result_extra_fields(
+  arena: CTypeArena,
+  manifest: ExportManifest,
+  f: ExportedFnPlan,
+) -> Utf8String = match f.spec.ret_mode {
+  #contiguousDagArena -> ", (\"arena_root\", ctypes.c_void_p), (\"arena_bytes\", ctypes.c_size_t)",
+  #dlPackReadOnlyTensor(_) -> ", (\"tensor\", ctypes.c_void_p)",
+  #directValue -> match c_type_arena_get(arena, f.spec.ret_c_ty) {
+    #prim(#void) -> "",
+    _ -> ", (\"value\", " ++ ctype_to_ctypes(arena, f.spec.ret_c_ty, manifest) ++ ")",
+  },
+};
+
+/// Emits Python `*_Opts` and `*_Result` `ctypes.Structure` classes for every function in [manifest].
+local emit_python_result_structs(arena: CTypeArena, manifest: ExportManifest) -> Utf8String {
+  fns = manifest.functions;
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < fns.len;
+    acc' = match fns[i] {
+      #outOfBounds -> acc,
+      f -> {
+        p0 = match f.opts_struct_name {
+          #none -> acc,
+          #some(opts_name) -> {
+            ocls = pascal_case(opts_name);
+            o0 = acc.push("class " ++ ocls ++ "(ctypes.Structure):\n    _fields_ = [\n");
+            o1 = loop j {
+              initial .oacc = o0;
+              while j < f.spec.params.len;
+              oacc' = match f.spec.params[j] {
+                #outOfBounds -> oacc,
+                p -> if !p.has_default { oacc } else {
+                  ct = match p.contract {
+                    #lentUtf8String -> "ZedStr",
+                    _ -> ctype_to_ctypes(arena, p.c_ty, manifest),
+                  };
+                  oacc.push(
+                    "        (\"has_"
+                      ++ p.name
+                      ++ "\", ctypes.c_bool), (\""
+                      ++ p.name
+                      ++ "\", "
+                      ++ ct
+                      ++ "),\n",
+                  )
+                },
+              };
+            }.oacc;
+            o1.push("    ]\n\n")
+          },
+        };
+        rcls = pascal_case(f.result_struct_name);
+        r0 = p0.push(
+          "class " ++ rcls ++ "(ctypes.Structure):\n    TAG_OK = 0\n    TAG_INVALID_ARGUMENT = 1\n",
+        );
+        r1 = loop j {
+          initial .tacc = r0;
+          while j < f.spec.failure_atoms.len;
+          tacc' = match f.spec.failure_atoms[j] {
+            #outOfBounds -> tacc,
+            atom -> tacc.push(
+              "    TAG_" ++ str_to_ascii_upper(atom) ++ " = " ++ diag_int_dec(j + FAILURE_TAG_BASE) ++ "\n",
+            ),
+          };
+        }.tacc;
+        extra = py_result_extra_fields(arena, manifest, f);
+        r1.push(
+          "    _fields_ = [(\"tag\", ctypes.c_uint32), (\"invalid_param_index\", ctypes.c_uint32)"
+            ++ extra
+            ++ "]\n\n",
+        )
+      },
+    };
+  }.acc;
+  join_balanced(parts)
+}
+
+/// Emits `_opts` struct marshaling lines for optional defaulted parameters and appends `ctypes.byref(_opts)`.
+local emit_python_opts_args(opts_name: Utf8String, params: [ExportParam], call_args: [Utf8String]) -> (
+  Utf8String,
+  [Utf8String],
+) {
+  parts = loop i {
+    initial .acc: [Utf8String] = ["        _opts = " ++ pascal_case(opts_name) ++ "()\n"];
+    while i < params.len;
+    acc' = match params[i] {
+      #outOfBounds -> acc,
+      p -> if !p.has_default { acc } else {
+        pn = py_ident(p.name, true);
+        p1 = acc.push(
+          "        if " ++ pn ++ " is not None:\n            _opts.has_" ++ p.name ++ " = True\n",
+        );
+        match p.contract {
+          #lentUtf8String -> p1
+            .push("            _b_" ++ pn ++ " = " ++ pn ++ ".encode(\"utf-8\")\n")
+            .push("            _opts." ++ p.name ++ " = ZedStr(len(_b_" ++ pn ++ "), _b_" ++ pn ++ ")\n"),
+          _ -> p1.push("            _opts." ++ p.name ++ " = " ++ pn ++ "\n"),
+        }
+      },
+    };
+  }.acc;
+  (join_balanced(parts), call_args.push("ctypes.byref(_opts)"))
+}
+
+/// Emits one typed Python wrapper method on `<Cls>Bindings` for exported function [f].
+local emit_python_method(arena: CTypeArena, manifest: ExportManifest, f: ExportedFnPlan) -> Utf8String {
+  mname = py_ident(f.spec.zed_name, false);
+  csym = f.spec.c_symbol;
+  sig_params = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < f.spec.params.len;
+    acc' = match f.spec.params[i] {
+      #outOfBounds -> acc,
+      p -> {
+        py_ty = match p.contract { #lentUtf8String -> "str", _ -> ctype_to_py_hint(arena, p.c_ty, manifest) };
+        pn = py_ident(p.name, true);
+        item = if p.has_default then pn ++ ": " ++ py_ty ++ " | None = None" else pn ++ ": " ++ py_ty;
+        acc.push(item)
+      },
+    };
+  }.acc;
+  ret_hint = if f.needs_arena_return then "int" else ctype_to_py_hint(arena, f.spec.ret_c_ty, manifest);
+  sig_tail = if sig_params.len == 0 then "" else ", " ++ str_join(sig_params, ", ");
+  req = loop i {
+    initial .lines: [Utf8String] = [
+      "    def " ++ mname ++ "(self" ++ sig_tail ++ ") -> " ++ ret_hint ++ ":\n",
+    ];
+    initial .args: [Utf8String] = [];
+    while i < f.spec.params.len;
+    (nl, na) = match f.spec.params[i] {
+      #outOfBounds -> (lines, args),
+      p -> if p.has_default { (lines, args) } else {
+        pn = py_ident(p.name, true);
+        match p.contract {
+          #lentUtf8String -> (
+            lines.push("        _b_" ++ pn ++ " = " ++ pn ++ ".encode(\"utf-8\")\n"),
+            args.push("ZedStr(len(_b_" ++ pn ++ "), _b_" ++ pn ++ ")"),
+          ),
+          _ -> (lines, args.push(pn)),
+        }
+      },
+    };
+    lines' = nl;
+    args' = na;
+  };
+  (opts_code, final_args) = match f.opts_struct_name {
+    #none -> ("", req.args),
+    #some(opts_name) -> emit_python_opts_args(opts_name, f.spec.params, req.args),
+  };
+  ret_expr = match f.spec.ret_mode {
+    #contiguousDagArena -> "res.arena_root",
+    #dlPackReadOnlyTensor(_) -> "res.tensor",
+    #directValue -> match c_type_arena_get(arena, f.spec.ret_c_ty) {
+      #prim(#void) -> "None",
+      _ -> "res.value",
+    },
+  };
+  join_balanced(req.lines)
+    ++ opts_code
+    ++ "        res = self._lib."
+    ++ csym
+    ++ "("
+    ++ str_join(final_args, ", ")
+    ++ ")\n        if res.tag != 0:\n            raise ZedAbiError(f\""
+    ++ mname
+    ++ " failed with atom tag {res.tag} (param={res.invalid_param_index})\")\n        return "
+    ++ ret_expr
+    ++ "\n\n"
+}
+
+/// Emits `<Cls>Bindings` class (with `__init__` ABI hash check and ctypes argtypes/restype setup) and
+/// `load_library`.
+local emit_python_library_class(arena: CTypeArena, manifest: ExportManifest, cls: Utf8String) -> Utf8String {
+  pfx = manifest.prefix;
+  hdr = "class "
+    ++ cls
+    ++ "Bindings:\n    \"\"\"Typed ctypes wrapper for `"
+    ++ pfx
+    ++ "` shared library.\"\"\"\n    def __init__(self, lib_path: str | Path) -> None:\n"
+    ++ "        self._lib = ctypes.CDLL(str(lib_path))\n"
+    ++ "        self._lib."
+    ++ pfx
+    ++ "_abi_hash.argtypes = []\n        self._lib."
+    ++ pfx
+    ++ "_abi_hash.restype = ctypes.c_char_p\n        actual = self._lib."
+    ++ pfx
+    ++ "_abi_hash().decode(\"utf-8\")\n        if actual != ABI_HASH:\n"
+    ++ "            raise ZedAbiError(f\"ABI hash mismatch: expected {ABI_HASH}, got {actual}\")\n"
+    ++ "        self._lib."
+    ++ pfx
+    ++ "_free.argtypes = [ctypes.c_void_p]\n        self._lib."
+    ++ pfx
+    ++ "_free.restype = None\n";
+  setup = loop i {
+    initial .acc: [Utf8String] = [hdr];
+    while i < manifest.functions.len;
+    acc' = match manifest.functions[i] {
+      #outOfBounds -> acc,
+      f -> {
+        argtypes0 = loop j {
+          initial .at: [Utf8String] = [];
+          while j < f.spec.params.len;
+          at' = match f.spec.params[j] {
+            #outOfBounds -> at,
+            p -> if p.has_default { at } else {
+              ct = match p.contract {
+                #lentUtf8String -> "ZedStr",
+                _ -> ctype_to_ctypes(arena, p.c_ty, manifest),
+              };
+              at.push(ct)
+            },
+          };
+        }.at;
+        argtypes = match f.opts_struct_name {
+          #none -> argtypes0,
+          #some(opts_name) -> argtypes0.push("ctypes.POINTER(" ++ pascal_case(opts_name) ++ ")"),
+        };
+        restype = pascal_case(f.result_struct_name);
+        acc.push(
+          "        self._lib."
+            ++ f.spec.c_symbol
+            ++ ".argtypes = ["
+            ++ str_join(argtypes, ", ")
+            ++ "]\n        self._lib."
+            ++ f.spec.c_symbol
+            ++ ".restype = "
+            ++ restype
+            ++ "\n",
+        )
+      },
+    };
+  }.acc;
+  methods = loop i {
+    initial .macc = setup.push("\n");
+    while i < manifest.functions.len;
+    macc' = match manifest.functions[i] {
+      #outOfBounds -> macc,
+      f -> macc.push(emit_python_method(arena, manifest, f)),
+    };
+  }.macc;
+  join_balanced(
+    methods.push(
+      "def load_library(lib_path: str | Path) -> "
+        ++ cls
+        ++ "Bindings:\n    return "
+        ++ cls
+        ++ "Bindings(lib_path)\n",
+    ),
+  )
+}
+
+/// Emits a complete zero-dependency Python 3 `ctypes` bindings module for [manifest].
+///
+/// Mirrors `emit_python_bindings`.
+///
+/// ## Params
+/// - [arena]: C type arena.
+/// - [manifest]: Planned `ExportManifest`.
+///
+/// ## Returns
+/// Generated Python 3 source module.
+emit_python_bindings(arena: CTypeArena, manifest: ExportManifest) -> Utf8String {
+  pfx = manifest.prefix;
+  cls = pascal_case(pfx);
+  "\"\"\"Generated typed ctypes bindings for Zed C library `"
+    ++ pfx
+    ++ "`.\"\"\"\nfrom __future__ import annotations\nimport ctypes\nfrom pathlib import Path\n\n"
+    ++ "ABI_PREFIX: str = \""
+    ++ pfx
+    ++ "\"\nABI_VERSION: str = \""
+    ++ manifest.version
+    ++ "\"\nABI_HASH: str = \""
+    ++ manifest.abi_hash
+    ++ "\"\n\nclass ZedAbiError(RuntimeError):\n"
+    ++ "    \"\"\"Raised on ABI hash drift or failure-atom return from `"
+    ++ pfx
+    ++ "`.\"\"\"\n\nclass ZedStr(ctypes.Structure):\n"
+    ++ "    _fields_ = [(\"len\", ctypes.c_size_t), (\"ptr\", ctypes.c_char_p)]\n\n"
+    ++ emit_python_structs(arena, manifest)
+    ++ emit_python_result_structs(arena, manifest)
+    ++ emit_python_library_class(arena, manifest, cls)
+}
