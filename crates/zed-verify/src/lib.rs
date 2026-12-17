@@ -8,6 +8,9 @@
 //! domain solvers cannot silently mask itself inside the verification check.
 
 pub mod bilinear;
+pub mod carrier_codec_cert;
+mod carrier_codec_cert_check;
+mod carrier_codec_cert_index;
 mod cert;
 mod cert_codec;
 mod cert_decode;
@@ -82,6 +85,11 @@ pub use bilinear::{
     FactorEntry, FactorRole, KIND_BILINEAR_CERT, RingScope, TensorEntry, bilinear_cert_digest,
     decode_bilinear_cert, encode_bilinear_cert, verify_bilinear_cert,
     verify_bilinear_cert_with_limit,
+};
+pub use carrier_codec_cert::{
+    CARRIER_CODEC_CERT_TAG, CarrierCodecCertError, CarrierCodecFuseCert, CarrierCodecFuseClaims,
+    CarrierCodecStageClaim, CarrierKind, ProofArtifact, StageRateKind, build_carrier_codec_cert,
+    compute_carrier_codec_cert_digest, verify_carrier_codec_cert,
 };
 pub use cert::{
     AlgebraLawId, BuilderKind, CERT_FORMAT_VERSION, DomainFactKind, FusionCert, LinearWitness,
