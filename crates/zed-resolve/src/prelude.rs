@@ -221,6 +221,7 @@ pub const EMBEDDED_PRELUDE_EXPORT_NAMES: &[&str] = &[
     "frobeniusNorm",
     "gcd",
     "gzip",
+    "gzipWithLimit",
     "hex_nibble",
     "hex_nibble_upper",
     "hypot",
