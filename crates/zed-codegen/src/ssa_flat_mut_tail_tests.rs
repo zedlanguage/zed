@@ -16,7 +16,7 @@ use zed_zir::{
 };
 
 use super::super::ssa_flat_mut_tail_cond::{
-    alias_reg_params, collect_lt_bound_from_cond, cond_proves_nonzero, find_invariant_i64_params,
+    alias_reg_params, collect_lt_bound_from_cond, cond_proves_min_val, find_invariant_i64_params,
 };
 use super::{
     HoistedMutFlatTable, emit_preheader_mut_flat_guard, hoist_self_tail_mut_flat_headers,
@@ -225,14 +225,18 @@ fn cond_helpers_cover_all_comparisons_and_short_circuit_gamma() -> TestRes {
     collect_lt_bound_from_cond(&zir, &aliases, &nn, &ib, c_lt, true, bound, &mut cap_out, 6);
     assert!(cap_out.is_empty());
 
-    assert!(cond_proves_nonzero(&zir, &aliases, c_eq0, false, x));
-    assert!(!cond_proves_nonzero(&zir, &aliases, c_eq0, true, x));
-    assert!(cond_proves_nonzero(&zir, &aliases, c_ne0, true, x));
-    assert!(cond_proves_nonzero(&zir, &aliases, c_ne0_rev, true, x));
-    assert!(cond_proves_nonzero(&zir, &aliases, c_gt0, true, x));
-    assert!(cond_proves_nonzero(&zir, &aliases, c_ge1, true, x));
-    assert!(cond_proves_nonzero(&zir, &aliases, c_le0, false, x));
-    assert!(!cond_proves_nonzero(&zir, &aliases, x, true, x));
+    for (c, wt, want) in [
+        (c_eq0, false, Some(1)),
+        (c_eq0, true, None),
+        (c_ne0, true, Some(1)),
+        (c_ne0_rev, true, Some(1)),
+        (c_gt0, true, Some(1)),
+        (c_ge1, true, Some(1)),
+        (c_le0, false, Some(1)),
+        (x, true, None),
+    ] {
+        assert_eq!(cond_proves_min_val(&zir, &aliases, c, wt, x, 0), want);
+    }
     Ok(())
 }
 

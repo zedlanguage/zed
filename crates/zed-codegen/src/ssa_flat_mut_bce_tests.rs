@@ -130,8 +130,8 @@ fn affine_offset_resolves_nested_params_and_rejects_non_affine() -> TestRes {
     b.emit_theta(r, ntb, &[iv], std::slice::from_ref(&i_f), sp())?;
     b.set_region_results(r, &[iv])?;
     let m = b.finish();
-    assert!(collect_flat_accesses(&m, r).is_empty());
-    assert!(collect_flat_accesses(&m, RegionId(99_999)).is_empty());
+    assert!(collect_flat_accesses(&m, r).all.is_empty());
+    assert!(collect_flat_accesses(&m, RegionId(99_999)).all.is_empty());
     let off = |v| affine_offset(&m, v, iv);
     assert_eq!(off(iv), Some(0));
     assert_eq!(off(plus1), Some(1));
@@ -314,8 +314,8 @@ fn collect_flat_accesses_walks_else_gamma_and_theta_bodies() -> TestRes {
     let entry = m.entry.and_then(|f| m.funcs.get(f)).map(|f| f.body);
     let body = entry.ok_or("missing entry")?;
     let all = collect_flat_accesses(&m, body);
-    assert_eq!(all.len(), ARR_LEN + 2);
-    assert!(collect_flat_accesses(&m, RegionId(99_999)).is_empty());
+    assert_eq!(all.all.len(), ARR_LEN + 2);
+    assert!(collect_flat_accesses(&m, RegionId(99_999)).all.is_empty());
     Ok(())
 }
 

@@ -3,16 +3,10 @@
 //!
 //! Recognizes two general-purpose inductive index invariants on self-tail loops:
 //! 1. **Invariant upper bound**: a loop-invariant `i64` parameter `bound` with preheader
-//!    `bound <= arr.len` and carried `idx` with `0 <= idx < bound` preserved across
-//!    every self-tail call (e.g. binary-heap sift-down, tree/segment walks).
+//!    `bound <= arr.len` and carried `idx` with `0 <= idx <= bound` (or `< bound`).
 //! 2. **Strictly decreasing non-negative index**: a carried `i64` parameter `idx` with
-//!    preheader `0 <= init_idx < arr.len` whose self-tail updates strictly decrease while
-//!    staying `>= 0` (e.g. `(idx - 1) div 2` or `idx - 1` guarded by `idx != 0` / `idx > 0`).
-//!
-//! When every `ArraySet` on a hoisted `known_tag` mutable vector is proven in-bounds
-//! with matching element representation under the preheader guard, the vector pointer
-//! stays loop-invariant on the fast path, so `invariant_ok` replaces per-access
-//! pointer, tag, and bounds checks with a single preheader-computed boolean test.
+//!    preheader `0 <= init_idx <= arr.len` (or `< arr.len`) whose self-tail updates
+//!    strictly decrease while staying `>= 0`.
 
 #![forbid(unsafe_code)]
 
@@ -25,8 +19,8 @@ use zed_zir::{NodeId, NodeKind, PrimOp, Region, RegionId, ValueId, ZirModule};
 
 use super::ssa_flat_mut_bce::const_int_of as const_i64;
 use super::ssa_flat_mut_tail_cond::{
-    alias_reg_params, collect_lt_bound_from_cond, cond_proves_nonzero, find_invariant_i64_params,
-    is_unboxed_i64,
+    BceFacts, BceMode, alias_reg_params, collect_lt_bound_from_cond, cond_proves_min_val,
+    find_invariant_i64_params, is_unboxed_i64,
 };
 use super::{HoistedMutFlat, HoistedMutFlatTable, resolve_root};
 use crate::abi_map::{SsaVal, ValRepr};
@@ -36,12 +30,6 @@ use crate::ssa_lower::FuncValMap;
 /// Maximum positive multiplier/addend accepted when proving `a * c + d >= 0` without overflow.
 const MAX_SAFE_NONNEG_MUL: i64 = 16;
 const MAX_SAFE_SHIFT: i64 = 4;
-
-#[derive(Clone, Copy)]
-enum BceMode {
-    Bound { bound_pv: ValueId, idx_slot: usize },
-    Decr { idx_slot: usize },
-}
 
 struct WalkCtx<'a> {
     zir: &'a ZirModule,
@@ -55,14 +43,7 @@ struct WalkCtx<'a> {
 }
 
 impl WalkCtx<'_> {
-    fn walk(
-        &mut self,
-        rid: RegionId,
-        mut nonneg: FastHashSet<ValueId>,
-        in_b: &mut FastHashSet<ValueId>,
-        slack: &mut FastHashMap<ValueId, i64>,
-        gt_zero: FastHashSet<ValueId>,
-    ) {
+    fn walk(&mut self, rid: RegionId, facts: &mut BceFacts) {
         let Some(reg) = self.zir.regions.get(rid) else {
             return;
         };
@@ -73,43 +54,37 @@ impl WalkCtx<'_> {
             let ins = self.zir.node_inputs(nid).unwrap_or(&[]);
             let outs = self.zir.node_outputs(nid).unwrap_or(&[]);
             if self.self_tails.contains(&nid) {
-                self.check_self_tail_arg(ins, in_b);
+                self.check_self_tail_arg(ins, facts);
                 continue;
             }
             match node.kind {
-                NodeKind::Gamma { branches } => {
-                    self.visit_gamma(branches, ins, outs, &mut nonneg, in_b, slack, &gt_zero);
-                }
+                NodeKind::Gamma { branches } => self.visit_gamma(branches, ins, outs, facts),
                 NodeKind::ElseHandle {
                     body,
                     arms,
                     default_arm,
                 } => {
-                    self.visit_else(body, arms, default_arm, ins, &nonneg, in_b, slack, &gt_zero);
+                    self.visit_else(body, arms, default_arm, ins, facts);
                 }
-                _ => self.visit_prim(
-                    reg,
-                    node.kind,
-                    ins,
-                    outs,
-                    &mut nonneg,
-                    in_b,
-                    slack,
-                    &gt_zero,
-                ),
+                _ => self.visit_prim(reg, node.kind, ins, outs, facts),
             }
         }
     }
 
-    fn check_self_tail_arg(&mut self, ins: &[ValueId], in_b: &FastHashSet<ValueId>) {
-        let idx_slot = match self.mode {
-            BceMode::Bound { idx_slot, .. } | BceMode::Decr { idx_slot } => idx_slot,
-        };
+    fn check_self_tail_arg(&mut self, ins: &[ValueId], facts: &BceFacts) {
+        let idx_slot = self.mode.idx_slot();
         let ok = ins.get(idx_slot).is_some_and(|&arg| {
             let r = resolve_root(&self.aliases, arg);
             match self.mode {
-                BceMode::Bound { .. } => in_b.contains(&r),
-                BceMode::Decr { .. } => r != self.param_vids[idx_slot] && in_b.contains(&r),
+                BceMode::Bound {
+                    entry_in_bound: true,
+                    ..
+                } => facts.in_b.contains(&r),
+                BceMode::Bound {
+                    entry_in_bound: false,
+                    ..
+                } => facts.in_b.contains(&r) || facts.le_bound.contains(&r),
+                BceMode::Decr { .. } => r != self.param_vids[idx_slot] && facts.in_b.contains(&r),
             }
         });
         if !ok {
@@ -117,34 +92,38 @@ impl WalkCtx<'_> {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "arithmetic BCE transfer")]
-    fn visit_arith(
-        &self,
-        op: PrimOp,
-        ins: &[ValueId],
-        outs: &[ValueId],
-        nonneg: &mut FastHashSet<ValueId>,
-        in_b: &mut FastHashSet<ValueId>,
-        slack: &mut FastHashMap<ValueId, i64>,
-        gt_zero: &FastHashSet<ValueId>,
-    ) {
+    fn visit_arith(&self, op: PrimOp, ins: &[ValueId], outs: &[ValueId], facts: &mut BceFacts) {
         let (Some(&ov), &[lhs, rhs]) = (outs.first(), ins) else {
             return;
         };
         let a = resolve_root(&self.aliases, lhs);
         match op {
-            PrimOp::Add
-                if (in_b.contains(&a) || nonneg.contains(&a))
-                    && const_i64(self.zir, rhs)
-                        .is_some_and(|c| (0..=MAX_SAFE_NONNEG_MUL).contains(&c)) =>
-            {
-                nonneg.insert(ov);
-                if let Some(c) = const_i64(self.zir, rhs)
-                    && let Some(&s) = slack.get(&a)
-                    && s >= c
+            PrimOp::Add => {
+                let (base, c) = match const_i64(self.zir, rhs) {
+                    Some(c) => (a, c),
+                    None => match const_i64(self.zir, lhs) {
+                        Some(c) => (resolve_root(&self.aliases, rhs), c),
+                        None => return,
+                    },
+                };
+                if !(0..=MAX_SAFE_NONNEG_MUL).contains(&c) {
+                    return;
+                }
+                if facts.in_b.contains(&base)
+                    || facts.le_bound.contains(&base)
+                    || facts.nonneg.contains(&base)
                 {
-                    in_b.insert(ov);
-                    insert_slack(slack, ov, s - c);
+                    facts.nonneg.insert(ov);
+                }
+                if facts.in_b.contains(&base) {
+                    let s = facts.slack.get(&base).copied().unwrap_or(0);
+                    if s >= c {
+                        facts.in_b.insert(ov);
+                        facts.le_bound.insert(ov);
+                        insert_max(&mut facts.slack, ov, s - c);
+                    } else if c == s + 1 {
+                        facts.le_bound.insert(ov);
+                    }
                 }
             }
             PrimOp::Mul | PrimOp::Shl => {
@@ -153,42 +132,59 @@ impl WalkCtx<'_> {
                 } else {
                     MAX_SAFE_NONNEG_MUL
                 };
-                if in_b.contains(&a)
+                if facts.in_b.contains(&a)
                     && const_i64(self.zir, rhs).is_some_and(|c| (0..=lim).contains(&c))
                 {
-                    nonneg.insert(ov);
+                    facts.nonneg.insert(ov);
                 }
             }
-            PrimOp::Sub if const_i64(self.zir, rhs) == Some(1) && gt_zero.contains(&a) => {
-                nonneg.insert(ov);
-                if in_b.contains(&a) {
-                    in_b.insert(ov);
+            PrimOp::Sub => {
+                if let Some(c) = const_i64(self.zir, rhs)
+                    && (1..=MAX_SAFE_NONNEG_MUL).contains(&c)
+                    && let Some(&mv) = facts.min_val.get(&a)
+                    && mv >= c
+                {
+                    facts.nonneg.insert(ov);
+                    if facts.in_b.contains(&a) || facts.le_bound.contains(&a) {
+                        facts.in_b.insert(ov);
+                        facts.le_bound.insert(ov);
+                    }
+                    insert_max(&mut facts.min_val, ov, mv - c);
                 }
             }
             PrimOp::Div | PrimOp::Shr => {
-                let min_d = if op == PrimOp::Shr { 1 } else { 2 };
-                if in_b.contains(&a) && const_i64(self.zir, rhs).is_some_and(|c| c >= min_d) {
-                    nonneg.insert(ov);
-                    in_b.insert(ov);
+                let valid = const_i64(self.zir, rhs).is_some_and(|c| {
+                    if op == PrimOp::Shr {
+                        (1..=63).contains(&c)
+                    } else {
+                        c >= 2
+                    }
+                });
+                if facts.in_b.contains(&a) && valid {
+                    facts.nonneg.insert(ov);
+                    facts.in_b.insert(ov);
+                    facts.le_bound.insert(ov);
                 }
             }
             _ => {}
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "primitive BCE transfer")]
     fn visit_prim(
         &mut self,
         reg: &Region,
         kind: NodeKind,
         ins: &[ValueId],
         outs: &[ValueId],
-        nonneg: &mut FastHashSet<ValueId>,
-        in_b: &mut FastHashSet<ValueId>,
-        slack: &mut FastHashMap<ValueId, i64>,
-        gt_zero: &FastHashSet<ValueId>,
+        facts: &mut BceFacts,
     ) {
-        let is_decr = matches!(self.mode, BceMode::Decr { .. });
+        let decr_strict = matches!(
+            self.mode,
+            BceMode::Decr {
+                entry_in_bound: true,
+                ..
+            }
+        );
         match kind {
             NodeKind::LoadParam { index } => {
                 if let (Some(&pv), Some(&ov)) = (reg.params.get(index as usize), outs.first()) {
@@ -202,18 +198,16 @@ impl WalkCtx<'_> {
                 | PrimOp::Sub
                 | PrimOp::Div
                 | PrimOp::Shr),
-            ) => {
-                self.visit_arith(op, ins, outs, nonneg, in_b, slack, gt_zero);
-            }
+            ) => self.visit_arith(op, ins, outs, facts),
             NodeKind::Prim(PrimOp::ArrayGet) if ins.len() >= 2 => {
                 let ri = resolve_root(&self.aliases, ins[1]);
-                if in_b.contains(&ri) || (is_decr && const_i64(self.zir, ri) == Some(0)) {
+                if facts.in_b.contains(&ri) || (decr_strict && const_i64(self.zir, ri) == Some(0)) {
                     self.proven_access_idxs.insert(ins[1]);
                 }
             }
             NodeKind::Prim(PrimOp::ArraySet) if ins.len() >= 3 => {
                 let ri = resolve_root(&self.aliases, ins[1]);
-                if in_b.contains(&ri) || (is_decr && const_i64(self.zir, ri) == Some(0)) {
+                if facts.in_b.contains(&ri) || (decr_strict && const_i64(self.zir, ri) == Some(0)) {
                     self.proven_access_idxs.insert(ins[1]);
                 }
                 self.all_sets.push((ins[0], ins[1], ins[2]));
@@ -222,58 +216,27 @@ impl WalkCtx<'_> {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "Gamma BCE propagation")]
     fn visit_gamma(
         &mut self,
         branches: zed_zir::IdSpan,
         ins: &[ValueId],
         outs: &[ValueId],
-        nonneg: &mut FastHashSet<ValueId>,
-        in_b: &mut FastHashSet<ValueId>,
-        slack: &FastHashMap<ValueId, i64>,
-        gt_zero: &FastHashSet<ValueId>,
+        facts: &mut BceFacts,
     ) {
         let fwd = ins.get(1..).unwrap_or(&[]);
         let brs = self.zir.gamma_branches(branches).unwrap_or(&[]);
-        let mut br_flags: Vec<Vec<bool>> = Vec::with_capacity(brs.len());
+        let mut br_flags: Vec<Vec<(bool, bool)>> = Vec::with_capacity(brs.len());
         for (bi, &br) in brs.iter().enumerate() {
             alias_reg_params(self.zir, br, 0, fwd, &mut self.aliases);
-            let mut b_in = in_b.clone();
-            let mut b_slack = slack.clone();
-            let mut b_gt = gt_zero.clone();
+            let mut bf = facts.clone();
             if brs.len() == 2
                 && let Some(&sel) = ins.first()
             {
-                match self.mode {
-                    BceMode::Bound { bound_pv, .. } => {
-                        let mut extra = Vec::new();
-                        collect_lt_bound_from_cond(
-                            self.zir,
-                            &self.aliases,
-                            nonneg,
-                            in_b,
-                            sel,
-                            bi == 1,
-                            bound_pv,
-                            &mut extra,
-                            0,
-                        );
-                        for (v, sk) in extra {
-                            b_in.insert(v);
-                            insert_slack(&mut b_slack, v, sk);
-                        }
-                    }
-                    BceMode::Decr { idx_slot } => {
-                        let idx_pv = self.param_vids[idx_slot];
-                        if cond_proves_nonzero(self.zir, &self.aliases, sel, bi == 1, idx_pv) {
-                            b_gt.insert(idx_pv);
-                        }
-                    }
-                }
+                self.refine_branch_facts(sel, bi == 1, &mut bf);
             }
-            let mut b_nn = nonneg.clone();
-            b_nn.extend(b_in.iter().copied());
-            self.walk(br, b_nn, &mut b_in, &mut b_slack, b_gt);
+            bf.nonneg.extend(bf.in_b.iter().copied());
+            bf.le_bound.extend(bf.in_b.iter().copied());
+            self.walk(br, &mut bf);
             let flags = self
                 .zir
                 .regions
@@ -282,32 +245,63 @@ impl WalkCtx<'_> {
                 .iter()
                 .map(|&rv| {
                     let rr = resolve_root(&self.aliases, rv);
-                    b_in.contains(&rr)
+                    (bf.in_b.contains(&rr), bf.le_bound.contains(&rr))
                 })
                 .collect();
             br_flags.push(flags);
         }
         if !brs.is_empty() {
             for (oi, &ov) in outs.iter().enumerate() {
-                if br_flags.iter().all(|f| f.get(oi).copied().unwrap_or(false)) {
-                    in_b.insert(ov);
-                    nonneg.insert(ov);
+                if br_flags.iter().all(|f| f.get(oi).is_some_and(|x| x.0)) {
+                    facts.in_b.insert(ov);
+                    facts.le_bound.insert(ov);
+                    facts.nonneg.insert(ov);
+                } else if br_flags.iter().all(|f| f.get(oi).is_some_and(|x| x.1)) {
+                    facts.le_bound.insert(ov);
+                    facts.nonneg.insert(ov);
                 }
             }
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "ElseHandle BCE propagation")]
+    fn refine_branch_facts(&self, sel: ValueId, want_true: bool, bf: &mut BceFacts) {
+        match self.mode {
+            BceMode::Bound { bound_pv, .. } => {
+                let mut extra = Vec::new();
+                collect_lt_bound_from_cond(
+                    self.zir,
+                    &self.aliases,
+                    &bf.nonneg,
+                    &bf.in_b,
+                    sel,
+                    want_true,
+                    bound_pv,
+                    &mut extra,
+                    0,
+                );
+                for (v, sk) in extra {
+                    bf.in_b.insert(v);
+                    insert_max(&mut bf.slack, v, sk);
+                }
+            }
+            BceMode::Decr { idx_slot, .. } => {
+                let idx_pv = self.param_vids[idx_slot];
+                if let Some(k) =
+                    cond_proves_min_val(self.zir, &self.aliases, sel, want_true, idx_pv, 0)
+                {
+                    insert_max(&mut bf.min_val, idx_pv, k);
+                }
+            }
+        }
+    }
+
     fn visit_else(
         &mut self,
         eb: RegionId,
         arms: zed_zir::IdSpan,
         default_arm: Option<RegionId>,
         ins: &[ValueId],
-        nonneg: &FastHashSet<ValueId>,
-        in_b: &FastHashSet<ValueId>,
-        slack: &FastHashMap<ValueId, i64>,
-        gt_zero: &FastHashSet<ValueId>,
+        facts: &BceFacts,
     ) {
         let handlers = self
             .zir
@@ -320,25 +314,15 @@ impl WalkCtx<'_> {
             .chain(default_arm.map(|d| (d, 1)))
         {
             alias_reg_params(self.zir, r, skip, ins, &mut self.aliases);
-            let mut sub_in = in_b.clone();
-            let mut sub_slack = slack.clone();
-            self.walk(
-                r,
-                nonneg.clone(),
-                &mut sub_in,
-                &mut sub_slack,
-                gt_zero.clone(),
-            );
+            let mut sub = facts.clone();
+            self.walk(r, &mut sub);
         }
     }
 }
 
-fn insert_slack(slack: &mut FastHashMap<ValueId, i64>, vid: ValueId, k: i64) {
+fn insert_max(map: &mut FastHashMap<ValueId, i64>, vid: ValueId, k: i64) {
     if k > 0 {
-        slack
-            .entry(vid)
-            .and_modify(|s| *s = (*s).max(k))
-            .or_insert(k);
+        map.entry(vid).and_modify(|s| *s = (*s).max(k)).or_insert(k);
     }
 }
 
@@ -347,6 +331,7 @@ type BestTailBce = (
     Value,
     FastHashSet<ValueId>,
     Vec<(ValueId, ValueId, ValueId)>,
+    usize,
 );
 
 fn select_best_tail_bce(
@@ -368,16 +353,34 @@ fn select_best_tail_bce(
         let Some(&SsaVal::I64(init_idx)) = val_map.get(param_vids[idx_slot]) else {
             continue;
         };
-        let mut modes: Vec<(BceMode, Value)> = vec![(BceMode::Decr { idx_slot }, init_idx)];
+        let mut modes: Vec<(BceMode, Value)> = vec![
+            (
+                BceMode::Decr {
+                    idx_slot,
+                    entry_in_bound: false,
+                },
+                init_idx,
+            ),
+            (
+                BceMode::Decr {
+                    idx_slot,
+                    entry_in_bound: true,
+                },
+                init_idx,
+            ),
+        ];
         for &bpv in &inv_i64 {
             if let Some(&SsaVal::I64(bval)) = val_map.get(bpv) {
-                modes.push((
-                    BceMode::Bound {
-                        bound_pv: bpv,
-                        idx_slot,
-                    },
-                    bval,
-                ));
+                for entry_in_bound in [false, true] {
+                    modes.push((
+                        BceMode::Bound {
+                            bound_pv: bpv,
+                            idx_slot,
+                            entry_in_bound,
+                        },
+                        bval,
+                    ));
+                }
             }
         }
         for (mode, cmp_v) in modes {
@@ -391,24 +394,31 @@ fn select_best_tail_bce(
                 proven_access_idxs: FastHashSet::default(),
                 all_sets: Vec::new(),
             };
-            let mut nn = FastHashSet::default();
-            let mut ib = FastHashSet::default();
-            nn.insert(param_vids[idx_slot]);
-            ib.insert(param_vids[idx_slot]);
-            w.walk(
-                body,
-                nn,
-                &mut ib,
-                &mut FastHashMap::default(),
-                FastHashSet::default(),
+            let mut facts = BceFacts::default();
+            let pv = param_vids[idx_slot];
+            facts.nonneg.insert(pv);
+            facts.le_bound.insert(pv);
+            if mode.entry_in_bound() {
+                facts.in_b.insert(pv);
+            }
+            w.walk(body, &mut facts);
+            let proven_sets = w
+                .all_sets
+                .iter()
+                .filter(|&&(_, i, _)| w.proven_access_idxs.contains(&i))
+                .count();
+            let cand_key = (
+                proven_sets,
+                !mode.entry_in_bound(),
+                w.proven_access_idxs.len(),
             );
             if w.tail_idx_ok
                 && !w.proven_access_idxs.is_empty()
                 && best
                     .as_ref()
-                    .is_none_or(|b| w.proven_access_idxs.len() > b.2.len())
+                    .is_none_or(|b| cand_key > (b.4, !b.0.entry_in_bound(), b.2.len()))
             {
-                best = Some((mode, cmp_v, w.proven_access_idxs, w.all_sets));
+                best = Some((mode, cmp_v, w.proven_access_idxs, w.all_sets, proven_sets));
             }
         }
     }
@@ -430,28 +440,28 @@ pub(super) fn narrow_self_tail_mut_flat_bce(
     hoisted_roots: &mut FastHashMap<ValueId, HoistedMutFlat>,
     table: &mut HoistedMutFlatTable,
 ) {
-    let Some((mode, cmp_v, proven_idxs, all_sets)) =
+    let Some((mode, cmp_v, proven_idxs, all_sets, _)) =
         select_best_tail_bce(zir, opt, body, param_vids, val_map, self_tails)
     else {
         return;
     };
-    let idx_slot = match mode {
-        BceMode::Bound { idx_slot, .. } | BceMode::Decr { idx_slot } => idx_slot,
-    };
-    let Some(&SsaVal::I64(init_idx)) = val_map.get(param_vids[idx_slot]) else {
+    let Some(&SsaVal::I64(init_idx)) = val_map.get(param_vids[mode.idx_slot()]) else {
         return;
     };
     let bad = builder.ins().iconst(types::I64, 1);
     for (&pv, hdr) in hoisted_roots.iter_mut() {
+        let cc = if mode.entry_in_bound() {
+            IntCC::UnsignedLessThan
+        } else {
+            IntCC::UnsignedLessThanOrEqual
+        };
         let bce_ok = match mode {
-            BceMode::Decr { .. } => builder
-                .ins()
-                .icmp(IntCC::UnsignedLessThan, init_idx, hdr.len),
+            BceMode::Decr { .. } => builder.ins().icmp(cc, init_idx, hdr.len),
             BceMode::Bound { .. } => {
                 let b_ok = builder
                     .ins()
                     .icmp(IntCC::UnsignedLessThanOrEqual, cmp_v, hdr.len);
-                let i_ok = builder.ins().icmp(IntCC::UnsignedLessThan, init_idx, cmp_v);
+                let i_ok = builder.ins().icmp(cc, init_idx, cmp_v);
                 builder.ins().band(b_ok, i_ok)
             }
         };

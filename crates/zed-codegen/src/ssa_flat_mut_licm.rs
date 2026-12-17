@@ -21,7 +21,7 @@ use crate::ssa_flat_vec::{FlatElemSsa, emit_flat_get_tag_ok, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 
 /// Upper bound on `Theta` carried params eligible for mutable flat-vector LICM.
-const MAX_MUT_FLAT_THETA_PARAMS: usize = 32;
+const MAX_MUT_FLAT_THETA_PARAMS: usize = 48;
 
 /// Preheader-verified mutable flat-vector header (`pre_ptr == 1` sentinel on failure).
 #[derive(Clone, Copy, Debug)]
@@ -187,10 +187,10 @@ fn scan_mut_flat_gamma<M: Module>(
                     .get(br)
                     .and_then(|r| r.results.first())
                     .is_some_and(|&cv| is_const_false_val(zir, cv)));
+        alias_params(zir, br, 0, fwd, param_set, scan);
         if br_exit && !region_has_array_set(zir, br) {
             continue;
         }
-        alias_params(zir, br, 0, fwd, param_set, scan);
         scan_mut_flat_region(fl, br, param_set, tail_cont && !br_exit, br_exit, scan);
     }
     intersect_results(zir, brs, nouts, param_set, scan);
@@ -339,7 +339,10 @@ pub(crate) fn hoist_theta_mut_flat_headers<M: Module>(
     init_vals: &[SsaVal],
 ) -> ThetaMutLicmState {
     let mut state = ThetaMutLicmState::default();
-    if !fl.mctx.opt.enabled || body_params.len() > MAX_MUT_FLAT_THETA_PARAMS {
+    if !fl.mctx.opt.enabled
+        || fl.mctx.ct_rc_scopes.is_cryptosafe_switch(body)
+        || body_params.len() > MAX_MUT_FLAT_THETA_PARAMS
+    {
         return state;
     }
     let param_set: FastHashSet<ValueId> = body_params

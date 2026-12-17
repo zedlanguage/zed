@@ -38,6 +38,42 @@ pub(super) fn alias_reg_params(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive condition-bound collector"
+)]
+fn push_if_lt_bound(
+    zir: &ZirModule,
+    aliases: &FastHashMap<ValueId, ValueId>,
+    nonneg: &FastHashSet<ValueId>,
+    in_b: &FastHashSet<ValueId>,
+    bound_pv: ValueId,
+    cand: ValueId,
+    hi: ValueId,
+    strict_ok: bool,
+    out: &mut Vec<(ValueId, i64)>,
+) {
+    if !is_nonneg(zir, cand, nonneg) || !(in_b.contains(&hi) || (strict_ok && hi == bound_pv)) {
+        return;
+    }
+    out.push((cand, 0));
+    if let Some(ValueOrigin::NodeOutput { node: cn, .. }) = zir.values.get(cand).map(|v| v.origin)
+        && zir.nodes.get(cn).map(|n| n.kind) == Some(NodeKind::Prim(PrimOp::Add))
+        && let &[cl, cr] = zir.node_inputs(cn).unwrap_or(&[])
+    {
+        let (rl, rr) = (resolve_root(aliases, cl), resolve_root(aliases, cr));
+        let pair = const_i64(zir, rr)
+            .map(|k| (rl, k))
+            .or_else(|| const_i64(zir, rl).map(|k| (rr, k)));
+        if let Some((base, k)) = pair
+            && k >= 1
+            && is_nonneg(zir, base, nonneg)
+        {
+            out.push((base, k));
+        }
+    }
+}
+
 /// Collects `ValueId`s proven in `[0, bound_pv)` when `sel` evaluates to `want_true`.
 #[expect(clippy::too_many_arguments, reason = "guard predicate extraction")]
 pub(super) fn collect_lt_bound_from_cond(
@@ -59,35 +95,34 @@ pub(super) fn collect_lt_bound_from_cond(
         return;
     };
     let ins = zir.node_inputs(node).unwrap_or(&[]);
-    let mut push_if_lt = |cand: ValueId, hi: ValueId, strict_ok: bool| {
-        if is_nonneg(zir, cand, nonneg) && (in_b.contains(&hi) || (strict_ok && hi == bound_pv)) {
-            out.push((cand, 0));
-            if let Some(ValueOrigin::NodeOutput { node: cn, .. }) =
-                zir.values.get(cand).map(|v| v.origin)
-                && zir.nodes.get(cn).map(|n| n.kind) == Some(NodeKind::Prim(PrimOp::Add))
-                && let &[cl, cr] = zir.node_inputs(cn).unwrap_or(&[])
-            {
-                let base = resolve_root(aliases, cl);
-                if is_nonneg(zir, base, nonneg)
-                    && let Some(k) = const_i64(zir, cr).filter(|&k| k >= 1)
-                {
-                    out.push((base, k));
-                }
-            }
-        }
-    };
     match (zir.nodes.get(node).map(|n| n.kind), ins) {
         (
             Some(NodeKind::Prim(op @ (PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge))),
             &[a, b],
         ) => {
             let (ra, rb) = (resolve_root(aliases, a), resolve_root(aliases, b));
-            match (op, want_true) {
-                (PrimOp::Lt, true) | (PrimOp::Ge, false) => push_if_lt(ra, rb, true),
-                (PrimOp::Gt, true) => push_if_lt(rb, ra, true),
-                (PrimOp::Le, true) | (PrimOp::Gt, false) => push_if_lt(ra, rb, false),
-                _ => push_if_lt(rb, ra, false),
-            }
+            let (cand, hi, strict_ok) = match (op, want_true) {
+                (PrimOp::Lt, true) | (PrimOp::Ge, false) => (ra, rb, true),
+                (PrimOp::Gt, true) => (rb, ra, true),
+                (PrimOp::Le, true) | (PrimOp::Gt, false) => (ra, rb, false),
+                _ => (rb, ra, false),
+            };
+            push_if_lt_bound(
+                zir, aliases, nonneg, in_b, bound_pv, cand, hi, strict_ok, out,
+            );
+        }
+        (Some(NodeKind::Prim(PrimOp::Not)), &[a]) => {
+            collect_lt_bound_from_cond(
+                zir,
+                aliases,
+                nonneg,
+                in_b,
+                a,
+                !want_true,
+                bound_pv,
+                out,
+                depth + 1,
+            );
         }
         (Some(NodeKind::Prim(PrimOp::And)), &[a, b]) if want_true => {
             let d = depth + 1;
@@ -121,37 +156,105 @@ pub(super) fn collect_lt_bound_from_cond(
     }
 }
 
-pub(super) fn cond_proves_nonzero(
+/// Returns the tightest proven positive lower bound `k >= 1` (`idx_pv >= k`) when
+/// `sel` evaluates to `want_true` (assuming `idx_pv >= 0` from the loop invariant).
+pub(super) fn cond_proves_min_val(
     zir: &ZirModule,
     aliases: &FastHashMap<ValueId, ValueId>,
     sel: ValueId,
     want_true: bool,
     idx_pv: ValueId,
-) -> bool {
+    depth: u8,
+) -> Option<i64> {
+    if depth >= MAX_COND_DEPTH {
+        return None;
+    }
     let root = resolve_root(aliases, sel);
     let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(root).map(|v| v.origin) else {
-        return false;
+        return None;
     };
     let ins = zir.node_inputs(node).unwrap_or(&[]);
     match (zir.nodes.get(node).map(|n| n.kind), ins) {
-        (Some(NodeKind::Prim(PrimOp::Eq)), &[a, b]) if !want_true => {
-            (resolve_root(aliases, a) == idx_pv && const_i64(zir, b) == Some(0))
-                || (resolve_root(aliases, b) == idx_pv && const_i64(zir, a) == Some(0))
+        (Some(NodeKind::Prim(PrimOp::Not)), &[a]) => {
+            cond_proves_min_val(zir, aliases, a, !want_true, idx_pv, depth + 1)
         }
-        (Some(NodeKind::Prim(PrimOp::Ne)), &[a, b]) if want_true => {
-            (resolve_root(aliases, a) == idx_pv && const_i64(zir, b) == Some(0))
-                || (resolve_root(aliases, b) == idx_pv && const_i64(zir, a) == Some(0))
+        (Some(NodeKind::Prim(PrimOp::And)), &[a, b]) if want_true => {
+            let ka = cond_proves_min_val(zir, aliases, a, true, idx_pv, depth + 1);
+            let kb = cond_proves_min_val(zir, aliases, b, true, idx_pv, depth + 1);
+            match (ka, kb) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            }
         }
-        (Some(NodeKind::Prim(PrimOp::Gt)), &[a, b]) if want_true => {
-            resolve_root(aliases, a) == idx_pv && const_i64(zir, b).is_some_and(|c| c >= 0)
+        (Some(NodeKind::Gamma { branches }), ins) if want_true => {
+            let brs = zir.gamma_branches(branches).unwrap_or(&[]);
+            if brs.len() == 2
+                && let Some(&cond) = ins.first()
+                && zir
+                    .regions
+                    .get(brs[0])
+                    .and_then(|r| r.results.first())
+                    .is_some_and(|&rv| is_const_false_val(zir, rv))
+            {
+                cond_proves_min_val(zir, aliases, cond, true, idx_pv, depth + 1)
+            } else {
+                None
+            }
         }
-        (Some(NodeKind::Prim(PrimOp::Ge)), &[a, b]) if want_true => {
-            resolve_root(aliases, a) == idx_pv && const_i64(zir, b).is_some_and(|c| c >= 1)
+        (
+            Some(NodeKind::Prim(
+                op @ (PrimOp::Eq | PrimOp::Ne | PrimOp::Gt | PrimOp::Ge | PrimOp::Lt | PrimOp::Le),
+            )),
+            &[a, b],
+        ) => cmp_proves_min_val(zir, aliases, op, a, b, want_true, idx_pv),
+        _ => None,
+    }
+}
+
+fn cmp_proves_min_val(
+    zir: &ZirModule,
+    aliases: &FastHashMap<ValueId, ValueId>,
+    op: PrimOp,
+    a: ValueId,
+    b: ValueId,
+    want_true: bool,
+    idx_pv: ValueId,
+) -> Option<i64> {
+    let (ra, rb) = (resolve_root(aliases, a), resolve_root(aliases, b));
+    let (ca, cb) = (const_i64(zir, ra), const_i64(zir, rb));
+    match (op, want_true) {
+        (PrimOp::Eq, false) | (PrimOp::Ne, true) => {
+            ((ra == idx_pv && cb == Some(0)) || (rb == idx_pv && ca == Some(0))).then_some(1)
         }
-        (Some(NodeKind::Prim(PrimOp::Le)), &[a, b]) if !want_true => {
-            resolve_root(aliases, a) == idx_pv && const_i64(zir, b).is_some_and(|c| c >= 0)
+        (PrimOp::Gt, true) | (PrimOp::Le, false) => {
+            if ra == idx_pv {
+                cb.filter(|&c| c >= 0).and_then(|c| c.checked_add(1))
+            } else {
+                None
+            }
         }
-        _ => false,
+        (PrimOp::Lt, true) | (PrimOp::Ge, false) => {
+            if rb == idx_pv {
+                ca.filter(|&c| c >= 0).and_then(|c| c.checked_add(1))
+            } else {
+                None
+            }
+        }
+        (PrimOp::Ge, true) | (PrimOp::Lt, false) => {
+            if ra == idx_pv {
+                cb.filter(|&c| c >= 1)
+            } else {
+                None
+            }
+        }
+        (PrimOp::Le, true) | (PrimOp::Gt, false) => {
+            if rb == idx_pv {
+                ca.filter(|&c| c >= 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -223,4 +326,42 @@ pub(super) fn find_invariant_i64_params(
         .enumerate()
         .filter_map(|(i, &p)| inv[i].then_some(p))
         .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BceMode {
+    Bound {
+        bound_pv: ValueId,
+        idx_slot: usize,
+        entry_in_bound: bool,
+    },
+    Decr {
+        idx_slot: usize,
+        entry_in_bound: bool,
+    },
+}
+
+impl BceMode {
+    pub(super) fn idx_slot(self) -> usize {
+        match self {
+            Self::Bound { idx_slot, .. } | Self::Decr { idx_slot, .. } => idx_slot,
+        }
+    }
+
+    pub(super) fn entry_in_bound(self) -> bool {
+        match self {
+            Self::Bound { entry_in_bound, .. } | Self::Decr { entry_in_bound, .. } => {
+                entry_in_bound
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct BceFacts {
+    pub(super) nonneg: FastHashSet<ValueId>,
+    pub(super) le_bound: FastHashSet<ValueId>,
+    pub(super) in_b: FastHashSet<ValueId>,
+    pub(super) slack: FastHashMap<ValueId, i64>,
+    pub(super) min_val: FastHashMap<ValueId, i64>,
 }

@@ -1,13 +1,10 @@
-//! Preheader affine bounds-check elision for hoisted mutable flat vectors (`Wave O25`).
+//! Preheader affine bounds-check elision & `invariant_ok` certification for hoisted
+//! mutable flat vectors in `Theta` loops (`Wave O25`, `#![forbid(unsafe_code)]`).
 //!
-//! For a `Theta` whose induction variable `iv` starts at `init`, steps by `+1`, and
-//! exits on an invariant `iv(') < bound` / `<= bound`, every body index `iv + c` of a
-//! preheader-hoisted fixed-length `FlatI64`/`FlatF64` vector stays inside
-//! `[init + c, max(init, bound + k) + c]`. One preheader check per vector proves all
-//! such indices in-bounds; on failure the hoisted `pre_ptr` becomes the `1` sentinel,
-//! so the in-loop `cp == pre_ptr` guard (already required for uniqueness) also
-//! certifies bounds and every per-iteration `idx < len` compare disappears. Failing
-//! loops fall back to the exact checked slow path (never an unchecked access).
+//! Supports both ascending (`iv' = iv + step`, `1 <= step <= 1024`) and decrementing
+//! (`iv' = iv - step`) induction variables with invariant bounds, emitting one
+//! overflow-safe preheader check per vector. Failing loops fall back to the exact
+//! checked slow path (never an unchecked access).
 
 #![forbid(unsafe_code)]
 
@@ -15,15 +12,18 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use cranelift_module::Module;
 use zed_hash::{FastHashMap, FastHashSet};
+use zed_rt::ObjTag;
 use zed_zir::{ConstVal, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 
 use super::HoistedMutFlat;
-use crate::abi_map::SsaVal;
+use crate::abi_map::{SsaVal, ValRepr};
 use crate::ssa_loop_prealloc::{detect_theta_induction, resolve_invariant_i64};
 use crate::ssa_lower::FuncLowerCtx;
 
 /// Largest `|c|` accepted in `iv + c` so preheader limit arithmetic never overflows.
 const MAX_AFFINE_OFFSET: i64 = 1 << 20;
+/// Largest constant stride `|step|` accepted for strided/decrementing `Theta` BCE.
+const MAX_THETA_STRIDE: i64 = 1024;
 
 /// Active per-loop table mapping ZIR `ValueId`s to their preheader-verified
 /// [`HoistedMutFlat`] header, plus the `(index, pre_ptr)` pairs whose bounds the
@@ -124,7 +124,6 @@ pub(super) fn const_int_of(zir: &ZirModule, vid: ValueId) -> Option<i64> {
     }
 }
 
-/// Maps a nested `ElseHandle`/`Gamma` region parameter to the outer value bound to it.
 fn outer_of_region_param(zir: &ZirModule, region: RegionId, index: usize) -> Option<ValueId> {
     zir.nodes.iter_enumerated().find_map(|(nid, node)| {
         let ins = zir.node_inputs(nid).unwrap_or(&[]);
@@ -182,9 +181,123 @@ pub(crate) fn affine_offset(zir: &ZirModule, vid: ValueId, iv: ValueId) -> Optio
     None
 }
 
-/// Collects `(vector, index)` input pairs of every `ArrayGet`/`ArraySet` under `rid`.
-fn collect_flat_accesses(zir: &ZirModule, rid: RegionId) -> Vec<(ValueId, ValueId)> {
-    let (mut out, mut stack) = (Vec::new(), vec![rid]);
+struct ThetaInd {
+    iv_idx: usize,
+    bound_vid: ValueId,
+    step: i64,
+    inclusive: bool,
+    checks_next: bool,
+    is_ne: bool,
+}
+
+fn unwrap_load_param(zir: &ZirModule, mut v: ValueId) -> ValueId {
+    for _ in 0..4 {
+        let Some(ValueOrigin::NodeOutput { node, .. }) = zir.values.get(v).map(|x| x.origin) else {
+            break;
+        };
+        let Some(nd) = zir.nodes.get(node) else { break };
+        if let NodeKind::LoadParam { index } = nd.kind
+            && let Some(p) = zir
+                .regions
+                .get(nd.region)
+                .and_then(|r| r.params.get(index as usize))
+        {
+            v = *p;
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+/// Detects general ascending (`step > 0`) or decrementing (`step < 0`) `Theta`
+/// induction variables when `detect_theta_induction` (`step == +1`) does not match.
+fn detect_general_theta_ind(
+    zir: &ZirModule,
+    body: RegionId,
+    body_params: &[ValueId],
+) -> Option<ThetaInd> {
+    if let Some((ind, _)) = detect_theta_induction(zir, body, body_params) {
+        return Some(ThetaInd {
+            iv_idx: ind.iv_idx,
+            bound_vid: ind.bound_vid,
+            step: 1,
+            inclusive: ind.inclusive,
+            checks_next: ind.checks_next,
+            is_ne: false,
+        });
+    }
+    let reg = zir.regions.get(body)?;
+    let &cond = reg.results.first()?;
+    let ValueOrigin::NodeOutput { node: cn, .. } = zir.values.get(cond)?.origin else {
+        return None;
+    };
+    let NodeKind::Prim(op @ (PrimOp::Lt | PrimOp::Le | PrimOp::Gt | PrimOp::Ge | PrimOp::Ne)) =
+        zir.nodes.get(cn)?.kind
+    else {
+        return None;
+    };
+    let &[lhs, rhs] = zir.node_inputs(cn).unwrap_or(&[]) else {
+        return None;
+    };
+    let (rl, rr) = (unwrap_load_param(zir, lhs), unwrap_load_param(zir, rhs));
+    for (iv_idx, &pv) in body_params.iter().enumerate() {
+        let Some(&next_v) = reg.results.get(1 + iv_idx) else {
+            continue;
+        };
+        let Some(step) = affine_offset(zir, next_v, pv) else {
+            continue;
+        };
+        if step == 0 || step.abs() > MAX_THETA_STRIDE {
+            continue;
+        }
+        let next_u = unwrap_load_param(zir, next_v);
+        let (checks_next, bound_vid, cmp_lt, inclusive, is_ne) = match (op, step > 0) {
+            (PrimOp::Lt | PrimOp::Le, true) if rl == pv || rl == next_u => {
+                (rl == next_u, rr, true, op == PrimOp::Le, false)
+            }
+            (PrimOp::Gt | PrimOp::Ge, true) if rr == pv || rr == next_u => {
+                (rr == next_u, rl, true, op == PrimOp::Ge, false)
+            }
+            (PrimOp::Gt | PrimOp::Ge, false) if rl == pv || rl == next_u => {
+                (rl == next_u, rr, false, op == PrimOp::Ge, false)
+            }
+            (PrimOp::Lt | PrimOp::Le, false) if rr == pv || rr == next_u => {
+                (rr == next_u, rl, false, op == PrimOp::Le, false)
+            }
+            (PrimOp::Ne, false) if rl == pv || rl == next_u => {
+                (rl == next_u, rr, false, false, true)
+            }
+            (PrimOp::Ne, false) if rr == pv || rr == next_u => {
+                (rr == next_u, rl, false, false, true)
+            }
+            _ => continue,
+        };
+        if cmp_lt == (step > 0) {
+            return Some(ThetaInd {
+                iv_idx,
+                bound_vid,
+                step,
+                inclusive,
+                checks_next,
+                is_ne,
+            });
+        }
+    }
+    None
+}
+
+struct FlatAccesses {
+    all: Vec<(ValueId, ValueId)>,
+    sets: Vec<(ValueId, ValueId, ValueId)>,
+}
+
+fn collect_flat_accesses(zir: &ZirModule, rid: RegionId) -> FlatAccesses {
+    let mut acc = FlatAccesses {
+        all: Vec::new(),
+        sets: Vec::new(),
+    };
+    let mut stack = vec![rid];
     while let Some(r) = stack.pop() {
         let Some(reg) = zir.regions.get(r) else {
             continue;
@@ -193,11 +306,14 @@ fn collect_flat_accesses(zir: &ZirModule, rid: RegionId) -> Vec<(ValueId, ValueI
             let Some(kind) = zir.nodes.get(nid).map(|n| n.kind) else {
                 continue;
             };
+            let ins = zir.node_inputs(nid).unwrap_or(&[]);
             match kind {
-                NodeKind::Prim(PrimOp::ArrayGet | PrimOp::ArraySet) => {
-                    if let Some(&[v, i]) = zir.node_inputs(nid).and_then(|s| s.first_chunk::<2>()) {
-                        out.push((v, i));
-                    }
+                NodeKind::Prim(PrimOp::ArrayGet) if ins.len() >= 2 => {
+                    acc.all.push((ins[0], ins[1]));
+                }
+                NodeKind::Prim(PrimOp::ArraySet) if ins.len() >= 3 => {
+                    acc.all.push((ins[0], ins[1]));
+                    acc.sets.push((ins[0], ins[1], ins[2]));
                 }
                 NodeKind::ElseHandle { body, .. } => stack.push(body),
                 NodeKind::Gamma { branches } => {
@@ -208,33 +324,51 @@ fn collect_flat_accesses(zir: &ZirModule, rid: RegionId) -> Vec<(ValueId, ValueI
             }
         }
     }
-    out
+    acc
 }
 
-/// Emits the preheader `init >= -c_min && max(init, bound + k) + c_max < len` check,
-/// returning the narrowed `pre_ptr` (`1` sentinel when any affine index may fail).
 fn emit_affine_range_ok<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     hdr: HoistedMutFlat,
-    (init, bound, k): (Value, Value, i64),
+    ind: &ThetaInd,
+    (init, bound): (Value, Value),
     (c_min, c_max): (i64, i64),
 ) -> Value {
     let b = &mut fl.builder;
-    let lo_ok = b
+    let lo_init = b
         .ins()
         .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, init, -c_min);
-    let lim = b.ins().iadd_imm_s(hdr.len, -c_max);
-    let init_ok = b.ins().icmp(IntCC::SignedLessThan, init, lim);
-    let lim_b = b.ins().iadd_imm_s(hdr.len, -c_max - k);
-    let bound_ok = b.ins().icmp(IntCC::SignedLessThan, bound, lim_b);
-    let both = b.ins().band(lo_ok, init_ok);
-    let ok = b.ins().band(both, bound_ok);
+    let lim_hi = b.ins().iadd_imm_s(hdr.len, -c_max);
+    let hi_init = b.ins().icmp(IntCC::SignedLessThan, init, lim_hi);
+    let mut ok = b.ins().band(lo_init, hi_init);
+    if ind.step > 0 {
+        let k = i64::from(ind.inclusive) + if ind.checks_next { 0 } else { ind.step } - 1;
+        let lim_b = b.ins().iadd_imm_s(hdr.len, -c_max - k);
+        let b_ok = b.ins().icmp(IntCC::SignedLessThan, bound, lim_b);
+        ok = b.ins().band(ok, b_ok);
+    } else {
+        let abs_s = -ind.step;
+        let lo_margin = if ind.checks_next {
+            i64::from(!ind.inclusive)
+        } else {
+            i64::from(!ind.inclusive) - abs_s
+        };
+        let min_b = -c_min - lo_margin;
+        let b_ok = b
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, bound, min_b);
+        ok = b.ins().band(ok, b_ok);
+        if ind.is_ne {
+            let ord = b.ins().icmp(IntCC::SignedGreaterThanOrEqual, init, bound);
+            ok = b.ins().band(ok, ord);
+        }
+    }
     let bad = b.ins().iconst(types::I64, 1);
     b.ins().select(ok, hdr.pre_ptr, bad)
 }
 
 /// Narrows this `Theta`'s hoisted mutable flat headers so in-loop `iv + c` accesses
-/// skip their per-iteration bounds checks (see module docs).
+/// skip their per-iteration bounds checks and certifies `invariant_ok` when safe.
 pub(super) fn narrow_theta_mut_flat_bce<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     body: RegionId,
@@ -243,7 +377,7 @@ pub(super) fn narrow_theta_mut_flat_bce<M: Module>(
     state: &mut ThetaMutLicmState,
 ) {
     let zir = fl.mctx.zir;
-    let Some((ind, _)) = detect_theta_induction(zir, body, body_params) else {
+    let Some(ind) = detect_general_theta_ind(zir, body, body_params) else {
         return;
     };
     let (Some(&iv), Some(&SsaVal::I64(init))) =
@@ -254,9 +388,9 @@ pub(super) fn narrow_theta_mut_flat_bce<M: Module>(
     let Some(bound) = resolve_invariant_i64(fl, body, body_params, init_vals, ind.bound_vid) else {
         return;
     };
-    let k = i64::from(ind.inclusive) + i64::from(!ind.checks_next) - 1;
+    let acc = collect_flat_accesses(zir, body);
     let mut groups: Vec<(HoistedMutFlat, i64, i64, Vec<ValueId>)> = Vec::new();
-    for (v, idx) in collect_flat_accesses(zir, body) {
+    for &(v, idx) in &acc.all {
         let Some(hdr) = fl.mctx.ext.hoisted_mut_flat_vecs.get(v) else {
             continue;
         };
@@ -275,8 +409,34 @@ pub(super) fn narrow_theta_mut_flat_bce<M: Module>(
         }
     }
     for (hdr, c_min, c_max, idxs) in groups {
-        let pre_ptr = emit_affine_range_ok(fl, hdr, (init, bound, k), (c_min, c_max));
-        let narrowed = HoistedMutFlat { pre_ptr, ..hdr };
+        let pre_ptr = emit_affine_range_ok(fl, hdr, &ind, (init, bound), (c_min, c_max));
+        let want_repr = hdr.known_tag.map(|kt| match kt {
+            ObjTag::FlatF64 => ValRepr::UnboxedF64,
+            _ => ValRepr::UnboxedI64,
+        });
+        let all_sets_safe = want_repr.is_some_and(|wr| {
+            acc.sets
+                .iter()
+                .filter(|&&(a, _, _)| {
+                    fl.mctx
+                        .ext
+                        .hoisted_mut_flat_vecs
+                        .get(a)
+                        .is_some_and(|h| h.pre_ptr == hdr.pre_ptr)
+                })
+                .all(|&(_, i, val)| {
+                    idxs.contains(&i)
+                        && fl.mctx.opt.val_reprs.get(i).copied() == Some(ValRepr::UnboxedI64)
+                        && fl.mctx.opt.val_reprs.get(val).copied() == Some(wr)
+                })
+        });
+        let invariant_ok =
+            all_sets_safe.then(|| fl.builder.ins().icmp_imm_s(IntCC::NotEqual, pre_ptr, 1));
+        let narrowed = HoistedMutFlat {
+            pre_ptr,
+            invariant_ok,
+            ..hdr
+        };
         let tbl = &mut fl.mctx.ext.hoisted_mut_flat_vecs;
         for &(vid, _) in &state.undo {
             if tbl.get(vid).is_some_and(|h| h.pre_ptr == hdr.pre_ptr) {
@@ -291,6 +451,9 @@ pub(super) fn narrow_theta_mut_flat_bce<M: Module>(
     }
 }
 
+#[cfg(test)]
+#[path = "ssa_flat_mut_p2b_tests.rs"]
+mod p2b_tests;
 #[cfg(test)]
 #[path = "ssa_flat_mut_bce_tests.rs"]
 mod tests;

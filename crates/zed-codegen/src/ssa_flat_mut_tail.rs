@@ -1,13 +1,8 @@
 //! Preheader-hoisted fixed-length mutable `FlatI64`/`FlatF64` header & RC=1
 //! guard optimization for self-tail-recursive loops (`Wave O23`, `#![forbid(unsafe_code)]`).
 //!
-//! Mirrors [`super::hoist_theta_mut_flat_headers`] for functions lowered via
-//! `enter_tail_loop_header` (self-tail recursion converted into a header loop):
-//! verifies `HEAP_PTR && ptr != 0 && rc == 1 && obj_tag == want` once before
-//! jumping to `header_blk`, so every in-loop `ArrayGet`/`ArraySet` on a
-//! loop-carried mutable flat vector (`heap` in binary heap sift-up/sift-down,
-//! `dist` in CSR relaxation) checks `cp == pre_ptr` in one compare instead of
-//! reloading `rc`, `obj_tag`, and `len` on every iteration.
+//! Mirrors [`super::hoist_theta_mut_flat_headers`] for self-tail loops: verifies
+//! `HEAP_PTR && rc == 1 && obj_tag == want` once in the preheader.
 
 #![forbid(unsafe_code)]
 
@@ -322,8 +317,12 @@ fn scan_tail_ctrl_or_other(
                 scan.disqualified.insert(resolve_root(&scan.aliases, sel));
             }
             let brs = zir.gamma_branches(branches).unwrap_or(&[]);
+            let any_tail = brs
+                .iter()
+                .any(|&b| region_has_self_tail(zir, b, self_tails));
             for &br in brs {
-                let br_exit = is_exit_only || !region_has_self_tail(zir, br, self_tails);
+                let br_exit =
+                    is_exit_only || (any_tail && !region_has_self_tail(zir, br, self_tails));
                 alias_tail_params(zir, br, 0, fwd, param_set, scan);
                 scan_tail_region(
                     zir, rc, br, param_vids, param_set, self_tails, br_exit, scan,
@@ -400,6 +399,9 @@ pub(crate) fn hoist_tail<M: Module>(
     tail_plan: &FuncTailPlan,
 ) {
     mctx.ext.hoisted_mut_flat_vecs.clear();
+    if mctx.ct_rc_scopes.is_cryptosafe_switch(body) {
+        return;
+    }
     let pvs = mctx.zir.regions.get(body).map_or(&[][..], |r| &r.params);
     hoist_self_tail_mut_flat_headers(
         builder,
