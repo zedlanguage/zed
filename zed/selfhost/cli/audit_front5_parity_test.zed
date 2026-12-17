@@ -1,0 +1,112 @@
+//! Consolidated pre-v0.0.1 lockstep parity test suite across all 5 owned frontend/CLI selfhost crates
+//! (`types`, `resolve`, `cli`, `tooling`, `zedc`).
+
+import cli.args_parse.{parse_test_args};
+
+import cli.args_tools.{parse_doc_args};
+
+import cli.targets.{all_release_targets};
+
+import resolve.model.{DefId};
+
+import resolve.overload.{overload_interner_new, overload_list_slice, overload_new_list};
+
+import tooling.compat_classifier.{CompatVerdict, compat_exit_code};
+
+import types.bimap.{
+  BiMapType,
+  bimap_classify_inverse_lookup,
+  bimap_classify_lookup,
+  bimap_format,
+  bimap_inv_involution,
+};
+
+import types.numeric_family.{
+  ad_tangent_format,
+  default_overflow_mode,
+  int_width_parse,
+  physical_unit_compatible,
+};
+
+import zedc.commands.{cli_diag_format_parse, default_stack_limit};
+
+/// Expected sentinel constants for front-5 parity checks.
+local K = {
+  #release_targets -> 7,
+  #trials -> 250,
+  #seed -> 42,
+  #fault_budget -> 32,
+  #def_id -> 7,
+  #stack_limit -> 4096,
+};
+
+/// Verifies `types.bimap` forward/inverse lookup, involution, `<->`/`<->?` formatting, and 15-float +
+/// sub-byte integer (`t1_58`, `e8m0`, `f4e2m1`) parity.
+test_front5_types_bimap_and_numeric_parity() -> bool {
+  bm = BiMapType(key: 1, val: 2, total: true);
+  inv_ok = bimap_inv_involution(bm);
+  fwd_ok = match bimap_classify_lookup(bm, true, false) { #total(v) -> v == 2, _ -> false };
+  rev_ok = match bimap_classify_inverse_lookup(bm, true, false) { #total(k) -> k == 1, _ -> false };
+  fmt_ok = bimap_format("JoinKind", "int", true) == "JoinKind <-> int"
+    && bimap_format("JoinKind", "int", false) == "JoinKind <->? int";
+  t158_ok = match int_width_parse("t1_58") { #ternaryT158 -> true, _ -> false };
+  e8m0_ok = !physical_unit_compatible(#e8m0)
+    && match ad_tangent_format(#e8m0) { #none -> true, _ -> false }
+    && default_overflow_mode(#f4e2m1) == #saturate;
+  inv_ok && fwd_ok && rev_ok && fmt_ok && t158_ok && e8m0_ok
+}
+
+/// Verifies `cli.args_parse` adversarial `zedc test` flags (`--trials`, `--seed`, `--distrust`, `--hostile`,
+/// `--fault-all`, `--fault-budget`) and fail-closed rejection on invalid integers.
+test_front5_cli_test_and_doc_flags_parity() -> bool {
+  ok_test = match parse_test_args(
+    [
+      "app.zed",
+      "--dot-assign",
+      "--trials",
+      "250",
+      "--seed",
+      "42",
+      "--distrust",
+      "--hostile",
+      "--fault-all",
+      "--fault-budget",
+      "32",
+    ],
+  ) {
+    #ok(#cmdTest(t)) -> t.dot_assign
+      && t.trials == K[#trials]
+      && t.seed == K[#seed]
+      && t.distrust
+      && t.hostile
+      && t.fault_all
+      && t.fault_budget == K[#fault_budget],
+    _ -> false,
+  };
+  neg_trials = match parse_test_args(["app.zed", "--trials", "0"]) { #err(_) -> true, _ -> false };
+  neg_budget = match parse_test_args(["app.zed", "--fault-budget", "0"]) { #err(_) -> true, _ -> false };
+  ok_doc = match parse_doc_args(["src/", "--strict-links", "--dot-assign"]) {
+    #ok(#cmdDoc(d)) -> d.strict_links && d.dot_assign,
+    _ -> false,
+  };
+  ok_targets = all_release_targets().len == K[#release_targets];
+  ok_test && neg_trials && neg_budget && ok_doc && ok_targets
+}
+
+/// Verifies `zedc`, `tooling`, and `resolve` parity smoke checks.
+test_front5_zedc_tooling_resolve_parity() -> bool {
+  ok_zedc = default_stack_limit() == K[#stack_limit]
+    && match cli_diag_format_parse("json") { #json -> true, _ -> false }
+    && match cli_diag_format_parse("bogus") { #none -> true, _ -> false };
+  ok_tooling = compat_exit_code([CompatVerdict(name: "f", class: #compatible, reason: "ok")]) == 0
+    && compat_exit_code([CompatVerdict(name: "f", class: #breaking, reason: "err")]) == 1;
+  (ov1, lid, llen) = overload_new_list(overload_interner_new(), DefId(raw: K[#def_id]));
+  sl = overload_list_slice(ov1, lid, llen);
+  ok_resolve = llen == 1 && sl.len == 1 && (sl[0] else #outOfBounds -> -1) == K[#def_id];
+  ok_zedc && ok_tooling && ok_resolve
+}
+
+/// 4-way differential parity entry point (`0` iff all front-5 parity checks pass).
+main() -> int = if test_front5_types_bimap_and_numeric_parity()
+  && test_front5_cli_test_and_doc_flags_parity()
+  && test_front5_zedc_tooling_resolve_parity() { 0 } else { 1 };

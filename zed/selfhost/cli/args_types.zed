@@ -48,6 +48,12 @@ struct TestCliArgs {
   mutate: bool,
   max_mutants: int,
   black_box: bool,
+  trials: int,
+  seed: int,
+  distrust: bool,
+  hostile: bool,
+  fault_all: bool,
+  fault_budget: int,
   stack_limit: int,
 }
 

@@ -123,6 +123,28 @@ parse_fmt_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
   }
 }
 
+/// Parses one integer-valued `zedc test` flag (`--max-mutants`, `--trials`, `--seed`, `--fault-budget`,
+/// `--stack-limit`).
+local apply_test_int_flag(t: TestCliArgs, tok: Utf8String, v: Utf8String, next_i: int) -> #ok(
+  (TestCliArgs, int),
+)
+  | #err(Utf8String) {
+  n = parse_uint_decimal(v);
+  if tok == "--max-mutants" {
+    if n < 0 { #err("invalid integer for `" ++ tok ++ "`") } else {
+      #ok((t with { max_mutants = n }, next_i))
+    }
+  } else if tok == "--seed" {
+    if n < 0 { #err("invalid integer for `--seed`") } else { #ok((t with { seed = n }, next_i)) }
+  } else if tok == "--trials" {
+    if n <= 0 { #err("`--trials` must be positive") } else { #ok((t with { trials = n }, next_i)) }
+  } else if tok == "--fault-budget" {
+    if n <= 0 { #err("`--fault-budget` must be positive") } else {
+      #ok((t with { fault_budget = n }, next_i))
+    }
+  } else if n <= 0 { #err("invalid `--stack-limit`") } else { #ok((t with { stack_limit = n }, next_i)) }
+}
+
 /// Applies one token to [t] during `zedc test` parsing.
 local step_test(t: TestCliArgs, args: [Utf8String], i: int) -> #ok((TestCliArgs, int)) | #err(Utf8String) {
   tok = args[i] else #outOfBounds -> "";
@@ -132,19 +154,20 @@ local step_test(t: TestCliArgs, args: [Utf8String], i: int) -> #ok((TestCliArgs,
     #ok((t with { replay_only = true }, i + 1))
   } else if tok == "--mutate" { #ok((t with { mutate = true }, i + 1)) } else if tok == "--black-box" {
     #ok((t with { black_box = true }, i + 1))
-  } else if tok == "--only" || tok == "--skip" || tok == "--max-mutants" || tok == "--stack-limit" {
+  } else if tok == "--distrust" { #ok((t with { distrust = true }, i + 1)) } else if tok == "--hostile" {
+    #ok((t with { hostile = true }, i + 1))
+  } else if tok == "--fault-all" { #ok((t with { fault_all = true }, i + 1)) } else if tok == "--only"
+    || tok == "--skip"
+    || tok == "--max-mutants"
+    || tok == "--trials"
+    || tok == "--seed"
+    || tok == "--fault-budget"
+    || tok == "--stack-limit" {
     match need_flag_val(args, i + 1, tok) {
       #err(e) -> #err(e),
       #ok(v) -> if tok == "--only" { #ok((t with { only = v }, i + 2)) } else if tok == "--skip" {
         #ok((t with { skip = v }, i + 2))
-      } else {
-        n = parse_uint_decimal(v);
-        if tok == "--max-mutants" {
-          if n < 0 { #err("invalid integer for `" ++ tok ++ "`") } else {
-            #ok((t with { max_mutants = n }, i + 2))
-          }
-        } else if n <= 0 { #err("invalid `--stack-limit`") } else { #ok((t with { stack_limit = n }, i + 2)) }
-      },
+      } else { apply_test_int_flag(t, tok, v, i + 2) },
     }
   } else if is_flag_token(tok) { #err("unknown flag `" ++ tok ++ "` for `zedc test`") } else if t.file == "" {
     #ok((t with { file = tok }, i + 1))
@@ -164,6 +187,12 @@ parse_test_args(args: [Utf8String]) -> #ok(CliCommand) | #err(Utf8String) {
     mutate: false,
     max_mutants: -1,
     black_box: false,
+    trials: 0,
+    seed: 0,
+    distrust: false,
+    hostile: false,
+    fault_all: false,
+    fault_budget: 64,
     stack_limit: DEFAULT_STACK_LIMIT,
   );
   st = loop {

@@ -140,3 +140,40 @@ bimap_arrow_op(total: bool) -> Utf8String = if total { "<->" } else { "<->?" } t
   true -> "<->",
   false -> "<->?",
 }
+
+/// Classifies an inverse lookup `m.inv[v]` on a [BiMapType] by delegating to `bimap_inv`.
+///
+/// ## Params
+/// - [m]: Target bijective map type.
+/// - [val_in_codomain]: `true` when `val_ty <: m.val`.
+/// - [val_disjoint]: `true` when `val_ty & m.val == never`.
+///
+/// ## Returns
+/// Exact [BiMapLookupClass] for the inverse lookup.
+bimap_classify_inverse_lookup(
+  m: BiMapType,
+  val_in_codomain: bool,
+  val_disjoint: bool,
+) -> BiMapLookupClass = bimap_classify_lookup(bimap_inv(m), val_in_codomain, val_disjoint) test {
+  ({ key: 1, val: 2, total: true }, true, false) -> #total(1),
+  ({ key: 1, val: 2, total: true }, false, true) -> #alwaysMiss,
+  ({ key: 1, val: 2, total: false }, true, false) -> #fallible(1),
+}
+
+/// Formats a complete bijective map type string (`"K <-> V"` or `"K <->? V"`).
+///
+/// ## Params
+/// - [key_str]: Formatted key type text.
+/// - [val_str]: Formatted value type text.
+/// - [total]: Totality flag of the bijective map type.
+///
+/// ## Returns
+/// Canonical formatted bijective map type string.
+bimap_format(key_str: Utf8String, val_str: Utf8String, total: bool) -> Utf8String = key_str
+  ++ " "
+  ++ bimap_arrow_op(total)
+  ++ " "
+  ++ val_str test {
+  ("int", "Utf8String", true) -> "int <-> Utf8String",
+  ("int", "Utf8String", false) -> "int <->? Utf8String",
+}

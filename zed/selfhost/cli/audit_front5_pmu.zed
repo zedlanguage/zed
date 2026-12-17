@@ -1,0 +1,30 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmarks for the 5 owned selfhost frontend/CLI crates
+//! (`cli.args_parse`, `types.bimap`, `types.numeric_family`).
+
+import cli.args_parse.{parse_test_args};
+
+import types.bimap.{bimap_is_empty};
+
+import types.numeric_family.{physical_unit_compatible};
+
+/// Benchmark sizing constants.
+local K = { #min_n -> 16, #mod_a -> 2, #mod_b -> 3, #mod_c -> 5 };
+
+/// Linear `O(n)` `cli.args_parse.parse_test_args` scaling benchmark (`1x -> 8x <= 9.0x`, `MustAllocate`).
+bench_alloc_front5_cli_parse_linear(n: int) -> int {
+  cnt = if n < K[#min_n] then K[#min_n] else n;
+  argv = loop i {
+    initial .xs: [Utf8String] = ["app.zed"];
+    while i < cnt;
+    flag = if i mod K[#mod_a] == 0 then "--distrust" else "--hostile";
+    xs' = xs.push(flag);
+  }.xs;
+  match parse_test_args(argv) { #ok(#cmdTest(t)) -> if t.distrust && t.hostile then cnt else 0, _ -> -1 }
+}
+
+/// Zero-allocation `O(1)` `types.bimap` + `types.numeric_family` probe (`1x -> 8x <= 1.5x`, `ExpectZero`).
+bench_o1_front5_bimap_and_numeric_probe(n: int) -> int {
+  emp = bimap_is_empty(n mod K[#mod_a] == 0, n mod K[#mod_b] == 0, n mod K[#mod_c] == 0);
+  compat = physical_unit_compatible(if n mod K[#mod_a] == 0 then #f64 else #e8m0);
+  (if emp then 1 else 0) + (if compat then 2 else 0)
+}
