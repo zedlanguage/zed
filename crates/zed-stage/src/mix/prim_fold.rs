@@ -198,9 +198,9 @@ impl MixEngine<'_> {
         if matches!(
             op,
             PrimOp::Reindex | PrimOp::Group | PrimOp::Discard | PrimOp::Classes
-        ) && let Some(info) = self.src.remaps.iter().find(|r| r.node == nid)
+        ) && let Some(&idx) = self.remaps_by_node.get(&nid)
         {
-            let mut cloned = info.clone();
+            let mut cloned = self.src.remaps[idx].clone();
             cloned.node = new_nid;
             let r = self.builder.attach_remap(cloned);
             self.latch_zir(r, ());

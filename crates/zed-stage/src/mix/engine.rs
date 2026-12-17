@@ -164,6 +164,7 @@ pub(crate) struct MixEngine<'a> {
     pub(crate) budget: MixBudget,
     pub(crate) base_fids: Vec<FuncId>,
     pub(crate) hint_guard_set: FastHashSet<NodeId>,
+    pub(crate) remaps_by_node: FastHashMap<NodeId, usize>,
     pub(crate) val_map: Vec<Option<ValueId>>,
     pub(crate) val_consts: Vec<Option<ConstVal>>,
     pub(crate) const_map_pool: Vec<StaticConstMap>,
@@ -257,6 +258,13 @@ impl<'a> MixEngine<'a> {
             side_table.insert(vid, StageTag::Dynamic);
         }
         let hint_guard_set: FastHashSet<NodeId> = bta.static_hint_guards.iter().copied().collect();
+        let remaps_by_node: FastHashMap<NodeId, usize> = src
+            .remaps
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, r)| (r.node, i))
+            .collect();
         Self {
             src,
             bta,
@@ -272,6 +280,7 @@ impl<'a> MixEngine<'a> {
             budget: MixBudget::new(config.limits, config.budget_policy),
             base_fids: Vec::with_capacity(f_count),
             hint_guard_set,
+            remaps_by_node,
             val_map: vec![None; v_count],
             val_consts: vec![None; v_count],
             const_map_pool: Vec::new(),
