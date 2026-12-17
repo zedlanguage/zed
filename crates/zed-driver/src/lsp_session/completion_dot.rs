@@ -231,8 +231,9 @@ pub(super) fn append_imported_upstream_completions(
     }
     let (unit_aliases, selective) = collect_import_selectors(unit);
     if ns == Namespace::Value {
+        let upstream_stems: FastHashSet<&str> = upstream.iter().map(|u| uri_stem(u.uri)).collect();
         for (qual, stem) in &unit_aliases {
-            if qual.starts_with(prefix) && upstream.iter().any(|u| uri_matches_stem(u.uri, stem)) {
+            if qual.starts_with(prefix) && upstream_stems.contains(stem.as_str()) {
                 items.push(LspCompletionItem {
                     label: qual.clone(),
                     kind: CompletionItemKind::Unit,
@@ -245,45 +246,43 @@ pub(super) fn append_imported_upstream_completions(
         }
     }
     for up in upstream {
-        for (stem, allowed) in &selective {
-            if !uri_matches_stem(up.uri, stem) {
+        let Some(allowed) = selective.get(uri_stem(up.uri)) else {
+            continue;
+        };
+        for d in up.decls {
+            if d.local || !allowed.contains(&d.name) || !d.name.starts_with(prefix) {
                 continue;
             }
-            for d in up.decls {
-                if d.local || !allowed.contains(&d.name) || !d.name.starts_with(prefix) {
-                    continue;
-                }
-                let kind = decl_kind_tag_to_completion(d.kind);
-                let is_type = matches!(
-                    kind,
-                    CompletionItemKind::Struct | CompletionItemKind::TypeAlias
-                );
-                if (ns == Namespace::Type) != is_type {
-                    continue;
-                }
-                let detail = up
-                    .compiled
-                    .staged
-                    .resolved
-                    .decl_def(d.decl_id)
-                    .and_then(|id| up.compiled.staged.typed.def_type(id))
-                    .map(|t| {
-                        up.compiled
-                            .staged
-                            .typed
-                            .arena
-                            .format_type(t, &up.compiled.interner)
-                    });
-                let compat = exp_ty_str.is_some_and(|exp| detail.as_deref() == Some(exp));
-                items.push(LspCompletionItem {
-                    label: d.name.clone(),
-                    kind,
-                    detail,
-                    subtype_compatible: compat,
-                    sort_priority: if compat { 16 } else { 116 },
-                    insert_text: d.name.clone(),
-                });
+            let kind = decl_kind_tag_to_completion(d.kind);
+            let is_type = matches!(
+                kind,
+                CompletionItemKind::Struct | CompletionItemKind::TypeAlias
+            );
+            if (ns == Namespace::Type) != is_type {
+                continue;
             }
+            let detail = up
+                .compiled
+                .staged
+                .resolved
+                .decl_def(d.decl_id)
+                .and_then(|id| up.compiled.staged.typed.def_type(id))
+                .map(|t| {
+                    up.compiled
+                        .staged
+                        .typed
+                        .arena
+                        .format_type(t, &up.compiled.interner)
+                });
+            let compat = exp_ty_str.is_some_and(|exp| detail.as_deref() == Some(exp));
+            items.push(LspCompletionItem {
+                label: d.name.clone(),
+                kind,
+                detail,
+                subtype_compatible: compat,
+                sort_priority: if compat { 16 } else { 116 },
+                insert_text: d.name.clone(),
+            });
         }
     }
 }
@@ -421,8 +420,11 @@ fn peel_receiver_pure(arena: &TypeArena, mut ty: TypeId) -> TypeId {
     ty
 }
 
-fn uri_matches_stem(uri: &str, stem: &str) -> bool {
+fn uri_stem(uri: &str) -> &str {
     let tail = uri.rsplit('/').next().unwrap_or(uri);
-    let base = tail.strip_suffix(".zed").unwrap_or(tail);
-    base == stem
+    tail.strip_suffix(".zed").unwrap_or(tail)
+}
+
+fn uri_matches_stem(uri: &str, stem: &str) -> bool {
+    uri_stem(uri) == stem
 }
