@@ -19,7 +19,7 @@ import codegen.s3_core.clif_ir.{
   unbox_from_word_ir,
 };
 
-import rt.heap_tags.{obj_tag_bytes_slice};
+import rt.heap_tags.{obj_tag_bytes_buf, obj_tag_bytes_slice};
 
 import rt.word_atoms.{tag_heap_ptr, tag_int, tag_small_bytes};
 
@@ -34,6 +34,9 @@ BYTES_SLICE_OFFSET_OFF = 40;
 
 /// Byte offset of `BytesSliceBody.len` inside a `BytesSlice` object (`48`).
 BYTES_SLICE_LEN_OFF = 48;
+
+/// Byte offset of `u32` byte length inside `RcHeader` for `BytesBuf` (`12`).
+BYTES_BUF_LEN_OFF = 12;
 
 /// Byte offset of raw byte `0` inside a `BytesBuf` object (`24`).
 BYTES_BUF_DATA_OFF = 24;
@@ -68,6 +71,9 @@ bytes_slice_offset_off() -> int = BYTES_SLICE_OFFSET_OFF;
 
 /// Byte offset of `BytesSliceBody.len` inside a `BytesSlice` object (`48`).
 bytes_slice_len_off() -> int = BYTES_SLICE_LEN_OFF;
+
+/// Byte offset of `u32` byte length inside `RcHeader` for `BytesBuf` (`12`).
+bytes_buf_len_off() -> int = BYTES_BUF_LEN_OFF;
 
 /// Byte offset of raw byte `0` inside a `BytesBuf` object (`24`).
 bytes_buf_data_off() -> int = BYTES_BUF_DATA_OFF;
@@ -163,7 +169,24 @@ emit_bytes_get_fast(
     f14 = ir_emit0(f13, "brif", #i8, [is_heap], check_blk, "slow");
     f15 = ir_seal_block(ir_switch_to_block(f14, check_blk), check_blk);
     (f16, obj_tag) = ir_emit1(f15, "uload8", #i64, [bp], BYTES_TAG_OFF, "");
-    (f17, is_slice) = ir_emit1(f16, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_slice(), "eq");
+    (f16a, is_buf) = ir_emit1(f16, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_buf(), "eq");
+    (f16b, buf_blk) = ir_create_block(f16a);
+    (f16c, slc_blk) = ir_create_block(f16b);
+    f16d = ir_emit0(f16c, "brif", #i8, [is_buf], buf_blk, "slice");
+    f16e = ir_seal_block(ir_switch_to_block(f16d, buf_blk), buf_blk);
+    (f16f, buf_ok) = if elide_bounds { (f16e, is_buf) } else {
+      (fa, blen) = ir_emit1(f16e, "uload32", #i64, [bp], BYTES_BUF_LEN_OFF, "");
+      ir_emit1(fa, "icmp", #i8, [idx_reg, blen], 0, "ult")
+    };
+    (f16g, buf_load_blk) = ir_create_block(f16f);
+    f16h = ir_emit0(f16g, "brif", #i8, [buf_ok], buf_load_blk, "slow");
+    f16i = ir_seal_block(ir_switch_to_block(f16h, buf_load_blk), buf_load_blk);
+    (f16j, buf_elem_ptr) = ir_emit1(f16i, "iadd", #i64, [bp, idx_reg], 0, "");
+    (f16k, buf_byte) = ir_emit1(f16j, "uload8", #i64, [buf_elem_ptr], BYTES_BUF_DATA_OFF, "");
+    (f16l, buf_args) = wrap_byte_args(f16k, buf_byte, out_repr);
+    f16m = ir_emit0(f16l, "jump", #i64, buf_args, merge_blk, "");
+    f16n = ir_seal_block(ir_switch_to_block(f16m, slc_blk), slc_blk);
+    (f17, is_slice) = ir_emit1(f16n, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_slice(), "eq");
     (f18, ok) = if elide_bounds { (f17, is_slice) } else {
       (fa, len_r) = ir_emit1(f17, "load", #i64, [bp], BYTES_SLICE_LEN_OFF, "");
       (fb, in_b) = ir_emit1(fa, "icmp", #i8, [idx_reg, len_r], 0, "ult");
@@ -221,7 +244,16 @@ emit_bytes_len_fast(f: IrFunc, ctx_reg: int, atoms_reg: int, bytes_sv: SsaVal, o
   (f14, is_heap) = ir_emit1(f13, "icmp_imm", #i8, [bt], tag_heap_ptr(), "eq");
   f15 = ir_emit0(f14, "brif", #i8, [is_heap], slice_blk, "slow");
   f16 = ir_seal_block(ir_switch_to_block(f15, slice_blk), slice_blk);
-  (f17, slice_len) = ir_emit1(f16, "load", #i64, [bp], BYTES_SLICE_LEN_OFF, "");
+  (f16a, obj_tag) = ir_emit1(f16, "uload8", #i64, [bp], BYTES_TAG_OFF, "");
+  (f16b, is_buf) = ir_emit1(f16a, "icmp_imm", #i8, [obj_tag], obj_tag_bytes_buf(), "eq");
+  (f16c, buf_len_blk) = ir_create_block(f16b);
+  (f16d, slc_len_blk) = ir_create_block(f16c);
+  f16e = ir_emit0(f16d, "brif", #i8, [is_buf], buf_len_blk, "slice");
+  f16f = ir_seal_block(ir_switch_to_block(f16e, buf_len_blk), buf_len_blk);
+  (f16g, buf_len) = ir_emit1(f16f, "uload32", #i64, [bp], BYTES_BUF_LEN_OFF, "");
+  f16h = ir_emit0(f16g, "jump", #i64, [buf_len], merge_blk, "");
+  f16i = ir_seal_block(ir_switch_to_block(f16h, slc_len_blk), slc_len_blk);
+  (f17, slice_len) = ir_emit1(f16i, "load", #i64, [bp], BYTES_SLICE_LEN_OFF, "");
   f18 = ir_emit0(f17, "jump", #i64, [slice_len], merge_blk, "");
   f19 = ir_seal_block(ir_switch_to_block(f18, slow_blk), slow_blk);
   (f20, rs) = ir_emit_inst(f19, "call", #i64, [ctx_reg, atoms_reg, bt, bp], 0, "zed_jit_bytes_len", 2);
@@ -246,3 +278,6 @@ is_hoistable_small_bytes_tag(tag_lo: int) -> bool = bitAnd(tag_lo, BYTE_MASK) ==
 
 /// Returns `true` when [obj_tag] identifies a `BytesSlice` heap object eligible for preheader view hoisting.
 is_hoistable_bytes_slice_tag(obj_tag: int) -> bool = obj_tag == obj_tag_bytes_slice();
+
+/// Returns `true` when [obj_tag] identifies a `BytesBuf` heap object eligible for preheader view hoisting.
+is_hoistable_bytes_buf_tag(obj_tag: int) -> bool = obj_tag == obj_tag_bytes_buf();

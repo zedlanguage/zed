@@ -5,8 +5,47 @@
 /// Kind of fused flat-array `ElseHandle` operation eligible for inline lowering.
 type FusedFlatElseKind = #get | #set;
 
+/// Pure scalar prefix operation class checked for `FusedElse` vs branchless `select`.
+type FusedPrefixOp = #totalUnboxed | #guardedAddSub | #guardedShift | #unsupported;
+
 /// Summary of an `ElseHandle` region tested for fused flat-array lowering.
 struct FusedFlatElsePlan { kind: FusedFlatElseKind, is_guaranteed_heap_array: bool, prefix_nodes: int }
+
+/// Maximum valid bit-shift width (`0..64`) for inline `i64` `Shr`/`Shl` prefix fast paths.
+FUSED_SHIFT_BITS_LIMIT = 64;
+
+/// Returns `true` when [op] is eligible inside a `FusedElse` prefix (allowing guarded `Shr`/`Shl` and
+/// overflow-checked `Add`/`Sub` that jump to the cold fallback on overflow or out-of-range shift).
+///
+/// ## Params
+/// - [op]: Candidate [FusedPrefixOp] class.
+///
+/// ## Returns
+/// `true` when [op] can run inline inside a `FusedElse` prefix.
+can_fuse_prefix_op(op: FusedPrefixOp) -> bool = match op {
+  #totalUnboxed -> true,
+  #guardedAddSub -> true,
+  #guardedShift -> true,
+  #unsupported -> false,
+};
+
+/// Returns `true` when [op] is strictly total and eligible inside a branchless `select` arm.
+///
+/// ## Params
+/// - [op]: Candidate [FusedPrefixOp] class.
+///
+/// ## Returns
+/// `true` only for `#totalUnboxed` operations (never guarded shifts or overflow-checked arithmetic).
+can_select_prefix_op(op: FusedPrefixOp) -> bool = match op { #totalUnboxed -> true, _ -> false };
+
+/// Returns `true` when [shift_bits] is a statically in-range constant shift count (`0..64`).
+///
+/// ## Params
+/// - [shift_bits]: Constant integer shift width.
+///
+/// ## Returns
+/// `true` when `0 <= shift_bits < 64`.
+is_const_shift_in_range(shift_bits: int) -> bool = shift_bits >= 0 && shift_bits < FUSED_SHIFT_BITS_LIMIT;
 
 /// Returns `true` when an `ElseHandle` flat-array operation can be fused without allocating an intermediate
 /// `#outOfBounds` error branch.

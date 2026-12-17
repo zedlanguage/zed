@@ -433,43 +433,25 @@ pub(crate) fn emit_array_set_fast<M: Module>(
         let (rt, rp) = call_array_set_slow_word(fl, mask, at, ap, idx_v, val_v);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     };
-    let mut_h = matches!(elem, FlatElemSsa::I64(_) | FlatElemSsa::F64(_))
-        .then(|| {
-            inputs
-                .first()
-                .and_then(|&v| fl.mctx.ext.hoisted_mut_flat_vecs.get(v))
-        })
-        .flatten();
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    if let Some(mh) = mut_h {
-        let el = elide
-            || fl
-                .mctx
-                .ext
-                .hoisted_mut_flat_vecs
-                .proves_idx(inputs.get(1).copied(), mh);
-        crate::ssa_flat_mut_licm::guard_mut_flat_set(
-            fl, ap, mh, idx_ok, idx_reg, elem, el, slow_blk,
-        );
-    } else {
-        guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
-        crate::ssa_lower_ext::ssa_ump_elide::guard_uniq_and_tag_ump(
-            fl,
-            Some(nid),
-            inputs.first().copied(),
-            at,
-            ap,
-            elem,
-            slow_blk,
-        );
-        let mf = MachMemFlags::trusted();
-        if !elide {
-            let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
-            let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
-            guard_step(&mut fl.builder, in_b, slow_blk);
-        }
-    }
-    let base_p = mut_h.map_or(ap, |mh| mh.pre_ptr);
+    let out_vid = fl
+        .mctx
+        .zir
+        .node_outputs(nid)
+        .and_then(|o| o.first())
+        .copied();
+    let base_p = ssa_flat_chain::guard_and_chain_set(
+        fl,
+        nid,
+        inputs,
+        out_vid,
+        false,
+        true,
+        (at, ap),
+        (idx_ok, idx_reg, elide),
+        elem,
+        slow_blk,
+    );
     let off = fl.builder.ins().ishl_imm_s(idx_reg, 3);
     let ptr = fl.builder.ins().iadd(base_p, off);
     emit_flat_elem_store(&mut fl.builder, ptr, elem);
@@ -485,5 +467,8 @@ pub(crate) fn emit_array_set_fast<M: Module>(
         .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
     finish_word_merge(fl, merge_blk, out_repr)
 }
+
+#[path = "ssa_flat_chain.rs"]
+pub(crate) mod ssa_flat_chain;
 
 pub(crate) use crate::ssa_flat_push::emit_array_push_fast;

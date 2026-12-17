@@ -14,7 +14,7 @@ import zir.ir_ops.{IdSpan};
 
 /// Maximum ZIR node count for a loop-reachable helper function to receive speculative Tier-1 inline fast
 /// paths outside its own `Theta` / self-tail loops.
-HOT_HELPER_MAX_NODES = 48;
+HOT_HELPER_MAX_NODES = 256;
 
 /// Sentinel invalid region id returned when popping from an empty traversal stack.
 local INVALID_REGION_ID = -1;

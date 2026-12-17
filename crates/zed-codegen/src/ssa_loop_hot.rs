@@ -13,7 +13,7 @@ use zed_zir::{ApplyTarget, FuncId, NodeKind, RegionId, ZirModule};
 /// speculative inline fast paths outside its own `Theta` / self-tail loops.
 /// Prevents code-size and I-cache bloat in large straight-line orchestrators
 /// while still specializing compact per-element / per-byte helpers.
-const HOT_HELPER_MAX_NODES: usize = 48;
+const HOT_HELPER_MAX_NODES: usize = 256;
 
 /// Precomputed `O(1)` lookup table of functions transitively reachable from a loop.
 #[derive(Clone, Debug, Default)]
@@ -339,5 +339,31 @@ mod tests {
             "main itself is not called from a loop"
         );
         assert!(!hot.is_hot(None));
+    }
+
+    #[test]
+    fn invalid_ids_defensive_skip() {
+        let mut mb = ModuleBuilder::new();
+        let sp = Span::synthetic();
+        let mut it = Interner::new();
+        let unk = EdgeFact::unknown();
+        let (f0, r0, _) = mb.begin_function(it.intern("f0"), &[], true, sp).unwrap();
+        let (f1, r1, _) = mb.begin_function(it.intern("f1"), &[], true, sp).unwrap();
+        let (_, c0) = mb
+            .emit_const(r0, ConstVal::Int(1.into()), unk.clone(), sp)
+            .unwrap();
+        mb.set_region_results(r0, &[c0]).unwrap();
+        let (_, c1) = mb.emit_const(r1, ConstVal::Int(2.into()), unk, sp).unwrap();
+        mb.set_region_results(r1, &[c1]).unwrap();
+        let mut zir = mb.finish();
+        zir.funcs.get_mut(f0).unwrap().body = RegionId(999);
+        zir.regions
+            .get_mut(r1)
+            .unwrap()
+            .nodes
+            .push(zed_zir::NodeId(999));
+        let hot = LoopHotFuncs::build(&zir);
+        assert!(!hot.is_hot(Some(f0)));
+        assert!(!hot.is_hot(Some(f1)));
     }
 }

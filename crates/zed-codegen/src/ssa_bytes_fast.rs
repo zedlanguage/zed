@@ -22,7 +22,7 @@ use zed_zir::ValueId;
 use crate::abi_map::{SsaVal, ValRepr, box_to_word};
 use crate::ssa_coll::{emit_unary_rt_word, unbox_owned_word};
 use crate::ssa_flat_vec::{
-    FLAT_DATA_OFF, FLAT_TAG_OFF, classify_index, guard_heap_pre, guard_step, jump_ssa,
+    FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, classify_index, guard_heap_pre, guard_step, jump_ssa,
 };
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_str_fast::ssa_str_licm::{HoistedStrView, SMALL_STR_DATA_OFF, emit_str_view_load};
@@ -113,6 +113,76 @@ fn emit_small_bytes_extract<M: Module>(
     wrap_byte_out(fl, byte, out_repr)
 }
 
+fn emit_heap_bytes_view(b: &mut FunctionBuilder<'_>, cp: Value, fail_blk: Block) -> (Value, Value) {
+    let mf = MachMemFlags::trusted();
+    let otag = b.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+    let is_buf = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesBuf as i64);
+    let (buf_blk, slice_blk, done_blk) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(done_blk, types::I64);
+    b.append_block_param(done_blk, types::I64);
+    b.ins().brif(is_buf, buf_blk, &[], slice_blk, &[]);
+
+    b.switch_to_block(buf_blk);
+    b.seal_block(buf_blk);
+    let blen = b.ins().uload32(mf, cp, FLAT_LEN_OFF);
+    let bptr = b.ins().iadd_imm_s(cp, i64::from(FLAT_DATA_OFF));
+    b.ins().jump(done_blk, &[bptr.into(), blen.into()]);
+
+    b.switch_to_block(slice_blk);
+    b.seal_block(slice_blk);
+    let is_slice = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesSlice as i64);
+    guard_step(b, is_slice, fail_blk);
+    let buf_tag = b.ins().load(types::I64, mf, cp, BYTES_SLICE_BUF_TAG_OFF);
+    let buf_heap = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, buf_tag, tag::HEAP_PTR as i64);
+    guard_step(b, buf_heap, fail_blk);
+    let buf_ptr = b.ins().load(types::I64, mf, cp, BYTES_SLICE_BUF_PTR_OFF);
+    let slice_off = b.ins().load(types::I64, mf, cp, BYTES_SLICE_OFFSET_OFF);
+    let slice_len = b.ins().load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
+    let base = b.ins().iadd(buf_ptr, slice_off);
+    let dptr = b.ins().iadd_imm_s(base, i64::from(FLAT_DATA_OFF));
+    b.ins().jump(done_blk, &[dptr.into(), slice_len.into()]);
+
+    b.switch_to_block(done_blk);
+    b.seal_block(done_blk);
+    let ps = b.block_params(done_blk);
+    (ps[0], ps[1])
+}
+
+fn emit_heap_bytes_len(b: &mut FunctionBuilder<'_>, cp: Value, fail_blk: Block) -> Value {
+    let mf = MachMemFlags::trusted();
+    let otag = b.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
+    let is_buf = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesBuf as i64);
+    let (buf_blk, slice_blk, done_blk) = (b.create_block(), b.create_block(), b.create_block());
+    b.append_block_param(done_blk, types::I64);
+    b.ins().brif(is_buf, buf_blk, &[], slice_blk, &[]);
+
+    b.switch_to_block(buf_blk);
+    b.seal_block(buf_blk);
+    let blen = b.ins().uload32(mf, cp, FLAT_LEN_OFF);
+    b.ins().jump(done_blk, &[blen.into()]);
+
+    b.switch_to_block(slice_blk);
+    b.seal_block(slice_blk);
+    let is_slice = b
+        .ins()
+        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesSlice as i64);
+    guard_step(b, is_slice, fail_blk);
+    let slen = b.ins().load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
+    b.ins().jump(done_blk, &[slen.into()]);
+
+    b.switch_to_block(done_blk);
+    b.seal_block(done_blk);
+    b.block_params(done_blk)[0]
+}
+
 fn emit_bytes_slice_uload8<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     (ct, cp): (Value, Value),
@@ -122,44 +192,16 @@ fn emit_bytes_slice_uload8<M: Module>(
     slow_blk: Block,
 ) -> SsaVal {
     guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
-    let mf = MachMemFlags::trusted();
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-    let is_slice = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::BytesSlice as i64);
-    guard_step(&mut fl.builder, is_slice, slow_blk);
+    let (data_ptr, len) = emit_heap_bytes_view(&mut fl.builder, cp, slow_blk);
     if !elide_bounds {
-        let len = fl
-            .builder
-            .ins()
-            .load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
         let in_b = fl.builder.ins().icmp(IntCC::UnsignedLessThan, idx_reg, len);
         guard_step(&mut fl.builder, in_b, slow_blk);
     }
-    let buf_tag = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, cp, BYTES_SLICE_BUF_TAG_OFF);
-    let buf_is_heap = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, buf_tag, tag::HEAP_PTR as i64);
-    guard_step(&mut fl.builder, buf_is_heap, slow_blk);
-    let buf_ptr = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, cp, BYTES_SLICE_BUF_PTR_OFF);
-    let slice_off = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, cp, BYTES_SLICE_OFFSET_OFF);
-    let pos = fl.builder.ins().iadd(slice_off, idx_reg);
-    let byte_ptr = fl.builder.ins().iadd(buf_ptr, pos);
+    let byte_ptr = fl.builder.ins().iadd(data_ptr, idx_reg);
     let byte = fl
         .builder
         .ins()
-        .uload8(types::I64, mf, byte_ptr, FLAT_DATA_OFF);
+        .uload8(types::I64, MachMemFlags::trusted(), byte_ptr, 0);
     wrap_byte_out(fl, byte, out_repr)
 }
 
@@ -356,17 +398,7 @@ pub(crate) fn emit_bytes_len_fast<M: Module>(
     fl.builder.switch_to_block(heap_blk);
     fl.builder.seal_block(heap_blk);
     guard_heap_pre(&mut fl.builder, ct, None, slow_blk);
-    let mf = MachMemFlags::trusted();
-    let obj_tag = fl.builder.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-    let is_slice = fl
-        .builder
-        .ins()
-        .icmp_imm_s(IntCC::Equal, obj_tag, ObjTag::BytesSlice as i64);
-    guard_step(&mut fl.builder, is_slice, slow_blk);
-    let len = fl
-        .builder
-        .ins()
-        .load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
+    let len = emit_heap_bytes_len(&mut fl.builder, cp, slow_blk);
     let fast_val = wrap_byte_out(fl, len, out_repr);
     jump_ssa(&mut fl.builder, merge_blk, fast_val);
 
@@ -435,23 +467,8 @@ pub(crate) fn emit_bytes_view(b: &mut FunctionBuilder<'_>, ct: Value, cp: Value)
     b.seal_block(heap);
     let is_heap = b.ins().icmp_imm_s(IntCC::Equal, ct, tag::HEAP_PTR as i64);
     guard_step(b, is_heap, none);
-    let mf = MachMemFlags::trusted();
-    let otag = b.ins().uload8(types::I64, mf, cp, FLAT_TAG_OFF);
-    let is_slice = b
-        .ins()
-        .icmp_imm_s(IntCC::Equal, otag, ObjTag::BytesSlice as i64);
-    guard_step(b, is_slice, none);
-    let buf_tag = b.ins().load(types::I64, mf, cp, BYTES_SLICE_BUF_TAG_OFF);
-    let buf_heap = b
-        .ins()
-        .icmp_imm_s(IntCC::Equal, buf_tag, tag::HEAP_PTR as i64);
-    guard_step(b, buf_heap, none);
-    let buf_ptr = b.ins().load(types::I64, mf, cp, BYTES_SLICE_BUF_PTR_OFF);
-    let slice_off = b.ins().load(types::I64, mf, cp, BYTES_SLICE_OFFSET_OFF);
-    let slice_len = b.ins().load(types::I64, mf, cp, BYTES_SLICE_LEN_OFF);
-    let base = b.ins().iadd(buf_ptr, slice_off);
-    let dptr = b.ins().iadd_imm_s(base, i64::from(FLAT_DATA_OFF));
-    b.ins().jump(done, &[dptr.into(), slice_len.into()]);
+    let (dptr, blen) = emit_heap_bytes_view(b, cp, none);
+    b.ins().jump(done, &[dptr.into(), blen.into()]);
 
     b.switch_to_block(none);
     b.seal_block(none);
