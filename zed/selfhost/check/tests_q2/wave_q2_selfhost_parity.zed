@@ -1,0 +1,139 @@
+//! Pure-Zed executable parity test suite for Wave Q2 witness search, uniqueness, extrema, bounded
+//! `topK`/`bottomK`, and reducers (`design/03-03 §3.4.1`).
+
+local SCORE_MOD = 5;
+
+local TOP_K_THREE = 3;
+
+local EXPECTED_EMPTY_INT = -1;
+
+local BIT_WITNESS = 1;
+
+local BIT_ONLY = 2;
+
+local BIT_EXTREMA = 4;
+
+local BIT_EXTREMA_BY = 8;
+
+local BIT_TOPK = 16;
+
+local BIT_REDUCERS = 32;
+
+/// Predicate checking whether an integer is strictly greater than 10.
+local gt_ten(x: int) -> bool = x > 10;
+
+/// Predicate checking whether an integer is even.
+local is_even(x: int) -> bool = bitAnd(x, 1) == 0;
+
+/// Helper mapping even integers to their doubled value and odd integers to `#none`.
+local double_if_even(x: int) -> int | #none = if is_even(x) then x * 2 else #none;
+
+/// Helper computing a colliding score modulo `SCORE_MOD` to verify stable tie-breaking.
+local score_mod(x: int) -> int = x mod SCORE_MOD;
+
+/// Verifies `.find`, `.findLast`, `.findAny`, `.findKey`, `.findEntry`, and `.findMap`.
+test_witness_search() -> bool {
+  xs = [3, 12, 7, 18, 5, 14];
+  f_first = xs.find(gt_ten) else #none -> EXPECTED_EMPTY_INT;
+  f_last = xs.findLast(gt_ten) else #none -> EXPECTED_EMPTY_INT;
+  f_any = xs.findAny(gt_ten) else #none -> EXPECTED_EMPTY_INT;
+  f_key = xs.findKey(gt_ten) else #none -> EXPECTED_EMPTY_INT;
+  f_entry = xs.findEntry(gt_ten) else #none -> (EXPECTED_EMPTY_INT, EXPECTED_EMPTY_INT);
+  f_map = xs.findMap(double_if_even) else #none -> EXPECTED_EMPTY_INT;
+  f_miss = match xs.find(x -> x > 100) { #none -> true, _ -> false };
+  m = Map().set("a", 5).set("b", 20).set("c", 15);
+  mk = m.findKey((_k, v) -> v > 10) else #none -> "";
+  me = m.findEntry((k, v) -> k == "c" && v == 15) else #none -> ("", EXPECTED_EMPTY_INT);
+  f_first == 12
+    && f_last == 14
+    && gt_ten(f_any)
+    && f_key == 1
+    && f_entry[0] == 1
+    && f_entry[1] == 12
+    && f_map == 24
+    && f_miss
+    && mk == "b"
+    && me[0] == "c"
+    && me[1] == 15
+}
+
+/// Verifies zero-arg `.only` and predicate `.only(pred)` uniqueness semantics.
+test_only_uniqueness() -> bool {
+  emp: [int] = [];
+  one = [42];
+  many = [1, 2, 3];
+  z_emp = match emp.only { #empty -> true, _ -> false };
+  z_one = one.only == 42;
+  z_many = match many.only { #multiple -> true, _ -> false };
+  xs = [3, 12, 7, 18];
+  p_one = (xs.only(x -> x == 7) else #none -> EXPECTED_EMPTY_INT, #multiple -> EXPECTED_EMPTY_INT) == 7;
+  p_none = match xs.only(x -> x > 50) { #none -> true, _ -> false };
+  p_mult = match xs.only(gt_ten) { #multiple -> true, _ -> false };
+  z_emp && z_one && z_many && p_one && p_none && p_mult
+}
+
+/// Verifies `.min`, `.max`, and single-pass `.minMax` on non-empty and empty arrays.
+test_extrema_plain() -> bool {
+  xs = [9, 2, 17, 4, 17, 2];
+  emp: [int] = [];
+  mn = xs.min;
+  mx = xs.max;
+  mm = xs.minMax;
+  e_mn = match emp.min { #empty -> true, _ -> false };
+  e_mx = match emp.max { #empty -> true, _ -> false };
+  e_mm = match emp.minMax { #empty -> true, _ -> false };
+  mn == 2 && mx == 17 && mm[0] == 2 && mm[1] == 17 && e_mn && e_mx && e_mm
+}
+
+/// Verifies `.minBy`, `.maxBy`, `.argMin`, and `.argMax` with deterministic first-tie-wins ordering.
+test_extrema_by_and_arg() -> bool {
+  xs = [12, 10, 14, 15, 19];
+  mb = xs.minBy(score_mod);
+  xb = xs.maxBy(score_mod);
+  am = xs.argMin(score_mod);
+  ax = xs.argMax(score_mod);
+  emp: [int] = [];
+  e_mb = match emp.minBy(score_mod) { #empty -> true, _ -> false };
+  e_ax = match emp.argMax(score_mod) { #empty -> true, _ -> false };
+  mb == 10 && xb == 14 && am == 1 && ax == 2 && e_mb && e_ax
+}
+
+/// Verifies bounded `.topK` and `.bottomK` with and without `by:` key functions and tie stability.
+test_top_and_bottom_k() -> bool {
+  xs = [4, 9, 1, 7, 3, 9, 2];
+  tk = xs.topK(TOP_K_THREE);
+  bk = xs.bottomK(TOP_K_THREE);
+  tk_ok = tk.len == 3 && tk[0] == 9 && tk[1] == 9 && tk[2] == 7;
+  bk_ok = bk.len == 3 && bk[0] == 1 && bk[1] == 2 && bk[2] == 3;
+  ys = [14, 10, 19, 12, 15];
+  tby = ys.topK(2, by: score_mod);
+  bby = ys.bottomK(2, by: score_mod);
+  by_ok = tby.len == 2 && tby[0] == 14 && tby[1] == 19 && bby.len == 2 && bby[0] == 10 && bby[1] == 15;
+  z_ok = xs.topK(0).len == 0 && xs.bottomK(0).len == 0;
+  tk_ok && bk_ok && by_ok && z_ok
+}
+
+/// Verifies `.fold`, `.foldr` right-to-left order, 1-arg/2-arg `.reduce`, and `.toArray`.
+test_fold_foldr_reduce_and_to_array() -> bool {
+  xs = [1, 2, 3, 4];
+  fl = xs.fold(0, (acc, x) -> acc * 10 + x);
+  fr = xs.foldr(0, (x, acc) -> acc * 10 + x);
+  r2 = xs.reduce((acc, x) -> acc + x, 10);
+  r1 = xs.reduce((a, b) -> a + b);
+  emp: [int] = [];
+  r1_emp = match emp.reduce((a, b) -> a + b) { #empty -> true, _ -> false };
+  arr = (1..<5).toArray;
+  arr_ok = arr.len == 4 && arr[0] == 1 && arr[3] == 4;
+  fl == 1234 && fr == 4321 && r2 == 20 && r1 == 10 && r1_emp && arr_ok
+}
+
+/// Combined deterministic smoke workload for 4-way differential AOT ELF parity (returns `63`).
+wave_q2_selfhost_smoke() -> int {
+  b0 = if test_witness_search() then BIT_WITNESS else 0;
+  b1 = if test_only_uniqueness() then BIT_ONLY else 0;
+  b2 = if test_extrema_plain() then BIT_EXTREMA else 0;
+  b3 = if test_extrema_by_and_arg() then BIT_EXTREMA_BY else 0;
+  b4 = if test_top_and_bottom_k() then BIT_TOPK else 0;
+  b5 = if test_fold_foldr_reduce_and_to_array() then BIT_REDUCERS else 0;
+  b0 + b1 + b2 + b3 + b4 + b5
+}
