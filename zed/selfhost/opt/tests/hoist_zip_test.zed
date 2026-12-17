@@ -1,0 +1,232 @@
+//! Pure-Zed unit tests for `opt.hoist_zip` (`Wave O24` indexable-producer deforestation).
+//!
+//! Covers successful deforestation of a guarded counted `0..<hi` `ArrayPush` producer read exclusively via
+//! `ArrayLen` + `ElseHandle(ArrayGet)`, plus negative controls for escaping results, unsupported reads, and
+//! failable (`#div`) element expressions.
+
+import intern.interner.{sym_id};
+
+import opt.cross_fn_fuse_ir.ir_util.{collect_subtree_regions, compute_subtree_uses, get_region_at};
+
+import opt.cross_fn_fuse_ir.types.{ArrayPushProducer, GuardedOuter, NO_IDX};
+
+import opt.hoist_zip.{try_deforest_indexable_producer};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, PrimOp};
+
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, -1, []), ok -> ok };
+
+local unwrap_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), ok -> ok };
+
+local unwrap_nv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+) = match res { #err(_) -> (fb, -1, -1), ok -> ok };
+
+local unwrap_nvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), ok -> ok };
+
+local unwrap_b(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {
+  #err(_) -> fb,
+  ok -> ok,
+};
+
+/// Fixture bundle holding a constructed module, its root region, and its [ArrayPushProducer].
+struct HoistZipFixture { m: ZirModule, root: RegionId, prod: ArrayPushProducer }
+
+/// Attaches the consumer tail for [mode] (`0`: len+elseGet, `1`: escape, `2`: extra ArrayPush).
+local attach_consumer(
+  b0: ModuleBuilder,
+  root: RegionId,
+  mid_v: ValueId,
+  idx_v: ValueId,
+  mode: int,
+) -> ModuleBuilder {
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  arr_f = edge_fact_typed(#array(#int));
+  if mode == 1 { unwrap_b(builder_set_region_results(b0, root, [mid_v]), b0) } else if mode == 2 {
+    (b1, _c9, nine_v) = unwrap_nv(builder_emit_const(b0, root, #int(9), int_f, sp), b0);
+    (b2, _np2, pushed2) = unwrap_nv(builder_emit_prim(b1, root, #arrayPush, [mid_v, nine_v], arr_f, sp), b1);
+    (b3, _nl2, l2) = unwrap_nv(builder_emit_prim(b2, root, #arrayLen, [pushed2], int_f, sp), b2);
+    unwrap_b(builder_set_region_results(b3, root, [l2]), b3)
+  } else {
+    (b1, _nlen, len_v) = unwrap_nv(builder_emit_prim(b0, root, #arrayLen, [mid_v], int_f, sp), b0);
+    (b2, eb, _ep) = unwrap_reg(builder_create_region(b1, #elseBody, []), b1);
+    (b3, _nget, got_v) = unwrap_nv(builder_emit_prim(b2, eb, #arrayGet, [mid_v, idx_v], int_f, sp), b2);
+    b4 = unwrap_b(builder_set_region_results(b3, eb, [got_v]), b3);
+    (b5, eh, _hp) = unwrap_reg(builder_create_region(b4, #elseHandler, []), b4);
+    (b6, _nfb, fb_v) = unwrap_nv(builder_emit_const(b5, eh, #int(-1), int_f, sp), b5);
+    b7 = unwrap_b(builder_set_region_results(b6, eh, [fb_v]), b6);
+    (b8, _neh, eh_outs) = unwrap_nvs(
+      builder_emit_else_handle(
+        b7,
+        root,
+        eb,
+        [ElseArm(atom: sym_id(10), handler: eh)],
+        #none,
+        [],
+        [int_f],
+        sp,
+      ),
+      b7,
+    );
+    got_safe = eh_outs[0] else #outOfBounds -> -1;
+    (b9, _nsum, sum_v) = unwrap_nv(builder_emit_prim(b8, root, #add, [len_v, got_safe], int_f, sp), b8);
+    unwrap_b(builder_set_region_results(b9, root, [sum_v]), b9)
+  }
+}
+
+/// Builds a guarded counted `0..<hi` `ArrayPush` loop with element op [elem_op] and consumer [mode].
+local build_hoist_zip_fixture(elem_op: PrimOp, mode: int) -> HoistZipFixture {
+  sp = span_synthetic();
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  arr_f = edge_fact_typed(#array(#int));
+  b0 = builder_new();
+  (b1, fid, root, ps) = unwrap_fn(
+    builder_begin_function(b0, sym_id(1), [param_spec_new(int_f), param_spec_new(int_f)], true, sp),
+    b0,
+  );
+  hi_v = ps[0] else #outOfBounds -> -1;
+  idx_v = ps[1] else #outOfBounds -> -1;
+  (b2, init_arr_nid, init_arr) = unwrap_nv(builder_emit_prim(b1, root, #arrayMake, [], arr_f, sp), b1);
+  (b3, _cz_nid, zero_v) = unwrap_nv(builder_emit_const(b2, root, #int(0), int_f, sp), b2);
+  (b4, _ngt, gt_v) = unwrap_nv(builder_emit_prim(b3, root, #lt, [zero_v, hi_v], bool_f, sp), b3);
+  (b5, br_zero, bz_ps) = unwrap_reg(builder_create_region(b4, #gammaBranch, [param_spec_new(arr_f)]), b4);
+  bz_arr = bz_ps[0] else #outOfBounds -> -1;
+  b6 = unwrap_b(builder_set_region_results(b5, br_zero, [bz_arr]), b5);
+  (b7, br_run, br_ps) = unwrap_reg(builder_create_region(b6, #gammaBranch, [param_spec_new(arr_f)]), b6);
+  br_arr = br_ps[0] else #outOfBounds -> -1;
+  (b8, tbody, tps) = unwrap_reg(
+    builder_create_region(b7, #thetaBody, [param_spec_new(int_f), param_spec_new(arr_f)]),
+    b7,
+  );
+  i_v = tps[0] else #outOfBounds -> -1;
+  acc_v = tps[1] else #outOfBounds -> -1;
+  (b9, _c2, two_v) = unwrap_nv(builder_emit_const(b8, tbody, #int(2), int_f, sp), b8);
+  (b10, _nelem, elem_v) = unwrap_nv(builder_emit_prim(b9, tbody, elem_op, [i_v, two_v], int_f, sp), b9);
+  (b11, push_nid, next_acc) = unwrap_nv(
+    builder_emit_prim(b10, tbody, #arrayPush, [acc_v, elem_v], arr_f, sp),
+    b10,
+  );
+  (b12, _c1, one_v) = unwrap_nv(builder_emit_const(b11, tbody, #int(1), int_f, sp), b11);
+  (b13, _ninc, next_i) = unwrap_nv(builder_emit_prim(b12, tbody, #add, [i_v, one_v], int_f, sp), b12);
+  (b14, _ncmp, cond_v) = unwrap_nv(builder_emit_prim(b13, tbody, #lt, [next_i, hi_v], bool_f, sp), b13);
+  b15 = unwrap_b(builder_set_region_results(b14, tbody, [cond_v, next_i, next_acc]), b14);
+  (b16, theta_nid, t_outs) = unwrap_nvs(
+    builder_emit_theta(b15, br_run, tbody, [zero_v, br_arr], [int_f, arr_f], sp),
+    b15,
+  );
+  t_arr = t_outs[1] else #outOfBounds -> -1;
+  b17 = unwrap_b(builder_set_region_results(b16, br_run, [t_arr]), b16);
+  (b18, gamma_nid, g_outs) = unwrap_nvs(
+    builder_emit_gamma(b17, root, gt_v, [init_arr], [br_zero, br_run], [arr_f], sp),
+    b17,
+  );
+  mid_v = g_outs[0] else #outOfBounds -> -1;
+  b_final = attach_consumer(b18, root, mid_v, idx_v, mode);
+  m = builder_finish(builder_set_entry(b_final, fid));
+  guard = GuardedOuter(gamma_nid:, gamma_out_slot: 0, br_zero:, br_run:, fwd_arr_idx: 0);
+  prod = ArrayPushProducer(
+    region: root,
+    outer_node: gamma_nid,
+    init_arr_node: init_arr_nid,
+    has_guard: true,
+    guard:,
+    prod_theta: theta_nid,
+    prod_body: tbody,
+    theta_arr_slot: 1,
+    mid_val: mid_v,
+    is_source_free_or_range: true,
+    is_filtered: false,
+    filter_gamma: NO_IDX,
+    filter_true_br: NO_IDX,
+    filter_false_br: NO_IDX,
+    push_node: push_nid,
+    push_elem: elem_v,
+  );
+  HoistZipFixture(m:, root:, prod:)
+}
+
+/// Runs `try_deforest_indexable_producer` on [fx] and returns `(rewritten_module, changed)`.
+local run_deforest(fx: HoistZipFixture) -> (ZirModule, bool) {
+  all_r = collect_subtree_regions(fx.m, fx.root);
+  uses = compute_subtree_uses(fx.m, all_r);
+  try_deforest_indexable_producer(fx.m, fx.root, all_r, uses, fx.prod, [true])
+}
+
+/// Verifies a counted `0..<hi` producer read solely by `ArrayLen` + `ElseHandle(ArrayGet)` deforests.
+test_deforest_indexable_producer_positive() -> bool {
+  fx = build_hoist_zip_fixture(#mul, 0);
+  (m2, changed) = run_deforest(fx);
+  root_after = get_region_at(m2, fx.root);
+  outer_still_present = loop i {
+    initial .found = false;
+    while i < root_after.nodes.len && !found;
+    nid = root_after.nodes[i] else #outOfBounds -> NO_IDX;
+    found' = nid == fx.prod.outer_node;
+  }.found;
+  changed && !outer_still_present
+} test { test_deforest_indexable_producer_positive() -> true }
+
+/// Negative control: escaping produced array returned from region must NOT deforest.
+test_deforest_rejects_escaping_mid() -> bool {
+  fx = build_hoist_zip_fixture(#mul, 1);
+  (_m2, changed) = run_deforest(fx);
+  !changed
+} test { test_deforest_rejects_escaping_mid() -> true }
+
+/// Negative control: unsupported read (`ArrayPush(mid, 9)`) must NOT deforest.
+test_deforest_rejects_unsupported_read() -> bool {
+  fx = build_hoist_zip_fixture(#mul, 2);
+  (_m2, changed) = run_deforest(fx);
+  !changed
+} test { test_deforest_rejects_unsupported_read() -> true }
+
+/// Negative control: failable `#div` element expression must NOT deforest.
+test_deforest_rejects_failable_elem_op() -> bool {
+  fx = build_hoist_zip_fixture(#div, 0);
+  (_m2, changed) = run_deforest(fx);
+  !changed
+} test { test_deforest_rejects_failable_elem_op() -> true }

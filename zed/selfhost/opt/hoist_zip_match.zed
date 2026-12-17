@@ -1,0 +1,435 @@
+//! Pattern matching and pure element-slice extraction for counted `0..<hi` indexable-producer deforestation
+//! (`Wave O24`), backing `opt.hoist_zip`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs (matching & slice extraction)
+
+import opt.cross_fn_fuse_ir.ir_util.{
+  collect_child_regions,
+  collect_subtree_regions,
+  get_node_at,
+  get_region_at,
+  get_value_at,
+  node_ins,
+  node_outs,
+  region_pool_list,
+  use_count_of,
+};
+
+import opt.cross_fn_fuse_ir.types.{
+  ArrayPushProducer,
+  BINOP_ARITY,
+  GAMMA_BOOL_BRANCHES,
+  GAMMA_FWD_START,
+  NO_IDX,
+  THETA_COND_RESULT,
+  THETA_RESULT_OFFSET,
+};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir.{ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+struct IndexableProducer {
+  prod: ArrayPushProducer,
+  hi_val: ValueId,
+  iv_param: ValueId,
+  elem_val: ValueId,
+  elem_nodes: [NodeId],
+  elem_fact: EdgeFact,
+}
+
+/// Returns `true` iff [v] is defined by a `#constVal` holding `#int(target)`.
+local is_const_int(m: ZirModule, v: ValueId, target: int) -> bool = match get_value_at(m, v).origin {
+  #nodeOutput(nid, idx) -> if idx != 0 { false } else {
+    match get_node_at(m, nid).kind {
+      #constVal(cid) -> if cid >= 0 && cid < m.consts.len {
+        match m.consts[cid] else #outOfBounds -> #unit { #int(k) -> k == target, _ -> false }
+      } else { false },
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [xs] contains [target].
+arr_contains(xs: [int], target: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  found' = get_int(xs, i, NO_IDX) == target;
+}.found;
+
+/// Appends all elements of [src] onto [dst].
+push_all(dst: [int], src: [int]) -> [int] = loop i {
+  initial .acc = dst;
+  while i < src.len;
+  acc' = acc.push(get_int(src, i, NO_IDX));
+}.acc;
+
+/// Looks up and sanitizes the [EdgeFact] for [v].
+sanitized_edge_fact(m: ZirModule, v: ValueId) -> EdgeFact = match zir_edge_fact(m, v) {
+  #some(f) -> f with { alias = #unknown, fact_addr = #none },
+  #none -> edge_fact_unknown(),
+};
+
+/// Matches `0 < hi` or `hi > 0` predicate defining [pred], returning `hi` or `NO_IDX`.
+local match_gt_zero_bound(m: ZirModule, pred: ValueId) -> ValueId = match get_value_at(m, pred).origin {
+  #nodeOutput(nid, idx) -> if idx != 0 { NO_IDX } else {
+    ins = node_ins(m, nid);
+    if ins.len != BINOP_ARITY { NO_IDX } else {
+      a = get_int(ins, 0, NO_IDX);
+      b = get_int(ins, 1, NO_IDX);
+      match get_node_at(m, nid).kind {
+        #prim(#lt) -> if is_const_int(m, a, 0) then b else NO_IDX,
+        #prim(#gt) -> if is_const_int(m, b, 0) then a else NO_IDX,
+        _ -> NO_IDX,
+      }
+    }
+  },
+  _ -> NO_IDX,
+};
+
+/// Resolves a value [v] passed into guard branch [br_run] back to the outer `#gamma` input.
+local resolve_branch_val(m: ZirModule, br_run: RegionId, gamma_nid: NodeId, v: ValueId) -> ValueId {
+  g_ins = node_ins(m, gamma_nid);
+  br_params = get_region_at(m, br_run).params;
+  pos = loop i {
+    initial .hit = NO_IDX;
+    while i < br_params.len && hit == NO_IDX;
+    hit' = if get_int(br_params, i, NO_IDX) == v then i else NO_IDX;
+  }.hit;
+  if pos >= 0 && GAMMA_FWD_START + pos < g_ins.len { get_int(g_ins, GAMMA_FWD_START + pos, v) } else { v }
+}
+
+/// Returns `true` iff [next_v] is `iv_p + 1` or `1 + iv_p`.
+local is_iv_plus_one(m: ZirModule, iv_p: ValueId, next_v: ValueId) -> bool = match get_value_at(
+  m,
+  next_v,
+).origin {
+  #nodeOutput(nid, idx) -> if idx != 0 { false } else {
+    match get_node_at(m, nid).kind {
+      #prim(#add) -> {
+        ins = node_ins(m, nid);
+        if ins.len != BINOP_ARITY { false } else {
+          a = get_int(ins, 0, NO_IDX);
+          b = get_int(ins, 1, NO_IDX);
+          a == iv_p && is_const_int(m, b, 1) || b == iv_p && is_const_int(m, a, 1)
+        }
+      },
+      _ -> false,
+    }
+  },
+  _ -> false,
+};
+
+/// Returns `true` iff [cont] is `(iv_next < hi)` or `(hi > iv_next)` for `hi` in [hi_aliases].
+local is_lt_hi(
+  m: ZirModule,
+  cont: ValueId,
+  iv_p: ValueId,
+  next_v: ValueId,
+  hi_aliases: [ValueId],
+) -> bool = match get_value_at(m, cont).origin {
+  #nodeOutput(nid, idx) -> if idx != 0 { false } else {
+    ins = node_ins(m, nid);
+    if ins.len != BINOP_ARITY { false } else {
+      a = get_int(ins, 0, NO_IDX);
+      b = get_int(ins, 1, NO_IDX);
+      match get_node_at(m, nid).kind {
+        #prim(#lt) -> (a == next_v || is_iv_plus_one(m, iv_p, a)) && arr_contains(hi_aliases, b),
+        #prim(#gt) -> arr_contains(hi_aliases, a) && (b == next_v || is_iv_plus_one(m, iv_p, b)),
+        _ -> false,
+      }
+    }
+  },
+  _ -> false,
+};
+
+/// Finds the counted `0..<hi` induction-variable slot in `prod.prod_theta`, or `NO_IDX`.
+local find_counted_iv_slot(
+  m: ZirModule,
+  prod: ArrayPushProducer,
+  br_run: RegionId,
+  gamma_nid: NodeId,
+  hi_val: ValueId,
+) -> int {
+  t_ins = node_ins(m, prod.prod_theta);
+  breg = get_region_at(m, prod.prod_body);
+  if breg.results.len == 0 { NO_IDX } else {
+    cont_val = get_int(breg.results, THETA_COND_RESULT, NO_IDX);
+    hi_aliases = loop s {
+      initial .xs = [hi_val];
+      while s < t_ins.len;
+      bp = get_int(breg.params, s, NO_IDX);
+      ok_hi = resolve_branch_val(m, br_run, gamma_nid, get_int(t_ins, s, NO_IDX)) == hi_val && bp != NO_IDX;
+      xs' = if ok_hi then xs.push(bp) else xs;
+    }.xs;
+    loop slot {
+      initial .found = NO_IDX;
+      while slot < t_ins.len && found == NO_IDX;
+      init_v = resolve_branch_val(m, br_run, gamma_nid, get_int(t_ins, slot, NO_IDX));
+      iv_p = get_int(breg.params, slot, NO_IDX);
+      iv_next = get_int(breg.results, THETA_RESULT_OFFSET + slot, NO_IDX);
+      ok = slot != prod.theta_arr_slot
+        && is_const_int(m, init_v, 0)
+        && iv_p != NO_IDX
+        && iv_next != NO_IDX
+        && is_iv_plus_one(m, iv_p, iv_next)
+        && is_lt_hi(m, cont_val, iv_p, iv_next, hi_aliases);
+      found' = if ok then slot else NO_IDX;
+    }.found
+  }
+}
+
+/// Returns `true` iff every node in [root]'s subtree is pure and load-param-free.
+local subtree_is_pure_no_load_param(m: ZirModule, root: RegionId, pure_funcs: [bool]) -> bool {
+  regs = collect_subtree_regions(m, root);
+  loop ri {
+    initial .ok = true;
+    while ri < regs.len && ok;
+    reg = get_region_at(m, get_int(regs, ri, NO_IDX));
+    ok' = loop ni {
+      initial .rok = true;
+      while ni < reg.nodes.len && rok;
+      rok' = match get_node_at(m, get_int(reg.nodes, ni, NO_IDX)).kind {
+        #constVal(_) -> true,
+        #prim(_) -> true,
+        #gamma(_) -> true,
+        #theta(_) -> true,
+        #elseHandle(_, _, _) -> true,
+        #apply(#direct(fid)) -> if fid >= 0 && fid < pure_funcs.len {
+          pure_funcs[fid] else #outOfBounds -> false
+        } else { false },
+        _ -> false,
+      };
+    }.rok;
+  }.ok
+}
+
+/// Returns `true` iff [op] can raise a runtime failure atom.
+local prim_may_fail(op: PrimOp) -> bool = op is #div
+  | #mod
+  | #arrayGet
+  | #arraySet
+  | #arrayPop
+  | #mapGet
+  | #strByteAt
+  | #strSlice;
+
+/// Returns `true` iff any selected node in [body] (or nested child regions) may fail.
+local slice_may_fail(m: ZirModule, body: RegionId, need: int ->? bool) -> bool {
+  breg = get_region_at(m, body);
+  loop ni {
+    initial .fails = false;
+    while ni < breg.nodes.len && !fails;
+    nid = get_int(breg.nodes, ni, NO_IDX);
+    in_need = need.get(nid) else #notFound -> false;
+    fails' = if !in_need { false } else {
+      nd = get_node_at(m, nid);
+      match nd.kind {
+        #prim(op) -> prim_may_fail(op),
+        #elseHandle(_, _, _) -> false,
+        _ -> {
+          kids = collect_child_regions(m, nd.kind);
+          loop ki {
+            initial .kf = false;
+            while ki < kids.len && !kf;
+            sregs = collect_subtree_regions(m, get_int(kids, ki, NO_IDX));
+            kf' = loop ri {
+              initial .rf = false;
+              while ri < sregs.len && !rf;
+              kr = get_region_at(m, get_int(sregs, ri, NO_IDX));
+              rf' = loop j {
+                initial .nf = false;
+                while j < kr.nodes.len && !nf;
+                nf' = match get_node_at(m, get_int(kr.nodes, j, NO_IDX)).kind {
+                  #prim(op) -> prim_may_fail(op),
+                  _ -> false,
+                };
+              }.nf;
+            }.rf;
+          }.kf
+        },
+      }
+    };
+  }.fails
+}
+
+/// Collects all inputs and results inside child subregions of [kind], verifying purity.
+local push_child_region_deps(m: ZirModule, kind: NodeKind, pure_funcs: [bool], work0: [ValueId]) -> (
+  [ValueId],
+  bool,
+) {
+  kids = collect_child_regions(m, kind);
+  st = loop ki {
+    initial .w = work0;
+    initial .ok = true;
+    while ki < kids.len && ok;
+    sr = get_int(kids, ki, NO_IDX);
+    if !subtree_is_pure_no_load_param(m, sr, pure_funcs) {
+      ok' = false;
+    } else {
+      sregs = collect_subtree_regions(m, sr);
+      w' = loop ri {
+        initial .ww = w;
+        while ri < sregs.len;
+        r = get_region_at(m, get_int(sregs, ri, NO_IDX));
+        ww1 = loop j {
+          initial .acc = ww;
+          while j < r.nodes.len;
+          acc' = push_all(acc, node_ins(m, get_int(r.nodes, j, NO_IDX)));
+        }.acc;
+        ww' = push_all(ww1, r.results);
+      }.ww;
+    };
+  };
+  (st.w, st.ok)
+}
+
+/// Collects the backward slice of nodes in [body] computing [elem_val] from [iv_param] alone.
+local collect_elem_slice_in_body(
+  m: ZirModule,
+  body: RegionId,
+  br_zero: RegionId,
+  br_run: RegionId,
+  elem_val: ValueId,
+  iv_param: ValueId,
+  pure_funcs: [bool],
+) -> #none | #some([NodeId]) {
+  breg = get_region_at(m, body);
+  st = loop {
+    initial .work = [elem_val];
+    initial .need: int ->? bool = Map();
+    initial .visited: int ->? bool = Map();
+    initial .ok = true;
+    while work.len > 0 && ok;
+    (w_rest, v) = work.pop() else #empty -> (work, NO_IDX);
+    already = visited.get(v) else #notFound -> false;
+    if already || v == NO_IDX {
+      work' = w_rest;
+    } else {
+      visited' = visited.set(v, true);
+      vdef = get_value_at(m, v);
+      bad_v = v != iv_param && arr_contains(breg.params, v)
+        || vdef.region == br_zero
+        || vdef.region == br_run;
+      if bad_v {
+        work' = w_rest;
+        ok' = false;
+      } else if v == iv_param {
+        work' = w_rest;
+      } else {
+        match vdef.origin {
+          #nodeOutput(nid, _) -> {
+            nd = get_node_at(m, nid);
+            seen_n = need.get(nid) else #notFound -> false;
+            if nd.region != body || seen_n {
+              work' = w_rest;
+            } else {
+              need' = need.set(nid, true);
+              (w2, sub_ok) = push_child_region_deps(
+                m,
+                nd.kind,
+                pure_funcs,
+                push_all(w_rest, node_ins(m, nid)),
+              );
+              work' = w2;
+              ok' = sub_ok;
+            }
+          },
+          _ -> {
+            work' = w_rest;
+          },
+        }
+      }
+    };
+  };
+  if !st.ok || slice_may_fail(m, body, st.need) { #none } else {
+    ordered = loop i {
+      initial .xs: [NodeId] = [];
+      while i < breg.nodes.len;
+      nid = get_int(breg.nodes, i, NO_IDX);
+      keep = st.need.get(nid) else #notFound -> false;
+      xs' = if keep then xs.push(nid) else xs;
+    }.xs;
+    #some(ordered)
+  }
+}
+
+/// Attempts to match [prod] as an indexable `0..<hi` producer with pure element expression.
+match_indexable_producer(
+  m: ZirModule,
+  uses: int ->? int,
+  prod: ArrayPushProducer,
+  pure_funcs: [bool],
+) -> #none | #some(IndexableProducer) {
+  outs = node_outs(m, prod.outer_node);
+  other_used = loop i {
+    initial .bad = false;
+    while i < outs.len && !bad;
+    ov = get_int(outs, i, NO_IDX);
+    bad' = ov != prod.mid_val && use_count_of(uses, ov) != 0;
+  }.bad;
+  if !prod.is_source_free_or_range || other_used || !prod.has_guard { #none } else {
+    g = prod.guard;
+    hi_val = match get_node_at(m, g.gamma_nid).kind {
+      #gamma(brs) -> {
+        bl = region_pool_list(m, brs);
+        if bl.len == GAMMA_BOOL_BRANCHES
+          && get_int(bl, 0, NO_IDX) == g.br_zero
+          && get_int(bl, 1, NO_IDX) == g.br_run {
+          gins = node_ins(m, g.gamma_nid);
+          if gins.len > 0 then match_gt_zero_bound(m, get_int(gins, 0, NO_IDX)) else NO_IDX
+        } else { NO_IDX }
+      },
+      _ -> NO_IDX,
+    };
+    breg = get_region_at(m, prod.prod_body);
+    arr_res = get_int(breg.results, THETA_RESULT_OFFSET + prod.theta_arr_slot, NO_IDX);
+    elem_val = match get_value_at(m, arr_res).origin {
+      #nodeOutput(pn, idx) -> if idx != 0 { NO_IDX } else {
+        pnd = get_node_at(m, pn);
+        if pnd.region == prod.prod_body {
+          match pnd.kind { #prim(#arrayPush) -> get_int(node_ins(m, pn), 1, NO_IDX), _ -> NO_IDX }
+        } else { NO_IDX }
+      },
+      _ -> NO_IDX,
+    };
+    iv_slot = if hi_val != NO_IDX && elem_val != NO_IDX then find_counted_iv_slot(
+      m,
+      prod,
+      g.br_run,
+      g.gamma_nid,
+      hi_val,
+    ) else NO_IDX;
+    iv_param = if iv_slot >= 0 then get_int(breg.params, iv_slot, NO_IDX) else NO_IDX;
+    if hi_val == NO_IDX || elem_val == NO_IDX || iv_param == NO_IDX { #none } else {
+      match collect_elem_slice_in_body(
+        m,
+        prod.prod_body,
+        g.br_zero,
+        g.br_run,
+        elem_val,
+        iv_param,
+        pure_funcs,
+      ) {
+        #none -> #none,
+        #some(elem_nodes) -> #some(
+          IndexableProducer(
+            prod:,
+            hi_val:,
+            iv_param:,
+            elem_val:,
+            elem_nodes:,
+            elem_fact: sanitized_edge_fact(m, elem_val),
+          ),
+        ),
+      }
+    }
+  }
+}

@@ -1,0 +1,306 @@
+//! Pure-Zed unit tests for `zir.memory_plan_eval` (`UMP-1A-SELFHOST`).
+//!
+//! Covers fresh allocation + CoW mutator elision + `#stackLocal` non-escaping placement, `#gamma` undo-log
+//! rollback isolation, `#theta` fixed-point loop conservatism, `#elseHandle`, `@cryptosafe` & `memoized`
+//! fail-closed guards, and inter-procedural `verify_param_seeds_inductive` acceptance + forged-seed
+//! rejection.
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_else_handle,
+  builder_emit_gamma,
+  builder_emit_prim,
+  builder_emit_theta,
+};
+
+import zir.facts.{edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan, StaticMemoryPlanStats, static_memory_plan_digest};
+
+import zir.memory_plan_eval.{plan_static_memory, plan_static_memory_with_seeds, verify_param_seeds_inductive};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan, module_rc_plan_empty};
+
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, -1, []), ok -> ok };
+
+local unwrap_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), ok -> ok };
+
+local unwrap_nv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  ValueId,
+) = match res { #err(_) -> (fb, -1, -1), ok -> ok };
+
+local unwrap_nvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+  ModuleBuilder,
+  NodeId,
+  [ValueId],
+) = match res { #err(_) -> (fb, -1, []), ok -> ok };
+
+local unwrap_b(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {
+  #err(_) -> fb,
+  ok -> ok,
+};
+
+/// Plans RC + static memory for [m], returning an empty plan if RC planning fails.
+local empty_plan() -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [],
+  value_placement: [],
+  node_elisions: [],
+  region_elisions: [],
+  func_param_seeds: [],
+  func_return_cards: [],
+  stats: StaticMemoryPlanStats(
+    unique_values: 0,
+    known_shared_values: 0,
+    borrowed_values: 0,
+    stack_local_values: 0,
+    elided_cow_checks: 0,
+    unconditional_reuses: 0,
+    unconditional_dismantles: 0,
+    unique_drops: 0,
+    shared_drops: 0,
+  ),
+);
+
+local run_plan(m: ZirModule) -> (ModuleRcPlan, StaticMemoryPlan) = match plan_module_rc(m) {
+  #err(_) -> (module_rc_plan_empty(), empty_plan()),
+  #ok(rc) -> match plan_static_memory(m, rc) { #ok(plan) -> (rc, plan), #err(_) -> (rc, empty_plan()) },
+};
+
+/// Builds a single exported function allocating a fresh array for CoW push + a non-escaping array read.
+local build_fresh_cow_and_stack_local_module() -> ZirModule {
+  sp = span_synthetic();
+  arr_f = edge_fact_typed(#array(#int));
+  int_f = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, fid, body, _ps) = unwrap_fn(builder_begin_function(b0, sym_id(1), [], true, sp), b0);
+  (b2, _n0, arr0) = unwrap_nv(builder_emit_prim(b1, body, #arrayMake, [], arr_f, sp), b1);
+  (b3, _n1, c1_v) = unwrap_nv(builder_emit_const(b2, body, #int(42), int_f, sp), b2);
+  (b4, _n2, arr1) = unwrap_nv(builder_emit_prim(b3, body, #arrayPush, [arr0, c1_v], arr_f, sp), b3);
+  (b5, _n3, len1) = unwrap_nv(builder_emit_prim(b4, body, #arrayLen, [arr1], int_f, sp), b4);
+  (b6, _n4, tmp) = unwrap_nv(builder_emit_prim(b5, body, #arrayMake, [], arr_f, sp), b5);
+  (b7, _n5, len2) = unwrap_nv(builder_emit_prim(b6, body, #arrayLen, [tmp], int_f, sp), b6);
+  (b8, _n6, sum_v) = unwrap_nv(builder_emit_prim(b7, body, #add, [len1, len2], int_f, sp), b7);
+  b9 = unwrap_b(builder_set_region_results(b8, body, [sum_v]), b8);
+  builder_finish(builder_set_entry(b9, fid))
+}
+
+/// Verifies fresh allocation, CoW mutator elision, unique drop elision, and `#stackLocal` placement.
+test_fresh_cow_and_stack_local() -> bool {
+  m = build_fresh_cow_and_stack_local_module();
+  (_rc, plan) = run_plan(m);
+  d1 = static_memory_plan_digest(plan);
+  d2 = static_memory_plan_digest(plan);
+  plan.stats.elided_cow_checks >= 1
+    && plan.stats.stack_local_values >= 1
+    && plan.stats.unique_drops >= 1
+    && d1.bytes.len == 32
+    && d1.bytes == d2.bytes
+} test { test_fresh_cow_and_stack_local() -> true }
+
+/// Verifies `@cryptosafe` forces `#heap` placement (`stack_local_values == 0`).
+test_cryptosafe_fail_closed() -> bool {
+  m0 = build_fresh_cow_and_stack_local_module();
+  m = m0 with { cryptosafe_funcs = [0] };
+  (_rc, plan) = run_plan(m);
+  plan.stats.stack_local_values == 0 && plan.value_card.len == m.values.len
+} test { test_cryptosafe_fail_closed() -> true }
+
+/// Verifies `memoized` functions demote returned `#unique` allocations to `#knownShared`.
+test_memoized_demotes_return_card() -> bool {
+  sp = span_synthetic();
+  arr_f = edge_fact_typed(#array(#int));
+  b0 = builder_new();
+  (b1, fid, body, _ps) = unwrap_fn(builder_begin_function(b0, sym_id(5), [], true, sp), b0);
+  (b2, _na, arr0) = unwrap_nv(builder_emit_prim(b1, body, #arrayMake, [], arr_f, sp), b1);
+  b3 = unwrap_b(builder_set_region_results(b2, body, [arr0]), b2);
+  m0 = builder_finish(builder_set_entry(b3, fid));
+  m = m0 with { memoized_funcs = [0] };
+  (_rc, plan) = run_plan(m);
+  empty_cs: [StaticCard] = [];
+  ret_row = plan.func_return_cards[0] else #outOfBounds -> empty_cs;
+  ret_card = ret_row[0] else #outOfBounds -> #dynamic;
+  ret_card is #knownShared && plan.stats.stack_local_values == 0
+} test { test_memoized_demotes_return_card() -> true }
+
+/// Builds a 2-way `#gamma` where both arms allocate fresh unique arrays and return them.
+local build_gamma_unique_join_module() -> ZirModule {
+  sp = span_synthetic();
+  bool_f = edge_fact_typed(#bool);
+  arr_f = edge_fact_typed(#array(#int));
+  int_f = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, fid, body, ps) = unwrap_fn(
+    builder_begin_function(b0, sym_id(2), [param_spec_new(bool_f)], true, sp),
+    b0,
+  );
+  pred = ps[0] else #outOfBounds -> -1;
+  (b2, br_f, _fp) = unwrap_reg(builder_create_region(b1, #gammaBranch, []), b1);
+  (b3, _nf, af) = unwrap_nv(builder_emit_prim(b2, br_f, #arrayMake, [], arr_f, sp), b2);
+  b4 = unwrap_b(builder_set_region_results(b3, br_f, [af]), b3);
+  (b5, br_t, _tp) = unwrap_reg(builder_create_region(b4, #gammaBranch, []), b4);
+  (b6, _nt, at) = unwrap_nv(builder_emit_prim(b5, br_t, #arrayMake, [], arr_f, sp), b5);
+  b7 = unwrap_b(builder_set_region_results(b6, br_t, [at]), b6);
+  (b8, _ng, g_outs) = unwrap_nvs(builder_emit_gamma(b7, body, pred, [], [br_f, br_t], [arr_f], sp), b7);
+  g_arr = g_outs[0] else #outOfBounds -> -1;
+  (b9, _nl, len_v) = unwrap_nv(builder_emit_prim(b8, body, #arrayLen, [g_arr], int_f, sp), b8);
+  b10 = unwrap_b(builder_set_region_results(b9, body, [len_v]), b9);
+  builder_finish(builder_set_entry(b10, fid))
+}
+
+/// Verifies `#gamma` branch isolation and `#unique` join when both arms produce fresh `#unique` values.
+test_gamma_branch_join_unique() -> bool {
+  m = build_gamma_unique_join_module();
+  (_rc, plan) = run_plan(m);
+  plan.stats.unique_drops >= 1 && plan.value_card.len == m.values.len
+} test { test_gamma_branch_join_unique() -> true }
+
+/// Builds a `#theta` loop that reads an outer-captured array and updates a counter.
+local build_theta_outer_capture_module() -> ZirModule {
+  sp = span_synthetic();
+  arr_f = edge_fact_typed(#array(#int));
+  int_f = edge_fact_typed(#int);
+  bool_f = edge_fact_typed(#bool);
+  b0 = builder_new();
+  (b1, fid, body, _ps) = unwrap_fn(builder_begin_function(b0, sym_id(3), [], true, sp), b0);
+  (b2, _na, arr0) = unwrap_nv(builder_emit_prim(b1, body, #arrayMake, [], arr_f, sp), b1);
+  (b3, _n0, z_v) = unwrap_nv(builder_emit_const(b2, body, #int(0), int_f, sp), b2);
+  (b4, _n1, lim_v) = unwrap_nv(builder_emit_const(b3, body, #int(3), int_f, sp), b3);
+  (b5, tbody, tps) = unwrap_reg(builder_create_region(b4, #thetaBody, [param_spec_new(int_f)]), b4);
+  iv = tps[0] else #outOfBounds -> -1;
+  (b6, _nl, lv) = unwrap_nv(builder_emit_prim(b5, tbody, #arrayLen, [arr0], int_f, sp), b5);
+  (b7, _nc1, one_v) = unwrap_nv(builder_emit_const(b6, tbody, #int(1), int_f, sp), b6);
+  (b8, _nadd, next_iv) = unwrap_nv(builder_emit_prim(b7, tbody, #add, [iv, one_v], int_f, sp), b7);
+  (b9, _nadd2, _acc) = unwrap_nv(builder_emit_prim(b8, tbody, #add, [next_iv, lv], int_f, sp), b8);
+  (b10, _nlt, cond_v) = unwrap_nv(builder_emit_prim(b9, tbody, #lt, [next_iv, lim_v], bool_f, sp), b9);
+  b11 = unwrap_b(builder_set_region_results(b10, tbody, [cond_v, next_iv]), b10);
+  (b12, _nt, t_outs) = unwrap_nvs(builder_emit_theta(b11, body, tbody, [z_v], [int_f], sp), b11);
+  res_v = t_outs[0] else #outOfBounds -> -1;
+  b13 = unwrap_b(builder_set_region_results(b12, body, [res_v]), b12);
+  builder_finish(builder_set_entry(b13, fid))
+}
+
+/// Verifies `#theta` fixed-point handling preserves soundness on outer-captured allocations.
+test_theta_outer_capture_sound() -> bool {
+  m = build_theta_outer_capture_module();
+  (_rc, plan) = run_plan(m);
+  plan.value_card.len == m.values.len && plan.node_elisions.len == m.nodes.len
+} test { test_theta_outer_capture_sound() -> true }
+
+/// Builds a module with `#elseHandle` guarding `ArrayGet` over a fresh array allocated in `#elseBody`.
+local build_else_handle_module() -> ZirModule {
+  sp = span_synthetic();
+  arr_f = edge_fact_typed(#array(#int));
+  int_f = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, fid, body, _ps) = unwrap_fn(builder_begin_function(b0, sym_id(4), [], true, sp), b0);
+  (b2, eb, _eps) = unwrap_reg(builder_create_region(b1, #elseBody, []), b1);
+  (b3, _na, eb_arr) = unwrap_nv(builder_emit_prim(b2, eb, #arrayMake, [], arr_f, sp), b2);
+  (b4, _nz, eb_z) = unwrap_nv(builder_emit_const(b3, eb, #int(0), int_f, sp), b3);
+  (b5, _ng, gv) = unwrap_nv(builder_emit_prim(b4, eb, #arrayGet, [eb_arr, eb_z], int_f, sp), b4);
+  b6 = unwrap_b(builder_set_region_results(b5, eb, [gv]), b5);
+  (b7, eh, _hp) = unwrap_reg(
+    builder_create_region(b6, #elseHandler, [param_spec_new(edge_fact_typed(#atomAny))]),
+    b6,
+  );
+  (b8, _nf, fb_v) = unwrap_nv(builder_emit_const(b7, eh, #int(99), int_f, sp), b7);
+  b9 = unwrap_b(builder_set_region_results(b8, eh, [fb_v]), b8);
+  (b10, _neh, eh_outs) = unwrap_nvs(
+    builder_emit_else_handle(b9, body, eb, [ElseArm(atom: sym_id(10), handler: eh)], #none, [], [int_f], sp),
+    b9,
+  );
+  res_v = eh_outs[0] else #outOfBounds -> -1;
+  b11 = unwrap_b(builder_set_region_results(b10, body, [res_v]), b10);
+  builder_finish(builder_set_entry(b11, fid))
+}
+
+/// Verifies `#elseHandle` branch rollback + join produces a consistent plan.
+test_else_handle_plan() -> bool {
+  m = build_else_handle_module();
+  (_rc, plan) = run_plan(m);
+  plan.value_card.len == m.values.len && plan.region_elisions.len == m.regions.len
+} test { test_else_handle_plan() -> true }
+
+/// Builds a 2-function module: internal `helper(arr)` called with a fresh `#unique` array from `main`.
+local build_interproc_seed_module() -> ZirModule {
+  sp = span_synthetic();
+  arr_f = edge_fact_typed(#array(#int));
+  int_f = edge_fact_typed(#int);
+  b0 = builder_new();
+  (b1, helper_fid, h_body, h_ps) = unwrap_fn(
+    builder_begin_function(b0, sym_id(20), [param_spec_new(arr_f)], false, sp),
+    b0,
+  );
+  h_arr = h_ps[0] else #outOfBounds -> -1;
+  (b2, _nh1, c_v) = unwrap_nv(builder_emit_const(b1, h_body, #int(7), int_f, sp), b1);
+  (b3, _nh2, pushed) = unwrap_nv(builder_emit_prim(b2, h_body, #arrayPush, [h_arr, c_v], arr_f, sp), b2);
+  (b4, _nh3, hl) = unwrap_nv(builder_emit_prim(b3, h_body, #arrayLen, [pushed], int_f, sp), b3);
+  b5 = unwrap_b(builder_set_region_results(b4, h_body, [hl]), b4);
+  (b6, main_fid, m_body, _m_ps) = unwrap_fn(builder_begin_function(b5, sym_id(21), [], true, sp), b5);
+  (b7, _nm1, arr0) = unwrap_nv(builder_emit_prim(b6, m_body, #arrayMake, [], arr_f, sp), b6);
+  (b8, _nm2, call_outs) = unwrap_nvs(
+    builder_emit_apply(b7, m_body, #direct(helper_fid), [arr0], [int_f], sp),
+    b7,
+  );
+  res = call_outs[0] else #outOfBounds -> -1;
+  b9 = unwrap_b(builder_set_region_results(b8, m_body, [res]), b8);
+  builder_finish(builder_set_entry(b9, main_fid))
+}
+
+/// Verifies inter-procedural seed verification accepts sound `#unique` seeds and rejects forged ones.
+test_interproc_param_seeds_inductive_and_negative_control() -> bool {
+  m = build_interproc_seed_module();
+  (rc, _base_plan) = run_plan(m);
+  good_seeds: [[StaticCard]] = [[#unique], []];
+  good_ok = match verify_param_seeds_inductive(m, rc, good_seeds) {
+    #ok(p) -> p.stats.elided_cow_checks >= 1,
+    #err(_) -> false,
+  };
+  // Negative control: claiming `#unique` on an exported function parameter must fail closed.
+  m_exp = build_gamma_unique_join_module();
+  (rc_exp, _) = run_plan(m_exp);
+  forged_seeds: [[StaticCard]] = [[#unique]];
+  forged_rejected = match verify_param_seeds_inductive(m_exp, rc_exp, forged_seeds) {
+    #ok(_) -> false,
+    #err(v) -> v.func == 0 && v.param_index == 0,
+  };
+  seeded_ok = match plan_static_memory_with_seeds(m, rc, good_seeds) {
+    #ok(p_seeded) -> p_seeded.stats.elided_cow_checks >= 1,
+    #err(_) -> false,
+  };
+  good_ok && forged_rejected && seeded_ok
+} test { test_interproc_param_seeds_inductive_and_negative_control() -> true }
