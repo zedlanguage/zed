@@ -2,6 +2,7 @@
 //! membership (`in` / `not in`), float-key NaN exclusion, and `finite()`
 //! enforcement for `zed-check`.
 
+pub(crate) mod const_map;
 mod ctors;
 pub(crate) mod map_guarantee;
 pub(crate) mod patch_splice;

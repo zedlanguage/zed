@@ -391,6 +391,7 @@ enum MapLitKey {
     Str(String),
     Bool(bool),
     Atom(SymId),
+    Tuple(Vec<MapLitKey>),
 }
 
 fn static_map_lit_key(inputs: &CheckInputs<'_>, mut key: ExprId) -> Option<MapLitKey> {
@@ -406,6 +407,13 @@ fn static_map_lit_key(inputs: &CheckInputs<'_>, mut key: ExprId) -> Option<MapLi
         }
         Expr::Bool(b) => Some(MapLitKey::Bool(*b)),
         Expr::Atom(sym) => Some(MapLitKey::Atom(*sym)),
+        Expr::Tuple(es) => {
+            let mut out = Vec::with_capacity(es.len());
+            for &sub in es {
+                out.push(static_map_lit_key(inputs, sub)?);
+            }
+            Some(MapLitKey::Tuple(out))
+        }
         _ => None,
     }
 }

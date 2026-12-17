@@ -14,6 +14,8 @@ import check.env.tx_ops.{type_env_begin_tx, type_env_set_expr_type};
 
 import check.infer_call.{enter_lambda_env, resolve_builtin_coll_ctor};
 
+import check.coll_ops.map_guarantee.{static_const_map_key_tag};
+
 import check.infer_facet.{check_without_removable, finish_empty_display};
 
 import check.infer_lambda_inter.{try_enter_lambda_inter_env};
@@ -426,22 +428,6 @@ local enter_call_step(
   },
 };
 
-/// Extracts a canonical literal key tag for duplicate map-display detection (`SPEC-04`).
-local static_map_lit_key_tag(inputs: CheckInputs, eid: ExprId) -> Utf8String | #none {
-  ex = arena_expr(inputs.ast, eid);
-  match ex {
-    #int(sym) -> "i:" ++ (interner_resolve(inputs.interner, sym) else #none -> ""),
-    #string(sym) -> "s:" ++ (interner_resolve(inputs.interner, sym) else #none -> ""),
-    #bool(b) -> if b then "b:1" else "b:0",
-    #atom(sym) -> "a:" ++ (interner_resolve(inputs.interner, sym) else #none -> ""),
-    #unary(u) -> if u.op == #neg then match arena_expr(inputs.ast, u.operand) {
-      #int(sym) -> "i:-" ++ (interner_resolve(inputs.interner, sym) else #none -> ""),
-      _ -> #none,
-    } else #none,
-    _ -> #none,
-  }
-}
-
 /// Rejects duplicate static literal keys in a map display (`E_DUP_MAP_KEY`, `SPEC-04`).
 local check_dup_map_lit_keys(
   env0: TypeEnv,
@@ -454,7 +440,7 @@ local check_dup_map_lit_keys(
   while i < ks.len;
   k = ks[i] else #outOfBounds -> -1;
   sp = sps[i] else #outOfBounds -> span_synthetic();
-  tag = static_map_lit_key_tag(inputs, k);
+  tag = static_const_map_key_tag(inputs.ast, inputs.interner, k);
   (e', seen') = match tag {
     #none -> (e, seen),
     t -> if seen.contains(t) then (

@@ -17,7 +17,11 @@ import domains.interval.{iv_as_singleton};
 
 import intern.interner.{StringInterner};
 
+import check.coll_ops.map_guarantee.{try_lookup_const_map_display};
+
 import span.types.{Span};
+
+import syntax.ast.{AstArena};
 
 import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
 
@@ -245,6 +249,7 @@ local index_coll_op(arena: TypeArena, pure_r: TypeId) -> CollectionOp | #none = 
 /// Pair `(updated_env, result_ty)`.
 check_index_op(
   env0: TypeEnv,
+  ast: AstArena,
   interner: StringInterner,
   id: ExprId,
   recv_ty: TypeId,
@@ -258,6 +263,7 @@ check_index_op(
     match tup_el {
       #none -> check_coll_index_op(
         env0 with { arena = ar_t },
+        ast,
         interner,
         id,
         recv_ty,
@@ -280,6 +286,7 @@ check_index_op(
 /// Checks collection indexing once tuple constant-indexing has been ruled out.
 local check_coll_index_op(
   env: TypeEnv,
+  ast: AstArena,
   interner: StringInterner,
   id: ExprId,
   recv_ty: TypeId,
@@ -305,12 +312,31 @@ local check_coll_index_op(
     (push_constrained_diag(env, interner, d), env.arena.never)
   },
   cop -> {
-    ai = extract_atoms(env.arena, idx_ty);
-    pi = without_atoms(ai.arena, idx_ty);
-    (ar_m, bub) = merge_operand_atoms(pi.arena, env.errs_sym, [atoms_r, ai.id]);
-    lo = classify_lookup(ar_m, pure_r.raw, pi.id.raw);
-    env1 = env with { arena = lo.arena, coll_ops = env.coll_ops.set(id, cop) };
-    match lo.outcome {
+    (ar_m, bub, key_ty) = match cop {
+      (#mapGet | #setGet) -> (env.arena, atoms_r, idx_ty),
+      _ -> {
+        ai = extract_atoms(env.arena, idx_ty);
+        pi = without_atoms(ai.arena, idx_ty);
+        (ar_b, b_id) = merge_operand_atoms(pi.arena, env.errs_sym, [atoms_r, ai.id]);
+        (ar_b, b_id, pi.id)
+      },
+    };
+    const_out = if cop == #mapGet then try_lookup_const_map_display(
+      ast,
+      interner,
+      env.expr_types,
+      id,
+    ) else #none;
+    (ar_l, outcome) = match const_out {
+      #none -> {
+        lo = classify_lookup(ar_m, pure_r.raw, key_ty.raw);
+        (lo.arena, lo.outcome)
+      },
+      #total(v) -> (ar_m, #total(v)),
+      #alwaysMiss -> (ar_m, #alwaysMiss),
+    };
+    env1 = env with { arena = ar_l, coll_ops = env.coll_ops.set(id, cop) };
+    match outcome {
       #total(v) -> {
         (ar2, res) = coll_with_atoms(env1.arena, TypeId(raw: v), bub);
         (env1 with { arena = ar2 }, res)
@@ -326,7 +352,7 @@ local check_coll_index_op(
           interner,
           span,
           "[]",
-          [pure_r, pi.id],
+          [pure_r, key_ty],
           "key type is provably disjoint from the collection's permitted domain",
         );
         (push_constrained_diag(env1, interner, d), env1.arena.never)
@@ -337,7 +363,7 @@ local check_coll_index_op(
           interner,
           span,
           "[]",
-          [pure_r, pi.id],
+          [pure_r, key_ty],
           "receiver is not an indexable collection",
         );
         (push_constrained_diag(env1, interner, d), env1.arena.never)

@@ -11,7 +11,7 @@ import check.s5b_core.env_tx.{env_mark_unreachable};
 
 import domains.interval.{iv_as_singleton};
 
-import intern.interner.{interner_resolve};
+import intern.interner.{StringInterner, interner_resolve};
 
 import resolve.lookup.{ResolvedUnit};
 
@@ -241,4 +241,86 @@ narrow_map_cond(env: TypeEnv, ctx: NarrowCtx, expr_id: ExprId, pol: bool) -> Typ
     } else { env },
   },
   _ -> env,
+};
+
+/// Extracts a canonical key tag from a static constant map key expression (int, negative int, string, bool,
+/// atom, or flat tuple/unit of scalars).
+static_const_map_key_tag(ast: AstArena, interner: StringInterner, eid0: ExprId) -> Utf8String | #none {
+  eid = loop {
+    initial .cur = eid0;
+    while match arena_expr(ast, cur) { #annotated(_) -> true, _ -> false };
+    cur' = match arena_expr(ast, cur) { #annotated(a) -> a.expr, _ -> cur };
+  }.cur;
+  match arena_expr(ast, eid) {
+    #int(sym) -> "i:" ++ (interner_resolve(interner, sym) else #none -> ""),
+    #string(sym) -> "s:" ++ (interner_resolve(interner, sym) else #none -> ""),
+    #bool(b) -> if b then "b:1" else "b:0",
+    #atom(sym) -> "a:" ++ (interner_resolve(interner, sym) else #none -> ""),
+    #unary(u) -> if u.op == #neg then match arena_expr(ast, u.operand) {
+      #int(sym) -> "i:-" ++ (interner_resolve(interner, sym) else #none -> ""),
+      _ -> #none,
+    } else #none,
+    #tuple(es) -> {
+      st = loop i {
+        initial .acc = "";
+        initial .ok = true;
+        while i < es.len && ok;
+        sub = es[i] else #outOfBounds -> -1;
+        t = match arena_expr(ast, sub) {
+          #int(sym) -> "i:" ++ (interner_resolve(interner, sym) else #none -> ""),
+          #string(sym) -> "s:" ++ (interner_resolve(interner, sym) else #none -> ""),
+          #bool(b) -> if b then "b:1" else "b:0",
+          #atom(sym) -> "a:" ++ (interner_resolve(interner, sym) else #none -> ""),
+          _ -> #none,
+        };
+        match t {
+          #none -> {
+            ok' = false;
+          },
+          s -> {
+            acc' = if i == 0 then s else acc ++ "," ++ s;
+          },
+        };
+      };
+      if !st.ok then #none else "t(" ++ st.acc ++ ")"
+    },
+    _ -> #none,
+  }
+}
+
+/// Attempts an exact per-key lookup on an inline constant map literal `{ k -> v }[key]`, enabling total
+/// string/atom/int/tuple lookups and exact value narrowing in selfhost.
+try_lookup_const_map_display(
+  ast: AstArena,
+  interner: StringInterner,
+  expr_types: Map(ExprId, TypeId),
+  id: ExprId,
+) -> #total(int) | #alwaysMiss | #none = match arena_expr(ast, id) {
+  #index(ix) -> match static_const_map_key_tag(ast, interner, ix.index) {
+    #none -> #none,
+    ktag -> match arena_expr(ast, ix.receiver) {
+      #display(d) -> match d {
+        #map(entries) -> {
+          st = loop i {
+            initial .hit: int | #none = #none;
+            initial .all_const = true;
+            while i < entries.len && all_const;
+            (ke, ve) = entries[i] else #outOfBounds -> (-1, -1);
+            match static_const_map_key_tag(ast, interner, ke) {
+              #none -> {
+                all_const' = false;
+              },
+              etag -> if etag == ktag {
+                hit' = match expr_types[ve] { #notFound -> #none, vt -> vt.raw };
+              },
+            };
+          };
+          if !st.all_const then #none else match st.hit { #none -> #alwaysMiss, vraw -> #total(vraw) }
+        },
+        _ -> #none,
+      },
+      _ -> #none,
+    },
+  },
+  _ -> #none,
 };

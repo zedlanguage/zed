@@ -257,6 +257,6 @@ finish_index_expr(
   idx_ty: TypeId,
   span: Span,
 ) -> (TypeEnv, TypeId) {
-  (env1, ty) = check_index_op(env, inputs.interner, id, recv_ty, idx_ty, span);
+  (env1, ty) = check_index_op(env, inputs.ast, inputs.interner, id, recv_ty, idx_ty, span);
   (type_env_set_expr_type(env1, id, ty), ty)
 }
