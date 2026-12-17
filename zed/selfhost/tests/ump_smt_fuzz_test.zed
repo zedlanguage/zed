@@ -1,0 +1,346 @@
+//! UMP-6A Pure-Zed QF_LIA/QF_BV Key-Collision Witness Generator, Algebraic Law M2a/M3 Fuzzer, 210-Mutation
+//! `memory_plan_check` Forgery Fuzzer, and Bit-for-Bit Rust BLAKE3 Parity Suite.
+
+import hash.digest.{Digest, digest_eq, digest_from_hex, digest_zero};
+
+import intern.interner.{interner_new};
+
+import verify.memory_plan_check.{
+  MemoryPlanCert,
+  build_memory_plan_cert,
+  compute_memory_plan_cert_digest,
+  verify_memory_plan_cert_against_truth,
+};
+
+import zir.builder.{builder_finish, builder_new};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticCard,
+  StaticMemoryPlan,
+  StaticMemoryPlanStats,
+  StaticPlacement,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+  static_memory_plan_digest,
+};
+
+/// Signed 64-bit minimum (`-2^63`).
+local I64_MIN = -9223372036854775808;
+
+/// Signed 64-bit maximum (`2^63 - 1`).
+local I64_MAX = 9223372036854775807;
+
+/// Bit-width of `int64` modular arithmetic (`2^64`).
+local BV64_BITS = 64;
+
+/// Low-bit mask for signed 64-bit wraparound arithmetic (`2^64 - 1`).
+local BV64_MOD = 18446744073709551616;
+
+/// Half modulus (`2^63`) for signed two's-complement projection.
+local BV64_HALF = 9223372036854775808;
+
+/// Number of deterministic certificate forgery mutations verified.
+local FORGERY_TRIALS = 210;
+
+/// Expected Rust `StaticMemoryPlan::digest()` hex for the pinned cross-language vector.
+local RUST_PLAN_DIGEST_HEX = "384ab5dea733579b1a14527f331b9e0051e1b2dc49401f22eea0be66b85bc50b";
+
+/// Expected Rust `compute_memory_plan_cert_digest(ZERO, pd)` hex for the pinned vector.
+local RUST_CERT_DIGEST_HEX = "25746164996afc50af5da6ed9d9b9ff1ae67cd6d15015c1f5e0e844b33eb85ff";
+
+/// Projects an arbitrary-precision integer into signed 64-bit two's-complement space (`[-2^63, 2^63 - 1]`).
+local wrap_i64(x: int) -> int {
+  r = x mod BV64_MOD;
+  u = if r < 0 then r + BV64_MOD else r;
+  if u >= BV64_HALF then u - BV64_MOD else u
+}
+
+/// Evaluates affine key map `f(i) = (a * i + b) zm 2^64` in signed 64-bit arithmetic.
+local affine_bv64(a: int, b: int, idx: int) -> int = wrap_i64(a * idx + b);
+
+/// Computes the 2-adic valuation `v_2(a)` (number of trailing zero bits) for non-zero `a`.
+local tz_count(a: int) -> int {
+  abs_a = if a < 0 then -a else a;
+  if abs_a == 0 { BV64_BITS } else {
+    loop {
+      initial .cur = abs_a;
+      initial .k = 0;
+      while cur mod 2 == 0 && k < BV64_BITS;
+      cur' = cur div 2;
+      k' = k + 1;
+    }.k
+  }
+}
+
+/// QF_BV / QF_LIA solver: given affine key `f(i) = a * i + b (zm 2^64)` and `i1`, returns a distinct
+/// collision partner `i2 != i1` satisfying `f(i1) == f(i2) (zm 2^64)` whenever `a` is even (`v_2(a) > 0`), or
+/// `#injective` when `a` is odd (bijection on `Z / 2^64 Z`).
+local solve_bv64_collision(a: int, i1: int) -> int | #injective {
+  k = tz_count(a);
+  if k <= 0 || k > BV64_BITS { #injective } else {
+    shift = BV64_BITS - k;
+    step = shl(1, shift);
+    wrap_i64(i1 + step)
+  }
+}
+
+/// Verifies QF_BV/QF_LIA key-collision witnesses across even/odd multipliers and `I64_MIN`/`I64_MAX`
+/// wraparound boundaries.
+test_smt_bv64_collision_witnesses() -> bool {
+  evens = [2, 4, 6, 8, 12, 16, 64, 1024, -2, -16, I64_MIN];
+  even_ok = loop i {
+    initial .ok = true;
+    while i < evens.len && ok;
+    a = evens[i] else #outOfBounds -> 2;
+    b = i * 37 - 11;
+    i1 = if i mod 2 == 0 then I64_MIN + i else I64_MAX - i;
+    ok' = match solve_bv64_collision(a, i1) {
+      #injective -> false,
+      i2 -> i2 != i1 && affine_bv64(a, b, i1) == affine_bv64(a, b, i2),
+    };
+  }.ok;
+  odds = [1, 3, 5, 7, -1, -9, I64_MAX];
+  odd_ok = loop i {
+    initial .ok = true;
+    while i < odds.len && ok;
+    a = odds[i] else #outOfBounds -> 1;
+    ok' = match solve_bv64_collision(a, i) { #injective -> true, _ -> false };
+  }.ok;
+  even_ok && odd_ok
+}
+
+/// Verifies Law M2a (duplicate-key last-write-wins equivalence, `#notFound` holes, empty map) and Law M3 (Set
+/// idempotence under colliding keys and empty set).
+test_law_m2a_and_m3_collision_fuzz() -> bool {
+  empty_m: Map(int, int) = {};
+  empty_hit = match empty_m.get(0) { #notFound -> true, _ -> false };
+  empty_s: Set(int) = Set();
+  empty_set_ok = empty_s.len == 0 && !empty_s.contains(0);
+
+  m_res = loop i {
+    initial .m: Map(int, int) = {};
+    initial .ok = true;
+    while i < 32 && ok;
+    a = (i + 1) * 2;
+    b = i * 13 + 7;
+    i1 = i * 5 - 10;
+    i2 = match solve_bv64_collision(a, i1) { #injective -> i1, v -> v };
+    k1 = affine_bv64(a, b, i1);
+    k2 = affine_bv64(a, b, i2);
+    m1 = m.set(k1, i * 100 + 1);
+    m2 = m1.set(k2, i * 100 + 2);
+    got = m2.get(k1) else #notFound -> -1;
+    neighbor_ok = match m2.get(k1 + 1) { #notFound -> true, v -> v > 0 };
+    ok' = k1 == k2 && got == i * 100 + 2 && neighbor_ok;
+    m' = m2;
+  };
+
+  s_res = loop i {
+    initial .s: Set(int) = Set();
+    initial .ok = true;
+    while i < 32 && ok;
+    k = affine_bv64(4, 19, i);
+    k_dup = affine_bv64(4, 19, match solve_bv64_collision(4, i) { #injective -> i, v -> v });
+    s1 = s.insert(k);
+    s2 = s1.insert(k_dup);
+    ok' = k == k_dup && s1.len == s2.len && s2.contains(k);
+    s' = s2;
+  };
+  empty_hit && empty_set_ok && m_res.ok && s_res.ok
+}
+
+/// Zeroed [StaticMemoryPlanStats] helper.
+local empty_stats() -> StaticMemoryPlanStats = StaticMemoryPlanStats(
+  unique_values: 0,
+  known_shared_values: 0,
+  borrowed_values: 0,
+  stack_local_values: 0,
+  elided_cow_checks: 0,
+  unconditional_reuses: 0,
+  unconditional_dismantles: 0,
+  unique_drops: 0,
+  shared_drops: 0,
+);
+
+/// Builds the pinned cross-language `StaticMemoryPlan` vector matching Rust
+/// `cross_language_blake3_commitment_vector`.
+local make_pinned_plan() -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [#scalar, #unique],
+  value_placement: [#register, #heap],
+  node_elisions: [node_elision_plan_empty() with { elide_cow_check = true }],
+  region_elisions: [region_elision_plan_empty()],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: empty_stats(),
+);
+
+/// Verifies bit-for-bit BLAKE3-256 parity between pure-Zed `static_memory_plan_digest` /
+/// `compute_memory_plan_cert_digest` and Rust `zed-zir` / `zed-verify`.
+test_rust_blake3_commitment_parity() -> bool {
+  plan = make_pinned_plan();
+  pd = static_memory_plan_digest(plan);
+  cd = compute_memory_plan_cert_digest(digest_zero(), pd);
+  exp_pd = match digest_from_hex(RUST_PLAN_DIGEST_HEX) {
+    Digest(bytes:) -> Digest(bytes:),
+    _ -> digest_zero(),
+  };
+  exp_cd = match digest_from_hex(RUST_CERT_DIGEST_HEX) {
+    Digest(bytes:) -> Digest(bytes:),
+    _ -> digest_zero(),
+  };
+  digest_eq(pd, exp_pd) && digest_eq(cd, exp_cd)
+}
+
+/// Builds a baseline conservative `StaticMemoryPlan` with 4 values, 2 nodes, and 2 regions for forgery
+/// fuzzing.
+local make_base_plan() -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [#scalar, #dynamic, #knownShared, #borrowed],
+  value_placement: [#register, #heap, #heap, #heap],
+  node_elisions: [node_elision_plan_empty(), node_elision_plan_empty()],
+  region_elisions: [region_elision_plan_empty(), region_elision_plan_empty()],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: empty_stats(),
+);
+
+/// Applies one deterministic unsound forgery mutation to [base] for trial [t] and verifies fail-closed
+/// rejection by `verify_memory_plan_cert_against_truth`.
+local check_one_forgery_rejected(base: StaticMemoryPlan, valid_cert: MemoryPlanCert, t: int) -> bool {
+  zm = builder_finish(builder_new());
+  it = interner_new();
+  kind = t mod 7;
+  if kind == 0 {
+    // Mutate cert digest directly (module, plan, or cert digest).
+    bad_d = static_memory_plan_digest(base);
+    bad_c = if t mod 3 == 0 { valid_cert with { module_digest = bad_d } } else if t mod 3 == 1 {
+      valid_cert with { plan_digest = digest_zero() }
+    } else { valid_cert with { cert_digest = digest_zero() } };
+    match verify_memory_plan_cert_against_truth(zm, it, base, base, bad_c) { #ok -> false, #err(_) -> true }
+  } else if kind == 1 {
+    // Forge Stronger StaticCard (#unique on scalar/dynamic/knownShared/borrowed).
+    idx = t mod 4;
+    vc = base.value_card.set(idx, #unique) else #outOfBounds -> base.value_card;
+    fp = base with { value_card = vc };
+    match build_memory_plan_cert(zm, it, fp) {
+      #err(_) -> true,
+      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+        #ok -> false,
+        #err(_) -> true,
+      },
+    }
+  } else if kind == 2 {
+    // Forge StackLocal or RegionArena placement on Register/Heap value.
+    idx = t mod 4;
+    pl = if t mod 2 == 0 then #stackLocal(0) else #regionArena(0);
+    vp = base.value_placement.set(idx, pl) else #outOfBounds -> base.value_placement;
+    fp = base with { value_placement = vp };
+    match build_memory_plan_cert(zm, it, fp) {
+      #err(_) -> true,
+      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+        #ok -> false,
+        #err(_) -> true,
+      },
+    }
+  } else if kind == 3 {
+    // Forge NodeElisionPlan boolean flags.
+    idx = t mod 2;
+    sub = t mod 3;
+    def_el = node_elision_plan_empty();
+    bad_el = if sub == 0 { def_el with { elide_cow_check = true } } else if sub == 1 {
+      def_el with { unconditional_reuse = true }
+    } else { def_el with { unconditional_dismantle = true } };
+    ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> base.node_elisions;
+    fp = base with { node_elisions = ne };
+    match build_memory_plan_cert(zm, it, fp) {
+      #err(_) -> true,
+      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+        #ok -> false,
+        #err(_) -> true,
+      },
+    }
+  } else if kind == 4 {
+    // Forge NodeElisionPlan drop masks.
+    idx = t mod 2;
+    sub = t mod 4;
+    bit = shl(1, t mod 16);
+    def_el = node_elision_plan_empty();
+    bad_el = if sub == 0 { def_el with { unique_pre_drop_mask = bit } } else if sub == 1 {
+      def_el with { unique_post_drop_mask = bit }
+    } else if sub == 2 { def_el with { shared_pre_drop_mask = bit } } else {
+      def_el with { shared_post_drop_mask = bit }
+    };
+    ne = base.node_elisions.set(idx, bad_el) else #outOfBounds -> base.node_elisions;
+    fp = base with { node_elisions = ne };
+    match build_memory_plan_cert(zm, it, fp) {
+      #err(_) -> true,
+      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+        #ok -> false,
+        #err(_) -> true,
+      },
+    }
+  } else if kind == 5 {
+    // Forge RegionElisionPlan entry/exit drop masks.
+    idx = t mod 2;
+    sub = t mod 4;
+    bit = shl(1, t mod 16);
+    def_re = region_elision_plan_empty();
+    bad_re = if sub == 0 { def_re with { unique_entry_drop_mask = bit } } else if sub == 1 {
+      def_re with { shared_entry_drop_mask = bit }
+    } else if sub == 2 { def_re with { unique_exit_drop_mask = bit } } else {
+      def_re with { shared_exit_drop_mask = bit }
+    };
+    re = base.region_elisions.set(idx, bad_re) else #outOfBounds -> base.region_elisions;
+    fp = base with { region_elisions = re };
+    match build_memory_plan_cert(zm, it, fp) {
+      #err(_) -> true,
+      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+        #ok -> false,
+        #err(_) -> true,
+      },
+    }
+  } else {
+    // Forge table length mismatch.
+    fp = base with { value_card = [#scalar] };
+    match build_memory_plan_cert(zm, it, fp) {
+      #err(_) -> true,
+      #ok(fc) -> match verify_memory_plan_cert_against_truth(zm, it, fp, base, fc) {
+        #ok -> false,
+        #err(_) -> true,
+      },
+    }
+  }
+}
+
+/// Runs 210 deterministic certificate forgery mutations against pure-Zed `memory_plan_check.zed` asserting
+/// 100% fail-closed rejection (0 false accepts).
+test_210_pure_zed_cert_forgeries_rejected() -> bool {
+  zm = builder_finish(builder_new());
+  it = interner_new();
+  base = make_base_plan();
+  match build_memory_plan_cert(zm, it, base) {
+    #err(_) -> false,
+    #ok(valid_cert) -> {
+      base_ok = match verify_memory_plan_cert_against_truth(zm, it, base, base, valid_cert) {
+        #ok -> true,
+        #err(_) -> false,
+      };
+      all_rej = loop t {
+        initial .ok = base_ok;
+        while t < FORGERY_TRIALS && ok;
+        ok' = check_one_forgery_rejected(base, valid_cert, t);
+      }.ok;
+      all_rej
+    },
+  }
+}
+
+/// 4-way differential parity entry point (`0` iff all UMP-6A pure-Zed checks pass).
+main() -> int {
+  ok = test_smt_bv64_collision_witnesses()
+    && test_law_m2a_and_m3_collision_fuzz()
+    && test_rust_blake3_commitment_parity()
+    && test_210_pure_zed_cert_forgeries_rejected();
+  if ok { 0 } else { 1 }
+}
