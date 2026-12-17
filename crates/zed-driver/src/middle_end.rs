@@ -14,6 +14,8 @@ pub mod reuse_fuse_pass;
 mod sm_fuse_pass;
 pub mod strategy_driver;
 pub mod stream_fuse_pass;
+/// Certified UMP-8 universal carrier & multi-stage codec fusion middle-end pass.
+pub mod ump8_carrier_codec_pass;
 /// Certified UMP-3A inter-procedural SROA middle-end pass.
 pub mod ump_interproc_sroa_pass;
 /// Certified UMP-2 polyvariant Perceus ownership specialization middle-end pass.
@@ -432,21 +434,21 @@ fn run_egraph_and_fusion_passes(
     rc: &mut ModuleRcPlan,
     interner: &Interner,
     schedule: &StrategySchedule,
-    allow_rec_transform: bool,
+    allow: bool,
     report: &mut MiddleEndReport,
 ) -> Result<Vec<EGraphCertEntry>, DriverError> {
     let mut needs_rc =
-        cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow_rec_transform, report)?;
-    needs_rc |= sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow_rec_transform)?;
-    if allow_rec_transform {
+        cross_fn_fuse_pass::run_cross_fn_fuse_pass(opt, rc, interner, allow, report)?;
+    needs_rc |= sm_fuse_pass::run_sm_fuse_pass(opt, rc, interner, allow)?;
+    if allow {
         let inl = zed_opt::inline_small_helpers(opt, &zed_opt::InlineSmallConfig::default());
         report.inlined_small_helpers += inl.inlined_calls;
         report.folded_small_projections += inl.folded_tuple_gets + inl.folded_record_gets;
         needs_rc |= inl.inlined_calls > 0;
     }
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
-    let fp = run_rec_dp_pass(opt, rc, interner, allow_rec_transform, report)
-        .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow_rec_transform, report))
+    let fp = run_rec_dp_pass(opt, rc, interner, allow, report)
+        .and_then(|()| run_contify_scc_pass(opt, rc, interner, allow, report))
         .and_then(|()| {
             apply_fold_plans(opt, Determinism::BitIdentical).map_err(DriverError::from)
         })?;
@@ -466,17 +468,15 @@ fn run_egraph_and_fusion_passes(
     report.egraph_certs_verified = eg.certs.len();
     report.egraph_newton_sccs = eg.newton_sccs;
     if let Some(spliced) = eg.module {
-        *opt = spliced;
-        *rc = ModuleRcPlan::default();
-        needs_rc = true;
+        (*opt, *rc, needs_rc) = (spliced, ModuleRcPlan::default(), true);
     }
-    let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(opt, interner, allow_rec_transform)?;
+    let rf = reuse_fuse_pass::run_reuse_fuse_pass_opts(opt, interner, allow)?;
     reuse_fuse_pass::record_report(report, rf.stats);
-    rf.replaced.into_iter().for_each(|(rf_mod, rf_rc)| {
+    if let Some((rf_mod, rf_rc)) = rf.replaced {
         (*opt, *rc) = (rf_mod, rf_rc);
-    });
+    }
     needs_rc |= run_reactive_and_stream_passes(opt, rc, interner, report)?;
-    needs_rc |= allow_rec_transform && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
+    needs_rc |= allow && zed_opt::inline_small_leaf_calls(opt).calls_inlined > 0;
     needs_rc |= zed_opt::lower_const_maps_validated(opt, interner).changed();
     let had_ddg = !opt.ddg_ranks.is_empty();
     needs_rc |= zed_opt::unpack_theta_aggregate_state_validated(opt).slots_unpacked > 0;
@@ -485,8 +485,9 @@ fn run_egraph_and_fusion_passes(
     if needs_rc {
         reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
     }
-    ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow_rec_transform, report)?;
-    ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow_rec_transform, report)?;
+    ump8_carrier_codec_pass::run_pass(opt, rc, interner, allow, report)
+        .and_then(|_| ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow, report))
+        .and_then(|_| ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow, report))?;
     Ok(eg.certs)
 }
 
