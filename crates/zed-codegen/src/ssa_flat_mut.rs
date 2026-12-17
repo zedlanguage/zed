@@ -38,7 +38,7 @@ pub(crate) fn prefer_inline_fast_path<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -
         && fl.mctx.zir.nodes.len() <= LARGE_MODULE_NODE_CAP
 }
 
-pub(crate) fn in_hot_loop<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+fn in_direct_loop<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
     fl.mctx.ext.theta_depth > 0
         || fl
             .tail_loop
@@ -46,8 +46,21 @@ pub(crate) fn in_hot_loop<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
             .is_some_and(|tl| tl.plan.has_self_tail())
 }
 
+pub(crate) fn in_hot_loop<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+    in_direct_loop(fl)
+        || fl
+            .mctx
+            .ext
+            .loop_hot_funcs
+            .is_hot(fl.mctx.ext.active_func_id)
+}
+
 pub(crate) fn in_hot_loop_or_small_module<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
-    prefer_inline_fast_path(fl) || in_hot_loop(fl)
+    in_hot_loop(fl) || prefer_inline_fast_path(fl)
+}
+
+pub(crate) fn in_direct_loop_or_small_module<M: Module>(fl: &FuncLowerCtx<'_, '_, M>) -> bool {
+    in_direct_loop(fl) || prefer_inline_fast_path(fl)
 }
 
 fn guard_heap_tag_nonempty<M: Module>(
@@ -356,7 +369,7 @@ fn emit_inline_rc_step<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, vid: ValueId
     let SsaVal::Word(wt, wp) = fl.val(vid) else {
         return;
     };
-    if !in_hot_loop_or_small_module(fl) {
+    if !in_direct_loop_or_small_module(fl) {
         emit_heap_guarded_rc_call(fl, sym, wt, wp);
         return;
     }
@@ -472,29 +485,14 @@ mod tests {
         let mut large = build_two_fn_rec_module(super::LARGE_MODULE_NODE_CAP + 4);
         assert!(large.funcs.len() <= super::LARGE_MODULE_INLINE_CAP);
         assert!(large.nodes.len() > super::LARGE_MODULE_NODE_CAP);
-        assert!(!has_eligible_leaf_calls(&large));
-        assert_eq!(inline_small_leaf_calls(&mut large), 0);
+        assert!(has_eligible_leaf_calls(&large));
+        assert_eq!(inline_small_leaf_calls(&mut large), 1);
 
-        let rc_small = plan_module_rc(&small).unwrap();
-        let clif_small = dump_module_clif(
-            &small,
-            &rc_small,
-            AtomTable::default(),
-            OptLevel::Speed,
-            true,
-        )
-        .unwrap();
-        assert!(clif_small.contains("ushr"));
-
-        let rc_large = plan_module_rc(&large).unwrap();
-        let clif_large = dump_module_clif(
-            &large,
-            &rc_large,
-            AtomTable::default(),
-            OptLevel::Speed,
-            true,
-        )
-        .unwrap();
-        assert!(!clif_large.contains("ushr"));
+        let dump = |m: &zed_zir::ZirModule| {
+            let rc = plan_module_rc(m).unwrap();
+            dump_module_clif(m, &rc, AtomTable::default(), OptLevel::Speed, true).unwrap()
+        };
+        assert!(dump(&small).contains("ushr"));
+        assert!(!dump(&large).contains("ushr"));
     }
 }

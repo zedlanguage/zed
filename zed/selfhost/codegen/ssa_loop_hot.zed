@@ -1,0 +1,430 @@
+//! Inter-procedural `O(V + E)` call-graph loop-reachability analysis (`Wave O32b`).
+//!
+//! Identifies functions transitively called from any `Theta` loop body or self-tail-recursive function so
+//! modular multi-function programs unlock inline fast paths on compact hot helpers without bloating cold
+//! setup code.
+//!
+//! Mirrors: crates/zed-codegen/src/ssa_loop_hot.rs
+
+import zir.ir.{ZirModule, zir_else_arms, zir_module_new, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId};
+
+import zir.ir_ops.{IdSpan};
+
+/// Maximum ZIR node count for a loop-reachable helper function to receive speculative Tier-1 inline fast
+/// paths outside its own `Theta` / self-tail loops.
+HOT_HELPER_MAX_NODES = 48;
+
+/// Sentinel invalid region id returned when popping from an empty traversal stack.
+local INVALID_REGION_ID = -1;
+
+/// Sentinel invalid node id returned on out-of-bounds node array access.
+local INVALID_NODE_ID = -1;
+
+/// Sentinel invalid function index returned on out-of-bounds queue access.
+local INVALID_FUNC_IDX = -1;
+
+/// Precomputed `O(1)` lookup table of functions transitively reachable from a loop body.
+struct LoopHotFuncs { hot: [bool] }
+
+/// Returns an empty [LoopHotFuncs] table with zero hot functions.
+loop_hot_funcs_empty() -> LoopHotFuncs {
+  LoopHotFuncs(hot: [])
+}
+
+/// Returns `true` when a loop-reachable function with [node_count] ZIR nodes qualifies as a compact hot
+/// helper under the Wave O32b size budget.
+is_compact_loop_hot_helper(reachable_from_loop: bool, node_count: int) -> bool = reachable_from_loop
+  && node_count >= 0
+  && node_count <= HOT_HELPER_MAX_NODES;
+
+/// Returns `true` when [fid] is transitively reachable from a loop body and within the helper size cap.
+loop_hot_funcs_is_hot(table: LoopHotFuncs, fid: #none | #some(FuncId)) -> bool = match fid {
+  #none -> false,
+  #some(idx) -> table.hot[idx] else #outOfBounds -> false,
+};
+
+/// Computes loop-reachable compact helper functions for [zir] in deterministic `O(V + E)` time.
+loop_hot_funcs_build(zir: ZirModule) -> LoopHotFuncs {
+  n = zir.funcs.len;
+  if n == 0 { loop_hot_funcs_empty() } else {
+    init_adj = init_empty_adj(n);
+    init_hot = init_false_flags(n);
+    scanned = scan_all_funcs(zir, n, init_adj, init_hot);
+    reached = propagate_loop_hot_bfs(scanned.adj, scanned.hot, scanned.queue);
+    capped = apply_helper_size_cap(zir, reached);
+    LoopHotFuncs(hot: capped)
+  }
+}
+
+/// Allocates [n] empty callee adjacency lists.
+local init_empty_adj(n: int) -> [[int]] {
+  loop i {
+    initial .adj: [[int]] = [];
+    while i < n;
+    adj' = adj.push([]);
+  }.adj
+}
+
+/// Allocates [n] `false` boolean flags.
+local init_false_flags(n: int) -> [bool] {
+  loop i {
+    initial .flags: [bool] = [];
+    while i < n;
+    flags' = flags.push(false);
+  }.flags
+}
+
+/// Intermediate call-graph scan result before BFS propagation.
+local struct CallGraphScan { adj: [[int]], hot: [bool], queue: [int] }
+
+/// Scans every function in [zir] to build direct call adjacency lists and seed loop-hot callees.
+local scan_all_funcs(zir: ZirModule, n: int, adj0: [[int]], hot0: [bool]) -> CallGraphScan {
+  fin = loop caller {
+    initial .adj = adj0;
+    initial .hot = hot0;
+    initial .queue: [int] = [];
+    while caller < n;
+    step = match zir.funcs[caller] {
+      #outOfBounds -> CallGraphScan(adj:, hot:, queue:),
+      fdef -> {
+        self_rec = func_calls_self(zir, fdef.body, caller);
+        scan_func_regions(zir, n, caller, fdef.body, self_rec, adj, hot, queue)
+      },
+    };
+    adj' = step.adj;
+    hot' = step.hot;
+    queue' = step.queue;
+  };
+  CallGraphScan(adj: fin.adj, hot: fin.hot, queue: fin.queue)
+}
+
+/// Traversal frame pairing a region id with whether it lies inside a loop or self-recursive body.
+local struct RegionLoopFrame { rid: RegionId, in_loop: bool }
+
+/// Walks all nested regions of [caller] starting at [root] to collect call edges and loop-hot seeds.
+local scan_func_regions(
+  zir: ZirModule,
+  n: int,
+  caller: int,
+  root: RegionId,
+  self_rec: bool,
+  adj0: [[int]],
+  hot0: [bool],
+  queue0: [int],
+) -> CallGraphScan {
+  max_steps = zir.regions.len + 1;
+  fin = loop step {
+    initial .stack: [RegionLoopFrame] = [RegionLoopFrame(rid: root, in_loop: self_rec)];
+    initial .adj = adj0;
+    initial .hot = hot0;
+    initial .queue = queue0;
+    while stack.len > 0 && step < max_steps;
+    (raw_rest, frame) = stack.pop()
+      else #empty -> ([], RegionLoopFrame(rid: INVALID_REGION_ID, in_loop: false));
+    rest: [RegionLoopFrame] = raw_rest;
+    (n_st, n_adj, n_hot, n_q) = match zir.regions[frame.rid] {
+      #outOfBounds -> (rest, adj, hot, queue),
+      reg -> scan_region_nodes(zir, n, caller, reg.nodes, frame.in_loop, rest, adj, hot, queue),
+    };
+    stack' = n_st;
+    adj' = n_adj;
+    hot' = n_hot;
+    queue' = n_q;
+  };
+  CallGraphScan(adj: fin.adj, hot: fin.hot, queue: fin.queue)
+}
+
+/// Inspects all nodes in one region, recording direct call edges and queueing child regions.
+local scan_region_nodes(
+  zir: ZirModule,
+  n: int,
+  caller: int,
+  nodes: [NodeId],
+  in_loop: bool,
+  stack0: [RegionLoopFrame],
+  adj0: [[int]],
+  hot0: [bool],
+  queue0: [int],
+) -> ([RegionLoopFrame], [[int]], [bool], [int]) {
+  fin = loop i {
+    initial .st = stack0;
+    initial .adj = adj0;
+    initial .hot = hot0;
+    initial .queue = queue0;
+    while i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> INVALID_NODE_ID;
+    (n_st, n_adj, n_hot, n_q) = match zir.nodes[nid] {
+      #outOfBounds -> (st, adj, hot, queue),
+      nd -> match nd.kind {
+        #apply(#direct(callee)) -> record_direct_call(n, caller, callee, in_loop, st, adj, hot, queue),
+        #theta(body) -> (st.push(RegionLoopFrame(rid: body, in_loop: true)), adj, hot, queue),
+        #gamma(branches) -> (push_branch_frames(zir, st, branches, in_loop), adj, hot, queue),
+        #parBool(_, _, branches) -> (push_branch_frames(zir, st, branches, in_loop), adj, hot, queue),
+        #parFork(_, _, _, branches) -> (push_branch_frames(zir, st, branches, in_loop), adj, hot, queue),
+        #dagSchedule(_, chunks, _) -> (push_branch_frames(zir, st, chunks, in_loop), adj, hot, queue),
+        #elseHandle(body, arms, def_arm) -> (
+          push_else_frames(zir, st, body, arms, def_arm, in_loop),
+          adj,
+          hot,
+          queue,
+        ),
+        _ -> (st, adj, hot, queue),
+      },
+    };
+    st' = n_st;
+    adj' = n_adj;
+    hot' = n_hot;
+    queue' = n_q;
+  };
+  (fin.st, fin.adj, fin.hot, fin.queue)
+}
+
+/// Records a direct call edge `caller -> callee` and marks [callee] hot when called inside a loop.
+local record_direct_call(
+  n: int,
+  caller: int,
+  callee: int,
+  in_loop: bool,
+  st: [RegionLoopFrame],
+  adj: [[int]],
+  hot: [bool],
+  queue: [int],
+) -> ([RegionLoopFrame], [[int]], [bool], [int]) {
+  if callee >= 0 && callee < n {
+    old_edges: [int] = adj[caller] else #outOfBounds -> [];
+    adj1 = adj.set(caller, old_edges.push(callee)) else #outOfBounds -> [];
+    already_hot = hot[callee] else #outOfBounds -> true;
+    if in_loop && !already_hot {
+      hot1 = hot.set(callee, true) else #outOfBounds -> [];
+      (st, adj1, hot1, queue.push(callee))
+    } else { (st, adj1, hot, queue) }
+  } else { (st, adj, hot, queue) }
+}
+
+/// Pushes every region in pool span [branches] onto [st] preserving [in_loop].
+local push_branch_frames(
+  zir: ZirModule,
+  st: [RegionLoopFrame],
+  branches: IdSpan,
+  in_loop: bool,
+) -> [RegionLoopFrame] {
+  match zir_region_pool_slice(zir, branches) {
+    #none -> st,
+    #some(brs) -> loop i {
+      initial .s = st;
+      while i < brs.len;
+      s' = match brs[i] { #outOfBounds -> s, r -> s.push(RegionLoopFrame(rid: r, in_loop:)) };
+    }.s,
+  }
+}
+
+/// Pushes an `#elseHandle` body, arm handlers, and optional default arm onto [st].
+local push_else_frames(
+  zir: ZirModule,
+  st: [RegionLoopFrame],
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: #none | #some(RegionId),
+  in_loop: bool,
+) -> [RegionLoopFrame] {
+  s1 = st.push(RegionLoopFrame(rid: body, in_loop:));
+  s2 = match zir_else_arms(zir, arms) {
+    #none -> s1,
+    #some(alist) -> loop i {
+      initial .s = s1;
+      while i < alist.len;
+      s' = match alist[i] { #outOfBounds -> s, a -> s.push(RegionLoopFrame(rid: a.handler, in_loop:)) };
+    }.s,
+  };
+  match def_arm { #none -> s2, #some(dr) -> s2.push(RegionLoopFrame(rid: dr, in_loop:)) }
+}
+
+/// Propagates loop-hotness transitively across [adj] using an explicit FIFO BFS index.
+local propagate_loop_hot_bfs(adj: [[int]], hot0: [bool], queue0: [int]) -> [bool] {
+  max_steps = adj.len + 1;
+  loop head {
+    initial .hot = hot0;
+    initial .queue = queue0;
+    while head < queue.len && head < max_steps;
+    cur = queue[head] else #outOfBounds -> INVALID_FUNC_IDX;
+    edges: [int] = adj[cur] else #outOfBounds -> [];
+    (n_hot, n_q) = expand_bfs_edges(edges, hot, queue);
+    hot' = n_hot;
+    queue' = n_q;
+  }.hot
+}
+
+/// Marks unvisited callees in [edges] as hot and appends them to [queue0].
+local expand_bfs_edges(edges: [int], hot0: [bool], queue0: [int]) -> ([bool], [int]) {
+  fin = loop i {
+    initial .hot = hot0;
+    initial .queue = queue0;
+    while i < edges.len;
+    callee = edges[i] else #outOfBounds -> INVALID_FUNC_IDX;
+    already = hot[callee] else #outOfBounds -> true;
+    (n_hot, n_q) = if !already { (hot.set(callee, true) else #outOfBounds -> [], queue.push(callee)) } else {
+      (hot, queue)
+    };
+    hot' = n_hot;
+    queue' = n_q;
+  };
+  (fin.hot, fin.queue)
+}
+
+/// Clears hot flags on any function whose nested ZIR node count exceeds `HOT_HELPER_MAX_NODES`.
+local apply_helper_size_cap(zir: ZirModule, hot0: [bool]) -> [bool] {
+  loop fid {
+    initial .hot = hot0;
+    while fid < zir.funcs.len;
+    is_h = hot[fid] else #outOfBounds -> false;
+    hot' = if is_h {
+      match zir.funcs[fid] {
+        #outOfBounds -> hot,
+        fdef -> if count_region_nodes(zir, fdef.body) > HOT_HELPER_MAX_NODES {
+          hot.set(fid, false) else #outOfBounds -> []
+        } else { hot },
+      }
+    } else { hot };
+  }.hot
+}
+
+/// Returns `true` when any nested region under [root] directly calls [target_fid].
+func_calls_self(zir: ZirModule, root: RegionId, target_fid: FuncId) -> bool {
+  max_steps = zir.regions.len + 1;
+  loop step {
+    initial .stack: [RegionId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found && step < max_steps;
+    (raw_rest, rid) = stack.pop() else #empty -> ([], INVALID_REGION_ID);
+    rest: [RegionId] = raw_rest;
+    (n_st, n_found) = match zir.regions[rid] {
+      #outOfBounds -> (rest, false),
+      reg -> scan_region_self_call(zir, reg.nodes, target_fid, rest),
+    };
+    stack' = n_st;
+    found' = n_found;
+  }.found
+}
+
+/// Scans one region's nodes for a direct call to [target_fid] and queues nested child regions.
+local scan_region_self_call(zir: ZirModule, nodes: [NodeId], target_fid: FuncId, stack0: [RegionId]) -> (
+  [RegionId],
+  bool,
+) {
+  fin = loop i {
+    initial .st = stack0;
+    initial .found = false;
+    while i < nodes.len && !found;
+    nid = nodes[i] else #outOfBounds -> INVALID_NODE_ID;
+    (n_st, n_found) = match zir.nodes[nid] {
+      #outOfBounds -> (st, false),
+      nd -> match nd.kind {
+        #apply(#direct(callee)) -> if callee == target_fid { (st, true) } else { (st, false) },
+        #theta(body) -> (st.push(body), false),
+        #gamma(branches) -> (push_branch_rids(zir, st, branches), false),
+        #parBool(_, _, branches) -> (push_branch_rids(zir, st, branches), false),
+        #parFork(_, _, _, branches) -> (push_branch_rids(zir, st, branches), false),
+        #dagSchedule(_, chunks, _) -> (push_branch_rids(zir, st, chunks), false),
+        #elseHandle(body, arms, def_arm) -> (push_else_rids(zir, st, body, arms, def_arm), false),
+        _ -> (st, false),
+      },
+    };
+    st' = n_st;
+    found' = n_found;
+  };
+  (fin.st, fin.found)
+}
+
+/// Counts total ZIR nodes under [root], stopping early once the count exceeds `HOT_HELPER_MAX_NODES`.
+count_region_nodes(zir: ZirModule, root: RegionId) -> int {
+  max_steps = zir.regions.len + 1;
+  loop step {
+    initial .stack: [RegionId] = [root];
+    initial .total = 0;
+    while stack.len > 0 && total <= HOT_HELPER_MAX_NODES && step < max_steps;
+    (raw_rest, rid) = stack.pop() else #empty -> ([], INVALID_REGION_ID);
+    rest: [RegionId] = raw_rest;
+    (n_st, n_tot) = match zir.regions[rid] {
+      #outOfBounds -> (rest, total),
+      reg -> {
+        nt = total + reg.nodes.len;
+        if nt > HOT_HELPER_MAX_NODES { (rest, nt) } else { (collect_child_regions(zir, reg.nodes, rest), nt) }
+      },
+    };
+    stack' = n_st;
+    total' = n_tot;
+  }.total
+}
+
+/// Appends nested child regions of [nodes] onto [stack0].
+local collect_child_regions(zir: ZirModule, nodes: [NodeId], stack0: [RegionId]) -> [RegionId] {
+  loop i {
+    initial .st = stack0;
+    while i < nodes.len;
+    nid = nodes[i] else #outOfBounds -> INVALID_NODE_ID;
+    st' = match zir.nodes[nid] {
+      #outOfBounds -> st,
+      nd -> match nd.kind {
+        #theta(body) -> st.push(body),
+        #gamma(branches) -> push_branch_rids(zir, st, branches),
+        #parBool(_, _, branches) -> push_branch_rids(zir, st, branches),
+        #parFork(_, _, _, branches) -> push_branch_rids(zir, st, branches),
+        #dagSchedule(_, chunks, _) -> push_branch_rids(zir, st, chunks),
+        #elseHandle(body, arms, def_arm) -> push_else_rids(zir, st, body, arms, def_arm),
+        _ -> st,
+      },
+    };
+  }.st
+}
+
+/// Pushes all region ids from pool span [branches] onto [st].
+local push_branch_rids(zir: ZirModule, st: [RegionId], branches: IdSpan) -> [RegionId] {
+  match zir_region_pool_slice(zir, branches) {
+    #none -> st,
+    #some(brs) -> loop i {
+      initial .s = st;
+      while i < brs.len;
+      s' = match brs[i] { #outOfBounds -> s, r -> s.push(r) };
+    }.s,
+  }
+}
+
+/// Pushes an `#elseHandle` body, arm handlers, and optional default arm onto [st].
+local push_else_rids(
+  zir: ZirModule,
+  st: [RegionId],
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: #none | #some(RegionId),
+) -> [RegionId] {
+  s1 = st.push(body);
+  s2 = match zir_else_arms(zir, arms) {
+    #none -> s1,
+    #some(alist) -> loop i {
+      initial .s = s1;
+      while i < alist.len;
+      s' = match alist[i] { #outOfBounds -> s, a -> s.push(a.handler) };
+    }.s,
+  };
+  match def_arm { #none -> s2, #some(dr) -> s2.push(dr) }
+}
+
+/// Pure-Zed parity check for empty-module build, size cap boundary, and `O(1)` lookup guards.
+test_ssa_loop_hot_parity() -> bool {
+  empty = loop_hot_funcs_build(zir_module_new());
+  empty_ok = empty.hot.len == 0
+    && !loop_hot_funcs_is_hot(empty, #none)
+    && !loop_hot_funcs_is_hot(empty, #some(0));
+  cap_ok = is_compact_loop_hot_helper(true, 0)
+    && is_compact_loop_hot_helper(true, HOT_HELPER_MAX_NODES)
+    && !is_compact_loop_hot_helper(true, HOT_HELPER_MAX_NODES + 1)
+    && !is_compact_loop_hot_helper(false, 1);
+  tbl = LoopHotFuncs(hot: [true, false]);
+  lookup_ok = loop_hot_funcs_is_hot(tbl, #some(0))
+    && !loop_hot_funcs_is_hot(tbl, #some(1))
+    && !loop_hot_funcs_is_hot(tbl, #some(2))
+    && !loop_hot_funcs_is_hot(tbl, #none);
+  empty_ok && cap_ok && lookup_ok
+}

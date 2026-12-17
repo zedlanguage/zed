@@ -162,7 +162,7 @@ pub(crate) fn emit_flat_map_len_fast<M: Module>(
 ) -> SsaVal {
     let base_v = inputs.first().map_or(SsaVal::Unit, |&vid| fl.val(vid));
     let (mt, mp) = box_to_word(&mut fl.builder, base_v);
-    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+    if !crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) {
         let (rt, rp) = call_map_rt_word(fl, fl.mctx.rt.len, &[mt, mp]);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     }
@@ -328,7 +328,7 @@ pub(crate) fn emit_flat_map_get_fast<M: Module>(
     let key_v = inputs.get(1).map_or(SsaVal::Unit, |&vid| fl.val(vid));
     let (mt, mp) = box_to_word(&mut fl.builder, map_v);
     let (kt, kp) = box_to_word(&mut fl.builder, key_v);
-    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+    if !crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) {
         let (rt, rp) = call_map_rt_word(fl, slow_sym, &[mt, mp, kt, kp]);
         return unbox_from_word(&mut fl.builder, out_repr, rt, rp);
     }

@@ -203,6 +203,18 @@ fn exercise_direct_emitters<M: Module>(fl: &mut FuncLowerCtx<'_, '_, M>, fx: &Fi
     assert!(
         try_emit_word_small_int_binop(fl, PrimOp::Mul, &[w, w], ValRepr::BoxedWord, 0).is_some()
     );
+    for op in [
+        PrimOp::BitAnd,
+        PrimOp::BitOr,
+        PrimOp::BitXor,
+        PrimOp::Shl,
+        PrimOp::Shr,
+    ] {
+        assert!(try_emit_word_small_int_binop(fl, op, &[w, w], ValRepr::BoxedWord, 0).is_some());
+    }
+    assert!(
+        try_emit_word_small_int_binop(fl, PrimOp::Add, &[i, i], ValRepr::BoxedWord, 0).is_some()
+    );
     assert!(
         try_emit_word_small_int_binop(fl, PrimOp::Add, &[w, i], ValRepr::BoxedWord, 0).is_some()
     );

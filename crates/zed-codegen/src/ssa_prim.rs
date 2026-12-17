@@ -393,7 +393,8 @@ fn try_emit_unboxed_fast_path<M: Module>(
             try_fast_i64_binop(fl, op, inputs, *a, *b, opt).or_else(|| boxed_int(fl))
         }
         [SsaVal::Word(_, _)] if f32_flag == 0 => {
-            sf64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr)
+            crate::ssa_prim_small_int::try_emit_boxed_unary_fast(fl, op, vals[0])
+                .or_else(|| sf64::try_emit_boxed_f64_unary_fast(fl, op, inputs, vals[0], out_repr))
         }
         [SsaVal::Word(ta, pa), SsaVal::Word(tb, pb)] => {
             try_emit_small_word_eq(fl, op, *ta, *pa, *tb, *pb)

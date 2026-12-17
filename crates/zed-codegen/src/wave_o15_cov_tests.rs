@@ -202,7 +202,8 @@ fn leaf_inline_respects_blocked_and_module_guards() {
             exported: false,
         });
     }
-    assert_eq!(inline_small_leaf_calls(&mut z), 0);
+    // Wave O32b: large modules still inline tiny (<= 6-node) pure leaves.
+    assert_eq!(inline_small_leaf_calls(&mut z), 1);
 }
 
 #[test]

@@ -327,3 +327,79 @@ mod tests {
         assert_eq!(cmp_cc(PrimOp::Add), None);
     }
 }
+
+/// Inline fast path for `PrimOp::Not` (`tag::BOOL`) and `PrimOp::Neg` (`tag::INT`,
+/// non-`i64::MIN`) on `BoxedWord`, falling back coldly to `zed_jit_prim_unary`.
+pub(crate) fn try_emit_boxed_unary_fast<M: Module>(
+    fl: &mut FuncLowerCtx<'_, '_, M>,
+    op: PrimOp,
+    val: SsaVal,
+) -> Option<SsaVal> {
+    let SsaVal::Word(ta, pa) = val else {
+        return None;
+    };
+    if !matches!(op, PrimOp::Not | PrimOp::Neg)
+        || !crate::ssa_flat_mut::in_direct_loop_or_small_module(fl)
+    {
+        return None;
+    }
+    let (want_tag, opcode) = if op == PrimOp::Not {
+        (tag::BOOL as i64, 17i64)
+    } else {
+        (tag::INT as i64, 6i64)
+    };
+    let tag_ok = fl.builder.ins().icmp_imm_s(IntCC::Equal, ta, want_tag);
+    let ok = if op == PrimOp::Neg {
+        let not_min = fl.builder.ins().icmp_imm_s(IntCC::NotEqual, pa, i64::MIN);
+        fl.builder.ins().band(tag_ok, not_min)
+    } else {
+        tag_ok
+    };
+    let (fast_blk, slow_blk, merge_blk) = (
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+        fl.builder.create_block(),
+    );
+    fl.builder.set_cold_block(slow_blk);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.append_block_param(merge_blk, types::I64);
+    fl.builder.ins().brif(ok, fast_blk, &[], slow_blk, &[]);
+    fl.builder.switch_to_block(fast_blk);
+    fl.builder.seal_block(fast_blk);
+    let res = if op == PrimOp::Not {
+        fl.builder.ins().bxor_imm_s(pa, 1)
+    } else {
+        fl.builder.ins().ineg(pa)
+    };
+    let out_tag = fl.builder.ins().iconst(types::I64, want_tag);
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(out_tag), BlockArg::Value(res)]);
+    fl.builder.switch_to_block(slow_blk);
+    fl.builder.seal_block(slow_blk);
+    let op_v = fl.builder.ins().iconst(types::I32, opcode);
+    let atoms_ptr = fl.atoms_ptr_val();
+    let callee = fl
+        .mctx
+        .clif
+        .declare_func_in_func(fl.mctx.rt.prim_unary, fl.builder.func);
+    let call = fl
+        .builder
+        .ins()
+        .call(callee, &[fl.ctx_val, op_v, atoms_ptr, ta, pa]);
+    let (rt, rp) = {
+        let r = fl.builder.inst_results(call);
+        (r[0], r[1])
+    };
+    fl.builder
+        .ins()
+        .jump(merge_blk, &[BlockArg::Value(rt), BlockArg::Value(rp)]);
+    fl.builder.switch_to_block(merge_blk);
+    fl.builder.seal_block(merge_blk);
+    let ps = fl.builder.block_params(merge_blk);
+    Some(SsaVal::Word(ps[0], ps[1]))
+}
+
+#[cfg(test)]
+#[path = "ssa_prim_small_int_tests.rs"]
+mod boxed_unary_tests;

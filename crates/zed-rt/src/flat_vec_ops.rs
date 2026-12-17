@@ -244,17 +244,48 @@ impl RtHeap {
     /// Concatenates two same-kind flat arrays into a fresh flat array (borrowing both);
     /// returns `Ok(None)` when either input is not flat or the kinds differ.
     pub(crate) fn flat_concat_inner(&mut self, a: Word, b: Word) -> Result<Option<Word>, RtError> {
-        let (Ok(va), Ok(vb)) = (self.flat_view(a), self.flat_view(b)) else {
-            return Ok(None);
+        let (va, vb) = match (self.flat_view(a), self.flat_view(b)) {
+            (Ok(va), Ok(vb)) if va.kind == vb.kind => (va, vb),
+            _ => return Ok(None),
         };
-        if va.kind != vb.kind {
-            return Ok(None);
-        }
         let total = va.len.saturating_add(vb.len);
         let total_u32 = len_to_u32(total)?;
         let fresh = self.flat_clone_range(va, 0, va.len, total)?;
         Self::flat_write_bits_at(fresh, va.len, self.flat_bits_raw(vb.ptr, vb.len));
         Self::flat_store_len_raw(fresh, total_u32);
+        Ok(Some(Self::word_from_ptr(fresh)))
+    }
+
+    /// Appends borrowed `src` onto owned `dst` (same `FlatKind`), reusing `dst` in place when
+    /// unique with spare capacity or growing geometrically; consumes `dst` on `Ok(Some(_))`.
+    pub(crate) fn flat_extend_owned_inner(
+        &mut self,
+        dst: Word,
+        src: Word,
+    ) -> Result<Option<Word>, RtError> {
+        let (va, vb) = match (self.flat_view(dst), self.flat_view(src)) {
+            (Ok(va), Ok(vb)) if va.kind == vb.kind => (va, vb),
+            _ => return Ok(None),
+        };
+        let total = va.len.saturating_add(vb.len);
+        let (total_u32, uniq) = (len_to_u32(total)?, Self::flat_is_unique(va.ptr));
+        if uniq && total <= va.cap {
+            Self::flat_write_bits_at(va.ptr, va.len, self.flat_bits_raw(vb.ptr, vb.len));
+            Self::flat_store_len_raw(va.ptr, total_u32);
+            self.bump_reuse_count();
+            return Ok(Some(dst));
+        }
+        let cap = if uniq {
+            grown_cap(total.saturating_sub(1))
+                .max(total)
+                .min(u32::MAX as usize)
+        } else {
+            total
+        };
+        let fresh = self.flat_clone_range(va, 0, va.len, cap)?;
+        Self::flat_write_bits_at(fresh, va.len, self.flat_bits_raw(vb.ptr, vb.len));
+        Self::flat_store_len_raw(fresh, total_u32);
+        self.release_live(dst);
         Ok(Some(Self::word_from_ptr(fresh)))
     }
 

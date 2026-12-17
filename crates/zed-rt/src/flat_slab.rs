@@ -35,6 +35,7 @@ const BUCKET_COUNT: usize = FLAT_SLAB_MAX_CAP as usize;
 const BUCKET_POOL_LIMIT: usize = 64;
 
 /// Returns the bucket index for an exact flat-array capacity (`1 <= cap <= 64`).
+#[cfg(test)]
 #[inline]
 pub(crate) const fn bucket_for_cap(cap: u32) -> Option<usize> {
     if cap == 0 || cap > FLAT_SLAB_MAX_CAP {
@@ -83,24 +84,28 @@ impl FlatSlab {
         }
     }
 
-    /// Pops a recycled block matching `(tag, cap)` after budget checks pass.
+    /// Pops a recycled block matching `(tag, cap, layout_size)` after budget checks pass.
+    /// Every `object_layout` shares `HEADER_ALIGN == 8`, so any 8-byte-multiple block
+    /// up to `HEADER_SIZE + FLAT_SLAB_MAX_CAP * 8` bytes recycles safely across tags.
     #[inline]
     pub(crate) fn pop_recycled(
         &mut self,
         tag: ObjTag,
         cap: u32,
+        layout_size: usize,
         tuple2_free: &mut IntrusiveDropQueue,
     ) -> Option<NonNull<RcHeader>> {
-        if matches!(tag, ObjTag::FlatI64 | ObjTag::FlatF64) {
-            let bucket = bucket_for_cap(cap)?;
-            return self.buckets[bucket].pop_dead();
+        if tag == ObjTag::Tuple
+            && cap == 2
+            && let Some(p) = tuple2_free.pop_dead()
+        {
+            return Some(p);
         }
-        (tag == ObjTag::Tuple && cap == 2)
-            .then(|| tuple2_free.pop_dead())
-            .flatten()
+        let bucket = bucket_for_size(layout_size)?;
+        self.buckets[bucket].pop_dead()
     }
 
-    /// Attempts to recycle a dead `FlatI64` / `FlatF64` block into its exact-capacity pool.
+    /// Attempts to recycle any dead 8-byte-aligned block into its exact-size pool.
     /// Returns `true` if retained in the pool, `false` if the caller must `dealloc`.
     #[inline]
     pub(crate) fn try_recycle(
@@ -109,7 +114,10 @@ impl FlatSlab {
         tag: ObjTag,
         layout_size: usize,
     ) -> bool {
-        if !matches!(tag, ObjTag::FlatI64 | ObjTag::FlatF64) {
+        if matches!(tag, ObjTag::PMap | ObjTag::PSet)
+            || (tag == ObjTag::Tuple
+                && layout_size == HEADER_SIZE + 2 * std::mem::size_of::<crate::Word>())
+        {
             return false;
         }
         let Some(bucket) = bucket_for_size(layout_size) else {
@@ -270,5 +278,67 @@ mod tests {
             None
         );
         assert_eq!(heap.live_objects(), 0);
+    }
+
+    #[test]
+    fn flat_slab_recycles_records_arrays_and_tuples() {
+        let mut heap = RtHeap::new();
+        let r1 = heap
+            .alloc_record_inner(&[(1, crate::Word::int(10)), (2, crate::Word::int(20))])
+            .expect("rec1");
+        let r1_ptr = r1.payload();
+        heap.release_live(r1);
+        assert_eq!(heap.live_objects(), 0);
+        assert!(heap.flat_slab.pooled_len() >= 1);
+        let r2 = heap
+            .alloc_record_inner(&[(3, crate::Word::int(30)), (4, crate::Word::int(40))])
+            .expect("rec2");
+        assert_eq!(
+            r2.payload(),
+            r1_ptr,
+            "2-field record must recycle from FlatSlab"
+        );
+        heap.release_live(r2);
+
+        let t2 = heap
+            .alloc_tuple_inner(&[crate::Word::int(1), crate::Word::int(2)])
+            .expect("t2");
+        heap.release_live(t2);
+        let t2b = heap
+            .alloc_tuple_inner(&[crate::Word::int(3), crate::Word::int(4)])
+            .expect("t2b");
+        heap.release_live(t2b);
+
+        let t3 = heap
+            .alloc_tuple_inner(&[
+                crate::Word::int(1),
+                crate::Word::int(2),
+                crate::Word::int(3),
+            ])
+            .expect("t3");
+        let t3_ptr = t3.payload();
+        heap.release_live(t3);
+        let t3b = heap
+            .alloc_tuple_inner(&[
+                crate::Word::int(4),
+                crate::Word::int(5),
+                crate::Word::int(6),
+            ])
+            .expect("t3b");
+        assert_eq!(t3b.payload(), t3_ptr, "3-tuple must recycle from FlatSlab");
+        heap.release_live(t3b);
+        assert_eq!(heap.live_objects(), 0);
+        // Also exercise RtHeap::is_unique and shared_budget credit on heap release.
+        let mut sb_heap = RtHeap::new();
+        sb_heap.shared_budget = Some(crate::heap::budget::SharedMemBudget::new(1 << 20));
+        let t3 = sb_heap
+            .alloc_tuple_inner(&[
+                crate::Word::int(1),
+                crate::Word::int(2),
+                crate::Word::int(3),
+            ])
+            .expect("t3");
+        sb_heap.release_live(t3);
+        assert_eq!(sb_heap.live_objects(), 0);
     }
 }

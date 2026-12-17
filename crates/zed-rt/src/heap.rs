@@ -377,7 +377,7 @@ impl RtHeap {
         let cur_live = self.budget_check_with_retire_relief(layout.size())?;
         let ptr = if let Some(recycled) =
             self.flat_slab
-                .pop_recycled(hdr.tag, hdr.cap, &mut self.tuple2_free)
+                .pop_recycled(hdr.tag, hdr.cap, layout.size(), &mut self.tuple2_free)
         {
             recycled
         } else {

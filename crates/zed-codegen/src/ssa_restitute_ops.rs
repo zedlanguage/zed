@@ -232,7 +232,7 @@ pub(crate) fn emit_else_fast_atom_check<M: Module>(
     dispatch_blk: Block,
     all_cold: bool,
 ) {
-    if all_cold || !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+    if all_cold || !crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) {
         if all_cold {
             fl.builder.set_cold_block(ok_blk);
         }

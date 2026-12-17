@@ -148,6 +148,9 @@ pub(crate) fn try_emit_boxed_int_fast<M: Module>(
         return Some(emit_boxed_int_bitop(fl, op, opcode, args, tag_ok));
     }
     if matches!(op, PrimOp::Div | PrimOp::Mod) {
+        if !crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) {
+            return None;
+        }
         let opcode = if op == PrimOp::Div { 4 } else { 5 };
         return Some(emit_boxed_int_div_mod(fl, op, opcode, callee, args, tag_ok));
     }

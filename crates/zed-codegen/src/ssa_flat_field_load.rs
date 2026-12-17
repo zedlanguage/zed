@@ -355,7 +355,7 @@ pub(crate) fn try_emit_flat_field_get<M: Module>(
     out_repr: ValRepr,
     elide_bounds: bool,
 ) -> Option<SsaVal> {
-    if !crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) {
+    if !crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) {
         return None;
     }
     let arr_vid = *inputs.first()?;

@@ -442,12 +442,8 @@ unsafe fn try_concat_flat_owned(
     unsafe {
         let lk = c.heap.flat_kind(lhs)?;
         (c.heap.flat_kind(rhs) == Some(lk)).then_some(())?;
-        if c.heap.is_unique(lhs) {
-            return Some(push_seq_into_owned(c, tbl, lhs, rhs, true));
-        }
-        match c.heap.flat_concat(lhs, rhs) {
+        match c.heap.flat_extend_owned(lhs, rhs) {
             Ok(Some(flat)) => {
-                let _ = c.heap.dec_rc(lhs);
                 let _ = c.heap.dec_rc(rhs);
                 Some(flat)
             }

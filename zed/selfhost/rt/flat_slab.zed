@@ -5,7 +5,14 @@
 
 import rt.heap_raw.{RtHeap, heap_empty_slot, heap_slot_set, object_layout};
 
-import rt.heap_tags.{header_size, obj_tag_flat_f64, obj_tag_flat_i64, obj_tag_tuple};
+import rt.heap_tags.{
+  header_size,
+  obj_tag_flat_f64,
+  obj_tag_flat_i64,
+  obj_tag_pmap,
+  obj_tag_pset,
+  obj_tag_tuple,
+};
 
 import rt.iter_drop_raw.{
   IntrusiveDropQueue,
@@ -76,18 +83,32 @@ flat_slab_pop_recycled(heap: RtHeap, slab: FlatSlab, tag: int, cap: int, tuple2_
   FlatSlab,
   IntrusiveDropQueue,
 ) {
-  if tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64() {
-    match bucket_for_cap(cap) {
-      #none -> (0, slab, tuple2_free),
-      #some(b) -> {
-        (addr, q2) = intrusive_queue_pop_dead(heap, get_bucket_queue(slab, b));
-        (addr, set_bucket_queue(slab, b, q2), tuple2_free)
+  if tag == obj_tag_tuple() && cap == 2 {
+    (addr, t2) = intrusive_queue_pop_dead(heap, tuple2_free);
+    if addr != 0 { (addr, slab, t2) } else {
+      match object_layout(tag, cap) {
+        #rtErr(_err) -> (0, slab, t2),
+        size -> match bucket_for_size(size) {
+          #none -> (0, slab, t2),
+          #some(b) -> {
+            (addr2, q2) = intrusive_queue_pop_dead(heap, get_bucket_queue(slab, b));
+            (addr2, set_bucket_queue(slab, b, q2), t2)
+          },
+        },
+      }
+    }
+  } else {
+    match object_layout(tag, cap) {
+      #rtErr(_err) -> (0, slab, tuple2_free),
+      size -> match bucket_for_size(size) {
+        #none -> (0, slab, tuple2_free),
+        #some(b) -> {
+          (addr, q2) = intrusive_queue_pop_dead(heap, get_bucket_queue(slab, b));
+          (addr, set_bucket_queue(slab, b, q2), tuple2_free)
+        },
       },
     }
-  } else if tag == obj_tag_tuple() && cap == 2 {
-    (addr, t2) = intrusive_queue_pop_dead(heap, tuple2_free);
-    (addr, slab, t2)
-  } else { (0, slab, tuple2_free) }
+  }
 }
 
 /// Attempts to recycle dead slot [addr] of `(tag, layout_size)` into its exact-capacity bucket.
@@ -96,7 +117,11 @@ flat_slab_try_recycle(heap: RtHeap, slab: FlatSlab, addr: int, tag: int, layout_
   FlatSlab,
   bool,
 ) {
-  if addr <= 0 || !(tag == obj_tag_flat_i64() || tag == obj_tag_flat_f64()) { (heap, slab, false) } else {
+  tuple2_size = header_size() + 2 * 2 * FLAT_SLAB_WORD_BYTES;
+  if addr <= 0
+    || tag == obj_tag_pmap()
+    || tag == obj_tag_pset()
+    || tag == obj_tag_tuple() && layout_size == tuple2_size { (heap, slab, false) } else {
     match bucket_for_size(layout_size) {
       #none -> (heap, slab, false),
       #some(b) -> {

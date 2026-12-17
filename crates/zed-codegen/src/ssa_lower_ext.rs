@@ -1,5 +1,4 @@
-//! Cohesive orchestration helpers for stack `FrameCallable` scopes and runtime
-//! `@fuel(n)` lowering inside [`crate::ssa_lower::LowerModuleCtx`] (`0` `unsafe`).
+//! Orchestration helpers for `FrameCallable` scopes and `@fuel(n)` lowering (`0` `unsafe`).
 
 use cranelift_codegen::ir::{Block, InstBuilder, MaybeRelSourceLoc, SourceLoc, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -27,8 +26,7 @@ use crate::ssa_lower_fuel::{
     emit_post_external_direct_fuel_check, emit_theta_fuel_backedge, fueled_worker_sig,
 };
 use crate::ssa_restitute::compute_call_restitute_mask;
-use crate::tail_call::FuncTailPlan;
-use crate::tail_call::tail_borrow::TailBorrowPlan;
+use crate::tail_call::{FuncTailPlan, tail_borrow::TailBorrowPlan};
 use crate::tail_lower::tail_return_call::func_tail_sig;
 use crate::tail_lower::{BorrowedLoopSlot, append_merge_params};
 use crate::{
@@ -64,6 +62,7 @@ pub(crate) struct LowerExtState {
     pub(crate) hoisted_strs: crate::ssa_str_fast::ssa_str_licm::HoistedStrTable,
     pub(crate) pingpong: ssa_theta_pingpong::PingPongState,
     pub(crate) ump: ssa_ump_elide::UmpLowerState,
+    pub(crate) loop_hot_funcs: crate::ssa_loop_hot::LoopHotFuncs,
 }
 
 impl LowerExtState {
@@ -77,10 +76,9 @@ impl LowerExtState {
     ) -> Result<Self, CodegenError> {
         let tail_borrow = TailBorrowPlan::build(zir, rc);
         let fuel_scc = FuelSccPlan::build(zir, &fuel_limits.cloned().unwrap_or_default());
-        let fuel_limits = fuel_scc.effective.clone();
-        let fl = &fuel_limits;
-        let fueled_workers = declare_fueled_workers(zir, opt, fl, &tail_borrow, clif)?;
-        let fueled_rest_workers = declare_fueled_rest_workers(zir, opt, rest_funcs, fl, clif)?;
+        let fl = fuel_scc.effective.clone();
+        let fueled_workers = declare_fueled_workers(zir, opt, &fl, &tail_borrow, clif)?;
+        let fueled_rest_workers = declare_fueled_rest_workers(zir, opt, rest_funcs, &fl, clif)?;
         let tier_index = TierVariantIndex::build(zir, clif.isa())?;
         let scalar = sr::build_scalar_ret_plan(zir, opt, &tail_borrow, &fueled_workers, rest_funcs);
         let frame_index = FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow);
@@ -93,12 +91,13 @@ impl LowerExtState {
             frame_index,
             fueled_workers,
             fueled_rest_workers,
-            fuel_limits,
+            fuel_limits: fl,
             fuel_scc,
             tail_borrow,
             tier_index,
             scalar,
             ump,
+            loop_hot_funcs: crate::ssa_loop_hot::LoopHotFuncs::build(zir),
             ..Self::default()
         })
     }

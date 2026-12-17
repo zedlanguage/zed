@@ -159,6 +159,7 @@ mod ssa_flat_vec;
 mod ssa_flat_vec_tests;
 mod ssa_gamma_fuse;
 pub mod ssa_gen;
+mod ssa_loop_hot;
 mod ssa_loop_prealloc;
 /// Native Cranelift SIMD (`I64X2` / `I32X4`) and `HeartbeatScheduler` parallel
 /// nested-loop codegen (`Wave O23`).

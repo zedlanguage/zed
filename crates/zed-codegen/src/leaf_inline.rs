@@ -21,6 +21,7 @@ use self::leaf_inline_restitute::{
 };
 const LARGE_MODULE_INLINE_CAP: usize = 64;
 const LARGE_MODULE_NODE_CAP: usize = 2048;
+const LARGE_MODULE_LEAF_NODE_CAP: usize = 10;
 const MAX_INLINE_NODES: usize = 24;
 const MAX_INLINE_REGIONS: usize = 8;
 const MAX_INLINE_NODES_PER_CALLER: usize = 256;
@@ -83,13 +84,16 @@ pub(crate) fn inline_small_leaf_calls(zir: &mut ZirModule) -> usize {
 }
 
 fn collect_eligible_leaves(zir: &ZirModule) -> FastHashMap<FuncId, usize> {
-    if zir.funcs.len() > LARGE_MODULE_INLINE_CAP
-        || zir.nodes.len() > LARGE_MODULE_NODE_CAP
-        || !zir.keypaths.is_empty()
-        || !zir.remaps.is_empty()
-    {
+    if !zir.keypaths.is_empty() || !zir.remaps.is_empty() {
         return FastHashMap::default();
     }
+    let is_large =
+        zir.funcs.len() > LARGE_MODULE_INLINE_CAP || zir.nodes.len() > LARGE_MODULE_NODE_CAP;
+    let node_cap = if is_large {
+        LARGE_MODULE_LEAF_NODE_CAP
+    } else {
+        MAX_INLINE_NODES
+    };
     let mut blocked: FastHashSet<FuncId> = FastHashSet::default();
     blocked.extend(zir.memoized_funcs.iter().copied());
     blocked.extend(zir.cryptosafe_funcs.iter().copied());
@@ -116,6 +120,7 @@ fn collect_eligible_leaves(zir: &ZirModule) -> FastHashMap<FuncId, usize> {
     for (fid, fdef) in zir.funcs.iter_enumerated() {
         if !blocked.contains(&fid)
             && let Some(node_count) = measure_leaf_body(zir, fdef.body)
+            && node_count <= node_cap
         {
             out.insert(fid, node_count);
         }

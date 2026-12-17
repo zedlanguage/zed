@@ -22,6 +22,7 @@ local FLAT_MUT = {
   #bytesBufTag -> 14,
   #inlineFuncCap -> 64,
   #inlineNodeCap -> 2048,
+  #hotHelperMaxNodes -> 48,
   #smallTagBytes -> 6,
   #bitsPerByte -> 8,
 };
@@ -100,6 +101,18 @@ prefer_inline_fast_path_for_module(func_count: int, node_count: int) -> bool = f
 /// inline caps or emission is inside a hot loop (`Theta` / self-tail loop).
 in_hot_loop_or_small_module(func_count: int, node_count: int, in_loop: bool) -> bool = in_loop
   || prefer_inline_fast_path_for_module(func_count, node_count);
+
+/// Maximum ZIR node count for a compact loop-reachable helper to unlock Tier-1 inline fast paths
+/// (`Wave O32b`).
+hot_helper_max_nodes() -> int = FLAT_MUT[#hotHelperMaxNodes];
+
+/// Returns `true` when heavy Tier-2 inline fast paths are enabled: either the module fits within inline caps
+/// or emission is directly inside a `Theta` / self-tail loop (`Wave O32b`).
+in_direct_loop_or_small_module(
+  func_count: int,
+  node_count: int,
+  in_direct_loop: bool,
+) -> bool = in_direct_loop || prefer_inline_fast_path_for_module(func_count, node_count);
 
 /// Returns `true` when a non-atomic `rc` value qualifies for inline `rc += 1` (`is_inc == true`:
 /// `1 <= rc <= i64::MAX - 1`) or inline `rc -= 1` (`is_inc == false`: `2 <= rc <= i64::MAX`).

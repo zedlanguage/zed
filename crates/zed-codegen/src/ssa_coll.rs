@@ -353,7 +353,7 @@ pub(crate) fn emit_atom_is<M: Module>(
         }
         SsaVal::Word(wt, wp)
             if atom_id < INTERNAL_RESOURCE_TAG
-                && crate::ssa_flat_mut::in_hot_loop_or_small_module(fl) =>
+                && crate::ssa_flat_mut::in_direct_loop_or_small_module(fl) =>
         {
             emit_atom_is_inline_word(fl, wt, wp, atom_id)
         }
