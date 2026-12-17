@@ -40,15 +40,17 @@ H2_WINDOW_UPDATE = H2G[#wu];
 
 H2_CONTINUATION = H2G[#ct];
 
-H2_FLAG_END_STREAM = 1;
+local H2FL = { #es -> 1, #ack -> 1, #eh -> 4, #pad -> 8, #pri -> 32 };
 
-H2_FLAG_ACK = 1;
+H2_FLAG_END_STREAM = H2FL[#es];
 
-H2_FLAG_END_HEADERS = 4;
+H2_FLAG_ACK = H2FL[#ack];
 
-H2_FLAG_PADDED = 8;
+H2_FLAG_END_HEADERS = H2FL[#eh];
 
-H2_FLAG_PRIORITY = 32;
+H2_FLAG_PADDED = H2FL[#pad];
+
+H2_FLAG_PRIORITY = H2FL[#pri];
 
 struct H2Frame { frame_type: int = 0, flags: int = 0, stream_id: int = 0, payload: [int] = [] }
 
@@ -168,9 +170,9 @@ h2_decode_frame(b: [int], o: int, mfs: int) -> H2DecodeOut
     if plen > mfs { #h2FrameSizeError } else if end > b.len { #incomplete } else {
       f0 = H2Frame(frame_type: ft, flags: fl, stream_id: sid, payload: b.slice(o + H2W[#h], end));
       match h2_validate_frame_meta(ft, fl, sid, plen) {
-        1 -> #h2ProtocolError,
-        2 -> #h2FrameSizeError,
-        _ -> H2DecodeOut(frame: f0, next_off: end),
+        #h2ProtocolError -> #h2ProtocolError,
+        #h2FrameSizeError -> #h2FrameSizeError,
+        #ok -> H2DecodeOut(frame: f0, next_off: end),
       }
     }
   }

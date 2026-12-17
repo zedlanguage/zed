@@ -139,24 +139,24 @@ http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [Multipar
       initial pos = first + delim.len;
       initial .parts: [MultipartPart] = [];
       initial .done = false;
-      initial .err = 0;
-      while !done && err == 0;
+      initial .err: #ok | #badRequest | #payloadTooLarge = #ok;
+      while !done && err == #ok;
       b0 = body[pos] else #outOfBounds -> -1;
       b1 = body[pos + 1] else #outOfBounds -> -1;
       if b0 == 45 && b1 == 45 {
         done' = true;
       } else if b0 != 13 || b1 != 10 {
-        err' = 1;
+        err' = #badRequest;
       } else if parts.len >= max_parts {
-        err' = 2;
+        err' = #payloadTooLarge;
       } else {
         hdr = mp_parse_part_headers(body, pos + 2);
         if !hdr.ok {
-          err' = 1;
+          err' = #badRequest;
         } else {
           nxt = http_kmp_find(body, ByteSpan(off: hdr.next_pos, len: body.len - hdr.next_pos), crlf_delim);
           if nxt < hdr.next_pos {
-            err' = 1;
+            err' = #badRequest;
           } else {
             parts' = parts.push(
               MultipartPart(
@@ -172,7 +172,7 @@ http1_parse_multipart(body: [int], boundary: [int], max_parts: int) -> [Multipar
         };
       };
     };
-    if lp.err == 1 then #badRequest else if lp.err == 2 then #payloadTooLarge else lp.parts
+    match lp.err { #badRequest -> #badRequest, #payloadTooLarge -> #payloadTooLarge, #ok -> lp.parts }
   }
 }
 

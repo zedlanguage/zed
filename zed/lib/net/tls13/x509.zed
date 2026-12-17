@@ -77,7 +77,7 @@ local DER_C = {
 /// DER OID bytes for `id-ce-subjectAltName` (`2.5.29.17`).
 local OID_SAN = [DER_C[#oidX509], DER_C[#oidExt], DER_C[#oidSan]];
 
-/// Classification of ASN.1 DER primitive tags validated by [der_primitive].
+/// Classification of ASN.1 DER primitive tags validated by `der_primitive`.
 type DerPrimKind = #bool | #int | #bits | #null | #oid | #forbid | #other;
 
 /// DER tag and half-open content range. A negative tag marks an invalid cursor.

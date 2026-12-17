@@ -3,10 +3,14 @@
 
 import net.http_types.{http_append_bytes};
 
-/// RFC 9113 frame flag bitmasks used by binary helpers.
-H2H_FLAG_PADDED = 8;
+/// Auto-total map of RFC 9113 frame flag bitmasks used by binary helpers.
+local H2H_FL = { #pad -> 8, #pri -> 32 };
 
-H2H_FLAG_PRIORITY = 32;
+/// RFC 9113 `PADDED` frame flag bitmask.
+H2H_FLAG_PADDED = H2H_FL[#pad];
+
+/// RFC 9113 `PRIORITY` frame flag bitmask.
+H2H_FLAG_PRIORITY = H2H_FL[#pri];
 
 /// Reads an unsigned big-endian 32-bit integer at [off] in [buf].
 h2_u32be(buf: [int], off: int) -> int {
@@ -24,19 +28,22 @@ h2_push_u32be(dst: [int], v: int) -> [int] = dst
   .push(bitAnd(shr(v, 8), 255))
   .push(bitAnd(v, 255));
 
-/// Validates per-frame RFC 9113 stream-ID and payload-length invariants (`0=ok, 1=proto, 2=size`).
-h2_validate_frame_meta(ft: int, fl: int, sid: int, plen: int) -> int = match ft {
-  0 -> if sid == 0 then 1 else 0,
-  1 -> if sid == 0 then 1 else 0,
-  2 -> if sid == 0 then 1 else if plen != 5 then 2 else 0,
-  3 -> if sid == 0 then 1 else if plen != 4 then 2 else 0,
-  4 -> if sid != 0 then 1 else if bitAnd(fl, 1) != 0 && plen != 0 || plen mod 6 != 0 then 2 else 0,
-  5 -> if sid == 0 then 1 else if plen < 4 then 2 else 0,
-  6 -> if sid != 0 then 1 else if plen != 8 then 2 else 0,
-  7 -> if sid != 0 then 1 else if plen < 8 then 2 else 0,
-  8 -> if plen != 4 then 2 else 0,
-  9 -> if sid == 0 then 1 else 0,
-  _ -> 0,
+/// Validates per-frame RFC 9113 stream-ID and payload-length invariants.
+h2_validate_frame_meta(ft: int, fl: int, sid: int, plen: int) -> #ok
+  | #h2ProtocolError
+  | #h2FrameSizeError = match ft {
+  0 -> if sid == 0 then #h2ProtocolError else #ok,
+  1 -> if sid == 0 then #h2ProtocolError else #ok,
+  2 -> if sid == 0 then #h2ProtocolError else if plen != 5 then #h2FrameSizeError else #ok,
+  3 -> if sid == 0 then #h2ProtocolError else if plen != 4 then #h2FrameSizeError else #ok,
+  4 -> if sid != 0 then #h2ProtocolError else if bitAnd(fl, 1) != 0 && plen != 0
+    || plen mod 6 != 0 then #h2FrameSizeError else #ok,
+  5 -> if sid == 0 then #h2ProtocolError else if plen < 4 then #h2FrameSizeError else #ok,
+  6 -> if sid != 0 then #h2ProtocolError else if plen != 8 then #h2FrameSizeError else #ok,
+  7 -> if sid != 0 then #h2ProtocolError else if plen < 8 then #h2FrameSizeError else #ok,
+  8 -> if plen != 4 then #h2FrameSizeError else #ok,
+  9 -> if sid == 0 then #h2ProtocolError else #ok,
+  _ -> #ok,
 };
 
 /// Strips optional `PADDED` and `PRIORITY` fields from a `HEADERS` or `DATA` frame payload.

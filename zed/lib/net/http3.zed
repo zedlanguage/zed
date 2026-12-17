@@ -430,20 +430,20 @@ local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3Quic
     initial pos = 0;
     initial .hdrs: [HttpHeader] = [];
     initial .body: [int] = [];
-    initial .err = 0;
-    while pos < sdata.len && err == 0;
+    initial .err: #ok | #incomplete | #h3FrameError | #qpackError = #ok;
+    while pos < sdata.len && err == #ok;
     match h3_decode_frame(sdata, pos) {
       #incomplete -> {
-        err' = 1;
+        err' = #incomplete;
       },
       #h3FrameError -> {
-        err' = 2;
+        err' = #h3FrameError;
       },
       fo -> {
         if fo.frame.frame_type == H3_FRAME[#headers] {
           match qpack_decode_headers(tbl, fo.frame.payload, 128) {
             #qpackError -> {
-              err' = 3;
+              err' = #qpackError;
             },
             hs -> {
               hdrs' = hs;
@@ -457,10 +457,10 @@ local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3Quic
     };
   };
   match flp.err {
-    1 -> #incomplete,
-    2 -> #h3FrameError,
-    3 -> #qpackError,
-    _ -> H3QuicMessage(stream_id: sid, headers: flp.hdrs, body: flp.body),
+    #incomplete -> #incomplete,
+    #h3FrameError -> #h3FrameError,
+    #qpackError -> #qpackError,
+    #ok -> H3QuicMessage(stream_id: sid, headers: flp.hdrs, body: flp.body),
   }
 }
 

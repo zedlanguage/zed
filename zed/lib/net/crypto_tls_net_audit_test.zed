@@ -28,7 +28,7 @@ import net.http3.{H3Settings, h3_encode_settings, qpack_decode_headers, qpack_ta
 
 import net.http_types.{ByteSpan, HttpLimits, http_str_bytes};
 
-import net.quic_frame.{QUIC_FRAME_MAX_DATA, QuicFrame, quic_decode_packet, quic_encode_frame};
+import net.quic_frame.{QUIC_FRAME_ACK, QUIC_FRAME_MAX_DATA, QuicFrame, quic_decode_packet, quic_encode_frame};
 
 import net.tls13.{tls_finished_verify_data, tls_handshake_step, tls_make_session, tls_record_nonce};
 
@@ -183,13 +183,13 @@ test_http1_and_multipart_security_fixes() -> bool {
 test_http2_priority_idle_and_settings_cap() -> bool {
   c0 = h2_conn_new();
   prio2 = H2Frame(frame_type: H2_PRIORITY, flags: 0, stream_id: 2, payload: [0, 0, 0, 0, 15]);
-  c1 = (h2_conn_step(c0, prio2) else _ -> H2StepOut(conn: c0)).conn;
+  c1 = match h2_conn_step(c0, prio2) { H2StepOut(conn:, replies:, ready_stream_id:) -> conn, _ -> c0 };
   hdr2 = H2Frame(frame_type: H2_HEADERS, flags: 5, stream_id: 2, payload: [0x82]);
   ok_even = match h2_conn_step(c1, hdr2) { #h2ProtocolError -> true, _ -> false };
   rst2 = H2Frame(frame_type: H2_RST_STREAM, flags: 0, stream_id: 2, payload: [0, 0, 0, 0]);
   ok_rst = match h2_conn_step(c1, rst2) { #h2ProtocolError -> true, _ -> false };
   big_set = H2Frame(frame_type: H2_SETTINGS, flags: 0, stream_id: 0, payload: [0, 1, 0x7F, 0xFF, 0xFF, 0xFF]);
-  c2 = (h2_conn_step(c0, big_set) else _ -> H2StepOut(conn: c0)).conn;
+  c2 = match h2_conn_step(c0, big_set) { H2StepOut(conn:, replies:, ready_stream_id:) -> conn, _ -> c0 };
   ok_even && ok_rst && c2.hpack_enc.max_size <= c2.max_header_block_bytes
 }
 
@@ -206,7 +206,7 @@ test_hpack_qpack_quic_ws_security_fixes() -> bool {
     #quicProtocolError -> true,
     _ -> false,
   }
-    && match quic_encode_frame(QuicFrame(frame_type: 0x02, ack_largest: -1)) {
+    && match quic_encode_frame(QuicFrame(frame_type: QUIC_FRAME_ACK, ack_largest: -1)) {
       #quicProtocolError -> true,
       _ -> false,
     };
