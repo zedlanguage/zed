@@ -350,6 +350,16 @@ pub(crate) const RULES_PART9: &[RuleExplain] = &[
         typical_safety: PRES,
     },
     RuleExplain {
+        code: "W_DEPRECATED_FILTER",
+        title: "Deprecated `.filter` collection method",
+        severity: WARN,
+        summary: "`.filter` is deprecated in favor of canonical `.where`; a behavior-preserving repair rewrites `.filter` to `.where`.",
+        spec_ref: SPEC_ORDER_3,
+        bad_example: "xs.filter(x -> x > 0)",
+        good_example: "xs.where(x -> x > 0)",
+        typical_safety: PRES,
+    },
+    RuleExplain {
         code: "W_EQUIV_MISSING_INPUTS",
         title: "`@equivalent` switch omits `inputs:` differential generator",
         severity: WARN,
@@ -408,6 +418,16 @@ pub(crate) const RULES_PART9: &[RuleExplain] = &[
         bad_example: "Stale lowering retaining a bounds check already proved discharged.",
         good_example: "Reconcile ZIR obligations against lowered traps and prune redundant checks.",
         typical_safety: PRES,
+    },
+    RuleExplain {
+        code: "W_WHERE_MATCH_EMPTY",
+        title: "`for ... where match` has no matching arms",
+        severity: WARN,
+        summary: "A `for ... where match` comprehension has no matching arms or only unreachable arms and always evaluates to `[]`.",
+        spec_ref: SPEC_ORDER_3,
+        bad_example: "for x in xs where match x { }",
+        good_example: "Add at least one matching arm or replace the empty comprehension with `[]`.",
+        typical_safety: LOCAL,
     },
     RuleExplain {
         code: "E_EOP_NON_IDEMPOTENT_COMBINATOR",

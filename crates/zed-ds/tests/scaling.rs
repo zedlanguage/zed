@@ -466,4 +466,21 @@ fn zed_ds_scaling_suite() {
         matches!(quad_ctrl, Err(BenchError::WorkLimitExceeded { .. })),
         "zed-ds quadratic negative control must fail with WorkLimitExceeded, got {quad_ctrl:?}"
     );
+
+    // 13. Negative control: ExpectZero must reject unexpected heap allocation.
+    let alloc_ctrl = check_scaling(
+        "zed_ds_expect_zero_negative_control",
+        64,
+        3,
+        |n| n,
+        |&n| black_box(vec![0u64; n].len()),
+    )
+    .expect("zed_ds_expect_zero_negative_control scaling");
+    assert!(
+        matches!(
+            alloc_ctrl.assert_bytes(BytesExpectation::ExpectZero),
+            Err(BenchError::UnexpectedAllocation { .. })
+        ),
+        "zed-ds ExpectZero negative control must fail closed, got {alloc_ctrl:?}"
+    );
 }
