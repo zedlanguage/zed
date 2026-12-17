@@ -369,7 +369,7 @@ local rlat_downstream_costs(g: RlatGraph) -> Vec(int) {
   }.d
 }
 
-/// Executes `analyze` on [g] in the reactive strata lattice solver returning [RlatResult].
+/// Executes `analyze` on [g] in the reactive strata lattice solver returning `RlatResult`.
 rlat_analyze(g: RlatGraph) -> RlatResult {
   meta = rlat_compute_region_meta(g);
   adj = rlat_build_adj(g);

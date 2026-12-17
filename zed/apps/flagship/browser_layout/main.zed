@@ -14,7 +14,7 @@ import layout.{format_layout_report, layout_full, layout_states_equal};
 
 import reflow.{reflow_inline_style, reflow_text};
 
-import util.{PROP_WIDTH, get_str, parse_nonneg_int};
+import util.{PROP_IDX, get_str, parse_nonneg_int};
 
 /// Default viewport width in pixels when omitted from CLI arguments.
 local DEFAULT_VIEWPORT_W = 800;
@@ -217,7 +217,7 @@ test_css_comment_burst_and_unclosed() -> bool {
   dom = parse_html("<div id=\"box\">hi</div>");
   styles = compute_styles(dom, sheet);
   nid = match dom_find_by_id(dom, "box") { #notFound -> -1, v -> v };
-  nid > 0 && style_get(styles, nid, PROP_WIDTH) == 120
+  nid > 0 && style_get(styles, nid, PROP_IDX[#width]) == 120
 }
 
 /// Adversarial negative control: 120-class selector bomb is capped at `MAX_SEL_CLASSES` and cannot beat
@@ -238,7 +238,7 @@ test_css_selector_bomb_cannot_beat_id() -> bool {
   nid > 0
     && sheet.spec.len == 1
     && sheet.recovered_errors >= 1
-    && style_get(styles, nid, PROP_WIDTH) == ID_RULE_WIDTH
+    && style_get(styles, nid, PROP_IDX[#width]) == ID_RULE_WIDTH
 }
 
 /// Regression: `format_layout_report` renders multi-node UTF-8 layout state deterministically.

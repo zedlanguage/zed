@@ -225,7 +225,7 @@ fp_int_to_dec(n: int) -> Utf8String = if n == 0 then "0" else if n
 /// Strict RFC-8259 JSON string escaper over raw [s].
 fp_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   b = fp_gb(s, i);
   seg = match b {
     34 -> "\\\"",
@@ -239,8 +239,8 @@ fp_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
       ++ fp_hex_nibble(bitAnd(shr(b, 4), 15))
       ++ fp_hex_nibble(bitAnd(b, 15)),
   };
-  out' = out ++ seg;
-}.out;
+  parts' = parts.push(seg);
+}.parts.concat("");
 
 /// Serializes [FixpointReport] [r] into strict RFC-8259 `zed.fixpoint.stage23.v1` JSON.
 fp_render_fixpoint_json(r: FixpointReport) -> Utf8String = "{\"schema\":\"zed.fixpoint.stage23.v1\",\"ok\":"

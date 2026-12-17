@@ -6,37 +6,25 @@
 //! 2. Perceus RC balance conservation and unique-owner reuse verifier ([ci_verify_rc_conservation]).
 //! 3. `@cryptosafe` secret-taint non-interference verifier ([ci_verify_cryptosafe_ni]).
 
-local CI_ERR_CSR = -20;
-
-local CI_ERR_CYCLE = -21;
-
-local CI_ERR_RANK = -22;
-
-local CI_ERR_RC_MALFORMED = -30;
-
-local CI_ERR_OVERWRITE = -31;
-
-local CI_ERR_DUP_AF = -32;
-
-local CI_ERR_DBL_FREE = -33;
-
-local CI_ERR_UAF = -34;
-
-local CI_ERR_REUSE = -35;
-
-local CI_ERR_LEAK = -36;
-
-local CI_ERR_CONSERV = -37;
-
-local CI_ERR_CT_MALFORMED = -40;
-
-local CI_ERR_SEC_BRANCH = -41;
-
-local CI_ERR_SEC_DIV = -42;
-
-local CI_ERR_SEC_LUT = -43;
-
-local CI_ERR_APPROX = -44;
+/// Checker-invariant verification error codes (SCC, Perceus RC, CryptoSafe).
+local CI_ERR = {
+  #csr -> -20,
+  #cycle -> -21,
+  #rank -> -22,
+  #rcMalformed -> -30,
+  #overwrite -> -31,
+  #dupAf -> -32,
+  #dblFree -> -33,
+  #uaf -> -34,
+  #reuse -> -35,
+  #leak -> -36,
+  #conserv -> -37,
+  #ctMalformed -> -40,
+  #secBranch -> -41,
+  #secDiv -> -42,
+  #secLut -> -43,
+  #approx -> -44,
+};
 
 /// Reads `v[idx]`, returning [def] on [#outOfBounds].
 local ci_get(v: Vec(int), idx: int, def: int) -> int = v[idx] else #outOfBounds -> def;
@@ -60,20 +48,20 @@ local ci_fill(n: int, val: int) -> Vec(int) = loop i {
 
 /// Validates CSR structure (`fwd_off[0] == 0`, `fwd_off[n] == E`, monotonic offsets, `0 <= dst < n`).
 local ci_csr_ok(n: int, fwd_off: Vec(int), fwd_dst: Vec(int)) -> int {
-  if ci_get(fwd_off, 0, -1) != 0 || ci_get(fwd_off, n, -1) != fwd_dst.len { CI_ERR_CSR } else {
+  if ci_get(fwd_off, 0, -1) != 0 || ci_get(fwd_off, n, -1) != fwd_dst.len { CI_ERR[#csr] } else {
     o_ok = loop u {
       initial .ok = true;
       while u < n && ok;
       ok' = ci_get(fwd_off, u, 0) <= ci_get(fwd_off, u + 1, 0);
     }.ok;
-    if !o_ok { CI_ERR_CSR } else {
+    if !o_ok { CI_ERR[#csr] } else {
       e_ok = loop e {
         initial .ok = true;
         while e < fwd_dst.len && ok;
         v = ci_get(fwd_dst, e, -1);
         ok' = v >= 0 && v < n;
       }.ok;
-      if e_ok then 0 else CI_ERR_CSR
+      if e_ok then 0 else CI_ERR[#csr]
     }
   }
 }
@@ -175,7 +163,7 @@ local ci_tarjan_zero_drop_acyclic(
       };
     };
   };
-  if st.has_cyc then CI_ERR_CYCLE else st.scc_cnt
+  if st.has_cyc then CI_ERR[#cycle] else st.scc_cnt
 }
 
 /// Verifies non-negative [node_rank], edge drop bounds (`0 => rv <= ru`, `1 => rv < ru`), and zero-drop
@@ -191,14 +179,14 @@ ci_verify_scc_termination(
 ) -> int {
   m = fwd_dst.len;
   if n < 0 || fwd_off.len != n + 1 || edge_strict_drop.len != m || node_rank.len != n {
-    CI_ERR_CSR
-  } else if ci_csr_ok(n, fwd_off, fwd_dst) != 0 { CI_ERR_CSR } else {
+    CI_ERR[#csr]
+  } else if ci_csr_ok(n, fwd_off, fwd_dst) != 0 { CI_ERR[#csr] } else {
     wchk = loop u {
       initial .err = 0;
       while u < n && err == 0;
       ru = ci_get(node_rank, u, -1);
       if ru < 0 {
-        err' = CI_ERR_RANK;
+        err' = CI_ERR[#rank];
       } else {
         e0 = ci_get(fwd_off, u, 0);
         e1 = ci_get(fwd_off, u + 1, 0);
@@ -209,9 +197,9 @@ ci_verify_scc_termination(
           v = ci_get(fwd_dst, e, -1);
           rv = ci_get(node_rank, v, -1);
           d = ci_get(edge_strict_drop, e, -1);
-          e_err' = if rv < 0 then CI_ERR_RANK else if d == 0 then if rv
-            <= ru then 0 else CI_ERR_RANK else if d == 1 then if rv
-            < ru then 0 else CI_ERR_RANK else CI_ERR_RANK;
+          e_err' = if rv < 0 then CI_ERR[#rank] else if d == 0 then if rv
+            <= ru then 0 else CI_ERR[#rank] else if d == 1 then if rv
+            < ru then 0 else CI_ERR[#rank] else CI_ERR[#rank];
           e' = e + 1;
         }.e_err;
       };
@@ -234,7 +222,7 @@ ci_verify_rc_conservation(
   op_live_after: Vec(int),
 ) -> int {
   nops = op_kind.len;
-  if num_vars < 0 || op_var.len != nops || op_live_after.len != nops { CI_ERR_RC_MALFORMED } else {
+  if num_vars < 0 || op_var.len != nops || op_live_after.len != nops { CI_ERR[#rcMalformed] } else {
     st = loop i {
       initial .rc = ci_fill(num_vars, 0);
       initial .allocs = 0;
@@ -247,40 +235,40 @@ ci_verify_rc_conservation(
       v = ci_get(op_var, i, -1);
       la = ci_get(op_live_after, i, 0);
       if v < 0 || v >= num_vars || !(la is int[0..=1]) {
-        err' = CI_ERR_RC_MALFORMED;
+        err' = CI_ERR[#rcMalformed];
       } else {
         cur = ci_get(rc, v, 0);
         match k {
           0 -> {
-            err' = if cur == 0 then 0 else CI_ERR_OVERWRITE;
+            err' = if cur == 0 then 0 else CI_ERR[#overwrite];
             rc' = ci_set(rc, v, 1);
             allocs' = allocs + 1;
           },
           1 -> {
-            err' = if cur >= 1 then 0 else CI_ERR_DUP_AF;
+            err' = if cur >= 1 then 0 else CI_ERR[#dupAf];
             rc' = ci_set(rc, v, cur + 1);
             dups' = dups + 1;
           },
           2 -> {
-            err' = if cur >= 1 then 0 else CI_ERR_DBL_FREE;
+            err' = if cur >= 1 then 0 else CI_ERR[#dblFree];
             rc' = ci_set(rc, v, cur - 1);
             drops' = drops + 1;
           },
           3 -> {
-            err' = if cur >= 1 then 0 else CI_ERR_UAF;
+            err' = if cur >= 1 then 0 else CI_ERR[#uaf];
           },
           4 -> {
-            err' = if cur == 1 && la == 0 then 0 else CI_ERR_REUSE;
+            err' = if cur == 1 && la == 0 then 0 else CI_ERR[#reuse];
             allocs' = allocs + 1;
             drops' = drops + 1;
           },
           5 -> {
-            err' = if cur >= 1 then 0 else CI_ERR_UAF;
+            err' = if cur >= 1 then 0 else CI_ERR[#uaf];
             rc' = ci_set(rc, v, cur - 1);
             live_out' = live_out + 1;
           },
           _ -> {
-            err' = CI_ERR_RC_MALFORMED;
+            err' = CI_ERR[#rcMalformed];
           },
         };
       };
@@ -291,8 +279,8 @@ ci_verify_rc_conservation(
         while v < num_vars && !bad;
         bad' = ci_get(st.rc, v, 0) != 0;
       }.bad;
-      if has_leak then CI_ERR_LEAK else if st.allocs + st.dups
-        != st.drops + st.live_out then CI_ERR_CONSERV else nops
+      if has_leak then CI_ERR[#leak] else if st.allocs + st.dups
+        != st.drops + st.live_out then CI_ERR[#conserv] else nops
     }
   }
 }
@@ -306,30 +294,30 @@ local ci_ct_step(i: int, k: int, u0: int, u1: int, u2: int, init_s: int, taint: 
   bad2 = u2 < 0 || u2 >= i;
   (tv, ev) = match k {
     (0 | 1) -> (init_s, 0),
-    2 -> if bad0 || bad1 then (0, CI_ERR_CT_MALFORMED) else (
+    2 -> if bad0 || bad1 then (0, CI_ERR[#ctMalformed]) else (
       bitOr(init_s, bitOr(ci_get(taint, u0, 0), ci_get(taint, u1, 0))),
       0,
     ),
-    3 -> if bad0 || bad1 || bad2 then (0, CI_ERR_CT_MALFORMED) else (
+    3 -> if bad0 || bad1 || bad2 then (0, CI_ERR[#ctMalformed]) else (
       bitOr(init_s, bitOr(ci_get(taint, u0, 0), bitOr(ci_get(taint, u1, 0), ci_get(taint, u2, 0)))),
       0,
     ),
     4 -> (
       0,
-      if bad0 then CI_ERR_CT_MALFORMED else if ci_get(taint, u0, 0) != 0 then CI_ERR_SEC_BRANCH else 0,
+      if bad0 then CI_ERR[#ctMalformed] else if ci_get(taint, u0, 0) != 0 then CI_ERR[#secBranch] else 0,
     ),
     5 -> (
       0,
-      if bad0 || bad1 then CI_ERR_CT_MALFORMED else if ci_get(taint, u0, 0) != 0
-        || ci_get(taint, u1, 0) != 0 then CI_ERR_SEC_DIV else 0,
+      if bad0 || bad1 then CI_ERR[#ctMalformed] else if ci_get(taint, u0, 0) != 0
+        || ci_get(taint, u1, 0) != 0 then CI_ERR[#secDiv] else 0,
     ),
-    6 -> if bad0 || bad1 then (0, CI_ERR_CT_MALFORMED) else if ci_get(taint, u1, 0) != 0 then (
+    6 -> if bad0 || bad1 then (0, CI_ERR[#ctMalformed]) else if ci_get(taint, u1, 0) != 0 then (
       0,
-      CI_ERR_SEC_LUT,
+      CI_ERR[#secLut],
     ) else (bitOr(init_s, ci_get(taint, u0, 0)), 0),
-    7 -> (0, if bad0 then CI_ERR_CT_MALFORMED else 0),
-    8 -> (0, CI_ERR_APPROX),
-    _ -> (0, CI_ERR_CT_MALFORMED),
+    7 -> (0, if bad0 then CI_ERR[#ctMalformed] else 0),
+    8 -> (0, CI_ERR[#approx]),
+    _ -> (0, CI_ERR[#ctMalformed]),
   };
   .t = tv;
   .err = ev;
@@ -350,12 +338,12 @@ ci_verify_cryptosafe_ni(
   init_secret: Vec(int),
   is_approx: int,
 ) -> int {
-  if is_approx != 0 { CI_ERR_APPROX } else if num_nodes < 0
+  if is_approx != 0 { CI_ERR[#approx] } else if num_nodes < 0
     || op_kind.len != num_nodes
     || a0.len != num_nodes
     || a1.len != num_nodes
     || a2.len != num_nodes
-    || init_secret.len != num_nodes { CI_ERR_CT_MALFORMED } else {
+    || init_secret.len != num_nodes { CI_ERR[#ctMalformed] } else {
     st = loop i {
       initial taint: Vec(int) = [];
       initial .sec_cnt = 0;
@@ -445,11 +433,11 @@ ci_bench_self_proofs_linear(n: int) -> int {
 
 /// Adversarial negative controls for SCC cycles, invalid RC `live_after`, and secret branch/LUT leaks.
 ci_adversarial_negatives() -> bool = ci_bench_self_proofs_linear(8) > 0
-  && ci_verify_scc_termination(2, [0, 1, 2], [1, 0], [0, 0], [1, 1]) == CI_ERR_CYCLE
-  && ci_verify_rc_conservation(1, [0, 2], [0, 0], [2, 0]) == CI_ERR_RC_MALFORMED
-  && ci_verify_rc_conservation(1, [0, 2], [0, 0], [-1, 0]) == CI_ERR_RC_MALFORMED
-  && ci_verify_cryptosafe_ni(2, [1, 4], [0, 0], [0, 0], [0, 0], [1, 0], 0) == CI_ERR_SEC_BRANCH
-  && ci_verify_cryptosafe_ni(2, [1, 6], [0, 0], [0, 0], [0, 0], [1, 0], 0) == CI_ERR_SEC_LUT test {
+  && ci_verify_scc_termination(2, [0, 1, 2], [1, 0], [0, 0], [1, 1]) == CI_ERR[#cycle]
+  && ci_verify_rc_conservation(1, [0, 2], [0, 0], [2, 0]) == CI_ERR[#rcMalformed]
+  && ci_verify_rc_conservation(1, [0, 2], [0, 0], [-1, 0]) == CI_ERR[#rcMalformed]
+  && ci_verify_cryptosafe_ni(2, [1, 4], [0, 0], [0, 0], [0, 0], [1, 0], 0) == CI_ERR[#secBranch]
+  && ci_verify_cryptosafe_ni(2, [1, 6], [0, 0], [0, 0], [0, 0], [1, 0], 0) == CI_ERR[#secLut] test {
   () -> true,
 }
 

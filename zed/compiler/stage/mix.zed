@@ -16,17 +16,11 @@ struct MixResult {
   root_val: int,
 }
 
-local MIX_ERR_NON_STATIC = -1;
+/// Partial-evaluation error codes (`nonStatic`, `workLimit`, `memLimit`, `badIr`).
+local MIX_ERR = { #nonStatic -> -1, #workLimit -> -2, #memLimit -> -3, #badIr -> -4 };
 
-local MIX_ERR_WORK_LIMIT = -2;
-
-local MIX_ERR_MEM_LIMIT = -3;
-
-local MIX_ERR_BAD_IR = -4;
-
-local MIX_OP_ADD = 2;
-
-local MIX_OP_MUL = 4;
+/// Partial-evaluation primitive binary op discriminants (`add`, `mul`).
+local MIX_OP = { #add -> 2, #mul -> 4 };
 
 local MIX_KEY_OP_MUL = 1000003;
 
@@ -97,7 +91,7 @@ local mix_emit(
   memo_key: int,
   limits: StageLimits,
 ) -> MixState = if st.mem + 1 > limits.max_mem {
-  st with { mem = st.mem + 1, status = MIX_ERR_MEM_LIMIT }
+  st with { mem = st.mem + 1, status = MIX_ERR[#memLimit] }
 } else {
   st with {
     res_id = stg_set(st.res_id, i, st.next_res),
@@ -120,9 +114,9 @@ local mix_step_binop(st: MixState, i: int, op: int, l: int, r: int, b: int, limi
   if lc == 1 && rc == 1 && b == 0 {
     fv = mix_eval_static_op(op, lv, rv);
     mix_fold(st, i, 1, fv, fv)
-  } else if op == MIX_OP_MUL && (lc == 1 && lv == 0 || rc == 1 && rv == 0) && b < 2 {
+  } else if op == MIX_OP[#mul] && (lc == 1 && lv == 0 || rc == 1 && rv == 0) && b < 2 {
     mix_fold(st, i, 1, 0, 0)
-  } else if (op == MIX_OP_ADD && rc == 1 && rv == 0 || op == MIX_OP_MUL && rc == 1 && rv == 1) && b < 2 {
+  } else if (op == MIX_OP[#add] && rc == 1 && rv == 0 || op == MIX_OP[#mul] && rc == 1 && rv == 1) && b < 2 {
     rid = stg_get(st.res_id, l, 0);
     mix_fold(st, i, lc, lv, rid)
   } else {
@@ -154,11 +148,11 @@ local mix_step_node(
   b: int,
   sm: int,
   limits: StageLimits,
-) -> MixState = if sm != 0 && b is int[2..=3] { st_w with { status = MIX_ERR_NON_STATIC } } else if st_w.work
-  > limits.max_work { st_w with { status = MIX_ERR_WORK_LIMIT } } else if op == 0 {
+) -> MixState = if sm != 0 && b is int[2..=3] { st_w with { status = MIX_ERR[#nonStatic] } } else if st_w.work
+  > limits.max_work { st_w with { status = MIX_ERR[#workLimit] } } else if op == 0 {
   mix_fold(st_w, i, 1, cv, cv)
 } else if op == 1 { mix_emit(st_w, i, 1, i, -1, b, -1, limits) } else if l < 0 || l >= i || r < 0 || r >= i {
-  st_w with { status = MIX_ERR_BAD_IR }
+  st_w with { status = MIX_ERR[#badIr] }
 } else { mix_step_binop(st_w, i, op, l, r, b, limits) };
 
 /// Runs memoized partial evaluation over [n] topological IR nodes bounded by [limits].
@@ -179,7 +173,7 @@ mix_partial_eval(
   || bt.len != n
   || static_mask.len != n {
   MixResult(
-    status: MIX_ERR_BAD_IR,
+    status: MIX_ERR[#badIr],
     residual_nodes: 0,
     folded_nodes: 0,
     cache_hits: 0,

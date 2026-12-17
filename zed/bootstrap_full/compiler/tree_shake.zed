@@ -327,7 +327,7 @@ local bts_compact_body(m: BsTsModule, w: BsTsWork, kept_fb: bool) -> BsTsShakeRe
   )
 }
 
-/// Executes `bs tree shake module` on [m], [policy] in the bootstrap module returning [BsTsShakeResult].
+/// Executes `bs tree shake module` on [m], [policy] in the bootstrap module returning `BsTsShakeResult`.
 bs_tree_shake_module(
   m: BsTsModule,
   policy: int,
@@ -389,7 +389,7 @@ bs_tree_shake_module(
   }
 }
 
-/// Executes `bs defensive codegen shake` on [m] in the bootstrap module returning [BsTsShakeResult].
+/// Executes `bs defensive codegen shake` on [m] in the bootstrap module returning `BsTsShakeResult`.
 bs_defensive_codegen_shake(m: BsTsModule) -> BsTsShakeResult = bs_tree_shake_module(m, 0, [], false);
 
 /// Runs the standalone self-check suite for the bootstrap IR tree-shaker returning `int`.

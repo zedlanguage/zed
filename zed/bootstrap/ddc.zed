@@ -280,7 +280,7 @@ local ddc_bool_str(v: bool) -> Utf8String = if v then "true" else "false";
 /// Strict RFC-8259 JSON string escaper over raw [s].
 ddc_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   b = ddc_gb(s, i);
   seg = match b {
     34 -> "\\\"",
@@ -294,8 +294,8 @@ ddc_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
       ++ ddc_hex_nibble(bitAnd(shr(b, 4), 15))
       ++ ddc_hex_nibble(bitAnd(b, 15)),
   };
-  out' = out ++ seg;
-}.out;
+  parts' = parts.push(seg);
+}.parts.concat("");
 
 /// Serializes [DdcTcbScope] [s] into the nested `"scope"` JSON object of `zed.tcb.ddc.v1`.
 local ddc_render_scope_json(s: DdcTcbScope) -> Utf8String {

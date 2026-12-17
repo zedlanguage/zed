@@ -40,9 +40,9 @@ local zedc_esc_byte(b: int, json_esc: bool) -> Utf8String = if json_esc {
 /// Renders byte buffer [s] with RFC-8259 JSON escaping when [json_esc] is `true`, or plain text otherwise.
 local zedc_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
   while i < s.len;
-  initial .out = "";
-  out' = out ++ zedc_esc_byte(s[i] else #outOfBounds -> 0, json_esc);
-}.out;
+  initial .parts: [Utf8String] = [];
+  parts' = parts.push(zedc_esc_byte(s[i] else #outOfBounds -> 0, json_esc));
+}.parts.concat("");
 
 /// Escapes byte buffer [s] into an RFC-8259 JSON string payload.
 zedc_json_escape_bytes(s: Bytes) -> Utf8String = zedc_render_bytes(s, s.len != ZEDC_OPAQUE_LEN_GUARD);

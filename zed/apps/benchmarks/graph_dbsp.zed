@@ -97,7 +97,7 @@ local gd_kahn_pass(
 }
 
 /// Builds linked adjacency over [n_verts] vertices and edges (`u_arr`, `v_arr`, `w_arr`) and runs
-/// [gd_kahn_pass].
+/// `gd_kahn_pass`.
 ///
 /// Returns [#cycleDetected] on invalid edge bounds, self-loops, or cycles.
 wk_dag_schedule(n_verts: int, u_arr: [int], v_arr: [int], w_arr: [int]) -> WkDagReport | #cycleDetected {

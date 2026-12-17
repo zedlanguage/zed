@@ -354,7 +354,7 @@ local bm_safe_ascii(b: int[0..=255]) -> Utf8String = if b is int[45..=58, 95, 97
 /// Strict RFC-8259 JSON string escaper over raw [s].
 bm_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
   while i < s.len;
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   b = bm_gb(s, i);
   seg = match b {
     34 -> "\\\"",
@@ -366,8 +366,8 @@ bm_json_escape_bytes(s: Bytes) -> Utf8String = loop i {
     9 -> "\\t",
     _ -> bm_safe_ascii(b),
   };
-  out' = out ++ seg;
-}.out;
+  parts' = parts.push(seg);
+}.parts.concat("");
 
 /// Serializes [Zed0SealVerdict] [v] into strict RFC-8259 `zed.bootstrap.zed0.v1` JSON.
 bm_render_zed0_manifest_json(

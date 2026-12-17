@@ -3,17 +3,11 @@
 
 // Bitmasks: `ty_never=0`, `unit=1`, `bool=2`, `int=4`, `str=8`, `rec=16`, `all_vals=31`; failure atoms:
 // `div_by_zero=256`, `not_found=512`, `out_of_bounds=1024`, `invalid=2048`, `err=4096`.
-local BM_VALS = 31;
+/// Block carrier bitmasks (`vals`, `atoms`, `all`).
+local BLOCK_MASK = { #vals -> 31, #atoms -> 7936, #all -> 7967 };
 
-local BM_ATOMS = 7936;
-
-local BM_ALL = 7967;
-
-local BS_EXPOSED = 2;
-
-local BS_EFFECT = 3;
-
-local BS_DISCARD = 4;
+/// Block statement kind discriminants (`exposed`, `effect`, `discard`).
+local BLOCK_STMT = { #exposed -> 2, #effect -> 3, #discard -> 4 };
 
 ty_never() -> int = 0;
 
@@ -44,19 +38,20 @@ ty_all_atoms() -> int = 7936;
 ty_all() -> int = 7967;
 
 /// Projects value-type bits from bitmask [m].
-ty_val_part(m: int) -> int = bitAnd(m, BM_VALS);
+ty_val_part(m: int) -> int = bitAnd(m, BLOCK_MASK[#vals]);
 
 /// Projects failure-atom bits from bitmask [m].
-ty_atom_part(m: int) -> int = bitAnd(m, BM_ATOMS);
+ty_atom_part(m: int) -> int = bitAnd(m, BLOCK_MASK[#atoms]);
 
 /// Computes set-theoretic union `a | b`.
 ty_join(a: int, b: int) -> int = bitOr(a, b);
 
 /// Strips bits in [remove] from type bitmask [m].
-ty_strip(m: int, remove: int) -> int = bitAnd(m, bitXor(BM_ALL, bitAnd(remove, BM_ALL)));
+ty_strip(m: int, remove: int) -> int = bitAnd(m, bitXor(BLOCK_MASK[#all], bitAnd(remove, BLOCK_MASK[#all])));
 
 /// Returns `true` iff [sub] is a semantic subtype of [sup].
-ty_is_sub(sub: int, sup: int) -> bool = bitAnd(sub, bitXor(BM_ALL, bitAnd(sup, BM_ALL))) == 0;
+ty_is_sub(sub: int, sup: int) -> bool = bitAnd(sub, bitXor(BLOCK_MASK[#all], bitAnd(sup, BLOCK_MASK[#all])))
+  == 0;
 
 // --- Uniform 4-Form Block Checker (R6-00) ---
 /// Statement node inside a block (`1=local, 2=exposed, 3=effect, 4=pure_discard`).
@@ -110,11 +105,11 @@ check_block_form(stmts: [BlockStmt], has_tail: bool) -> BlockForm {
     while i < stmts.len;
     initial .exposed: [int] = [];
     initial .has_effect = false;
-    st = stmts[i] else #outOfBounds -> BlockStmt(kind: BS_DISCARD, sym: 0, expr: 0);
-    if st.kind == BS_EXPOSED {
+    st = stmts[i] else #outOfBounds -> BlockStmt(kind: BLOCK_STMT[#discard], sym: 0, expr: 0);
+    if st.kind == BLOCK_STMT[#exposed] {
       exposed' = insert_sorted_int(exposed, st.sym);
     };
-    if st.kind == BS_EFFECT {
+    if st.kind == BLOCK_STMT[#effect] {
       has_effect' = true;
     };
   };
@@ -155,12 +150,12 @@ type ExhaustRes = #exhaustive | #nonExhaustive(int);
 
 /// Bubbles failure atoms from [lhs] and [rhs] while validating value bits against [expect_val].
 bubble_binary_atoms(lhs: int, rhs: int, expect_val: int, out_val: int, extra_atoms: int) -> BubbleRes {
-  lv = bitAnd(lhs, BM_VALS);
-  rv = bitAnd(rhs, BM_VALS);
-  ex_c = bitXor(BM_ALL, bitAnd(expect_val, BM_ALL));
+  lv = bitAnd(lhs, BLOCK_MASK[#vals]);
+  rv = bitAnd(rhs, BLOCK_MASK[#vals]);
+  ex_c = bitXor(BLOCK_MASK[#all], bitAnd(expect_val, BLOCK_MASK[#all]));
   if lv != 0 && bitAnd(lv, ex_c) != 0 { #opTypeErr((lv, expect_val)) } else if rv != 0
     && bitAnd(rv, ex_c) != 0 { #opTypeErr((rv, expect_val)) } else {
-    atoms = bitOr(bitAnd(lhs, BM_ATOMS), bitAnd(rhs, BM_ATOMS));
+    atoms = bitOr(bitAnd(lhs, BLOCK_MASK[#atoms]), bitAnd(rhs, BLOCK_MASK[#atoms]));
     if lv == 0 || rv == 0 { #bubbled(atoms) } else { #bubbled(bitOr(out_val, bitOr(atoms, extra_atoms))) }
   }
 }
@@ -169,7 +164,7 @@ bubble_binary_atoms(lhs: int, rhs: int, expect_val: int, out_val: int, extra_ato
 check_exhaustiveness(scrut_ty: int, handled_mask: int, has_wild: bool) -> ExhaustRes = if has_wild {
   #exhaustive
 } else {
-  missing = bitAnd(scrut_ty, bitXor(BM_ALL, bitAnd(handled_mask, BM_ALL)));
+  missing = bitAnd(scrut_ty, bitXor(BLOCK_MASK[#all], bitAnd(handled_mask, BLOCK_MASK[#all])));
   if missing == 0 { #exhaustive } else { #nonExhaustive(missing) }
 };
 

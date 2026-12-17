@@ -244,23 +244,18 @@ local step_rc_vec(rc: [int], slot: int, next_val: int) -> [int] = if next_val >=
 
 local RC_REUSE_UNCHANGED = -10;
 
-local RC_ERR_OVERWRITE = -1;
-
-local RC_ERR_UAF = -2;
-
-local RC_ERR_DOUBLE_FREE = -3;
-
-local RC_ERR_ALIASED = -4;
-
-local RC_ERR_OOB = -5;
+/// Perceus RC self-check error codes.
+local RC_ERR = { #overwrite -> -1, #uaf -> -2, #doubleFree -> -3, #aliased -> -4, #oob -> -5 };
 
 /// Computes next RC value for one [RcOp] (`>= 0` updated count, `RC_REUSE_UNCHANGED`, or `RC_ERR_*`).
-local eval_rc_next(op: RcOp, ns: int, cur: int) -> int = if op.slot < 0 || op.slot >= ns { RC_ERR_OOB } else {
+local eval_rc_next(op: RcOp, ns: int, cur: int) -> int = if op.slot < 0 || op.slot >= ns {
+  RC_ERR[#oob]
+} else {
   match op.kind {
-    #rcAlloc -> if cur == 0 then 1 else RC_ERR_OVERWRITE,
-    #rcDup -> if cur >= 1 then cur + 1 else RC_ERR_UAF,
-    #rcDrop -> if cur >= 1 then cur - 1 else RC_ERR_DOUBLE_FREE,
-    #rcReuse -> if cur == 1 then RC_REUSE_UNCHANGED else RC_ERR_ALIASED,
+    #rcAlloc -> if cur == 0 then 1 else RC_ERR[#overwrite],
+    #rcDup -> if cur >= 1 then cur + 1 else RC_ERR[#uaf],
+    #rcDrop -> if cur >= 1 then cur - 1 else RC_ERR[#doubleFree],
+    #rcReuse -> if cur == 1 then RC_REUSE_UNCHANGED else RC_ERR[#aliased],
   }
 };
 
@@ -299,10 +294,10 @@ verify_perceus_rc_cert(cert: PerceusRcCert) -> SelfCheckRes {
           dups' = dups + match op.kind { #rcDup -> 1, #rcAlloc -> 0, #rcDrop -> 0, #rcReuse -> 0 };
           drops' = drops + match op.kind { #rcDrop -> 1, #rcAlloc -> 0, #rcDup -> 0, #rcReuse -> 0 };
         } else if next_val != RC_REUSE_UNCHANGED {
-          err' = if next_val == RC_ERR_OOB { #err(#rcMalformed) } else if next_val == RC_ERR_OVERWRITE {
+          err' = if next_val == RC_ERR[#oob] { #err(#rcMalformed) } else if next_val == RC_ERR[#overwrite] {
             #err(#rcLeakOrMismatch(op.slot))
-          } else if next_val == RC_ERR_UAF { #err(#rcUseAfterFree(i)) } else if next_val
-            == RC_ERR_DOUBLE_FREE { #err(#rcDoubleFree(i)) } else { #err(#rcAliasedReuse(i)) };
+          } else if next_val == RC_ERR[#uaf] { #err(#rcUseAfterFree(i)) } else if next_val
+            == RC_ERR[#doubleFree] { #err(#rcDoubleFree(i)) } else { #err(#rcAliasedReuse(i)) };
         };
       };
       match sim.err {

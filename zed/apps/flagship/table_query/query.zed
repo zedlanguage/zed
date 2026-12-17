@@ -29,14 +29,8 @@ import util.{
   set_int,
 };
 
-/// Column type tag for `int` columns.
-local COL_INT = 0;
-
-/// Column type tag for `f64` columns.
-local COL_FLOAT = 1;
-
-/// Column type tag for `Utf8String` columns.
-local COL_STR = 2;
+/// Column type tag for `int` columns. Column storage type discriminants (`int`, `float`, `str`).
+local COL_TYPE = { #int -> 0, #float -> 1, #str -> 2 };
 
 /// Returns `true` iff [cell] is `#null`.
 local is_null_cell(cell: CellVal) -> bool = match cell { #null -> true, (#i(_) | #f(_) | #s(_)) -> false };
@@ -62,13 +56,13 @@ local cmp_cell_val(cell: CellVal, rhs: CellVal) -> int = match cell {
 /// Filtered row indices or `#queryError(msg)` on type mismatch or unclosed quote.
 local apply_one_filter(t: Table, keep: [int], col: int, op: int[0..=5], lit: Utf8String) -> [int]
   | #queryError(Utf8String) {
-  ct = get_int(t.col_types, col, COL_STR);
-  parsed: #ok(CellVal) | #queryError(Utf8String) = if ct == COL_INT {
+  ct = get_int(t.col_types, col, COL_TYPE[#str]);
+  parsed: #ok(CellVal) | #queryError(Utf8String) = if ct == COL_TYPE[#int] {
     match parse_int_strict(lit) {
       #invalidNum -> #queryError("expected integer literal for int column, got `" ++ lit ++ "`"),
       iv -> #ok(#i(iv)),
     }
-  } else if ct == COL_FLOAT {
+  } else if ct == COL_TYPE[#float] {
     match parse_f64_strict(lit) {
       #invalidNum -> #queryError("expected float literal for float column, got `" ++ lit ++ "`"),
       fv -> #ok(#f(fv)),
@@ -191,7 +185,7 @@ table_project(t: Table, cols: [Utf8String]) -> Table | #queryError(Utf8String) =
           seen' = seen.set(nm, 1);
           cids' = cids.push(cidx);
           names' = names.push(nm);
-          types' = types.push(get_int(t.col_types, cidx, COL_STR));
+          types' = types.push(get_int(t.col_types, cidx, COL_TYPE[#str]));
         },
       };
     };
@@ -303,7 +297,7 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
   #notFound -> #queryError("unknown group_by key column `" ++ key_col ++ "`"),
   kc -> match table_col_index(t, val_col) {
     #notFound -> #queryError("unknown group_by value column `" ++ val_col ++ "`"),
-    vc -> if get_int(t.col_types, vc, COL_STR) == COL_STR {
+    vc -> if get_int(t.col_types, vc, COL_TYPE[#str]) == COL_TYPE[#str] {
       #queryError("group_by value column `" ++ val_col ++ "` must be numeric")
     } else {
       kbase = kc * t.n_rows;
@@ -325,7 +319,14 @@ table_group_by(t: Table, key_col: Utf8String, val_col: Utf8String) -> Table
       }.a;
       Table(
         col_names: [key_col, "count", "sum", "min", "max", "mean"],
-        col_types: [COL_STR, COL_INT, COL_FLOAT, COL_FLOAT, COL_FLOAT, COL_FLOAT],
+        col_types: [
+          COL_TYPE[#str],
+          COL_TYPE[#int],
+          COL_TYPE[#float],
+          COL_TYPE[#float],
+          COL_TYPE[#float],
+          COL_TYPE[#float],
+        ],
         n_rows: acc.gkeys.len,
         n_cols: 6,
         cells: build_group_cells(acc),

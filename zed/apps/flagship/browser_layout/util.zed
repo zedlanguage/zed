@@ -3,26 +3,16 @@
 //! All helpers stay strictly pure (`PortCaps = []`) and bounds-check before `.set` so Perceus reuses uniquely
 //! owned buffers in `$O(1)$` time without copy-on-write aliasing.
 
-/// Flat stride-7 CSS property slot for `width`.
-PROP_WIDTH = 0;
-
-/// Flat stride-7 CSS property slot for `height`.
-PROP_HEIGHT = 1;
-
-/// Flat stride-7 CSS property slot for `padding`.
-PROP_PADDING = 2;
-
-/// Flat stride-7 CSS property slot for `margin`.
-PROP_MARGIN = 3;
-
-/// Flat stride-7 CSS property slot for `display`.
-PROP_DISPLAY = 4;
-
-/// Flat stride-7 CSS property slot for `flex-direction`.
-PROP_FLEX_DIR = 5;
-
-/// Flat stride-7 CSS property slot for `gap`.
-PROP_GAP = 6;
+/// Flat stride-7 CSS property slot indices keyed by property atom.
+PROP_IDX = {
+  #width -> 0,
+  #height -> 1,
+  #padding -> 2,
+  #margin -> 3,
+  #display -> 4,
+  #flexDir -> 5,
+  #gap -> 6,
+};
 
 /// Number of CSS property slots stored per node and per stylesheet rule.
 PROP_STRIDE = 7;
@@ -33,20 +23,11 @@ PROP_UNSET = -2;
 /// Sentinel marking an `auto` CSS dimension (`width: auto` or `height: auto`).
 PROP_AUTO = -1;
 
-/// Computed `display: block` enum code.
-DISP_BLOCK = 0;
+/// Computed CSS `display` discriminant codes keyed by atom.
+DISP_KIND = { #block -> 0, #flex -> 1, #none -> 2 };
 
-/// Computed `display: flex` enum code.
-DISP_FLEX = 1;
-
-/// Computed `display: none` enum code.
-DISP_NONE = 2;
-
-/// Computed `flex-direction: row` enum code.
-FLEX_ROW = 0;
-
-/// Computed `flex-direction: column` enum code.
-FLEX_COLUMN = 1;
+/// Computed CSS `flex-direction` discriminant codes keyed by atom.
+FLEX_DIR = { #row -> 0, #column -> 1 };
 
 /// Maximum integer accepted by [parse_nonneg_int].
 MAX_NONNEG_INT = 1_000_000_000;

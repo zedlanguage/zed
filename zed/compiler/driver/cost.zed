@@ -249,7 +249,7 @@ local cost_hex_nib(d: int[0..=15]) -> Utf8String = from_codepoint(if d < 10 { 48
 /// Renders byte buffer [s] with RFC-8259 JSON escaping when [json_esc] is `true`, or plain ASCII otherwise.
 local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
   while i < s.len;
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   b = s[i] else #outOfBounds -> 0;
   seg = if json_esc {
     match b {
@@ -264,8 +264,8 @@ local cost_render_bytes(s: Bytes, json_esc: bool) -> Utf8String = loop i {
       _ -> "\\u00" ++ cost_hex_nib(bitAnd(shr(b, 4), 15)) ++ cost_hex_nib(bitAnd(b, 15)),
     }
   } else { match b { (k is int[9..=10, 32..=126]) -> from_codepoint(k), _ -> "?" } };
-  out' = out ++ seg;
-}.out;
+  parts' = parts.push(seg);
+}.parts.concat("");
 
 /// Escapes byte buffer [s] into an RFC-8259 JSON string payload.
 cost_json_escape_bytes(s: Bytes) -> Utf8String = cost_render_bytes(s, true);
@@ -382,7 +382,7 @@ local cost_sev_label(sev: int) -> Utf8String = match sev { 0 -> "error", 1 -> "w
 drv_render_diags_plain(bag: DriverDiagBag) -> Utf8String {
   sim = loop i {
     while i < bag.items.len;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     d = bag.items[i]
       else #outOfBounds -> DriverDiag(
         severity: 0,
@@ -391,16 +391,14 @@ drv_render_diags_plain(bag: DriverDiagBag) -> Utf8String {
         message: Bytes(),
         category: Bytes(),
       );
-    sep = if i == 0 { "" } else { "\n" };
-    out' = out
-      ++ sep
-      ++ cost_sev_label(d.severity)
+    line = cost_sev_label(d.severity)
       ++ "["
       ++ cost_bytes_to_str(d.rule_id)
       ++ "]: "
       ++ cost_bytes_to_str(d.message);
+    parts' = parts.push(line);
   };
-  sim.out
+  sim.parts.concat("\n")
 }
 
 /// Renders [bag] counts and escaped diagnostics as a deterministic JSON document.

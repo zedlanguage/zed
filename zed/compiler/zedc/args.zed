@@ -15,10 +15,10 @@ local cli_byte(s: Bytes, i: int) -> int = s[i] else #outOfBounds -> 0;
 /// Converts lowercase ASCII identifier/flag token [bs] into a `Utf8String`.
 cli_bytes_to_str(bs: Bytes) -> Utf8String = loop i {
   while i < bs.len;
-  initial .out = "";
+  initial .parts: [Utf8String] = [];
   b = cli_byte(bs, i);
-  out' = out ++ match b { (k is int[45, 95, 97..=122]) -> from_codepoint(k), _ -> "?" };
-}.out;
+  parts' = parts.push(match b { (k is int[45, 95, 97..=122]) -> from_codepoint(k), _ -> "?" });
+}.parts.concat("");
 
 // --- Exhaustive Command IDs (1..=19) & Enum Parsers ---
 

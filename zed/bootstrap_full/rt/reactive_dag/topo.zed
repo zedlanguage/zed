@@ -67,7 +67,7 @@ struct RdagState {
   init_once_cnt: int,
 }
 
-/// Wave evaluation result returned by [rdag_eval_wave] with output values and cutoff telemetry.
+/// Wave evaluation result returned by `rdag_eval_wave` with output values and cutoff telemetry.
 struct RdagWaveRes {
   err: int,
   state: RdagState,

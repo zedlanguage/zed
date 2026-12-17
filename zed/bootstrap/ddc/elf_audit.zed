@@ -4,6 +4,21 @@
 //! 2. Instruction-boundary-aware x86-64 decoder for SysV TCB routines (`zed-rt` / `zed-verify`)
 //! 3. Fail-closed verification of prologues, forbidden opcodes, terminators, and branch bounds
 
+/// ELF64 header and program-header constants (`PT_LOAD`, `PT_GNU_STACK`, `EM_X86_64`).
+local ELF_HDR = { #ptLoad -> 1, #ptGnuStack -> 1685382481, #emX8664 -> 62 };
+
+/// ELF64 audit error codes (`0=ok`, `1=badHeader`, `2=badPhdrOrRwx`, `3=execStack`, `4=badText`, `5=debug`,
+/// `6=badShdr`).
+local EA_ERR = {
+  #ok -> 0,
+  #badHeader -> 1,
+  #badPhdrOrRwx -> 2,
+  #execStack -> 3,
+  #badText -> 4,
+  #debug -> 5,
+  #badShdr -> 6,
+};
+
 /// Safe byte lookup returning `0` on `#outOfBounds`.
 local ea_gb(b: Bytes, i: int) -> int[0..=255] = b[i] else #outOfBounds -> 0;
 
@@ -68,8 +83,8 @@ local ea_scan_phdrs(img: Bytes, phoff: int, phentsize: int, phnum: int) -> (bool
     p_flags = ea_u32(img, off + 4);
     p_off = ea_u64(img, off + 8);
     p_filesz = ea_u64(img, off + 32);
-    is_load = p_type == 1;
-    is_stack = p_type == 1685382481;
+    is_load = p_type == ELF_HDR[#ptLoad];
+    is_stack = p_type == ELF_HDR[#ptGnuStack];
     bounds_ok = !is_load || p_off >= 0 && p_filesz >= 0 && p_off + p_filesz <= img.len;
     is_rwx = is_load && bitAnd(p_flags, 2) != 0 && bitAnd(p_flags, 1) != 0;
     valid' = valid && bounds_ok;
@@ -133,7 +148,7 @@ ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
   shnum = if magic_ok then ea_u16(img, 60) else 0;
   shstrndx = if magic_ok then ea_u16(img, 62) else 0;
   ph_ok = magic_ok
-    && machine == 62
+    && machine == ELF_HDR[#emX8664]
     && phentsize >= 56
     && phnum > 0
     && phoff >= 64
@@ -155,12 +170,14 @@ ddc_audit_elf64_image(img: Bytes) -> DdcElfAuditResult {
     false,
     0,
   );
-  ec = if !magic_ok || machine != 62 { 1 } else if !ph_ok || !pr[0] || pr[2] != 0 { 2 } else if pr[3] {
-    3
-  } else if !sh_ok || !shstr_ok || pr[1] <= 0 { 6 } else if !sr[0] || sr[1] || !sr[2] { 4 } else if sr[3]
-    != 0 { 5 } else { 0 };
+  ec = if !magic_ok || machine != ELF_HDR[#emX8664] { EA_ERR[#badHeader] } else if !ph_ok
+    || !pr[0]
+    || pr[2] != 0 { EA_ERR[#badPhdrOrRwx] } else if pr[3] { EA_ERR[#execStack] } else if !sh_ok
+    || !shstr_ok
+    || pr[1] <= 0 { EA_ERR[#badShdr] } else if !sr[0] || sr[1] || !sr[2] { EA_ERR[#badText] } else if sr[3]
+    != 0 { EA_ERR[#debug] } else { EA_ERR[#ok] };
   DdcElfAuditResult(
-    ok: ec == 0,
+    ok: ec == EA_ERR[#ok],
     error_code: ec,
     elf_bytes: n,
     machine:,
@@ -224,40 +241,33 @@ local EA_OP_0F38 = 0x38;
 
 local EA_OP_0F3A = 0x3A;
 
-local EA_KIND_NORM = 0;
-
-local EA_KIND_TERM = 2;
-
-local EA_KIND_BRANCH = 3;
-
-local EA_KIND_FORBIDDEN = 6;
-
-local EA_KIND_ERR = 7;
+/// Decoded x86-64 instruction kind tags.
+local EA_KIND = { #norm -> 0, #term -> 2, #branch -> 3, #forbidden -> 6, #err -> 7 };
 
 /// Decodes two-byte `0x0F` escape opcode at [pos] in [code], returning `(next, kind, branch_rel, bad_op)`.
 local ea_decode_0f(code: Bytes, pos: int) -> (int, int, int, int) = if pos >= code.len {
-  (-1, EA_KIND_ERR, 0, 0)
+  (-1, EA_KIND[#err], 0, 0)
 } else {
   op2 = ea_gb(code, pos);
-  if ea_is_0f_forbidden(op2) { (pos + 1, EA_KIND_FORBIDDEN, 0, EA_0F_PREFIX + op2) } else if ea_is_0f_invalid(
-    op2,
-  ) { (-1, EA_KIND_ERR, 0, 0) } else if op2 == EA_OP_UD2 {
-    (pos + 1, EA_KIND_TERM, 0, 0)
+  if ea_is_0f_forbidden(op2) {
+    (pos + 1, EA_KIND[#forbidden], 0, EA_0F_PREFIX + op2)
+  } else if ea_is_0f_invalid(op2) { (-1, EA_KIND[#err], 0, 0) } else if op2 == EA_OP_UD2 {
+    (pos + 1, EA_KIND[#term], 0, 0)
   } else if op2 is int[128..=143] {
-    if pos + 5 > code.len then (-1, EA_KIND_ERR, 0, 0) else (
+    if pos + 5 > code.len then (-1, EA_KIND[#err], 0, 0) else (
       pos + 5,
-      EA_KIND_BRANCH,
+      EA_KIND[#branch],
       ea_i32(code, pos + 1),
       0,
     )
   } else if op2 == EA_OP_0F38 {
     ml = ea_modrm_len(code, pos + 2);
-    if pos + 2 >= code.len || ml < 0 then (-1, EA_KIND_ERR, 0, 0) else (pos + 2 + ml, EA_KIND_NORM, 0, 0)
+    if pos + 2 >= code.len || ml < 0 then (-1, EA_KIND[#err], 0, 0) else (pos + 2 + ml, EA_KIND[#norm], 0, 0)
   } else if op2 == EA_OP_0F3A {
     ml = ea_modrm_len(code, pos + 2);
-    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, EA_KIND_ERR, 0, 0) else (
+    if pos + 2 >= code.len || ml < 0 || pos + 3 + ml > code.len then (-1, EA_KIND[#err], 0, 0) else (
       pos + 3 + ml,
-      EA_KIND_NORM,
+      EA_KIND[#norm],
       0,
       0,
     )

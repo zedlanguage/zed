@@ -331,7 +331,7 @@ local fpf_safe_ascii(
 fpf_json_escape_bytes(s: Bytes) -> Utf8String {
   lp = loop i {
     while i < s.len;
-    initial .out = "";
+    initial .parts: [Utf8String] = [];
     b = fpf_gb(s, i);
     seg = match b {
       34 -> "\\\"",
@@ -344,9 +344,9 @@ fpf_json_escape_bytes(s: Bytes) -> Utf8String {
       (48..=57) -> from_codepoint(b),
       _ -> fpf_safe_ascii(b),
     };
-    out' = out ++ seg;
+    parts' = parts.push(seg);
   };
-  lp.out
+  lp.parts.concat("")
 }
 
 /// Executes `render full fixpoint json` in the full-parallel fixpoint JSON renderer returning `Utf8String`.
