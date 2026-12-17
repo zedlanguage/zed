@@ -355,7 +355,7 @@ fn execute_pkg_command(command: Command, wasm: bool) -> Result<String> {
                 port,
                 opt: opt.into(),
                 middle_end: opt.middle_end(),
-                enable_proof_opts: !no_proof_opts,
+                enable_proof_opts: !no_proof_opts && opt != CliOptLevel::Off,
                 remarks: remarks.as_deref(),
                 deny_warnings,
                 syntax_mode: syntax_mode_flag(dot_assign),

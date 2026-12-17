@@ -80,6 +80,30 @@ Values that cannot vanish by stream/state-machine fusion descend to the tightest
 2. **Generalized Stack-Local (`Placed::StackLocal`):** Any non-escaping array, record, tuple, closure, or small fixed-capacity map whose lifetime is strictly enclosed within a function/loop frame (generalizing `ssa_fast_loop_stack_escape`) allocates on the stack frame with **zero RC header word, zero `malloc`/`free`, and zero Perceus ops**.
 3. **Scoped Bump Region Arena (`Placed::RegionArena`):** Multi-object allocations built inside a single loop/request wave (e.g., HTTP request parsing/routing) whose entire connected component dies at wave exit allocate from a bump arena and release in $`O(1)`$ with zero per-object RC traffic.
 
+### 3.4 Universal Multi-Carrier UMP Fusion (Laws M5 & M6)
+
+The Residualized-Demand Principle applies uniformly across **all** Zed sequence, text, binary, and streaming carriers — not only arrays and hash maps:
+
+| Law ID | Carrier & Precondition Checked by `zed-verify` | Fused Zero-Allocation Code |
+|---|---|---|
+| **M5 — Universal Multi-Carrier Stream Deforestation** | Intermediate **Lists / Arrays / Seqs** (`[T]`), **Strings / Ropes** (`Utf8String`, `::chars`, `::nfc`/`::nfd`/`::nfkc`/`::nfkd`), **Binary Buffers** (`Bytes`, `::bytes`), and **`StreamPlan` / generators / facets** produced by $`A`$ and consumed linearly (non-escaping) by $`B`$ with provable order/boundary equivalence and no observable port/fuel reorder. | Lower the producer carrier into an unboxed register-carried push cursor (`(ptr, idx, len)` or scalar char/byte/state tuple) feeding $`B`$ inline; elide intermediate rope/byte/list/facet materialization. **0 B intermediate heap.** |
+| **M6 — Multi-Stage Allocation-Less Push-Automaton Codec Composition** | A $`k`$-stage pipeline $`	ext{Stage}_1 	riangleright 	ext{Stage}_2 	riangleright \dots 	riangleright 	ext{Stage}_k 	riangleright 	ext{Sink}`$ (e.g. `Bytes` framer → UTF-8/UTF-16 decoder → CSV/JSON/wire tokenizer → record parser → aggregator/encoder) where every intermediate stage is a bounded-state push automaton whose emitted records/tokens are consumed linearly by the next stage. | Compose all $`k`$ automata into a single flat `Theta` state-machine product; apply **`UMP-3A` inter-procedural SROA** so every emitted structured record, tagged union, or slice span is scalarized directly into SSA registers with **0 B intermediate heap** and immediate `EarlyStop` propagation on failure atoms. |
+
+```text
+  Stage_1 (Bytes) |> Stage_2 (UTF-8) |> ... |> Stage_k (Parser) |> Sink
+        |                  |                         |              |
+        +---- all k stages co-specialized into one flat Theta ------+
+              (UMP-3A SROA scalarizes emitted records -> 0 B heap)
+```
+
+### 3.5 Normative Max-Opt Default & Opt-Off Debug Contract
+
+Zed's compilation and execution pipeline enforces a single, unambiguous optimization policy across every CLI command and library API:
+
+1. **Maximum Optimization Is Always the Default:** Every user-facing entry point (`zedc run`, `zedc build`, `zedc test`, and library configs `CompileConfig::default()`, `PackageConfig::default()`, `AotConfig::default()`, `BuildConfig::new()`, `OracleConfig::default()`, `RunConfig::default()`, and `JitConfig::default()`) **MUST** default to maximum optimization: `MiddleEndLevel::Release`, `OptLevel::Speed`, `enable_proof_opts: true`, full algebraic reasoning, static verification, Perceus `rc == 1` elision, `UMP-3A` SROA, and UMP allocation elision.
+2. **Opt-Off Is Strictly Explicit (Debugging & Differential Baselines Only):** UMP allocation elision, stack-local elision, and proof-driven lowering **MUST** be disabled **only** when the caller explicitly requests optimization-off mode (`--opt off`, `MiddleEndLevel::Off`, or `OptLevel::Fast` with `enable_proof_opts: false` / `!opt.enabled`).
+3. **Exact Semantic Invariance Under Opt-Off:** Disabling optimization (`--opt off` / `MiddleEndLevel::Off` + `enable_proof_opts: false`) **MUST** suppress UMP allocation elision (`opt.enabled == false`, elision counters `== 0`) for step-level debugging and differential oracle baselines while producing the **exact same canonical semantic result** and `live_objects() == 0` as default maximum-optimization execution.
+
 ---
 
 ## 4. Axis II — Static Perceus Partial Evaluation & Polyvariant Ownership Specialization

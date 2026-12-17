@@ -351,7 +351,7 @@ pub(crate) fn execute_build_command(b: crate::BuildCliArgs) -> Result<String> {
         no_dwarf_explicit: b.no_dwarf,
         opt: b.opt.into(),
         middle_end,
-        enable_proof_opts: true,
+        enable_proof_opts: b.opt != CliOptLevel::Off,
         stack_limit: b.stack_limit,
         output_mode: b.output_mode.into(),
         remarks: b.remarks.as_deref(),
@@ -434,3 +434,7 @@ pub(super) use commands_wasm::{build_wasm, run_wasm};
 #[cfg(test)]
 #[path = "commands_fmt_tests.rs"]
 mod format_cli_tests;
+
+#[cfg(test)]
+#[path = "commands_opt_off_tests.rs"]
+mod opt_off_unit_tests;

@@ -26,7 +26,7 @@ pub struct JitConfig {
 impl Default for JitConfig {
     fn default() -> Self {
         Self {
-            opt_level: OptLevel::Fast,
+            opt_level: OptLevel::Speed,
             enable_proof_opts: true,
             atoms: AtomTable::default(),
         }
@@ -106,8 +106,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jit_config_defaults_to_max_opt_and_allows_explicit_opt_off() {
+        let def = JitConfig::default();
+        assert_eq!(def.opt_level, OptLevel::Speed);
+        assert!(def.enable_proof_opts);
+
+        let off = JitConfig {
+            opt_level: OptLevel::Fast,
+            enable_proof_opts: false,
+            ..def
+        };
+        assert_eq!(off.opt_level, OptLevel::Fast);
+        assert!(!off.enable_proof_opts);
+    }
+
+    #[test]
     #[expect(unsafe_code, reason = "unit test exercises validate_arg_word checks")]
-    fn validate_arg_word_rejects_mismatched_tags_and_out_of_domain_ints() {
+    fn validate_arg_word_rejects_mismatched_tags_and_out_of_domain_ints()
+    -> Result<(), Box<dyn std::error::Error>> {
         let ctx = RtContext::default();
         for (repr, bounds, require_heap, w) in [
             (ValRepr::UnboxedUnit, None, false, Word::int(1)),
@@ -126,5 +142,30 @@ mod tests {
             // SAFETY: Every `w` above is a scalar Word (no heap pointer).
             assert!(unsafe { validate_arg_word(&ctx, w, spec) }.is_err());
         }
+        let ok_int = ParamExpectation {
+            repr: ValRepr::UnboxedI64,
+            bounds: Some((0, 10)),
+            require_heap: false,
+        };
+        // SAFETY: Scalar int word.
+        assert!(unsafe { validate_arg_word(&ctx, Word::int(5), ok_int) }.is_ok());
+        let ok_heap = ParamExpectation {
+            repr: ValRepr::BoxedWord,
+            bounds: None,
+            require_heap: true,
+        };
+        let mut ctx2 = RtContext::default();
+        // SAFETY: Scalar elements require no heap retention.
+        let arr = unsafe { ctx2.heap.alloc_array(&[Word::int(1)]) }?;
+        // SAFETY: `arr` is a live heap pointer in `ctx2.heap`.
+        assert!(unsafe { validate_arg_word(&ctx2, arr, ok_heap) }.is_ok());
+        // SAFETY: Null heap pointer is safely rejected by `RtHeap::header`.
+        let null_heap = unsafe { Word::from_raw_parts(tag::HEAP_PTR, 0) };
+        // SAFETY: `RtHeap::header` rejects null heap pointers without dereferencing.
+        assert!(unsafe { validate_arg_word(&ctx, null_heap, ok_heap) }.is_err());
+        // SAFETY: `arr` has an owned refcount of 1 in `ctx2.heap`.
+        let owned = unsafe { zed_rt::OwnedWord::from_raw_word(&ctx2.heap, arr) }?;
+        let _ = ctx2.heap.release(owned);
+        Ok(())
     }
 }

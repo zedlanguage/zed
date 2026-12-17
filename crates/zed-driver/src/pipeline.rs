@@ -215,7 +215,7 @@ impl Default for RunConfig {
             stack_limit: DEFAULT_STACK_LIMIT,
             port_caps: PortCaps::default(),
             main_limits: MainLimits::unbounded(),
-            opt_level: OptLevel::Fast,
+            opt_level: OptLevel::Speed,
             enable_proof_opts: true,
             use_residual: true,
             target: TargetSpec::default(),
@@ -403,4 +403,36 @@ pub fn replay_zir(
         )?,
         rx,
     )
+}
+
+#[cfg(test)]
+mod opt_default_tests {
+    use super::*;
+    use crate::MiddleEndLevel;
+
+    #[test]
+    fn run_and_compile_configs_default_to_max_opt_and_honor_opt_off()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let comp = CompileConfig::default();
+        assert_eq!(comp.middle_end, MiddleEndLevel::Release);
+        let run = RunConfig::default();
+        assert_eq!(run.opt_level, OptLevel::Speed);
+        assert!(run.enable_proof_opts);
+        let unit = compile_source("ump8_def", "main() -> int = 1 + 2;", comp)?;
+        let out_max = run_jit(&unit, &run, None)?;
+        assert_eq!(out_max.canonical, "int:3");
+        let off_comp = CompileConfig {
+            middle_end: MiddleEndLevel::Off,
+            ..CompileConfig::default()
+        };
+        let off_run = RunConfig {
+            opt_level: OptLevel::Fast,
+            enable_proof_opts: false,
+            ..RunConfig::default()
+        };
+        let unit_off = compile_source("ump8_off", "main() -> int = 1 + 2;", off_comp)?;
+        let out_off = run_jit(&unit_off, &off_run, None)?;
+        assert_eq!(out_off.canonical, out_max.canonical);
+        Ok(())
+    }
 }
