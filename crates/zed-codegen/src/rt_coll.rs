@@ -369,82 +369,25 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
             let _ = c.heap.dec_rc(rhs);
             return Word::atom(tbl.type_mismatch);
         };
-        if rlen == 0 {
-            let _ = c.heap.dec_rc(rhs);
-            if c.heap.flat_kind(lhs).is_some() {
-                return lhs;
+        if rlen == 0 || llen == 0 {
+            let (keep, drop_w) = if rlen == 0 { (lhs, rhs) } else { (rhs, lhs) };
+            let _ = c.heap.dec_rc(drop_w);
+            if c.heap.flat_kind(keep).is_some() {
+                return keep;
             }
-            return match ensure_pvec_owned(c, lhs) {
-                Ok(w) => w,
-                Err(ref err) => {
-                    let _ = c.heap.dec_rc(lhs);
-                    rt_err_atom(tbl, err)
-                }
-            };
+            return ensure_pvec_owned(c, keep).unwrap_or_else(|err| {
+                let _ = c.heap.dec_rc(keep);
+                rt_err_atom(tbl, &err)
+            });
         }
-        if llen == 0 {
-            let _ = c.heap.dec_rc(lhs);
-            if c.heap.flat_kind(rhs).is_some() {
-                return rhs;
-            }
-            return match ensure_pvec_owned(c, rhs) {
-                Ok(w) => w,
-                Err(ref err) => {
-                    let _ = c.heap.dec_rc(rhs);
-                    rt_err_atom(tbl, err)
-                }
-            };
+        if let Some(res) = try_concat_flat_owned(c, tbl, lhs, rhs) {
+            return res;
         }
-        if let Some(lk) = c.heap.flat_kind(lhs)
-            && c.heap.flat_kind(rhs) == Some(lk)
-        {
-            if c.heap.is_unique(lhs) {
-                let mut acc = lhs;
-                for item in seq_items_vec(c, rhs) {
-                    match c.heap.flat_push(acc, item) {
-                        Ok(next) => acc = next,
-                        Err(ref err) => {
-                            let _ = c.heap.dec_rc(acc);
-                            let _ = c.heap.dec_rc(rhs);
-                            return rt_err_atom(tbl, err);
-                        }
-                    }
-                }
-                let _ = c.heap.dec_rc(rhs);
-                return acc;
-            }
-            match c.heap.flat_concat(lhs, rhs) {
-                Ok(Some(flat)) => {
-                    let _ = c.heap.dec_rc(lhs);
-                    let _ = c.heap.dec_rc(rhs);
-                    return flat;
-                }
-                Ok(None) => {}
-                Err(ref err) => {
-                    let _ = c.heap.dec_rc(lhs);
-                    let _ = c.heap.dec_rc(rhs);
-                    return rt_err_atom(tbl, err);
-                }
-            }
-        }
-        let lhs_unique_pvec = c.heap.header(lhs).is_ok_and(|h| h.tag == ObjTag::PVecRoot)
+        if c.heap.header(lhs).is_ok_and(|h| h.tag == ObjTag::PVecRoot)
             && c.heap.is_unique(lhs)
-            && llen >= rlen;
-        if lhs_unique_pvec {
-            let mut acc = lhs;
-            let r_items = seq_items_vec(c, rhs);
-            for item in r_items {
-                match c.heap.pvec_push(acc, item) {
-                    Ok(next) => acc = next,
-                    Err(ref err) => {
-                        let _ = c.heap.dec_rc(acc);
-                        let _ = c.heap.dec_rc(rhs);
-                        return rt_err_atom(tbl, err);
-                    }
-                }
-            }
-            let _ = c.heap.dec_rc(rhs);
-            return acc;
+            && llen >= rlen
+        {
+            return push_seq_into_owned(c, tbl, lhs, rhs, false);
         }
         let mut combined = seq_items_vec(c, lhs);
         combined.extend(seq_items_vec(c, rhs));
@@ -452,6 +395,69 @@ pub(crate) unsafe extern "C" fn zed_jit_pvec_concat_owned(
         let _ = c.heap.dec_rc(lhs);
         let _ = c.heap.dec_rc(rhs);
         out
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "in-place push helper for owned PVec/flat concat"
+)]
+unsafe fn push_seq_into_owned(
+    c: &mut RtContext,
+    tbl: &AtomTable,
+    mut acc: Word,
+    rhs: Word,
+    flat: bool,
+) -> Word {
+    // SAFETY: Caller passes owned `acc` and `rhs` live in `c.heap`.
+    unsafe {
+        for item in seq_items_vec(c, rhs) {
+            let step = if flat {
+                c.heap.flat_push(acc, item)
+            } else {
+                c.heap.pvec_push(acc, item)
+            };
+            match step {
+                Ok(next) => acc = next,
+                Err(ref err) => {
+                    let _ = c.heap.dec_rc(acc);
+                    let _ = c.heap.dec_rc(rhs);
+                    return rt_err_atom(tbl, err);
+                }
+            }
+        }
+        let _ = c.heap.dec_rc(rhs);
+        acc
+    }
+}
+
+#[expect(unsafe_code, reason = "flat-array fast path for owned PVec concat")]
+unsafe fn try_concat_flat_owned(
+    c: &mut RtContext,
+    tbl: &AtomTable,
+    lhs: Word,
+    rhs: Word,
+) -> Option<Word> {
+    // SAFETY: Caller passes owned `lhs` and `rhs` live in `c.heap`.
+    unsafe {
+        let lk = c.heap.flat_kind(lhs)?;
+        (c.heap.flat_kind(rhs) == Some(lk)).then_some(())?;
+        if c.heap.is_unique(lhs) {
+            return Some(push_seq_into_owned(c, tbl, lhs, rhs, true));
+        }
+        match c.heap.flat_concat(lhs, rhs) {
+            Ok(Some(flat)) => {
+                let _ = c.heap.dec_rc(lhs);
+                let _ = c.heap.dec_rc(rhs);
+                Some(flat)
+            }
+            Ok(None) => None,
+            Err(ref err) => {
+                let _ = c.heap.dec_rc(lhs);
+                let _ = c.heap.dec_rc(rhs);
+                Some(rt_err_atom(tbl, err))
+            }
+        }
     }
 }
 

@@ -121,6 +121,9 @@ unsafe fn invoke_closure_many(c: &mut RtContext, at: &AtomTable, clo: Word, args
         }
         let fn_ptr = if (raw_fn_ptr & 1) != 0 {
             let desc_ptr = (raw_fn_ptr & !1usize) as *const [usize; 2];
+            if desc_ptr.is_null() || !desc_ptr.is_aligned() {
+                return Word::atom(at.type_mismatch);
+            }
             (*desc_ptr)[1]
         } else {
             raw_fn_ptr

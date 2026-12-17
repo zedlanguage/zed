@@ -122,6 +122,9 @@ pub unsafe fn collect_c_argv<'a>(argc: i32, argv: *const *const u8) -> Result<Ve
     if argc <= 0 || argv.is_null() {
         return Ok(Vec::new());
     }
+    if !argv.is_aligned() {
+        return Err(2);
+    }
     let count = argc as usize;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
@@ -402,15 +405,20 @@ pub unsafe fn run_aot_entry(
     }
     let mut caps = scalar_port_caps(caps_bits);
     let mut limits = MainLimits::unbounded();
-    // SAFETY: Caller supplies either null or a live descriptor.
+    if !cli_spec.is_null() && !cli_spec.is_aligned() {
+        return 2;
+    }
+    // SAFETY: Caller supplies either null or an aligned live descriptor.
     let spec = unsafe { cli_spec.as_ref() };
     if let Some(spec) = spec
         && spec.reserved != 0
     {
+        let grant_len = spec.reserved as usize;
+        if grant_len > isize::MAX as usize {
+            return 2;
+        }
         // SAFETY: The descriptor and its grant table form one caller-provided allocation.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(cli_spec.add(1).cast::<u8>(), spec.reserved as usize)
-        };
+        let bytes = unsafe { std::slice::from_raw_parts(cli_spec.add(1).cast::<u8>(), grant_len) };
         let Some((decoded_caps, decoded_limits)) = decode_grant_table(caps, bytes) else {
             return 2;
         };

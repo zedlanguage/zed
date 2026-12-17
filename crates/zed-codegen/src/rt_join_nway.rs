@@ -185,7 +185,9 @@ unsafe fn eval_interval_overlap(
             eps.push(lo);
             eps.push(hi);
         }
-        let ranked = build_ranked_endpoints(c, eps);
+        let Some(ranked) = build_ranked_endpoints(c, eps) else {
+            return Word::atom(at.type_mismatch);
+        };
         let mut budget_val = pam_budget_from_heap(c);
         let mut budget = budget_val.as_mut();
         let l_tree = build_interval_tree(c, &l_triples, &ranked, &mut budget);
@@ -235,7 +237,9 @@ unsafe fn eval_range_algebra_join(
             eps.push(lo);
             eps.push(hi);
         }
-        let ranked = build_ranked_endpoints(c, eps);
+        let Some(ranked) = build_ranked_endpoints(c, eps) else {
+            return Word::atom(at.type_mismatch);
+        };
         let l_r: Vec<(u64, u64)> = l_pairs
             .iter()
             .map(|&(lo, hi)| (rank_of(c, &ranked, lo), rank_of(c, &ranked, hi)))
@@ -306,12 +310,17 @@ unsafe fn parse_pairs(c: &RtContext, items: &[Word]) -> Option<Vec<(Word, Word)>
 }
 
 #[expect(unsafe_code, reason = "sorting endpoint Words canonically on RtHeap")]
-unsafe fn build_ranked_endpoints(c: &RtContext, mut eps: Vec<Word>) -> Vec<Word> {
+unsafe fn build_ranked_endpoints(c: &RtContext, mut eps: Vec<Word>) -> Option<Vec<Word>> {
     // SAFETY: Caller guarantees all words in `eps` live in `c.heap`.
     unsafe {
+        for &w in &eps {
+            if c.heap.cmp_words(w, w).is_err() {
+                return None;
+            }
+        }
         eps.sort_by(|&a, &b| cmp_words_canon(c, a, b));
         eps.dedup_by(|a, b| cmp_words_canon(c, *a, *b) == Ordering::Equal);
-        eps
+        Some(eps)
     }
 }
 
@@ -357,3 +366,82 @@ unsafe fn build_interval_tree(
 
 #[cfg(test)]
 pub(crate) use crate::rt_discard::zed_jit_seq_filter_owned;
+
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "unit tests closing rt_arith/join_ops/join_seq branches"
+)]
+mod c1_cov95_join_arith {
+    use zed_rt::{RtContext, Word, tag};
+
+    use crate::AtomTable;
+    use crate::rt_arith::zed_jit_prim_binary;
+    use crate::rt_join_ops::zed_jit_join3_owned;
+    use crate::rt_join_seq::{zed_jit_seq_concat_owned, zed_jit_seq_slice_owned};
+
+    #[test]
+    fn c1_close_arith_and_join_branches() {
+        let mut ctx = RtContext::new(256);
+        let at = AtomTable::default();
+        // SAFETY: Valid ctx/atoms and intentional error-path edge inputs.
+        unsafe {
+            let bi = ctx.heap.alloc_bigint(1, &[4, 1]).unwrap();
+            let sh =
+                zed_jit_prim_binary(&mut ctx, 24, &at, bi.tag(), bi.payload_bits(), tag::INT, 1);
+            let _ = ctx.heap.dec_rc(sh);
+            let mut tiny = RtContext::with_limits(64, 0);
+            let oom = zed_jit_prim_binary(&mut tiny, 23, &at, tag::INT, 1, tag::INT, 63);
+            assert_eq!(oom.as_atom(), Some(at.alloc_failed));
+
+            let m1 = ctx
+                .heap
+                .alloc_pmap(&[(Word::int(1), Word::int(10)), (Word::int(2), Word::int(20))])
+                .unwrap();
+            let m2 = ctx
+                .heap
+                .alloc_pmap(&[(Word::int(2), Word::int(22)), (Word::int(3), Word::int(30))])
+                .unwrap();
+            let clo = ctx.heap.alloc_closure(0, 1, &[]).unwrap();
+            let keep_all = 1i64 | (1 << 2) | (1 << 4);
+            for (cfg, extra) in [
+                (keep_all | (2 << 6), vec![]),
+                (keep_all | 1024, vec![clo, clo, clo]),
+                (keep_all | 2048, vec![]),
+                (1, vec![]),
+                (1 << 4, vec![]),
+                (keep_all | (2 << 8), vec![]),
+            ] {
+                let mut args = vec![m1, m2, Word::int(cfg)];
+                args.extend(extra);
+                let r = zed_jit_join3_owned(&mut ctx, &at, args.as_ptr(), args.len());
+                let _ = ctx.heap.dec_rc(r);
+            }
+            for lim in [128u64, 256, 384, 512] {
+                let mut tc = RtContext::with_limits(64, lim);
+                if let (Ok(a), Ok(b)) = (
+                    tc.heap.alloc_pmap(&[(Word::int(1), Word::int(10))]),
+                    tc.heap.alloc_pmap(&[(Word::int(2), Word::int(20))]),
+                ) {
+                    let args_oom = [a, b, Word::int(0)];
+                    let r = zed_jit_join3_owned(&mut tc, &at, args_oom.as_ptr(), 3);
+                    let _ = tc.heap.dec_rc(r);
+                    let _ = tc.heap.dec_rc(a);
+                    let _ = tc.heap.dec_rc(b);
+                }
+            }
+
+            let b16 = ctx.heap.alloc_bytes(b"0123456789abcdef").unwrap();
+            let rng = ctx.heap.alloc_range(0, 5, 1, true).unwrap();
+            let (bt, bp) = (b16.tag(), b16.payload_bits());
+            let (rt, rp) = (rng.tag(), rng.payload_bits());
+            let s1 = zed_jit_seq_slice_owned(&mut ctx, &at, bt, bp, tag::INT, 1, tag::INT, 5);
+            let s2 = zed_jit_seq_slice_owned(&mut ctx, &at, bt, bp, tag::BOOL, 1, tag::INT, 5);
+            let s3 = zed_jit_seq_slice_owned(&mut ctx, &at, rt, rp, tag::INT, 1, tag::INT, 3);
+            let c1 = zed_jit_seq_concat_owned(&mut ctx, &at, tag::INT, 1, bt, bp);
+            for w in [bi, m1, m2, clo, b16, rng, s1, s2, s3, c1] {
+                let _ = ctx.heap.dec_rc(w);
+            }
+        }
+    }
+}

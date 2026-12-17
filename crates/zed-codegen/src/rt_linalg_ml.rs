@@ -13,8 +13,10 @@ use std::mem::MaybeUninit;
 use zed_rt::{RtContext, Word};
 
 use crate::abi_map::AtomTable;
+use crate::rt_coll::propagate_borrowed_atoms;
 use crate::rt_linalg::op_tag;
 use crate::rt_linalg_buf::DynLinalgFn;
+use crate::rt_shims::slice_from_raw;
 
 /// Uninitialized stack-scratch capacity (in `f64` elements) avoiding both heap
 /// allocation and stack zero-fill (`memset`) for common ML layer buffers.
@@ -41,16 +43,16 @@ unsafe fn borrow_f64<'a>(c: &'a RtContext, word: Word) -> Option<Buf<'a, f64>> {
         if let Ok(slice) = c.heap.flat_f64_slice(word) {
             return Some(Buf::Borrowed(slice));
         }
-        let len = c.heap.pvec_len(word).ok()? as usize;
-        let mut out = Vec::with_capacity(len);
+        let len = usize::try_from(c.heap.pvec_len(word).ok()?).ok()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
         let mut ok = true;
-        let _ = c.heap.pvec_for_each(word, |elem| {
-            if let Some(v) = elem.as_f64() {
-                out.push(v);
-            } else {
-                ok = false;
-            }
-        });
+        c.heap
+            .pvec_for_each(word, |e| match e.as_f64() {
+                Some(v) => out.push(v),
+                None => ok = false,
+            })
+            .ok()?;
         ok.then_some(Buf::Owned(out))
     }
 }
@@ -62,16 +64,16 @@ unsafe fn borrow_i64<'a>(c: &'a RtContext, word: Word) -> Option<Buf<'a, i64>> {
         if let Ok(slice) = c.heap.flat_i64_slice(word) {
             return Some(Buf::Borrowed(slice));
         }
-        let len = c.heap.pvec_len(word).ok()? as usize;
-        let mut out = Vec::with_capacity(len);
+        let len = usize::try_from(c.heap.pvec_len(word).ok()?).ok()?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).ok()?;
         let mut ok = true;
-        let _ = c.heap.pvec_for_each(word, |elem| {
-            if let Some(v) = elem.as_int() {
-                out.push(v);
-            } else {
-                ok = false;
-            }
-        });
+        c.heap
+            .pvec_for_each(word, |e| match e.as_int() {
+                Some(v) => out.push(v),
+                None => ok = false,
+            })
+            .ok()?;
         ok.then_some(Buf::Owned(out))
     }
 }
@@ -86,29 +88,17 @@ fn alloc_flat_f64_word(c: &mut RtContext, at: &AtomTable, data: &[f64]) -> Word 
 /// Runs `fill(out_ptr)` into an uninitialized stack (or heap) `f64` buffer of
 /// length `n` with zero `memset` overhead, then moves the result into `RtHeap`.
 #[expect(unsafe_code, reason = "reading caller stack-packed Word array")]
-unsafe fn read_arg_words(ptr: u64, count: u64) -> &'static [(u64, u64)] {
+unsafe fn read_arg_words(ptr: u64, count: u64) -> Option<&'static [(u64, u64)]> {
+    let n = usize::try_from(count).ok()?;
     // SAFETY: Trampoline wrote `count` `(u64, u64)` pairs to an aligned stack slot.
-    unsafe {
-        let n = usize::try_from(count).unwrap_or(0);
-        if ptr == 0 || n == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(ptr as *const (u64, u64), n)
-        }
-    }
+    unsafe { slice_from_raw(ptr as *const (u64, u64), n) }
 }
 
 #[expect(unsafe_code, reason = "reading caller stack-packed i64 metadata array")]
-unsafe fn read_meta_i64(ptr: u64, count: u64) -> &'static [i64] {
+unsafe fn read_meta_i64(ptr: u64, count: u64) -> Option<&'static [i64]> {
+    let n = usize::try_from(count).ok()?;
     // SAFETY: Trampoline wrote `count` `i64` values to an aligned stack slot.
-    unsafe {
-        let n = usize::try_from(count).unwrap_or(0);
-        if ptr == 0 || n == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(ptr as *const i64, n)
-        }
-    }
+    unsafe { slice_from_raw(ptr as *const i64, n) }
 }
 
 #[expect(
@@ -119,6 +109,21 @@ unsafe fn word_at(args: &[(u64, u64)], idx: usize) -> Option<Word> {
     // SAFETY: Caller guarantees stack-packed parts come from live Words.
     args.get(idx)
         .map(|&(t, p)| unsafe { Word::from_raw_parts(t, p) })
+}
+
+#[expect(
+    unsafe_code,
+    reason = "reading 3 integer dim Words from stack-packed args"
+)]
+unsafe fn dims3(meta: &[i64], args: &[(u64, u64)]) -> Option<(usize, usize, usize)> {
+    // SAFETY: Caller guarantees `args` contains live Words.
+    unsafe {
+        Some((
+            dim_from_meta(meta, args, 0)?,
+            dim_from_meta(meta, args, 1)?,
+            dim_from_meta(meta, args, 2)?,
+        ))
+    }
 }
 
 #[expect(
@@ -152,8 +157,16 @@ pub(super) unsafe fn dispatch_ml_op(
 ) -> Word {
     // SAFETY: Trampoline passes valid stack-packed arg Words and metadata arrays.
     unsafe {
-        let args = read_arg_words(a_pay, a_tag);
-        let meta = read_meta_i64(b_pay, b_tag);
+        let (Some(args), Some(meta)) = (read_arg_words(a_pay, a_tag), read_meta_i64(b_pay, b_tag))
+        else {
+            return Word::atom(at.type_mismatch);
+        };
+        for &(t, p) in args {
+            let w = Word::from_raw_parts(t, p);
+            if let Some(err) = propagate_borrowed_atoms(c, at, &[w]) {
+                return err;
+            }
+        }
         match op {
             op_tag::ML_Q4_Q8_GEMV => run_q4_q8_gemv(c, at, kfn, args, meta),
             op_tag::ML_LINEAR_FWD => run_linear_fwd(c, at, kfn, args, meta),
@@ -188,21 +201,9 @@ unsafe fn run_q4_q8_gemv(
         let (Some(w_rec), Some(x_rec)) = (word_at(args, 0), word_at(args, 1)) else {
             return Word::atom(at.type_mismatch);
         };
-        let (Ok(rw), Ok(cw), Ok(wsw), Ok(wqw), Ok(xsw), Ok(xqw)) = (
-            c.heap.record_get(w_rec, meta[0] as u32),
-            c.heap.record_get(w_rec, meta[1] as u32),
-            c.heap.record_get(w_rec, meta[2] as u32),
-            c.heap.record_get(w_rec, meta[3] as u32),
-            c.heap.record_get(x_rec, meta[4] as u32),
-            c.heap.record_get(x_rec, meta[5] as u32),
-        ) else {
-            return Word::atom(at.type_mismatch);
-        };
-        let (Some(rows), Some(cols), Ok(blk)) = (
-            rw.as_int().and_then(|v| usize::try_from(v).ok()),
-            cw.as_int().and_then(|v| usize::try_from(v).ok()),
-            usize::try_from(meta[6]),
-        ) else {
+        let Some((rows, cols, blk, wsw, wqw, xsw, xqw)) =
+            ext::read_q4_q8_fields(c, w_rec, x_rec, meta)
+        else {
             return Word::atom(at.type_mismatch);
         };
         if blk == 0 || !blk.is_multiple_of(2) || !cols.is_multiple_of(blk) {
@@ -223,11 +224,13 @@ unsafe fn run_q4_q8_gemv(
             x_sc.as_slice(),
             x_qs.as_slice(),
         );
-        if wss.len() < rows * nb
-            || wqs.len() < rows * nb * half_blk
-            || xss.len() < nb
-            || xqs.len() < nb * blk
-        {
+        if !ext::q4_q8_bounds_ok(
+            rows,
+            nb,
+            blk,
+            half_blk,
+            (wss.len(), wqs.len(), xss.len(), xqs.len()),
+        ) {
             return Word::atom(at.type_mismatch);
         }
         let w_ptrs = [wss.as_ptr() as usize, wqs.as_ptr() as usize];
@@ -240,10 +243,16 @@ unsafe fn run_q4_q8_gemv(
             meta[8],
             meta[9],
         ];
-        let (wp, xp) = (w_ptrs.as_ptr().cast::<f64>(), x_ptrs.as_ptr().cast::<f64>());
         let (mut out_s, mut out_v) = ([MaybeUninit::<f64>::uninit(); STACK_F64_CAP], Vec::new());
-        let out_ptr = select_f64_scratch(rows, &mut out_s, &mut out_v);
-        let _ = kfn(wp, xp, out_ptr, dims.as_ptr());
+        let Some(out_ptr) = select_f64_scratch(rows, &mut out_s, &mut out_v) else {
+            return Word::atom(at.alloc_failed);
+        };
+        let _ = kfn(
+            w_ptrs.as_ptr().cast(),
+            x_ptrs.as_ptr().cast(),
+            out_ptr,
+            dims.as_ptr(),
+        );
         drop((w_sc, w_qs, x_sc, x_qs));
         alloc_flat_f64_word(
             c,
@@ -266,11 +275,7 @@ unsafe fn run_linear_fwd(
 ) -> Word {
     // SAFETY: Validates slice lengths before invoking `kfn`.
     unsafe {
-        let (Some(rows), Some(in_d), Some(out_d)) = (
-            dim_from_meta(meta, args, 0),
-            dim_from_meta(meta, args, 1),
-            dim_from_meta(meta, args, 2),
-        ) else {
+        let Some((rows, in_d, out_d)) = dims3(meta, args) else {
             return Word::atom(at.type_mismatch);
         };
         let (Some(xw), Some(ww), Some(bw)) = (word_at(args, 0), word_at(args, 1), word_at(args, 2))
@@ -282,7 +287,14 @@ unsafe fn run_linear_fwd(
             return Word::atom(at.type_mismatch);
         };
         let (xs, ws, bs) = (x.as_slice(), w.as_slice(), b.as_slice());
-        if xs.len() < rows * in_d || ws.len() < out_d * in_d || bs.len() < out_d {
+        let (Some(x_need), Some(w_need), Some(total)) = (
+            rows.checked_mul(in_d),
+            out_d.checked_mul(in_d),
+            rows.checked_mul(out_d),
+        ) else {
+            return Word::atom(at.type_mismatch);
+        };
+        if xs.len() < x_need || ws.len() < w_need || bs.len() < out_d {
             return Word::atom(at.type_mismatch);
         }
         let dims = [
@@ -292,20 +304,13 @@ unsafe fn run_linear_fwd(
             bs.as_ptr() as usize as i64,
         ];
         let (xp, wp) = (xs.as_ptr(), ws.as_ptr());
-        let total = rows * out_d;
-        if total <= STACK_F64_CAP {
-            let mut buf = [MaybeUninit::<f64>::uninit(); STACK_F64_CAP];
-            let op = buf.as_mut_ptr().cast::<f64>();
-            let _ = kfn(xp, wp, op, dims.as_ptr());
-            drop((x, w, b));
-            alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), total))
-        } else {
-            let mut buf = Vec::<f64>::with_capacity(total);
-            let _ = kfn(xp, wp, buf.as_mut_ptr(), dims.as_ptr());
-            buf.set_len(total);
-            drop((x, w, b));
-            alloc_flat_f64_word(c, at, &buf)
-        }
+        let (mut s, mut h) = ([MaybeUninit::<f64>::uninit(); STACK_F64_CAP], Vec::new());
+        let Some(op) = select_f64_scratch(total, &mut s, &mut h) else {
+            return Word::atom(at.alloc_failed);
+        };
+        let _ = kfn(xp, wp, op, dims.as_ptr());
+        drop((x, w, b));
+        alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), total))
     }
 }
 
@@ -322,11 +327,7 @@ unsafe fn run_linear_dw(
 ) -> Word {
     // SAFETY: Validates slice lengths before invoking `kfn`.
     unsafe {
-        let (Some(rows), Some(in_d), Some(out_d)) = (
-            dim_from_meta(meta, args, 0),
-            dim_from_meta(meta, args, 1),
-            dim_from_meta(meta, args, 2),
-        ) else {
+        let Some((rows, in_d, out_d)) = dims3(meta, args) else {
             return Word::atom(at.type_mismatch);
         };
         let (Some(xw), Some(dyw)) = (word_at(args, 0), word_at(args, 1)) else {
@@ -336,25 +337,25 @@ unsafe fn run_linear_dw(
             return Word::atom(at.type_mismatch);
         };
         let (xs, dys) = (x.as_slice(), dy.as_slice());
-        if xs.len() < rows * in_d || dys.len() < rows * out_d {
+        let (Some(x_need), Some(dy_need), Some(total)) = (
+            rows.checked_mul(in_d),
+            rows.checked_mul(out_d),
+            out_d.checked_mul(in_d),
+        ) else {
+            return Word::atom(at.type_mismatch);
+        };
+        if xs.len() < x_need || dys.len() < dy_need {
             return Word::atom(at.type_mismatch);
         }
         let dims = [rows as i64, in_d as i64, out_d as i64];
         let (dyp, xp) = (dys.as_ptr(), xs.as_ptr());
-        let total = out_d * in_d;
-        if total <= STACK_F64_CAP {
-            let mut buf = [MaybeUninit::<f64>::uninit(); STACK_F64_CAP];
-            let op = buf.as_mut_ptr().cast::<f64>();
-            let _ = kfn(dyp, xp, op, dims.as_ptr());
-            drop((x, dy));
-            alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), total))
-        } else {
-            let mut buf = Vec::<f64>::with_capacity(total);
-            let _ = kfn(dyp, xp, buf.as_mut_ptr(), dims.as_ptr());
-            buf.set_len(total);
-            drop((x, dy));
-            alloc_flat_f64_word(c, at, &buf)
-        }
+        let (mut s, mut h) = ([MaybeUninit::<f64>::uninit(); STACK_F64_CAP], Vec::new());
+        let Some(op) = select_f64_scratch(total, &mut s, &mut h) else {
+            return Word::atom(at.alloc_failed);
+        };
+        let _ = kfn(dyp, xp, op, dims.as_ptr());
+        drop((x, dy));
+        alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), total))
     }
 }
 
@@ -371,11 +372,7 @@ unsafe fn run_linear_dx(
 ) -> Word {
     // SAFETY: Validates slice lengths before invoking `kfn`.
     unsafe {
-        let (Some(rows), Some(in_d), Some(out_d)) = (
-            dim_from_meta(meta, args, 0),
-            dim_from_meta(meta, args, 1),
-            dim_from_meta(meta, args, 2),
-        ) else {
+        let Some((rows, in_d, out_d)) = dims3(meta, args) else {
             return Word::atom(at.type_mismatch);
         };
         let (Some(dyw), Some(ww)) = (word_at(args, 0), word_at(args, 1)) else {
@@ -385,25 +382,25 @@ unsafe fn run_linear_dx(
             return Word::atom(at.type_mismatch);
         };
         let (dys, ws) = (dy.as_slice(), w.as_slice());
-        if dys.len() < rows * out_d || ws.len() < out_d * in_d {
+        let (Some(dy_need), Some(w_need), Some(total)) = (
+            rows.checked_mul(out_d),
+            out_d.checked_mul(in_d),
+            rows.checked_mul(in_d),
+        ) else {
+            return Word::atom(at.type_mismatch);
+        };
+        if dys.len() < dy_need || ws.len() < w_need {
             return Word::atom(at.type_mismatch);
         }
         let dims = [rows as i64, in_d as i64, out_d as i64];
         let (dyp, wp) = (dys.as_ptr(), ws.as_ptr());
-        let total = rows * in_d;
-        if total <= STACK_F64_CAP {
-            let mut buf = [MaybeUninit::<f64>::uninit(); STACK_F64_CAP];
-            let op = buf.as_mut_ptr().cast::<f64>();
-            let _ = kfn(dyp, wp, op, dims.as_ptr());
-            drop((dy, w));
-            alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), total))
-        } else {
-            let mut buf = Vec::<f64>::with_capacity(total);
-            let _ = kfn(dyp, wp, buf.as_mut_ptr(), dims.as_ptr());
-            buf.set_len(total);
-            drop((dy, w));
-            alloc_flat_f64_word(c, at, &buf)
-        }
+        let (mut s, mut h) = ([MaybeUninit::<f64>::uninit(); STACK_F64_CAP], Vec::new());
+        let Some(op) = select_f64_scratch(total, &mut s, &mut h) else {
+            return Word::atom(at.alloc_failed);
+        };
+        let _ = kfn(dyp, wp, op, dims.as_ptr());
+        drop((dy, w));
+        alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), total))
     }
 }
 
@@ -432,37 +429,34 @@ unsafe fn run_linear_db(
             return Word::atom(at.type_mismatch);
         };
         let dys = dy.as_slice();
-        if dys.len() < rows * out_d {
+        let Some(dy_need) = rows.checked_mul(out_d) else {
+            return Word::atom(at.type_mismatch);
+        };
+        if dys.len() < dy_need {
             return Word::atom(at.type_mismatch);
         }
         let dims = [rows as i64, out_d as i64];
         let dyp = dys.as_ptr();
-        let mut buf = [MaybeUninit::<f64>::uninit(); STACK_F64_CAP];
-        if out_d <= STACK_F64_CAP {
-            let op = buf.as_mut_ptr().cast::<f64>();
-            let _ = kfn(dyp, std::ptr::null(), op, dims.as_ptr());
-            drop(dy);
-            alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), out_d))
-        } else {
-            let mut v = Vec::<f64>::with_capacity(out_d);
-            let _ = kfn(dyp, std::ptr::null(), v.as_mut_ptr(), dims.as_ptr());
-            v.set_len(out_d);
-            drop(dy);
-            alloc_flat_f64_word(c, at, &v)
-        }
+        let (mut s, mut h) = ([MaybeUninit::<f64>::uninit(); STACK_F64_CAP], Vec::new());
+        let Some(op) = select_f64_scratch(out_d, &mut s, &mut h) else {
+            return Word::atom(at.alloc_failed);
+        };
+        let _ = kfn(dyp, std::ptr::null(), op, dims.as_ptr());
+        drop(dy);
+        alloc_flat_f64_word(c, at, std::slice::from_raw_parts(op.cast_const(), out_d))
     }
 }
 
-fn select_f64_scratch(
+pub(super) fn select_f64_scratch(
     n: usize,
     stack: &mut [MaybeUninit<f64>; STACK_F64_CAP],
     heap: &mut Vec<f64>,
-) -> *mut f64 {
+) -> Option<*mut f64> {
     if n <= STACK_F64_CAP {
-        stack.as_mut_ptr().cast::<f64>()
+        Some(stack.as_mut_ptr().cast::<f64>())
     } else {
-        heap.reserve_exact(n);
-        heap.as_mut_ptr()
+        heap.try_reserve_exact(n).ok()?;
+        Some(heap.as_mut_ptr())
     }
 }
 

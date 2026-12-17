@@ -231,7 +231,8 @@ fn query_rustc_version_from(candidates: &[OsString]) -> Result<Vec<u8>, CodegenE
     let mut last_err = None;
     for bin in candidates {
         match Command::new(bin).arg("--version").output() {
-            Ok(out) => return Ok(out.stdout),
+            Ok(out) if out.status.success() => return Ok(out.stdout),
+            Ok(out) => last_err = Some(std::io::Error::other(format!("rustc: {}", out.status))),
             Err(err) if err.kind() == ErrorKind::NotFound => last_err = Some(err),
             Err(err) => return Err(io_err(err)),
         }
@@ -378,8 +379,9 @@ fn hash_rs_tree_io(hasher: &mut Hasher, root_label: &str, root: &Path) -> std::i
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     while let Some(dir) = stack.pop() {
         for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if fs::metadata(&path)?.is_dir() {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
                 stack.push(path);
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let rel = path

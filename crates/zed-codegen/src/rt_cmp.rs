@@ -67,7 +67,6 @@ unsafe fn is_shared_heap(ctx: &RtContext, w: Word) -> bool {
 }
 
 /// Iterative structural equality matching `zed_kernel::surface_eq`.
-///
 /// # Safety
 /// Any heap pointer reachable from `lhs` or `rhs` must point to a live object owned by `ctx.heap`.
 #[expect(unsafe_code, reason = "raw Word structural equality")]
@@ -247,21 +246,21 @@ unsafe fn order_leaf_pair(ctx: &RtContext, a: Word, b: Word) -> Option<Option<Or
 }
 
 /// Iterative IEEE-754 relational ordering matching `zed_kernel::ieee_order`.
-///
 /// # Safety
 /// Any heap pointer reachable from `lhs` or `rhs` must point to a live object owned by `ctx.heap`.
 #[expect(unsafe_code, reason = "raw Word relational ordering")]
 #[must_use]
 pub unsafe fn word_ieee_order(ctx: &RtContext, lhs: Word, rhs: Word) -> Option<Option<Ordering>> {
-    let mut cur = Some((lhs, rhs));
-    let mut stack: Vec<(Word, Word)> = Vec::new();
-    let mut seen = VisitedPairs::default();
+    let (mut cur, mut stack, mut seen) = (Some((lhs, rhs)), Vec::new(), VisitedPairs::default());
+    let (mut first_ord, mut saw_nan) = (None, false);
     // SAFETY: Caller guarantees `lhs`, `rhs`, and nested heap words live in `ctx.heap`.
     unsafe {
         while let Some((a, b)) = cur.take().or_else(|| stack.pop()) {
             if let Some(res) = order_leaf_pair(ctx, a, b) {
-                if res != Some(Ordering::Equal) {
-                    return Some(res);
+                if res.is_none() {
+                    saw_nan = true;
+                } else if res != Some(Ordering::Equal) && first_ord.is_none() {
+                    first_ord = res;
                 }
                 continue;
             }
@@ -272,13 +271,15 @@ pub unsafe fn word_ieee_order(ctx: &RtContext, lhs: Word, rhs: Word) -> Option<O
             let (Ok(xs), Ok(ys)) = (ctx.heap.tuple_items(a), ctx.heap.tuple_items(b)) else {
                 return None;
             };
-            if xs.len() != ys.len() {
-                return None;
-            }
+            (xs.len() == ys.len()).then_some(())?;
             stack.extend(xs.iter().copied().zip(ys.iter().copied()).rev());
         }
     }
-    Some(Some(Ordering::Equal))
+    Some(if saw_nan {
+        None
+    } else {
+        first_ord.or(Some(Ordering::Equal))
+    })
 }
 
 #[expect(unsafe_code, reason = "comparing Bytes words in RtHeap")]

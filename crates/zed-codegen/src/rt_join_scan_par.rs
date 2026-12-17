@@ -277,6 +277,9 @@ fn run_direct<T: Copy + Send + Sync>(
         .iter()
         .map(|&w| extract(w))
         .collect::<Option<_>>()?;
+    if inp.cfg.exclusive && !inp.cfg.has_init {
+        return None;
+    }
     let init_v = if inp.cfg.has_init {
         Some(inp.init_opt.and_then(extract)?)
     } else {
@@ -349,7 +352,11 @@ unsafe fn blelloch_affine_tropical(
     let trop = |x: i64, y: i64| if is_max { x.max(y) } else { x.min(y) };
     let combine = |(a1, b1): (i64, i64), (a2, b2): (i64, i64)| -> Result<(i64, i64), ()> {
         let a = a1.checked_add(a2).ok_or(())?;
-        let shifted = b1.checked_add(a2).ok_or(())?;
+        let shifted = if b1 == id_b {
+            id_b
+        } else {
+            b1.checked_add(a2).ok_or(())?
+        };
         Ok((a, trop(shifted, b2)))
     };
     let (prefixes, _) =

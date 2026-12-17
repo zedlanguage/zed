@@ -10,7 +10,7 @@ use crate::abi_map::AtomTable;
 use crate::rt_coll::propagate_borrowed_atoms;
 use crate::rt_linalg_buf::{
     DynLinalgFn, read_batch_mat_f64, read_mat_f64, read_vec_f64, run_dyn_inv, run_dyn_solve,
-    unwrap_struct_pvec, write_batch_mat_f64, write_mat_f64, write_vec_f64,
+    try_zero_f64, unwrap_struct_pvec, write_batch_mat_f64, write_mat_f64, write_vec_f64,
 };
 use crate::rt_shims::{atoms_ref, ctx_mut};
 
@@ -145,7 +145,9 @@ unsafe fn run_dyn_gemm(
         if m == 0 || bk == 0 || k != bk {
             return Word::atom(dim_atom);
         }
-        let mut out = vec![0.0f64; m * n];
+        let Some(mut out) = m.checked_mul(n).and_then(try_zero_f64) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [m as i64, k as i64, n as i64];
         let _ = kfn(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), dims.as_ptr());
         write_mat_f64(c, at, m, n, &out)
@@ -171,7 +173,13 @@ unsafe fn run_dyn_batched_gemm(
         if ba == 0 || ba != bb || m == 0 || bk == 0 || k != bk {
             return Word::atom(dim_atom);
         }
-        let mut out = vec![0.0f64; ba * m * n];
+        let Some(mut out) = ba
+            .checked_mul(m)
+            .and_then(|x| x.checked_mul(n))
+            .and_then(try_zero_f64)
+        else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [ba as i64, m as i64, k as i64, n as i64];
         let _ = kfn(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), dims.as_ptr());
         write_batch_mat_f64(c, at, (ba, m, n), &out)
@@ -195,7 +203,9 @@ unsafe fn run_dyn_gemv(
         if m == 0 || k != x.len() {
             return Word::atom(dim_atom);
         }
-        let mut y = vec![0.0f64; m];
+        let Some(mut y) = try_zero_f64(m) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [m as i64, k as i64];
         let _ = kfn(a.as_ptr(), x.as_ptr(), y.as_mut_ptr(), dims.as_ptr());
         write_vec_f64(c, at, &y)
@@ -233,7 +243,9 @@ unsafe fn run_dyn_outer(
             return Word::atom(at.type_mismatch);
         };
         let (m, n) = (u.len(), v.len());
-        let mut out = vec![0.0f64; m * n];
+        let Some(mut out) = m.checked_mul(n).and_then(try_zero_f64) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [m as i64, n as i64];
         let _ = kfn(u.as_ptr(), v.as_ptr(), out.as_mut_ptr(), dims.as_ptr());
         write_mat_f64(c, at, m, n, &out)
@@ -260,7 +272,9 @@ unsafe fn run_struct_matmul_diag(
         if d.is_empty() || d.len() != br {
             return Word::atom(dim_atom);
         }
-        let mut out = vec![0.0f64; d.len() * p];
+        let Some(mut out) = d.len().checked_mul(p).and_then(try_zero_f64) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [d.len() as i64, p as i64];
         let _ = kfn(d.as_ptr(), b.as_ptr(), out.as_mut_ptr(), dims.as_ptr());
         write_mat_f64(c, at, d.len(), p, &out)
@@ -291,7 +305,9 @@ unsafe fn run_struct_matmul_mat(
         if ar == 0 || ar != ac || br != ar {
             return Word::atom(dim_atom);
         }
-        let mut out = vec![0.0f64; ar * p];
+        let Some(mut out) = ar.checked_mul(p).and_then(try_zero_f64) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [ar as i64, p as i64];
         let _ = kfn(a.as_ptr(), b.as_ptr(), out.as_mut_ptr(), dims.as_ptr());
         write_mat_f64(c, at, ar, p, &out)
@@ -318,7 +334,9 @@ unsafe fn run_struct_matvec_diag(
         if d.len() != x.len() {
             return Word::atom(dim_atom);
         }
-        let mut y = vec![0.0f64; d.len()];
+        let Some(mut y) = try_zero_f64(d.len()) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [d.len() as i64];
         let _ = kfn(d.as_ptr(), x.as_ptr(), y.as_mut_ptr(), dims.as_ptr());
         write_vec_f64(c, at, &y)
@@ -348,7 +366,9 @@ unsafe fn run_struct_matvec_mat(
         if ar == 0 || ar != ac || x.len() != ar {
             return Word::atom(dim_atom);
         }
-        let mut y = vec![0.0f64; ar];
+        let Some(mut y) = try_zero_f64(ar) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [ar as i64];
         let _ = kfn(a.as_ptr(), x.as_ptr(), y.as_mut_ptr(), dims.as_ptr());
         write_vec_f64(c, at, &y)
@@ -422,31 +442,46 @@ pub(crate) unsafe extern "C" fn zed_jit_linalg_tiled_gemm_f64(
         if kernel_fn == 0 || am != mu || ak != ku || bk != ku || bn != nu {
             return Word::atom(dim_atom);
         }
-        let a_buf = if swizzle_fn != 0 {
+        let a_buf = if swizzle_fn != 0 && mu > 0 && ku > 0 {
             let sfn: SwizzleAddrFn = std::mem::transmute(swizzle_fn);
-            let mut max_off = 0usize;
-            for r in 0..mu {
-                for col in 0..ku {
-                    let off = usize::try_from(sfn(r as i64, col as i64)).unwrap_or(0);
-                    if off > max_off {
-                        max_off = off;
-                    }
-                }
+            match scatter_swizzled_a(sfn, mu, ku, &a, dim_atom, at.alloc_failed) {
+                Ok(phys) => phys,
+                Err(err_atom) => return Word::atom(err_atom),
             }
-            let mut phys = vec![0.0f64; max_off + 1];
-            for r in 0..mu {
-                for col in 0..ku {
-                    let off = usize::try_from(sfn(r as i64, col as i64)).unwrap_or(0);
-                    phys[off] = a[r * ku + col];
-                }
-            }
-            phys
         } else {
             a
         };
-        let mut out = vec![0.0f64; mu * nu];
+        let Some(mut out) = mu.checked_mul(nu).and_then(try_zero_f64) else {
+            return Word::atom(at.alloc_failed);
+        };
         let kfn: StaticLinalgFn = std::mem::transmute(kernel_fn);
         let _ = kfn(a_buf.as_ptr(), b.as_ptr(), out.as_mut_ptr());
         write_mat_f64(c, at, mu, nu, &out)
     }
+}
+
+fn scatter_swizzled_a(
+    sfn: SwizzleAddrFn,
+    mu: usize,
+    ku: usize,
+    a: &[f64],
+    dim_atom: u32,
+    alloc_failed: u32,
+) -> Result<Vec<f64>, u32> {
+    let mut offs = Vec::new();
+    offs.try_reserve_exact(a.len()).map_err(|_| alloc_failed)?;
+    let mut max_off = 0usize;
+    for r in 0..mu {
+        for col in 0..ku {
+            let off = usize::try_from(sfn(r as i64, col as i64)).map_err(|_| dim_atom)?;
+            max_off = max_off.max(off);
+            offs.push(off);
+        }
+    }
+    let phys_len = max_off.checked_add(1).ok_or(alloc_failed)?;
+    let mut phys = try_zero_f64(phys_len).ok_or(alloc_failed)?;
+    for (&off, &val) in offs.iter().zip(a.iter()) {
+        phys[off] = val;
+    }
+    Ok(phys)
 }

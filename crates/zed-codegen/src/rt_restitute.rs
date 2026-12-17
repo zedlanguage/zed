@@ -368,7 +368,7 @@ pub(crate) unsafe extern "C" fn zed_jit_record_refill_owned(
         let Some(c) = ctx_mut(ctx) else {
             return;
         };
-        if rec != val && c.heap.is_unique(rec) {
+        if rec != val && c.heap.is_unique(rec) && c.heap.record_get(rec, field_id).is_ok() {
             let _ = c.heap.record_with_or_reuse(rec, field_id, val);
         }
         let _ = c.heap.dec_rc(val);

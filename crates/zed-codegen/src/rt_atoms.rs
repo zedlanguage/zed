@@ -12,7 +12,6 @@ use crate::rt_shims::{
 
 /// Encodes an atom with `0`, `1`, or `>= 2` payload words, preserving multi-element
 /// arity distinct from a single tuple payload via [`INTERNAL_MULTI_PAYLOAD_TAG`].
-///
 /// # Safety
 /// Every heap pointer in `items` must point to a live object owned by `ctx.heap`.
 #[expect(unsafe_code, reason = "unsafe-contract raw Word atom payload encoder")]
@@ -48,7 +47,6 @@ pub unsafe fn encode_atom_payload(
 
 /// Decodes a bare, single-payload, or multi-payload user atom into `(atom_id, payloads)`
 /// without altering reference counts.
-///
 /// # Safety
 /// If `word.is_heap_ptr()`, `word` must point to a live object owned by `ctx.heap`.
 #[expect(unsafe_code, reason = "unsafe-contract raw Word atom payload decoder")]
@@ -107,6 +105,9 @@ pub(crate) unsafe extern "C" fn zed_jit_atom_wrap_reuse_owned(
         let at = atoms_ref(atoms);
         let old = Word::from_raw_parts(old_tag, old_payload);
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
+            if let Some(c) = ctx_mut(ctx) {
+                let _ = c.heap.dec_rc(old);
+            }
             return Word::atom(at.type_mismatch);
         };
         let out = match items {
@@ -146,10 +147,7 @@ pub(crate) unsafe extern "C" fn zed_jit_atom_tag(
 }
 
 /// Extracts and retains the payload of an `AtomPayload` word.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for retained AtomPayload extraction"
-)]
+#[expect(unsafe_code, reason = "C-ABI retained AtomPayload extraction")]
 pub(crate) unsafe extern "C" fn zed_jit_atom_payload_owned(
     ctx: *mut RtContext,
     atoms: *const AtomTable,
@@ -208,10 +206,7 @@ pub(crate) unsafe extern "C" fn zed_jit_user_atom_id(
 }
 
 /// Allocates a closure consuming owned capture words in `caps[0..len]`.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for owned-move closure allocation"
-)]
+#[expect(unsafe_code, reason = "C-ABI owned-move closure allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_closure_new_owned(
     ctx: *mut RtContext,
     atoms: *const AtomTable,
@@ -269,10 +264,7 @@ pub(crate) unsafe extern "C" fn zed_jit_drop_words(
 }
 
 /// Materializes a UTF-8 string constant using the module's shifted [`AtomTable`].
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for UTF-8 string constant allocation"
-)]
+#[expect(unsafe_code, reason = "C-ABI UTF-8 string constant allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_const_str(
     ctx: *mut RtContext,
     atoms: *const AtomTable,
@@ -350,10 +342,7 @@ fn unpack_record_pairs(items: &[Word]) -> Option<SmallPairsBuf> {
 }
 
 /// Allocates a sorted-field immutable record consuming owned `items[0..len]`.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for owned-move record allocation"
-)]
+#[expect(unsafe_code, reason = "C-ABI owned-move record allocation")]
 pub(crate) unsafe extern "C" fn zed_jit_record_make_owned(
     ctx: *mut RtContext,
     atoms: *const AtomTable,
@@ -402,6 +391,9 @@ pub(crate) unsafe extern "C" fn zed_jit_record_make_reuse_owned(
         let at = atoms_ref(atoms);
         let old = Word::from_raw_parts(old_tag, old_payload);
         let (Some(c), Some(items)) = (ctx_mut(ctx), slice_from_raw(ptr, len)) else {
+            if let Some(c) = ctx_mut(ctx) {
+                let _ = c.heap.dec_rc(old);
+            }
             return Word::atom(at.type_mismatch);
         };
         let out = match unpack_record_pairs(items) {
@@ -424,10 +416,7 @@ pub(crate) unsafe extern "C" fn zed_jit_record_make_reuse_owned(
 
 /// Projects record field `field_id` in `O(log F)` and retains the returned word
 /// (bubbling user/failure atoms unchanged to match `zed-kernel`).
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for retained record field projection"
-)]
+#[expect(unsafe_code, reason = "C-ABI retained record field projection")]
 pub(crate) unsafe extern "C" fn zed_jit_record_get_owned(
     ctx: *mut RtContext,
     atoms: *const AtomTable,

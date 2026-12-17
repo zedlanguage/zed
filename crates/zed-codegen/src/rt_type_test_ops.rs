@@ -1,8 +1,6 @@
 //! Wire indexing and scalar/carrier leaf matchers for [`crate::rt_type_test`]
 //! (standalone-compatible with `libzed_aot_rt.a`).
 
-use std::cmp::Ordering;
-
 use zed_num::Int;
 use zed_rt::{ObjTag, RtContext, Word};
 
@@ -12,6 +10,12 @@ use crate::rt_cmp::is_rope;
 use crate::rt_shims::user_atom_id_of;
 
 pub(crate) const INLINE_CAP: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvalStep {
+    Done(bool),
+    Pushed,
+}
 
 #[derive(Clone)]
 pub(crate) enum Task {
@@ -74,6 +78,10 @@ impl TaskStack {
         } else {
             self.overflow.push(task);
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
     }
 
     pub(crate) fn pop(&mut self) -> Option<Task> {
@@ -343,13 +351,13 @@ pub(crate) fn matches_float_bound(b: &[u8], pos: usize, word: Word) -> bool {
     }
     if has_lo
         && read_u64_at(b, pos + 2)
-            .is_none_or(|lb| x.total_cmp(&f64::from_bits(lb)) == Ordering::Less)
+            .is_none_or(|lb| f64::from_bits(lb).is_nan() || x < f64::from_bits(lb))
     {
         return false;
     }
     if has_hi
         && read_u64_at(b, pos + 10)
-            .is_none_or(|hb| x.total_cmp(&f64::from_bits(hb)) == Ordering::Greater)
+            .is_none_or(|hb| f64::from_bits(hb).is_nan() || x > f64::from_bits(hb))
     {
         return false;
     }
@@ -359,3 +367,134 @@ pub(crate) fn matches_float_bound(b: &[u8], pos: usize, word: Word) -> bool {
 #[cfg(test)]
 #[path = "rt_type_test_ops_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "unit tests closing rt_owned/type_test/type_test_ops branches"
+)]
+mod c1_cov95_type_test {
+    use zed_rt::{RtContext, Word, tag};
+
+    use super::{TaskStack, matches_float_bound};
+    use crate::rt_owned::{
+        contains_closure, decode_atom_payload_ref, encode_atom_payload_owned, word_ref_to_rat,
+    };
+    use crate::rt_type_test::zed_jit_type_test;
+
+    #[test]
+    fn c1_close_owned_and_type_test_branches() {
+        let mut ctx = RtContext::new(256);
+        // SAFETY: Valid ctx and intentional negative/mismatch test descriptors.
+        unsafe {
+            assert!(!contains_closure(
+                &ctx,
+                Word::from_raw_parts(tag::HEAP_PTR, 0)
+            ));
+            let sa = ctx.heap.alloc_rope_str_owned("a").unwrap();
+            let ap2 = encode_atom_payload_owned(&mut ctx, 5, &[&sa, &sa]).unwrap();
+            assert!(word_ref_to_rat(&ctx, sa.as_ref(&ctx.heap).unwrap()).is_none());
+            assert!(decode_atom_payload_ref(&ctx, sa.as_ref(&ctx.heap).unwrap()).is_none());
+            ctx.heap.release(ap2).unwrap();
+            ctx.heap.release(sa).unwrap();
+
+            let st = TaskStack::new();
+            assert_eq!(st.len(), 0);
+            let mut fb = vec![11u8, 0b11];
+            fb.extend_from_slice(&0.0f64.to_bits().to_le_bytes());
+            fb.extend_from_slice(&2.0f64.to_bits().to_le_bytes());
+            assert!(matches_float_bound(&fb, 0, Word::f64(1.0)));
+            assert!(!matches_float_bound(&fb, 0, Word::f64(f64::NAN)));
+            assert!(!matches_float_bound(&fb, 0, Word::int(1)));
+
+            let mk = |nodes: &[&[u8]]| {
+                let mut b = Vec::from(*b"ZEDTY\x01\x00\x00\x00");
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+                for n in nodes {
+                    b.extend_from_slice(n);
+                }
+                b
+            };
+            let n_int = [0u8, 2];
+            let u = |v: u32| v.to_le_bytes();
+            let n_tup = [&[9u8][..], &u(2), &u(1), &u(1)].concat();
+            let n_rec = [&[10u8, 0][..], &u(2), &u(1), &u(1), &u(2), &u(1)].concat();
+            let n_arr = [&[11u8][..], &u(1)].concat();
+            let pseq = ctx
+                .heap
+                .alloc_pam_seq(&[Word::int(1), Word::bool(true)])
+                .unwrap();
+            let n_ap = [&[8u8][..], &u(6), &u(1)].concat();
+            let s_val = ctx.heap.alloc_rope_str("x").unwrap();
+            let tup_bad = ctx.heap.alloc_tuple(&[Word::int(1), s_val]).unwrap();
+            let rec_bad = ctx
+                .heap
+                .alloc_record(&[(1, Word::int(1)), (2, s_val)])
+                .unwrap();
+            let rec_miss = ctx.heap.alloc_record(&[(1, Word::int(1))]).unwrap();
+            let ap_bad = ctx.heap.alloc_atom_payload(5, Word::int(1)).unwrap();
+            let pset = ctx.heap.alloc_pset(&[Word::int(1)]).unwrap();
+            assert!(!contains_closure(&ctx, pset) && !contains_closure(&ctx, ap_bad));
+            let arr2 = ctx.heap.alloc_array(&[Word::int(1), Word::int(2)]).unwrap();
+            let arr0 = ctx.heap.alloc_array(&[]).unwrap();
+            let tup_ok = ctx.heap.alloc_tuple(&[Word::int(1), Word::int(2)]).unwrap();
+            let rec_ok = ctx
+                .heap
+                .alloc_record(&[(1, Word::int(1)), (2, Word::int(2))])
+                .unwrap();
+            let rec_m2 = ctx
+                .heap
+                .alloc_record(&[(1, Word::int(1)), (3, Word::int(2))])
+                .unwrap();
+            let rec_3 = ctx
+                .heap
+                .alloc_record(&[(1, Word::int(1)), (2, Word::int(2)), (3, Word::int(3))])
+                .unwrap();
+            let ap_ok = ctx.heap.alloc_atom_payload(6, Word::int(1)).unwrap();
+            let (d_arr, d_tup, d_rec, d_ap) = (
+                mk(&[&n_arr, &n_int]),
+                mk(&[&n_tup, &n_int]),
+                mk(&[&n_rec, &n_int]),
+                mk(&[&n_ap, &n_int]),
+            );
+            let (d_not, d_or) = (
+                mk(&[&[&[14u8][..], &u(1)].concat(), &n_int]),
+                mk(&[&[&[12u8][..], &u(1), &u(99)].concat(), &n_int]),
+            );
+            let (d_big, d_emp, d_bad) =
+                (mk(&[[0u8, 2].as_slice(); 33]), mk(&[]), mk(&[&[99u8, 0]]));
+            for (d, w, exp) in [
+                (&d_arr, arr2, 1u8),
+                (&d_arr, arr0, 1),
+                (&d_big, Word::int(1), 1),
+                (&d_tup, tup_ok, 1),
+                (&d_rec, rec_ok, 1),
+                (&d_ap, ap_ok, 1),
+                (&d_emp, Word::int(1), 0),
+                (&d_tup, tup_bad, 0),
+                (&d_tup, Word::int(1), 0),
+                (&d_rec, rec_bad, 0),
+                (&d_rec, rec_miss, 0),
+                (&d_rec, rec_m2, 0),
+                (&d_rec, rec_3, 0),
+                (&d_ap, ap_bad, 0),
+                (&d_arr, pseq, 0),
+                (&d_not, Word::int(1), 0),
+                (&d_or, Word::int(1), 0),
+                (&d_bad, Word::int(1), 0),
+            ] {
+                assert_eq!(
+                    zed_jit_type_test(&ctx, d.as_ptr(), d.len(), w.tag(), w.payload_bits()),
+                    exp
+                );
+            }
+            for w in [
+                pset, arr2, arr0, tup_ok, rec_ok, rec_m2, rec_3, ap_ok, pseq, s_val, tup_bad,
+                rec_bad, rec_miss, ap_bad,
+            ] {
+                let _ = ctx.heap.dec_rc(w);
+            }
+        }
+    }
+}

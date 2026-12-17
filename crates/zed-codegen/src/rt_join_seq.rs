@@ -66,8 +66,11 @@ pub(crate) unsafe fn invoke_closure_borrowed(
             return Word::atom(at.type_mismatch);
         }
         let fn_ptr = if (raw_fn_ptr & 1) != 0 {
-            let desc_ptr = (raw_fn_ptr & !1usize) as *const [usize; 2];
-            (*desc_ptr)[1]
+            let dp = (raw_fn_ptr & !1usize) as *const [usize; 2];
+            if dp.is_null() || !dp.is_aligned() {
+                return Word::atom(at.type_mismatch);
+            }
+            (*dp)[1]
         } else {
             raw_fn_ptr
         };
@@ -324,14 +327,11 @@ pub(crate) unsafe extern "C" fn zed_jit_seq_concat_owned(
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "borrowing or converting sequence Word to PamSeq"
-)]
+#[expect(unsafe_code, reason = "borrow/convert sequence Word to PamSeq")]
 unsafe fn ensure_pam_seq(c: &mut RtContext, w: Word) -> Result<(Word, bool), ConvErr> {
     // SAFETY: Caller guarantees `w` is a live word in `c.heap`.
     unsafe {
-        if c.heap.header(w).map_err(|_| ConvErr::TypeMismatch)?.tag == ObjTag::PamSeq {
+        if c.heap.header(w).is_ok_and(|h| h.tag == ObjTag::PamSeq) {
             return Ok((w, false));
         }
         let xs = extract_seq_words_res(c, w)?;

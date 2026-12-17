@@ -64,7 +64,13 @@ pub(crate) unsafe extern "C" fn zed_jit_bytes_get(
         if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[bs, idx_w]) {
             return merged;
         }
-        let Some(idx) = idx_w.as_int().and_then(|n| usize::try_from(n).ok()) else {
+        if let Err(ref err) = c.heap.bytes_len(bs) {
+            return rt_err_atom(tbl, err);
+        }
+        let Some(idx_int) = word_to_int(c, idx_w) else {
+            return Word::atom(tbl.type_mismatch);
+        };
+        let Some(idx) = idx_int.to_i64().and_then(|n| usize::try_from(n).ok()) else {
             return Word::atom(tbl.out_of_bounds);
         };
         match c.heap.bytes_get(bs, idx) {
@@ -156,10 +162,10 @@ pub(crate) unsafe extern "C" fn zed_jit_range_make_owned(
         if let Some(merged) = propagate_borrowed_atoms(c, tbl, &[start, end]) {
             return merged;
         }
-        let (Some(s), Some(e)) = (
-            word_to_int(c, start).and_then(|n| n.to_i64()),
-            word_to_int(c, end).and_then(|n| n.to_i64()),
-        ) else {
+        let (Some(si), Some(ei)) = (word_to_int(c, start), word_to_int(c, end)) else {
+            return Word::atom(tbl.type_mismatch);
+        };
+        let (Some(s), Some(e)) = (si.to_i64(), ei.to_i64()) else {
             return Word::atom(tbl.int_overflow);
         };
         or_rt_err(tbl, c.heap.alloc_range(s, e, 1, inclusive != 0))
@@ -184,7 +190,10 @@ pub(crate) unsafe extern "C" fn zed_jit_range_make_open_owned(
             let _ = c.heap.inc_rc(start);
             return start;
         }
-        let Some(s) = word_to_int(c, start).and_then(|n| n.to_i64()) else {
+        let Some(si) = word_to_int(c, start) else {
+            return Word::atom(tbl.type_mismatch);
+        };
+        let Some(s) = si.to_i64() else {
             return Word::atom(tbl.int_overflow);
         };
         or_rt_err(tbl, c.heap.alloc_range_open(s, 1))
@@ -361,13 +370,18 @@ pub(crate) unsafe extern "C" fn zed_jit_range_slice_owned(
         }
         let r_start = Int::from(body.start);
         let step = Int::from(body.step);
-        let (Some(ns), Some(ne)) = (
-            r_start.add(&lo.mul(&step)).to_i64(),
-            r_start.add(&hi.mul(&step)).to_i64(),
-        ) else {
+        let Some(ns) = r_start.add(&lo.mul(&step)).to_i64() else {
             return Word::atom(tbl.int_overflow);
         };
-        or_rt_err(tbl, c.heap.alloc_range(ns, ne, body.step, false))
+        if let Some(ne) = r_start.add(&hi.mul(&step)).to_i64() {
+            return or_rt_err(tbl, c.heap.alloc_range(ns, ne, body.step, false));
+        }
+        if lo < hi
+            && let Some(last) = r_start.add(&hi.sub(&Int::from(1i64)).mul(&step)).to_i64()
+        {
+            return or_rt_err(tbl, c.heap.alloc_range(ns, last, body.step, true));
+        }
+        Word::atom(tbl.int_overflow)
     }
 }
 

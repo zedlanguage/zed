@@ -157,6 +157,9 @@ pub(crate) unsafe extern "C" fn zed_jit_const_bigint(
         let (Some(c), Some(raw)) = (ctx_mut(ctx), slice_from_raw(ptr, byte_len)) else {
             return Word::atom(at.type_mismatch);
         };
+        if !raw.len().is_multiple_of(8) {
+            return Word::atom(at.type_mismatch);
+        }
         or_atom(
             c.heap.alloc_bigint(sign, &le_u64_limbs(raw)),
             at.alloc_failed,
@@ -197,7 +200,8 @@ fn decode_rat_blob(raw: &[u8]) -> Option<Rat> {
     let n_len = u32::from_le_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
     let d_len = u32::from_le_bytes([raw[5], raw[6], raw[7], raw[8]]) as usize;
     let body = &raw[9..];
-    if body.len() != (n_len + d_len) * 8 {
+    let expected = n_len.checked_add(d_len)?.checked_mul(8)?;
+    if body.len() != expected {
         return None;
     }
     let limbs = le_u64_limbs(body);
@@ -219,8 +223,7 @@ pub extern "C" fn zed_jit_i64_rem_pos(a: i64, b: i64) -> i64 {
     if b == 0 {
         return 0;
     }
-    let r = a.wrapping_rem(b);
-    if r < 0 { r.wrapping_add(b) } else { r }
+    a.wrapping_rem_euclid(b)
 }
 
 /// Evaluates unary primitive opcode `op` on a borrowed [`Word`], returning an owned [`Word`].
@@ -380,6 +383,15 @@ unsafe fn eval_arith_binary(
             };
             return Word::f64(res);
         }
+        if op == 8
+            && let (Some(x), Some(y)) = (word_to_rat(ctx, a), word_to_int(ctx, b))
+        {
+            return match x.pow_checked(&y, DEFAULT_POW_MAX_BITS) {
+                Ok(v) => rat_to_word(ctx, &v),
+                Err(NumError::DivisionByZero) => Word::atom(at.div_by_zero),
+                Err(_) => Word::atom(at.int_overflow),
+            };
+        }
         if let (Some(x), Some(y)) = (word_to_rat(ctx, a), word_to_rat(ctx, b)) {
             return eval_rat_arith(ctx, op, at, &x, &y);
         }
@@ -429,6 +441,14 @@ unsafe fn eval_logic_bit_binary(
     a: Word,
     b: Word,
 ) -> Word {
+    if let (Some(x), Some(y)) = (a.as_bool(), b.as_bool()) {
+        return match op {
+            15 => Word::bool(x && y),
+            16 => Word::bool(x || y),
+            18 => Word::bool(x ^ y),
+            _ => Word::atom(at.type_mismatch),
+        };
+    }
     // SAFETY: Caller guarantees `a` and `b` are live words in `ctx.heap`.
     if let (Some(x), Some(y)) = unsafe { (word_to_int(ctx, a), word_to_int(ctx, b)) } {
         let out = match op {

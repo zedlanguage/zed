@@ -18,20 +18,20 @@ pub(crate) fn or_atom(res: Result<Word, RtError>, fallback: u32) -> Word {
 
 #[expect(
     unsafe_code,
-    reason = "converting non-null C-ABI *mut RtContext into exclusive &mut RtContext for call duration"
+    reason = "converting C-ABI *mut RtContext to &mut RtContext"
 )]
 pub(crate) unsafe fn ctx_mut<'a>(ctx: *mut RtContext) -> Option<&'a mut RtContext> {
     // SAFETY: JIT caller passes a valid exclusively-borrowed `RtContext` pointer.
-    unsafe { ctx.as_mut() }
+    (!ctx.is_null() && ctx.is_aligned()).then(|| unsafe { &mut *ctx })
 }
 
 #[expect(
     unsafe_code,
-    reason = "converting non-null C-ABI *const RtContext into shared &RtContext for call duration"
+    reason = "converting non-null C-ABI *const RtContext into &RtContext"
 )]
 pub(crate) unsafe fn ctx_ref<'a>(ctx: *const RtContext) -> Option<&'a RtContext> {
     // SAFETY: JIT caller passes a valid live `RtContext` pointer.
-    unsafe { ctx.as_ref() }
+    (!ctx.is_null() && ctx.is_aligned()).then(|| unsafe { &*ctx })
 }
 
 #[expect(
@@ -110,7 +110,6 @@ pub(crate) unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<
 
 /// Returns `Some(atom_id)` when `word` is a user/failure atom (excluding internal
 /// `Rat` and `Bytes` runtime encodings), or `None` otherwise.
-///
 /// # Safety
 /// If `word.is_heap_ptr()`, `word` must point to a live object owned by `ctx.heap`.
 #[expect(unsafe_code, reason = "unsafe-contract raw Word inspection on RtHeap")]
@@ -378,10 +377,7 @@ unsafe fn array_get_elem_raw(heap: &zed_rt::RtHeap, coll: Word, idx: usize) -> O
 
 /// Indexes a persistent vector, flat array, tuple, or bytes by a [`Word`] integer index
 /// and retains the result.
-#[expect(
-    unsafe_code,
-    reason = "C-ABI JIT shim for retained array/tuple indexing"
-)]
+#[expect(unsafe_code, reason = "C-ABI retained array/tuple indexing")]
 pub(crate) unsafe extern "C" fn zed_jit_array_get_owned(
     ctx: *mut RtContext,
     atoms: *const AtomTable,
@@ -429,7 +425,10 @@ pub(crate) unsafe extern "C" fn zed_jit_array_get_unchecked_owned(
         let Some(c) = ctx_mut(ctx) else {
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
-        let Some(w) = array_get_elem_raw(&c.heap, arr, idx as usize) else {
+        let Some(w) = usize::try_from(idx)
+            .ok()
+            .and_then(|i| array_get_elem_raw(&c.heap, arr, i))
+        else {
             return Word::atom(builtin_atom::OUT_OF_BOUNDS);
         };
         let _ = c.heap.inc_rc(w);

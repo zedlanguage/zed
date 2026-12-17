@@ -66,6 +66,9 @@ pub(crate) unsafe extern "C" fn zed_jit_reindex_owned(
             },
             None => None,
         };
+        if !matches!(kf_arity, 1 | 2) || vf_arity.is_some_and(|a| !matches!(a, 1 | 2)) {
+            return Word::atom(at.arity_mismatch);
+        }
         let kf_two = kf_arity == 2;
         let vf_two = vf_arity == Some(2);
         let mut owned_temps: Vec<Word> = Vec::with_capacity(entries.len() * 2);
@@ -131,6 +134,9 @@ pub(crate) unsafe extern "C" fn zed_jit_group_owned(
         let Some(ar) = closure_arity(c, key_fn) else {
             return Word::atom(at.type_mismatch);
         };
+        if !matches!(ar, 1 | 2) {
+            return Word::atom(at.arity_mismatch);
+        }
         let two_arg = ar == 2;
         let mut owned_keys: Vec<Word> = Vec::with_capacity(entries.len());
         let mut keyed: Vec<(Word, Word, Word)> = Vec::with_capacity(entries.len());

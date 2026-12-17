@@ -90,7 +90,11 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_addsub(
         let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
             return Word::atom(at.type_mismatch);
         };
-        let out: Int = if op == 2 { x.sub(&y) } else { x.add(&y) };
+        let out: Int = match op & !F32_OP_FLAG {
+            1 => x.add(&y),
+            2 => x.sub(&y),
+            _ => return Word::atom(at.type_mismatch),
+        };
         int_to_word_with_atom(c, &out, at.alloc_failed)
     }
 }
@@ -150,10 +154,10 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_int_divmod(
         let (Some(x), Some(y)) = (word_to_int(c, a), word_to_int(c, b)) else {
             return Word::atom(at.type_mismatch);
         };
-        let res = if op == 5 {
-            x.rem_positive(&y)
-        } else {
-            x.div_euclid(&y)
+        let res = match op & !F32_OP_FLAG {
+            4 => x.div_euclid(&y),
+            5 => x.rem_positive(&y),
+            _ => return Word::atom(at.type_mismatch),
         };
         match res {
             Ok(v) => int_to_word_with_atom(c, &v, at.alloc_failed),
@@ -235,7 +239,11 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_eq(
             return Word::atom(builtin_atom::TYPE_MISMATCH);
         };
         let eq = word_surface_eq(c, a, b);
-        Word::bool(if op == 10 { !eq } else { eq })
+        match op & !F32_OP_FLAG {
+            9 => Word::bool(eq),
+            10 => Word::bool(!eq),
+            _ => Word::atom(builtin_atom::TYPE_MISMATCH),
+        }
     }
 }
 
@@ -338,5 +346,107 @@ pub(crate) unsafe extern "C" fn zed_jit_prim_f64_ord(
             _ => return Word::atom(at.type_mismatch),
         };
         Word::bool(hit)
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    unsafe_code,
+    reason = "unit tests exercising internal owned/type-test edge branches"
+)]
+mod c1_owned_type_test_edges {
+    use std::ptr;
+    use zed_rt::{RtContext, Word, tag};
+
+    use crate::rt_owned::contains_closure;
+    use crate::rt_type_test::zed_jit_type_test;
+    use crate::rt_type_test_ops::{
+        TaskStack, eval_comb_node, index_node_offsets, matches_carrier, step_comb_cont,
+    };
+
+    #[test]
+    fn c1_owned_and_type_test_edges() {
+        let mut ctx = RtContext::new(256);
+        // SAFETY: Valid ctx; dangling word tests header error path safely.
+        unsafe {
+            let s = ctx.heap.alloc_rope_str("a").unwrap();
+            let tup = ctx.heap.alloc_tuple(&[s, s]).unwrap();
+            assert!(!contains_closure(&ctx, tup));
+            let _ = ctx.heap.dec_rc(tup);
+            let _ = ctx.heap.dec_rc(s);
+
+            assert_eq!(zed_jit_type_test(ptr::null_mut(), ptr::null(), 0, 0, 0), 0);
+            let mut big_bad = Vec::from(*b"ZEDTY\x01\x00\x00\x00");
+            big_bad.extend_from_slice(&0u32.to_le_bytes());
+            big_bad.extend_from_slice(&35u32.to_le_bytes());
+            big_bad.extend(std::iter::repeat_n(99u8, 70));
+            assert_eq!(
+                zed_jit_type_test(&ctx, big_bad.as_ptr(), big_bad.len(), tag::INT, 1),
+                0
+            );
+
+            let mut offs = [0usize; 2];
+            assert!(!index_node_offsets(&big_bad, 2, &mut offs));
+            let mut st = TaskStack::new();
+            let empty_comb = [12u8, 0, 0, 0, 0];
+            assert_eq!(
+                eval_comb_node(&empty_comb, &[0], 0, 12, 0, Word::int(1), &mut st),
+                Some(false)
+            );
+            assert_eq!(
+                eval_comb_node(&empty_comb, &[0], 0, 13, 0, Word::int(1), &mut st),
+                Some(true)
+            );
+            let oob_comb = [12u8, 1, 0, 0, 0, 9, 0, 0, 0];
+            assert_eq!(
+                eval_comb_node(&oob_comb, &[0], 0, 12, 0, Word::int(1), &mut st),
+                Some(false)
+            );
+            let two_comb = [12u8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            step_comb_cont(&two_comb, 0, 0, 1, Word::int(1), true, &mut st);
+            step_comb_cont(&two_comb, 0, 0, 1, Word::int(1), false, &mut st);
+            assert!(matches_carrier(&ctx, 0, Word::unit()));
+            assert!(matches_carrier(&ctx, 1, Word::bool(true)));
+        }
+        let mut interner = zed_intern::Interner::new();
+        let sp = zed_span::Span::synthetic();
+        let mut mb = zed_zir::ModuleBuilder::new();
+        let p0 = zed_zir::ParamSpec {
+            name: Some(interner.intern("x")),
+            fact: zed_zir::EdgeFact::unknown(),
+        };
+        let (fid, r, ps) = mb
+            .begin_function(interner.intern("f"), &[p0.clone(), p0], true, sp)
+            .unwrap();
+        let (_, c0) = mb
+            .emit_const(
+                r,
+                zed_zir::ConstVal::Int(zed_num::Int::from(4)),
+                zed_zir::EdgeFact::unknown(),
+                sp,
+            )
+            .unwrap();
+        let (_, _) = mb
+            .emit_prim(
+                r,
+                zed_zir::PrimOp::SeqSort,
+                &[ps[0], c0, ps[1]],
+                zed_zir::EdgeFact::unknown(),
+                sp,
+            )
+            .unwrap();
+        let (_, _) = mb
+            .emit_prim(
+                r,
+                zed_zir::PrimOp::Discard,
+                &[ps[0], ps[1]],
+                zed_zir::EdgeFact::unknown(),
+                sp,
+            )
+            .unwrap();
+        mb.set_region_results(r, &[ps[0]]).unwrap();
+        mb.set_entry(fid);
+        let m = mb.finish();
+        assert_ne!(crate::rt_owned::compute_func_closure_flags(&m)[0], 0);
     }
 }

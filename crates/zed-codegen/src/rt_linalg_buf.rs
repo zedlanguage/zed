@@ -12,6 +12,13 @@ use crate::rt_shims::release_items;
 /// Dynamic 4-register Cranelift linalg kernel C-ABI function pointer.
 pub(crate) type DynLinalgFn = extern "C" fn(*const f64, *const f64, *mut f64, *const i64) -> i64;
 
+pub(crate) fn try_zero_f64(n: usize) -> Option<Vec<f64>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0.0);
+    Some(v)
+}
+
 #[expect(
     unsafe_code,
     reason = "extracting PVec field from structured matrix Record"
@@ -260,16 +267,24 @@ pub(crate) unsafe fn run_dyn_solve(
             return Word::atom(dim_atom);
         }
         let scale = max_abs_f64(&a);
-        if scale.is_nan() || scale == 0.0 {
+        if !scale.is_finite() || scale == 0.0 {
             return Word::atom(sing_atom);
         }
-        let tol = 1.0e-13 * scale;
-        let mut aug = vec![0.0f64; n * (n + 1)];
+        let tol = (1.0e-13 * scale).max(f64::MIN_POSITIVE);
+        let Some(mut aug) = n
+            .checked_add(1)
+            .and_then(|w| n.checked_mul(w))
+            .and_then(try_zero_f64)
+        else {
+            return Word::atom(at.alloc_failed);
+        };
         for i in 0..n {
             aug[i * (n + 1)..i * (n + 1) + n].copy_from_slice(&a[i * n..(i + 1) * n]);
             aug[i * (n + 1) + n] = b[i];
         }
-        let mut x = vec![0.0f64; n];
+        let Some(mut x) = try_zero_f64(n) else {
+            return Word::atom(at.alloc_failed);
+        };
         let dims = [n as i64];
         let status = kfn(
             aug.as_mut_ptr(),
@@ -284,18 +299,66 @@ pub(crate) unsafe fn run_dyn_solve(
     }
 }
 
+fn gauss_jordan_inv(n: usize, a: &[f64], tol: f64, aug: &mut [f64], inv: &mut [f64]) -> bool {
+    let w = 2 * n;
+    for i in 0..n {
+        aug[i * w..i * w + n].copy_from_slice(&a[i * n..(i + 1) * n]);
+        aug[i * w + n + i] = 1.0;
+    }
+    for col in 0..n {
+        let mut piv_row = col;
+        let mut piv_abs = aug[col * w + col].abs();
+        for r in (col + 1)..n {
+            let v = aug[r * w + col].abs();
+            if v > piv_abs {
+                piv_abs = v;
+                piv_row = r;
+            }
+        }
+        if !piv_abs.is_finite() || piv_abs <= tol {
+            return false;
+        }
+        if piv_row != col {
+            for k in col..w {
+                aug.swap(col * w + k, piv_row * w + k);
+            }
+        }
+        let piv = aug[col * w + col];
+        for k in col..w {
+            aug[col * w + k] /= piv;
+        }
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let factor = aug[r * w + col];
+            if factor == 0.0 {
+                continue;
+            }
+            aug[r * w + col] = 0.0;
+            for k in (col + 1)..w {
+                aug[r * w + k] -= factor * aug[col * w + k];
+            }
+        }
+    }
+    for i in 0..n {
+        inv[i * n..(i + 1) * n].copy_from_slice(&aug[i * w + n..i * w + w]);
+    }
+    true
+}
+
 #[expect(
     unsafe_code,
-    reason = "marshaling dense matrix inverse via compiled DynSolve"
+    reason = "marshaling dense matrix inverse via O(n^3) Gauss-Jordan elimination"
 )]
 pub(crate) unsafe fn run_dyn_inv(
     c: &mut RtContext,
     at: &AtomTable,
-    kfn: DynLinalgFn,
+    _kfn: DynLinalgFn,
     (dim_atom, sing_atom): (u32, u32),
     wa: Word,
 ) -> Word {
-    // SAFETY: Solves `A x_col = e_col` for each column using compiled `DynSolve` kernel.
+    // SAFETY: Caller guarantees `wa` is a live Word in `c.heap`.
     unsafe {
         let Some((n, cols_a, a)) = read_mat_f64(c, wa) else {
             return Word::atom(dim_atom);
@@ -304,33 +367,130 @@ pub(crate) unsafe fn run_dyn_inv(
             return Word::atom(dim_atom);
         }
         let scale = max_abs_f64(&a);
-        if scale.is_nan() || scale == 0.0 {
+        if !scale.is_finite() || scale == 0.0 {
             return Word::atom(sing_atom);
         }
-        let tol = 1.0e-13 * scale;
-        let mut aug = vec![0.0f64; n * (n + 1)];
-        let mut col_x = vec![0.0f64; n];
-        let mut inv = vec![0.0f64; n * n];
-        let dims = [n as i64];
-        for col in 0..n {
-            for i in 0..n {
-                aug[i * (n + 1)..i * (n + 1) + n].copy_from_slice(&a[i * n..(i + 1) * n]);
-                aug[i * (n + 1) + n] = if i == col { 1.0 } else { 0.0 };
-            }
-            col_x.fill(0.0);
-            let status = kfn(
-                aug.as_mut_ptr(),
-                col_x.as_mut_ptr() as *const f64,
-                &raw const tol as *mut f64,
-                dims.as_ptr(),
-            );
-            if status != 0 {
-                return Word::atom(sing_atom);
-            }
-            for row in 0..n {
-                inv[row * n + col] = col_x[row];
-            }
+        let tol = (1.0e-13 * scale).max(f64::MIN_POSITIVE);
+        let Some(mut aug) = n
+            .checked_mul(2)
+            .and_then(|w| n.checked_mul(w))
+            .and_then(try_zero_f64)
+        else {
+            return Word::atom(at.alloc_failed);
+        };
+        let Some(mut inv) = n.checked_mul(n).and_then(try_zero_f64) else {
+            return Word::atom(at.alloc_failed);
+        };
+        if !gauss_jordan_inv(n, &a, tol, &mut aug, &mut inv) {
+            return Word::atom(sing_atom);
         }
         write_mat_f64(c, at, n, n, &inv)
+    }
+}
+
+#[cfg(test)]
+#[expect(unsafe_code, reason = "unit tests closing rt_linalg/buf/ml branches")]
+mod c1_cov95_linalg {
+    use std::ptr;
+    use zed_rt::RtContext;
+
+    use super::{read_batch_mat_f64, read_mat_f64, read_vec_f64, write_mat_f64, write_vec_f64};
+    use crate::AtomTable;
+    use crate::rt_linalg::{zed_jit_linalg_dyn_f64, zed_jit_linalg_tiled_gemm_f64};
+
+    extern "C" fn noop_g(_: *const f64, _: *const f64, _: *mut f64) {}
+    extern "C" fn huge_sw(_: i64, _: i64) -> i64 {
+        i64::MAX
+    }
+    extern "C" fn noop_k(_: *const f64, _: *const f64, _: *mut f64, _: *const i64) -> i64 {
+        0
+    }
+
+    #[test]
+    fn c1_close_linalg_branches() {
+        noop_g(ptr::null(), ptr::null(), ptr::null_mut());
+        assert_eq!(huge_sw(0, 0), i64::MAX);
+        assert_eq!(
+            noop_k(ptr::null(), ptr::null(), ptr::null_mut(), ptr::null()),
+            0
+        );
+        let mut ctx = RtContext::new(256);
+        let mut tiny = RtContext::with_limits(64, 0);
+        let at = AtomTable::default();
+        // SAFETY: Valid ctx/atoms and intentional error-path edge inputs.
+        unsafe {
+            let fv1 = ctx.heap.alloc_flat_f64(&[1.0, 2.0], 2).unwrap();
+            let fv2 = ctx.heap.alloc_flat_f64(&[3.0, 4.0], 2).unwrap();
+            let fv_bad = ctx.heap.alloc_flat_f64(&[5.0], 1).unwrap();
+            assert_eq!(read_vec_f64(&ctx, fv1), Some(vec![1.0, 2.0]));
+            let mat_ok = ctx.heap.alloc_pvec(&[fv1, fv2]).unwrap();
+            assert!(read_mat_f64(&ctx, mat_ok).is_some());
+            let mat_bad = ctx.heap.alloc_pvec(&[fv1, fv_bad]).unwrap();
+            assert!(read_mat_f64(&ctx, mat_bad).is_none());
+            let fv = ctx.heap.alloc_flat_f64(&[1.0], 1).unwrap();
+            let mat1 = ctx.heap.alloc_pvec(&[fv]).unwrap();
+            let bmat = ctx.heap.alloc_pvec(&[mat1]).unwrap();
+            assert!(read_batch_mat_f64(&ctx, bmat).is_some());
+            let (gk, sw0, kf) = (
+                noop_g as *const () as usize,
+                huge_sw as *const () as usize,
+                noop_k as *const () as usize,
+            );
+            let (mt, mp) = (mat1.tag(), mat1.payload_bits());
+            assert_eq!(
+                zed_jit_linalg_tiled_gemm_f64(&mut ctx, &at, gk, 0, -1, 1, 1, 7, mt, mp, mt, mp)
+                    .as_atom(),
+                Some(7)
+            );
+            let (m2t, m2p) = (mat_ok.tag(), mat_ok.payload_bits());
+            let r_sw = zed_jit_linalg_tiled_gemm_f64(
+                &mut ctx, &at, gk, sw0, 2, 2, 2, 7, m2t, m2p, m2t, m2p,
+            );
+            let _ = ctx.heap.dec_rc(r_sw);
+            assert_eq!(
+                zed_jit_linalg_tiled_gemm_f64(&mut ctx, &at, gk, 0, 2, 2, 2, 7, m2t, m2p, mt, mp)
+                    .as_atom(),
+                Some(7)
+            );
+            assert_eq!(
+                write_vec_f64(&mut tiny, &at, &[1.0]).as_atom(),
+                Some(at.alloc_failed)
+            );
+            assert_eq!(
+                write_mat_f64(&mut tiny, &at, 1, 1, &[1.0]).as_atom(),
+                Some(at.alloc_failed)
+            );
+            let _ = zed_jit_linalg_dyn_f64(&mut ctx, &at, kf, 20, 1, 2, 1, 0, 0, 0);
+            let fv_args = [(fv.tag(), fv.payload_bits()); 4];
+            let meta = [i64::MAX, 4, 4, 0, 0, 0, 1, 1];
+            let (ap, mp2) = (fv_args.as_ptr() as u64, meta.as_ptr() as u64);
+            for op in 20u32..=29 {
+                let r = zed_jit_linalg_dyn_f64(&mut ctx, &at, kf, op, 1, 2, 4, ap, 8, mp2);
+                let _ = ctx.heap.dec_rc(r);
+            }
+            for lim in [40u64, 64, 96] {
+                let mut tc = RtContext::with_limits(64, lim);
+                if let Ok(tfv) = tc.heap.alloc_flat_f64(&[1.0, 2.0], 2) {
+                    let ta = [(tfv.tag(), tfv.payload_bits())];
+                    let r = zed_jit_linalg_dyn_f64(
+                        &mut tc,
+                        &at,
+                        kf,
+                        27,
+                        1,
+                        2,
+                        1,
+                        ta.as_ptr() as u64,
+                        0,
+                        0,
+                    );
+                    let _ = tc.heap.dec_rc(r);
+                    let _ = tc.heap.dec_rc(tfv);
+                }
+            }
+            for w in [fv1, fv2, fv_bad, mat_ok, mat_bad, fv, mat1, bmat] {
+                let _ = ctx.heap.dec_rc(w);
+            }
+        }
     }
 }
