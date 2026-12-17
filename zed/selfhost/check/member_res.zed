@@ -149,7 +149,7 @@ insert_sorted_entry(acc: [(ExprId, MemberResolution)], eid: ExprId, res: MemberR
   if st.placed then st.out else st.out.push((eid, res))
 }
 
-/// Returns all `(ExprId, MemberResolution)` entries in ascending [ExprId] order.
+/// Returns all `(ExprId, MemberResolution)` entries in ascending `ExprId` order.
 ///
 /// Mirrors `MemberResTable::iter`.
 member_res_table_iter(table: MemberResTable) -> [(ExprId, MemberResolution)] {

@@ -36,7 +36,7 @@ local I64_MAX_SAFE = 9223372036854775803;
 /// State accumulated while scanning boundary clauses for one axis.
 struct AxisBoundScan { ok: bool, lo: int, has_min_req: bool, min_req_hi: int }
 
-/// Parses a closed or half-open integer range `lo..=end` / `lo..<end` with constant [lo].
+/// Parses a closed or half-open integer range `lo..=end` / `lo..<end` with constant `lo`.
 parse_closed_range_impl(ast: AstArena, interner: StringInterner, iter: ExprId) -> (int, ExprId, bool)
   | #none = match arena_expr(ast, iter) {
   #range(r) -> match r.end {
@@ -91,7 +91,7 @@ hi_le_spec_impl(a: HiSpec, b: HiSpec) -> bool = match (a, b) {
   _ -> false,
 };
 
-/// Returns `true` when [spec] is statically proven `>= [lo]` using [typed]'s integer bounds.
+/// Returns `true` when [spec] is statically proven `>= `lo`` using [typed]'s integer bounds.
 hi_proven_ge_impl(typed: TypedUnit, spec: HiSpec, lo: int) -> bool = match spec {
   #constHi(c) -> c >= lo,
   #defHi(def, offset) -> match typed_def_type(typed, def) {

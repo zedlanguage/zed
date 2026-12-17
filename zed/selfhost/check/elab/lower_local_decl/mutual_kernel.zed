@@ -190,7 +190,7 @@ local bind_prior_targets(ctx: KernelLowerer, targets: [BindTarget], span: Span) 
   };
 }.c;
 
-/// Unwinds `count - 1` placeholder `#letBind` wrappers around [body] to recover all SCC member symbols.
+/// Unwinds `count - 1` initial `#letBind` wrappers around [body] to recover all SCC member symbols.
 local unwind_scc_let_syms(ta: TermArena, first_sym: SymId, body: TermId, count: int) -> ([SymId], TermId)
   | #none {
   st = loop k {

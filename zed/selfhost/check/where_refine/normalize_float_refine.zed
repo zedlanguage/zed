@@ -162,7 +162,7 @@ local meet_opt_measure(dst: IntDomain | #none, src: IntDomain) -> (bool, IntDoma
   },
 };
 
-/// Evaluates a [MeasureConstraint] into a reduced [IntDomain] clamped to optional [min_bound].
+/// Evaluates a `MeasureConstraint` into a reduced `IntDomain` clamped to optional [min_bound].
 local eval_measure_domain(
   env: TypeEnv,
   ast: AstArena,

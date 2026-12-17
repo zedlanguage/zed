@@ -169,7 +169,7 @@ local compute_cuts(inp: FloatCutInputs) -> FloatCutKeys = if is_f64_zero(inp.v_b
   )
 };
 
-/// Computes the exact positive [FloatDomain] for `x op rhs_bits` over carrier [kind].
+/// Computes the exact positive `FloatDomain` for `x op rhs_bits` over carrier [kind].
 local exact_float_pos_domain(kind: FloatKind, op: WhereBinOp, rhs_bits: int) -> FloatDomain | #none {
   is_cmp = op is #eq || op is #lt || op is #le || op is #gt || op is #ge;
   if !is_cmp { #none } else if bits_is_nan(#f64, rhs_bits) { float_domain_empty(kind) } else {
@@ -209,7 +209,7 @@ try_apply_float_cmp(arena: TypeArena, base_ty: TypeId, op: WhereBinOp, rhs_bits:
   },
 };
 
-/// Maps a bracket [RefineCmpOp] and constant integer [k] to its exact [Interval].
+/// Maps a bracket `RefineCmpOp` and constant integer [k] to its exact `Interval`.
 cmp_to_int_interval(op: RefineCmpOp, k: int) -> Interval = match op {
   #lt -> iv_at_most(k - 1),
   #le -> iv_at_most(k),
@@ -218,7 +218,7 @@ cmp_to_int_interval(op: RefineCmpOp, k: int) -> Interval = match op {
   #eq -> iv_singleton(k),
 };
 
-/// Maps a bracket [RefineCmpOp] to its corresponding [WhereBinOp].
+/// Maps a bracket `RefineCmpOp` to its corresponding [WhereBinOp].
 refine_cmp_to_where(op: RefineCmpOp) -> WhereBinOp = match op {
   #lt -> #lt,
   #le -> #le,

@@ -200,7 +200,7 @@ local intersect_existing_interval(lo: int, hi: int, iv: IntInterval) -> (int, in
   (lo2, hi2)
 }
 
-/// Tightens pure `Int` [EdgeFact] domains on `ArrayLen`, `Add`, and `Sub` at ZIR emission time so index
+/// Tightens pure `Int` `EdgeFact` domains on `ArrayLen`, `Add`, and `Sub` at ZIR emission time so index
 /// offsets like `i + 1` and `xs.len - 1` carry finite `i64`-fitting intervals.
 tighten_prim_int_fact(m: ZirModule, op: PrimOp, args: [ValueId], fact: EdgeFact) -> EdgeFact {
   if !(fact.ty is #int) || !(fact.purity is #pure) || domain_has_closed_i64(fact.domain) { fact } else {

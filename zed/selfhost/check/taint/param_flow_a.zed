@@ -353,7 +353,10 @@ project_param_refs_path(
         sub' = s2;
       };
     }
-  } else { { dir: direct_out, sub: fields_out } };
+  } else {
+    .dir = direct_out;
+    .sub = fields_out;
+  };
   d_final = loop j {
     initial .dir = step1.dir;
     while j < src_direct.len;

@@ -129,7 +129,10 @@ eval_omitted_param_default(
       };
     }
   } else {
-    { val: base_val, pmask: param_mask_empty(), outer: outer_captures_empty(), in_sec: taint_set_clean() }
+    .val = base_val;
+    .pmask = param_mask_empty();
+    .outer = outer_captures_empty();
+    .in_sec = taint_set_clean();
   };
   tv = TaintVal(
     val: acc.val,

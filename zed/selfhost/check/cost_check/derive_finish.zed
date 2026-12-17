@@ -342,7 +342,7 @@ record_bind_step(
   BlockUndoState(scope: sc1, alias_undo: au1, mat_locals: ml1, mat_undo: mu1)
 }
 
-/// Shadows lambda parameter symbols [params] as `#unbounded` in [state.scope] with undo entries.
+/// Shadows lambda parameter symbols [params] as `#unbounded` in `state.scope` with undo entries.
 ///
 /// Mirrors `Frame::ShadowLambdaParams` in `crates/zed-check/src/cost_check/derive_finish.rs`.
 shadow_lambda_params(state: BlockUndoState, params: [SymId]) -> BlockUndoState = loop i {

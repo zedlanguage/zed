@@ -359,6 +359,56 @@ local pop_n_pols(vs: [MonPol], n: int) -> ([MonPol], [MonPol]) {
   (rev.s, fwd)
 }
 
+/// Applies a non-`#eval` reduction step (`#unary`, `#binary`, `#call`, `#method`) to the polarity stack.
+local step_mon_reduce(
+  it: StringInterner,
+  pmap: Map(int, bool),
+  verified: Map(int, bool),
+  step: MonStep,
+  vs: [MonPol],
+) -> ([MonPol], bool) = match step {
+  #unary(op) -> match vs.pop() {
+    #empty -> (vs, false),
+    (r0, p) -> (r0.push(match op { #neg -> mon_pol_flip(p), #not -> mon_pol_flip(p) }), true),
+  },
+  #binary(op) -> match vs.pop() {
+    #empty -> (vs, false),
+    (r1, rp) -> match r1.pop() {
+      #empty -> (r1, false),
+      (r0, lp) -> (r0.push(combine_mon_bin(op, lp, rp)), true),
+    },
+  },
+  #call(cs_opt, n) -> {
+    popped = pop_n_pols(vs, n);
+    out_p: MonPol = match cs_opt {
+      #none -> #unknown,
+      cs -> {
+        cn = match interner_resolve(it, cs) { #none -> "", s -> s };
+        eval_call_pol(
+          it,
+          cs,
+          popped[1],
+          verified.contains(cs.raw),
+          monotone_is_prelude_builtin(cn),
+          !pmap.contains(cs.raw),
+        )
+      },
+    };
+    (popped[0].push(out_p), true)
+  },
+  #method(ms, n) -> {
+    popped = pop_n_pols(vs, n);
+    match popped[0].pop() {
+      #empty -> (popped[0], false),
+      (r0, recv_p) -> {
+        out_p = eval_method_pol(it, ms, recv_p, popped[1], verified.contains(ms.raw), false, false);
+        (r0.push(out_p), true)
+      },
+    }
+  },
+  #eval(_) -> (vs, false),
+};
+
 /// Statically verifies that [body] is monotone in [params] (and `this` when [is_method]) given [verified].
 verify_monotone_body(
   ast: AstArena,
@@ -388,63 +438,12 @@ verify_monotone_body(
           stk' = r[0];
           vs' = r[1];
         },
-        #unary(op) -> {
+        other -> {
           stk' = rest;
-          match vs.pop() {
-            #empty -> {
-              break;
-            },
-            (r0, p) -> {
-              vs' = r0.push(match op { #neg -> mon_pol_flip(p), #not -> mon_pol_flip(p) });
-            },
-          };
-        },
-        #binary(op) -> {
-          stk' = rest;
-          match vs.pop() {
-            #empty -> {
-              break;
-            },
-            (r1, rp) -> match r1.pop() {
-              #empty -> {
-                break;
-              },
-              (r0, lp) -> {
-                vs' = r0.push(combine_mon_bin(op, lp, rp));
-              },
-            },
-          };
-        },
-        #call(cs_opt, n) -> {
-          stk' = rest;
-          popped = pop_n_pols(vs, n);
-          out_p: MonPol = match cs_opt {
-            #none -> #unknown,
-            cs -> {
-              cn = match interner_resolve(it, cs) { #none -> "", s -> s };
-              eval_call_pol(
-                it,
-                cs,
-                popped[1],
-                verified.contains(cs.raw),
-                monotone_is_prelude_builtin(cn),
-                !pmap.contains(cs.raw),
-              )
-            },
-          };
-          vs' = popped[0].push(out_p);
-        },
-        #method(ms, n) -> {
-          stk' = rest;
-          popped = pop_n_pols(vs, n);
-          match popped[0].pop() {
-            #empty -> {
-              break;
-            },
-            (r0, recv_p) -> {
-              out_p = eval_method_pol(it, ms, recv_p, popped[1], verified.contains(ms.raw), false, false);
-              vs' = r0.push(out_p);
-            },
+          (vs1, ok) = step_mon_reduce(it, pmap, verified, other, vs);
+          vs' = vs1;
+          if !ok {
+            break;
           };
         },
       },

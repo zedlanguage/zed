@@ -235,7 +235,7 @@ local emit_det_slice_by_key(
   (c1, vr, v)
 }
 
-/// Emits `#prefixScan` with optional unit step placeholder and explicit or synthesized identity element.
+/// Emits `#prefixScan` with optional unit step sentinel and explicit or synthesized identity element.
 local emit_det_prefix_scan(
   ctx: ZirLowerer,
   flags: int,
@@ -286,7 +286,7 @@ local emit_det_join3(
   (c1, vr, v)
 }
 
-/// Emits the ZIR primitive for an ordered sequence operation from [CheckedOrderPlan].
+/// Emits the ZIR primitive for an ordered sequence operation from `CheckedOrderPlan`.
 local emit_zir_order_op(
   ctx: ZirLowerer,
   call_id: ExprId,

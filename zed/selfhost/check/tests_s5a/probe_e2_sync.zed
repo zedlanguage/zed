@@ -1,0 +1,148 @@
+//! Pure-Zed regression tests for Slice E2 selfhost sync: `coll_search.methods` accumulator-return subtyping
+//! (`foldr`, 2-arg `reduce`, 1-arg `reduce`), `O(F)` wide named-field atom resolution, and `O(T + P + B)`
+//! multi-tag `else` bubbling.
+
+import check.atom_fields.{
+  atom_field_canonicalize_ctor_args,
+  atom_field_register_type_fields,
+  atom_field_resolve_pat_slot_plan,
+  atom_field_table_new,
+};
+
+import check.coll_search.methods.{check_foldr_method, check_reduce_method};
+
+import check.failure.{apply_else_arm_pat};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.env_ops.{type_env_new};
+
+import check.s5a_core.types.{ResolvedCallArg};
+
+import check.s5a_core.types_ops.{resolved_view_empty};
+
+import domains.product.{idom_singleton};
+
+import intern.interner.{SymId, interner_intern, interner_new};
+
+import span.types.{span_synthetic};
+
+import syntax.ast.{arena_alloc_pat, arena_new};
+
+import syntax.ast.ids.{PatId};
+
+import syntax.ast.ty_pat.{PatAtom, PatField};
+
+import types.arena_ctors.{arena_array, arena_array_len, arena_atom, arena_func, arena_tuple};
+
+import types.arena_node.{TypeId, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+/// Verifies `check_acc_ret_subtype` across `foldr`, 2-arg `reduce`, and 1-arg `reduce`.
+probe_foldr_reduce_subtyping() -> bool {
+  sp = span_synthetic();
+  (env0, it0) = type_env_new(resolved_view_empty(), interner_new());
+  r_arr = arena_array(env0.arena, env0.arena.int_ty);
+  r_nonempty = arena_array_len(r_arr.arena, r_arr.arena.int_ty, idom_singleton(3));
+  r_ok_fn = arena_func(
+    r_nonempty.arena,
+    [r_nonempty.arena.int_ty, r_nonempty.arena.int_ty],
+    r_nonempty.arena.int_ty,
+  );
+  r_bad_fn = arena_func(r_ok_fn.arena, [r_ok_fn.arena.int_ty, r_ok_fn.arena.int_ty], r_ok_fn.arena.str_ty);
+  env = env0 with { arena = r_bad_fn.arena };
+  arg_init = ResolvedCallArg(label: #none, ty: env.arena.int_ty, span: sp);
+  arg_ok = ResolvedCallArg(label: #none, ty: r_ok_fn.id, span: sp);
+  arg_bad = ResolvedCallArg(label: #none, ty: r_bad_fn.id, span: sp);
+
+  (e_f_ok, res_f_ok) = check_foldr_method(env, it0, r_arr.id, [arg_init, arg_ok], sp);
+  (e_f_bad, _r1) = check_foldr_method(env, it0, r_arr.id, [arg_init, arg_bad], sp);
+  (e_r2_ok, _r2) = check_reduce_method(env, it0, r_arr.id, [arg_ok, arg_init], sp);
+  (e_r2_bad, _r3) = check_reduce_method(env, it0, r_arr.id, [arg_bad, arg_init], sp);
+  (e_r1_ok, res_r1_ok) = check_reduce_method(env, it0, r_nonempty.id, [arg_ok], sp);
+  (e_r1_bad, _r4) = check_reduce_method(env, it0, r_arr.id, [arg_bad], sp);
+
+  f_ok_ty = match res_f_ok { #none -> false, pair -> type_id_eq(pair[1], e_f_ok.arena.int_ty) };
+  r1_ok_ty = match res_r1_ok { #none -> false, pair -> type_id_eq(pair[1], e_r1_ok.arena.int_ty) };
+  f_ok_ty
+    && r1_ok_ty
+    && e_f_ok.diags.len == 0
+    && e_f_bad.diags.len == 1
+    && e_r2_ok.diags.len == 0
+    && e_r2_bad.diags.len == 1
+    && e_r1_ok.diags.len == 0
+    && e_r1_bad.diags.len == 1
+}
+
+/// Exercises `O(F)` wide named-field atom schema registration, constructor canonicalization, and pattern
+/// slot-plan resolution for [n] fields.
+probe_wide_atom_fields(n: int) -> int {
+  sp = span_synthetic();
+  (it0, tbl0) = atom_field_table_new(interner_new());
+  (it1, tag) = interner_intern(it0, "wide");
+  built = loop i {
+    initial .it = it1;
+    initial .labels: [SymId | #none] = [];
+    initial .syms: [SymId] = [];
+    while i < n;
+    (it2, sym) = interner_intern(it, "f" ++ s5a_int_to_str(i));
+    it' = it2;
+    labels' = labels.push(sym);
+    syms' = syms.push(sym);
+  };
+  tbl1 = atom_field_register_type_fields(tbl0, tag, built.labels);
+  (env0, _) = type_env_new(resolved_view_empty(), built.it);
+  rev = loop i {
+    initial .cargs = [];
+    initial .pfields: [PatField] = [];
+    initial .elems: [TypeId] = [];
+    while i < n;
+    idx = n - 1 - i;
+    sym = built.syms[idx] else #outOfBounds -> SymId(raw: 0);
+    cargs' = cargs.push({ expr_id: i, label: sym, ty: env0.arena.int_ty, span: sp });
+    pfields' = pfields.push(PatField(name: sym, pat: #none, span: sp));
+    elems' = elems.push(env0.arena.int_ty);
+  };
+  tup = arena_tuple(env0.arena, rev.elems);
+  (tbl2, perm_opt) = atom_field_canonicalize_ctor_args(tbl1, 10, tag, rev.cargs);
+  (_, plan_opt) = atom_field_resolve_pat_slot_plan(tbl2, tup.arena, 20, tag, rev.pfields, tup.id);
+  perm_len = match perm_opt { #none -> -1, p -> p.len };
+  plan_len = match plan_opt { #none -> -1, pl -> pl.field_slots.len };
+  perm_len + plan_len
+}
+
+/// Exercises `O(T + P + B)` multi-tag `else` bubbling across [n] distinct failure atom tags.
+probe_multi_tag_else(n: int) -> int {
+  sp = span_synthetic();
+  (env0, it0) = type_env_new(resolved_view_empty(), interner_new());
+  built = loop i {
+    initial .it = it0;
+    initial .ar = env0.arena;
+    initial .ast = arena_new();
+    initial .atom_tys: [TypeId] = [];
+    initial .pats: [PatId] = [];
+    while i < n;
+    (it1, sym) = interner_intern(it, "err" ++ s5a_int_to_str(i));
+    at = arena_atom(ar, sym.raw);
+    (ast1, pid) = arena_alloc_pat(ast, #atom(PatAtom(name: sym, fields: [], ordered: [])), sp);
+    it' = it1;
+    ar' = at.arena;
+    ast' = ast1;
+    atom_tys' = atom_tys.push(at.id);
+    pats' = pats.push(pid);
+  };
+  u = ty_union(built.ar, built.atom_tys);
+  (ast2, or_pid) = arena_alloc_pat(built.ast, #or(built.pats), sp);
+  env1 = env0 with { arena = u.arena };
+  (env2, rem) = apply_else_arm_pat(env1, ast2, resolved_view_empty(), built.it, u.id, or_pid, sp);
+  if env2.diags.len == 0 && type_id_eq(rem, env2.arena.never) then n else -1
+}
+
+/// Entrypoint verifying all three pure-Zed Slice E2 parity & scaling regressions.
+main() -> int {
+  ok_sub = probe_foldr_reduce_subtyping();
+  wide_n = probe_wide_atom_fields(16);
+  else_n = probe_multi_tag_else(16);
+  if ok_sub && wide_n == 32 && else_n == 16 then 0 else 1
+}

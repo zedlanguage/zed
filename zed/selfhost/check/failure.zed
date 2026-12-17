@@ -30,7 +30,7 @@ import check.failure_else.{
   format_else_tag_pat,
 };
 
-import check.s5a_core.arr.{s5a_contains_int, s5a_join_strs};
+import check.s5a_core.arr.{s5a_join_strs};
 
 import check.s5a_core.failure_pat.{failure_bind_pat_type, failure_extract_payload_for_tag};
 
@@ -209,6 +209,18 @@ apply_else_arm_pat(
   ),
 };
 
+/// Groups `else`-arm payload binder patterns by tag `SymId.raw` in `O(B)`.
+local group_else_payload_binders(payload_binders: [(PatId, SymId)]) -> Map(int, [PatId]) {
+  empty_pats: [PatId] = [];
+  loop k {
+    initial .by_tag: Map(int, [PatId]) = Map();
+    while k < payload_binders.len;
+    (pid, t) = payload_binders[k] else #outOfBounds -> (-1, SymId(raw: -1));
+    prev = by_tag.get(t.raw) else #notFound -> empty_pats;
+    by_tag' = by_tag.set(t.raw, prev.push(pid));
+  }.by_tag
+}
+
 /// Checks a concrete tag-arm `#a | #b(...)` against [remaining_atoms].
 local apply_else_tag_arm(
   env0: TypeEnv,
@@ -221,6 +233,13 @@ local apply_else_tag_arm(
   arm_span: Span,
 ) -> (TypeEnv, TypeId) {
   present_tags = atom_tags(env0.arena, remaining_atoms);
+  present_set = loop p {
+    initial .s: Set(int) = Set();
+    while p < present_tags.len;
+    s' = match present_tags[p] { #outOfBounds -> s, t -> s.insert(t) };
+  }.s;
+  binders_by_tag = group_else_payload_binders(payload_binders);
+  empty_pats: [PatId] = [];
   st = loop i {
     initial .env = env0;
     initial .next_rem = remaining_atoms;
@@ -230,20 +249,13 @@ local apply_else_tag_arm(
     tag = tags[i] else #outOfBounds -> SymId(raw: -1);
     at = arena_atom(env.arena, tag.raw);
     env1 = env with { arena = at.arena };
-    tag_present = s5a_contains_int(present_tags, tag.raw)
+    tag_present = present_set.contains(tag.raw)
       || type_id_eq(remaining_atoms, env1.arena.any_atom)
       || arena_is_subtype(env1.arena, at.id.raw, remaining_atoms.raw);
     if tag_present {
       matched_any' = true;
     };
-    matched = loop k {
-      initial .ms: [PatId] = [];
-      while k < payload_binders.len;
-      (pid, t) = payload_binders[k] else #outOfBounds -> (-1, SymId(raw: -1));
-      if t.raw == tag.raw {
-        ms' = ms.push(pid);
-      };
-    }.ms;
+    matched = binders_by_tag.get(tag.raw) else #notFound -> empty_pats;
     (ar2, pay_ty) = extract_payload_for_tag(env1.arena, remaining_atoms, tag);
     (env2, irref) = check_else_payload_irrefutable(
       env1 with { arena = ar2 },

@@ -61,7 +61,7 @@ local MAX_RING2_COL_BOUNDARIES = 16;
 /// Bounded integer axis specification for dense flat-array or ring-buffer lowering.
 ///
 /// ## Fields
-/// - [lo]: Inclusive lower bound across main clause and all boundaries.
+/// - `lo`: Inclusive lower bound across main clause and all boundaries.
 /// - [main_lo]: Inclusive lower bound of the main recurrence clause.
 /// - [hi_spec]: Loop-invariant upper bound specification.
 /// - [hi_expr]: Upper bound AST expression.
@@ -169,7 +169,7 @@ extract_axis_plan(ctx: ZirLowerer, main_key: IndexKey, boundaries: [BoundaryItem
   ),
 };
 
-/// Parses a closed or half-open integer range `lo..=end` / `lo..<end` with constant [lo].
+/// Parses a closed or half-open integer range `lo..=end` / `lo..<end` with constant `lo`.
 parse_closed_range(ast: AstArena, interner: StringInterner, iter: ExprId) -> (int, ExprId, bool)
   | #none = parse_closed_range_impl(ast, interner, iter);
 
@@ -186,7 +186,7 @@ extract_hi_spec(
 /// Returns `true` when upper bound [a] is statically guaranteed `<= [b]`.
 hi_le_spec(a: HiSpec, b: HiSpec) -> bool = hi_le_spec_impl(a, b);
 
-/// Returns `true` when [spec] is statically proven `>= [lo]` using [typed]'s integer bounds.
+/// Returns `true` when [spec] is statically proven `>= `lo`` using [typed]'s integer bounds.
 hi_proven_ge(typed: TypedUnit, spec: HiSpec, lo: int) -> bool = hi_proven_ge_impl(typed, spec, lo);
 
 /// Selects between `#ring2` and `#flat2D` storage for a bounded 2D family given [outer_max_lag] and

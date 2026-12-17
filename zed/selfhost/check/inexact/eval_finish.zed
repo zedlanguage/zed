@@ -293,7 +293,8 @@ finish_display_keys(
       k = items[i] else #outOfBounds -> val_info_exact(false);
       t' = check_map_key_warning(ctx, t, k, sp);
     }.t;
-    { t: t_out, acc: val_info_exact(false) }
+    .t = t_out;
+    .acc = val_info_exact(false);
   };
   record_expr_val(res.t, st0 with { vals = rest }, expr_id, res.acc)
 }

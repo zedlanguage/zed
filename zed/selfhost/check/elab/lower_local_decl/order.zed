@@ -53,7 +53,7 @@ import check.s4_core.util.{set_bool_at, sym_span_key};
 /// Sentinel invalid index/handle used for out-of-bounds guards.
 local INVALID_ID = -1;
 
-/// Placeholder `ValueId` temporarily inserted for pending sibling bindings during capture analysis.
+/// Temporary `ValueId` inserted for pending sibling bindings during capture analysis.
 local PENDING_SENTINEL_VAL: ValueId = 2147483647;
 
 /// Descriptor of a nested local function discovered during block pre-registration.

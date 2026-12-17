@@ -1,5 +1,7 @@
 //! Pure-Zed behavioral parity tests for Wave STUB-1 `check/elab` selfhost mirrors
 //! (`lower_as_into_fold_custom` and `lower_local_decl/local_method`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_as_into_fold_custom.rs
 
 import check.elab.kernel_bridge_step.{KernelLowerer, kernel_lowerer_new};
 
@@ -41,7 +43,7 @@ import syntax.ast.ids.{DeclId, ExprId};
 
 import types.arena.{ty_arena_new};
 
-/// Builds a minimal [ResolvedUnit] with [defs] and [decl_defs].
+/// Builds a minimal `ResolvedUnit` with [defs] and [decl_defs].
 local mk_resolved(defs: [DefInfo], decl_defs: Map(int, DefId)) -> ResolvedUnit {
   tables = ResolutionTables(
     expr_res: Map(),

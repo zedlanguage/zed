@@ -1,4 +1,4 @@
-//! Nominal struct-origin seeding helpers for [MemberResTable].
+//! Nominal struct-origin seeding helpers for `MemberResTable`.
 //!
 //! Mirrors: crates/zed-check/src/member_res.rs (origin seeding helpers)
 

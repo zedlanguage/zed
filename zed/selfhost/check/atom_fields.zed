@@ -148,21 +148,23 @@ atom_field_register_type_fields(
 /// Returns a full permutation `perm[slot] = call_idx` mapping [call_labels] onto [schema], or `#none`.
 local match_full_permutation(schema: [SymId], call_labels: [SymId]) -> [int] | #none = if schema.len
   != call_labels.len { #none } else {
+  call_pos = loop j {
+    initial .m: Map(int, int) = Map();
+    while j < call_labels.len;
+    m' = match call_labels[j] { #outOfBounds -> m, c -> m.set(c.raw, j) };
+  }.m;
   st = loop i {
     initial .perm: [int] = [];
     initial .ok = true;
     while i < schema.len && ok;
     exp = schema[i] else #outOfBounds -> SymId(raw: -1);
-    pos = loop j {
-      initial .hit = -1;
-      while j < call_labels.len && hit < 0;
-      c = call_labels[j] else #outOfBounds -> SymId(raw: -2);
-      hit' = if c.raw == exp.raw then j else -1;
-    }.hit;
-    if pos < 0 {
-      ok' = false;
-    } else {
-      perm' = perm.push(pos);
+    match call_pos.get(exp.raw) {
+      #notFound -> {
+        ok' = false;
+      },
+      pos -> {
+        perm' = perm.push(pos);
+      },
     };
   };
   if st.ok then st.perm else #none
@@ -283,16 +285,17 @@ inspect_payload_shape(arena: TypeArena, root: TypeId, fields: [PatField]) -> Pay
         (rest, is_any, ar1, has_non_tuple, has_record)
       },
       #record(rec) -> {
+        rec_names = loop k {
+          initial .s: Set(int) = Set();
+          while k < rec.fields.len;
+          s' = match rec.fields[k] { #outOfBounds -> s, rf -> s.insert(rf.name) };
+        }.s;
         has_all = fields.len > 0
           && loop j {
             initial .ok = true;
             while j < fields.len && ok;
             fname = match fields[j] { #outOfBounds -> -1, pf -> pf.name.raw };
-            ok' = loop k {
-              initial .found = false;
-              while k < rec.fields.len && !found;
-              found' = match rec.fields[k] { #outOfBounds -> false, rf -> rf.name == fname };
-            }.found;
+            ok' = rec_names.contains(fname);
           }.ok;
         if has_all { (rest, is_any, arities, has_non_tuple, true) } else {
           (rest, is_any, arities, true, has_record)
@@ -327,20 +330,27 @@ compatibility_rank(arity: int, pat_len: int, shape: PayloadShape) -> int | #none
 
 /// Maps named pattern fields [fields] to distinct slot indices inside [schema].
 local map_fields_to_layout(schema: [SymId], fields: [PatField]) -> [int] | #none {
+  schema_pos = loop j {
+    initial .m: Map(int, int) = Map();
+    while j < schema.len;
+    m' = match schema[j] { #outOfBounds -> m, sym -> m.set(sym.raw, j) };
+  }.m;
   st = loop i {
     initial .slots: [int] = [];
+    initial .used: Set(int) = Set();
     initial .ok = true;
     while i < fields.len && ok;
     fname = match fields[i] { #outOfBounds -> -1, pf -> pf.name.raw };
-    pos = loop j {
-      initial .hit = -1;
-      while j < schema.len && hit < 0;
-      hit' = if (schema[j] else #outOfBounds -> SymId(raw: -2)).raw == fname then j else -1;
-    }.hit;
-    if pos < 0 || ints_contains(slots, pos) {
-      ok' = false;
-    } else {
-      slots' = slots.push(pos);
+    match schema_pos.get(fname) {
+      #notFound -> {
+        ok' = false;
+      },
+      pos -> if used.contains(pos) {
+        ok' = false;
+      } else {
+        used' = used.insert(pos);
+        slots' = slots.push(pos);
+      },
     };
   };
   if st.ok then st.slots else #none

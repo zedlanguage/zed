@@ -352,7 +352,7 @@ check_schema_migration(
   it: StringInterner,
 ) -> CheckMigrationRes = check_store_migration(from_raw, to_raw, plan, arena, it);
 
-/// Validates every schema in [schemas] and checks each adjacent step in [plans].
+/// Validates every schema in `schemas` and checks each adjacent step in [plans].
 local run_validated_chain(
   validated: [ValidatedStoreSchema],
   plans: [MigrationPlan],

@@ -271,7 +271,10 @@ local check_single_intrinsic_decl(
   annot -> {
     decl_sp = match arena_decl_span(ast, raw_decl) { #none -> annot.span, s -> s };
     trusted = cfg.allow_stdlib_intrinsics
-      || match trusted_prelude_start { #none -> false, off -> decl_sp.start.raw >= off };
+      || match trusted_prelude_start {
+        #none -> false,
+        off -> annot.span.start.raw >= off && decl_sp.start.raw >= off,
+      };
     if !trusted {
       diags.push(
         diag_error(
@@ -346,7 +349,7 @@ check_unit_intrinsics_into_env(
 }
 
 /// Standalone validator returning intrinsic diagnostics for an already-checked `TypedUnit` with an optional
-/// [trusted_prelude_start] byte offset (`span.start >= off` is trusted).
+/// [trusted_prelude_start] byte offset (`annot.span.start >= off && decl_span.start >= off` is trusted).
 check_unit_intrinsics_with_prelude_start(
   typed: TypedUnit,
   ast: AstArena,

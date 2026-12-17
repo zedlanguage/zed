@@ -34,12 +34,12 @@ local type FloatIdentityVal = #negZero | #one | #posInf | #negInf;
 /// Worklist frame for iterative `ScanIdentity` constant synthesis.
 local type ScanIdFrame = #enter(ScanIdentity, ZirType | #none) | #packTuple(int) | #packRecord([SymId]);
 
-/// Maps a scalar [ScanIdentity] to its `(ConstVal, ZirType)` pair (defaulting float identities to `f64`).
+/// Maps a scalar `ScanIdentity` to its `(ConstVal, ZirType)` pair (defaulting float identities to `f64`).
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::scan_identity_const`.
 scan_identity_const(id: ScanIdentity) -> (ConstVal, ZirType) = scan_identity_const_typed(id, false);
 
-/// Maps a scalar [ScanIdentity] to its `(ConstVal, ZirType)` pair, selecting `f32` when [is_f32] is `true`.
+/// Maps a scalar `ScanIdentity` to its `(ConstVal, ZirType)` pair, selecting `f32` when [is_f32] is `true`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_r3_finish.rs::scan_identity_const_typed`.
 scan_identity_const_typed(id: ScanIdentity, is_f32: bool) -> (ConstVal, ZirType) = match id {

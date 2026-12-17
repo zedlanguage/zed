@@ -222,7 +222,13 @@ compute_node_summary(
           ev' = rx.expr_vals;
           ek' = rx.expr_keys;
         }
-      } else { { cur: r0.b, bv: r0.val, locs: r0.locals, ev: r0.expr_vals, ek: r0.expr_keys } };
+      } else {
+        .cur = r0.b;
+        .bv = r0.val;
+        .locs = r0.locals;
+        .ev = r0.expr_vals;
+        .ek = r0.expr_keys;
+      };
       sink_mask = param_mask_union(
         r1.cur.cur_sink_pmask,
         r1.cur.node_sink_pmask[nid] else #outOfBounds -> param_mask_empty(),

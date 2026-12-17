@@ -200,7 +200,10 @@ local resolve_arg_param_accesses(
       empty_out: [(int, int, [SymId])] = [];
       def_pfr: ParamFlowRef = ParamFlowRef(owner_nid: -1, param_idx: 0, src_path: [], excluded_paths: []);
       step = match b.cur_eval_nid {
-        #none -> ({ loc: empty_loc, out: empty_out }),
+        #none -> {
+          .loc = empty_loc;
+          .out = empty_out;
+        },
         cur_nid -> {
           eff = taint_builder_param_owner(b, cur_nid);
           flow = eval_expr_flow_in(b, e, eff);

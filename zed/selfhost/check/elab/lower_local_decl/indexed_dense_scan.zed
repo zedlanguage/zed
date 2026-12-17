@@ -189,7 +189,7 @@ attach_wavefront_to_plan(plan: ThetaLoopPlan, wf: ThetaWavefrontSpec) -> ThetaLo
   wavefront = #some(wf),
 };
 
-/// Attaches a validated [ThetaLoopPlan] (carrying optional certified [wavefront] and [retention]) to
+/// Attaches a validated `ThetaLoopPlan` (carrying optional certified [wavefront] and [retention]) to
 /// `ctx.builder`.
 attach_family_theta_plan(
   ctx: ZirLowerer,
@@ -241,7 +241,7 @@ attach_family_theta_plan(
   }
 }
 
-/// Attaches the certified wavefront [ThetaLoopPlan] on the fallback `Map` path when a 2D+ family carries a
+/// Attaches the certified wavefront `ThetaLoopPlan` on the fallback `Map` path when a 2D+ family carries a
 /// certified hyperplane schedule (`W5`).
 attach_fallback_wavefront_plan(
   ctx: ZirLowerer,

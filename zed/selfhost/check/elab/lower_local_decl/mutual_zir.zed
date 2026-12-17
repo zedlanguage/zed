@@ -295,7 +295,7 @@ local lower_all_rec_helper_bodies(
 }
 
 /// Lowers one private helper body [m] with formal params, inner captures, and recursive peer wrappers in
-/// scope, restoring the enclosing [SavedLambdaEnv] afterward.
+/// scope, restoring the enclosing `SavedLambdaEnv` afterward.
 local lower_rec_helper_body(
   ctx: ZirLowerer,
   allocs: [AllocatedRecMember],
@@ -420,7 +420,7 @@ local bind_rec_helper_peers(
   };
 }.c;
 
-/// Restores a previously saved [SavedLambdaEnv] onto [ctx].
+/// Restores a previously saved `SavedLambdaEnv` onto [ctx].
 local restore_saved_lambda_env(ctx: ZirLowerer, saved: SavedLambdaEnv) -> ZirLowerer = ctx with {
   cur_region = saved.region,
   def_values = saved.def_values,

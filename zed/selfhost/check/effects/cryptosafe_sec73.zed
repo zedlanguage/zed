@@ -71,7 +71,7 @@ local struct Sec73Violation { code: Utf8String, span: Span, msg: Utf8String }
 /// Rolling memoization and violation accumulator threaded through §7.3 checks.
 local struct Sec73Acc { memo: Map(int, int), out: [Sec73Violation] }
 
-/// Appends one [Sec73Violation] onto [acc.out].
+/// Appends one [Sec73Violation] onto `acc.out`.
 local acc_push(acc: Sec73Acc, code: Utf8String, span: Span, msg: Utf8String) -> Sec73Acc = acc with {
   out = acc.out.push(Sec73Violation(code:, span:, msg:)),
 };
@@ -233,7 +233,7 @@ local any_arg_secret(
   (res.mm, res.hit)
 }
 
-/// Scans all live `@cryptosafe` expressions in [ctx.ast] for §7.3 violations.
+/// Scans all live `@cryptosafe` expressions in `ctx.ast` for §7.3 violations.
 local scan_sec73_violations(
   ctx: CryptoCtx,
   dead: DeadBranchTable,

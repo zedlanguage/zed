@@ -104,29 +104,27 @@ local run_one_facet_flow(
   coll = collect_flow_tables(ast, resolved, binders, sym, f);
   check_obligs = f.kind != #hint;
   scan = scan_facet_expr_sites(ast, resolved, sym, f, coll.sigs, coll.sites, check_obligs);
-  ob_res = if check_obligs {
-    loop i {
-      initial .memo: Map(ExprId, int) = Map();
-      initial .diags: [DiagDoc] = [];
-      while i < scan.sites.len;
-      def_s = ObligSite(val: -1, req: 0, span: span_synthetic(), may_attach: false);
-      s = scan.sites[i] else #outOfBounds -> def_s;
-      (m1, d_opt) = check_one_obligation(
-        ast,
-        resolved,
-        interner,
-        sym,
-        f,
-        coll.declared,
-        coll.values,
-        coll.sigs,
-        memo,
-        s,
-      );
-      memo' = m1;
-      diags' = match d_opt { #none -> diags, d -> diags.push(d) };
-    }
-  } else { { memo: Map(), diags: [] } };
+  ob_res = loop i {
+    initial .memo: Map(ExprId, int) = Map();
+    initial .diags: [DiagDoc] = [];
+    while check_obligs && i < scan.sites.len;
+    def_s = ObligSite(val: -1, req: 0, span: span_synthetic(), may_attach: false);
+    s = scan.sites[i] else #outOfBounds -> def_s;
+    (m1, d_opt) = check_one_obligation(
+      ast,
+      resolved,
+      interner,
+      sym,
+      f,
+      coll.declared,
+      coll.values,
+      coll.sigs,
+      memo,
+      s,
+    );
+    memo' = m1;
+    diags' = match d_opt { #none -> diags, d -> diags.push(d) };
+  };
   rw_res = loop i {
     initial .memo = ob_res.memo;
     initial .rws: [(ExprId, UnitRewrite)] = [];

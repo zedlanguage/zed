@@ -343,12 +343,12 @@ eval_struct_default_scalar_val(
   ret_mask = b.node_ret_pmask[dnid] else #outOfBounds -> param_mask_empty();
   acc = if !param_mask_is_empty(ret_mask) {
     match b.struct_default_owner.get(dnid) {
-      #notFound -> ({
-        val: taint_summary_effective(sum),
-        pmask: param_mask_empty(),
-        outer: outer_captures_empty(),
-        in_sec: taint_set_clean(),
-      }),
+      #notFound -> {
+        .val = taint_summary_effective(sum);
+        .pmask = param_mask_empty();
+        .outer = outer_captures_empty();
+        .in_sec = taint_set_clean();
+      },
       sp -> {
         metas: [ParamTaintInfo] = b.struct_fields_meta.get(sp[0]) else #notFound -> [];
         bits = param_mask_bits(ret_mask);
@@ -379,12 +379,10 @@ eval_struct_default_scalar_val(
       },
     }
   } else {
-    {
-      val: taint_summary_effective(sum),
-      pmask: param_mask_empty(),
-      outer: outer_captures_empty(),
-      in_sec: taint_set_clean(),
-    }
+    .val = taint_summary_effective(sum);
+    .pmask = param_mask_empty();
+    .outer = outer_captures_empty();
+    .in_sec = taint_set_clean();
   };
   tv = TaintVal(
     val: acc.val,

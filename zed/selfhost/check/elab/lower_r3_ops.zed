@@ -121,7 +121,7 @@ is_pure_fn_expr(typed: TypedUnit, eid: ExprId) -> bool = match typed_expr_type(t
   ty -> match arena_get(typed.arena, ty) { #fnTy(_, _) -> true, _ -> false },
 };
 
-/// Converts one AST [CallArg] into an [ArgSource], returning `#err(ElabError)` for an empty argument.
+/// Converts one AST `CallArg` into an [ArgSource], returning `#err(ElabError)` for an empty argument.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_r3_ops.rs::call_arg_source`.
 call_arg_source(arg: CallArg, span: Span) -> ArgSource | #err(ElabError) = match arg.value {
@@ -274,7 +274,7 @@ local enter_r3_slice_by_key_call(
   },
 };
 
-/// Schedules an order call validating every [CallArg] via [call_arg_source].
+/// Schedules an order call validating every `CallArg` via [call_arg_source].
 local enter_r3_order_checked_args(
   ctx: ZirLowerer,
   call_id: ExprId,

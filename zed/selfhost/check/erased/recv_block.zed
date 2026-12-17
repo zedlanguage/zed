@@ -40,7 +40,7 @@ local lookup_block_type_target(
   _ -> idx.top_type_targets.get(sym.raw) else #notFound -> #none,
 };
 
-/// Resolves AST type [ty_id] to a [RecvKind] honoring block-local `struct` and `type` declarations.
+/// Resolves AST type `ty_id` to a [RecvKind] honoring block-local `struct` and `type` declarations.
 local resolve_block_ty(
   ast: AstArena,
   idx: ErasedIndex,
@@ -58,7 +58,7 @@ local type_path_tail(ast: AstArena, tid: TypeId) -> SymId | #none = match arena_
   _ -> #none,
 };
 
-/// Depth-bounded helper resolving [ty_id] (including `[Elem]` arrays and alias chains) in [b_types].
+/// Depth-bounded helper resolving `ty_id` (including `[Elem]` arrays and alias chains) in [b_types].
 local resolve_block_ty_in(
   ast: AstArena,
   idx: ErasedIndex,

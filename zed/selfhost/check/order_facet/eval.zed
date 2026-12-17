@@ -171,7 +171,12 @@ evaluate_all_orders_and_main(
       eo' = eo2;
       es' = es2;
     }
-  } else { { cur: b, sums: summaries, eo: empty_eo, es: empty_es } };
+  } else {
+    .cur = b;
+    .sums = summaries;
+    .eo = empty_eo;
+    .es = empty_es;
+  };
   p1 = loop ci {
     initial .cur = p0.cur;
     initial .sums = p0.sums;

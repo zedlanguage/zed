@@ -1,4 +1,4 @@
-//! Expression nominal struct-origin resolution and member projection recording for [MemberResTable].
+//! Expression nominal struct-origin resolution and member projection recording for `MemberResTable`.
 //!
 //! Mirrors: crates/zed-check/src/member_res.rs (origin resolution and recording helpers)
 

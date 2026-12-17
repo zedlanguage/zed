@@ -77,10 +77,10 @@ E_APPROX_BUDGET_EXCEEDED = "E_APPROX_BUDGET_EXCEEDED";
 /// (`§5`).
 E_FIXED_OVERFLOW = "E_FIXED_OVERFLOW";
 
-/// Extended numeric carrier supporting all core carriers plus 15-format CPU/GPU [FloatFormat]s.
+/// Extended numeric carrier supporting all core carriers plus 15-format CPU/GPU `FloatFormat`s.
 type ExtNumericCarrier = #core(NumericCarrier) | #extFloat(FloatFormat);
 
-/// Returns the canonical human-readable label for an extended [FloatFormat].
+/// Returns the canonical human-readable label for an extended `FloatFormat`.
 ext_float_label(fmt: FloatFormat) -> Utf8String = match fmt {
   #f128 -> "f128",
   #f64 -> "f64",
@@ -150,7 +150,7 @@ ext_carrier_label(carrier: ExtNumericCarrier) -> Utf8String = match carrier {
   #extFloat(fmt) -> ext_float_label(fmt),
 };
 
-/// Validates `relErr:` against positivity and unit roundoff for an extended [FloatFormat].
+/// Validates `relErr:` against positivity and unit roundoff for an extended `FloatFormat`.
 local validate_ext_rel_err(fmt: FloatFormat, spec: ApproxSpec) -> #ok
   | #err(ErrorBoundRefusal) = match spec.rel_err {
   #none -> #ok,
