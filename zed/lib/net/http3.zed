@@ -26,14 +26,8 @@ import net.quic_frame.{
   quic_encode_short_packet,
 };
 
-/// RFC 9114 HTTP/3 frame type constants (`DATA`, `HEADERS`, `SETTINGS`, `GOAWAY`).
-H3_DATA = 0x00;
-
-H3_HEADERS = 0x01;
-
-H3_SETTINGS = 0x04;
-
-H3_GOAWAY = 0x07;
+/// RFC 9114 HTTP/3 frame type identifiers.
+H3_FRAME = { #data -> 0, #headers -> 1, #settings -> 4, #goaway -> 7 };
 
 /// Decoded or outbound RFC 9114 HTTP/3 frame.
 struct H3Frame { frame_type: int = 0, payload: [int] = [] }
@@ -160,7 +154,7 @@ h3_decode_settings(payload: [int]) -> H3Settings | #h3SettingsError {
 h3_encode_goaway(stream_id: int) -> [int] | #h3FrameError {
   match quic_append_varint([], stream_id) {
     #quicVarintOverflow -> #h3FrameError,
-    pl -> h3_encode_frame(H3_GOAWAY, pl),
+    pl -> h3_encode_frame(H3_FRAME[#goaway], pl),
   }
 }
 
@@ -409,11 +403,11 @@ h3_encode_message_quic(
   use_huffman: bool,
 ) -> [int] | #quicProtocolError | #h3FrameError {
   qenc = qpack_encode_headers(tbl, headers, use_huffman);
-  match h3_encode_frame(H3_HEADERS, qenc.wire) {
+  match h3_encode_frame(H3_FRAME[#headers], qenc.wire) {
     #h3FrameError -> #h3FrameError,
     hf -> {
       h3_wire = if body.len == 0 { hf } else {
-        match h3_encode_frame(H3_DATA, body) { #h3FrameError -> [], df -> http_append_bytes(hf, df) }
+        match h3_encode_frame(H3_FRAME[#data], body) { #h3FrameError -> [], df -> http_append_bytes(hf, df) }
       };
       if h3_wire.len == 0 { #h3FrameError } else {
         match quic_encode_frame(
@@ -446,7 +440,7 @@ local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3Quic
         err' = 2;
       },
       fo -> {
-        if fo.frame.frame_type == H3_HEADERS {
+        if fo.frame.frame_type == H3_FRAME[#headers] {
           match qpack_decode_headers(tbl, fo.frame.payload, 128) {
             #qpackError -> {
               err' = 3;
@@ -455,7 +449,7 @@ local h3_decode_stream_frames(tbl: QpackTable, sid: int, sdata: [int]) -> H3Quic
               hdrs' = hs;
             },
           };
-        } else if fo.frame.frame_type == H3_DATA {
+        } else if fo.frame.frame_type == H3_FRAME[#data] {
           body' = http_append_bytes(body, fo.frame.payload);
         };
         pos' = fo.next_off;

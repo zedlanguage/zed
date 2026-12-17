@@ -16,17 +16,43 @@ import net.http_types.{
 };
 
 /// RFC 6455 WebSocket frame opcodes.
-WS_CONT = 0;
+WS_OP = { #cont -> 0, #text -> 1, #binary -> 2, #close -> 8, #ping -> 9, #pong -> 10 };
 
-WS_TEXT = 1;
+/// Compatibility exports backed by `WS_OP`.
+WS_CONT = WS_OP[#cont];
 
-WS_BINARY = 2;
+WS_TEXT = WS_OP[#text];
 
-WS_CLOSE = 8;
+WS_BINARY = WS_OP[#binary];
 
-WS_PING = 9;
+WS_CLOSE = WS_OP[#close];
 
-WS_PONG = 10;
+WS_PING = WS_OP[#ping];
+
+WS_PONG = WS_OP[#pong];
+
+/// SHA-1, Base64, and header-parsing wire constants.
+local WS_K = {
+  #u32_mask -> 4294967295,
+  #byte_mask -> 255,
+  #sha1_block -> 64,
+  #sha1_pad_lim -> 56,
+  #sha1_pad_wrap -> 120,
+  #sha1_w16 -> 16,
+  #sha1_rounds -> 80,
+  #sha1_r1 -> 20,
+  #sha1_r2 -> 40,
+  #sha1_r3 -> 60,
+  #sha1_k0 -> 0x5A827999,
+  #sha1_k1 -> 0x6ED9EBA1,
+  #sha1_k2 -> 0x8F1BBCDC,
+  #sha1_k3 -> 0xCA62C1D6,
+  #sha1_rot_a -> 5,
+  #sha1_rot_b -> 30,
+  #sha1_digest_len -> 20,
+  #b64_pad -> 61,
+  #comma -> 44,
+};
 
 /// Parsed or outbound RFC 6455 WebSocket frame.
 struct WsFrame {
@@ -49,103 +75,47 @@ struct WsDelivery { client_id: int = 0, frame: [int] = [] }
 /// Result of broadcasting to a [WsRoom]: incremented [room] and ordered [deliveries].
 struct WsBroadcastOut { room: WsRoom, deliveries: [WsDelivery] = [] }
 
-/// Unsigned 32-bit word mask (`0xFFFF_FFFF`).
-local WS_U32_MASK = 4294967295;
-
-/// Unsigned 8-bit byte mask (`0xFF`).
-local WS_BYTE_MASK = 255;
-
-/// SHA-1 message block size in bytes.
-local WS_SHA1_BLOCK = 64;
-
-/// SHA-1 padding length threshold before appending the 8-byte bit length.
-local WS_SHA1_PAD_LIM = 56;
-
-/// SHA-1 wrap-around padding modulus (`56 + 64`).
-local WS_SHA1_PAD_WRAP = 120;
-
-/// Number of initial 32-bit message schedule words per SHA-1 block.
-local WS_SHA1_W16 = 16;
-
-/// Total SHA-1 compression rounds per block.
-local WS_SHA1_ROUNDS = 80;
-
-/// SHA-1 round boundary 1 (`0..20`).
-local WS_SHA1_R1 = 20;
-
-/// SHA-1 round boundary 2 (`20..40`).
-local WS_SHA1_R2 = 40;
-
-/// SHA-1 round boundary 3 (`40..60`).
-local WS_SHA1_R3 = 60;
-
-/// SHA-1 round constant K0 (`0..20`).
-local WS_SHA1_K0 = 0x5A827999;
-
-/// SHA-1 round constant K1 (`20..40`).
-local WS_SHA1_K1 = 0x6ED9EBA1;
-
-/// SHA-1 round constant K2 (`40..60`).
-local WS_SHA1_K2 = 0x8F1BBCDC;
-
-/// SHA-1 round constant K3 (`60..80`).
-local WS_SHA1_K3 = 0xCA62C1D6;
-
-/// SHA-1 left rotation for working variable `a`.
-local WS_SHA1_ROT_A = 5;
-
-/// SHA-1 left rotation for working variable `b`.
-local WS_SHA1_ROT_B = 30;
-
-/// SHA-1 digest length in bytes.
-local WS_SHA1_DIGEST_LEN = 20;
-
-/// RFC 4648 Base64 padding byte (`'='`).
-local WS_B64_PAD = 61;
-
-/// ASCII comma delimiter (`','`) for comma-separated HTTP header tokens.
-local WS_COMMA = 44;
-
 /// Adds two 32-bit unsigned words modulo 2^32.
-local ws_u32_add(a: int, b: int) -> int = bitAnd(a + b, WS_U32_MASK);
+local ws_u32_add(a: int, b: int) -> int = bitAnd(a + b, WS_K[#u32_mask]);
 
 /// Rotates 32-bit unsigned word [x] left by [r] (`1..=31`) bits.
 local ws_u32_rotl(x: int, r: int[1..=31]) -> int {
-  v = bitAnd(x, WS_U32_MASK);
+  v = bitAnd(x, WS_K[#u32_mask]);
   sr: int[1..=31] = 32 - r;
-  bitAnd(bitOr(shl(v, r), shr(v, sr)), WS_U32_MASK)
+  bitAnd(bitOr(shl(v, r), shr(v, sr)), WS_K[#u32_mask])
 }
 
 /// Pads [msg] to a multiple of 64 bytes per FIPS 180-4 SHA-1.
 local ws_sha1_pad(msg: [int]) -> [int] {
   mlen = msg.len;
   bit_len = mlen * 8;
-  rem = (mlen + 1) mod WS_SHA1_BLOCK;
-  zpad = if rem <= WS_SHA1_PAD_LIM then WS_SHA1_PAD_LIM - rem else WS_SHA1_PAD_WRAP - rem;
+  rem = (mlen + 1) mod WS_K[#sha1_block];
+  zpad = if rem <= WS_K[#sha1_pad_lim] then WS_K[#sha1_pad_lim] - rem else WS_K[#sha1_pad_wrap] - rem;
   total = mlen + 1 + zpad + 8;
   for i in 0..<total {
-    if i < mlen { bitAnd(msg[i] else #outOfBounds -> 0, WS_BYTE_MASK) } else if i == mlen { 0x80 } else if i
-      < mlen + 1 + zpad { 0 } else {
+    if i < mlen { bitAnd(msg[i] else #outOfBounds -> 0, WS_K[#byte_mask]) } else if i == mlen {
+      0x80
+    } else if i < mlen + 1 + zpad { 0 } else {
       sh_raw = (7 - (i - (mlen + 1 + zpad))) * 8;
       sh: int[0..=56] = if sh_raw is int[0..=56] then sh_raw else 0;
-      bitAnd(shr(bit_len, sh), WS_BYTE_MASK)
+      bitAnd(shr(bit_len, sh), WS_K[#byte_mask])
     }
   }
 }
 
 /// Compresses one 64-byte SHA-1 block at [base] in [padded] into 5-word state [st].
 local ws_sha1_compress(st: [int], padded: [int], base: int) -> [int] {
-  w16 = for i in 0..<WS_SHA1_W16 {
+  w16 = for i in 0..<WS_K[#sha1_w16] {
     p = base + i * 4;
-    shl(bitAnd(padded[p] else #outOfBounds -> 0, WS_BYTE_MASK), 24)
-      + shl(bitAnd(padded[p + 1] else #outOfBounds -> 0, WS_BYTE_MASK), 16)
-      + shl(bitAnd(padded[p + 2] else #outOfBounds -> 0, WS_BYTE_MASK), 8)
-      + bitAnd(padded[p + 3] else #outOfBounds -> 0, WS_BYTE_MASK)
+    shl(bitAnd(padded[p] else #outOfBounds -> 0, WS_K[#byte_mask]), 24)
+      + shl(bitAnd(padded[p + 1] else #outOfBounds -> 0, WS_K[#byte_mask]), 16)
+      + shl(bitAnd(padded[p + 2] else #outOfBounds -> 0, WS_K[#byte_mask]), 8)
+      + bitAnd(padded[p + 3] else #outOfBounds -> 0, WS_K[#byte_mask])
   };
   w = loop t {
     initial .acc = w16;
-    while t < WS_SHA1_BLOCK;
-    i = t + WS_SHA1_W16;
+    while t < WS_K[#sha1_block];
+    i = t + WS_K[#sha1_w16];
     x = bitXor(
       bitXor(acc[i - 3] else #outOfBounds -> 0, acc[i - 8] else #outOfBounds -> 0),
       bitXor(acc[i - 14] else #outOfBounds -> 0, acc[i - 16] else #outOfBounds -> 0),
@@ -163,17 +133,17 @@ local ws_sha1_compress(st: [int], padded: [int], base: int) -> [int] {
     initial .c = h2;
     initial .d = h3;
     initial .e = h4;
-    while t < WS_SHA1_ROUNDS;
-    (f, k) = if t < WS_SHA1_R1 {
-      (bitOr(bitAnd(b, c), bitAnd(bitXor(b, WS_U32_MASK), d)), WS_SHA1_K0)
-    } else if t < WS_SHA1_R2 { (bitXor(bitXor(b, c), d), WS_SHA1_K1) } else if t < WS_SHA1_R3 {
-      (bitOr(bitOr(bitAnd(b, c), bitAnd(b, d)), bitAnd(c, d)), WS_SHA1_K2)
-    } else { (bitXor(bitXor(b, c), d), WS_SHA1_K3) };
+    while t < WS_K[#sha1_rounds];
+    (f, k) = if t < WS_K[#sha1_r1] {
+      (bitOr(bitAnd(b, c), bitAnd(bitXor(b, WS_K[#u32_mask]), d)), WS_K[#sha1_k0])
+    } else if t < WS_K[#sha1_r2] { (bitXor(bitXor(b, c), d), WS_K[#sha1_k1]) } else if t < WS_K[#sha1_r3] {
+      (bitOr(bitOr(bitAnd(b, c), bitAnd(b, d)), bitAnd(c, d)), WS_K[#sha1_k2])
+    } else { (bitXor(bitXor(b, c), d), WS_K[#sha1_k3]) };
     wt = w[t] else #outOfBounds -> 0;
-    tmp = ws_u32_add(ws_u32_add(ws_u32_rotl(a, WS_SHA1_ROT_A), f), ws_u32_add(ws_u32_add(e, k), wt));
+    tmp = ws_u32_add(ws_u32_add(ws_u32_rotl(a, WS_K[#sha1_rot_a]), f), ws_u32_add(ws_u32_add(e, k), wt));
     e' = d;
     d' = c;
-    c' = ws_u32_rotl(b, WS_SHA1_ROT_B);
+    c' = ws_u32_rotl(b, WS_K[#sha1_rot_b]);
     b' = a;
     a' = tmp;
   };
@@ -189,17 +159,17 @@ local ws_sha1_compress(st: [int], padded: [int], base: int) -> [int] {
 /// Computes the 20-byte FIPS 180-4 SHA-1 digest of [msg] (required by RFC 6455 §4.2.2).
 ws_sha1(msg: [int]) -> [int] {
   padded = ws_sha1_pad(msg);
-  blocks = padded.len div WS_SHA1_BLOCK;
+  blocks = padded.len div WS_K[#sha1_block];
   fin = loop b {
     initial .st = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     while b < blocks;
-    st' = ws_sha1_compress(st, padded, b * WS_SHA1_BLOCK);
+    st' = ws_sha1_compress(st, padded, b * WS_K[#sha1_block]);
   }.st;
-  for i in 0..<WS_SHA1_DIGEST_LEN {
+  for i in 0..<WS_K[#sha1_digest_len] {
     word = fin[i div 4] else #outOfBounds -> 0;
     sh_raw = (3 - i mod 4) * 8;
     sh: int[0..=24] = if sh_raw is int[0..=24] then sh_raw else 0;
-    bitAnd(shr(word, sh), WS_BYTE_MASK)
+    bitAnd(shr(word, sh), WS_K[#byte_mask])
   }
 }
 
@@ -215,19 +185,19 @@ ws_base64_encode(data: [int]) -> [int] {
     initial pos = 0;
     initial .out: [int] = [];
     while pos < n;
-    b0 = bitAnd(data[pos] else #outOfBounds -> 0, WS_BYTE_MASK);
+    b0 = bitAnd(data[pos] else #outOfBounds -> 0, WS_K[#byte_mask]);
     has1 = pos + 1 < n;
     has2 = pos + 2 < n;
-    b1 = if has1 then bitAnd(data[pos + 1] else #outOfBounds -> 0, WS_BYTE_MASK) else 0;
-    b2 = if has2 then bitAnd(data[pos + 2] else #outOfBounds -> 0, WS_BYTE_MASK) else 0;
+    b1 = if has1 then bitAnd(data[pos + 1] else #outOfBounds -> 0, WS_K[#byte_mask]) else 0;
+    b2 = if has2 then bitAnd(data[pos + 2] else #outOfBounds -> 0, WS_K[#byte_mask]) else 0;
     v0: int[0..=63] = shr(b0, 2);
     v1: int[0..=63] = bitOr(shl(bitAnd(b0, 3), 4), shr(b1, 4));
     v2: int[0..=63] = bitOr(shl(bitAnd(b1, 15), 2), shr(b2, 6));
     v3: int[0..=63] = bitAnd(b2, 63);
     c0 = ws_b64_char(v0);
     c1 = ws_b64_char(v1);
-    c2 = if has1 then ws_b64_char(v2) else WS_B64_PAD;
-    c3 = if has2 then ws_b64_char(v3) else WS_B64_PAD;
+    c2 = if has1 then ws_b64_char(v2) else WS_K[#b64_pad];
+    c3 = if has2 then ws_b64_char(v3) else WS_K[#b64_pad];
     out' = out.push(c0).push(c1).push(c2).push(c3);
     pos' = pos + 3;
   }.out
@@ -247,7 +217,7 @@ local ws_has_header_token(raw: [int], sp: ByteSpan, tok: Utf8String) -> bool {
     while p < end && !found;
     comma = loop {
       initial .q = p;
-      while q < end && (raw[q] else #outOfBounds -> 0) != WS_COMMA;
+      while q < end && (raw[q] else #outOfBounds -> 0) != WS_K[#comma];
       q' = q + 1;
     }.q;
     s = loop {
@@ -314,31 +284,31 @@ ws_encode_frame(fin: bool, opcode: int, masked: bool, mask_key: [int], payload: 
   is_ctrl = opcode >= 8;
   if !ws_valid_opcode(opcode)
     || is_ctrl && (!fin || plen > 125)
-    || opcode == WS_CLOSE && plen == 1
+    || opcode == WS_OP[#close] && plen == 1
     || masked && mask_key.len != 4 { #wsProtocolError } else {
     b0 = bitOr(if fin then 0x80 else 0, opcode);
     mbit = if masked then 0x80 else 0;
     hdr0: [int] = if plen <= 125 { [b0, bitOr(mbit, plen)] } else if plen <= 65535 {
-      [b0, bitOr(mbit, 126), bitAnd(shr(plen, 8), WS_BYTE_MASK), bitAnd(plen, WS_BYTE_MASK)]
+      [b0, bitOr(mbit, 126), bitAnd(shr(plen, 8), WS_K[#byte_mask]), bitAnd(plen, WS_K[#byte_mask])]
     } else {
       loop i {
         initial .h: [int] = [b0, bitOr(mbit, 127)];
         while i < 8;
         sh_raw = (7 - i) * 8;
         sh: int[0..=56] = if sh_raw is int[0..=56] then sh_raw else 0;
-        h' = h.push(bitAnd(shr(plen, sh), WS_BYTE_MASK));
+        h' = h.push(bitAnd(shr(plen, sh), WS_K[#byte_mask]));
       }.h
     };
     if masked {
-      mk0 = bitAnd(mask_key[0] else #outOfBounds -> 0, WS_BYTE_MASK);
-      mk1 = bitAnd(mask_key[1] else #outOfBounds -> 0, WS_BYTE_MASK);
-      mk2 = bitAnd(mask_key[2] else #outOfBounds -> 0, WS_BYTE_MASK);
-      mk3 = bitAnd(mask_key[3] else #outOfBounds -> 0, WS_BYTE_MASK);
+      mk0 = bitAnd(mask_key[0] else #outOfBounds -> 0, WS_K[#byte_mask]);
+      mk1 = bitAnd(mask_key[1] else #outOfBounds -> 0, WS_K[#byte_mask]);
+      mk2 = bitAnd(mask_key[2] else #outOfBounds -> 0, WS_K[#byte_mask]);
+      mk3 = bitAnd(mask_key[3] else #outOfBounds -> 0, WS_K[#byte_mask]);
       hdr1 = hdr0.push(mk0).push(mk1).push(mk2).push(mk3);
       loop i {
         initial .out = hdr1;
         while i < plen;
-        pb = bitAnd(payload[i] else #outOfBounds -> 0, WS_BYTE_MASK);
+        pb = bitAnd(payload[i] else #outOfBounds -> 0, WS_K[#byte_mask]);
         kb = match bitAnd(i, 3) { 0 -> mk0, 1 -> mk1, 2 -> mk2, _ -> mk3 };
         out' = out.push(bitXor(pb, kb));
       }.out
@@ -352,8 +322,8 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
   | #wsProtocolError
   | #payloadTooLarge {
   if off < 0 || off + 2 > buf.len { #incomplete } else {
-    b0 = bitAnd(buf[off] else #outOfBounds -> 0, WS_BYTE_MASK);
-    b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, WS_BYTE_MASK);
+    b0 = bitAnd(buf[off] else #outOfBounds -> 0, WS_K[#byte_mask]);
+    b1 = bitAnd(buf[off + 1] else #outOfBounds -> 0, WS_K[#byte_mask]);
     fin = bitAnd(b0, 0x80) != 0;
     rsv = bitAnd(b0, 0x70);
     op = bitAnd(b0, 0x0F);
@@ -365,8 +335,8 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
     } else {
       (plen, p_off, bad_len) = if len7 <= 125 { (len7, off + 2, 0) } else if len7 == 126 {
         if off + 4 > buf.len { (0, 0, 1) } else {
-          v16 = shl(bitAnd(buf[off + 2] else #outOfBounds -> 0, WS_BYTE_MASK), 8)
-            + bitAnd(buf[off + 3] else #outOfBounds -> 0, WS_BYTE_MASK);
+          v16 = shl(bitAnd(buf[off + 2] else #outOfBounds -> 0, WS_K[#byte_mask]), 8)
+            + bitAnd(buf[off + 3] else #outOfBounds -> 0, WS_K[#byte_mask]);
           (v16, off + 4, if v16 < 126 then 2 else 0)
         }
       } else if off + 10 > buf.len { (0, 0, 1) } else if bitAnd(buf[off + 2] else #outOfBounds -> 0, 0x80)
@@ -374,7 +344,7 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
         v64 = loop i {
           initial .v = 0;
           while i < 8;
-          v' = shl(v, 8) + bitAnd(buf[off + 2 + i] else #outOfBounds -> 0, WS_BYTE_MASK);
+          v' = shl(v, 8) + bitAnd(buf[off + 2 + i] else #outOfBounds -> 0, WS_K[#byte_mask]);
         }.v;
         (v64, off + 10, if v64 <= 65535 then 2 else 0)
       };
@@ -385,13 +355,13 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
         data_off = p_off + m_len;
         if data_off > buf.len || plen > buf.len - data_off { #incomplete } else if masked {
           mk = buf.slice(p_off, p_off + 4);
-          mk0 = bitAnd(mk[0] else #outOfBounds -> 0, WS_BYTE_MASK);
-          mk1 = bitAnd(mk[1] else #outOfBounds -> 0, WS_BYTE_MASK);
-          mk2 = bitAnd(mk[2] else #outOfBounds -> 0, WS_BYTE_MASK);
-          mk3 = bitAnd(mk[3] else #outOfBounds -> 0, WS_BYTE_MASK);
+          mk0 = bitAnd(mk[0] else #outOfBounds -> 0, WS_K[#byte_mask]);
+          mk1 = bitAnd(mk[1] else #outOfBounds -> 0, WS_K[#byte_mask]);
+          mk2 = bitAnd(mk[2] else #outOfBounds -> 0, WS_K[#byte_mask]);
+          mk3 = bitAnd(mk[3] else #outOfBounds -> 0, WS_K[#byte_mask]);
           pl = for i in 0..<plen {
             kb = match bitAnd(i, 3) { 0 -> mk0, 1 -> mk1, 2 -> mk2, _ -> mk3 };
-            bitXor(bitAnd(buf[data_off + i] else #outOfBounds -> 0, WS_BYTE_MASK), kb)
+            bitXor(bitAnd(buf[data_off + i] else #outOfBounds -> 0, WS_K[#byte_mask]), kb)
           };
           WsDecodeOut(
             frame: WsFrame(fin:, opcode: op, masked: true, mask_key: mk, payload: pl),
@@ -416,8 +386,8 @@ ws_decode_frame(buf: [int], off: int, require_mask: bool, max_payload: int) -> W
 
 /// Builds an unmasked server RFC 6455 `CLOSE` frame with 16-bit status [code] and [reason].
 ws_make_close_frame(code: int, reason: [int]) -> [int] {
-  pl = http_append_bytes([bitAnd(shr(code, 8), WS_BYTE_MASK), bitAnd(code, WS_BYTE_MASK)], reason);
-  ws_encode_frame(true, WS_CLOSE, false, [], pl) else #wsProtocolError -> []
+  pl = http_append_bytes([bitAnd(shr(code, 8), WS_K[#byte_mask]), bitAnd(code, WS_K[#byte_mask])], reason);
+  ws_encode_frame(true, WS_OP[#close], false, [], pl) else #wsProtocolError -> []
 }
 
 /// Inserts [client_id] into [room] maintaining canonical sorted order without duplicates.

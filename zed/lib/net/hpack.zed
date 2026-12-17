@@ -12,6 +12,15 @@ import net.hpack_huffman.{
 
 import net.http_types.{HttpHeader, http_append_bytes, http_bytes_eq, http_bytes_eq_str, http_str_bytes};
 
+/// RFC 7541 HPACK table and decoder limits.
+local HP_K = {
+  #entry_overhead -> 32,
+  #static_count -> 61,
+  #dyn_base -> 62,
+  #compact_min_head -> 64,
+  #max_decoded_bytes -> 65536,
+};
+
 /// Stateful HPACK encoder/decoder context carrying dynamic table and prebuilt Huffman table.
 struct HpackContext {
   max_protocol_size: int = 4096,
@@ -128,23 +137,8 @@ hpack_static_value(idx: int) -> Utf8String = match idx {
   _ -> "",
 };
 
-/// RFC 7541 §4.1 dynamic table per-entry overhead in octets (`32`).
-local HP_ENTRY_OVERHEAD = 32;
-
-/// Number of RFC 7541 Appendix A static table entries (`61`).
-local HP_STATIC_COUNT = 61;
-
-/// First 1-based index of the HPACK dynamic table (`62`).
-local HP_DYN_BASE = 62;
-
-/// Compaction threshold for dead dynamic-table head slots (`64`).
-local HP_COMPACT_MIN_HEAD = 64;
-
-/// Maximum cumulative decompressed header-list bytes per HPACK block (`65536`).
-local HP_MAX_DECODED_BYTES = 65536;
-
 /// Computes RFC 7541 §4.1 entry size (`name.len + value.len + 32`).
-local hp_entry_size(h: HttpHeader) -> int = h.name.len + h.value.len + HP_ENTRY_OVERHEAD;
+local hp_entry_size(h: HttpHeader) -> int = h.name.len + h.value.len + HP_K[#entry_overhead];
 
 /// Evicts oldest dynamic entries from [ctx] until `cur_size <= target`.
 local hp_evict(ctx: HpackContext, target: int) -> HpackContext {
@@ -156,7 +150,7 @@ local hp_evict(ctx: HpackContext, target: int) -> HpackContext {
     sz' = sz - hp_entry_size(e);
     head' = head + 1;
   };
-  if lp.head >= HP_COMPACT_MIN_HEAD && lp.head * 2 >= ctx.dyn.len {
+  if lp.head >= HP_K[#compact_min_head] && lp.head * 2 >= ctx.dyn.len {
     ctx with { cur_size = lp.sz, dyn_head = 0, dyn = ctx.dyn.slice(lp.head, ctx.dyn.len) }
   } else { ctx with { cur_size = lp.sz, dyn_head = lp.head } }
 }
@@ -180,10 +174,10 @@ hpack_set_max_size(ctx: HpackContext, new_size: int) -> HpackContext {
 
 /// Resolves 1-based HPACK table index [idx] across static (`1..=61`) and dynamic (`>= 62`) tables.
 hpack_lookup_index(ctx: HpackContext, idx: int) -> HttpHeader | #hpackError {
-  if idx <= 0 { #hpackError } else if idx <= HP_STATIC_COUNT {
+  if idx <= 0 { #hpackError } else if idx <= HP_K[#static_count] {
     HttpHeader(name: http_str_bytes(hpack_static_name(idx)), value: http_str_bytes(hpack_static_value(idx)))
   } else {
-    k = idx - HP_DYN_BASE;
+    k = idx - HP_K[#dyn_base];
     live = ctx.dyn.len - ctx.dyn_head;
     if k >= live { #hpackError } else { ctx.dyn[ctx.dyn.len - 1 - k] else #outOfBounds -> HttpHeader() }
   }
@@ -194,7 +188,7 @@ local hp_find_header(ctx: HpackContext, h: HttpHeader) -> HpackFindOut {
   st = loop i {
     initial .ex = 0;
     initial .nm = 0;
-    while i < HP_STATIC_COUNT && ex == 0;
+    while i < HP_K[#static_count] && ex == 0;
     idx = i + 1;
     if http_bytes_eq_str(h.name, hpack_static_name(idx), false) {
       nm' = if nm == 0 then idx else nm;
@@ -211,7 +205,7 @@ local hp_find_header(ctx: HpackContext, h: HttpHeader) -> HpackFindOut {
       while k < live && ex == 0;
       e = ctx.dyn[ctx.dyn.len - 1 - k] else #outOfBounds -> HttpHeader();
       if http_bytes_eq(h.name, e.name, false) {
-        idx = HP_DYN_BASE + k;
+        idx = HP_K[#dyn_base] + k;
         nm' = if nm == 0 then idx else nm;
         if http_bytes_eq(h.value, e.value, false) {
           ex' = idx;
@@ -383,7 +377,7 @@ hpack_decode(ctx: HpackContext, block: [int], max_headers: int) -> HpackDecodeOu
           hp_entry_size(nh[nh.len - 1] else #outOfBounds -> HttpHeader())
         } else { 0 };
         nb = dec_bytes + added;
-        if nb > HP_MAX_DECODED_BYTES {
+        if nb > HP_K[#max_decoded_bytes] {
           bad' = true;
         } else {
           c' = nc;

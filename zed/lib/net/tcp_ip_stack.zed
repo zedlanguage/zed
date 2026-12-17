@@ -6,29 +6,59 @@
 //! diagrams, automatically deriving `.parseBytes` and `.serializeBytes` with compile-time bit-alignment
 //! checking and zero manual bit-packing.
 
-// --- 1. Wire Constants & Address Helpers ---
+// --- 1. Wire Constant Maps & Address Helpers ---
 
-/// IPv4 protocol number for TCP (RFC 790).
-PROTO_TCP = 6;
+/// RFC 791/793 IPv4 and TCP wire-format constants.
+IP_K = {
+  #version_v4 -> 4,
+  #min_ihl_words -> 5,
+  #word_bytes -> 4,
+  #min_ip_bytes -> 20,
+  #min_tcp_bytes -> 20,
+  #min_pkt_bytes -> 40,
+  #proto_tcp -> 6,
+  #df_flag -> 2,
+  #mf_flag -> 1,
+  #default_ttl -> 64,
+  #default_window -> 4096,
+  #ctrl_mask -> 63,
+  #u16_mask -> 65535,
+  #u32_mask -> 4294967295,
+  #shift_8 -> 8,
+  #shift_16 -> 16,
+  #shift_24 -> 24,
+  #daytime_port -> 13,
+  #closed_probe_port -> 80,
+  #ephemeral_port -> 49152,
+  #max_window -> 65535,
+};
 
-/// TCP control-bit masks (RFC 793, 6-bit `controlBits` field).
-TCP_FIN = 1;
+/// RFC 793 TCP 6-bit `controlBits` masks.
+TCP_FLAG = { #fin -> 1, #syn -> 2, #rst -> 4, #psh -> 8, #ack -> 16, #urg -> 32 };
 
-TCP_SYN = 2;
+/// Compatibility exports backed by `IP_K` and `TCP_FLAG`.
+PROTO_TCP = IP_K[#proto_tcp];
 
-TCP_RST = 4;
+TCP_FIN = TCP_FLAG[#fin];
 
-TCP_PSH = 8;
+TCP_SYN = TCP_FLAG[#syn];
 
-TCP_ACK = 16;
+TCP_RST = TCP_FLAG[#rst];
 
-TCP_URG = 32;
+TCP_PSH = TCP_FLAG[#psh];
+
+TCP_ACK = TCP_FLAG[#ack];
+
+TCP_URG = TCP_FLAG[#urg];
 
 /// Packs four IPv4 octets [a].[b].[c].[d] into a 32-bit unsigned network integer.
-ipv4(a: int, b: int, c: int, d: int) -> int = shl(a, 24) + shl(b, 16) + shl(c, 8) + d;
+ipv4(a: int, b: int, c: int, d: int) -> int = shl(a, IP_K[#shift_24])
+  + shl(b, IP_K[#shift_16])
+  + shl(c, IP_K[#shift_8])
+  + d;
 
 /// Wraps a sequence/acknowledgement counter modulo 2^32.
-local wrap_u32(n: int) -> int = bitAnd(n, 0xFFFFFFFF);
+local wrap_u32(n: int) -> int = bitAnd(n, IP_K[#u32_mask]);
 
 // --- 2. Declarative RFC 791 / RFC 793 Binary Wire Grammars ---
 
@@ -108,26 +138,26 @@ local sum_be16(data: Bytes, init_sum: int) -> int {
     while i * 2 < n;
     hi = data[i * 2] else #outOfBounds -> 0;
     lo = if i * 2 + 1 < n then (data[i * 2 + 1] else #outOfBounds -> 0) else 0;
-    acc' = acc + shl(hi, 8) + lo;
+    acc' = acc + shl(hi, IP_K[#shift_8]) + lo;
   };
   r.acc
 }
 
 /// Folds carries of [sum] into 16 bits (valid wire headers with checksum fold to `0xFFFF`).
 local fold_ones_comp(sum: int) -> int {
-  f1 = bitAnd(sum, 0xFFFF) + shr(sum, 16);
-  bitAnd(f1, 0xFFFF) + shr(f1, 16)
+  f1 = bitAnd(sum, IP_K[#u16_mask]) + shr(sum, IP_K[#shift_16]);
+  bitAnd(f1, IP_K[#u16_mask]) + shr(f1, IP_K[#shift_16])
 }
 
 /// Computes the 16-bit RFC 1071 ones'-complement checksum from raw word sum [sum].
-local finish_checksum(sum: int) -> int = bitXor(fold_ones_comp(sum), 0xFFFF);
+local finish_checksum(sum: int) -> int = bitXor(fold_ones_comp(sum), IP_K[#u16_mask]);
 
 /// Accumulates the RFC 793 IPv4 TCP pseudo-header for [src_ip], [dst_ip], and [tcp_len].
-local tcp_pseudo_sum(src_ip: int, dst_ip: int, tcp_len: int) -> int = shr(src_ip, 16)
-  + bitAnd(src_ip, 0xFFFF)
-  + shr(dst_ip, 16)
-  + bitAnd(dst_ip, 0xFFFF)
-  + PROTO_TCP
+local tcp_pseudo_sum(src_ip: int, dst_ip: int, tcp_len: int) -> int = shr(src_ip, IP_K[#shift_16])
+  + bitAnd(src_ip, IP_K[#u16_mask])
+  + shr(dst_ip, IP_K[#shift_16])
+  + bitAnd(dst_ip, IP_K[#u16_mask])
+  + IP_K[#proto_tcp]
   + tcp_len;
 
 // --- 4. Bijective Packet Serialization & Validated Deserialization ---
@@ -144,16 +174,16 @@ encode_tcp_ip_packet(
   window: int,
   payload: Bytes,
 ) -> Bytes {
-  tcp_len = 20 + payload.len;
+  tcp_len = IP_K[#min_tcp_bytes] + payload.len;
   tcp0 = TcpHeader(
     sourcePort: src_port,
     destinationPort: dst_port,
     sequenceNumber: wrap_u32(seq),
     acknowledgementNumber: wrap_u32(ack),
-    offset: 5,
+    offset: IP_K[#min_ihl_words],
     reserved: 0,
     ecn: 0,
-    controlBits: bitAnd(control_bits, 63),
+    controlBits: bitAnd(control_bits, IP_K[#ctrl_mask]),
     window:,
     checksum: 0,
     urgentPointer: 0,
@@ -161,54 +191,55 @@ encode_tcp_ip_packet(
   tcp_sum = sum_be16(payload, sum_be16(tcp0.serializeBytes, tcp_pseudo_sum(src_ip, dst_ip, tcp_len)));
   tcp_bytes = (tcp0 with { checksum = finish_checksum(tcp_sum) }).serializeBytes;
   ip0 = IpHeader(
-    version: 4,
-    headerSize: 5,
+    version: IP_K[#version_v4],
+    headerSize: IP_K[#min_ihl_words],
     typeOfService: 0,
-    length: 20 + tcp_len,
+    length: IP_K[#min_ip_bytes] + tcp_len,
     identification: 0,
-    flags: 2,
+    flags: IP_K[#df_flag],
     offset: 0,
-    timeToLive: 64,
-    protocol: PROTO_TCP,
+    timeToLive: IP_K[#default_ttl],
+    protocol: IP_K[#proto_tcp],
     checksum: 0,
     sourceAddress: src_ip,
     destinationAddress: dst_ip,
   );
   ip_bytes = (ip0 with { checksum = finish_checksum(sum_be16(ip0.serializeBytes, 0)) }).serializeBytes;
-  ip_bytes ++ tcp_bytes ++ payload
+  hdr = ip_bytes ++ tcp_bytes;
+  if payload.len == 0 then hdr else hdr ++ payload
 }
 
 /// Parses and validates a raw IPv4 + TCP packet from [raw] via `.parseBytes` and RFC 1071 checksums.
 decode_tcp_ip_packet(raw: Bytes) -> DecodedTcpIp | #badPacket | #badChecksum {
-  if raw.len < 40 { #badPacket } else {
-    match IpHeader.parseBytes(raw.slice(0, 20)) {
+  if raw.len < IP_K[#min_pkt_bytes] { #badPacket } else {
+    match IpHeader.parseBytes(raw.slice(0, IP_K[#min_ip_bytes])) {
       #syntaxError(pos:, expected:) -> {
         _ = (pos, expected);
         #badPacket
       },
       ip -> {
-        ip_hdr_len = ip.headerSize * 4;
-        if ip.version != 4
-          || ip.headerSize < 5
-          || ip.protocol != PROTO_TCP
+        ip_hdr_len = ip.headerSize * IP_K[#word_bytes];
+        if ip.version != IP_K[#version_v4]
+          || ip.headerSize < IP_K[#min_ihl_words]
+          || ip.protocol != IP_K[#proto_tcp]
           || ip.offset != 0
-          || bitAnd(ip.flags, 1) != 0
-          || ip_hdr_len + 20 > ip.length
+          || bitAnd(ip.flags, IP_K[#mf_flag]) != 0
+          || ip_hdr_len + IP_K[#min_tcp_bytes] > ip.length
           || ip.length > raw.len { #badPacket } else if fold_ones_comp(sum_be16(raw.slice(0, ip_hdr_len), 0))
-          != 0xFFFF { #badChecksum } else {
-          match TcpHeader.parseBytes(raw.slice(ip_hdr_len, ip_hdr_len + 20)) {
+          != IP_K[#u16_mask] { #badChecksum } else {
+          match TcpHeader.parseBytes(raw.slice(ip_hdr_len, ip_hdr_len + IP_K[#min_tcp_bytes])) {
             #syntaxError(pos:, expected:) -> {
               _ = (pos, expected);
               #badPacket
             },
             tcp -> {
-              tcp_hdr_len = tcp.offset * 4;
+              tcp_hdr_len = tcp.offset * IP_K[#word_bytes];
               tcp_total = ip.length - ip_hdr_len;
               data_start = ip_hdr_len + tcp_hdr_len;
-              if tcp.offset < 5 || data_start > ip.length { #badPacket } else {
+              if tcp.offset < IP_K[#min_ihl_words] || data_start > ip.length { #badPacket } else {
                 p_sum = tcp_pseudo_sum(ip.sourceAddress, ip.destinationAddress, tcp_total);
                 seg_sum = sum_be16(raw.slice(ip_hdr_len, ip.length), p_sum);
-                if fold_ones_comp(seg_sum) != 0xFFFF { #badChecksum } else {
+                if fold_ones_comp(seg_sum) != IP_K[#u16_mask] { #badChecksum } else {
                   DecodedTcpIp(ip:, tcp:, payload: raw.slice(data_start, ip.length))
                 }
               }
@@ -237,11 +268,11 @@ tcp_ip_step(services: Map(int, (IpHeader, TcpHeader, Bytes) -> Bytes), raw: Byte
       ip = pkt.ip;
       tcp = pkt.tcp;
       body = pkt.payload;
-      if bitAnd(tcp.controlBits, TCP_RST) != 0 { #ignored } else {
-        fin_len = if bitAnd(tcp.controlBits, TCP_FIN) != 0 then 1 else 0;
-        has_syn = bitAnd(tcp.controlBits, TCP_SYN) != 0;
-        has_ack = bitAnd(tcp.controlBits, TCP_ACK) != 0;
-        has_psh = bitAnd(tcp.controlBits, TCP_PSH) != 0;
+      if bitAnd(tcp.controlBits, TCP_FLAG[#rst]) != 0 { #ignored } else {
+        fin_len = if bitAnd(tcp.controlBits, TCP_FLAG[#fin]) != 0 then 1 else 0;
+        has_syn = bitAnd(tcp.controlBits, TCP_FLAG[#syn]) != 0;
+        has_ack = bitAnd(tcp.controlBits, TCP_FLAG[#ack]) != 0;
+        has_psh = bitAnd(tcp.controlBits, TCP_FLAG[#psh]) != 0;
         reply = (seq: int, ack: int, flags: int, out: Bytes) -> encode_tcp_ip_packet(
           src_ip: ip.destinationAddress,
           dst_ip: ip.sourceAddress,
@@ -250,24 +281,24 @@ tcp_ip_step(services: Map(int, (IpHeader, TcpHeader, Bytes) -> Bytes), raw: Byte
           seq:,
           ack:,
           control_bits: flags,
-          window: 4096,
+          window: IP_K[#default_window],
           payload: out,
         );
         match services[tcp.destinationPort] {
           #notFound -> reply(
             tcp.acknowledgementNumber,
             tcp.sequenceNumber + 1,
-            bitOr(TCP_ACK, TCP_RST),
+            bitOr(TCP_FLAG[#ack], TCP_FLAG[#rst]),
             Bytes(),
           ),
           handler -> if has_syn && !has_ack {
-            reply(0, tcp.sequenceNumber + 1, bitOr(TCP_ACK, TCP_SYN), Bytes())
+            reply(0, tcp.sequenceNumber + 1, bitOr(TCP_FLAG[#ack], TCP_FLAG[#syn]), Bytes())
           } else if body.len > 0 || has_psh {
             out = handler(ip, tcp, body);
-            flags = bitOr(bitOr(TCP_ACK, TCP_PSH), TCP_FIN);
+            flags = bitOr(bitOr(TCP_FLAG[#ack], TCP_FLAG[#psh]), TCP_FLAG[#fin]);
             reply(tcp.acknowledgementNumber, tcp.sequenceNumber + body.len + fin_len, flags, out)
           } else if fin_len > 0 {
-            reply(tcp.acknowledgementNumber, tcp.sequenceNumber + 1, TCP_ACK, Bytes())
+            reply(tcp.acknowledgementNumber, tcp.sequenceNumber + 1, TCP_FLAG[#ack], Bytes())
           } else { #ignored },
         }
       }
@@ -289,10 +320,13 @@ daytime_receive(ip: IpHeader, tcp: TcpHeader, req: Bytes) -> Bytes {
 run_daytime_exchange() -> (int, int, int, int, Utf8String, bool) {
   client_ip = ipv4(10, 0, 0, 1);
   server_ip = ipv4(10, 0, 0, 2);
-  services = { 13 -> daytime_receive };
+  port = IP_K[#daytime_port];
+  ephem = IP_K[#ephemeral_port];
+  win = IP_K[#max_window];
+  services = { port -> daytime_receive };
 
   // 1. Client SYN -> Server SYN|ACK (port 13)
-  syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 13, 1000, 0, TCP_SYN, 65535, Bytes());
+  syn_pkt = encode_tcp_ip_packet(client_ip, server_ip, ephem, port, 1000, 0, TCP_FLAG[#syn], win, Bytes());
   syn_ack_raw = tcp_ip_step(services, syn_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
   syn_ack_flags = match decode_tcp_ip_packet(syn_ack_raw) {
     (#badPacket | #badChecksum) -> -1,
@@ -303,12 +337,12 @@ run_daytime_exchange() -> (int, int, int, int, Utf8String, bool) {
   req_pkt = encode_tcp_ip_packet(
     client_ip,
     server_ip,
-    49152,
-    13,
+    ephem,
+    port,
     1001,
     1,
-    bitOr(TCP_ACK, TCP_PSH),
-    65535,
+    bitOr(TCP_FLAG[#ack], TCP_FLAG[#psh]),
+    win,
     "TIME?\n".bytes(),
   );
   resp_raw = tcp_ip_step(services, req_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
@@ -316,7 +350,8 @@ run_daytime_exchange() -> (int, int, int, int, Utf8String, bool) {
     (#badPacket | #badChecksum) -> (-1, "", false),
     d -> {
       txt = str_from_bytes(d.payload) else #badEncoding -> "";
-      rebuilt = d.ip.serializeBytes ++ d.tcp.serializeBytes ++ d.payload;
+      rebuilt_hdr = d.ip.serializeBytes ++ d.tcp.serializeBytes;
+      rebuilt = if d.payload.len == 0 then rebuilt_hdr else rebuilt_hdr ++ d.payload;
       (d.tcp.controlBits, txt, rebuilt == resp_raw)
     },
   };
@@ -325,12 +360,12 @@ run_daytime_exchange() -> (int, int, int, int, Utf8String, bool) {
   fin_pkt = encode_tcp_ip_packet(
     client_ip,
     server_ip,
-    49152,
-    13,
+    ephem,
+    port,
     1007,
     2,
-    bitOr(TCP_ACK, TCP_FIN),
-    65535,
+    bitOr(TCP_FLAG[#ack], TCP_FLAG[#fin]),
+    win,
     Bytes(),
   );
   fin_ack_raw = tcp_ip_step(services, fin_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
@@ -340,7 +375,17 @@ run_daytime_exchange() -> (int, int, int, int, Utf8String, bool) {
   };
 
   // 4. Unregistered port 80 -> Server RST|ACK
-  closed_pkt = encode_tcp_ip_packet(client_ip, server_ip, 49152, 80, 500, 0, TCP_SYN, 65535, Bytes());
+  closed_pkt = encode_tcp_ip_packet(
+    client_ip,
+    server_ip,
+    ephem,
+    IP_K[#closed_probe_port],
+    500,
+    0,
+    TCP_FLAG[#syn],
+    win,
+    Bytes(),
+  );
   rst_raw = tcp_ip_step(services, closed_pkt) else (#ignored | #badPacket | #badChecksum) -> Bytes();
   rst_flags = match decode_tcp_ip_packet(rst_raw) {
     (#badPacket | #badChecksum) -> -1,
