@@ -1,14 +1,27 @@
 //! Native Cranelift SSA lowering and C-ABI symbol wiring for embedded PEG user
 //! grammars (`PrimOp::GrammarParse`, `GrammarSerialize`, `GrammarParseRecover`,
 //! `R7-03b/user-grammar`).
+//!
+//! When `inputs[0]` is a compile-time constant `ZUG1` `ConstVal::Bytes` blob and
+//! `inputs[1]` is a constant rule index, deterministic binary (`StructBinary`) and
+//! linear-scan text (`StructPhrase` / `Token`) rules are lowered directly to inline
+//! Cranelift SSA instructions with zero runtime bytecode decoding and cold C-ABI
+//! fallback for errors or unsupported dynamic constructs.
 
 #![forbid(unsafe_code)]
+
+mod bin_parse;
+mod bin_ser;
+mod plan;
+mod text_parse;
+mod text_ser;
 
 use cranelift_codegen::ir::{InstBuilder, Type, types};
 use cranelift_jit::JITBuilder;
 use cranelift_module::{FuncId as ClifFuncId, Linkage, Module};
 use zed_rt::abi;
-use zed_zir::{PrimOp, ValueId};
+use zed_rt::user_grammar_rt::{RtGrammarMode, RtGrammarProgram, decode_zug1};
+use zed_zir::{ConstVal, NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{SsaVal, ValRepr, make_sig, unbox_from_word};
@@ -68,7 +81,8 @@ pub(crate) fn declare_user_grammar_symbols<M: Module>(
 }
 
 /// Lowers `PrimOp::GrammarParse`, `GrammarSerialize`, or `GrammarParseRecover`
-/// into Cranelift SSA, returning `None` for unrelated primitives.
+/// into specialized Cranelift SSA when the `ZUG1` program and rule index are
+/// compile-time constants, falling back to C-ABI runtime shims otherwise.
 pub(crate) fn try_emit_user_grammar_prim<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     op: PrimOp,
@@ -76,16 +90,113 @@ pub(crate) fn try_emit_user_grammar_prim<M: Module>(
     out_repr: ValRepr,
 ) -> Option<SsaVal> {
     let syms = fl.mctx.rt.r7.user_grammar;
-    let sym = match op {
-        PrimOp::GrammarParse => syms.parse,
-        PrimOp::GrammarSerialize => syms.serialize,
-        PrimOp::GrammarParseRecover => syms.parse_recover,
-        _ => return None,
-    };
-    Some(emit_grammar_call(fl, sym, inputs, out_repr))
+    match op {
+        PrimOp::GrammarParse => {
+            if let Some((prog, rule_idx)) = extract_const_zug1(fl.mctx.zir, inputs) {
+                let spec = match prog.mode {
+                    RtGrammarMode::Binary => {
+                        bin_parse::try_emit_binary_parse(fl, &prog, rule_idx, inputs, out_repr)
+                    }
+                    RtGrammarMode::Text => {
+                        text_parse::try_emit_text_parse(fl, &prog, rule_idx, inputs, out_repr)
+                    }
+                };
+                if let Some(val) = spec {
+                    return Some(val);
+                }
+            }
+            Some(emit_grammar_call(fl, syms.parse, inputs, out_repr))
+        }
+        PrimOp::GrammarSerialize => {
+            if let Some((prog, rule_idx)) = extract_const_zug1(fl.mctx.zir, inputs) {
+                let spec = match prog.mode {
+                    RtGrammarMode::Binary => {
+                        bin_ser::try_emit_binary_serialize(fl, &prog, rule_idx, inputs, out_repr)
+                    }
+                    RtGrammarMode::Text => {
+                        text_ser::try_emit_text_serialize(fl, &prog, rule_idx, inputs, out_repr)
+                    }
+                };
+                if let Some(val) = spec {
+                    return Some(val);
+                }
+            }
+            Some(emit_grammar_call(fl, syms.serialize, inputs, out_repr))
+        }
+        PrimOp::GrammarParseRecover => {
+            Some(emit_grammar_call(fl, syms.parse_recover, inputs, out_repr))
+        }
+        _ => None,
+    }
 }
 
-fn emit_grammar_call<M: Module>(
+fn extract_const_zug1(zir: &ZirModule, inputs: &[ValueId]) -> Option<(RtGrammarProgram, u32)> {
+    let [blob_vid, rule_vid, ..] = *inputs else {
+        return None;
+    };
+    let ConstVal::Bytes(blob) = resolve_const_val(zir, blob_vid)? else {
+        return None;
+    };
+    let ConstVal::Int(raw_rule) = resolve_const_val(zir, rule_vid)? else {
+        return None;
+    };
+    let rule_idx = raw_rule.to_i64().and_then(|v| u32::try_from(v).ok())?;
+    let prog = decode_zug1(blob)?;
+    Some((prog, rule_idx))
+}
+
+fn resolve_const_val(zir: &ZirModule, mut vid: ValueId) -> Option<&ConstVal> {
+    for _ in 0..8 {
+        let vdef = zir.values.get(vid)?;
+        match vdef.origin {
+            ValueOrigin::NodeOutput { node, .. } => {
+                if let Some(n) = zir.nodes.get(node)
+                    && let NodeKind::Const(cid) = n.kind
+                {
+                    return zir.const_val(cid);
+                }
+                return None;
+            }
+            ValueOrigin::RegionParam { region, index } => {
+                vid = resolve_outer_region_input(zir, region, index)?;
+            }
+        }
+    }
+    None
+}
+
+fn resolve_outer_region_input(
+    zir: &ZirModule,
+    target_region: zed_zir::RegionId,
+    param_idx: u32,
+) -> Option<ValueId> {
+    let idx = param_idx as usize;
+    for raw_idx in 0..zir.nodes.len() {
+        let nid = zed_zir::NodeId(raw_idx as u32);
+        if let (Some(node), Some(inputs)) = (zir.nodes.get(nid), zir.node_inputs(nid)) {
+            match node.kind {
+                NodeKind::Theta { body } if body == target_region => {
+                    return inputs.get(idx).copied();
+                }
+                NodeKind::Gamma { branches } => {
+                    if zir
+                        .gamma_branches(branches)
+                        .is_some_and(|bs| bs.contains(&target_region))
+                    {
+                        return inputs.get(idx + 1).copied();
+                    }
+                }
+                NodeKind::ElseHandle { body, .. } if body == target_region => {
+                    return inputs.get(idx).copied();
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn emit_grammar_call<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     sym: ClifFuncId,
     inputs: &[ValueId],
