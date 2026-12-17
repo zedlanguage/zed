@@ -1,0 +1,263 @@
+//! Pure-Zed end-to-end tests for Unified Memory Plan (UMP) Perceus static uniqueness, copy-on-write aliasing
+//! safety, polyvariant RC specialization, non-escaping aggregates, error restitution, `@fuel(n)` bounded
+//! recursion, `@cryptosafe` isolation, and `|||`/`&&&`.
+
+/// Named constants for test sizing and deterministic checks.
+local LOOP_STEPS = 16;
+
+/// Step count for recursive builder specialization tests.
+local REC_STEPS = 12;
+
+/// Fuel cap sufficient for normal completion.
+local FUEL_SUFFICIENT = 64;
+
+/// Tight fuel cap that deterministically triggers `#fuelExhausted`.
+local FUEL_EXHAUST_CAP = 5;
+
+/// Sentinel value returned on out-of-bounds or missing lookups.
+local MISSING_VAL = -1;
+
+/// Initial counter value for record update tests.
+local INIT_COUNT = 10;
+
+/// Increment delta used in record and array mutation loops.
+local DELTA_STEP = 3;
+
+/// Bitmask width for all nine Perceus test cases (`(1 << 9) - 1`).
+local ALL_PERCEUS_MASK = 511;
+
+/// Record used to test `with` updates, non-escaping lifecycles, and CoW snapshots.
+struct CounterBox { label: Utf8String, count: int, tags: [int] }
+
+/// Builds a uniquely-owned (`rc == 1`) array via sequential `push` and in-place `set`.
+local build_unique_array(n: int) -> [int] {
+  pushed = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i * DELTA_STEP);
+  }.xs;
+  loop i {
+    initial .ys = pushed;
+    while i < n;
+    cur = ys[i] else #outOfBounds -> 0;
+    ys' = ys.set(i, cur + 1) else #outOfBounds -> ys;
+  }.ys
+}
+
+/// Sums all elements of an integer array.
+local sum_array(xs: [int]) -> int = loop i {
+  initial .acc = 0;
+  while i < xs.len;
+  v = xs[i] else #outOfBounds -> 0;
+  acc' = acc + v;
+}.acc;
+
+/// Direct helper taking an array (called from both unique and aliased call sites for UMP-2).
+local append_and_bump(xs: [int], extra: int) -> [int] {
+  xs1 = xs.push(extra);
+  last_idx = xs1.len - 1;
+  xs1.set(last_idx, extra * DELTA_STEP) else #outOfBounds -> xs1
+}
+
+/// Self-recursive builder called with both unique and shared accumulators (UMP-2 polyvariant).
+local rec_fill_array(rem: int, acc: [int]) -> [int] = if rem <= 0 { acc } else {
+  rec_fill_array(rem - 1, acc.push(rem))
+};
+
+/// Mutates a uniquely-owned map through inserts and overwrites.
+local build_unique_map(n: int) -> Map(int, int) {
+  m1 = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = m.set(i, i * DELTA_STEP);
+  }.m;
+  loop i {
+    initial .m = m1;
+    while i < n;
+    prev = m[i] else #notFound -> 0;
+    m' = m.set(i, prev + 1);
+  }.m
+}
+
+/// Direct helper mutating a map (called from both unique and shared call sites).
+local map_bump_key(m: Map(int, int), key: int, delta: int) -> Map(int, int) {
+  prev = m[key] else #notFound -> 0;
+  m.set(key, prev + delta)
+}
+
+/// Updates a `CounterBox` record in a loop using `with`.
+local bump_box_loop(box: CounterBox, steps: int) -> CounterBox = loop i {
+  initial .b = box;
+  while i < steps;
+  b' = b with { count = b.count + DELTA_STEP, tags = b.tags.push(i) };
+}.b;
+
+/// Fallible map update returning `#badKey` or `#notFound` to exercise error restitution.
+local checked_map_put(m: Map(int, int), k: int, v: int) -> Map(int, int) | #badKey | #notFound = if k < 0 {
+  #badKey
+} else if k in m { m.set(k, v) } else { #notFound };
+
+/// Exercises non-escaping record, tuple, and closure lifecycles within one frame.
+local non_escaping_score(seed: int) -> int {
+  box = CounterBox(label: "local", count: seed, tags: [seed, seed + 1]);
+  pair = (box.count, box.tags.len);
+  (c, l) = pair;
+  adder = (x: int) -> x + c + l;
+  adder(DELTA_STEP) + box.label.len
+}
+
+/// Non-contractive Collatz recursion admitted via `@fuel(64)` returning `#fuelExhausted` on overrun.
+@fuel(64)
+local fueled_collatz_steps(n: int, fuel: int) -> int | #fuelExhausted = if n <= 1 { 0 } else if fuel <= 0 {
+  #fuelExhausted
+} else {
+  next = if n mod 2 == 0 then n div 2 else n * DELTA_STEP + 1;
+  match fueled_collatz_steps(next, fuel - 1) { #fuelExhausted -> #fuelExhausted, steps -> steps + 1 }
+};
+
+/// Constant-time `@cryptosafe` selector operating on `#secret`-tainted bounded integers.
+@cryptosafe
+local crypto_select_byte(
+  bit: int[0..=1] with taint(#secret),
+  hi: int[0..=255] with taint(#secret),
+  lo: int[0..=255] with taint(#secret),
+) -> int {
+  mask = 0 - bitAnd(bit, 1);
+  bitOr(bitAnd(mask, hi), bitAnd(bitXor(mask, -1), lo))
+}
+
+/// Pure predicate over a shared array capture used in parallel `|||` and `&&&`.
+local array_has_gt(xs: [int], threshold: int) -> bool = loop i {
+  initial .found = false;
+  while i < xs.len && !found;
+  v = xs[i] else #outOfBounds -> 0;
+  found' = v > threshold;
+}.found;
+
+/// Tests unique `Array` push/set loops vs. deliberately aliased CoW snapshots.
+test_unique_and_shared_array_cow() -> bool {
+  u = build_unique_array(LOOP_STEPS);
+  snap = u;
+  mutated = loop i {
+    initial .xs = u;
+    while i < LOOP_STEPS;
+    xs' = xs.set(i, i) else #outOfBounds -> xs;
+  }.xs;
+  snap_first = snap[0] else #outOfBounds -> MISSING_VAL;
+  snap_last = snap[LOOP_STEPS - 1] else #outOfBounds -> MISSING_VAL;
+  mut_last = mutated[LOOP_STEPS - 1] else #outOfBounds -> MISSING_VAL;
+  snap_first == 1
+    && snap_last == (LOOP_STEPS - 1) * DELTA_STEP + 1
+    && mut_last == LOOP_STEPS - 1
+    && sum_array(snap) != sum_array(mutated)
+}
+
+/// Tests unique `Map` insert/overwrite loops vs. aliased CoW snapshots.
+test_unique_and_shared_map_cow() -> bool {
+  m_unique = build_unique_map(LOOP_STEPS);
+  m_snap = m_unique;
+  m_cow = loop i {
+    initial .m = m_unique;
+    while i < LOOP_STEPS;
+    m' = m.set(i, i + INIT_COUNT);
+  }.m;
+  s0 = m_snap[0] else #notFound -> MISSING_VAL;
+  s_last = m_snap[LOOP_STEPS - 1] else #notFound -> MISSING_VAL;
+  c_last = m_cow[LOOP_STEPS - 1] else #notFound -> MISSING_VAL;
+  s0 == 1 && s_last == (LOOP_STEPS - 1) * DELTA_STEP + 1 && c_last == LOOP_STEPS - 1 + INIT_COUNT
+}
+
+/// Tests unique `Record` `with` updates vs. aliased snapshot preservation.
+test_unique_and_shared_record_with() -> bool {
+  b0 = CounterBox(label: "box", count: INIT_COUNT, tags: []);
+  b1 = bump_box_loop(b0, REC_STEPS);
+  snap = b1;
+  b2 = b1 with { count = b1.count + 1, tags = b1.tags.push(INIT_COUNT) };
+  snap.count == INIT_COUNT + REC_STEPS * DELTA_STEP
+    && snap.tags.len == REC_STEPS
+    && b2.count == snap.count + 1
+    && b2.tags.len == REC_STEPS + 1
+}
+
+/// Tests UMP-2 polyvariant RC specialization on mixed unique + shared direct and recursive callers.
+test_polyvariant_mixed_unique_and_shared_callers() -> bool {
+  u_direct = append_and_bump([1, 2], DELTA_STEP);
+  shared_src = [1, 2];
+  s_direct = append_and_bump(shared_src, DELTA_STEP);
+  u_rec = rec_fill_array(REC_STEPS, []);
+  shared_seed = [INIT_COUNT];
+  s_rec = rec_fill_array(REC_STEPS, shared_seed);
+  m_u = map_bump_key(Map((0, INIT_COUNT)), 0, DELTA_STEP);
+  m_shared = Map((0, INIT_COUNT));
+  m_s = map_bump_key(m_shared, 0, DELTA_STEP);
+  (u_direct[2] else #outOfBounds -> MISSING_VAL) == DELTA_STEP * DELTA_STEP
+    && (s_direct[2] else #outOfBounds -> MISSING_VAL) == DELTA_STEP * DELTA_STEP
+    && shared_src.len == 2
+    && u_rec.len == REC_STEPS
+    && s_rec.len == REC_STEPS + 1
+    && shared_seed.len == 1
+    && (m_u[0] else #notFound -> MISSING_VAL) == INIT_COUNT + DELTA_STEP
+    && (m_s[0] else #notFound -> MISSING_VAL) == INIT_COUNT + DELTA_STEP
+    && m_shared[0] == INIT_COUNT
+}
+
+/// Tests non-escaping record, tuple, and closure lifecycles.
+test_non_escaping_record_tuple_closure() -> bool {
+  score = non_escaping_score(INIT_COUNT);
+  score == INIT_COUNT + 2 + DELTA_STEP + 5
+}
+
+/// Tests `else` error-restitution rollback on mutated arrays and maps without leaks.
+test_else_error_restitution_rollback() -> bool {
+  base_arr = [INIT_COUNT, INIT_COUNT + 1];
+  kept_arr = base_arr.set(LOOP_STEPS, 0) else #outOfBounds -> base_arr;
+  empty_arr: [int] = [];
+  popped_empty = match empty_arr.pop() { #empty -> empty_arr, (rest, _) -> rest };
+  base_map = Map((0, INIT_COUNT), (1, INIT_COUNT + 1));
+  m_after_bad = checked_map_put(base_map, -1, 0) else (#badKey | #notFound) -> base_map;
+  m_after_miss = checked_map_put(m_after_bad, LOOP_STEPS, 0) else (#badKey | #notFound) -> m_after_bad;
+  m_after_ok = checked_map_put(m_after_miss, 1, DELTA_STEP) else (#badKey | #notFound) -> m_after_miss;
+  kept_arr.len == 2
+    && popped_empty.len == 0
+    && (m_after_miss[1] else #notFound -> MISSING_VAL) == INIT_COUNT + 1
+    && (m_after_ok[1] else #notFound -> MISSING_VAL) == DELTA_STEP
+}
+
+/// Tests `@fuel(n)` bounded recursion on both succeeding and exhausting paths.
+test_fuel_bounded_recursion() -> bool {
+  ok_steps = fueled_collatz_steps(INIT_COUNT, FUEL_SUFFICIENT) else #fuelExhausted -> MISSING_VAL;
+  exhaust_val = fueled_collatz_steps(INIT_COUNT, FUEL_EXHAUST_CAP) else #fuelExhausted -> MISSING_VAL;
+  ok_steps == 6 && exhaust_val == MISSING_VAL
+}
+
+/// Tests `@cryptosafe` secret-tainted branchless selection.
+test_cryptosafe_secret_select() -> bool {
+  s_hi = crypto_select_byte(1 with taint(#secret), 42 with taint(#secret), 19 with taint(#secret));
+  s_lo = crypto_select_byte(0 with taint(#secret), 42 with taint(#secret), 19 with taint(#secret));
+  s_hi == 42 && s_lo == 19
+}
+
+/// Tests parallel `|||` and `&&&` short-circuiting with shared array captures.
+test_parallel_short_circuit_shared_captures() -> bool {
+  shared = build_unique_array(LOOP_STEPS);
+  p_or = true ||| array_has_gt(shared, INIT_COUNT);
+  p_and = false &&& array_has_gt(shared, INIT_COUNT);
+  p_both = array_has_gt(shared, INIT_COUNT) &&& shared.len == LOOP_STEPS;
+  p_either = array_has_gt(shared, LOOP_STEPS * INIT_COUNT) ||| array_has_gt(shared, DELTA_STEP);
+  p_or && !p_and && p_both && p_either && shared.len == LOOP_STEPS
+}
+
+/// Runs all nine Perceus UMP test predicates and returns a 9-bit pass bitmask (`511`).
+ump_perceus_all_pass() -> int {
+  b0 = if test_unique_and_shared_array_cow() then 1 else 0;
+  b1 = if test_unique_and_shared_map_cow() then 2 else 0;
+  b2 = if test_unique_and_shared_record_with() then 4 else 0;
+  b3 = if test_polyvariant_mixed_unique_and_shared_callers() then 8 else 0;
+  b4 = if test_non_escaping_record_tuple_closure() then 16 else 0;
+  b5 = if test_else_error_restitution_rollback() then 32 else 0;
+  b6 = if test_fuel_bounded_recursion() then 64 else 0;
+  b7 = if test_cryptosafe_secret_select() then 128 else 0;
+  b8 = if test_parallel_short_circuit_shared_captures() then 256 else 0;
+  total = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8;
+  if total == ALL_PERCEUS_MASK then total else -total
+}

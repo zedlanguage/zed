@@ -1,0 +1,265 @@
+//! Pure-Zed end-to-end tests for Unified Memory Plan (UMP) Algebraic Allocation Elision and Producer-Consumer
+//! State-Machine Fusion (Laws M1, M2a, M2b, M2c, M3, and M4).
+
+/// Default entry count for algebraic map and set pipeline tests.
+local SAMPLE_N = 16;
+
+/// Stride for injective distinct-key Law M1 producer (`k = a * i + b`, `a != 0`).
+local KEY_STRIDE = 3;
+
+/// Offset for injective distinct-key Law M1 producer.
+local KEY_OFFSET = 5;
+
+/// Bucket modulus used to generate deliberate duplicate keys in Laws M2a, M2b, and M3.
+local DUP_BUCKETS = 4;
+
+/// Multiplier used in value projections and Law M2c revalue pipelines.
+local VAL_SCALE = 2;
+
+/// Sentinel returned when a lookup or search misses.
+local NOT_FOUND_SENTINEL = -1;
+
+/// Sliding-window width for Law M4 stateful consumer tests.
+local WINDOW_WIDTH = 3;
+
+/// Expected bitmask for all eight algebraic fusion test cases (`(1 << 8) - 1`).
+local ALL_ALGEBRAIC_MASK = 255;
+
+/// ASCII code for `'0'`.
+local ASCII_ZERO = 48;
+
+/// ASCII code for `'9'`.
+local ASCII_NINE = 57;
+
+/// ASCII code for `'+'`.
+local ASCII_PLUS = 43;
+
+/// ASCII code for `'*'`.
+local ASCII_STAR = 42;
+
+/// Token variant for the Law M4 small lexer -> parser -> evaluator pipeline.
+type CalcTok = #tokNum(int) | #tokPlus | #tokMul | #tokEnd;
+
+/// Law M1 producer: emits pairwise distinct keys `k = KEY_STRIDE * i + KEY_OFFSET`.
+local produce_distinct_map(n: int) -> Map(int, int) = loop i {
+  initial .m: Map(int, int) = Map();
+  while i < n;
+  m' = m.set(i * KEY_STRIDE + KEY_OFFSET, i + 1);
+}.m;
+
+/// Law M1 consumer: associative-commutative sum over map values.
+local fold_map_sum(m: Map(int, int)) -> int = m >< (+) else #empty -> 0;
+
+/// Law M2a producer: deliberately emits duplicate keys (`i mod DUP_BUCKETS`) so later writes win.
+local produce_overwrite_map(n: int) -> Map(int, int) = loop i {
+  initial .m: Map(int, int) = Map();
+  while i < n;
+  m' = m.set(i mod DUP_BUCKETS, i * VAL_SCALE + 1);
+}.m;
+
+/// Law M2b producer: frequency/weight accumulation map with duplicate key updates.
+local produce_accum_map(n: int) -> Map(int, int) = loop i {
+  initial .m: Map(int, int) = Map();
+  while i < n;
+  k = i mod DUP_BUCKETS;
+  prev = m[k] else #notFound -> 0;
+  m' = m.set(k, prev + i + 1);
+}.m;
+
+/// Law M2b homomorphic max reduction over accumulated map buckets.
+local reduce_map_max(m: Map(int, int)) -> int {
+  ks = m.keys();
+  loop i {
+    initial .best = 0;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    v = m[k] else #notFound -> 0;
+    best' = if v > best then v else best;
+  }.best
+}
+
+/// Law M2c transformer: filters even-valued entries and scales remaining values.
+local filter_and_scale_map(m: Map(int, int)) -> Map(int, int) {
+  ks = for k in m.keys() where (m[k] else #notFound -> 1) mod VAL_SCALE == 0 { k };
+  loop i {
+    initial .out: Map(int, int) = Map();
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> 0;
+    v = m[k] else #notFound -> 0;
+    out' = out.set(k, v * VAL_SCALE);
+  }.out
+}
+
+/// Law M3 producer: builds a `Set(int)` with deliberate duplicate insertions.
+local produce_dup_set(n: int) -> Set(int) = loop i {
+  initial .s: Set(int) = Set();
+  while i < n;
+  s' = s.insert(i mod DUP_BUCKETS * VAL_SCALE + 1);
+}.s;
+
+/// Law M4 producer: generates `1..=n`.
+local produce_seq(n: int) -> [int] = for i in 0..<n { i + 1 };
+
+/// Law M4 stateful consumer: zipped dot product across two produced streams.
+local consume_zip_dot(xs: [int], ys: [int]) -> int {
+  lim = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .acc = 0;
+    while i < lim;
+    a = xs[i] else #outOfBounds -> 0;
+    b = ys[i] else #outOfBounds -> 0;
+    acc' = acc + a * b;
+  }.acc
+}
+
+/// Law M4 stateful consumer: `takeWhile` prefix sum stopping at first value `>= limit`.
+local consume_take_while_sum(xs: [int], limit: int) -> int = loop i {
+  initial .acc = 0;
+  initial .go = true;
+  while i < xs.len && go;
+  v = xs[i] else #outOfBounds -> limit;
+  go' = v < limit;
+  acc' = if v < limit then acc + v else acc;
+}.acc;
+
+/// Law M4 stateful consumer: early-exit `find` returning first element divisible by `divisor`.
+local consume_find_div(xs: [int], divisor: int) -> int = loop i {
+  initial .hit = NOT_FOUND_SENTINEL;
+  while i < xs.len && hit == NOT_FOUND_SENTINEL;
+  v = xs[i] else #outOfBounds -> 0;
+  hit' = if v mod divisor == 0 then v else NOT_FOUND_SENTINEL;
+}.hit;
+
+/// Law M4 stateful consumer: sliding-window sum of width `WINDOW_WIDTH`.
+local consume_sliding_window_sum(xs: [int]) -> int {
+  if xs.len < WINDOW_WIDTH { 0 } else {
+    loop i {
+      initial .acc = 0;
+      while i + WINDOW_WIDTH <= xs.len;
+      w0 = xs[i] else #outOfBounds -> 0;
+      w1 = xs[i + 1] else #outOfBounds -> 0;
+      w2 = xs[i + 2] else #outOfBounds -> 0;
+      acc' = acc + w0 + w1 + w2;
+    }.acc
+  }
+}
+
+/// Law M4 small lexer: tokenizes ASCII digits, `+`, and `*` (skipping spaces).
+local lex_expr(src: Utf8String) -> [CalcTok] {
+  bs = src.bytes();
+  r = loop i {
+    initial .toks: [CalcTok] = [];
+    while i < bs.len;
+    b = bs[i] else #outOfBounds -> 0;
+    toks' = if b >= ASCII_ZERO && b <= ASCII_NINE { toks.push(#tokNum(b - ASCII_ZERO)) } else if b
+      == ASCII_PLUS { toks.push(#tokPlus) } else if b == ASCII_STAR { toks.push(#tokMul) } else { toks };
+  }.toks;
+  r.push(#tokEnd)
+}
+
+/// Law M4 small parser + evaluator with `*` binding tighter than `+`.
+local eval_tokens(toks: [CalcTok]) -> int {
+  st = loop i {
+    initial .sum = 0;
+    initial .term = 0;
+    initial .pending_mul = false;
+    while i < toks.len;
+    t = toks[i] else #outOfBounds -> #tokEnd;
+    (sum', term', pending_mul') = match t {
+      #tokNum(v) -> if pending_mul then (sum, term * v, false) else (sum, v, false),
+      #tokPlus -> (sum + term, 0, false),
+      #tokMul -> (sum, term, true),
+      #tokEnd -> (sum + term, 0, false),
+    };
+  };
+  st.sum
+}
+
+/// Law M1: distinct-key map build piped into associative-commutative sum fold.
+test_law_m1_distinct_key_map_fold() -> bool {
+  s = fold_map_sum(produce_distinct_map(SAMPLE_N));
+  s_empty = fold_map_sum(produce_distinct_map(0));
+  s == SAMPLE_N * (SAMPLE_N + 1) div 2 && s_empty == 0
+}
+
+/// Law M2a: overwrite-exact point queries with duplicate keys (last-write-wins) + `#notFound`.
+test_law_m2a_overwrite_exact_point_query() -> bool {
+  m = produce_overwrite_map(SAMPLE_N);
+  q0 = m[0] else #notFound -> NOT_FOUND_SENTINEL;
+  q3 = m[3] else #notFound -> NOT_FOUND_SENTINEL;
+  q_miss = m[SAMPLE_N] else #notFound -> NOT_FOUND_SENTINEL;
+  m_empty = produce_overwrite_map(0);
+  q_empty = m_empty[0] else #notFound -> NOT_FOUND_SENTINEL;
+  q0 == (SAMPLE_N - DUP_BUCKETS) * VAL_SCALE + 1
+    && q3 == (SAMPLE_N - 1) * VAL_SCALE + 1
+    && q_miss == NOT_FOUND_SENTINEL
+    && q_empty == NOT_FOUND_SENTINEL
+}
+
+/// Law M2b: homomorphic sum, count, and max aggregation over an accumulation map.
+test_law_m2b_homomorphic_aggregation() -> bool {
+  m = produce_accum_map(SAMPLE_N);
+  total = fold_map_sum(m);
+  mx = reduce_map_max(m);
+  bucket_count = m.len;
+  expected_total = SAMPLE_N * (SAMPLE_N + 1) div 2;
+  expected_max = 4 + 8 + 12 + 16;
+  total == expected_total && mx == expected_max && bucket_count == DUP_BUCKETS
+}
+
+/// Law M2c: Map-to-Map filter + scale pipeline into final fold.
+test_law_m2c_map_to_map_pipeline() -> bool {
+  m2 = filter_and_scale_map(produce_distinct_map(SAMPLE_N));
+  total = fold_map_sum(m2);
+  even_sum = 2 + 4 + 6 + 8 + 10 + 12 + 14 + 16;
+  m2.len == SAMPLE_N div VAL_SCALE && total == even_sum * VAL_SCALE
+}
+
+/// Law M3: idempotent `Set` fold and membership with duplicate insertions.
+test_law_m3_idempotent_set_fold() -> bool {
+  s = produce_dup_set(SAMPLE_N);
+  sum_unique = s >< (+) else #empty -> 0;
+  has_three = 3 in s;
+  has_missing = SAMPLE_N in s;
+  s.len == DUP_BUCKETS && sum_unique == 1 + 3 + 5 + 7 && has_three && !has_missing
+}
+
+/// Law M4: producer-consumer `zip`, `takeWhile`, and early-exit `find`.
+test_law_m4_zip_take_while_find() -> bool {
+  xs = produce_seq(SAMPLE_N);
+  ys = for i in 0..<SAMPLE_N { i * VAL_SCALE + 1 };
+  z = consume_zip_dot(xs, ys);
+  tw = consume_take_while_sum(produce_seq(SAMPLE_N), 6);
+  f_hit = consume_find_div(produce_seq(SAMPLE_N), 5);
+  f_miss = consume_find_div(produce_seq(DUP_BUCKETS), 7);
+  z == 2856 && tw == 15 && f_hit == 5 && f_miss == NOT_FOUND_SENTINEL
+}
+
+/// Law M4: sliding-window stateful consumer over produced stream.
+test_law_m4_sliding_window() -> bool {
+  w = consume_sliding_window_sum(produce_seq(6));
+  w_short = consume_sliding_window_sum(produce_seq(VAL_SCALE));
+  w == 1 + 2 + 3 + (2 + 3 + 4) + (3 + 4 + 5) + (4 + 5 + 6) && w_short == 0
+}
+
+/// Law M4: multi-stage lexer -> parser -> evaluator pipeline (`2+3*4+5*2 = 24`).
+test_law_m4_lexer_parser_evaluator() -> bool {
+  r1 = eval_tokens(lex_expr("2+3*4+5*2"));
+  r2 = eval_tokens(lex_expr("7*3+1"));
+  r3 = eval_tokens(lex_expr(""));
+  r1 == 24 && r2 == 22 && r3 == 0
+}
+
+/// Runs all eight algebraic fusion test predicates and returns an 8-bit pass bitmask (`255`).
+ump_algebraic_all_pass() -> int {
+  b0 = if test_law_m1_distinct_key_map_fold() then 1 else 0;
+  b1 = if test_law_m2a_overwrite_exact_point_query() then 2 else 0;
+  b2 = if test_law_m2b_homomorphic_aggregation() then 4 else 0;
+  b3 = if test_law_m2c_map_to_map_pipeline() then 8 else 0;
+  b4 = if test_law_m3_idempotent_set_fold() then 16 else 0;
+  b5 = if test_law_m4_zip_take_while_find() then 32 else 0;
+  b6 = if test_law_m4_sliding_window() then 64 else 0;
+  b7 = if test_law_m4_lexer_parser_evaluator() then 128 else 0;
+  total = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7;
+  if total == ALL_ALGEBRAIC_MASK then total else -total
+}

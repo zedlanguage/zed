@@ -1,0 +1,183 @@
+//! Pure-Zed Core-0 hardware-PMU `1x -> 8x` scaling benchmarks for the Unified Memory Plan (UMP).
+//!
+//! Covers unique in-place array/map mutation, mixed unique+shared helper calls, algebraic Map/Set pipelines
+//! (Laws M1, M2a, M3), producer-consumer pipelines (Law M4), an `O(1)` `@cryptosafe` control, and fail-closed
+//! negative controls (quadratic work & unexpected allocation).
+
+/// Stride for distinct-key Law M1 map construction.
+local KEY_STRIDE = 3;
+
+/// Offset for distinct-key Law M1 map construction.
+local KEY_OFFSET = 7;
+
+/// Bucket count for overwrite-exact Law M2a and idempotent Set Law M3 benchmarks.
+local BUCKET_MOD = 8;
+
+/// Multiplier used in value updates.
+local VAL_MULT = 2;
+
+/// Sentinel returned when a lookup misses.
+local MISS_VAL = -1;
+
+/// Helper mutating an array (invoked from both unique and aliased call sites).
+local helper_bump_arr(xs: [int], v: int) -> [int] {
+  xs1 = xs.push(v);
+  last = xs1.len - 1;
+  xs1.set(last, v * VAL_MULT) else #outOfBounds -> xs1
+}
+
+/// Constant-time `@cryptosafe` byte selector for the `O(1)` zero-alloc control.
+@cryptosafe
+local crypto_sel(
+  bit: int[0..=1] with taint(#secret),
+  a: int[0..=255] with taint(#secret),
+  b: int[0..=255] with taint(#secret),
+) -> int {
+  mask = 0 - bitAnd(bit, 1);
+  bitOr(bitAnd(mask, a), bitAnd(bitXor(mask, -1), b))
+}
+
+/// Law M4 producer generating `1..=n`.
+local prod_seq(n: int) -> [int] = for i in 0..<n { i + 1 };
+
+/// Law M4 producer generating `2*i + 1`.
+local prod_odd(n: int) -> [int] = for i in 0..<n { i * VAL_MULT + 1 };
+
+/// Law M4 zipped dot product consumer.
+local zip_dot_sum(xs: [int], ys: [int]) -> int {
+  lim = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .acc = 0;
+    while i < lim;
+    a = xs[i] else #outOfBounds -> 0;
+    b = ys[i] else #outOfBounds -> 0;
+    acc' = acc + a * b;
+  }.acc
+}
+
+/// Linear unique (`rc == 1`) array push + in-place set loop (`MustAllocate`, `< 10.5x`).
+bench_alloc_unique_array_loop(n: int[0..=65536]) -> int {
+  pushed = loop i {
+    initial .xs: [int] = [];
+    while i < n;
+    xs' = xs.push(i);
+  }.xs;
+  updated = loop i {
+    initial .ys = pushed;
+    while i < n;
+    cur = ys[i] else #outOfBounds -> 0;
+    ys' = ys.set(i, cur + 1) else #outOfBounds -> ys;
+  }.ys;
+  updated.len
+}
+
+/// Linear unique (`rc == 1`) map insert + overwrite loop (`MustAllocate`, `< 10.5x`).
+bench_alloc_unique_map_loop(n: int[0..=65536]) -> int {
+  m1 = loop i {
+    initial .m: Map(int, int) = Map();
+    while i < n;
+    m' = m.set(i, i * VAL_MULT);
+  }.m;
+  m2 = loop i {
+    initial .m = m1;
+    while i < n;
+    prev = m[i] else #notFound -> 0;
+    m' = m.set(i, prev + 1);
+  }.m;
+  m2.len
+}
+
+/// Linear mixed unique + shared helper calls exercising UMP-2 polyvariant RC (`MustAllocate`).
+bench_alloc_mixed_unique_shared_helper(n: int[0..=65536]) -> int {
+  shared_base = [1, 2];
+  r = loop i {
+    initial .u: [int] = [];
+    initial .acc = 0;
+    while i < n;
+    u' = helper_bump_arr(u, i);
+    s = helper_bump_arr(shared_base, i);
+    acc' = acc + s.len;
+  };
+  r.u.len + r.acc + shared_base.len
+}
+
+/// Linear Law M1 distinct-key map build -> associative-commutative fold (`MustAllocate`).
+bench_alloc_m1_distinct_map_fold(n: int[0..=65536]) -> int {
+  m = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i * KEY_STRIDE + KEY_OFFSET, i + 1);
+  }.acc;
+  m >< (+) else #empty -> 0
+}
+
+/// Linear Law M2a overwrite-exact map build with duplicate keys -> point query (`MustAllocate`).
+bench_alloc_m2a_overwrite_query(n: int[0..=65536]) -> int {
+  m = loop i {
+    initial .acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i mod BUCKET_MOD, i * VAL_MULT + 1);
+  }.acc;
+  m[0] else #notFound -> MISS_VAL
+}
+
+/// Linear Law M3 idempotent `Set` build with duplicates -> fold (`MustAllocate`).
+bench_alloc_m3_set_idempotent(n: int[0..=65536]) -> int {
+  s = loop i {
+    initial .acc: Set(int) = Set();
+    while i < n;
+    acc' = acc.insert(i mod BUCKET_MOD);
+  }.acc;
+  s >< (+) else #empty -> 0
+}
+
+/// Linear Law M4 producer-consumer zipped dot product (`MustAllocate`).
+bench_alloc_m4_zip_dot(n: int[0..=65536]) -> int = zip_dot_sum(prod_seq(n), prod_odd(n));
+
+/// `O(1)` constant-time zero-alloc `@cryptosafe` select control (`ExpectZero`, `<= 1.5x`).
+bench_o1_cryptosafe_select(n: int[0..=65536]) -> int {
+  v = crypto_sel(1 with taint(#secret), 99 with taint(#secret), 11 with taint(#secret));
+  if v == 99 && n >= 0 then 1 else 0
+}
+
+/// Linear zero-alloc pure scalar loop (`ExpectZero`, `< 10.5x`).
+bench_zero_scalar_prefix_sum(n: int[0..=65536]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  acc' = acc + (i * VAL_MULT + 1);
+}.acc;
+
+/// Fail-closed negative control: quadratic `O(n^2)` loop (exceeds `10.5x` work cap).
+bench_neg_quadratic(n: int[0..=65536]) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + bitXor(i, j);
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control: allocating loop under `bench_zero_*` (`ExpectZero`).
+bench_zero_neg_unexpected_alloc(n: int[0..=65536]) -> int {
+  xs = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(i);
+  }.a;
+  xs.len
+}
+
+/// Functional smoke test covering every positive benchmark kernel.
+test_ump_e2e_pmu_smoke() -> bool {
+  bench_alloc_unique_array_loop(8) == 8
+    && bench_alloc_unique_map_loop(8) == 8
+    && bench_alloc_mixed_unique_shared_helper(8) == 8 + 24 + 2
+    && bench_alloc_m1_distinct_map_fold(8) == 36
+    && bench_alloc_m2a_overwrite_query(16) == 17
+    && bench_alloc_m3_set_idempotent(16) == 28
+    && bench_alloc_m4_zip_dot(8) == 372
+    && bench_o1_cryptosafe_select(8) == 1
+    && bench_zero_scalar_prefix_sum(8) == 64
+}
