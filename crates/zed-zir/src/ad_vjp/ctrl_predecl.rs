@@ -15,11 +15,11 @@ use super::{JvpMathOp, VjpError};
 
 /// Pre-declares verbatim primal clones for math catalog callees and any helpers
 /// invoked from verbatim discrete or checkpointed `Theta` primal regions.
-pub(crate) fn predeclare_primal_clones(
-    st: &mut VjpState<'_>,
+fn collect_primal_clone_entries(
+    st: &VjpState<'_>,
     called_helpers: &[FuncId],
     need_helper_clones: bool,
-) {
+) -> Vec<(FuncId, Option<JvpMathOp>)> {
     let mut entries: Vec<(FuncId, Option<JvpMathOp>)> = st
         .config
         .math
@@ -61,6 +61,15 @@ pub(crate) fn predeclare_primal_clones(
         }
     }
     entries.sort_by_key(|(f, _)| *f);
+    entries
+}
+
+pub(crate) fn predeclare_primal_clones(
+    st: &mut VjpState<'_>,
+    called_helpers: &[FuncId],
+    need_helper_clones: bool,
+) {
+    let entries = collect_primal_clone_entries(st, called_helpers, need_helper_clones);
     for (orig_fid, math_op) in entries {
         if st.primal_func_map.contains_key(&orig_fid) {
             continue;

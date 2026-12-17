@@ -365,16 +365,10 @@ fn check_node(
         }
         NodeKind::Prim(crate::ir::PrimOp::AtomIs(_) | crate::ir::PrimOp::IsAnyAtom) => {}
         NodeKind::Prim(_) | NodeKind::PortCall { .. } => {
+            let kind = ConsumeViolationKind::PackedIntoPrimitive;
             for &v in ins {
                 if let Some(s) = ctx.spec_of(v) {
-                    ctx.record(
-                        violations,
-                        s,
-                        ConsumeViolationKind::PackedIntoPrimitive,
-                        rid,
-                        nid,
-                        v,
-                    );
+                    ctx.record(violations, s, kind, rid, nid, v);
                 }
             }
         }

@@ -65,14 +65,15 @@ pub(super) fn remap_dag_schedules(
 pub(super) fn remap_metadata_and_plans(
     module: &ZirModule,
     maps: &RemapTables,
+    interner: &Interner,
     shaken: &mut ZirModule,
 ) -> Result<(), ZirError> {
     remap_keypaths(module, maps, &mut shaken.keypaths)?;
     remap_remaps(module, maps, &mut shaken.remaps)?;
     remap_ddg_ranks(module, maps, &mut shaken.ddg_ranks)?;
     remap_par_fork_plans(module, maps, &mut shaken.par_fork_plans)?;
-    remap_patch_plans(module, maps, shaken)?;
-    remap_splice_plans(module, maps, shaken)?;
+    remap_patch_plans(module, maps, interner, shaken)?;
+    remap_splice_plans(module, maps, interner, shaken)?;
     shaken.theta_plans = module.theta_plans.clone();
     shaken.frame_plans = module.frame_plans.clone();
     shaken.stream_plans = module.stream_plans.clone();
@@ -235,6 +236,7 @@ fn remap_par_fork_plans(
 fn remap_patch_plans(
     module: &ZirModule,
     maps: &RemapTables,
+    interner: &Interner,
     shaken: &mut ZirModule,
 ) -> Result<(), ZirError> {
     for (index, plan) in module.patch_plans.iter().enumerate() {
@@ -244,7 +246,7 @@ fn remap_patch_plans(
                 if let Some(new_spec) = remap_dynamic_patch("patch_plan", index, spec, maps)? {
                     let mut cloned = plan.clone();
                     cloned.dynamic_delta = Some(new_spec);
-                    cloned.digest = compute_patch_plan_digest(&cloned, &Interner::new());
+                    cloned.digest = compute_patch_plan_digest(&cloned, interner);
                     shaken.patch_plans.push(cloned);
                 }
             }
@@ -256,6 +258,7 @@ fn remap_patch_plans(
 fn remap_splice_plans(
     module: &ZirModule,
     maps: &RemapTables,
+    interner: &Interner,
     shaken: &mut ZirModule,
 ) -> Result<(), ZirError> {
     for (index, plan) in module.splice_plans.iter().enumerate() {
@@ -265,8 +268,7 @@ fn remap_splice_plans(
                 if let Some(new_spec) = remap_dynamic_patch("splice_plan", index, spec, maps)? {
                     let mut cloned = plan.clone();
                     cloned.inner.dynamic_delta = Some(new_spec);
-                    cloned.inner.digest =
-                        compute_patch_plan_digest(&cloned.inner, &Interner::new());
+                    cloned.inner.digest = compute_patch_plan_digest(&cloned.inner, interner);
                     shaken.splice_plans.push(cloned);
                 }
             }

@@ -52,17 +52,8 @@ pub(crate) fn translate_node(
             param_count,
             result_count,
         } => {
-            translate_lambda(
-                st,
-                jvp_rid,
-                nid,
-                body,
-                param_count,
-                result_count,
-                &inputs,
-                &outputs,
-                span,
-            );
+            let sig = (body, param_count, result_count);
+            translate_lambda_node(st, jvp_rid, nid, sig, (&inputs, &outputs), span);
             Ok(())
         }
         NodeKind::Gamma { branches } => {
@@ -104,6 +95,27 @@ pub(crate) fn translate_node(
         }
         NodeKind::Return => Ok(()),
     }
+}
+
+fn translate_lambda_node(
+    st: &mut JvpState<'_>,
+    jvp_rid: RegionId,
+    nid: NodeId,
+    (body, param_count, result_count): (RegionId, u32, u32),
+    (inputs, outputs): (&[ValueId], &[ValueId]),
+    span: Span,
+) {
+    translate_lambda(
+        st,
+        jvp_rid,
+        nid,
+        body,
+        param_count,
+        result_count,
+        inputs,
+        outputs,
+        span,
+    );
 }
 
 fn translate_const(

@@ -100,10 +100,11 @@ fn remap_dynamic_spec_opt(
 
 /// Copies and remaps all specialized attached plan tables (`theta_plans`,
 /// `frame_plans`, `patch_plans`, `splice_plans`, `stream_plans`) from `src`
-/// into `dst` in `O(|plans|)` time.
-pub fn copy_attached_plans(
+/// into `dst` in `O(|plans|)` time using `interner` for α-invariant patch/splice digests.
+pub fn copy_attached_plans_with_interner(
     src: &ZirModule,
     dst: &mut ZirModule,
+    interner: &Interner,
     map_val: impl Fn(ValueId) -> Option<ValueId>,
     map_func: impl Fn(FuncId) -> Option<FuncId>,
 ) {
@@ -117,7 +118,7 @@ pub fn copy_attached_plans(
                 if let Some(remapped) = remap_dynamic_spec_opt(spec, &map_val, &map_func) {
                     let mut cloned = plan.clone();
                     cloned.dynamic_delta = Some(remapped);
-                    cloned.digest = compute_patch_plan_digest(&cloned, &Interner::new());
+                    cloned.digest = compute_patch_plan_digest(&cloned, interner);
                     dst.patch_plans.push(cloned);
                 }
             }
@@ -130,13 +131,36 @@ pub fn copy_attached_plans(
                 if let Some(remapped) = remap_dynamic_spec_opt(spec, &map_val, &map_func) {
                     let mut cloned = plan.clone();
                     cloned.inner.dynamic_delta = Some(remapped);
-                    cloned.inner.digest =
-                        compute_patch_plan_digest(&cloned.inner, &Interner::new());
+                    cloned.inner.digest = compute_patch_plan_digest(&cloned.inner, interner);
                     dst.splice_plans.push(cloned);
                 }
             }
         }
     }
+}
+
+/// Copies and remaps all specialized attached plan tables from `src` into `dst`.
+///
+/// Prefer [`copy_attached_plans_with_interner`] when plans carry interned `Atom`/`Record` types.
+pub fn copy_attached_plans(
+    src: &ZirModule,
+    dst: &mut ZirModule,
+    map_val: impl Fn(ValueId) -> Option<ValueId>,
+    map_func: impl Fn(FuncId) -> Option<FuncId>,
+) {
+    copy_attached_plans_with_interner(src, dst, &Interner::new(), map_val, map_func);
+}
+
+/// Copies and remaps all specialized attached plan tables from `src` into `builder`
+/// using `interner` for α-invariant patch/splice digests.
+pub fn copy_attached_plans_into_builder_with_interner(
+    src: &ZirModule,
+    builder: &mut ModuleBuilder,
+    interner: &Interner,
+    map_val: impl Fn(ValueId) -> Option<ValueId>,
+    map_func: impl Fn(FuncId) -> Option<FuncId>,
+) {
+    copy_attached_plans_with_interner(src, builder.module_mut(), interner, map_val, map_func);
 }
 
 /// Copies and remaps all specialized attached plan tables from `src` into `builder`.

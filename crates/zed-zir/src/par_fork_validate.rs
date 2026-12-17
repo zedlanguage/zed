@@ -320,8 +320,9 @@ fn validate_par_fork_plan(
     index: usize,
     plan: &ParForkPlan,
 ) -> Result<(), ZirError> {
+    let err = |msg| plan_err("par_fork_plan", index, msg);
     let Some(node) = module.nodes.get(plan.node) else {
-        return Err(plan_err("par_fork_plan", index, "plan node out of bounds"));
+        return Err(err("plan node out of bounds"));
     };
     let NodeKind::ParFork {
         join_mode,
@@ -330,29 +331,16 @@ fn validate_par_fork_plan(
         branches,
     } = node.kind
     else {
-        return Err(plan_err(
-            "par_fork_plan",
-            index,
-            "target node is not ParFork",
-        ));
+        return Err(err("target node is not ParFork"));
     };
     if plan.branch_quanta.len() != branches.len() {
-        return Err(plan_err(
-            "par_fork_plan",
-            index,
-            "branch_quanta length mismatch",
-        ));
+        return Err(err("branch_quanta length mismatch"));
     }
     for &q in &plan.branch_quanta {
         validate_quantum("par_fork_plan", index, q)?;
     }
-    let has_guard = matches!(fork_mode, ForkMode::Guarded);
-    if has_guard != plan.guard.is_some() {
-        return Err(plan_err(
-            "par_fork_plan",
-            index,
-            "guard presence disagrees with ForkMode::Guarded",
-        ));
+    if matches!(fork_mode, ForkMode::Guarded) != plan.guard.is_some() {
+        return Err(err("guard presence disagrees with ForkMode::Guarded"));
     }
     if let Some(g) = plan.guard {
         if g.index() >= module.values.len() {
@@ -361,23 +349,14 @@ fn validate_par_fork_plan(
                 count: module.values.len(),
             });
         }
-        if module
+        let first_in = module
             .node_inputs(plan.node)
-            .and_then(|ins| ins.first().copied())
-            != Some(g)
-        {
-            return Err(plan_err(
-                "par_fork_plan",
-                index,
-                "ParFork guard does not match node input[0]",
-            ));
+            .and_then(|ins| ins.first().copied());
+        if first_in != Some(g) {
+            return Err(err("ParFork guard does not match node input[0]"));
         }
         if plan.cryptosafe {
-            return Err(plan_err(
-                "par_fork_plan",
-                index,
-                "cryptosafe ParFork forbids secret-dependent ForkGuard",
-            ));
+            return Err(err("cryptosafe ParFork forbids secret-dependent ForkGuard"));
         }
     }
     if plan.cryptosafe
@@ -385,9 +364,7 @@ fn validate_par_fork_plan(
             || (matches!(join_mode, JoinMode::CancelOnFalse | JoinMode::CancelOnTrue)
                 && fork_mode.is_parallel()))
     {
-        return Err(plan_err(
-            "par_fork_plan",
-            index,
+        return Err(err(
             "cryptosafe forbids SpeculativeSelect and parallel early-cancel",
         ));
     }
@@ -395,9 +372,7 @@ fn validate_par_fork_plan(
         && spec_arm_mask != 0
         && (plan.spec_mem_headroom_pct == 0 || plan.spec_mem_headroom_pct > 50)
     {
-        return Err(plan_err(
-            "par_fork_plan",
-            index,
+        return Err(err(
             "spec_mem_headroom_pct must lie in 1..=50 for SpeculativeSelect",
         ));
     }

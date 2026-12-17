@@ -251,7 +251,8 @@ pub use attached_plans::{
     COLL_PATCH_FLAG_ARRAY_EDITS, COLL_PATCH_FLAG_CHECK_OOB, COLL_PATCH_FLAG_MAP,
     COLL_PATCH_FLAG_MAY_UPDATE, COLL_PATCH_FLAG_RANKED, COLL_PATCH_FLAG_SPLICE,
     coll_patch_may_update, collect_metadata_value_deps, copy_attached_plans,
-    copy_attached_plans_into_builder,
+    copy_attached_plans_into_builder, copy_attached_plans_into_builder_with_interner,
+    copy_attached_plans_with_interner,
 };
 pub use builder::{ModuleBuilder, ParamSpec};
 pub use codec_bin::{
@@ -430,7 +431,8 @@ pub use theta::{
     eval_theta_plan_ref, lower_theta_plan_to_zir, validate_theta_plan,
 };
 pub use tree_shake::{
-    TreeShakeRoots, TreeShakeStats, compute_reachable_funcs, tree_shake_module, tree_shake_with_rc,
+    TreeShakeRoots, TreeShakeStats, compute_reachable_funcs, tree_shake_module,
+    tree_shake_module_with_interner, tree_shake_with_rc,
 };
 pub use type_test::{
     TYPE_TEST_SPEC_MAGIC, TypeTestCarrier, TypeTestNode, TypeTestSpec, decode_type_test_spec_value,

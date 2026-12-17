@@ -100,37 +100,30 @@ fn verify_single_gamma_restitute(
     tag: SymId,
     ext: &mut VerifyExt,
 ) -> Result<(), RcPlanError> {
+    let fail = |n, msg| rest_err(br_rid, Some(n), value, msg);
     let Some(guard) = detect_gamma_tag_guard(module, outcomes, gamma_nid, branches) else {
-        return Err(rest_err(
-            br_rid,
-            Some(gamma_nid),
-            value,
+        return Err(fail(
+            gamma_nid,
             "Gamma Restitute without valid tag-guard discriminator",
         ));
     };
     if guard.source_node != source_node || guard.tag != tag || guard.matched_branch != br_idx {
-        return Err(rest_err(
-            br_rid,
-            Some(gamma_nid),
-            value,
+        return Err(fail(
+            gamma_nid,
             "Gamma Restitute source_node, tag, or branch does not match guard",
         ));
     }
     let other_br = brs[guard.other_branch];
     let (v_parent, fwd_slot) = resolve_gamma_restitute_parent(module, br_rid, gamma_inputs, value)?;
     let Some(src_slot) = single_owned_call_slot(module, plan, source_node, v_parent) else {
-        return Err(rest_err(
-            br_rid,
-            Some(source_node),
-            value,
+        return Err(fail(
+            source_node,
             "Gamma Restitute value is not a unique Owned input of source_node",
         ));
     };
     if outcomes.node_untouched_tags(module, source_node, src_slot) != vec![tag] {
-        return Err(rest_err(
-            br_rid,
-            Some(source_node),
-            value,
+        return Err(fail(
+            source_node,
             "source_node outcome summary does not prove sole untouched tag for Gamma Restitute",
         ));
     }
@@ -138,10 +131,8 @@ fn verify_single_gamma_restitute(
         .gamma_restituted_sources
         .insert((source_node, v_parent, tag))
     {
-        return Err(rest_err(
-            br_rid,
-            Some(gamma_nid),
-            value,
+        return Err(fail(
+            gamma_nid,
             "duplicate Gamma Restitute for the same (source_node, value, tag)",
         ));
     }

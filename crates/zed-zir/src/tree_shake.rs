@@ -16,6 +16,7 @@ mod rebuild;
 mod tables;
 
 use zed_ds::Id;
+use zed_intern::Interner;
 
 use crate::error::ZirError;
 use crate::ir::{ApplyTarget, FuncId, IdSpan, NodeKind, RegionId, ZirModule};
@@ -28,14 +29,9 @@ use self::rebuild::rebuild_shaken_module;
 /// Root-set selection policy for post-specialization IR tree-shaking.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeShakeRoots {
-    /// Retain `module.entry` (when present) and every `FuncDef` with `exported == true`.
-    ///
-    /// Handles executables (`entry` + optional exports), libraries (`entry == None`,
-    /// exported API functions only), and mixed modules uniformly.
+    /// Retain `module.entry` (when present) and every exported `FuncDef`.
     EntryAndExported,
-    /// Retain strictly the caller-specified root [`FuncId`] list.
-    ///
-    /// Fails closed with [`ZirError::FuncOutOfBounds`] if any root handle is out of bounds.
+    /// Retain strictly the caller-specified root [`FuncId`] list (fails closed if OOB).
     Explicit(Vec<FuncId>),
 }
 
@@ -101,12 +97,7 @@ pub(super) struct Reachability {
 }
 
 /// Computes which functions in `module` are transitively reachable from `roots`
-/// using a strictly iterative `O(V + E)` worklist (zero native recursion).
-///
-/// Traces direct calls (`ApplyTarget::Direct`) inside every reachable function
-/// and all nested structured regions (`Lambda`, `Gamma`, `Theta`, `ElseHandle`,
-/// `ParBool`, `ParFork`, `DagSchedule`), as well as `update_lambda` handles on
-/// reachable dynamic `PatchPlan` / `SplicePlan` descriptors.
+/// via an iterative `O(V + E)` worklist across all nested regions and dynamic patches.
 pub fn compute_reachable_funcs(
     module: &ZirModule,
     roots: &TreeShakeRoots,
@@ -116,14 +107,11 @@ pub fn compute_reachable_funcs(
 }
 
 /// Eliminates unreachable functions, regions, nodes, values, constants, and
-/// dead metadata from `module`, returning a strictly valid densely-remapped
-/// [`ZirModule`] together with [`TreeShakeStats`].
-///
-/// Uses an identity fast path when all functions, regions, and nodes are
-/// reachable (`funcs_removed == 0`), avoiding arena reconstruction.
-pub fn tree_shake_module(
+/// dead metadata from `module`, recomputing dynamic patch/splice digests with `interner`.
+pub fn tree_shake_module_with_interner(
     module: &ZirModule,
     roots: &TreeShakeRoots,
+    interner: &Interner,
 ) -> Result<(ZirModule, TreeShakeStats), ZirError> {
     let reach = compute_reachability(module, roots)?;
     let funcs_before = module.funcs.len();
@@ -131,10 +119,11 @@ pub fn tree_shake_module(
         && reach.live_regions == module.regions.len()
         && reach.live_nodes == module.nodes.len()
     {
-        let mut func_remap = Vec::with_capacity(funcs_before);
-        for (fid, _) in module.funcs.iter_enumerated() {
-            func_remap.push(Some(fid));
-        }
+        let func_remap = module
+            .funcs
+            .iter_enumerated()
+            .map(|(f, _)| Some(f))
+            .collect();
         let stats = TreeShakeStats {
             funcs_before,
             funcs_after: funcs_before,
@@ -145,7 +134,15 @@ pub fn tree_shake_module(
         };
         return Ok((module.clone(), stats));
     }
-    rebuild_shaken_module(module, &reach)
+    rebuild_shaken_module(module, &reach, interner)
+}
+
+/// Eliminates unreachable entities from `module` (identity fast path when all live).
+pub fn tree_shake_module(
+    module: &ZirModule,
+    roots: &TreeShakeRoots,
+) -> Result<(ZirModule, TreeShakeStats), ZirError> {
+    tree_shake_module_with_interner(module, roots, &Interner::new())
 }
 
 /// Runs [`tree_shake_module`], re-plans exact Perceus reference counting via

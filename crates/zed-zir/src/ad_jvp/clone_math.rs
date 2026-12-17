@@ -26,80 +26,117 @@ pub(crate) fn collect_needed_math_clones(
     let mut entries: Vec<(FuncId, Option<JvpMathOp>)> = Vec::new();
     let mut seen: FastHashSet<FuncId> = FastHashSet::default();
     let mut queue: Vec<FuncId> = Vec::new();
-    let seed_op = |op: JvpMathOp,
-                   seen: &mut FastHashSet<FuncId>,
-                   entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
-                   queue: &mut Vec<FuncId>| {
-        if let Some(fid) = config.math.lookup_op(op)
-            && seen.insert(fid)
-        {
-            entries.push((fid, Some(op)));
-            queue.push(fid);
-        }
-    };
-    let seed_with_companion = |fid: FuncId,
-                               op: JvpMathOp,
-                               seen: &mut FastHashSet<FuncId>,
-                               entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
-                               queue: &mut Vec<FuncId>| {
-        if matches!(op, JvpMathOp::Min | JvpMathOp::Max) {
-            return;
-        }
-        if seen.insert(fid) {
-            entries.push((fid, Some(op)));
-            queue.push(fid);
-        }
-        match op {
-            JvpMathOp::Sin => seed_op(JvpMathOp::Cos, seen, entries, queue),
-            JvpMathOp::Cos => seed_op(JvpMathOp::Sin, seen, entries, queue),
-            _ => {}
-        }
-    };
-
     if root.is_none() {
         for (fid, op) in config.math.iter_funcs() {
-            seed_with_companion(fid, op, &mut seen, &mut entries, &mut queue);
+            seed_math_with_companion(config, fid, op, &mut seen, &mut entries, &mut queue);
         }
     } else {
-        let mut reg_seen: FastHashSet<RegionId> = FastHashSet::default();
-        let mut reg_stack: Vec<RegionId> = Vec::new();
-        for &fid in target_funcs {
-            if let Some(op) = config.math.lookup_func(fid) {
-                seed_with_companion(fid, op, &mut seen, &mut entries, &mut queue);
-                continue;
-            }
-            if let Some(fdef) = src.funcs.get(fid)
-                && reg_seen.insert(fdef.body)
-            {
-                reg_stack.push(fdef.body);
-            }
+        scan_target_math_seeds(
+            src,
+            target_funcs,
+            config,
+            &mut seen,
+            &mut entries,
+            &mut queue,
+        );
+    }
+
+    close_transitive_math_callees(src, config, &mut seen, &mut entries, &mut queue);
+    entries.sort_by_key(|(fid, _)| *fid);
+    entries
+}
+
+fn seed_math_op(
+    config: &JvpConfig,
+    op: JvpMathOp,
+    seen: &mut FastHashSet<FuncId>,
+    entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
+    queue: &mut Vec<FuncId>,
+) {
+    if let Some(fid) = config.math.lookup_op(op)
+        && seen.insert(fid)
+    {
+        entries.push((fid, Some(op)));
+        queue.push(fid);
+    }
+}
+
+fn seed_math_with_companion(
+    config: &JvpConfig,
+    fid: FuncId,
+    op: JvpMathOp,
+    seen: &mut FastHashSet<FuncId>,
+    entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
+    queue: &mut Vec<FuncId>,
+) {
+    if matches!(op, JvpMathOp::Min | JvpMathOp::Max) {
+        return;
+    }
+    if seen.insert(fid) {
+        entries.push((fid, Some(op)));
+        queue.push(fid);
+    }
+    match op {
+        JvpMathOp::Sin => seed_math_op(config, JvpMathOp::Cos, seen, entries, queue),
+        JvpMathOp::Cos => seed_math_op(config, JvpMathOp::Sin, seen, entries, queue),
+        _ => {}
+    }
+}
+
+fn scan_target_math_seeds(
+    src: &ZirModule,
+    target_funcs: &[FuncId],
+    config: &JvpConfig,
+    seen: &mut FastHashSet<FuncId>,
+    entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
+    queue: &mut Vec<FuncId>,
+) {
+    let mut reg_seen: FastHashSet<RegionId> = FastHashSet::default();
+    let mut reg_stack: Vec<RegionId> = Vec::new();
+    for &fid in target_funcs {
+        if let Some(op) = config.math.lookup_func(fid) {
+            seed_math_with_companion(config, fid, op, seen, entries, queue);
+            continue;
         }
-        while let Some(rid) = reg_stack.pop() {
-            for &nid in src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
-                let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
-                    continue;
-                };
-                match kind {
-                    NodeKind::Apply {
-                        target: ApplyTarget::Direct(callee),
-                    } => {
-                        if let Some(op) = config.math.lookup_func(callee) {
-                            seed_with_companion(callee, op, &mut seen, &mut entries, &mut queue);
-                        }
+        if let Some(fdef) = src.funcs.get(fid)
+            && reg_seen.insert(fdef.body)
+        {
+            reg_stack.push(fdef.body);
+        }
+    }
+    while let Some(rid) = reg_stack.pop() {
+        for &nid in src.regions.get(rid).map_or(&[][..], |r| &r.nodes) {
+            let Some(kind) = src.nodes.get(nid).map(|n| n.kind) else {
+                continue;
+            };
+            match kind {
+                NodeKind::Apply {
+                    target: ApplyTarget::Direct(callee),
+                } => {
+                    if let Some(op) = config.math.lookup_func(callee) {
+                        seed_math_with_companion(config, callee, op, seen, entries, queue);
                     }
-                    NodeKind::Prim(PrimOp::Pow) => {
-                        seed_op(JvpMathOp::Log, &mut seen, &mut entries, &mut queue);
-                    }
-                    other => for_each_child_region(src, other, |ch| {
-                        if reg_seen.insert(ch) {
-                            reg_stack.push(ch);
-                        }
-                    }),
                 }
+                NodeKind::Prim(PrimOp::Pow) => {
+                    seed_math_op(config, JvpMathOp::Log, seen, entries, queue);
+                }
+                other => for_each_child_region(src, other, |ch| {
+                    if reg_seen.insert(ch) {
+                        reg_stack.push(ch);
+                    }
+                }),
             }
         }
     }
+}
 
+fn close_transitive_math_callees(
+    src: &ZirModule,
+    config: &JvpConfig,
+    seen: &mut FastHashSet<FuncId>,
+    entries: &mut Vec<(FuncId, Option<JvpMathOp>)>,
+    queue: &mut Vec<FuncId>,
+) {
     let mut reg_seen: FastHashSet<RegionId> = FastHashSet::default();
     let mut reg_stack: Vec<RegionId> = Vec::new();
     while let Some(fid) = queue.pop() {
@@ -131,8 +168,6 @@ pub(crate) fn collect_needed_math_clones(
             }
         }
     }
-    entries.sort_by_key(|(fid, _)| *fid);
-    entries
 }
 
 /// Clones `orig_rid` verbatim into `dst_rid` using the shared iterative worklist.

@@ -1,12 +1,12 @@
 //! Extended payload-free [`PrimOp`] binary wire tags and canonical text names
-//! (tags `50..=89` and `91..=122`; tag `90` is reserved for parameterized
+//! (tags `50..=89` and `91..=129`; tag `90` is reserved for parameterized
 //! [`PrimOp::TargetHasIntrinsic`]) split from [`crate::prim_meta`] to keep metadata compact.
 
 #![forbid(unsafe_code)]
 
 use crate::ir::PrimOp;
 
-pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
+const fn prim_ext_meta_lo(op: PrimOp) -> Option<(u8, &'static str)> {
     match op {
         PrimOp::SetMake => Some((50, "set-make")),
         PrimOp::SetInsert => Some((51, "set-insert")),
@@ -48,6 +48,12 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::JoinNWay => Some((87, "join-nway")),
         PrimOp::BoxAllocZeroed => Some((88, "box-alloc-zeroed")),
         PrimOp::WriteHoleSlot => Some((89, "write-hole-slot")),
+        _ => None,
+    }
+}
+
+const fn prim_ext_meta_hi(op: PrimOp) -> Option<(u8, &'static str)> {
+    match op {
         PrimOp::StrFromCodepoint => Some((91, "str-from-codepoint")),
         PrimOp::StrCharAt => Some((92, "str-char-at")),
         PrimOp::StrSlice => Some((93, "str-slice")),
@@ -65,10 +71,10 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
         PrimOp::StrSplit => Some((105, "str-split")),
         PrimOp::StrLower => Some((106, "str-lower")),
         PrimOp::StrUpper => Some((107, "str-upper")),
-        PrimOp::CodecApply => Some((109, "codec-apply")),
-        PrimOp::DbspApply => Some((111, "dbsp-apply")),
         PrimOp::StrTrim => Some((108, "str-trim")),
+        PrimOp::CodecApply => Some((109, "codec-apply")),
         PrimOp::ParFold => Some((110, "par-fold")),
+        PrimOp::DbspApply => Some((111, "dbsp-apply")),
         PrimOp::CollPatch => Some((112, "coll-patch")),
         PrimOp::KeypathShow => Some((113, "keypath-show")),
         PrimOp::KeypathOrigin => Some((114, "keypath-origin")),
@@ -91,7 +97,14 @@ pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str
     }
 }
 
-pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
+pub(crate) const fn prim_ext_simple_meta(op: PrimOp) -> Option<(u8, &'static str)> {
+    match prim_ext_meta_lo(op) {
+        Some(m) => Some(m),
+        None => prim_ext_meta_hi(op),
+    }
+}
+
+const fn prim_from_ext_tag_lo(tag: u8) -> Option<PrimOp> {
     match tag {
         50 => Some(PrimOp::SetMake),
         51 => Some(PrimOp::SetInsert),
@@ -133,6 +146,12 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         87 => Some(PrimOp::JoinNWay),
         88 => Some(PrimOp::BoxAllocZeroed),
         89 => Some(PrimOp::WriteHoleSlot),
+        _ => None,
+    }
+}
+
+const fn prim_from_ext_tag_hi(tag: u8) -> Option<PrimOp> {
+    match tag {
         91 => Some(PrimOp::StrFromCodepoint),
         92 => Some(PrimOp::StrCharAt),
         93 => Some(PrimOp::StrSlice),
@@ -150,10 +169,10 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
         105 => Some(PrimOp::StrSplit),
         106 => Some(PrimOp::StrLower),
         107 => Some(PrimOp::StrUpper),
-        109 => Some(PrimOp::CodecApply),
-        111 => Some(PrimOp::DbspApply),
         108 => Some(PrimOp::StrTrim),
+        109 => Some(PrimOp::CodecApply),
         110 => Some(PrimOp::ParFold),
+        111 => Some(PrimOp::DbspApply),
         112 => Some(PrimOp::CollPatch),
         113 => Some(PrimOp::KeypathShow),
         114 => Some(PrimOp::KeypathOrigin),
@@ -176,7 +195,15 @@ pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
     }
 }
 
-pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
+pub(crate) const fn prim_from_ext_tag(tag: u8) -> Option<PrimOp> {
+    if tag < 90 {
+        prim_from_ext_tag_lo(tag)
+    } else {
+        prim_from_ext_tag_hi(tag)
+    }
+}
+
+fn prim_from_ext_text_lo(name: &str) -> Option<PrimOp> {
     match name {
         "set-make" => Some(PrimOp::SetMake),
         "set-insert" => Some(PrimOp::SetInsert),
@@ -218,6 +245,12 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "join-nway" => Some(PrimOp::JoinNWay),
         "box-alloc-zeroed" => Some(PrimOp::BoxAllocZeroed),
         "write-hole-slot" => Some(PrimOp::WriteHoleSlot),
+        _ => None,
+    }
+}
+
+fn prim_from_ext_text_hi(name: &str) -> Option<PrimOp> {
+    match name {
         "str-from-codepoint" => Some(PrimOp::StrFromCodepoint),
         "str-char-at" => Some(PrimOp::StrCharAt),
         "str-slice" => Some(PrimOp::StrSlice),
@@ -235,10 +268,10 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "str-split" => Some(PrimOp::StrSplit),
         "str-lower" => Some(PrimOp::StrLower),
         "str-upper" => Some(PrimOp::StrUpper),
-        "codec-apply" => Some(PrimOp::CodecApply),
-        "dbsp-apply" => Some(PrimOp::DbspApply),
         "str-trim" => Some(PrimOp::StrTrim),
+        "codec-apply" => Some(PrimOp::CodecApply),
         "par-fold" => Some(PrimOp::ParFold),
+        "dbsp-apply" => Some(PrimOp::DbspApply),
         "coll-patch" => Some(PrimOp::CollPatch),
         "keypath-show" => Some(PrimOp::KeypathShow),
         "keypath-origin" => Some(PrimOp::KeypathOrigin),
@@ -259,6 +292,10 @@ pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
         "str-join" => Some(PrimOp::StrJoin),
         _ => None,
     }
+}
+
+pub(crate) fn prim_from_ext_text(name: &str) -> Option<PrimOp> {
+    prim_from_ext_text_lo(name).or_else(|| prim_from_ext_text_hi(name))
 }
 
 #[cfg(test)]

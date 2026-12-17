@@ -191,111 +191,60 @@ fn decode_ty_tag(
         vals.push(prim);
         return Ok(());
     }
-    match tag {
-        9 => {
-            let opt = match r.read_u8()? {
-                0 => None,
-                1 => Some(interner.intern(r.read_str()?)),
-                _ => {
-                    return Err(ThetaError::Codec {
-                        reason: "invalid atom option tag",
-                    });
-                }
-            };
-            vals.push(ZirType::Atom(opt));
-        }
-        10 => vals.push(ZirType::State(interner.intern(r.read_str()?))),
-        11 => {
-            let n = r.read_count()?;
-            schedule_ty_list(
-                r.remaining(),
-                work,
-                open_depth,
-                pending_reads,
-                TyBuild::FinishTuple(0),
-                n,
-            )?;
-        }
+    if tag == 9 {
+        let opt = match r.read_u8()? {
+            0 => None,
+            1 => Some(interner.intern(r.read_str()?)),
+            _ => {
+                return Err(ThetaError::Codec {
+                    reason: "invalid atom option tag",
+                });
+            }
+        };
+        vals.push(ZirType::Atom(opt));
+        return Ok(());
+    }
+    if tag == 10 {
+        vals.push(ZirType::State(interner.intern(r.read_str()?)));
+        return Ok(());
+    }
+    let (finish, count) = match tag {
+        11 => (TyBuild::FinishTuple(0), r.read_count()?),
         12 => {
             let n = r.read_count()?;
             let mut names = Vec::with_capacity(n);
             for _ in 0..n {
                 names.push(interner.intern(r.read_str()?));
             }
-            schedule_ty_list(
-                r.remaining(),
-                work,
-                open_depth,
-                pending_reads,
-                TyBuild::FinishRecord(names),
-                n,
-            )?;
+            (TyBuild::FinishRecord(names), n)
         }
-        13 => schedule_ty_list(
-            r.remaining(),
-            work,
-            open_depth,
-            pending_reads,
-            TyBuild::FinishArray,
-            1,
-        )?,
-        14 => schedule_ty_list(
-            r.remaining(),
-            work,
-            open_depth,
-            pending_reads,
-            TyBuild::FinishMap,
-            2,
-        )?,
-        15 => schedule_ty_list(
-            r.remaining(),
-            work,
-            open_depth,
-            pending_reads,
-            TyBuild::FinishSet,
-            1,
-        )?,
-        16 => schedule_ty_list(
-            r.remaining(),
-            work,
-            open_depth,
-            pending_reads,
-            TyBuild::FinishRange,
-            1,
-        )?,
+        13 => (TyBuild::FinishArray, 1),
+        14 => (TyBuild::FinishMap, 2),
+        15 => (TyBuild::FinishSet, 1),
+        16 => (TyBuild::FinishRange, 1),
         17 => {
             let p = r.read_count()?;
             let rc = r.read_count()?;
             let total = p.checked_add(rc).ok_or(ThetaError::Codec {
                 reason: "ZirType function arity overflow",
             })?;
-            schedule_ty_list(
-                r.remaining(),
-                work,
-                open_depth,
-                pending_reads,
-                TyBuild::FinishFunction { p, r: rc },
-                total,
-            )?;
+            (TyBuild::FinishFunction { p, r: rc }, total)
         }
-        18 => {
-            let n = r.read_count()?;
-            schedule_ty_list(
-                r.remaining(),
-                work,
-                open_depth,
-                pending_reads,
-                TyBuild::FinishUnion(0),
-                n,
-            )?;
-        }
+        18 => (TyBuild::FinishUnion(0), r.read_count()?),
         _ => {
             return Err(ThetaError::Codec {
                 reason: "invalid ZirType tag",
             });
         }
-    }
-    Ok(())
+    };
+    schedule_ty_list(
+        r.remaining(),
+        work,
+        open_depth,
+        pending_reads,
+        finish,
+        count,
+    )
 }
 
 fn decode_primitive_ty(tag: u8) -> Option<ZirType> {

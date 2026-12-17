@@ -237,83 +237,99 @@ pub(crate) fn box_alloc_zeroed_layout(
 /// borrows (`Seq*`, `ArraySlice`, `SetUnion`/`Inter`/`Diff`, `BytesSlice`/`Concat`,
 /// `Reindex`, `Group`, `Discard`, `MapInverse`, `MapImage`, `Classes`, `Join*`,
 /// `PrefixScan`). Holds for non-atom operands only (see `mark_atom_passthrough_reads`).
+const fn prim_is_non_retaining_scalar_or_coll(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::Sub
+            | PrimOp::Mul
+            | PrimOp::Div
+            | PrimOp::Mod
+            | PrimOp::Neg
+            | PrimOp::Abs
+            | PrimOp::Pow
+            | PrimOp::Eq
+            | PrimOp::Ne
+            | PrimOp::Lt
+            | PrimOp::Le
+            | PrimOp::Gt
+            | PrimOp::Ge
+            | PrimOp::And
+            | PrimOp::Or
+            | PrimOp::Not
+            | PrimOp::Xor
+            | PrimOp::BitAnd
+            | PrimOp::BitOr
+            | PrimOp::BitXor
+            | PrimOp::BitNot
+            | PrimOp::Shl
+            | PrimOp::Shr
+            | PrimOp::ArrayLen
+            | PrimOp::MapLen
+            | PrimOp::SetLen
+            | PrimOp::BytesLen
+            | PrimOp::RangeLen
+            | PrimOp::MapContains
+            | PrimOp::SetContains
+            | PrimOp::RangeContains
+            | PrimOp::BytesGet
+            | PrimOp::RangeGet
+            | PrimOp::TupleGet(_)
+            | PrimOp::ArrayGet
+            | PrimOp::RecordGet(_)
+            | PrimOp::AtomPayload
+            | PrimOp::AtomTag
+            | PrimOp::AtomIs(_)
+            | PrimOp::IsAnyAtom
+            | PrimOp::ParFold
+    )
+}
+
+const fn prim_is_non_retaining_str_or_meta(op: PrimOp) -> bool {
+    matches!(
+        op,
+        PrimOp::StrFromCodepoint
+            | PrimOp::StrCharAt
+            | PrimOp::StrByteAt
+            | PrimOp::StrLen
+            | PrimOp::StrByteLen
+            | PrimOp::StrBytes
+            | PrimOp::CodecApply
+            | PrimOp::DbspApply
+            | PrimOp::KeypathShow
+            | PrimOp::KeypathOrigin
+            | PrimOp::KeypathOriginShow
+            | PrimOp::KeypathShard
+            | PrimOp::KeypathEntries
+            | PrimOp::GrammarParse
+            | PrimOp::GrammarSerialize
+            | PrimOp::GrammarParseRecover
+            | PrimOp::StoreOp
+            | PrimOp::StrFromBytes
+            | PrimOp::CastToInt
+            | PrimOp::CastToF64
+            | PrimOp::CastToF32
+            | PrimOp::CastFloatFormat
+            | PrimOp::StrCodepoints
+            | PrimOp::StrSplit
+            | PrimOp::StrJoin
+            | PrimOp::StrLower
+            | PrimOp::StrUpper
+            | PrimOp::StrTrim
+            | PrimOp::StrNfc
+            | PrimOp::StrNfd
+            | PrimOp::StrNfkc
+            | PrimOp::StrNfkd
+    )
+}
+
+/// Returns `true` iff input `slot` of `op` is a non-retaining borrow read.
 #[inline]
 #[must_use]
 pub const fn prim_is_non_retaining_read(op: PrimOp, slot: usize) -> bool {
+    if prim_is_non_retaining_scalar_or_coll(op) || prim_is_non_retaining_str_or_meta(op) {
+        return true;
+    }
     match op {
-        PrimOp::Sub
-        | PrimOp::Mul
-        | PrimOp::Div
-        | PrimOp::Mod
-        | PrimOp::Neg
-        | PrimOp::Abs
-        | PrimOp::Pow
-        | PrimOp::Eq
-        | PrimOp::Ne
-        | PrimOp::Lt
-        | PrimOp::Le
-        | PrimOp::Gt
-        | PrimOp::Ge
-        | PrimOp::And
-        | PrimOp::Or
-        | PrimOp::Not
-        | PrimOp::Xor
-        | PrimOp::BitAnd
-        | PrimOp::BitOr
-        | PrimOp::BitXor
-        | PrimOp::BitNot
-        | PrimOp::Shl
-        | PrimOp::Shr
-        | PrimOp::ArrayLen
-        | PrimOp::MapLen
-        | PrimOp::SetLen
-        | PrimOp::BytesLen
-        | PrimOp::StrFromCodepoint
-        | PrimOp::StrCharAt
-        | PrimOp::StrByteAt
-        | PrimOp::StrLen
-        | PrimOp::StrByteLen
-        | PrimOp::StrBytes
-        | PrimOp::CodecApply
-        | PrimOp::DbspApply
-        | PrimOp::KeypathShow
-        | PrimOp::KeypathOrigin
-        | PrimOp::KeypathOriginShow
-        | PrimOp::KeypathShard
-        | PrimOp::KeypathEntries
-        | PrimOp::GrammarParse
-        | PrimOp::GrammarSerialize
-        | PrimOp::GrammarParseRecover
-        | PrimOp::StoreOp
-        | PrimOp::StrFromBytes
-        | PrimOp::CastToInt
-        | PrimOp::CastToF64
-        | PrimOp::CastToF32
-        | PrimOp::CastFloatFormat
-        | PrimOp::StrCodepoints
-        | PrimOp::StrSplit
-        | PrimOp::StrJoin
-        | PrimOp::StrLower
-        | PrimOp::StrUpper
-        | PrimOp::StrTrim
-        | PrimOp::StrNfc
-        | PrimOp::StrNfd
-        | PrimOp::StrNfkc
-        | PrimOp::StrNfkd
-        | PrimOp::RangeLen
-        | PrimOp::MapContains
-        | PrimOp::SetContains
-        | PrimOp::RangeContains
-        | PrimOp::BytesGet
-        | PrimOp::RangeGet
-        | PrimOp::TupleGet(_)
-        | PrimOp::ArrayGet
-        | PrimOp::RecordGet(_)
-        | PrimOp::AtomPayload
-        | PrimOp::AtomTag
-        | PrimOp::AtomIs(_)
-        | PrimOp::IsAnyAtom
-        | PrimOp::ParFold => true,
         PrimOp::MapGet => slot == 0,
         PrimOp::RtCompile => slot < 3,
         PrimOp::ArraySet | PrimOp::MapRemove | PrimOp::SetRemove => slot == 1,

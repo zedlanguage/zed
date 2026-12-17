@@ -283,24 +283,7 @@ fn run_forward_one(
             let pv = st.builder.emit_const(fwd.dst_rid, cv, fact, span);
             fwd.record_primal(st, orig_out, pv);
         }
-        NodeKind::LoadParam { index } => {
-            let [orig_out] = st
-                .builder
-                .expect_n(outputs, nid, "LoadParam expects 1 output");
-            let Some(&orig_param) = st
-                .src
-                .regions
-                .get(orig_rid)
-                .and_then(|r| r.params.get(index as usize))
-            else {
-                return Err(VjpError::MalformedOperand {
-                    node: nid,
-                    reason: "out-of-bounds LoadParam index in VJP",
-                });
-            };
-            let pv = fwd.primal(orig_param);
-            fwd.record_primal(st, orig_out, pv);
-        }
+        NodeKind::LoadParam { index } => fwd_load_param(st, orig_rid, nid, index, outputs, fwd)?,
         NodeKind::Prim(op) => fwd_prim_node(st, fwd, nid, op, inputs, outputs, nd, span)?,
         NodeKind::Apply { target } => fwd_apply(st, fwd, nid, target, inputs, outputs, span)?,
         NodeKind::Lambda {
@@ -342,6 +325,33 @@ fn run_forward_one(
         }
         NodeKind::Return => {}
     }
+    Ok(())
+}
+
+fn fwd_load_param(
+    st: &mut VjpState<'_>,
+    orig_rid: RegionId,
+    nid: NodeId,
+    index: u32,
+    outputs: &[ValueId],
+    fwd: &mut FwdRegionState,
+) -> Result<(), VjpError> {
+    let [orig_out] = st
+        .builder
+        .expect_n(outputs, nid, "LoadParam expects 1 output");
+    let Some(&orig_param) = st
+        .src
+        .regions
+        .get(orig_rid)
+        .and_then(|r| r.params.get(index as usize))
+    else {
+        return Err(VjpError::MalformedOperand {
+            node: nid,
+            reason: "out-of-bounds LoadParam index in VJP",
+        });
+    };
+    let pv = fwd.primal(orig_param);
+    fwd.record_primal(st, orig_out, pv);
     Ok(())
 }
 

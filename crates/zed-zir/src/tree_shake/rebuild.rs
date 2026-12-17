@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use zed_ds::Id;
+use zed_intern::Interner;
 
 use crate::error::ZirError;
 use crate::facts::AliasClass;
@@ -20,6 +21,7 @@ use super::{Reachability, TreeShakeStats};
 pub(super) fn rebuild_shaken_module(
     module: &ZirModule,
     reach: &Reachability,
+    interner: &Interner,
 ) -> Result<(ZirModule, TreeShakeStats), ZirError> {
     let mut maps = RemapTables::build(module, reach)?;
     let mut shaken = ZirModule::new();
@@ -33,7 +35,7 @@ pub(super) fn rebuild_shaken_module(
     rebuild_regions(module, &maps, &mut shaken)?;
     rebuild_nodes(module, &maps, &mut shaken)?;
     rebuild_values_and_facts(module, &maps, &mut shaken)?;
-    remap_metadata_and_plans(module, &maps, &mut shaken)?;
+    remap_metadata_and_plans(module, &maps, interner, &mut shaken)?;
 
     let funcs_before = module.funcs.len();
     let funcs_after = shaken.funcs.len();

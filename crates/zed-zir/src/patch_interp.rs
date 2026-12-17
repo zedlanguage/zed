@@ -207,22 +207,7 @@ fn step_node(
         .node_inputs(nid)
         .ok_or(eval_err("node inputs out of bounds"))?;
     match node.kind {
-        NodeKind::Const(cid) => {
-            let c = module
-                .const_val(cid)
-                .ok_or(eval_err("const out of bounds"))?;
-            let v = match c {
-                ConstVal::Bool(b) => VmVal::Bool(*b),
-                ConstVal::Int(i) => VmVal::Int(
-                    i.to_i64()
-                        .ok_or(eval_err("integer constant outside i64 patch domain"))?,
-                ),
-                ConstVal::Atom(s) => VmVal::Atom(*s),
-                _ => return Err(eval_err("unsupported ConstVal in patch VM")),
-            };
-            bind_node_outputs(module, nid, &[v], vals)?;
-            Ok(None)
-        }
+        NodeKind::Const(cid) => step_const_node(module, nid, cid, vals),
         NodeKind::Prim(op) => {
             let args = read_vals(vals, inputs)?;
             let out = eval_prim(op, &args, atom_map)?;
@@ -275,6 +260,28 @@ fn step_node(
         }
         _ => Err(eval_err("unsupported NodeKind in patch VM")),
     }
+}
+
+fn step_const_node(
+    module: &ZirModule,
+    nid: NodeId,
+    cid: crate::ir::ConstId,
+    vals: &mut VmEnv,
+) -> Result<Option<Frame>, PatchPlanError> {
+    let c = module
+        .const_val(cid)
+        .ok_or(eval_err("const out of bounds"))?;
+    let v = match c {
+        ConstVal::Bool(b) => VmVal::Bool(*b),
+        ConstVal::Int(i) => VmVal::Int(
+            i.to_i64()
+                .ok_or(eval_err("integer constant outside i64 patch domain"))?,
+        ),
+        ConstVal::Atom(s) => VmVal::Atom(*s),
+        _ => return Err(eval_err("unsupported ConstVal in patch VM")),
+    };
+    bind_node_outputs(module, nid, &[v], vals)?;
+    Ok(None)
 }
 
 fn step_gamma_node(

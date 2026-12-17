@@ -282,54 +282,63 @@ pub enum PrimOp {
 }
 
 impl PrimOp {
+    const fn is_unary_arity(self) -> bool {
+        matches!(
+            self,
+            Self::Neg
+                | Self::Abs
+                | Self::Not
+                | Self::BitNot
+                | Self::TupleGet(_)
+                | Self::ArrayLen
+                | Self::ArrayPop
+                | Self::MapLen
+                | Self::MapKeys
+                | Self::MapValues
+                | Self::MapInverse
+                | Self::MapImage
+                | Self::Classes
+                | Self::SeqOrderedValues
+                | Self::SetLen
+                | Self::BytesLen
+                | Self::StrFromCodepoint
+                | Self::StrLen
+                | Self::StrByteLen
+                | Self::StrBytes
+                | Self::StrFromBytes
+                | Self::CastToInt
+                | Self::CastToF64
+                | Self::CastToF32
+                | Self::CastToStr
+                | Self::CastF32ToStr
+                | Self::StrCodepoints
+                | Self::StrLower
+                | Self::StrUpper
+                | Self::StrTrim
+                | Self::StrNfc
+                | Self::StrNfd
+                | Self::StrNfkc
+                | Self::StrNfkd
+                | Self::RangeMakeOpen
+                | Self::RangeLen
+                | Self::AtomTag
+                | Self::AtomPayload
+                | Self::AtomIs(_)
+                | Self::IsAnyAtom
+                | Self::RecordGet(_)
+                | Self::KeypathOriginShow
+                | Self::KeypathEntries
+        )
+    }
+
     /// Returns the input arity rule for this primitive operation.
     #[must_use]
     pub const fn arity(self) -> PrimArity {
+        if self.is_unary_arity() {
+            return PrimArity::Exact(1);
+        }
         match self {
             Self::TargetHasIntrinsic(_) => PrimArity::Exact(0),
-            Self::Neg
-            | Self::Abs
-            | Self::Not
-            | Self::BitNot
-            | Self::TupleGet(_)
-            | Self::ArrayLen
-            | Self::ArrayPop
-            | Self::MapLen
-            | Self::MapKeys
-            | Self::MapValues
-            | Self::MapInverse
-            | Self::MapImage
-            | Self::Classes
-            | Self::SeqOrderedValues
-            | Self::SetLen
-            | Self::BytesLen
-            | Self::StrFromCodepoint
-            | Self::StrLen
-            | Self::StrByteLen
-            | Self::StrBytes
-            | Self::StrFromBytes
-            | Self::CastToInt
-            | Self::CastToF64
-            | Self::CastToF32
-            | Self::CastToStr
-            | Self::CastF32ToStr
-            | Self::StrCodepoints
-            | Self::StrLower
-            | Self::StrUpper
-            | Self::StrTrim
-            | Self::StrNfc
-            | Self::StrNfd
-            | Self::StrNfkc
-            | Self::StrNfkd
-            | Self::RangeMakeOpen
-            | Self::RangeLen
-            | Self::AtomTag
-            | Self::AtomPayload
-            | Self::AtomIs(_)
-            | Self::IsAnyAtom
-            | Self::RecordGet(_)
-            | Self::KeypathOriginShow
-            | Self::KeypathEntries => PrimArity::Exact(1),
             Self::ArraySlice
             | Self::ArraySet
             | Self::MapSet

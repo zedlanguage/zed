@@ -192,7 +192,27 @@ fn emit_revolve_min_reps_fn(st: &mut VjpState<'_>, beta_fn: FuncId, span: Span) 
         .emit_const_ty(br_z, ConstVal::Int(Int::zero()), ZirType::Int, span);
     st.builder.set_region_results(br_z, &[z0]);
 
-    let (br_s, sp) = st.builder.create_region(RegionKind::GammaBranch, &specs);
+    let br_s = emit_revolve_min_reps_search_branch(st, beta_fn, &specs, span);
+
+    let out = st.builder.emit_gamma(
+        b,
+        trivial,
+        &[p[0], p[1]],
+        &[br_s, br_z],
+        &[EdgeFact::typed(ZirType::Int)],
+        span,
+    )[0];
+    st.builder.set_region_results(b, &[out]);
+    fid
+}
+
+fn emit_revolve_min_reps_search_branch(
+    st: &mut VjpState<'_>,
+    beta_fn: FuncId,
+    specs: &[ParamSpec],
+    span: Span,
+) -> RegionId {
+    let (br_s, sp) = st.builder.create_region(RegionKind::GammaBranch, specs);
     let tb_specs = [
         ParamSpec::typed(None, ZirType::Int),
         ParamSpec::typed(None, ZirType::Int),
@@ -251,17 +271,7 @@ fn emit_revolve_min_reps_fn(st: &mut VjpState<'_>, beta_fn: FuncId, span: Span) 
         span,
     )[0];
     st.builder.set_region_results(br_s, &[r_out]);
-
-    let out = st.builder.emit_gamma(
-        b,
-        trivial,
-        &[p[0], p[1]],
-        &[br_s, br_z],
-        &[EdgeFact::typed(ZirType::Int)],
-        span,
-    )[0];
-    st.builder.set_region_results(b, &[out]);
-    fid
+    br_s
 }
 
 /// Emits `revolve_delta(n: Int, c: Int) -> Int`: optimal Griewank–Walther binomial

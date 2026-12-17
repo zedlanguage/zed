@@ -132,30 +132,16 @@ fn collect_node_tag_edges(
             target: ApplyTarget::Direct(callee),
         } => {
             let fdef = &m.funcs.as_slice()[callee.index()];
-            add_tag_edges(
-                m,
-                fdef.body,
-                ins,
-                outs,
-                (0, 0, false, Some(fdef.name)),
-                hubs,
-                adj,
-            );
+            let spec = (0, 0, false, Some(fdef.name));
+            add_tag_edges(m, fdef.body, ins, outs, spec, hubs, adj);
         }
         kind @ (NodeKind::Gamma { branches } | NodeKind::ParBool { branches, .. }) => {
             let fwd = crate::par_fork_io::par_node_fwd_inputs(kind, ins);
             let brs = m.gamma_branches(branches).unwrap_or(&[]);
             if crate::port_ops::atom_bubble_guarded_val(m, nid, brs).is_some() {
+                let tail = outs.get(1..).unwrap_or(&[]);
                 add_tag_edges(m, brs[0], fwd, outs, (0, 0, false, None), hubs, adj);
-                add_tag_edges(
-                    m,
-                    brs[1],
-                    fwd,
-                    outs.get(1..).unwrap_or(&[]),
-                    (0, 1, false, None),
-                    hubs,
-                    adj,
-                );
+                add_tag_edges(m, brs[1], fwd, tail, (0, 1, false, None), hubs, adj);
             } else {
                 for &br in brs {
                     add_tag_edges(m, br, fwd, outs, (0, 0, false, None), hubs, adj);
@@ -181,15 +167,10 @@ fn collect_node_tag_edges(
         }
         NodeKind::Lambda {
             body, param_count, ..
-        } => add_tag_edges(
-            m,
-            body,
-            ins,
-            &[],
-            (param_count as usize, 0, false, None),
-            hubs,
-            adj,
-        ),
+        } => {
+            let spec = (param_count as usize, 0, false, None);
+            add_tag_edges(m, body, ins, &[], spec, hubs, adj);
+        }
         _ => {}
     }
 }
