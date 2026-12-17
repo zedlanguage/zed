@@ -1,0 +1,157 @@
+//! Parity and regression tests for `num.packed_int` and `num.packed_int_codecs`.
+//!
+//! Verifies exact parity with `crates/zed-num/src/packed_int.rs` and
+//! `crates/zed-num/src/packed_int/codecs.rs` across `i1..i128`, `u1..u128`, `t1_58` balanced ternary,
+//! XNOR-popcount bipolar dot products, INT4, FP4, and FP6 codecs under `ZED_RT_ASSERT_UNIQUE=1`.
+
+import num.int.{int_from_zed, int_to_zed};
+
+import num.packed_int.{
+  int_width_bounds,
+  int_width_canonical_name,
+  int_width_contains,
+  int_width_layout,
+  int_width_named_standard,
+  int_width_packed_bytes,
+  int_width_parse,
+  int_width_tightest_for_bounds,
+};
+
+import num.packed_int_codecs.{
+  dot_t1_58_2bit,
+  pack_fp4_slice,
+  pack_fp6_slice,
+  pack_i1_bipolar,
+  pack_i4_slice,
+  pack_sub_byte_signed,
+  pack_sub_byte_unsigned,
+  pack_t1_58_2bit,
+  pack_t1_58_base3,
+  unpack_fp4_slice,
+  unpack_fp6_slice,
+  unpack_i1_bipolar,
+  unpack_i4_slice,
+  unpack_sub_byte_signed,
+  unpack_sub_byte_unsigned,
+  unpack_t1_58_2bit,
+  unpack_t1_58_base3,
+  xnor_popcount_dot_i1,
+};
+
+local arr_eq(a: [int], b: [int]) -> bool {
+  if a.len != b.len { false } else {
+    loop i {
+      initial .ok = true;
+      while i < a.len && ok;
+      av = a[i] else #outOfBounds -> 0;
+      bv = b[i] else #outOfBounds -> 1;
+      ok' = av == bv;
+    }.ok
+  }
+}
+
+test_int_width_parse_bounds_and_layout() -> bool {
+  ok_t = match int_width_parse("t1_58") { #ternaryT158 -> true, _ -> false };
+  ok_i4 = match int_width_parse("i4") { #signed(4) -> true, _ -> false };
+  ok_u128 = match int_width_parse("u128") { #unsigned(128) -> true, _ -> false };
+  ok_bad = match int_width_parse("i04") { #none -> true, _ -> false }
+    && match int_width_parse("u129") { #none -> true, _ -> false }
+    && match int_width_parse("i0") { #none -> true, _ -> false };
+  b_i4 = int_width_bounds(#signed(4));
+  ok_b = int_to_zed(b_i4.lo) == -8
+    && int_to_zed(b_i4.hi) == 7
+    && int_width_contains(#signed(4), int_from_zed(-8))
+    && !int_width_contains(#signed(4), int_from_zed(8))
+    && int_width_canonical_name(#ternaryT158) == "t1_58"
+    && int_width_canonical_name(#signed(4)) == "i4";
+  ok_tight = match int_width_tightest_for_bounds(int_from_zed(-1), int_from_zed(1)) {
+    #ternaryT158 -> true,
+    _ -> false,
+  };
+  lt = int_width_layout(#ternaryT158);
+  l4 = int_width_layout(#signed(4));
+  l1 = int_width_layout(#unsigned(1));
+  ok_meta = lt.is_ternary
+    && lt.bit_width == 2
+    && lt.is_sub_byte
+    && match lt.simd_kind { #ternaryLut -> true, _ -> false }
+    && match l4.tensor_core_mma { #immaInt4 -> true, _ -> false }
+    && match l1.tensor_core_mma { #bmma1Bit -> true, _ -> false }
+    && int_width_packed_bytes(#ternaryT158, 5) == 2
+    && int_width_named_standard().len == 25;
+  ok_t && ok_i4 && ok_u128 && ok_bad && ok_b && ok_tight && ok_meta
+}
+
+test_sub_byte_and_i4_codecs_roundtrip() -> bool {
+  s3 = [-4, -1, 0, 1, 3, -3, 2];
+  p3 = match pack_sub_byte_signed(3, s3) { (b is [int]) -> b, _ -> [] };
+  u3 = match unpack_sub_byte_signed(3, p3, s3.len) { (v is [int]) -> v, _ -> [] };
+  ok_s3 = p3.len == 3 && arr_eq(u3, s3);
+
+  un5 = [0, 1, 15, 31, 17, 29];
+  p5 = match pack_sub_byte_unsigned(5, un5) { (b is [int]) -> b, _ -> [] };
+  u5 = match unpack_sub_byte_unsigned(5, p5, un5.len) { (v is [int]) -> v, _ -> [] };
+  ok_u5 = p5.len == 4 && arr_eq(u5, un5);
+
+  i4v = [-8, -1, 0, 7, -5, 4, 3];
+  pi4 = match pack_i4_slice(i4v) { (b is [int]) -> b, _ -> [] };
+  ui4 = match unpack_i4_slice(pi4, i4v.len) { (v is [int]) -> v, _ -> [] };
+  ok_i4 = pi4.len == 4 && arr_eq(ui4, i4v);
+
+  ok_err = match pack_sub_byte_signed(0, [0]) { #invalidBitWidth(0) -> true, _ -> false }
+    && match pack_i4_slice([8]) { #outOfRange -> true, _ -> false };
+  ok_s3 && ok_u5 && ok_i4 && ok_err
+}
+
+test_bipolar_xnor_and_t158_codecs() -> bool {
+  wa = [1, -1, 1, 1, -1, -1, 1, -1, 1, 1];
+  wb = [1, 1, 1, -1, -1, 1, 1, -1, -1, 1];
+  pa = match pack_i1_bipolar(wa) { (b is [int]) -> b, _ -> [] };
+  pb = match pack_i1_bipolar(wb) { (b is [int]) -> b, _ -> [] };
+  ua = match unpack_i1_bipolar(pa, wa.len) { (v is [int]) -> v, _ -> [] };
+  dot1 = match xnor_popcount_dot_i1(pa, pb, wa.len) { (v is int) -> v, _ -> -999 };
+  // Elementwise: +1,-1,+1,-1,+1,-1,+1,+1,-1,+1 => sum = 2.
+  ok_bip = arr_eq(ua, wa) && dot1 == 2;
+
+  trits = [-1, 0, 1, -1, 1, 0, -1, 1, 1];
+  acts = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+  pt2 = match pack_t1_58_2bit(trits) { (b is [int]) -> b, _ -> [] };
+  ut2 = match unpack_t1_58_2bit(pt2, trits.len) { (v is [int]) -> v, _ -> [] };
+  dt2 = match dot_t1_58_2bit(pt2, acts) { (v is int) -> v, _ -> -999 };
+  // -10 + 0 + 30 - 40 + 50 + 0 - 70 + 80 + 90 = 130.
+  ok_t2 = arr_eq(ut2, trits) && dt2 == 130;
+  ok_res = match dot_t1_58_2bit([3], [1]) { #outOfRange -> true, _ -> false };
+
+  pt3 = match pack_t1_58_base3(trits) { (b is [int]) -> b, _ -> [] };
+  ut3 = match unpack_t1_58_base3(pt3, trits.len) { (v is [int]) -> v, _ -> [] };
+  ok_t3 = pt3.len == 2
+    && arr_eq(ut3, trits)
+    && match unpack_t1_58_base3([243], 1) { #outOfRange -> true, _ -> false };
+
+  ok_bip && ok_t2 && ok_res && ok_t3
+}
+
+test_fp4_and_fp6_codecs() -> bool {
+  c4 = [0, 1, 7, 8, 15, 3, 12];
+  p4 = match pack_fp4_slice(c4) { (b is [int]) -> b, _ -> [] };
+  u4 = match unpack_fp4_slice(p4, c4.len) { (v is [int]) -> v, _ -> [] };
+
+  c6 = [0, 1, 31, 32, 63, 42, 19, 5];
+  p6 = match pack_fp6_slice(c6) { (b is [int]) -> b, _ -> [] };
+  u6 = match unpack_fp6_slice(p6, c6.len) { (v is [int]) -> v, _ -> [] };
+
+  p4.len == 4
+    && arr_eq(u4, c4)
+    && p6.len == 6
+    && arr_eq(u6, c6)
+    && match pack_fp4_slice([16]) { #outOfRange -> true, _ -> false }
+    && match pack_fp6_slice([64]) { #outOfRange -> true, _ -> false }
+}
+
+main() -> int {
+  ok = test_int_width_parse_bounds_and_layout()
+    && test_sub_byte_and_i4_codecs_roundtrip()
+    && test_bipolar_xnor_and_t158_codecs()
+    && test_fp4_and_fp6_codecs();
+  if ok then 1 else 0
+}

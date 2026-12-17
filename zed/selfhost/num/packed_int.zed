@@ -1,0 +1,260 @@
+//! Fixed-width (`i1`..`i128`, `u1`..`u128`) and balanced-ternary (`t1_58`) integer descriptors unified with
+//! Zed's `int[lo..=hi]` lattice.
+//!
+//! Mirrors `crates/zed-num/src/packed_int.rs` in pure Zed with `O(1)` layout, bounds, and packed-byte
+//! calculations.
+
+import num.error.{ord_is_gt, ord_is_lt};
+
+import num.int.{
+  Int,
+  int_bit_len,
+  int_cmp,
+  int_eq,
+  int_from_zed,
+  int_is_negative,
+  int_neg,
+  int_one,
+  int_sub,
+  int_to_string,
+  int_zero,
+};
+
+import num.int.ops.{int_pow2};
+
+/// SIMD / vector lowering family for a fixed-width or sub-byte integer carrier.
+///
+/// ## Variants
+/// - [#xnorPopcnt]: 1-bit binary (`i1`/`u1`) XNOR + POPCNT lowering.
+/// - [#ternaryLut]: Balanced ternary (`t1_58`) multiplier-free or LUT lowering.
+/// - [#nibbleLut]: Sub-byte 2..7-bit packed nibble/bit LUT lowering.
+/// - [#int8Dot]: 8-bit integer (`i8`/`u8`) dot-product lowering.
+/// - [#nativeScalar]: Register-width `9..=64`-bit scalar & SIMD lowering.
+/// - [#widePair128]: Wide `65..=128`-bit register-pair lowering.
+type IntSimdKind = #xnorPopcnt | #ternaryLut | #nibbleLut | #int8Dot | #nativeScalar | #widePair128;
+
+/// GPU Tensor-Core matrix multiply-accumulate unit matching a packed integer width.
+///
+/// ## Variants
+/// - [#none]: No dedicated Tensor-Core MMA format.
+/// - [#bmma1Bit]: 1-bit binary Tensor-Core MMA (`b1.xor.popc`).
+/// - [#immaInt4]: 4-bit integer Tensor-Core MMA (`s4` / `u4`).
+/// - [#immaInt8]: 8-bit integer Tensor-Core MMA (`s8` / `u8`).
+type TensorCoreMma = #none | #bmma1Bit | #immaInt4 | #immaInt8;
+
+/// Fixed-width or sub-byte integer width descriptor unified with `int[lo..=hi]`.
+///
+/// ## Variants
+/// - [#signed]: Two's-complement signed `i<N>` (`1 <= N <= 128`).
+/// - [#unsigned]: Unsigned `u<N>` (`1 <= N <= 128`).
+/// - [#ternaryT158]: BitNet balanced ternary `t1_58` (`{-1, 0, +1}`).
+type IntWidth = #signed(int) | #unsigned(int) | #ternaryT158;
+
+/// Inclusive `[lo..=hi]` exact integer domain bounds for an [IntWidth].
+struct IntWidthBounds { lo: Int, hi: Int }
+
+/// Explicit packed memory, SIMD, and Tensor-Core ABI layout metadata for [IntWidth].
+struct IntLayoutMeta {
+  width: IntWidth,
+  bit_width: int,
+  signed: bool,
+  is_ternary: bool,
+  register_bits: int,
+  alignment_bytes: int,
+  is_sub_byte: bool,
+  storage_only: bool,
+  simd_kind: IntSimdKind,
+  tensor_core_mma: TensorCoreMma,
+}
+
+local clamp_bit_width(n: int) -> int[1..] = if n < 1 then 1 else if n > 128 then 128 else n;
+
+local parse_width_digits(s: Utf8String, start: int) -> int | #none {
+  n = s.byte_len;
+  if start >= n { #none } else {
+    first = s.byte_at(start) else #outOfBounds -> 0;
+    if first == 48 { #none } else {
+      st = loop i {
+        initial .acc = 0;
+        initial .ok = true;
+        while start + i < n && ok;
+        b = s.byte_at(start + i) else #outOfBounds -> 0;
+        valid = b >= 48 && b <= 57;
+        next_acc = if valid then acc * 10 + (b - 48) else acc;
+        step_ok = valid && next_acc <= 128;
+        acc' = if step_ok then next_acc else acc;
+        ok' = step_ok;
+      };
+      if st.ok && st.acc >= 1 && st.acc <= 128 then st.acc else #none
+    }
+  }
+}
+
+/// Parses `i<N>`, `u<N>` (`1 <= N <= 128`, no leading zeros) or `t1_58`.
+///
+/// ## Params
+/// - [raw]: Surface integer width spelling to parse.
+///
+/// ## Returns
+/// Matching [IntWidth], or `#none` when [raw] is not a valid width name.
+int_width_parse(raw: Utf8String) -> IntWidth | #none {
+  if raw == "t1_58" { #ternaryT158 } else if raw.byte_len < 2 { #none } else {
+    lead = raw.byte_at(0) else #outOfBounds -> 0;
+    if lead == 105 { match parse_width_digits(raw, 1) { #none -> #none, n -> #signed(n) } } else if lead
+      == 117 { match parse_width_digits(raw, 1) { #none -> #none, n -> #unsigned(n) } } else { #none }
+  }
+}
+
+/// Returns the canonical surface spelling (`"i4"`, `"u128"`, `"t1_58"`, ...).
+///
+/// ## Params
+/// - [w]: Integer width descriptor.
+///
+/// ## Returns
+/// Canonical surface type name.
+int_width_canonical_name(w: IntWidth) -> Utf8String = match w {
+  #signed(n) -> "i" ++ int_to_string(int_from_zed(clamp_bit_width(n))),
+  #unsigned(n) -> "u" ++ int_to_string(int_from_zed(clamp_bit_width(n))),
+  #ternaryT158 -> "t1_58",
+};
+
+/// Returns the exact inclusive `[lo..=hi]` domain bounds for [w].
+///
+/// ## Params
+/// - [w]: Integer width descriptor.
+///
+/// ## Returns
+/// [IntWidthBounds] holding exact arbitrary-precision `lo` and `hi`.
+int_width_bounds(w: IntWidth) -> IntWidthBounds = match w {
+  #ternaryT158 -> IntWidthBounds(lo: int_from_zed(-1), hi: int_from_zed(1)),
+  #signed(n) -> {
+    half = int_pow2(clamp_bit_width(n) - 1);
+    IntWidthBounds(lo: int_neg(half), hi: int_sub(half, int_one()))
+  },
+  #unsigned(n) -> {
+    lim = int_pow2(clamp_bit_width(n));
+    IntWidthBounds(lo: int_zero(), hi: int_sub(lim, int_one()))
+  },
+};
+
+/// Returns `true` iff [value] lies within [w]'s exact domain bounds.
+///
+/// ## Params
+/// - [w]: Integer width descriptor.
+/// - [value]: Arbitrary-precision integer to test.
+///
+/// ## Returns
+/// `true` when `lo <= value <= hi`.
+int_width_contains(w: IntWidth, value: Int) -> bool {
+  b = int_width_bounds(w);
+  !ord_is_lt(int_cmp(value, b.lo)) && !ord_is_gt(int_cmp(value, b.hi))
+}
+
+/// Infers the narrowest packed [IntWidth] enclosing `[lo..=hi]` up to 128 bits.
+///
+/// ## Params
+/// - [lo]: Inclusive lower bound.
+/// - [hi]: Inclusive upper bound.
+///
+/// ## Returns
+/// Tightest enclosing [IntWidth], or `#none` when empty (`lo > hi`) or `> 128` bits.
+int_width_tightest_for_bounds(lo: Int, hi: Int) -> IntWidth | #none {
+  if ord_is_gt(int_cmp(lo, hi)) { #none } else if !int_is_negative(lo) {
+    bits = int_bit_len(hi);
+    if bits == 0 then #unsigned(1) else if bits <= 128 then #unsigned(bits) else #none
+  } else if int_eq(lo, int_from_zed(-1)) && int_eq(hi, int_from_zed(1)) { #ternaryT158 } else {
+    neg_mag = int_bit_len(int_sub(int_neg(lo), int_one()));
+    pos_mag = if int_is_negative(hi) then 0 else int_bit_len(hi);
+    top = if neg_mag > pos_mag then neg_mag else pos_mag;
+    needed = top + 1;
+    if needed <= 128 then #signed(if needed < 1 then 1 else needed) else #none
+  }
+}
+
+/// Returns explicit packed memory, SIMD, and Tensor-Core ABI layout metadata for [w].
+///
+/// ## Params
+/// - [w]: Integer width descriptor.
+///
+/// ## Returns
+/// [IntLayoutMeta] matching `crates/zed-num/src/packed_int.rs::IntWidth::layout`.
+int_width_layout(w: IntWidth) -> IntLayoutMeta {
+  bit_width = match w {
+    #signed(n) -> clamp_bit_width(n),
+    #unsigned(n) -> clamp_bit_width(n),
+    #ternaryT158 -> 2,
+  };
+  signed = match w { #signed(_) -> true, #unsigned(_) -> false, #ternaryT158 -> true };
+  is_ternary = match w { #ternaryT158 -> true, _ -> false };
+  register_bits = if bit_width <= 8 then 8 else if bit_width <= 16 then 16 else if bit_width
+    <= 32 then 32 else if bit_width <= 64 then 64 else 128;
+  is_sub_byte = bit_width < 8 || is_ternary;
+  simd_kind = if is_ternary then #ternaryLut else if bit_width == 1 then #xnorPopcnt else if bit_width
+    < 8 then #nibbleLut else if bit_width == 8 then #int8Dot else if bit_width
+    <= 64 then #nativeScalar else #widePair128;
+  tensor_core_mma = if is_ternary then #none else if bit_width == 1 then #bmma1Bit else if bit_width
+    == 4 then #immaInt4 else if bit_width == 8 then #immaInt8 else #none;
+  IntLayoutMeta(
+    width: w,
+    bit_width:,
+    signed:,
+    is_ternary:,
+    register_bits:,
+    alignment_bytes: register_bits / 8,
+    is_sub_byte:,
+    storage_only: is_sub_byte,
+    simd_kind:,
+    tensor_core_mma:,
+  )
+}
+
+/// Minimum packed byte length to store [count] contiguous elements of [w].
+///
+/// ## Params
+/// - [w]: Integer width descriptor.
+/// - [count]: Non-negative element count.
+///
+/// ## Returns
+/// Minimum packed byte length (`ceil(count * bits / 8)`).
+int_width_packed_bytes(w: IntWidth, count: int) -> int {
+  if count <= 0 { 0 } else {
+    bits = match w {
+      #signed(n) -> clamp_bit_width(n),
+      #unsigned(n) -> clamp_bit_width(n),
+      #ternaryT158 -> 2,
+    };
+    (count * bits + 7) / 8
+  }
+}
+
+/// Returns the 25 standard named sub-byte and register-width integer types in canonical order.
+///
+/// ## Returns
+/// Array of 25 standard [IntWidth] descriptors (`i1`, `u1`, `t1_58`, `i2`..`u128`).
+int_width_named_standard() -> [IntWidth] = [
+  #signed(1),
+  #unsigned(1),
+  #ternaryT158,
+  #signed(2),
+  #unsigned(2),
+  #signed(3),
+  #unsigned(3),
+  #signed(4),
+  #unsigned(4),
+  #signed(5),
+  #unsigned(5),
+  #signed(6),
+  #unsigned(6),
+  #signed(7),
+  #unsigned(7),
+  #signed(8),
+  #unsigned(8),
+  #signed(16),
+  #unsigned(16),
+  #signed(32),
+  #unsigned(32),
+  #signed(64),
+  #unsigned(64),
+  #signed(128),
+  #unsigned(128),
+];

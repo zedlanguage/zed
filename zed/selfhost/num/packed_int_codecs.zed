@@ -1,0 +1,468 @@
+//! Exact packed-bit array codecs and sub-byte dot-product kernels for `i1`/`u1` (XNOR-popcount), `t1_58`
+//! (2-bit & base-3), `i2..i8`/`u2..u8`, INT4, FP4, and FP6.
+//!
+//! Mirrors `crates/zed-num/src/packed_int/codecs.rs` in pure Zed with `O(n)` linear-time packing/unpacking
+//! and Perceus `RC=1` in-place buffer updates.
+
+/// Error raised by packed-bit integer and sub-byte float codecs.
+///
+/// ## Variants
+/// - [#invalidBitWidth]: Requested sub-byte bit width outside `1..=8`.
+/// - [#outOfRange]: Element value, reserved trit code, or buffer length out of range.
+type PackedIntError = #invalidBitWidth(int) | #outOfRange;
+
+local zero_bytes(n: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < n;
+  out' = out.push(0);
+}.out;
+
+local write_bits_lsb(buf: [int], bit_pos: int, val: int, width: int) -> [int] {
+  byte_idx = shr(bit_pos, 3);
+  bit_off = bitAnd(bit_pos, 7);
+  shifted = shl(val, bit_off);
+  cur0 = buf[byte_idx] else #outOfBounds -> 0;
+  b1: [int] = buf.set(byte_idx, bitOr(cur0, bitAnd(shifted, 255))) else #outOfBounds -> [];
+  if bit_off + width > 8 {
+    cur1 = b1[byte_idx + 1] else #outOfBounds -> 0;
+    b1.set(byte_idx + 1, bitOr(cur1, bitAnd(shr(shifted, 8), 255))) else #outOfBounds -> []
+  } else { b1 }
+}
+
+local read_bits_lsb(buf: [int], bit_pos: int, width: int[1..=8]) -> int {
+  byte_idx = shr(bit_pos, 3);
+  bit_off = bitAnd(bit_pos, 7);
+  cur0 = buf[byte_idx] else #outOfBounds -> 0;
+  w0 = shr(cur0, bit_off);
+  word = if bit_off + width > 8 {
+    cur1 = buf[byte_idx + 1] else #outOfBounds -> 0;
+    bitOr(w0, shl(cur1, 8 - bit_off))
+  } else { w0 };
+  bitAnd(word, shl(1, width) - 1)
+}
+
+local popcount_u8(byte_val: int) -> int {
+  x0 = bitAnd(byte_val, 255);
+  x1 = x0 - bitAnd(shr(x0, 1), 85);
+  x2 = bitAnd(x1, 51) + bitAnd(shr(x1, 2), 51);
+  bitAnd(x2 + shr(x2, 4), 15)
+}
+
+/// Packs signed `bits`-bit integers (`1 <= bits <= 8`) densely LSB-first into bytes.
+///
+/// ## Params
+/// - [bits]: Bit width per element (`1..=8`).
+/// - [vals]: Signed integer values within `[-2^(bits-1) ..= 2^(bits-1)-1]`.
+///
+/// ## Returns
+/// Packed byte array, or [PackedIntError] on invalid width or out-of-range element.
+pack_sub_byte_signed(bits: int, vals: [int]) -> [int] | PackedIntError {
+  if bits < 1 || bits > 8 { #invalidBitWidth(bits) } else {
+    lo = 0 - shl(1, bits - 1);
+    hi = shl(1, bits - 1) - 1;
+    mask = shl(1, bits) - 1;
+    n = vals.len;
+    need = (n * bits + 7) / 8;
+    st = loop i {
+      initial .out = zero_bytes(need);
+      initial .bit_pos = 0;
+      initial .ok = true;
+      while i < n && ok;
+      v = vals[i] else #outOfBounds -> 0;
+      in_range = v >= lo && v <= hi;
+      out' = if in_range then write_bits_lsb(out, bit_pos, bitAnd(v, mask), bits) else out;
+      bit_pos' = if in_range then bit_pos + bits else bit_pos;
+      ok' = in_range;
+    };
+    if st.ok then st.out else #outOfRange
+  }
+}
+
+/// Unpacks [count] signed `bits`-bit integers (`1 <= bits <= 8`) packed LSB-first.
+///
+/// ## Params
+/// - [bits]: Bit width per element (`1..=8`).
+/// - [packed]: Packed byte buffer.
+/// - [count]: Number of elements to unpack.
+///
+/// ## Returns
+/// Unpacked signed integers, or [PackedIntError] on invalid width or short buffer.
+unpack_sub_byte_signed(bits: int, packed: [int], count: int) -> [int] | PackedIntError {
+  if bits < 1 || bits > 8 { #invalidBitWidth(bits) } else if count < 0
+    || packed.len < (count * bits + 7) / 8 { #outOfRange } else {
+    sign_bit = shl(1, bits - 1);
+    wrap = shl(1, bits);
+    loop i {
+      initial .out: [int] = [];
+      initial .bit_pos = 0;
+      while i < count;
+      raw = read_bits_lsb(packed, bit_pos, bits);
+      signed_v = if bitAnd(raw, sign_bit) != 0 then raw - wrap else raw;
+      out' = out.push(signed_v);
+      bit_pos' = bit_pos + bits;
+    }.out
+  }
+}
+
+/// Packs unsigned `bits`-bit integers (`1 <= bits <= 8`) densely LSB-first into bytes.
+///
+/// ## Params
+/// - [bits]: Bit width per element (`1..=8`).
+/// - [vals]: Unsigned integer values within `[0 ..= 2^bits - 1]`.
+///
+/// ## Returns
+/// Packed byte array, or [PackedIntError] on invalid width or out-of-range element.
+pack_sub_byte_unsigned(bits: int, vals: [int]) -> [int] | PackedIntError {
+  if bits < 1 || bits > 8 { #invalidBitWidth(bits) } else {
+    max_val = shl(1, bits) - 1;
+    n = vals.len;
+    need = (n * bits + 7) / 8;
+    st = loop i {
+      initial .out = zero_bytes(need);
+      initial .bit_pos = 0;
+      initial .ok = true;
+      while i < n && ok;
+      v = vals[i] else #outOfBounds -> 0;
+      in_range = v >= 0 && v <= max_val;
+      out' = if in_range then write_bits_lsb(out, bit_pos, v, bits) else out;
+      bit_pos' = if in_range then bit_pos + bits else bit_pos;
+      ok' = in_range;
+    };
+    if st.ok then st.out else #outOfRange
+  }
+}
+
+/// Unpacks [count] unsigned `bits`-bit integers (`1 <= bits <= 8`) packed LSB-first.
+///
+/// ## Params
+/// - [bits]: Bit width per element (`1..=8`).
+/// - [packed]: Packed byte buffer.
+/// - [count]: Number of elements to unpack.
+///
+/// ## Returns
+/// Unpacked unsigned integers, or [PackedIntError] on invalid width or short buffer.
+unpack_sub_byte_unsigned(bits: int, packed: [int], count: int) -> [int] | PackedIntError {
+  if bits < 1 || bits > 8 { #invalidBitWidth(bits) } else if count < 0
+    || packed.len < (count * bits + 7) / 8 { #outOfRange } else {
+    loop i {
+      initial .out: [int] = [];
+      initial .bit_pos = 0;
+      while i < count;
+      out' = out.push(read_bits_lsb(packed, bit_pos, bits));
+      bit_pos' = bit_pos + bits;
+    }.out
+  }
+}
+
+/// Packs signed INT4 (`-8..=7`) values into bytes (2 nibbles/byte, low nibble first).
+///
+/// ## Params
+/// - [vals]: Signed INT4 values in `-8..=7`.
+///
+/// ## Returns
+/// Nibble-packed byte array, or `#outOfRange` when any element is out of bounds.
+pack_i4_slice(vals: [int]) -> [int] | PackedIntError {
+  n = vals.len;
+  st = loop i {
+    initial .out = zero_bytes((n + 1) / 2);
+    initial .ok = true;
+    while i < n && ok;
+    v = vals[i] else #outOfBounds -> 0;
+    in_range = v >= -8 && v <= 7;
+    bi = shr(i, 1);
+    nib = bitAnd(v, 15);
+    cur = out[bi] else #outOfBounds -> 0;
+    nv = if bitAnd(i, 1) == 0 then nib else bitOr(cur, shl(nib, 4));
+    out' = if in_range then (out.set(bi, nv) else #outOfBounds -> []) else out;
+    ok' = in_range;
+  };
+  if st.ok then st.out else #outOfRange
+}
+
+/// Unpacks [count] signed INT4 (`-8..=7`) values from nibble-packed bytes.
+///
+/// ## Params
+/// - [packed]: Nibble-packed byte buffer.
+/// - [count]: Number of INT4 values to unpack.
+///
+/// ## Returns
+/// Unpacked INT4 values, or `#outOfRange` on short buffer.
+unpack_i4_slice(packed: [int], count: int) -> [int] | PackedIntError {
+  if count < 0 || packed.len < (count + 1) / 2 { #outOfRange } else {
+    loop i {
+      initial .out: [int] = [];
+      while i < count;
+      byte_v = packed[shr(i, 1)] else #outOfBounds -> 0;
+      nib = if bitAnd(i, 1) == 0 then bitAnd(byte_v, 15) else bitAnd(shr(byte_v, 4), 15);
+      out' = out.push(if nib >= 8 then nib - 16 else nib);
+    }.out
+  }
+}
+
+/// Packs bipolar 1-bit weights (`{-1, +1}`, where `-1 => 0, +1 => 1`) into bytes.
+///
+/// ## Params
+/// - [vals]: Bipolar weight values in `{-1, +1}`.
+///
+/// ## Returns
+/// Bit-packed byte array, or `#outOfRange` when any element is not `-1` or `1`.
+pack_i1_bipolar(vals: [int]) -> [int] | PackedIntError {
+  n = vals.len;
+  st = loop i {
+    initial .out = zero_bytes((n + 7) / 8);
+    initial .ok = true;
+    while i < n && ok;
+    v = vals[i] else #outOfBounds -> 0;
+    valid = v == -1 || v == 1;
+    bi = shr(i, 3);
+    cur = out[bi] else #outOfBounds -> 0;
+    out' = if v == 1 then (out.set(bi, bitOr(cur, shl(1, bitAnd(i, 7)))) else #outOfBounds -> []) else out;
+    ok' = valid;
+  };
+  if st.ok then st.out else #outOfRange
+}
+
+/// Unpacks [count] bipolar 1-bit weights (`0 => -1, 1 => +1`).
+///
+/// ## Params
+/// - [packed]: Bit-packed byte buffer.
+/// - [count]: Number of weights to unpack.
+///
+/// ## Returns
+/// Unpacked bipolar weights, or `#outOfRange` on short buffer.
+unpack_i1_bipolar(packed: [int], count: int) -> [int] | PackedIntError {
+  if count < 0 || packed.len < (count + 7) / 8 { #outOfRange } else {
+    loop i {
+      initial .out: [int] = [];
+      while i < count;
+      byte_v = packed[shr(i, 3)] else #outOfBounds -> 0;
+      bit = bitAnd(shr(byte_v, bitAnd(i, 7)), 1);
+      out' = out.push(if bit == 1 then 1 else -1);
+    }.out
+  }
+}
+
+/// Computes exact 1-bit XNOR-popcount bipolar dot product over [count] elements:
+/// `2 * popcnt(XNOR(a, b)) - count`.
+///
+/// ## Params
+/// - [a]: First packed bipolar vector.
+/// - [b]: Second packed bipolar vector.
+/// - [count]: Number of elements.
+///
+/// ## Returns
+/// Exact signed dot product, or `#outOfRange` on short buffer.
+xnor_popcount_dot_i1(a: [int], b: [int], count: int) -> int | PackedIntError {
+  need = (count + 7) / 8;
+  if count < 0 || a.len < need || b.len < need { #outOfRange } else {
+    full_bytes = count / 8;
+    rem_bits = count mod 8;
+    agree = loop i {
+      initial .acc = 0;
+      while i < full_bytes;
+      av = a[i] else #outOfBounds -> 0;
+      bv = b[i] else #outOfBounds -> 0;
+      xnor_b = bitXor(bitXor(av, bv), 255);
+      acc' = acc + popcount_u8(xnor_b);
+    }.acc;
+    total_agree = if rem_bits > 0 {
+      av = a[full_bytes] else #outOfBounds -> 0;
+      bv = b[full_bytes] else #outOfBounds -> 0;
+      mask = shl(1, rem_bits) - 1;
+      xnor_tail = bitAnd(bitXor(bitXor(av, bv), 255), mask);
+      agree + popcount_u8(xnor_tail)
+    } else { agree };
+    total_agree * 2 - count
+  }
+}
+
+/// Packs balanced-ternary `t1_58` weights (`{-1, 0, +1}`) into 2-bit codes (4 trits/byte:
+/// `0b00 => 0, 0b01 => +1, 0b10 => -1`).
+///
+/// ## Params
+/// - [trits]: Balanced-ternary weight array in `{-1, 0, +1}`.
+///
+/// ## Returns
+/// Packed byte array, or `#outOfRange` on invalid trit.
+pack_t1_58_2bit(trits: [int]) -> [int] | PackedIntError {
+  n = trits.len;
+  st = loop i {
+    initial .out = zero_bytes((n + 3) / 4);
+    initial .ok = true;
+    while i < n && ok;
+    t = trits[i] else #outOfBounds -> 0;
+    valid = t == 0 || t == 1 || t == -1;
+    code = if t == 0 then 0 else if t == 1 then 1 else 2;
+    bi = shr(i, 2);
+    cur = out[bi] else #outOfBounds -> 0;
+    nv = bitOr(cur, shl(code, bitAnd(i, 3) * 2));
+    out' = if valid then (out.set(bi, nv) else #outOfBounds -> []) else out;
+    ok' = valid;
+  };
+  if st.ok then st.out else #outOfRange
+}
+
+/// Unpacks [count] balanced-ternary `t1_58` weights from 2-bit packed bytes.
+///
+/// ## Params
+/// - [packed]: 2-bit packed byte buffer.
+/// - [count]: Number of trits to unpack.
+///
+/// ## Returns
+/// Unpacked trit values, or `#outOfRange` on short buffer or reserved `0b11` code.
+unpack_t1_58_2bit(packed: [int], count: int) -> [int] | PackedIntError {
+  if count < 0 || packed.len < (count + 3) / 4 { #outOfRange } else {
+    st = loop i {
+      initial .out: [int] = [];
+      initial .ok = true;
+      while i < count && ok;
+      byte_v = packed[shr(i, 2)] else #outOfBounds -> 0;
+      code = bitAnd(shr(byte_v, bitAnd(i, 3) * 2), 3);
+      valid = code != 3;
+      trit = if code == 0 then 0 else if code == 1 then 1 else -1;
+      out' = if valid then out.push(trit) else out;
+      ok' = valid;
+    };
+    if st.ok then st.out else #outOfRange
+  }
+}
+
+/// Multiplier-free balanced-ternary (`t1_58`) dot product against integer activations.
+///
+/// ## Params
+/// - [packed_w]: 2-bit packed ternary weight buffer.
+/// - [act]: Activation values.
+///
+/// ## Returns
+/// Exact dot product, or `#outOfRange` on short buffer or reserved `0b11` code.
+dot_t1_58_2bit(packed_w: [int], act: [int]) -> int | PackedIntError {
+  n = act.len;
+  if packed_w.len < (n + 3) / 4 { #outOfRange } else {
+    st = loop i {
+      initial .acc = 0;
+      initial .ok = true;
+      while i < n && ok;
+      byte_v = packed_w[shr(i, 2)] else #outOfBounds -> 0;
+      code = bitAnd(shr(byte_v, bitAnd(i, 3) * 2), 3);
+      x = act[i] else #outOfBounds -> 0;
+      valid = code != 3;
+      acc' = if code == 1 then acc + x else if code == 2 then acc - x else acc;
+      ok' = valid;
+    };
+    if st.ok then st.acc else #outOfRange
+  }
+}
+
+/// Packs balanced-ternary `t1_58` weights in base-3 (5 trits/byte, values in `0..243`).
+///
+/// ## Params
+/// - [trits]: Balanced-ternary weight array in `{-1, 0, +1}`.
+///
+/// ## Returns
+/// Base-3 packed byte array, or `#outOfRange` on invalid trit.
+pack_t1_58_base3(trits: [int]) -> [int] | PackedIntError {
+  n = trits.len;
+  nbytes = (n + 4) / 5;
+  st = loop b {
+    initial .out: [int] = [];
+    initial .ok = true;
+    while b < nbytes && ok;
+    base = b * 5;
+    ch = loop k {
+      initial .byte_v = 0;
+      initial .mul = 1;
+      initial .cok = true;
+      while k < 5 && cok;
+      idx = base + k;
+      t = if idx < n then (trits[idx] else #outOfBounds -> 0) else 0;
+      valid = t == -1 || t == 0 || t == 1;
+      byte_v' = if valid then byte_v + (t + 1) * mul else byte_v;
+      mul' = if k < 4 then mul * 3 else mul;
+      cok' = valid;
+    };
+    out' = if ch.cok then out.push(ch.byte_v) else out;
+    ok' = ch.cok;
+  };
+  if st.ok then st.out else #outOfRange
+}
+
+/// Unpacks [count] balanced-ternary `t1_58` weights from base-3 packed bytes.
+///
+/// ## Params
+/// - [packed]: Base-3 packed byte buffer (`0..242`).
+/// - [count]: Number of trits to unpack.
+///
+/// ## Returns
+/// Unpacked trits, or `#outOfRange` on short buffer or invalid byte `>= 243`.
+unpack_t1_58_base3(packed: [int], count: int) -> [int] | PackedIntError {
+  nbytes = (count + 4) / 5;
+  if count < 0 || packed.len < nbytes { #outOfRange } else {
+    st = loop b {
+      initial .out: [int] = [];
+      initial .ok = true;
+      while b < nbytes && ok;
+      raw = packed[b] else #outOfBounds -> 255;
+      valid = raw >= 0 && raw < 243;
+      rem = count - b * 5;
+      take = if rem < 5 then rem else 5;
+      out' = if valid {
+        loop k {
+          initial .cur = raw;
+          initial .acc = out;
+          while k < take;
+          d = cur mod 3;
+          cur' = cur / 3;
+          acc' = acc.push(d - 1);
+        }.acc
+      } else { out };
+      ok' = valid;
+    };
+    if st.ok then st.out else #outOfRange
+  }
+}
+
+/// Packs 4-bit FP4 (`f4e2m1`) codes densely (2 values/byte, low nibble first).
+///
+/// ## Params
+/// - [codes]: 4-bit unsigned codes in `0..=15`.
+///
+/// ## Returns
+/// Packed byte array, or `#outOfRange` on code `> 15`.
+pack_fp4_slice(codes: [int]) -> [int] | PackedIntError = pack_sub_byte_unsigned(4, codes);
+
+/// Unpacks [count] 4-bit FP4 (`f4e2m1`) codes from nibble-packed bytes.
+///
+/// ## Params
+/// - [packed]: Nibble-packed byte buffer.
+/// - [count]: Number of FP4 codes to unpack.
+///
+/// ## Returns
+/// Unpacked 4-bit codes, or `#outOfRange` on short buffer.
+unpack_fp4_slice(packed: [int], count: int) -> [int] | PackedIntError = unpack_sub_byte_unsigned(
+  4,
+  packed,
+  count,
+);
+
+/// Packs 6-bit FP6 (`f6e2m3` / `f6e3m2`) codes densely (4 values/3 bytes, LSB-first).
+///
+/// ## Params
+/// - [codes]: 6-bit unsigned codes in `0..=63`.
+///
+/// ## Returns
+/// Packed byte array, or `#outOfRange` on code `> 63`.
+pack_fp6_slice(codes: [int]) -> [int] | PackedIntError = pack_sub_byte_unsigned(6, codes);
+
+/// Unpacks [count] 6-bit FP6 codes from densely packed bytes.
+///
+/// ## Params
+/// - [packed]: Packed byte buffer.
+/// - [count]: Number of FP6 codes to unpack.
+///
+/// ## Returns
+/// Unpacked 6-bit codes, or `#outOfRange` on short buffer.
+unpack_fp6_slice(packed: [int], count: int) -> [int] | PackedIntError = unpack_sub_byte_unsigned(
+  6,
+  packed,
+  count,
+);

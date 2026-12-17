@@ -239,6 +239,44 @@ import num.rat.round.{
   rat_round_ties_even,
 };
 
+import num.packed_int.{
+  IntLayoutMeta,
+  IntSimdKind,
+  IntWidth,
+  IntWidthBounds,
+  TensorCoreMma,
+  int_width_bounds,
+  int_width_canonical_name,
+  int_width_contains,
+  int_width_layout,
+  int_width_named_standard,
+  int_width_packed_bytes,
+  int_width_parse,
+  int_width_tightest_for_bounds,
+};
+
+import num.packed_int_codecs.{
+  PackedIntError,
+  dot_t1_58_2bit,
+  pack_fp4_slice,
+  pack_fp6_slice,
+  pack_i1_bipolar,
+  pack_i4_slice,
+  pack_sub_byte_signed,
+  pack_sub_byte_unsigned,
+  pack_t1_58_2bit,
+  pack_t1_58_base3,
+  unpack_fp4_slice,
+  unpack_fp6_slice,
+  unpack_i1_bipolar,
+  unpack_i4_slice,
+  unpack_sub_byte_signed,
+  unpack_sub_byte_unsigned,
+  unpack_t1_58_2bit,
+  unpack_t1_58_base3,
+  xnor_popcount_dot_i1,
+};
+
 import num.rat.sort.{rat_sort_slice};
 
 /// Self-check of wide `Int` arithmetic, extended GCD, single-congruence CRT, and error messages.
