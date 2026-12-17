@@ -2,6 +2,8 @@
 //! `RegionId`/`NodeId`/`ValueId` remapping (`zed/selfhost/opt/cross_fn_fuse_ir/clone.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/clone.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/clone.rs.
 
 import opt.cross_fn_fuse_ir.ir_util.{
   append_value_pool,

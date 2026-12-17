@@ -4,6 +4,8 @@
 //! Mirrors the core IR descriptor types from `crates/zed-opt/src/cross_fn_fuse/{mod,analyze,sites,hoist}.rs`
 //! and reuses canonical `CrossFnFuseConfig`, `CrossFnFuseStats`, and `CollectionRole` from
 //! `opt.cross_fn_fuse` for drop-in middle-end driver compatibility.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import opt.cross_fn_fuse.{CollectionRole, CrossFnFuseConfig, CrossFnFuseStats, cross_fn_fuse_empty_stats};
 
@@ -153,7 +155,7 @@ hoist_stats_empty() -> HoistStats = HoistStats(
   range_stream_hoists: 0,
 );
 
-/// Default fallback [Node] for bounds-checked arena lookups.
+/// Default fallback `Node` for bounds-checked arena lookups.
 default_node() -> Node = Node(
   region: NO_IDX,
   kind: #returnNode,
@@ -161,10 +163,10 @@ default_node() -> Node = Node(
   outputs: id_span_empty(),
 );
 
-/// Default fallback [Region] for bounds-checked arena lookups.
+/// Default fallback `Region` for bounds-checked arena lookups.
 default_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
 
-/// Default fallback [FuncDef] for bounds-checked arena lookups.
+/// Default fallback `FuncDef` for bounds-checked arena lookups.
 default_func_def() -> FuncDef = FuncDef(
   name: sym_id(0),
   body: NO_IDX,
@@ -172,7 +174,7 @@ default_func_def() -> FuncDef = FuncDef(
   span: span_synthetic(),
 );
 
-/// Default fallback [ValueDef] for bounds-checked arena lookups.
+/// Default fallback `ValueDef` for bounds-checked arena lookups.
 default_value_def() -> ValueDef = ValueDef(region: NO_IDX, origin: #regionParam(NO_IDX, 0), name: #none);
 
 /// Default fallback [GuardedOuter] when a producer has no enclosing `#gamma` guard.
@@ -193,7 +195,7 @@ default_acc_slot() -> ConsumerAccSlot = ConsumerAccSlot(
   fact: edge_fact_unknown(),
 );
 
-/// Default fallback [CrossFnFuseStats] re-exported for callers.
+/// Default fallback `CrossFnFuseStats` re-exported for callers.
 ir_empty_stats() -> CrossFnFuseStats = cross_fn_fuse_empty_stats();
 
 /// Default fallback [CountedStreamConsumer] for bounds-checked array indexing.

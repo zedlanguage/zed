@@ -6,6 +6,8 @@
 //! - `len(concat(a, b)) -> len(a) + len(b)` for `Bytes`, `Utf8String`, and `Array`.
 //! - `get(slice(x, a, b), i) -> get(x, a + i)` strictly guarded by static bounds proof
 //!   (`slice_bounds_proved_safe`).
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/algebraic.rs, crates/zed-opt/src/carrier_fuse/hoist_emit.rs.
 
 import ds.id.{set_int};
 
@@ -60,7 +62,7 @@ carrier_enabled(cfg: CarrierFuseConfig, kind: CarrierKind) -> bool {
   }
 }
 
-/// Classifies a slice `PrimOp` into its [CarrierKind], or `#none`.
+/// Classifies a slice `PrimOp` into its `CarrierKind`, or `#none`.
 classify_slice_op(op: PrimOp) -> #none | #some(CarrierKind) {
   match op {
     #bytesSlice -> #some(#bytes),
@@ -71,7 +73,7 @@ classify_slice_op(op: PrimOp) -> #none | #some(CarrierKind) {
   }
 }
 
-/// Classifies a concat `PrimOp` at [nid] into its [CarrierKind], or `#none`.
+/// Classifies a concat `PrimOp` at [nid] into its `CarrierKind`, or `#none`.
 classify_concat_op(m: ZirModule, nid: NodeId, op: PrimOp) -> #none | #some(CarrierKind) {
   match op {
     #bytesConcat -> #some(#bytes),
@@ -86,7 +88,7 @@ classify_concat_op(m: ZirModule, nid: NodeId, op: PrimOp) -> #none | #some(Carri
   }
 }
 
-/// Classifies a length `PrimOp` into its [CarrierKind], or `#none`.
+/// Classifies a length `PrimOp` into its `CarrierKind`, or `#none`.
 classify_len_op(op: PrimOp) -> #none | #some(CarrierKind) {
   match op {
     #bytesLen -> #some(#bytes),
@@ -97,7 +99,7 @@ classify_len_op(op: PrimOp) -> #none | #some(CarrierKind) {
   }
 }
 
-/// Classifies an element-get `PrimOp` into its [CarrierKind], or `#none`.
+/// Classifies an element-get `PrimOp` into its `CarrierKind`, or `#none`.
 classify_get_op(op: PrimOp) -> #none | #some(CarrierKind) {
   match op {
     #bytesGet -> #some(#bytes),

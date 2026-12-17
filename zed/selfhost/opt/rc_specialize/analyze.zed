@@ -30,7 +30,7 @@ import zir.rc_plan.{OwnershipMode};
 /// ## Fields
 /// - [base_func]: Target callee function identifier.
 /// - [param_sig]: Live call-site parameter cardinality signature.
-/// - [call_sites]: Matching direct `Apply` [NodeId]s.
+/// - [call_sites]: Matching direct `Apply` `NodeId`s.
 struct SpecCandidate { base_func: FuncId, param_sig: [StaticCard], call_sites: [NodeId] }
 
 /// Grouping entry `(callee, key_tags, param_sig, call_sites)`.
@@ -317,17 +317,26 @@ local sort_groups(xs0: [CallGroup]) -> [CallGroup] {
 /// - [max_callee_nodes]: Per-callee RVSDG node cap.
 /// - [module_budget]: Module-wide node growth budget.
 ///
-/// ## Returns
-/// [DiscoverOut] containing deterministically ordered [SpecCandidate]s and skip counters.
-discover_spec_candidates(
-  module: ZirModule,
-  rc: ModuleRcPlan,
-  plan: StaticMemoryPlan,
-  max_clones_per_func: int,
-  max_callee_nodes: int,
-  module_budget: int,
-) -> DiscoverOut {
-  masks = build_forbidden_mask(module);
+/// Collects parameter indices that are `#unique` in [sig] but not in [base_seeds].
+local newly_unique_slots(sig: [StaticCard], base_seeds: [StaticCard]) -> [int] = loop pi {
+  initial .slots: [int] = [];
+  while pi < sig.len;
+  c = sig[pi] else #outOfBounds -> #dynamic;
+  b = base_seeds[pi] else #outOfBounds -> #dynamic;
+  if static_card_is_unique(c) && !static_card_is_unique(b) {
+    slots' = slots.push(pi);
+  };
+}.slots;
+
+/// Returns `true` iff any slot in [slots] yields an RC elision benefit in [callee].
+local any_slot_benefits(module: ZirModule, rc: ModuleRcPlan, callee: int, slots: [int]) -> bool = loop si {
+  initial .any = false;
+  while si < slots.len && !any;
+  any' = callee_benefits_from_unique_param(module, rc, callee, get_int(slots, si, 0));
+}.any;
+
+/// Scans all functions in [module] and returns deterministically sorted call groups.
+local scan_all_call_groups(module: ZirModule, rc: ModuleRcPlan, plan: StaticMemoryPlan) -> [CallGroup] {
   empty_gi: Map(Utf8String, int) = Map();
   ctx0 = ScanCtx(
     enclosing_fid: 0,
@@ -344,10 +353,23 @@ discover_spec_candidates(
       fdef -> scan_region_calls(c with { enclosing_fid = fi }, module, rc, plan, fdef.body, false, false),
     };
   }.c;
-  sorted = sort_groups(ctx_scanned.groups);
-  empty_sig: [StaticCard] = [];
-  def_g = CallGroup(callee: 0, key_tags: [], param_sig: empty_sig, call_sites: []);
+  sort_groups(ctx_scanned.groups)
+}
+
+/// ## Returns
+/// [DiscoverOut] containing deterministically ordered [SpecCandidate]s and skip counters.
+discover_spec_candidates(
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  plan: StaticMemoryPlan,
+  max_clones_per_func: int,
+  max_callee_nodes: int,
+  module_budget: int,
+) -> DiscoverOut {
+  masks = build_forbidden_mask(module);
+  sorted = scan_all_call_groups(module, rc, plan);
   empty_c: [StaticCard] = [];
+  def_g = CallGroup(callee: 0, key_tags: [], param_sig: empty_c, call_sites: []);
   r = loop gi {
     initial .per_func = fill_ints(module.funcs.len, 0);
     initial .total_growth = 0;
@@ -359,49 +381,28 @@ discover_spec_candidates(
     while gi < sorted.len;
     g = sorted[gi] else #outOfBounds -> def_g;
     callee = g.callee;
-    base_seeds = plan.func_param_seeds[callee] else #outOfBounds -> empty_c;
-    new_unique = loop pi {
-      initial .slots: [int] = [];
-      while pi < g.param_sig.len;
-      c = g.param_sig[pi] else #outOfBounds -> #dynamic;
-      b = base_seeds[pi] else #outOfBounds -> #dynamic;
-      if static_card_is_unique(c) && !static_card_is_unique(b) {
-        slots' = slots.push(pi);
-      };
-    }.slots;
+    new_unique = newly_unique_slots(g.param_sig, plan.func_param_seeds[callee] else #outOfBounds -> empty_c);
     if new_unique.len > 0 {
       if masks.crypto[callee] else #outOfBounds -> false {
         sk_crypto' = sk_crypto + 1;
+      } else if (masks.memo[callee] else #outOfBounds -> false)
+        || (masks.special[callee] else #outOfBounds -> false) {
+        sk_memo' = sk_memo + 1;
       } else {
-        is_m = (masks.memo[callee] else #outOfBounds -> false)
-          || (masks.special[callee] else #outOfBounds -> false);
-        if is_m {
-          sk_memo' = sk_memo + 1;
+        body_rid = match module.funcs[callee] { #outOfBounds -> 0, f -> f.body };
+        ncount = count_func_nodes(module, body_rid);
+        cur_clones = get_int(per_func, callee, 0);
+        if ncount == 0
+          || ncount > max_callee_nodes
+          || cur_clones >= max_clones_per_func
+          || total_growth + ncount > module_budget {
+          sk_budget' = sk_budget + 1;
+        } else if !any_slot_benefits(module, rc, callee, new_unique) {
+          sk_unprof' = sk_unprof + 1;
         } else {
-          body_rid = match module.funcs[callee] { #outOfBounds -> 0, f -> f.body };
-          ncount = count_func_nodes(module, body_rid);
-          cur_clones = get_int(per_func, callee, 0);
-          if ncount == 0
-            || ncount > max_callee_nodes
-            || cur_clones >= max_clones_per_func
-            || total_growth + ncount > module_budget {
-            sk_budget' = sk_budget + 1;
-          } else {
-            benefits = loop si {
-              initial .any = false;
-              while si < new_unique.len && !any;
-              any' = callee_benefits_from_unique_param(module, rc, callee, get_int(new_unique, si, 0));
-            }.any;
-            if !benefits {
-              sk_unprof' = sk_unprof + 1;
-            } else {
-              per_func' = set_int_rc1(per_func, callee, cur_clones + 1);
-              total_growth' = total_growth + ncount;
-              out' = out.push(
-                SpecCandidate(base_func: callee, param_sig: g.param_sig, call_sites: g.call_sites),
-              );
-            };
-          };
+          per_func' = set_int_rc1(per_func, callee, cur_clones + 1);
+          total_growth' = total_growth + ncount;
+          out' = out.push(SpecCandidate(base_func: callee, param_sig: g.param_sig, call_sites: g.call_sites));
         };
       };
     };

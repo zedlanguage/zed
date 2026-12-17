@@ -24,22 +24,19 @@ import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
 
-/// Sentinel invalid index.
-local INVALID_IDX = -1;
-
-/// Region traversal step multiplier guaranteeing termination on acyclic region trees.
-local REGION_STEP_MULT = 3;
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #regionStepMult -> 3 };
 
 /// Single use of a ZIR `ValueId` discovered by [scan_module].
 type ValUse = #nodeInput(RegionId, NodeId, int) | #regionResult;
 
-/// Optional [EdgeFact] slot used during multi-callsite fact joining.
+/// Optional [OptEdgeFact] slot used during multi-callsite fact joining.
 type OptEdgeFact = #none | #some(EdgeFact);
 
 /// Worklist item for iterative region traversal with inherited `@cryptosafe` status.
 local struct RegionCryptoItem { rid: RegionId, crypto: bool }
 
-/// Single-pass `O(V + E)` structural scan of a [ZirModule].
+/// Single-pass `O(V + E)` structural scan of a `ZirModule`.
 struct ModuleScan { in_crypto: [bool], val_uses: [[ValUse]], calls_to: [[NodeId]], isolated: [bool] }
 
 /// Allocates a length-[n] boolean array initialized to `false`.
@@ -94,7 +91,7 @@ local push_region_span(
   #some(rids) -> loop i {
     initial .acc = stack;
     while i < rids.len;
-    rid = rids[i] else #outOfBounds -> INVALID_IDX;
+    rid = rids[i] else #outOfBounds -> K[#invalidIdx];
     acc' = acc.push(RegionCryptoItem(rid:, crypto:));
   }.acc,
 };
@@ -119,7 +116,8 @@ local push_child_regions(
       #some(alist) -> loop i {
         initial .acc = s1;
         while i < alist.len;
-        arm = alist[i] else #outOfBounds -> ElseArm(atom: SymId(raw: INVALID_IDX), handler: INVALID_IDX);
+        arm = alist[i]
+          else #outOfBounds -> ElseArm(atom: SymId(raw: K[#invalidIdx]), handler: K[#invalidIdx]);
         acc' = acc.push(RegionCryptoItem(rid: arm.handler, crypto:));
       }.acc,
     };
@@ -143,8 +141,8 @@ local compute_in_crypto(m: ZirModule) -> [bool] {
   loop step {
     initial .in_c = fill_false(nr);
     initial .stk = seed;
-    while stk.len > 0 && step <= nr * REGION_STEP_MULT + 1;
-    (rest, top) = stk.pop() else #empty -> (empty_stk, RegionCryptoItem(rid: INVALID_IDX, crypto: false));
+    while stk.len > 0 && step <= nr * K[#regionStepMult] + 1;
+    (rest, top) = stk.pop() else #empty -> (empty_stk, RegionCryptoItem(rid: K[#invalidIdx], crypto: false));
     in_c' = if top.rid >= 0 && top.rid < nr { in_c.set(top.rid, top.crypto) else #outOfBounds -> in_c } else {
       in_c
     };
@@ -153,7 +151,7 @@ local compute_in_crypto(m: ZirModule) -> [bool] {
       reg -> loop ni {
         initial .acc = rest;
         while ni < reg.nodes.len;
-        nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+        nid = reg.nodes[ni] else #outOfBounds -> K[#invalidIdx];
         acc' = match m.nodes[nid] {
           #outOfBounds -> acc,
           nd -> push_child_regions(m, nd.kind, top.crypto, acc),
@@ -167,7 +165,7 @@ local compute_in_crypto(m: ZirModule) -> [bool] {
 local mark_func_ids(mask: [bool], fids: [FuncId]) -> [bool] = loop i {
   initial .cur = mask;
   while i < fids.len;
-  fid = fids[i] else #outOfBounds -> INVALID_IDX;
+  fid = fids[i] else #outOfBounds -> K[#invalidIdx];
   cur' = if fid >= 0 && fid < cur.len { cur.set(fid, true) else #outOfBounds -> cur } else { cur };
 }.cur;
 
@@ -225,20 +223,20 @@ scan_module(m: ZirModule) -> ModuleScan {
         vu1 = loop ri {
           initial .acc = vu;
           while ri < reg.results.len;
-          rv = reg.results[ri] else #outOfBounds -> INVALID_IDX;
+          rv = reg.results[ri] else #outOfBounds -> K[#invalidIdx];
           acc' = push_use_bucket(acc, rv, #regionResult);
         }.acc;
         ns = loop ni {
           initial .u = vu1;
           initial .c = ct;
           while ni < reg.nodes.len;
-          nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+          nid = reg.nodes[ni] else #outOfBounds -> K[#invalidIdx];
           u' = match zir_node_inputs(m, nid) {
             #none -> u,
             #some(ins) -> loop ii {
               initial .acc = u;
               while ii < ins.len;
-              iv = ins[ii] else #outOfBounds -> INVALID_IDX;
+              iv = ins[ii] else #outOfBounds -> K[#invalidIdx];
               acc' = push_use_bucket(acc, iv, #nodeInput(rid, nid, ii));
             }.acc,
           };
@@ -263,7 +261,7 @@ repr_conflict(a: ValueRepr, b: ValueRepr) -> bool = match (a, b) {
   _ -> false,
 };
 
-/// Returns the [ValueRepr] of [vid] in [m], defaulting to `#mixed`.
+/// Returns the `ValueRepr` of [vid] in [m], defaulting to `#mixed`.
 val_repr(m: ZirModule, vid: ValueId) -> ValueRepr = match zir_edge_fact(m, vid) {
   #none -> #mixed,
   #some(f) -> edge_fact_value_repr(f),

@@ -44,13 +44,10 @@ import opt.symbolic.types.{
   refusal_ok,
 };
 
-/// Maximum signed 64-bit integer bound (`2^63 - 1`) for checked `n + 1` in [integrate_pow].
-local I64_MAX_EXP = 9223372036854775807;
+/// File-local numeric constants.
+local K = { #i64MaxExp -> 9223372036854775807, #nonlinearMinDeg -> 2 };
 
-/// Nonlinear polynomial degree threshold (`>= 2`).
-local NONLINEAR_MIN_DEG = 2;
-
-/// Result of symbolic elementary integration over a [SymArena].
+/// Result of symbolic elementary integration over a `SymArena`.
 struct ElemIntOutcome {
   arena: SymArena,
   expr: int,
@@ -77,7 +74,7 @@ elem_int_no_closed_form(arena: SymArena, reason: NoClosedFormReason) -> ElemIntO
   refusal: refusal_ok(),
 );
 
-/// Constructs a [SymRefusal] failure [ElemIntOutcome].
+/// Constructs a `SymRefusal` failure [ElemIntOutcome].
 elem_int_refusal(arena: SymArena, refusal: SymRefusal) -> ElemIntOutcome = ElemIntOutcome(
   arena:,
   expr: -1,
@@ -123,7 +120,7 @@ match_linear_in_var(arena: SymArena, arg: int, var_idx: int, budget: WorkBudget)
         };
       };
     };
-    if scan.has_other_var { (exp_out.arena, #other) } else if scan.max_deg >= NONLINEAR_MIN_DEG {
+    if scan.has_other_var { (exp_out.arena, #other) } else if scan.max_deg >= K[#nonlinearMinDeg] {
       (exp_out.arena, #nonlinear)
     } else if scan.max_deg == 1 && !rat_is_zero(scan.a_coeff) {
       (exp_out.arena, #linear(scan.a_coeff, arg))
@@ -276,7 +273,9 @@ integrate_pow(
             (a3, res) = div_by_rat(a2, lu, a, carrier);
             elem_int_ok(a3, res)
           }
-        } else if n >= I64_MAX_EXP { elem_int_refusal(a1, ref_numeric_overflow(max_exact_pow_bits())) } else {
+        } else if n >= K[#i64MaxExp] {
+          elem_int_refusal(a1, ref_numeric_overflow(max_exact_pow_bits()))
+        } else {
           next_n = n + 1;
           denom = rat_mul(a, rat_from_int(int_from_zed(next_n)));
           exact_int_ok = next_n >= 0

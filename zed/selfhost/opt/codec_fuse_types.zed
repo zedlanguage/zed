@@ -5,6 +5,8 @@
 //! - N-to-1 stateful decoder stages (`#hexDecode`, `#varintDecode`, `#tlvParse`, `#csvTokenize`),
 //! - Terminal scalar/record sinks (`#sumSink`, `#hashSink`, `#recordFoldSink`, `#countSink`),
 //! - Configuration, telemetry stats, and verified `CodecChain` records.
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/graph.rs, crates/zed-opt/src/codec_fuse/scan.rs.
 
 import opt.carrier_fuse_guards.{NO_IDX, RejectReason};
 
@@ -12,22 +14,23 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
-/// Default limits for Law M6 fixed-point codec composition.
-DEFAULT_MAX_CODEC_STAGES = 16;
+/// File-local numeric constants.
+local K = {
+  #defaultMaxCodecStages -> 16,
+  #defaultCodecRounds -> 4,
+  #noStateSlots -> 0,
+  #twoStateSlots -> 2,
+  #threeStateSlots -> 3,
+};
 
-DEFAULT_CODEC_ROUNDS = 4;
-
+/// Minimum number of stages required to fuse a codec chain.
 MIN_CHAIN_STAGES = 2;
 
+/// Codec stage application arity.
 CODEC_APPLY_ARITY = 3;
 
-NO_STATE_SLOTS = 0;
-
+/// Single state slot count.
 ONE_STATE_SLOT = 1;
-
-TWO_STATE_SLOTS = 2;
-
-THREE_STATE_SLOTS = 3;
 
 /// Push-automaton arity class of a recognized codec stage.
 type StageArity = #oneToN | #nToOne | #sink;
@@ -94,8 +97,8 @@ struct StageGraphScan { chains: [CodecChain], stats: CodecFuseStats, last_reject
 /// Returns the default enabled [CodecFuseConfig].
 codec_fuse_default_config() -> CodecFuseConfig {
   CodecFuseConfig(
-    max_stages: DEFAULT_MAX_CODEC_STAGES,
-    max_rounds: DEFAULT_CODEC_ROUNDS,
+    max_stages: K[#defaultMaxCodecStages],
+    max_rounds: K[#defaultCodecRounds],
     enable_sroa_record_forward: true,
   )
 }
@@ -127,7 +130,7 @@ default_stage_node() -> CodecStageNode {
     arity: #sink,
     in_val: NO_IDX,
     out_val: NO_IDX,
-    state_slots: NO_STATE_SLOTS,
+    state_slots: K[#noStateSlots],
     emits_record: false,
     record_node: NO_IDX,
     record_fields: empty_fs,
@@ -163,17 +166,17 @@ codec_stage_arity(kind: CodecStageKind) -> StageArity {
 /// Returns the number of scalar push-automaton state slots required by [kind].
 codec_stage_state_slots(kind: CodecStageKind) -> int {
   match kind {
-    #rleDecode -> TWO_STATE_SLOTS,
+    #rleDecode -> K[#twoStateSlots],
     #unescape -> ONE_STATE_SLOT,
-    #hexEncode -> NO_STATE_SLOTS,
+    #hexEncode -> K[#noStateSlots],
     #split -> ONE_STATE_SLOT,
-    #hexDecode -> TWO_STATE_SLOTS,
-    #varintDecode -> TWO_STATE_SLOTS,
-    #tlvParse -> THREE_STATE_SLOTS,
-    #csvTokenize -> THREE_STATE_SLOTS,
+    #hexDecode -> K[#twoStateSlots],
+    #varintDecode -> K[#twoStateSlots],
+    #tlvParse -> K[#threeStateSlots],
+    #csvTokenize -> K[#threeStateSlots],
     #sumSink -> ONE_STATE_SLOT,
     #hashSink -> ONE_STATE_SLOT,
-    #recordFoldSink -> TWO_STATE_SLOTS,
+    #recordFoldSink -> K[#twoStateSlots],
     #countSink -> ONE_STATE_SLOT,
   }
 }

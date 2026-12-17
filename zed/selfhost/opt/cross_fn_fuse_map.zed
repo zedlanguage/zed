@@ -1,39 +1,47 @@
 //! Mirrors: crates/zed-opt/src/cross_fn_fuse/map_key_injective.rs Mirrors:
-//! crates/zed-opt/src/cross_fn_fuse/hoist_map.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_match.rs
-//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_emit.rs Mirrors:
-//! crates/zed-opt/src/cross_fn_fuse/hoist_map_pipe.rs Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_set.rs
 //!
 //! Pure-Zed lockstep mirror of Phase UMP-4 Algebraic Map & Set Cross-Function Fusion (Laws M1, M2a, M2b, M2c,
-//! M3) key injectivity prover, reduction algebra classifier, and outcome accounting.
+//! M3) key injectivity prover, reduction algebra classifier, and outcome accounting. Mirrors:
+//!
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_pipe.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_cov_a_tests.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_cov_b_tests.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_cov_c_tests.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_cov_d_tests.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_cov_e_tests.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_cov_f_tests.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_emit.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_map_match.rs
+//! - Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_set.rs
 
-MAX_COLL_TREE_DEPTH = 10;
+/// File-local numeric constants.
+local K = {
+  #maxCollTreeDepth -> 10,
+  #pfOpAdd -> 0,
+  #pfOpMul -> 1,
+  #pfOpMin -> 2,
+  #pfOpMax -> 3,
+  #pfOpBitAnd -> 4,
+  #pfOpBitOr -> 5,
+  #pfOpBitXor -> 6,
+  #pfOpAnd -> 7,
+  #pfOpOr -> 8,
+};
 
+/// Maximum expression depth inspected when proving key injectivity.
 MAX_KEY_EXPR_DEPTH = 8;
 
-PF_OP_ADD = 0;
-
-PF_OP_MUL = 1;
-
-PF_OP_MIN = 2;
-
-PF_OP_MAX = 3;
-
-PF_OP_BIT_AND = 4;
-
-PF_OP_BIT_OR = 5;
-
-PF_OP_BIT_XOR = 6;
-
-PF_OP_AND = 7;
-
-PF_OP_OR = 8;
-
+/// Proof witness for map-key injectivity.
 type KeyInjectivityProof = #none | #affineInt | #constructorTag | #disjointBranches;
 
+/// Classification of cross-function map-fusion eligibility.
 type MapFuseOutcome = #notFused | #pointQuery | #injectiveStream | #idempotentReduce | #setFusion;
 
+/// Algebraic properties of a map-reduction combiner.
 type ReductionAlgebra = #none | #assocComm | #assocCommIdempotent;
 
+/// Counters tracking cross-function map-fusion outcomes.
 type MapFuseStats = {
   map_point_query_fusions: int,
   map_injective_stream_fusions: int,
@@ -43,6 +51,7 @@ type MapFuseStats = {
   sets_eliminated: int,
 };
 
+/// Returns zero-initialized map-fusion statistics.
 map_fuse_stats_empty() -> MapFuseStats = {
   map_point_query_fusions: 0,
   map_injective_stream_fusions: 0,
@@ -52,8 +61,10 @@ map_fuse_stats_empty() -> MapFuseStats = {
   sets_eliminated: 0,
 };
 
+/// Returns `true` when [inj_proof] establishes key injectivity.
 injectivity_is_proven(inj_proof: KeyInjectivityProof) -> bool = match inj_proof { #none -> false, _ -> true };
 
+/// Proves affine-integer key injectivity for a linear key expression.
 prove_affine_key(
   slope_nonzero: bool,
   step_nonzero: bool,
@@ -63,18 +74,20 @@ prove_affine_key(
   if slope_nonzero && step_nonzero && !has_remove && inserts_per_iter <= 1 { #affineInt } else { #none }
 }
 
+/// Classifies the reduction algebra of parallel-fold op [op_flag].
 classify_pf_op_algebra(op_flag: int, is_int_or_unknown: bool) -> ReductionAlgebra {
-  if op_flag == PF_OP_MIN
-    || op_flag == PF_OP_MAX
-    || op_flag == PF_OP_BIT_AND
-    || op_flag == PF_OP_BIT_OR
-    || op_flag == PF_OP_AND
-    || op_flag == PF_OP_OR { #assocCommIdempotent } else if is_int_or_unknown
-    && (op_flag == PF_OP_ADD || op_flag == PF_OP_MUL || op_flag == PF_OP_BIT_XOR) { #assocComm } else {
+  if op_flag == K[#pfOpMin]
+    || op_flag == K[#pfOpMax]
+    || op_flag == K[#pfOpBitAnd]
+    || op_flag == K[#pfOpBitOr]
+    || op_flag == K[#pfOpAnd]
+    || op_flag == K[#pfOpOr] { #assocCommIdempotent } else if is_int_or_unknown
+    && (op_flag == K[#pfOpAdd] || op_flag == K[#pfOpMul] || op_flag == K[#pfOpBitXor]) { #assocComm } else {
     #none
   }
 }
 
+/// Determines the applicable map-fusion outcome for a producer/consumer pair.
 check_law_eligibility(
   is_set: bool,
   is_point_query: bool,
@@ -95,6 +108,7 @@ check_law_eligibility(
   } else { #notFused }
 }
 
+/// Increments the counter in [stats] matching [outcome].
 record_map_outcome(stats: MapFuseStats, outcome: MapFuseOutcome) -> MapFuseStats = match outcome {
   #notFused -> stats,
   #pointQuery -> ({
@@ -131,10 +145,11 @@ record_map_outcome(stats: MapFuseStats, outcome: MapFuseOutcome) -> MapFuseStats
   }),
 };
 
+/// Self-test verifying key injectivity proofs, algebra classification, and stats.
 test_cross_fn_fuse_map() -> bool {
   inj = prove_affine_key(true, true, false, 1);
-  alg_add = classify_pf_op_algebra(PF_OP_ADD, true);
-  alg_max = classify_pf_op_algebra(PF_OP_MAX, true);
+  alg_add = classify_pf_op_algebra(K[#pfOpAdd], true);
+  alg_max = classify_pf_op_algebra(K[#pfOpMax], true);
   o1 = check_law_eligibility(false, true, false, true, #none, #none);
   o2 = check_law_eligibility(false, false, true, false, inj, alg_add);
   o3 = check_law_eligibility(false, false, false, false, #none, alg_max);

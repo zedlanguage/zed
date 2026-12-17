@@ -3,6 +3,8 @@
 //! Covers successful deforestation of a guarded counted `0..<hi` `ArrayPush` producer read exclusively via
 //! `ArrayLen` + `ElseHandle(ArrayGet)`, plus negative controls for escaping results, unsupported reads, and
 //! failable (`#div`) element expressions.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_zip.rs.
 
 import intern.interner.{sym_id};
 
@@ -41,6 +43,7 @@ import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ElseArm, PrimOp};
 
+/// Unwraps a function-creation builder result with fallback [fb].
 local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
   ModuleBuilder,
   FuncId,
@@ -48,30 +51,34 @@ local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb:
   [ValueId],
 ) = match res { #err(_) -> (fb, -1, -1, []), ok -> ok };
 
+/// Unwraps a region-creation builder result with fallback [fb].
 local unwrap_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
   ModuleBuilder,
   RegionId,
   [ValueId],
 ) = match res { #err(_) -> (fb, -1, []), ok -> ok };
 
+/// Unwraps a single-output node-emission result with fallback [fb].
 local unwrap_nv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
   ModuleBuilder,
   NodeId,
   ValueId,
 ) = match res { #err(_) -> (fb, -1, -1), ok -> ok };
 
+/// Unwraps a multi-output node-emission result with fallback [fb].
 local unwrap_nvs(res: (ModuleBuilder, NodeId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
   ModuleBuilder,
   NodeId,
   [ValueId],
 ) = match res { #err(_) -> (fb, -1, []), ok -> ok };
 
+/// Unwraps a `ModuleBuilder` result with fallback [fb].
 local unwrap_b(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = match res {
   #err(_) -> fb,
   ok -> ok,
 };
 
-/// Fixture bundle holding a constructed module, its root region, and its [ArrayPushProducer].
+/// Fixture bundle holding a constructed module, its root region, and its `ArrayPushProducer`.
 struct HoistZipFixture { m: ZirModule, root: RegionId, prod: ArrayPushProducer }
 
 /// Attaches the consumer tail for [mode] (`0`: len+elseGet, `1`: escape, `2`: extra ArrayPush).

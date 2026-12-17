@@ -66,13 +66,13 @@ is_closed_world_helper(exported: bool, is_entry: bool, is_cryptosafe: bool) -> b
   && !is_entry
   && !is_cryptosafe;
 
-/// Joins argument [ValFacts] across all direct call sites to a closed-world local helper.
+/// Joins argument `ValFacts` across all direct call sites to a closed-world local helper.
 ///
 /// ## Params
-/// - [call_args]: Non-empty list of argument [ValFacts] observed at each direct call site.
+/// - [call_args]: Non-empty list of argument `ValFacts` observed at each direct call site.
 ///
 /// ## Returns
-/// Joined parameter [ValFacts] across all call sites, or [val_facts_top] if [call_args] is empty.
+/// Joined parameter `ValFacts` across all call sites, or `val_facts_top` if [call_args] is empty.
 join_callsite_arg_facts(call_args: [ValFacts]) -> ValFacts {
   if call_args.len == 0 { val_facts_top() } else {
     first = call_args[0] else #outOfBounds -> val_facts_top();
@@ -92,7 +92,7 @@ join_callsite_arg_facts(call_args: [ValFacts]) -> ValFacts {
 /// - [in_crypto]: `true` when the value belongs to a `@cryptosafe` function.
 /// - [is_pure_int]: `true` when the value has pure `ZirType::Int` edge facts.
 /// - [has_existing_domain]: `true` when the value already carries an `EdgeFact.domain`.
-/// - [facts]: Computed [ValFacts] for the value.
+/// - [facts]: Computed `ValFacts` for the value.
 ///
 /// ## Returns
 /// `#some(iv)` when [facts] proves a closed signed `i64` interval from a bounded array load, else `#none`.
@@ -114,7 +114,7 @@ try_refine_int_domain(
 /// - [exported]: Whether the helper is exported.
 /// - [is_entry]: Whether the helper is the module entry point.
 /// - [is_cryptosafe]: Whether the helper is tagged `@cryptosafe`.
-/// - [call_args]: Matrix argument [ValFacts] at every direct call site.
+/// - [call_args]: Matrix argument `ValFacts` at every direct call site.
 ///
 /// ## Returns
 /// [InterprocArrDomainReport] with `domains_refined = 1` iff the inner `ArrayGet` refines to `i64`.

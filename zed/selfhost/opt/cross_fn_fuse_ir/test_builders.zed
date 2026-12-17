@@ -1,5 +1,7 @@
 //! Canonical `ZirModule` fixture builders for `opt.cross_fn_fuse_ir` tests, differential parity, and
 //! hardware-PMU scaling benchmarks (`zed/selfhost/opt/cross_fn_fuse_ir/test_builders.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import intern.interner.{sym_id};
 
@@ -213,7 +215,7 @@ add_fn_gen_squares(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
   (b19, fid)
 }
 
-/// Emits `sum_all(xs: [int]) -> int` summing all elements of [xs] via guarded counted `#theta`.
+/// Emits `sum_all(xs: [int]) -> int` summing all elements of [b0] via guarded counted `#theta`.
 add_fn_sum_all(b0: ModuleBuilder) -> (ModuleBuilder, FuncId) {
   sp = span_synthetic();
   (b1, fid, body, ps) = unwrap_fn(

@@ -5,6 +5,8 @@
 //!   allocation-less fused `#theta` loop (`0 B` intermediate heap).
 //! - Direct structured-record forwarding (`#recordMake` -> `#recordGet`) for SROA scalarization.
 //! - Combined `optimize_carrier_and_codec_module` driver chaining Law M5 (`carrier_fuse`) and Law M6.
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/mod.rs, crates/zed-opt/src/codec_fuse/cert.rs.
 
 import intern.interner.{sym_id};
 
@@ -53,7 +55,7 @@ import zir.ir_ops.{id_span_new};
 /// Combined result of running Law M5 (`carrier_fuse`) followed by Law M6 (`codec_fuse`).
 struct CarrierCodecOptResult { module: ZirModule, carrier: CarrierFuseResult, codec: CodecFuseResult }
 
-/// Summary of SROA structured-record forwarding opportunities in one [CodecChain].
+/// Summary of SROA structured-record forwarding opportunities in one `CodecChain`.
 struct SroaForwardSummary { records_eliminated: int, fields_forwarded: int }
 
 /// Counts structured-record allocations eliminated and scalar fields forwarded across [chain].

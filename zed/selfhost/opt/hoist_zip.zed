@@ -192,6 +192,7 @@ local emit_const_int_in(m: ZirModule, rid: RegionId, k: int) -> (ZirModule, Node
   (m2, nid, get_int(outs, 0, NO_IDX))
 }
 
+/// Appends a binary primitive node [op] with operands [a] and [b] to [rid].
 local emit_binop_in(m: ZirModule, rid: RegionId, op: PrimOp, a: ValueId, b: ValueId, ty: ZirType) -> (
   ZirModule,
   NodeId,
@@ -201,12 +202,14 @@ local emit_binop_in(m: ZirModule, rid: RegionId, op: PrimOp, a: ValueId, b: Valu
   (m1, nid, get_int(outs, 0, NO_IDX))
 }
 
+/// Allocates a branch region with [nodes] and [results].
 local alloc_branch_region(m: ZirModule, nodes: [NodeId], results: [ValueId]) -> (ZirModule, RegionId) {
   rid = m.regions.len;
   empty_ps: [ValueId] = [];
   (m with { regions = m.regions.push(Region(kind: #gammaBranch, params: empty_ps, nodes:, results:)) }, rid)
 }
 
+/// Appends a 2-way `Gamma` node selecting between [t_reg] and [f_reg].
 local emit_gamma_2way(
   m: ZirModule,
   rid: RegionId,
@@ -342,7 +345,7 @@ local rewrite_indexable_producer(
   }.cm
 }
 
-/// Attempts to deforest an unconditional `0..<hi` [ArrayPushProducer] whose output is exclusively consumed by
+/// Attempts to deforest an unconditional `0..<hi` `ArrayPushProducer` whose output is exclusively consumed by
 /// `ArrayLen` and `ElseHandle(ArrayGet)`.
 try_deforest_indexable_producer(
   m: ZirModule,

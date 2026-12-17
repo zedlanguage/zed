@@ -4,6 +4,8 @@
 //! - `O(V + E)` stage-graph recognition for 1-to-N emitter stages and N-to-1 stateful decoder stages.
 //! - Direct structured-record field extraction (`#recordMake` -> `#recordGet`) for SROA scalarization.
 //! - Strictly fail-closed cycle, escape, `@fuel`/`#impure`, and error-reordering verification.
+//!
+//! Mirrors: crates/zed-opt/src/codec_fuse/fuse_pair.rs, crates/zed-opt/src/codec_fuse/clone.rs.
 
 import ds.id.{fill_ints, set_int};
 
@@ -48,12 +50,8 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
-/// DFS visit-color constants for `O(S)` cycle detection.
-VISIT_UNSEEN = 0;
-
-VISIT_ACTIVE = 1;
-
-VISIT_DONE = 2;
+/// File-local numeric constants.
+local K = { #visitUnseen -> 0, #visitActive -> 1, #visitDone -> 2 };
 
 /// Scans [body] for a `#prim(#recordMake)` node and returns `(record_nid, field_value_ids)`.
 local scan_body_record_emitter(m: ZirModule, body: RegionId) -> (NodeId, [ValueId]) {
@@ -204,25 +202,25 @@ local recognize_stage_at_node(m: ZirModule, nid: NodeId, stage_id: int) -> #none
 /// Checks whether the stage graph `next_stage` adjacency array has a directed cycle in `O(S)`.
 local stage_graph_has_cycle(next_stage: [int]) -> bool {
   n = next_stage.len;
-  colors0 = fill_ints(n, VISIT_UNSEEN);
+  colors0 = fill_ints(n, K[#visitUnseen]);
   loop s {
     initial .colors = colors0;
     initial .cyc = false;
     while s < n && !cyc;
-    if get_int(colors, s, VISIT_UNSEEN) == VISIT_UNSEEN {
+    if get_int(colors, s, K[#visitUnseen]) == K[#visitUnseen] {
       walk = loop step {
         initial .cur = s;
         initial .c = colors;
         initial .hit = false;
         initial .path: [int] = [];
         while cur != NO_IDX && !hit && step <= n;
-        col = get_int(c, cur, VISIT_UNSEEN);
-        if col == VISIT_ACTIVE {
+        col = get_int(c, cur, K[#visitUnseen]);
+        if col == K[#visitActive] {
           hit' = true;
-        } else if col == VISIT_DONE {
+        } else if col == K[#visitDone] {
           cur' = NO_IDX;
         } else {
-          c' = set_int(c, cur, VISIT_ACTIVE);
+          c' = set_int(c, cur, K[#visitActive]);
           path' = path.push(cur);
           cur' = get_int(next_stage, cur, NO_IDX);
         };
@@ -231,7 +229,7 @@ local stage_graph_has_cycle(next_stage: [int]) -> bool {
       colors' = loop pi {
         initial .c = walk.c;
         while pi < walk.path.len;
-        c' = set_int(c, get_int(walk.path, pi, 0), VISIT_DONE);
+        c' = set_int(c, get_int(walk.path, pi, 0), K[#visitDone]);
       }.c;
     };
   }.cyc
@@ -371,12 +369,12 @@ extract_valid_codec_chains(
         while si < stages.len;
         if get_int(has_pred, si, 0) == 0 && get_int(next_st, si, NO_IDX) != NO_IDX {
           ch = trace_chain_from(stages, next_st, si, cfg.max_stages);
-          gate = validate_codec_chain(m, rid, ch, use_counts);
-          if gate == #none {
+          guard = validate_codec_chain(m, rid, ch, use_counts);
+          if guard == #none {
             chains' = chains.push(ch);
           } else {
-            rej' = gate;
-            cur_st' = match gate {
+            rej' = guard;
+            cur_st' = match guard {
               #escapes -> cur_st with { rejected_escape = cur_st.rejected_escape + 1 },
               #fuelOrImpure -> cur_st with { rejected_fuel = cur_st.rejected_fuel + 1 },
               #errorBoundary -> cur_st with { rejected_error_reorder = cur_st.rejected_error_reorder + 1 },

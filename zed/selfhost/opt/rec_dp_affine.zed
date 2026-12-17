@@ -1,9 +1,6 @@
-//! General `d`-dimensional integer affine-hyperplane wavefront geometry and unimodular skew planner for
-//! recursive-to-DP lowering (`Wave O22A`) in pure `DotAssign` Zed.
+//! General `d`-dimensional affine-hyperplane wavefront geometry and unimodular skew planner (`Wave O22A`).
 //!
-//! Mirrors: crates/zed-opt/src/rec_dp/affine_solve.rs
-//!
-//! Mirrors: crates/zed-opt/src/rec_dp/affine_wf.rs
+//! Mirrors: crates/zed-opt/src/rec_dp/affine_solve.rs, crates/zed-opt/src/rec_dp/affine_wf.rs
 
 /// Exact affine wavefront geometry certified for one dependence cone (`zed_opt::AffineWavefrontShape`).
 struct AffineWavefrontShape {
@@ -15,8 +12,7 @@ struct AffineWavefrontShape {
   unimodular_shear: [[int]],
 }
 
-/// Fail-closed reasons returned by the affine wavefront planner and verifier
-/// (`zed_opt::AffineWavefrontError`).
+/// Fail-closed reasons returned by the affine wavefront planner and verifier.
 type AffineWavefrontError = #zeroDims
   | #overflow
   | #noDependences
@@ -28,8 +24,10 @@ type AffineWavefrontError = #zeroDims
   | #notUnimodular
   | #negativeSkew;
 
+/// Returns the absolute value of [x].
 local abs_i(x: int) -> int = if x < 0 { -x } else { x };
 
+/// Returns matrix [m] with row [i] replaced by [r] when in bounds.
 local set_row(m: [[int]], i: int, r: [int]) -> [[int]] = if i < 0 || i >= m.len { m } else {
   m.set(i, r) else #outOfBounds -> []
 };
@@ -44,8 +42,10 @@ gcd_int(a: int, b: int) -> int = loop {
   y' = r;
 }.x;
 
+/// Returns element [idx] of [xs] or `0` if out of bounds.
 local at_i(xs: [int], idx: int) -> int = match xs[idx] { #outOfBounds -> 0, v -> v };
 
+/// Returns row [r] of matrix [m] or `[]` if out of bounds.
 local at_row(m: [[int]], r: int) -> [int] = match m[r] { #outOfBounds -> [], row -> row };
 
 /// Exact integer dot product `a . b` (returns `0` on length mismatch).
@@ -73,24 +73,26 @@ is_primitive(v: [int]) -> bool = loop i {
 }.g
   == 1;
 
+/// Returns `true` when every entry of [v] is zero.
 local is_zero_vec(v: [int]) -> bool = loop i {
   initial .z = true;
   while i < v.len && z;
   z' = at_i(v, i) == 0;
 }.z;
 
+/// Returns `true` when every dependency vector in [deps] is non-negative.
 local all_deps_nonneg(deps: [[int]]) -> bool = loop i {
   initial .ok = true;
   while i < deps.len && ok;
   d = at_row(deps, i);
-  row_ok = loop j {
+  ok' = loop j {
     initial .r = true;
     while j < d.len && r;
     r' = at_i(d, j) >= 0;
   }.r;
-  ok' = row_ok;
 }.ok;
 
+/// Builds a `dims x dims` integer identity matrix.
 local identity_mat(dims: int) -> [[int]] = loop r {
   initial .rows: [[int]] = [];
   while r < dims;

@@ -2,6 +2,8 @@
 //! `opt.rc_specialize.mem_plan`.
 //!
 //! Mirrors: crates/zed-zir/src/memory_plan_ops.rs
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs.
 
 import zir.arr.{get_int};
 
@@ -56,20 +58,20 @@ set_live_rc1(xs: [LiveState], idx: int, val: LiveState) -> [LiveState] = if idx 
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
-/// Bounds-guarded Perceus `RC=1` [StaticCard] setter.
+/// Bounds-guarded Perceus `RC=1` `StaticCard` setter.
 set_card_rc1(xs: [StaticCard], idx: int, val: StaticCard) -> [StaticCard] = if idx >= 0 && idx < xs.len {
   xs.set(idx, val) else #outOfBounds -> []
 } else { xs };
 
-/// Bounds-guarded Perceus `RC=1` [NodeElisionPlan] setter.
+/// Bounds-guarded Perceus `RC=1` `NodeElisionPlan` setter.
 set_ne_rc1(xs: [NodeElisionPlan], idx: int, val: NodeElisionPlan) -> [NodeElisionPlan] = if idx >= 0
   && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
 
-/// Bounds-guarded Perceus `RC=1` [RegionElisionPlan] setter.
+/// Bounds-guarded Perceus `RC=1` `RegionElisionPlan` setter.
 set_re_rc1(xs: [RegionElisionPlan], idx: int, val: RegionElisionPlan) -> [RegionElisionPlan] = if idx >= 0
   && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
 
-/// Bounds-guarded Perceus `RC=1` `[[StaticCard]]` setter.
+/// Bounds-guarded Perceus `RC=1` `[`StaticCard`]` setter.
 set_cards_row_rc1(xs: [[StaticCard]], idx: int, val: [StaticCard]) -> [[StaticCard]] = if idx >= 0
   && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
 
@@ -99,7 +101,7 @@ ls_is_unique(st: LiveState) -> bool = !st.escaped && st.exact_rc == 1 && st.loca
 /// Returns `true` iff [st] is provably non-immortal shared (`!escaped && exact_rc >= 2`).
 ls_is_non_immortal_shared(st: LiveState) -> bool = !st.escaped && st.exact_rc >= 2;
 
-/// Constructs a [LiveState] from a parameter or output [StaticCard].
+/// Constructs a [LiveState] from a parameter or output `StaticCard`.
 ls_from_card(card: StaticCard, in_par: bool) -> LiveState = match card {
   #scalar -> ls_scalar(),
   #borrowed -> ls_borrowed(),
@@ -193,7 +195,7 @@ taint_touched(a0: MemAnalyzer, touched: [int]) -> MemAnalyzer = loop i {
   };
 }.a;
 
-/// Pointwise lattice join of two [StaticCard] vectors.
+/// Pointwise lattice join of two `StaticCard` vectors.
 join_card_vecs(xs: [StaticCard], ys: [StaticCard]) -> [StaticCard] = loop i {
   initial .out: [StaticCard] = [];
   while i < xs.len && i < ys.len;
@@ -239,7 +241,7 @@ local apply_drop_op(
   }
 }
 
-/// Applies a sequence of [RcOp] transitions, returning `(updated_analyzer, uniq_mask, shared_mask)`.
+/// Applies a sequence of `RcOp` transitions, returning `(updated_analyzer, uniq_mask, shared_mask)`.
 apply_rc_ops(
   a0: MemAnalyzer,
   m: ZirModule,

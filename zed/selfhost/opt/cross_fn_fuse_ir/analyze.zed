@@ -2,6 +2,8 @@
 //! `ZirModule` graphs (`zed/selfhost/opt/cross_fn_fuse_ir/analyze.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/analyze.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/analyze.rs.
 
 import opt.cross_fn_fuse.{CollectionRole, CrossFnFuseConfig};
 
@@ -50,6 +52,7 @@ local set_bool(bs: [bool], idx: int, v: bool) -> [bool] {
   if idx < 0 || idx >= bs.len { bs } else { bs.set(idx, v) else #outOfBounds -> [] }
 }
 
+/// Returns [xs] with index [idx] updated to [v] when in bounds.
 local set_int(xs: [int], idx: int, v: int) -> [int] = if idx < 0 || idx >= xs.len { xs } else {
   xs.set(idx, v) else #outOfBounds -> []
 };
@@ -363,7 +366,7 @@ analyze_module_funcs(m: ZirModule, cfg: CrossFnFuseConfig) -> FuncAnalysis {
   )
 }
 
-/// Classifies every function in [m] into its [CollectionRole] in `O(|V| + |E|)` time.
+/// Classifies every function in [m] into its `CollectionRole` in `O(|V| + |E|)` time.
 classify_module_collection_roles(m: ZirModule, cfg: CrossFnFuseConfig) -> [CollectionRole] {
   analyze_module_funcs(m, cfg).roles
 }

@@ -5,6 +5,8 @@
 //! horizontal fan-out, and negative-control ZIR modules, verifies `validate_module` and zero caller
 //! `ArrayMake`/`ArrayPush` counts, and prints a deterministic checksum for 4-way parity
 //! (`--interp == --opt off == --opt release == AOT ELF`).
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import opt.cross_fn_fuse.{CrossFnFuseStats, cross_fn_fuse_disabled_config, cross_fn_fuse_release_config};
 

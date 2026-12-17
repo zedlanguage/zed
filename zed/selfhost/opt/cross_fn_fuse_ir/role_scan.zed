@@ -3,6 +3,8 @@
 //! `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/role_scan.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/role_scan.rs.
 
 import opt.cross_fn_fuse.{CollectionRole, role_consumed_param, role_is_producer};
 

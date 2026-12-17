@@ -1,5 +1,7 @@
 //! Flat-arena `ZirModule` traversal, use-count, value substitution, allocation counting, and Kahn topological
 //! sorting utilities (`zed/selfhost/opt/cross_fn_fuse_ir/ir_util.zed`, `PortCaps = []`).
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/mod.rs.
 
 import opt.cross_fn_fuse_ir.types.{NO_IDX, default_node, default_region, default_value_def};
 
@@ -20,21 +22,21 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ElseArm, IdSpan, NodeKind, id_span_new};
 
-/// Safely fetches [Node] at [nid] from [m].
+/// Safely fetches `Node` at [nid] from [m].
 get_node_at(m: ZirModule, nid: NodeId) -> Node {
   if nid < 0 || nid >= m.nodes.len { default_node() } else {
     m.nodes[nid] else #outOfBounds -> default_node()
   }
 }
 
-/// Safely fetches [Region] at [rid] from [m].
+/// Safely fetches `Region` at [rid] from [m].
 get_region_at(m: ZirModule, rid: RegionId) -> Region {
   if rid < 0 || rid >= m.regions.len { default_region() } else {
     m.regions[rid] else #outOfBounds -> default_region()
   }
 }
 
-/// Safely fetches [ValueDef] at [vid] from [m].
+/// Safely fetches `ValueDef` at [vid] from [m].
 get_value_at(m: ZirModule, vid: ValueId) -> ValueDef {
   if vid < 0 || vid >= m.values.len { default_value_def() } else {
     m.values[vid] else #outOfBounds -> default_value_def()

@@ -28,10 +28,10 @@ import zir.error.{ZirError};
 
 import zir.validate.{validate_module};
 
-/// Optional [InterprocSroaCert] attached when certification is enabled.
+/// Optional [OptInterprocSroaCert] attached when certification is enabled.
 type OptInterprocSroaCert = #none | #some(InterprocSroaCert);
 
-/// Optional [InterprocSroaAuditReport] attached when certification is enabled.
+/// Optional `InterprocSroaAuditReport` attached when certification is enabled.
 type OptInterprocSroaAudit = #none | #some(InterprocSroaAuditReport);
 
 /// Result of running [sroa_interproc_aggregates].
@@ -74,7 +74,7 @@ sroa_interproc_aggregates(
   }
 };
 
-/// Emits and independently verifies an [InterprocSroaCert] when `cfg.certify` is `true`.
+/// Emits and independently verifies an [OptInterprocSroaCert] when `cfg.certify` is `true`.
 local certify_sroa_outcome(
   before: ZirModule,
   after: ZirModule,

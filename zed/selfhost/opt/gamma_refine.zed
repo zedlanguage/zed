@@ -29,7 +29,7 @@ import zir.facts.{
 
 import zir.ir_ops.{PrimOp};
 
-/// Optional [DomainSummary] input to [refine_domain].
+/// Optional [OptDomainSummary] input to [refine_domain].
 type OptDomainSummary = #none | DomainSummary;
 
 /// Summary metrics returned by `Gamma` branch-predicate refinement (`zed_opt::GammaRefineReport`).
@@ -59,11 +59,11 @@ struct GammaRefineReport {
 /// - [#le]: Upper bound `x <= k`.
 type PredConstraint = #eq(int) | #ne(int) | #ge(int) | #le(int);
 
-/// Result of refining a [DomainSummary] against a list of [PredConstraint]s.
+/// Result of refining a [OptDomainSummary] against a list of [PredConstraint]s.
 ///
 /// ## Fields
 /// - [changed]: `true` iff the refined domain is non-empty and strictly different from input.
-/// - [domain]: Resulting [DomainSummary].
+/// - [domain]: Resulting [OptDomainSummary].
 /// - [is_exact]: `true` iff `lo == hi` (exact singleton constant).
 /// - [is_non_zero]: `true` iff zero is excluded from the domain.
 struct RefineOutcome { changed: bool, domain: DomainSummary, is_exact: bool, is_non_zero: bool }
@@ -84,7 +84,7 @@ gamma_refine_report_empty() -> GammaRefineReport = GammaRefineReport(
 /// Negates comparison [op] for the false branch of a `Gamma` selector.
 ///
 /// ## Params
-/// - [op]: Comparison [PrimOp].
+/// - [op]: Comparison `PrimOp`.
 ///
 /// ## Returns
 /// Logical negation of [op] (`== <-> !=`, `< <-> >=`, `<= <-> >`).
@@ -101,16 +101,16 @@ negate_cmp(op: PrimOp) -> PrimOp = match op {
 /// Flips comparison [op] when the constant appears on the left-hand side (`k op x`).
 ///
 /// ## Params
-/// - [op]: Comparison [PrimOp].
+/// - [op]: Comparison `PrimOp`.
 ///
 /// ## Returns
-/// Argument-swapped [PrimOp] (`< <-> >`, `<= <-> >=`).
+/// Argument-swapped `PrimOp` (`< <-> >`, `<= <-> >=`).
 flip_cmp(op: PrimOp) -> PrimOp = match op { #lt -> #gt, #le -> #ge, #gt -> #lt, #ge -> #le, _ -> op };
 
 /// Converts comparison `x op k` into an optional [PredConstraint].
 ///
 /// ## Params
-/// - [op]: Effective comparison [PrimOp] after polarity negation.
+/// - [op]: Effective comparison `PrimOp` after polarity negation.
 /// - [k]: Constant integer right-hand side.
 ///
 /// ## Returns
@@ -128,10 +128,10 @@ cmp_to_const_constraint(op: PrimOp, k: int) -> #none | #some(PredConstraint) = m
 /// Extracts an exact singleton integer from [dom], if known.
 ///
 /// ## Params
-/// - [dom]: Input [DomainSummary].
+/// - [dom]: Input [OptDomainSummary].
 ///
 /// ## Returns
-/// Singleton integer wrapped in [OptInt] or `#none`.
+/// Singleton integer wrapped in `OptInt` or `#none`.
 domain_singleton(dom: DomainSummary) -> OptInt {
   if dom.is_bottom { #none } else {
     from_cong = match dom.congruence { #none -> #none, c -> if c.modulus == 0 then #some(c.rem) else #none };
@@ -174,7 +174,7 @@ local filter_finite_set(fset: OptFiniteSet, k: int) -> OptFiniteSet = match fset
   #none -> #none,
 };
 
-/// Compares two [OptInt] values for structural equality.
+/// Compares two `OptInt` values for structural equality.
 local opt_int_eq(a: OptInt, b: OptInt) -> bool = match a {
   #some(av) -> match b { #some(bv) -> av == bv, #none -> false },
   #none -> match b { #some(_) -> false, #none -> true },
@@ -195,7 +195,7 @@ local opt_cong_eq(a: OptCongruence, b: OptCongruence) -> bool = match a {
 /// Refines [existing] against [constraints], mirroring Rust `gamma_refine::refine_domain`.
 ///
 /// ## Params
-/// - [existing]: Optional existing [DomainSummary].
+/// - [existing]: Optional existing [OptDomainSummary].
 /// - [constraints]: Ordered list of [PredConstraint]s holding in the branch arm.
 ///
 /// ## Returns
@@ -314,7 +314,7 @@ refine_domain(existing: OptDomainSummary, constraints: [PredConstraint]) -> Refi
 /// Checks whether a refined domain proves `Div` safe (non-zero divisor, no `i64::MIN / -1`).
 ///
 /// ## Params
-/// - [divisor_dom]: Refined [DomainSummary] of the divisor.
+/// - [divisor_dom]: Refined [OptDomainSummary] of the divisor.
 ///
 /// ## Returns
 /// `true` iff the divisor is proved strictly positive or strictly below `-1`.

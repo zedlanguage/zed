@@ -2,8 +2,10 @@
 //!
 //! Exercises all 5 unified sources (`#streamPlan`, `#range`, `#bytesView`, `#charsView`, `#linesView`), all
 //! intermediate combinators (`.where`, `.whereMap`, `.map`), all terminals (`.any`, `.all`, `.none`, `.find`,
-//! `.fold`), single flat `Theta` RVSDG lowering, cost-gated `ParBool`/`ParFork`/`@sequential` boundaries, and
-//! every fail-closed rejection reason.
+//! `.fold`), single flat `Theta` RVSDG lowering, cost-checked `ParBool`/`ParFork`/`@sequential` boundaries,
+//! and every fail-closed rejection reason.
+//!
+//! Mirrors: crates/zed-opt/src/stream_bridge/tests.rs.
 
 import hash.digest.{digest_eq};
 
@@ -222,8 +224,8 @@ local check_short_circuit_early_exit() -> bool {
   ok_any && ok_all && ok_none && ok_find
 }
 
-/// Verifies cost-gated `ParBool` / `ParFork` / `@sequential` schedule selection.
-local check_cost_gated_par_boundaries() -> bool {
+/// Verifies cost-checked `ParBool` / `ParFork` / `@sequential` schedule selection.
+local check_cost_checked_par_boundaries() -> bool {
   src = #range(0, C[#rangeEnd], false);
   base = stream_bridge_ctx_default();
   p_pb_low = analyze_stream_bridge(
@@ -385,7 +387,7 @@ test_all_sources_elided() -> bool = check_all_sources_elided();
 test_short_circuit_early_exit() -> bool = check_short_circuit_early_exit();
 
 @test
-test_cost_gated_par_boundaries() -> bool = check_cost_gated_par_boundaries();
+test_cost_checked_par_boundaries() -> bool = check_cost_checked_par_boundaries();
 
 @test
 test_fail_closed_context_guards() -> bool = check_fail_closed_context_guards();
@@ -402,7 +404,7 @@ main() -> int {
     && check_inclusive_range_folds()
     && check_all_sources_elided()
     && check_short_circuit_early_exit()
-    && check_cost_gated_par_boundaries()
+    && check_cost_checked_par_boundaries()
     && check_fail_closed_context_guards()
     && check_fail_closed_purity_and_sources()
     && check_fail_closed_par_and_limit();

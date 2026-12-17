@@ -2,6 +2,8 @@
 //! producer-consumer fusion (`zed/selfhost/opt/cross_fn_fuse_ir/hoist_consumer.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/hoist_consumer.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_consumer.rs.
 
 import opt.cross_fn_fuse_ir.ir_util.{
   get_node_at,

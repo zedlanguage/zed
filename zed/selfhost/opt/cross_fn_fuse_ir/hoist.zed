@@ -2,6 +2,8 @@
 //! (`zed/selfhost/opt/cross_fn_fuse_ir/hoist.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/{hoist,hoist_range}.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist.rs.
 
 import opt.cross_fn_fuse_ir.role_scan.{is_empty_array_make};
 

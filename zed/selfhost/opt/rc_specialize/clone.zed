@@ -307,7 +307,7 @@ local clone_region_rec(module: ZirModule, src_rid: RegionId, vmap0: Map(int, int
 /// if [base_func] does not exist or contains parallel plan nodes.
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
+/// - [module]: Target `ZirModule`.
 /// - [base_func]: Base function identifier.
 ///
 /// ## Returns
@@ -330,10 +330,10 @@ clone_function_private(module: ZirModule, base_func: FuncId) -> #none
 /// `#apply(#direct(spec_func))`, returning `(updated_module, remapped_count)`.
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [spec_body]: Cloned function body [RegionId].
-/// - [base_func]: Original callee [FuncId].
-/// - [spec_func]: Specialized callee [FuncId].
+/// - [module]: Target `ZirModule`.
+/// - [spec_body]: Cloned function body `RegionId`.
+/// - [base_func]: Original callee `FuncId`.
+/// - [spec_func]: Specialized callee `FuncId`.
 ///
 /// ## Returns
 /// [RewriteCallsOut] with updated module and remapped call count.
@@ -384,10 +384,10 @@ remap_self_recursive_calls(
 /// Rewrites direct call sites in [call_sites] from [base_func] to [spec_func].
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [call_sites]: List of `Apply` [NodeId]s to rewrite.
-/// - [base_func]: Expected current direct callee [FuncId].
-/// - [spec_func]: Replacement direct callee [FuncId].
+/// - [module]: Target `ZirModule`.
+/// - [call_sites]: List of `Apply` `NodeId`s to rewrite.
+/// - [base_func]: Expected current direct callee `FuncId`.
+/// - [spec_func]: Replacement direct callee `FuncId`.
 ///
 /// ## Returns
 /// [RewriteCallsOut] with updated module and rewritten call count.

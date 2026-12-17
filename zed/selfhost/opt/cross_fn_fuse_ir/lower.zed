@@ -3,6 +3,8 @@
 //! `validate_module` certification (`zed/selfhost/opt/cross_fn_fuse_ir/lower.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/{mod,lower}.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/lower.rs.
 
 import opt.cross_fn_fuse.{CrossFnFuseConfig, CrossFnFuseStats};
 
@@ -91,7 +93,7 @@ local try_commit_cluster(
 ///
 /// ## Params
 /// - [m]: Validated input `ZirModule`.
-/// - [cfg]: Deterministic [CrossFnFuseConfig] bounds and feature flags.
+/// - [cfg]: Deterministic `CrossFnFuseConfig` bounds and feature flags.
 ///
 /// ## Returns
 /// `(rewritten_module, stats)` where every committed fusion eliminates intermediate `ArrayMake`/`ArrayPush`

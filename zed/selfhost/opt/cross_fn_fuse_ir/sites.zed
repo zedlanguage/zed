@@ -3,6 +3,8 @@
 //! `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/sites.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/sites.rs.
 
 import opt.cross_fn_fuse.{
   CollectionRole,

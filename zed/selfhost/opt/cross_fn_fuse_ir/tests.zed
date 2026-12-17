@@ -7,6 +7,8 @@
 //! 3. Range generator `sum_all(gen_squares(n))` -> 0 `ArrayMake`, 0 `ArrayPush`
 //! 4. Horizontal multi-consumer `sum_all(p) + max_all(p)` -> 0 `ArrayMake`, 0 `ArrayPush`
 //! 5. Negative controls: escaping, `@cryptosafe`, recursive SCC, budget exceeded, disabled config
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/map_fuse_tests.rs.
 
 import driver.live_eval.interp.{eval_zir_func_with_topo};
 

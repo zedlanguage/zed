@@ -20,11 +20,8 @@ import zir.ir_ids.{ConstId, NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{IdSpan, id_span_checked_range, id_span_empty, id_span_new};
 
-/// Sentinel invalid index.
-local INVALID_IDX = -1;
-
-/// Maximum remap chain resolution depth matching Rust `resolve_remap`.
-local REMAP_MAX_HOPS = 8;
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #remapMaxHops -> 8 };
 
 /// Summary statistics returned by `sroa_interproc_aggregates`.
 struct InterprocSroaStats {
@@ -48,19 +45,19 @@ interproc_sroa_stats_zero() -> InterprocSroaStats = InterprocSroaStats(
 interproc_sroa_stats_changed(st: InterprocSroaStats) -> bool = st.params_scalarized > 0
   || st.returns_scalarized > 0;
 
-/// Appends [vals] onto `m.value_pool` and returns the new [IdSpan].
+/// Appends [vals] onto `m.value_pool` and returns the new `IdSpan`.
 push_value_pool(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
   start = m.value_pool.len;
   pool = loop i {
     initial .acc = m.value_pool;
     while i < vals.len;
-    v = vals[i] else #outOfBounds -> INVALID_IDX;
+    v = vals[i] else #outOfBounds -> K[#invalidIdx];
     acc' = acc.push(v);
   }.acc;
   (m with { value_pool = pool }, id_span_new(start, vals.len))
 }
 
-/// Allocates a new SSA [ValueId] in [region] with [origin] and [fact].
+/// Allocates a new SSA `ValueId` in [region] with [origin] and [fact].
 alloc_value(m: ZirModule, region: RegionId, origin: ValueOrigin, fact: EdgeFact) -> (ZirModule, ValueId) {
   vid = m.values.len;
   vals = m.values.push(ValueDef(origin:, region:, name: #none));
@@ -68,13 +65,13 @@ alloc_value(m: ZirModule, region: RegionId, origin: ValueOrigin, fact: EdgeFact)
   (m with { values = vals, edge_facts = facts }, vid)
 }
 
-/// Updates the [ValueOrigin] of [vid] in [m].
+/// Updates the `ValueOrigin` of [vid] in [m].
 set_origin(m: ZirModule, vid: ValueId, origin: ValueOrigin) -> ZirModule = match m.values[vid] {
   #outOfBounds -> m,
   vd -> m with { values = m.values.set(vid, vd with { origin = origin }) else #outOfBounds -> m.values },
 };
 
-/// Updates the [EdgeFact] of [vid] in [m].
+/// Updates the `EdgeFact` of [vid] in [m].
 set_fact(m: ZirModule, vid: ValueId, fact: EdgeFact) -> ZirModule = if vid >= 0 && vid < m.edge_facts.len {
   m with { edge_facts = m.edge_facts.set(vid, fact) else #outOfBounds -> m.edge_facts }
 } else { m };
@@ -92,8 +89,9 @@ local record_proj_sites(
     initial .dd = dp_in;
     initial .cc = pf_in;
     while pi < projs.len;
-    ps = projs[pi] else #outOfBounds -> ProjSite(proj_nid: INVALID_IDX, out_vid: INVALID_IDX, field_idx: 0);
-    sv = scalars[ps.field_idx] else #outOfBounds -> INVALID_IDX;
+    ps = projs[pi]
+      else #outOfBounds -> ProjSite(proj_nid: K[#invalidIdx], out_vid: K[#invalidIdx], field_idx: 0);
+    sv = scalars[ps.field_idx] else #outOfBounds -> K[#invalidIdx];
     rr' = rr.set(ps.out_vid, sv) else #outOfBounds -> rr;
     dd' = dd.push(ps.proj_nid);
     cc' = cc + 1;
@@ -114,7 +112,7 @@ collect_projection_remaps(
   init_rm = loop i {
     initial .acc: [ValueId] = [];
     while i < n_vals;
-    acc' = acc.push(INVALID_IDX);
+    acc' = acc.push(K[#invalidIdx]);
   }.acc;
   p_st = loop fid {
     initial .rm = init_rm;
@@ -181,7 +179,7 @@ local collect_return_proj_remaps(
             initial .dd = d;
             initial .cc = c;
             while ci < calls.len;
-            call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+            call_nid = calls[ci] else #outOfBounds -> K[#invalidIdx];
             crow = expanded_call_res[call_nid] else #outOfBounds -> empty_row;
             scalars = crow[slot] else #outOfBounds -> empty_v;
             projs = rp.call_projs[ci] else #outOfBounds -> empty_p;
@@ -204,12 +202,12 @@ local collect_return_proj_remaps(
   (r_st.rm, r_st.dp, r_st.pf)
 }
 
-/// Follows [val_remap] up to [REMAP_MAX_HOPS] steps to resolve a remapped [ValueId].
+/// Follows [val_remap] up to `K[#remapMaxHops]` steps to resolve a remapped `ValueId`.
 local resolve_remap(val_remap: [ValueId], v_in: ValueId) -> ValueId = loop hop {
   initial .v = v_in;
   initial .go = true;
-  while hop < REMAP_MAX_HOPS && go;
-  nxt = val_remap[v] else #outOfBounds -> INVALID_IDX;
+  while hop < K[#remapMaxHops] && go;
+  nxt = val_remap[v] else #outOfBounds -> K[#invalidIdx];
   if nxt >= 0 && nxt != v {
     v' = nxt;
   } else {
@@ -230,7 +228,7 @@ local neutralize_node(m: ZirModule, nid: NodeId, unit_cid: ConstId) -> ZirModule
   loop i {
     initial .cur = m1;
     while i < outs.len;
-    vid = outs[i] else #outOfBounds -> INVALID_IDX;
+    vid = outs[i] else #outOfBounds -> K[#invalidIdx];
     cur' = set_fact(cur, vid, edge_fact_typed(#unit));
   }.cur
 }
@@ -251,20 +249,20 @@ local compute_use_counts(m: ZirModule) -> [int] {
         c1 = loop ri {
           initial .acc = cnt;
           while ri < reg.results.len;
-          rv = reg.results[ri] else #outOfBounds -> INVALID_IDX;
-          cur = acc[rv] else #outOfBounds -> INVALID_IDX;
+          rv = reg.results[ri] else #outOfBounds -> K[#invalidIdx];
+          cur = acc[rv] else #outOfBounds -> K[#invalidIdx];
           acc' = if cur >= 0 { acc.set(rv, cur + 1) else #outOfBounds -> acc } else { acc };
         }.acc;
         loop ni {
           initial .acc = c1;
           while ni < reg.nodes.len;
-          nid = reg.nodes[ni] else #outOfBounds -> INVALID_IDX;
+          nid = reg.nodes[ni] else #outOfBounds -> K[#invalidIdx];
           ins = node_ins(m, nid);
           acc' = loop ii {
             initial .a = acc;
             while ii < ins.len;
-            iv = ins[ii] else #outOfBounds -> INVALID_IDX;
-            cur = a[iv] else #outOfBounds -> INVALID_IDX;
+            iv = ins[ii] else #outOfBounds -> K[#invalidIdx];
+            cur = a[iv] else #outOfBounds -> K[#invalidIdx];
             a' = if cur >= 0 { a.set(iv, cur + 1) else #outOfBounds -> a } else { a };
           }.a;
         }.acc
@@ -286,7 +284,7 @@ apply_remaps_and_neutralize(
   m1 = loop i {
     initial .cur = m0;
     while i < dead_projs.len;
-    pnid = dead_projs[i] else #outOfBounds -> INVALID_IDX;
+    pnid = dead_projs[i] else #outOfBounds -> K[#invalidIdx];
     cur' = neutralize_node(cur, pnid, unit_cid);
   }.cur;
   regs2 = loop rid {
@@ -298,7 +296,7 @@ apply_remaps_and_neutralize(
         res2 = loop ri {
           initial .out: [ValueId] = [];
           while ri < reg.results.len;
-          rv = reg.results[ri] else #outOfBounds -> INVALID_IDX;
+          rv = reg.results[ri] else #outOfBounds -> K[#invalidIdx];
           out' = out.push(resolve_remap(val_remap, rv));
         }.out;
         acc.set(rid, reg with { results = res2 }) else #outOfBounds -> acc
@@ -316,7 +314,7 @@ apply_remaps_and_neutralize(
           initial .p = pool;
           while idx < r_end - r_start;
           pos = r_start + idx;
-          ov = p[pos] else #outOfBounds -> INVALID_IDX;
+          ov = p[pos] else #outOfBounds -> K[#invalidIdx];
           nv = resolve_remap(val_remap, ov);
           p' = if nv != ov { p.set(pos, nv) else #outOfBounds -> p } else { p };
         }.p,
@@ -335,13 +333,13 @@ apply_remaps_and_neutralize(
     initial .seen = seen0;
     initial .elim = 0;
     while i < maybe_dead_makes.len;
-    mnid = maybe_dead_makes[i] else #outOfBounds -> INVALID_IDX;
+    mnid = maybe_dead_makes[i] else #outOfBounds -> K[#invalidIdx];
     already = seen[mnid] else #outOfBounds -> true;
     if !already {
       seen' = seen.set(mnid, true) else #outOfBounds -> seen;
       outs = node_outs(cur, mnid);
       if outs.len == 1 {
-        ov = outs[0] else #outOfBounds -> INVALID_IDX;
+        ov = outs[0] else #outOfBounds -> K[#invalidIdx];
         if (use_counts[ov] else #outOfBounds -> 1) == 0 {
           cur' = neutralize_node(cur, mnid, unit_cid);
           elim' = elim + 1;

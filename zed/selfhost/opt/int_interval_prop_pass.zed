@@ -290,7 +290,7 @@ local propagate_region_joins(m: ZirModule, rid: RegionId) -> (ZirModule, int) {
   }
 }
 
-/// Iterative `O(V + E)` forward integer-interval propagation over an already-validated [ZirModule]. Returns
+/// Iterative `O(V + E)` forward integer-interval propagation over an already-validated `ZirModule`. Returns
 /// `(updated_module, tightened_count)`.
 ///
 /// Mirrors `crates/zed-opt/src/int_interval_prop.rs::propagate_int_intervals_validated`.

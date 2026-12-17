@@ -5,6 +5,8 @@
 //! - `@fuel`, `#portCall`, `#state`, and `#impure` rejection (`region_has_fuel_or_impure`).
 //! - UTF-8 / `#elseHandle` error-boundary detection (`region_has_error_boundary`).
 //! - Single-use, non-escaping carrier verification (`compute_value_use_counts`, `value_escapes_region`).
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/analysis.rs, crates/zed-opt/src/carrier_fuse/hoist.rs.
 
 import ds.id.{fill_ints, set_int};
 
@@ -31,18 +33,25 @@ DEFAULT_CARRIER_ROUNDS = 4;
 /// Named arity and slot constants.
 UNARY_ARITY = 1;
 
+/// Binary primitive arity (2 operands).
 BINARY_ARITY = 2;
 
+/// Slice primitive arity (3 operands).
 SLICE_ARITY = 3;
 
+/// Single-use threshold for deforestation eligibility.
 SINGLE_USE = 1;
 
+/// First argument/output slot index.
 FIRST_SLOT = 0;
 
+/// Second argument/output slot index.
 SECOND_SLOT = 1;
 
+/// Third argument/output slot index.
 THIRD_SLOT = 2;
 
+/// Minimum non-negative integer bound.
 MIN_NON_NEG = 0;
 
 /// Supported sequence/buffer carrier families under UMP-8 Law M5.
@@ -107,45 +116,45 @@ carrier_fuse_empty_stats() -> CarrierFuseStats {
   )
 }
 
-/// Returns a synthetic fallback [Node] for bounds-safe arena reads.
+/// Returns a synthetic fallback `Node` for bounds-safe arena reads.
 default_node() -> Node {
   Node(region: NO_IDX, kind: #returnNode, inputs: id_span_empty(), outputs: id_span_empty())
 }
 
-/// Returns a synthetic fallback [Region] for bounds-safe arena reads.
+/// Returns a synthetic fallback `Region` for bounds-safe arena reads.
 default_region() -> Region {
   empty_v: [ValueId] = [];
   empty_n: [NodeId] = [];
   Region(kind: #function, params: empty_v, nodes: empty_n, results: empty_v)
 }
 
-/// Returns a synthetic fallback [ValueDef] for bounds-safe arena reads.
+/// Returns a synthetic fallback `ValueDef` for bounds-safe arena reads.
 default_value_def() -> ValueDef {
   ValueDef(region: NO_IDX, origin: #regionParam(NO_IDX, 0), name: #none)
 }
 
-/// Reads [Node] at [nid] from [m], or returns [default_node] if out of bounds.
+/// Reads `Node` at [nid] from [m], or returns [default_node] if out of bounds.
 get_node_safe(m: ZirModule, nid: NodeId) -> Node {
   if nid < 0 || nid >= m.nodes.len { default_node() } else {
     m.nodes[nid] else #outOfBounds -> default_node()
   }
 }
 
-/// Reads [Region] at [rid] from [m], or returns [default_region] if out of bounds.
+/// Reads `Region` at [rid] from [m], or returns [default_region] if out of bounds.
 get_region_safe(m: ZirModule, rid: RegionId) -> Region {
   if rid < 0 || rid >= m.regions.len { default_region() } else {
     m.regions[rid] else #outOfBounds -> default_region()
   }
 }
 
-/// Reads [ValueDef] at [vid] from [m], or returns [default_value_def] if out of bounds.
+/// Reads `ValueDef` at [vid] from [m], or returns [default_value_def] if out of bounds.
 get_value_safe(m: ZirModule, vid: ValueId) -> ValueDef {
   if vid < 0 || vid >= m.values.len { default_value_def() } else {
     m.values[vid] else #outOfBounds -> default_value_def()
   }
 }
 
-/// Reads [EdgeFact] at [vid] from [m], or returns [edge_fact_unknown] if out of bounds.
+/// Reads `EdgeFact` at [vid] from [m], or returns `edge_fact_unknown` if out of bounds.
 get_fact_safe(m: ZirModule, vid: ValueId) -> EdgeFact {
   if vid < 0 || vid >= m.edge_facts.len { edge_fact_unknown() } else {
     m.edge_facts[vid] else #outOfBounds -> edge_fact_unknown()

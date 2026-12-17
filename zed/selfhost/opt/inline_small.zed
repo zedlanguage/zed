@@ -80,6 +80,7 @@ inline_small_empty_stats() -> InlineSmallStats = InlineSmallStats(
   skipped_budget: 0,
 );
 
+/// Returns an empty [InlineFuncSummary] for function [id].
 local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
   func_id: id,
   node_count: 0,
@@ -92,6 +93,7 @@ local empty_func_summary(id: int) -> InlineFuncSummary = InlineFuncSummary(
   callees: [],
 );
 
+/// Increments the skip counter in [st] for skip category [kind].
 local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = st with {
   skipped_recursive = st.skipped_recursive + (if kind == 0 then 1 else 0),
   skipped_cryptosafe = st.skipped_cryptosafe + (if kind == 1 then 1 else 0),
@@ -100,6 +102,7 @@ local add_skip(st: InlineSmallStats, kind: int) -> InlineSmallStats = st with {
   skipped_budget = st.skipped_budget + (if kind == 4 then 1 else 0),
 };
 
+/// Records an inlined call [site] in [st], counting constant folds when [fold] holds.
 local add_inlined(st: InlineSmallStats, site: InlineCallSite, fold: bool) -> InlineSmallStats {
   fg_t = if fold then site.tuple_gets else 0;
   fg_r = if fold then site.record_gets else 0;

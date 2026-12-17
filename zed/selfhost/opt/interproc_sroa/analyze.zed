@@ -42,11 +42,8 @@ import zir.ir.{ZirModule};
 
 import zir.ir_ids.{FuncId};
 
-/// Sentinel invalid index.
-local INVALID_IDX = -1;
-
-/// Fixpoint iteration slack constant.
-local FIXPOINT_SLACK = 2;
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #fixpointSlack -> 2 };
 
 /// Returns the minimum of [a] and [b].
 local min_int(a: int, b: int) -> int = if a < b { a } else { b };
@@ -94,7 +91,7 @@ local prune_param_chains_step(pcands: [[OptParamCand]], pkeys: [FuncSlot], rcand
     initial .pt = pcands;
     initial .pk: [FuncSlot] = [];
     while i < pkeys.len;
-    k = pkeys[i] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+    k = pkeys[i] else #outOfBounds -> FuncSlot(func: K[#invalidIdx], slot: K[#invalidIdx]);
     (chg1, pt1, pk1) = match get_pcand(pt, k.func, k.slot) {
       #none -> (changed, pt, pk),
       #some(pc) -> {
@@ -102,7 +99,8 @@ local prune_param_chains_step(pcands: [[OptParamCand]], pkeys: [FuncSlot], rcand
           initial .ok = true;
           initial .sh = pc.shape;
           while fi < pc.forwarded_from.len && ok;
-          prod = pc.forwarded_from[fi] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+          prod = pc.forwarded_from[fi]
+            else #outOfBounds -> FuncSlot(func: K[#invalidIdx], slot: K[#invalidIdx]);
           (ok1, sh1) = match get_rcand(rcands, prod.func, prod.slot) {
             #none -> (false, sh),
             #some(rc) -> match sh {
@@ -145,14 +143,15 @@ local prune_return_chains_step(
     initial .rt = rcands;
     initial .rk: [FuncSlot] = [];
     while i < rkeys.len;
-    k = rkeys[i] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+    k = rkeys[i] else #outOfBounds -> FuncSlot(func: K[#invalidIdx], slot: K[#invalidIdx]);
     (chg1, rt1, rk1) = match get_rcand(rt, k.func, k.slot) {
       #none -> (changed, rt, rk),
       #some(rc) -> {
         all_ok = loop fi {
           initial .ok = true;
           while fi < rc.forwarded_to.len && ok;
-          cons = rc.forwarded_to[fi] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+          cons = rc.forwarded_to[fi]
+            else #outOfBounds -> FuncSlot(func: K[#invalidIdx], slot: K[#invalidIdx]);
           ok' = match get_pcand(pcands, cons.func, cons.slot) {
             #some(pc) -> match pc.shape { #some(psh) -> sroa_shape_eq(psh, rc.shape), #none -> false },
             #none -> false,
@@ -175,7 +174,7 @@ local resolve_and_prune_chains(
   rcands: [[OptReturnCand]],
   rkeys: [FuncSlot],
 ) -> ([[OptParamCand]], [FuncSlot], [[OptReturnCand]], [FuncSlot]) {
-  bound = pkeys.len + rkeys.len + FIXPOINT_SLACK;
+  bound = pkeys.len + rkeys.len + K[#fixpointSlack];
   st = loop iter {
     initial .active = true;
     initial .pt = pcands;
@@ -229,12 +228,12 @@ local join_param_field_facts(
     initial .ok = true;
     initial .ff = init_ff;
     while mi < cand.make_nids.len && ok;
-    mnid = cand.make_nids[mi] else #outOfBounds -> INVALID_IDX;
+    mnid = cand.make_nids[mi] else #outOfBounds -> K[#invalidIdx];
     vals = extract_canonical_field_vals(m, mnid, shape);
     facts = loop fi {
       initial .acc: [EdgeFact] = [];
       while fi < vals.len;
-      fv = vals[fi] else #outOfBounds -> INVALID_IDX;
+      fv = vals[fi] else #outOfBounds -> K[#invalidIdx];
       acc' = acc.push(fact_or_unknown(m, fv));
     }.acc;
     (mok, mff) = merge_fact_vec(ff, facts);
@@ -245,7 +244,7 @@ local join_param_field_facts(
     initial .ok = s1.ok;
     initial .ff = s1.ff;
     while pi < cand.forwarded_from.len && ok;
-    prod = cand.forwarded_from[pi] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+    prod = cand.forwarded_from[pi] else #outOfBounds -> FuncSlot(func: K[#invalidIdx], slot: K[#invalidIdx]);
     (ok1, ff1) = match get_rcand(rcands, prod.func, prod.slot) {
       #none -> (ok, ff),
       #some(rc) -> merge_fact_vec(ff, rc.field_facts),
@@ -276,12 +275,12 @@ local build_param_plan(
         initial .ok = true;
         initial .out: [ProjSite] = [];
         while i < cand.projs.len && ok;
-        rp = cand.projs[i] else #outOfBounds -> RawProj(proj_nid: INVALID_IDX, out_vid: INVALID_IDX);
+        rp = cand.projs[i] else #outOfBounds -> RawProj(proj_nid: K[#invalidIdx], out_vid: K[#invalidIdx]);
         (ok1, out1) = match m.nodes[rp.proj_nid] {
           #outOfBounds -> (false, out),
           nd -> {
             ins = node_ins(m, rp.proj_nid);
-            agg = ins[0] else #outOfBounds -> INVALID_IDX;
+            agg = ins[0] else #outOfBounds -> K[#invalidIdx];
             match projection_field_index(m, nd.kind, ins, agg, shape) {
               #none -> (false, out),
               #some(fidx) -> {
@@ -356,7 +355,7 @@ local finalize_plans(
   rcands: [[OptReturnCand]],
   rkeys: [FuncSlot],
 ) -> ([[OptParamPlan]], [[OptReturnPlan]]) {
-  bound = pkeys.len + FIXPOINT_SLACK;
+  bound = pkeys.len + K[#fixpointSlack];
   st = loop iter {
     initial .done = false;
     initial .pt = pcands;
@@ -369,7 +368,7 @@ local finalize_plans(
       initial .pt1 = pt;
       initial .pk1: [FuncSlot] = [];
       while i < pk.len;
-      k = pk[i] else #outOfBounds -> FuncSlot(func: INVALID_IDX, slot: INVALID_IDX);
+      k = pk[i] else #outOfBounds -> FuncSlot(func: K[#invalidIdx], slot: K[#invalidIdx]);
       (rem1, pt2, pk2) = match get_pcand(pt1, k.func, k.slot) {
         #none -> (removed, pt1, pk1),
         #some(pc) -> match build_param_plan(m, pc, rt) {

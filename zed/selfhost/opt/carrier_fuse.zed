@@ -7,6 +7,8 @@
 //!   `#arrayPush`/`#seqMake`/`#seqConcat`) into a single fused `#theta` loop (`0 B` intermediate heap).
 //! - Strictly fail-closed on escaping carriers, `@cryptosafe`, `@fuel`/`#impure`, and UTF-8/bounds error
 //!   boundaries (`#elseHandle`, `#strFromBytes`).
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/mod.rs, crates/zed-opt/src/carrier_fuse/rewrite.rs.
 
 import opt.carrier_fuse_guards.{
   BINARY_ARITY,
@@ -52,11 +54,8 @@ import zir.ir.{FuncDef, ZirModule};
 
 import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
 
-/// Result slot offset for `#theta` body results (`results[0]` is continue predicate).
-THETA_CARRY_OFFSET = 1;
-
-/// Minimum loop outputs for a valid `#theta` producer or consumer.
-MIN_THETA_OUTS = 1;
+/// File-local numeric constants.
+local K = { #thetaCarryOffset -> 1, #minThetaOuts -> 1 };
 
 /// Matched non-escaping carrier producer (`#theta` builder or `#strSplit` emitter).
 struct CarrierProducer {
@@ -130,7 +129,7 @@ local match_carrier_producer(m: ZirModule, nid: NodeId, cfg: CarrierFuseConfig) 
   nd = get_node_safe(m, nid);
   outs = node_output_ids(m, nid);
   match nd.kind {
-    #prim(#strSplit) -> if cfg.allow_str && outs.len >= MIN_THETA_OUTS {
+    #prim(#strSplit) -> if cfg.allow_str && outs.len >= K[#minThetaOuts] {
       #some(
         CarrierProducer(
           kind: #str,
@@ -155,7 +154,7 @@ local match_carrier_producer(m: ZirModule, nid: NodeId, cfg: CarrierFuseConfig) 
           #none -> #none,
           #some(kind) -> if !carrier_enabled(cfg, kind) { #none } else {
             carry_p = get_int(breg.params, slot, NO_IDX);
-            next_v = get_int(breg.results, slot + THETA_CARRY_OFFSET, NO_IDX);
+            next_v = get_int(breg.results, slot + K[#thetaCarryOffset], NO_IDX);
             step_nid = value_producer_node(m, next_v);
             if step_nid != NO_IDX && is_carrier_build_step(m, step_nid, kind, carry_p) {
               #some(
@@ -237,7 +236,7 @@ local find_carrier_consumer(m: ZirModule, rid: RegionId, prod: CarrierProducer) 
             while slot < t_ins.len && c is #none;
             if get_int(t_ins, slot, NO_IDX) == prod.mid_val {
               p_v = get_int(breg.params, slot, NO_IDX);
-              if outs.len >= MIN_THETA_OUTS && body_consumes_carrier(m, body, prod.kind, p_v) {
+              if outs.len >= K[#minThetaOuts] && body_consumes_carrier(m, body, prod.kind, p_v) {
                 out_v = get_int(outs, FIRST_SLOT, NO_IDX);
                 c' = #some(CarrierConsumer(cons_nid: nid, body:, carrier_slot: slot, out_val: out_v));
               };
@@ -356,8 +355,8 @@ local hoist_carrier_producers_in_region(
         #some(prod) -> match find_carrier_consumer(cur_m, rid, prod) {
           #none -> (cur_m, cur_st, did, rej),
           #some(cons) -> {
-            gate = check_pair_soundness(cur_m, rid, prod, cons, use_counts);
-            if gate == #none {
+            guard = check_pair_soundness(cur_m, rid, prod, cons, use_counts);
+            if guard == #none {
               (
                 fuse_producer_consumer_theta(cur_m, rid, prod, cons, use_counts),
                 cur_st with {
@@ -368,7 +367,7 @@ local hoist_carrier_producers_in_region(
                 rej,
               )
             } else {
-              nxt_st = match gate {
+              nxt_st = match guard {
                 #escapes -> cur_st with { rejected_escape = cur_st.rejected_escape + 1 },
                 #fuelOrImpure -> cur_st with { rejected_fuel = cur_st.rejected_fuel + 1 },
                 #errorBoundary -> cur_st with {
@@ -376,7 +375,7 @@ local hoist_carrier_producers_in_region(
                 },
                 _ -> cur_st,
               };
-              (cur_m, nxt_st, did, gate)
+              (cur_m, nxt_st, did, guard)
             }
           },
         },

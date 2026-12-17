@@ -4,6 +4,8 @@
 //! (`zed/selfhost/opt/cross_fn_fuse_ir/hoist_emit.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/hoist_emit.rs.
 
 import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
 
@@ -37,6 +39,7 @@ import zir.ir.{Node, Region, ValueDef, ZirModule};
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
+/// Returns [xs] with region index [idx] updated to [v] when in bounds.
 local set_region(xs: [Region], idx: int, v: Region) -> [Region] = if idx < 0 || idx >= xs.len { xs } else {
   xs.set(idx, v) else #outOfBounds -> []
 };

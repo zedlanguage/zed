@@ -50,8 +50,8 @@ local popcount_u64(mask: int) -> int = loop {
 /// Counts total RVSDG nodes reachable inside [body]'s region tree in `O(|body|)`.
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [body]: Root function body [RegionId].
+/// - [module]: Target `ZirModule`.
+/// - [body]: Root function body `RegionId`.
 ///
 /// ## Returns
 /// Total node count across [body] and all nested regions.
@@ -83,9 +83,9 @@ count_func_nodes(module: ZirModule, body: RegionId) -> int {
 /// Counts certified static Perceus elisions inside [body]'s region tree in `O(|body|)`.
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [plan]: Authoritative [StaticMemoryPlan].
-/// - [body]: Function body [RegionId].
+/// - [module]: Target `ZirModule`.
+/// - [plan]: Authoritative `StaticMemoryPlan`.
+/// - [body]: Function body `RegionId`.
 ///
 /// ## Returns
 /// Total certified elision count inside [body].
@@ -234,9 +234,9 @@ local any_tracked(xs: [ValueId], tracked: Map(int, bool)) -> bool = loop i {
 /// transitive direct call inside [fid]'s body (`O(|callee|)`).
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
-/// - [rc]: Perceus [ModuleRcPlan].
-/// - [fid]: Callee [FuncId].
+/// - [module]: Target `ZirModule`.
+/// - [rc]: Perceus `ModuleRcPlan`.
+/// - [fid]: Callee `FuncId`.
 /// - [param_idx]: Zero-based parameter slot.
 ///
 /// ## Returns
@@ -311,7 +311,7 @@ callee_benefits_from_unique_param(module: ZirModule, rc: ModuleRcPlan, fid: Func
 /// Builds dense per-function isolation masks (`@cryptosafe`, `@memoized`, `tier_variants`/`intrinsics`).
 ///
 /// ## Params
-/// - [module]: Target [ZirModule].
+/// - [module]: Target `ZirModule`.
 ///
 /// ## Returns
 /// [ForbiddenMasks] indexed by `FuncId`.

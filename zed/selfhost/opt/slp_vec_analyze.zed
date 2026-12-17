@@ -25,17 +25,8 @@ import zir.ir.{ZirModule, zir_edge_fact, zir_intrinsic_of, zir_node_inputs, zir_
 
 import zir.ir_ids.{NodeId, RegionId, ValueId};
 
-/// Minimum horizontal lane count per SLP pack (`2`).
-local MIN_PACK_LANES = 2;
-
-/// Wide horizontal lane count per SLP pack (`4`).
-local WIDE_PACK_LANES = 4;
-
-/// Bit shift for packing `(depth, op_tag, elem_tag)` into a deterministic sortable bucket key.
-local KEY_DEPTH_SHIFT = 8;
-
-/// Bit shift for `op_tag` inside a packed bucket key (`4`).
-local KEY_OP_SHIFT = 4;
+/// File-local numeric constants.
+local K = { #minPackLanes -> 2, #widePackLanes -> 4, #keyDepthShift -> 8, #keyOpShift -> 4 };
 
 /// Accumulator tracking planned packs and rejection counters across regions (`PlanAcc`).
 struct PlanAcc {
@@ -81,8 +72,8 @@ cand_pack_empty() -> CandPack {
 }
 
 /// Encodes `(depth, op, elem)` into a strictly order-preserving integer sort key.
-slp_bucket_key(depth: int, op: SlpOp, elem: SimdElemKind) -> int = shl(depth, KEY_DEPTH_SHIFT)
-  + shl(slp_op_tag(op), KEY_OP_SHIFT)
+slp_bucket_key(depth: int, op: SlpOp, elem: SimdElemKind) -> int = shl(depth, K[#keyDepthShift])
+  + shl(slp_op_tag(op), K[#keyOpShift])
   + simd_elem_tag(elem);
 
 /// Classifies node [nid] with output type [ty] into an SLP `(SlpOp, SimdElemKind)` pair when eligible.
@@ -301,7 +292,7 @@ collect_candidate(
                 } else {
                   raw_lanes = simd_target_lanes_for(cfg.target, elem);
                   max_lanes = if raw_lanes > MAX_SLP_LANES() then MAX_SLP_LANES() else raw_lanes;
-                  if elem == #f64 && !cfg.target.supports_f64 || max_lanes < MIN_PACK_LANES {
+                  if elem == #f64 && !cfg.target.supports_f64 || max_lanes < K[#minPackLanes] {
                     (items, acc with { skipped_nodes = acc.skipped_nodes + 1 })
                   } else {
                     k = slp_bucket_key(depth, op, elem);
@@ -343,9 +334,9 @@ build_cand_packs(cfg: SlpConfig, raw_items: [BucketItem], acc0: PlanAcc) -> ([Ca
     inner = loop {
       initial .cs = cands;
       initial .p = pos;
-      while end - p >= MIN_PACK_LANES;
-      width = if max_lanes >= WIDE_PACK_LANES && end - p >= WIDE_PACK_LANES { WIDE_PACK_LANES } else {
-        MIN_PACK_LANES
+      while end - p >= K[#minPackLanes];
+      width = if max_lanes >= K[#widePackLanes] && end - p >= K[#widePackLanes] { K[#widePackLanes] } else {
+        K[#minPackLanes]
       };
       empty_ids: [int] = [];
       pack_io = loop lane {

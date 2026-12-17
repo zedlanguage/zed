@@ -36,33 +36,21 @@ import zir.arr.{OptInt, get_int};
 
 import zir.reuse_loop_eval_types.{ValueHoleNode};
 
-/// Unpacks [sv] into a flat `(tag, val)` record (`0 = skip, 1 = keep, 2 = fail`).
-///
-/// ## Params
-/// - [sv]: Element `StepVal`.
-///
-/// ## Returns
-/// Record with `.tag` and `.val`. Step tag for `#skip`.
-local STEP_SKIP = 0;
-
-/// Step tag for `#keep(v)`.
-local STEP_KEEP = 1;
-
-/// Step tag for `#fail(atom)`.
-local STEP_FAIL = 2;
+/// File-local numeric constants.
+local K = { #stepSkip -> 0, #stepKeep -> 1, #stepFail -> 2 };
 
 /// Unpacks [sv] into `{ tag, val }` using `STEP_SKIP` / `STEP_KEEP` / `STEP_FAIL`.
 local unpack_step(sv: StepVal) -> { tag: int, val: int } = match sv {
   #skip -> {
-    .tag = STEP_SKIP;
+    .tag = K[#stepSkip];
     .val = 0;
   },
   #keep(v) -> {
-    .tag = STEP_KEEP;
+    .tag = K[#stepKeep];
     .val = v;
   },
   #fail(a) -> {
-    .tag = STEP_FAIL;
+    .tag = K[#stepFail];
     .val = a;
   },
 };
@@ -115,9 +103,9 @@ local eval_reference_pass2(
       max_d' = max(max_d, idx + 2);
       s2_calls' = s2_calls + 1;
       s2 = unpack_step(eval_stage(stage2, get_int(mid, idx, 0)));
-      if s2.tag == STEP_KEEP {
+      if s2.tag == K[#stepKeep] {
         out' = out.push(s2.val);
-      } else if s2.tag == STEP_FAIL {
+      } else if s2.tag == K[#stepFail] {
         failed' = true;
         fail_atom' = s2.val;
       };
@@ -154,9 +142,9 @@ eval_rec_fuse_reference(input: [int], spec: RecFuseChainSpec) -> RecFuseEvalResu
     while idx < input.len && !failed;
     max_d' = max(max_d, idx + 2);
     s1 = unpack_step(eval_stage(stage1, get_int(input, idx, 0)));
-    if s1.tag == STEP_KEEP {
+    if s1.tag == K[#stepKeep] {
       mid' = mid.push(s1.val);
-    } else if s1.tag == STEP_FAIL {
+    } else if s1.tag == K[#stepFail] {
       failed' = true;
       fail_atom' = s1.val;
     };
@@ -190,7 +178,7 @@ eval_rec_fuse_deforest_in_place(
     initial .fail_atom = 0;
     while i < input.len && !failed;
     s1 = unpack_step(eval_stage(stage1, get_int(input, i, 0)));
-    if s1.tag == STEP_KEEP {
+    if s1.tag == K[#stepKeep] {
       s2_calls' = s2_calls + 1;
       match eval_fold(fold_op, acc, s1.val) {
         #scalarOk(nxt) -> {
@@ -201,7 +189,7 @@ eval_rec_fuse_deforest_in_place(
           fail_atom' = atom;
         },
       };
-    } else if s1.tag == STEP_FAIL {
+    } else if s1.tag == K[#stepFail] {
       failed' = true;
       fail_atom' = s1.val;
     };
@@ -321,22 +309,22 @@ eval_rec_fuse_trmc_in_place(
     nd = ar[idx] else #outOfBounds -> empty_hole_node();
     cur' = nd.tail;
     s1 = unpack_step(eval_stage(stage1, nd.head));
-    if s1.tag == STEP_FAIL {
+    if s1.tag == K[#stepFail] {
       dropped = drop_chain(ar, out_head, live);
       ar' = dropped.arena;
       live' = dropped.live_allocs;
       failed' = true;
       fail_atom' = s1.val;
-    } else if s1.tag == STEP_KEEP {
+    } else if s1.tag == K[#stepKeep] {
       s2_calls' = s2_calls + 1;
       s2 = unpack_step(eval_stage(stage2, s1.val));
-      if s2.tag == STEP_FAIL {
+      if s2.tag == K[#stepFail] {
         dropped = drop_chain(ar, out_head, live);
         ar' = dropped.arena;
         live' = dropped.live_allocs;
         failed' = true;
         fail_atom' = s2.val;
-      } else if s2.tag == STEP_KEEP {
+      } else if s2.tag == K[#stepKeep] {
         st = trmc_emit_cell(ar, idx, nd.rc, s2.val, input_unique, out_head, hole_owner);
         ar' = st.arena;
         out_head' = st.out_head;

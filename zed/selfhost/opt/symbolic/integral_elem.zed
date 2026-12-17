@@ -82,7 +82,7 @@ type ElemAntideriv = #expScaled(int)
 local struct SignedTerm { neg: bool, id: int }
 
 /// Classifies an elementary integrand [shape] in target carrier [is_float] (`true` for `f64`/`f32`, `false`
-/// for exact `int`/`rat`), returning its antiderivative tag or fail-closed [NoClosedFormReason].
+/// for exact `int`/`rat`), returning its antiderivative tag or fail-closed `NoClosedFormReason`.
 classify_elem_integral(shape: ElemShape, is_float: bool, is_int: bool) -> ElemAntideriv
   | NoClosedFormReason = match shape {
   #expLinear(a) -> if is_float then #expScaled(a) else #notInCarrier,

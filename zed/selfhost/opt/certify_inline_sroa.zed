@@ -16,7 +16,7 @@ type InlineCertifyRes = #ok(InlineCert) | #skipped;
 /// Outcome of certifying a loop-record SROA transformation.
 type SroaCertifyRes = #ok(SroaCert) | #skipped;
 
-/// Builds and independently verifies an [InlineCert] for `(before, after, sites)`.
+/// Builds and independently verifies an `InlineCert` for `(before, after, sites)`.
 certify_inline_sites(
   before: ZirModule,
   after: ZirModule,
@@ -30,7 +30,7 @@ certify_inline_sites(
   },
 };
 
-/// Builds and independently verifies an [SroaCert] for `(before, after, sites)`.
+/// Builds and independently verifies an `SroaCert` for `(before, after, sites)`.
 certify_sroa_sites(
   before: ZirModule,
   after: ZirModule,

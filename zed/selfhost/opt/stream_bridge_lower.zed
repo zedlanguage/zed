@@ -1,9 +1,11 @@
 //! Single-`Theta` RVSDG lowering and zero-allocation fused evaluator for UMP-8H `opt.stream_bridge`.
 //!
-//! Lowers any certified `#elidedFusedStream` [StreamBridgeChain] into ONE flat `Theta` loop inside a valid
+//! Lowers any certified `#elidedFusedStream` `StreamBridgeChain` into ONE flat `Theta` loop inside a valid
 //! `ZirModule` (`0 B` intermediate allocation) and provides both a zero-allocation fused executor
 //! ([eval_stream_bridge_fused]) and a materialized multi-stage reference oracle
 //! ([eval_stream_bridge_reference]) for bit-for-bit differential parity verification.
+//!
+//! Mirrors: crates/zed-opt/src/stream_bridge/lower.rs, crates/zed-opt/src/stream_bridge/lower_emit.rs.
 
 import intern.interner.{sym_id};
 
@@ -42,7 +44,7 @@ import zir.stream_ir_ops.{StreamFoldOp, StreamMapOp, StreamPredOp};
 /// Named constants used by the single-`Theta` lowering and fused evaluator.
 local C = { #zero -> 0, #one -> 1, #fnSymId -> 1, #tagMixMul -> 31 };
 
-/// Result of executing a [StreamBridgeChain] under either the fused or reference evaluator.
+/// Result of executing a `StreamBridgeChain` under either the fused or reference evaluator.
 ///
 /// ## Fields
 /// - [found]: Boolean outcome for `.any`/`.all`/`.none`/`.find` (always `true` for `.fold`).
@@ -51,10 +53,10 @@ local C = { #zero -> 0, #one -> 1, #fnSymId -> 1, #tagMixMul -> 31 };
 /// - [exited_early]: `true` iff short-circuit termination stopped before scanning the entire source.
 struct StreamEvalResult { found: bool, value: int, steps: int, exited_early: bool }
 
-/// Output of lowering a certified [StreamBridgeChain] into ONE flat `Theta` loop in `ZirModule`.
+/// Output of lowering a certified `StreamBridgeChain` into ONE flat `Theta` loop in `ZirModule`.
 ///
 /// ## Fields
-/// - [plan]: Certified [StreamBridgePlan] (`#elidedFusedStream`).
+/// - [plan]: Certified `StreamBridgePlan` (`#elidedFusedStream`).
 /// - [module]: Emitted `ZirModule` containing exactly one `#theta` node and zero intermediate allocations.
 /// - [theta_count]: Number of `#theta` loop nodes emitted (`1`).
 /// - [intermediate_allocs]: Number of intermediate collection allocations emitted (`0`).
@@ -79,7 +81,7 @@ local stage_next_val(st: StreamStageOp, val: int) -> int = match st {
   #mapStage(m, _) -> eval_map(m, val),
 };
 
-/// Evaluates a [StreamPredOp] on `(idx, val)` without allocation.
+/// Evaluates a `StreamPredOp` on `(idx, val)` without allocation.
 eval_pred(pred: StreamPredOp, idx: int, val: int) -> bool = match pred {
   #alwaysTrue -> true,
   #valueGt(th) -> val > th,
@@ -89,7 +91,7 @@ eval_pred(pred: StreamPredOp, idx: int, val: int) -> bool = match pred {
   #keyLt(th) -> idx < th,
 };
 
-/// Evaluates a pure [StreamMapOp] on `val` without allocation.
+/// Evaluates a pure `StreamMapOp` on `val` without allocation.
 eval_map(op: StreamMapOp, val: int) -> int = match op {
   #identity -> val,
   #addConst(d) -> val + d,

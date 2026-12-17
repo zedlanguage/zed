@@ -41,11 +41,8 @@ import zir.ir_ids.{RegionId, ValueId};
 
 import zir.remap.{zir_cert_is_affine};
 
-/// Shift used to pack `(pack_idx, lane_idx)` into a single `int` map value (`8`).
-local PACK_LANE_SHIFT = 8;
-
-/// Bit mask for low 8 bits of packed `(pack_idx, lane_idx)` (`255`).
-local LANE_MASK = 255;
+/// File-local numeric constants.
+local K = { #packLaneShift -> 8, #laneMask -> 255 };
 
 /// Accumulator for one union-find connected-tree cost total.
 local struct TreeCostSum { scalar: int, vector: int, insert: int, extract: int }
@@ -104,8 +101,8 @@ lanes_from_same_pack(lanes: [ValueId], val_to_pack: int ->? int) -> #none | #som
     match val_to_pack[v0] {
       #notFound -> #none,
       packed0 -> {
-        first_p = shr(packed0, PACK_LANE_SHIFT);
-        first_l = bitAnd(packed0, LANE_MASK);
+        first_p = shr(packed0, K[#packLaneShift]);
+        first_l = bitAnd(packed0, K[#laneMask]);
         if first_l != 0 { #none } else {
           all_ok = loop i {
             initial .ok = true;
@@ -113,7 +110,7 @@ lanes_from_same_pack(lanes: [ValueId], val_to_pack: int ->? int) -> #none | #som
             vid = lanes[i] else #outOfBounds -> 0;
             ok' = match val_to_pack[vid] {
               #notFound -> false,
-              pk -> shr(pk, PACK_LANE_SHIFT) == first_p && bitAnd(pk, LANE_MASK) == i,
+              pk -> shr(pk, K[#packLaneShift]) == first_p && bitAnd(pk, K[#laneMask]) == i,
             };
           }.ok;
           if all_ok then #some(first_p) else #none
@@ -298,7 +295,7 @@ score_and_emit(m: ZirModule, rid: RegionId, cfg: SlpConfig, cands: [CandPack], a
         initial .mp = v2p;
         while li < cp.outputs.len;
         vid = cp.outputs[li] else #outOfBounds -> 0;
-        mp' = mp.set(vid, shl(pi, PACK_LANE_SHIFT) + li);
+        mp' = mp.set(vid, shl(pi, K[#packLaneShift]) + li);
       }.mp;
       pset' = loop li {
         initial .ps = pset;

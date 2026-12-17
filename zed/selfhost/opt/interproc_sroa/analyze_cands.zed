@@ -26,11 +26,8 @@ import zir.ir.{ZirModule, zir_edge_fact, zir_node_inputs, zir_node_outputs};
 
 import zir.ir_ids.{FuncId, NodeId, ValueId};
 
-/// Sentinel invalid index.
-local INVALID_IDX = -1;
-
-/// Pair stride for `MapGet` inputs (`[map, key]`).
-local MAP_GET_ARITY = 2;
+/// File-local numeric constants.
+local K = { #invalidIdx -> -1, #mapGetArity -> 2 };
 
 /// Configuration for `sroa_interproc_aggregates`.
 struct InterprocSroaConfig { enabled: bool, max_fields: int, max_map_keys: int, certify: bool }
@@ -78,7 +75,7 @@ struct ReturnPlan {
 /// Optional [ReturnPlan].
 type OptReturnPlan = #none | #some(ReturnPlan);
 
-/// Full analyzed plan for a [ZirModule].
+/// Full analyzed plan for a `ZirModule`.
 struct InterprocSroaPlan {
   entries: [InterprocSroaEntry],
   param_plans: [[OptParamPlan]],
@@ -117,7 +114,7 @@ node_outs(m: ZirModule, nid: NodeId) -> [ValueId] = match zir_node_outputs(m, ni
   #some(vs) -> vs,
 };
 
-/// Returns the [EdgeFact] for [vid] in [m], defaulting to [edge_fact_unknown].
+/// Returns the `EdgeFact` for [vid] in [m], defaulting to `edge_fact_unknown`.
 fact_or_unknown(m: ZirModule, vid: ValueId) -> EdgeFact = match zir_edge_fact(m, vid) {
   #none -> edge_fact_unknown(),
   #some(f) -> f,
@@ -162,7 +159,7 @@ local analyze_return_call_uses(
                 #none -> (false, fwd, projs),
                 #some(fidx) -> {
                   outs = node_outs(m, nid);
-                  out_vid = outs[0] else #outOfBounds -> INVALID_IDX;
+                  out_vid = outs[0] else #outOfBounds -> K[#invalidIdx];
                   ff = field_facts[fidx] else #outOfBounds -> edge_fact_unknown();
                   if out_vid < 0 || repr_conflict(edge_fact_value_repr(ff), val_repr(m, out_vid)) {
                     (false, fwd, projs)
@@ -201,7 +198,7 @@ local analyze_return_slot(
           field_facts = loop fi {
             initial .acc: [EdgeFact] = [];
             while fi < field_vals.len;
-            fv = field_vals[fi] else #outOfBounds -> INVALID_IDX;
+            fv = field_vals[fi] else #outOfBounds -> K[#invalidIdx];
             acc' = acc.push(fact_or_unknown(m, fv));
           }.acc;
           calls = calls_for(scan, fid);
@@ -210,9 +207,9 @@ local analyze_return_slot(
             initial .fwd: [FuncSlot] = [];
             initial .cprojs: [[ProjSite]] = [];
             while ci < calls.len && ok;
-            call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+            call_nid = calls[ci] else #outOfBounds -> K[#invalidIdx];
             outs = node_outs(m, call_nid);
-            res_vid = outs[slot] else #outOfBounds -> INVALID_IDX;
+            res_vid = outs[slot] else #outOfBounds -> K[#invalidIdx];
             if res_vid < 0 {
               ok' = false;
             } else {
@@ -259,7 +256,7 @@ discover_return_cands(m: ZirModule, scan: ModuleScan, max_fields: int) -> ([[Opt
               initial .r: [OptReturnCand] = [];
               initial .k = keys;
               while slot < body.results.len;
-              rv = body.results[slot] else #outOfBounds -> INVALID_IDX;
+              rv = body.results[slot] else #outOfBounds -> K[#invalidIdx];
               cand = analyze_return_slot(m, scan, fid, rv, slot, max_fields);
               r' = r.push(cand);
               k' = match cand { #some(_) -> k.push(FuncSlot(func: fid, slot:)), #none -> k };
@@ -291,9 +288,9 @@ local scan_param_call_args(
     initial .fwd: [FuncSlot] = [];
     initial .makes: [NodeId] = [];
     while ci < calls.len && ok;
-    call_nid = calls[ci] else #outOfBounds -> INVALID_IDX;
+    call_nid = calls[ci] else #outOfBounds -> K[#invalidIdx];
     ins = node_ins(m, call_nid);
-    arg_vid = ins[slot] else #outOfBounds -> INVALID_IDX;
+    arg_vid = ins[slot] else #outOfBounds -> K[#invalidIdx];
     (ok1, sh1, fwd1, makes1) = match m.values[arg_vid] {
       #outOfBounds -> (false, shape, fwd, makes),
       vd -> match vd.origin {
@@ -361,18 +358,19 @@ local analyze_param_slot(
               ins = node_ins(m, nid);
               ok_kind = match nd.kind {
                 #prim(#recordGet(_)) -> ins.len == 1
-                  && (ins[0] else #outOfBounds -> INVALID_IDX) == param_vid,
-                #prim(#tupleGet(_)) -> ins.len == 1 && (ins[0] else #outOfBounds -> INVALID_IDX) == param_vid,
-                #prim(#mapGet) -> ins.len == MAP_GET_ARITY
-                  && (ins[0] else #outOfBounds -> INVALID_IDX) == param_vid
-                  && match extract_const_scalar_key(m, ins[1] else #outOfBounds -> INVALID_IDX) {
+                  && (ins[0] else #outOfBounds -> K[#invalidIdx]) == param_vid,
+                #prim(#tupleGet(_)) -> ins.len == 1
+                  && (ins[0] else #outOfBounds -> K[#invalidIdx]) == param_vid,
+                #prim(#mapGet) -> ins.len == K[#mapGetArity]
+                  && (ins[0] else #outOfBounds -> K[#invalidIdx]) == param_vid
+                  && match extract_const_scalar_key(m, ins[1] else #outOfBounds -> K[#invalidIdx]) {
                     #some(_) -> true,
                     #none -> false,
                   },
                 _ -> false,
               };
               outs = node_outs(m, nid);
-              out_vid = outs[0] else #outOfBounds -> INVALID_IDX;
+              out_vid = outs[0] else #outOfBounds -> K[#invalidIdx];
               if !ok_kind || out_vid < 0 { (false, projs) } else {
                 (true, projs.push(RawProj(proj_nid: nid, out_vid:)))
               }
@@ -399,7 +397,7 @@ local compute_load_param_mask(m: ZirModule, body_nodes: [NodeId], n_params: int)
   loop ni {
     initial .mask = init;
     while ni < body_nodes.len;
-    nid = body_nodes[ni] else #outOfBounds -> INVALID_IDX;
+    nid = body_nodes[ni] else #outOfBounds -> K[#invalidIdx];
     mask' = match m.nodes[nid] {
       #outOfBounds -> mask,
       nd -> match nd.kind {
@@ -435,7 +433,7 @@ discover_param_cands(m: ZirModule, scan: ModuleScan, max_fields: int, max_map_ke
               initial .k = keys;
               while slot < body.params.len;
               cand = if bool_at(lp_mask, slot) { #none } else {
-                pv = body.params[slot] else #outOfBounds -> INVALID_IDX;
+                pv = body.params[slot] else #outOfBounds -> K[#invalidIdx];
                 analyze_param_slot(m, scan, fid, slot, pv, max_fields, max_map_keys)
               };
               r' = r.push(cand);

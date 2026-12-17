@@ -2,6 +2,8 @@
 //! backing `opt.rc_specialize`.
 //!
 //! Mirrors: crates/zed-zir/src/memory_plan.rs
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs.
 
 import ds.id.{fill_bools};
 
@@ -193,7 +195,7 @@ local refine_seeds(a0: MemAnalyzer, allow_promote: bool) -> (MemAnalyzer, bool) 
   (a0 with { func_param_seeds = r.seeds }, r.changed)
 }
 
-/// Finalizes a [MemAnalyzer] into a [StaticMemoryPlan].
+/// Finalizes a [MemAnalyzer] into a `StaticMemoryPlan`.
 local finalize_plan(a: MemAnalyzer) -> StaticMemoryPlan {
   pls = loop i {
     initial .xs: [StaticPlacement] = [];
@@ -228,7 +230,7 @@ local finalize_plan(a: MemAnalyzer) -> StaticMemoryPlan {
   )
 }
 
-/// Computes the `O(V + E)` [StaticMemoryPlan] with optional per-function entry parameter [seeds].
+/// Computes the `O(V + E)` `StaticMemoryPlan` with optional per-function entry parameter [seeds].
 plan_static_memory_with_seeds(m: ZirModule, rc: ModuleRcPlan, seeds: [[StaticCard]]) -> StaticMemoryPlan {
   has_explicit = loop i {
     initial .any = false;
@@ -249,7 +251,7 @@ plan_static_memory_with_seeds(m: ZirModule, rc: ModuleRcPlan, seeds: [[StaticCar
   finalize_plan(if ch_fin then run_single_pass(a_fin, m, rc) else a_fin)
 }
 
-/// Computes the `O(V + E)` [StaticMemoryPlan] with no explicit entry parameter seeds.
+/// Computes the `O(V + E)` `StaticMemoryPlan` with no explicit entry parameter seeds.
 plan_static_memory(m: ZirModule, rc: ModuleRcPlan) -> StaticMemoryPlan {
   empty_seeds: [[StaticCard]] = [];
   plan_static_memory_with_seeds(m, rc, empty_seeds)

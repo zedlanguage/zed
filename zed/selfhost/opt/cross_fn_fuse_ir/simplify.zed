@@ -3,6 +3,8 @@
 //! (`zed/selfhost/opt/cross_fn_fuse_ir/simplify.zed`, `PortCaps = []`).
 //!
 //! Mirrors `crates/zed-opt/src/cross_fn_fuse/simplify.rs`.
+//!
+//! Mirrors: crates/zed-opt/src/cross_fn_fuse/simplify.rs.
 
 import opt.cross_fn_fuse_ir.clone.{clone_region_nodes_into};
 

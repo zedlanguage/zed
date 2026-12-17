@@ -25,7 +25,7 @@ import zir.facts.{DomainSummary, IntInterval, Purity, ZirType};
 
 import zir.ir_ops.{PrimOp};
 
-/// Optional [DomainSummary] for LICM operand proofs.
+/// Optional [OptDomainSummary] for LICM operand proofs.
 type OptDomainSummary = #none | DomainSummary;
 
 /// Summary metrics returned by pure `Theta` LICM (`zed_opt::ThetaLicmReport`).
@@ -55,12 +55,12 @@ struct ClosedBounds { has_bounds: bool, lo: int, hi: int }
 /// ## Fields
 /// - [node_id]: Unique node identifier in the `Theta` body.
 /// - [op]: Primitive operation performed by the node.
-/// - [purity]: Static [Purity] of the node output.
+/// - [purity]: Static [purity] of the node output.
 /// - [is_state]: `true` if the node output carries a linear port-state token.
 /// - [all_inputs_invariant]: `true` if every input is defined outside or is an invariant param.
-/// - [lhs_dom]: Optional [DomainSummary] of input 0 (for `Div` overflow proof).
-/// - [rhs_dom]: Optional [DomainSummary] of input 1 (for `Div`/`Mod` non-zero proof).
-/// - [first_input_ty]: [ZirType] of input 0 (for `TupleGet`/`RecordGet` aggregate check).
+/// - [lhs_dom]: Optional [OptDomainSummary] of input 0 (for `Div` overflow proof).
+/// - [rhs_dom]: Optional [OptDomainSummary] of input 1 (for `Div`/`Mod` non-zero proof).
+/// - [first_input_ty]: `ZirType` of input 0 (for `TupleGet`/`RecordGet` aggregate check).
 struct LicmCandidate {
   node_id: int,
   op: PrimOp,
@@ -86,7 +86,7 @@ theta_licm_report_empty() -> ThetaLicmReport = ThetaLicmReport(
 /// Extracts closed `(lo, hi)` integer bounds from [dom].
 ///
 /// ## Params
-/// - [dom]: Optional [DomainSummary].
+/// - [dom]: Optional [OptDomainSummary].
 ///
 /// ## Returns
 /// [ClosedBounds] with `has_bounds = true` iff non-bottom singleton or closed interval exists.
@@ -192,7 +192,7 @@ local is_numeric_scalar_ty(ty: ZirType) -> bool = match ty {
 /// Checks whether [op] is a safe, pure, non-allocating, non-failing LICM primitive.
 ///
 /// ## Params
-/// - [op]: Candidate [PrimOp].
+/// - [op]: Candidate `PrimOp`.
 /// - [lhs_dom]: Optional domain of input 0.
 /// - [rhs_dom]: Optional domain of input 1.
 /// - [first_ty]: Type of input 0 for aggregate field projections.

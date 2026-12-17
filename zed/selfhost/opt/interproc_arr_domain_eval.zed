@@ -24,7 +24,7 @@ type OptIntIv = #none | #some(IntInterval);
 ///
 /// ## Variants
 /// - [#empty]: Proven empty array (`ArrayMake([])`) acting as identity under join.
-/// - [#bounded]: Non-empty or possibly non-empty array whose elements lie in [IntInterval].
+/// - [#bounded]: Non-empty or possibly non-empty array whose elements lie in `IntInterval`.
 type ArrIv = #empty | #bounded(IntInterval);
 
 /// Optional [ArrIv] (`#none` denotes Top / unknown element bounds).
@@ -141,14 +141,14 @@ eval_arr1_prim(op: PrimOp, lhs: ValFacts, rhs: ValFacts) -> OptArrIv = match op 
 };
 
 /// Evaluates a single-slot `Theta` loop fixpoint with bounded widening to Top (`#none`) after
-/// [MAX_THETA_ITERS] non-convergent iterations.
+/// `MAX_THETA_ITERS` non-convergent iterations.
 ///
 /// ## Params
 /// - [init_arr]: Initial depth-1 array interval entering the `Theta`.
 /// - [step_arrs]: Per-iteration back-edge array intervals produced by the body.
 ///
 /// ## Returns
-/// Sound loop-invariant [OptArrIv] (widened to `#none` if not converged within [MAX_THETA_ITERS]).
+/// Sound loop-invariant [OptArrIv] (widened to `#none` if not converged within `MAX_THETA_ITERS`).
 eval_theta_arr1_fixpoint(init_arr: OptArrIv, step_arrs: [OptArrIv]) -> OptArrIv {
   n = step_arrs.len;
   res = loop iter {

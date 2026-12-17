@@ -12,14 +12,8 @@ import zir.arr.{OptInt};
 
 import zir.reuse_loop_eval_types.{ValueHoleNode};
 
-/// Unsigned 32-bit bitmask (`2^32 - 1`).
-local U32_MASK = 4294967295;
-
-/// Unsigned 32-bit radix (`2^32`).
-local U32_BASE = 4294967296;
-
-/// Signed 32-bit high-word sign bit (`2^31`).
-local I32_SIGN_BIT = 2147483648;
+/// File-local numeric constants.
+local K = { #u32Mask -> 4294967295, #u32Base -> 4294967296, #i32SignBit -> 2147483648 };
 
 /// Element-level stage operation in a recursive/TRMC fusion chain (`RecFuseStageOp`).
 ///
@@ -128,9 +122,9 @@ eval_stats_init() -> RecFuseEvalStats = RecFuseEvalStats(
 /// ## Returns
 /// Signed 64-bit wrapped integer matching Rust `i64::wrapping_*`.
 wrap_i64(x: int) -> int {
-  lo = bitAnd(x, U32_MASK);
-  hi = bitAnd(shr(x, 32), U32_MASK);
-  if bitAnd(hi, I32_SIGN_BIT) != 0 { shl(hi - U32_BASE, 32) + lo } else { shl(hi, 32) + lo }
+  lo = bitAnd(x, K[#u32Mask]);
+  hi = bitAnd(shr(x, 32), K[#u32Mask]);
+  if bitAnd(hi, K[#i32SignBit]) != 0 { shl(hi - K[#u32Base], 32) + lo } else { shl(hi, 32) + lo }
 }
 
 /// Evaluates one stage operation [op] on element [x].

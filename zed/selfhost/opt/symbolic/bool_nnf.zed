@@ -127,7 +127,7 @@ local bpost_push(stk: [BoolPostFrame], sp: int, v: BoolPostFrame) -> ([BoolPostF
 /// Tuple `(postorder_ids, refusal)`.
 postorder_bool(arena: SymArena, root: int, op_name: Utf8String, budget: WorkBudget) -> ([int], SymRefusal) {
   cap_raw = budget.limit * 8;
-  node_cap = if cap_raw > NNF_MIN_NODE_CAP then cap_raw else NNF_MIN_NODE_CAP;
+  node_cap = if cap_raw > K[#nnfMinNodeCap] then cap_raw else K[#nnfMinNodeCap];
   res = loop {
     initial state = fast_set_new();
     initial stk = [BoolPostFrame(id: root, ready: false)];
@@ -210,23 +210,15 @@ make_bool_result(arena: SymArena, init_d: Digest, expr: int, rule: int) -> SymTr
 /// Unique integer key.
 local nnf_key(id: int, neg: bool) -> int = id * 2 + (if neg then 1 else 0);
 
-/// Minimum node cap for NNF rewriting (`max(256, 8 * budget.limit)`).
-local NNF_MIN_NODE_CAP = 256;
-
-/// Worklist step kind for entering a node.
-local NNF_STEP_ENTER = 0;
-
-/// Worklist step kind for forwarding a memoized child result.
-local NNF_STEP_FORWARD = 1;
-
-/// Worklist step kind for building a binary connective.
-local NNF_STEP_BUILD_BIN = 2;
-
-/// Binary connective tag for `And`.
-local NNF_OP_AND = 0;
-
-/// Binary connective tag for `Or`.
-local NNF_OP_OR = 1;
+/// File-local numeric constants.
+local K = {
+  #nnfMinNodeCap -> 256,
+  #nnfStepEnter -> 0,
+  #nnfStepForward -> 1,
+  #nnfStepBuildBin -> 2,
+  #nnfOpAnd -> 0,
+  #nnfOpOr -> 1,
+};
 
 /// Iterative NNF worklist step (`kind: NNF_STEP_ENTER | NNF_STEP_FORWARD | NNF_STEP_BUILD_BIN`).
 ///
@@ -312,7 +304,7 @@ local push_nnf_bin(
   lk = nnf_key(lid, lneg);
   rk = nnf_key(rid, rneg);
   build = NnfStep(
-    kind: NNF_STEP_BUILD_BIN,
+    kind: K[#nnfStepBuildBin],
     key:,
     id: 0,
     neg: false,
@@ -387,7 +379,7 @@ local step_enter_nnf(
 /// Tuple `(updated_arena, nnf_sym_id, refusal)`.
 compute_nnf(arena: SymArena, root: int, carrier: int, budget: WorkBudget) -> (SymArena, int, SymRefusal) {
   cap_raw = budget.limit * 8;
-  node_cap = if cap_raw > NNF_MIN_NODE_CAP then cap_raw else NNF_MIN_NODE_CAP;
+  node_cap = if cap_raw > K[#nnfMinNodeCap] then cap_raw else K[#nnfMinNodeCap];
   rk = nnf_key(root, false);
   res = loop {
     initial .ar = arena;
@@ -398,21 +390,21 @@ compute_nnf(arena: SymArena, root: int, carrier: int, budget: WorkBudget) -> (Sy
     while wp > 0 && !refusal_is_err(err);
     wp1 = wp - 1;
     top = work[wp1] else #outOfBounds -> nnf_step_empty();
-    if top.kind == NNF_STEP_ENTER {
+    if top.kind == K[#nnfStepEnter] {
       (a1, m1, w2, p2, e1) = step_enter_nnf(ar, top.id, top.neg, carrier, node_cap, budget, memo, work, wp1);
       ar' = a1;
       memo' = m1;
       work' = w2;
       wp' = p2;
       err' = e1;
-    } else if top.kind == NNF_STEP_FORWARD {
+    } else if top.kind == K[#nnfStepForward] {
       v = memo.get(top.lhs_k) else #notFound -> top.lhs_id;
       memo' = memo.set(top.key, v);
       wp' = wp1;
     } else {
       lid = memo.get(top.lhs_k) else #notFound -> top.lhs_id;
       rid = memo.get(top.rhs_k) else #notFound -> top.rhs_id;
-      (a1, built) = if top.op == NNF_OP_AND { sym_and(ar, lid, rid) } else if top.op == NNF_OP_OR {
+      (a1, built) = if top.op == K[#nnfOpAnd] { sym_and(ar, lid, rid) } else if top.op == K[#nnfOpOr] {
         sym_or(ar, lid, rid)
       } else { sym_xor(ar, lid, rid) };
       ar' = a1;

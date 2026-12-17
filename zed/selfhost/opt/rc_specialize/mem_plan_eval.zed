@@ -1,6 +1,8 @@
 //! Forward region, node, and branch evaluation for `opt.rc_specialize.mem_plan`.
 //!
 //! Mirrors: crates/zed-zir/src/memory_plan_eval.rs
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs.
 
 import opt.rc_specialize.mem_plan_state.{
   MemAnalyzer,
@@ -140,6 +142,28 @@ local eval_else_handle(
   }
 }
 
+/// Evaluates parallel-branch nodes (`#parBool`, `#parFork`, `#dagSchedule`).
+local eval_par_branches(
+  a0: MemAnalyzer,
+  m: ZirModule,
+  rc: ModuleRcPlan,
+  branches: IdSpan,
+  ins: [ValueId],
+  outs: [ValueId],
+  in_crypto: bool,
+) -> (MemAnalyzer, [StaticCard]) = eval_branches(
+  a0,
+  m,
+  rc,
+  branches,
+  ins,
+  outs,
+  true,
+  in_crypto,
+  false,
+  true,
+);
+
 /// Evaluates [kind] and returns `(updated_analyzer, output_cards)`.
 local eval_node_kind(
   a0: MemAnalyzer,
@@ -173,31 +197,9 @@ local eval_node_kind(
       (a1, a1.func_return_cards[callee] else #outOfBounds -> empty_c)
     },
     #gamma(branches) -> eval_branches(a0, m, rc, branches, ins, outs, in_par, in_crypto, in_theta, false),
-    #parBool(_, _, branches) -> eval_branches(a0, m, rc, branches, ins, outs, true, in_crypto, false, true),
-    #parFork(_, _, _, branches) -> eval_branches(
-      a0,
-      m,
-      rc,
-      branches,
-      ins,
-      outs,
-      true,
-      in_crypto,
-      false,
-      true,
-    ),
-    #dagSchedule(_, branches, _) -> eval_branches(
-      a0,
-      m,
-      rc,
-      branches,
-      ins,
-      outs,
-      true,
-      in_crypto,
-      false,
-      true,
-    ),
+    #parBool(_, _, br) -> eval_par_branches(a0, m, rc, br, ins, outs, in_crypto),
+    #parFork(_, _, _, br) -> eval_par_branches(a0, m, rc, br, ins, outs, in_crypto),
+    #dagSchedule(_, br, _) -> eval_par_branches(a0, m, rc, br, ins, outs, in_crypto),
     #theta(body) -> {
       mark = a0.undo.len;
       (a1, r_cards) = eval_region(a0, m, rc, body, repeat_card(ins.len, #dynamic), in_par, in_crypto, true);

@@ -1,9 +1,16 @@
 //! Producer-Consumer State-Machine Product Co-Specialization (Law M4, UMP-5).
 //!
-//! Mirrors: crates/zed-opt/src/sm_fuse/mod.rs Mirrors: crates/zed-opt/src/sm_fuse/extract.rs Mirrors:
-//! crates/zed-opt/src/sm_fuse/extract_consumer.rs Mirrors: crates/zed-opt/src/sm_fuse/product.rs Mirrors:
-//! crates/zed-opt/src/sm_fuse/emit.rs Mirrors: crates/zed-opt/src/sm_fuse/emit_helpers.rs Mirrors:
-//! crates/zed-opt/src/sm_fuse/emit_zir.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/emit.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/emit_zir.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/extract.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/extract_consumer.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/tests.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/tests_cov.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/tests_neg.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/tests_neg_extra.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/mod.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/product.rs
+//! - Mirrors: crates/zed-opt/src/sm_fuse/emit_helpers.rs
 
 /// Default maximum ZIR node count for a producer or consumer callee to inline.
 DEFAULT_SM_FUSE_MAX_CALLEE_NODES = 256;
@@ -14,17 +21,11 @@ DEFAULT_MAX_PRODUCT_STATE_VARS = 16;
 /// Default maximum emission (`ArrayPush`) sites per producer step.
 DEFAULT_MAX_EMISSION_SITES_PER_STEP = 4;
 
-/// Default maximum module growth numerator (percent, 150 = 1.5x).
-DEFAULT_MAX_MODULE_GROWTH_PCT = 150;
+/// File-local numeric constants.
+local K = { #defaultMaxModuleGrowthPct -> 150, #percentBase -> 100, #maxPassItersPerFunc -> 8 };
 
 /// Minimum baseline node count floor for module growth checks.
 MIN_GROWTH_BASELINE_NODES = 128;
-
-/// Percentage denominator for module growth budget checks.
-PERCENT_BASE = 100;
-
-/// Maximum fixed-point fusion iterations per function.
-MAX_PASS_ITERS_PER_FUNC = 8;
 
 /// Configuration bounds for Law M4 state-machine product co-specialization.
 struct SmFuseConfig {
@@ -41,7 +42,7 @@ sm_fuse_config_release() -> SmFuseConfig = {
   max_callee_nodes: DEFAULT_SM_FUSE_MAX_CALLEE_NODES,
   max_product_state_vars: DEFAULT_MAX_PRODUCT_STATE_VARS,
   max_emission_sites_per_step: DEFAULT_MAX_EMISSION_SITES_PER_STEP,
-  max_module_growth_pct: DEFAULT_MAX_MODULE_GROWTH_PCT,
+  max_module_growth_pct: K[#defaultMaxModuleGrowthPct],
 };
 
 /// Disabled configuration for [SmFuseConfig].
@@ -50,7 +51,7 @@ sm_fuse_config_disabled() -> SmFuseConfig = {
   max_callee_nodes: DEFAULT_SM_FUSE_MAX_CALLEE_NODES,
   max_product_state_vars: DEFAULT_MAX_PRODUCT_STATE_VARS,
   max_emission_sites_per_step: DEFAULT_MAX_EMISSION_SITES_PER_STEP,
-  max_module_growth_pct: DEFAULT_MAX_MODULE_GROWTH_PCT,
+  max_module_growth_pct: K[#defaultMaxModuleGrowthPct],
 };
 
 /// Summary counters emitted by a Law M4 state-machine fusion pass.
@@ -104,7 +105,7 @@ exceeds_growth_budget(pre_nodes: int, post_nodes: int, max_growth_pct: int) -> b
   false
 } else {
   base = if pre_nodes > MIN_GROWTH_BASELINE_NODES { pre_nodes } else { MIN_GROWTH_BASELINE_NODES };
-  post_nodes * PERCENT_BASE > base * max_growth_pct
+  post_nodes * K[#percentBase] > base * max_growth_pct
 };
 
 /// Evaluates Law M4 product co-specialization eligibility and early-exit short-circuiting.
@@ -132,7 +133,7 @@ evaluate_sm_fuse_candidate(
   }
 };
 
-/// Self-test verifying Law M4 budgets, isolation, escape, and totality-gated early-exit rules.
+/// Self-test verifying Law M4 budgets, isolation, escape, and totality-checked early-exit rules.
 test_sm_fuse_mirror() -> bool {
   cfg = sm_fuse_config_release();
   prod_total = {

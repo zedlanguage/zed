@@ -41,32 +41,18 @@ import zir.ir_ids.{FuncId};
 
 import zir.ir_ops.{PrimOp};
 
-/// Unsigned 32-bit maximum sentinel (`u32::MAX`).
-local U32_MAX_SENTINEL = 4294967295;
-
-/// IEEE-754 `f64` fraction bit count (`52`).
-local F64_FRAC_BITS = 52;
-
-/// IEEE-754 `f64` 11-bit exponent mask (`2047`).
-local F64_EXP_MASK = 2047;
-
-/// IEEE-754 `f64` exponent bias (`1023`).
-local F64_EXP_BIAS = 1023;
-
-/// IEEE-754 `f64` 52-bit fraction mask (`2^52 - 1`).
-local F64_FRAC_MASK = 4503599627370495;
-
-/// IEEE-754 `f32` fraction bit count (`23`).
-local F32_FRAC_BITS = 23;
-
-/// IEEE-754 `f32` 8-bit exponent mask (`255`).
-local F32_EXP_MASK = 255;
-
-/// IEEE-754 `f32` exponent bias (`127`).
-local F32_EXP_BIAS = 127;
-
-/// IEEE-754 `f32` 23-bit fraction mask (`2^23 - 1`).
-local F32_FRAC_MASK = 8388607;
+/// File-local numeric constants.
+local K = {
+  #u32MaxSentinel -> 4294967295,
+  #f64FracBits -> 52,
+  #f64ExpMask -> 2047,
+  #f64ExpBias -> 1023,
+  #f64FracMask -> 4503599627370495,
+  #f32FracBits -> 23,
+  #f32ExpMask -> 255,
+  #f32ExpBias -> 127,
+  #f32FracMask -> 8388607,
+};
 
 /// Mapping from a lowered local transcendental wrapper `FuncId` to its external math catalog `FuncId`.
 struct MathExternPair { local_fid: FuncId, target_fid: FuncId }
@@ -78,7 +64,7 @@ struct MathLowerState { wrappers: Map(int, int), extern_map: [MathExternPair] }
 math_lower_state_new() -> MathLowerState = MathLowerState(wrappers: Map(), extern_map: []);
 
 /// Synthetic sentinel `NodeId` (`u32::MAX`) used in symbolic lowering refusals.
-local synth_nid() -> int = U32_MAX_SENTINEL;
+local synth_nid() -> int = K[#u32MaxSentinel];
 
 /// Emits one primitive ZIR node [op] with [args] and [fact] into region [rid], mapping any ZIR error.
 local emit_prim_one(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: EdgeFact, span: Span) -> (
@@ -93,12 +79,12 @@ local emit_prim_one(b: ModuleBuilder, rid: int, op: PrimOp, args: [int], fact: E
 /// Decodes IEEE-754 `f64` bit pattern [bits] to an exact integer when lossless (`|v| <= 2^53`), else `#none`.
 local f64_bits_exact_int(bits: int) -> #none | #some(int) {
   sign = bitAnd(shr(bits, 63), 1);
-  exp_raw = bitAnd(shr(bits, F64_FRAC_BITS), F64_EXP_MASK);
-  frac = bitAnd(bits, F64_FRAC_MASK);
-  if exp_raw == 0 && frac == 0 { #some(0) } else if exp_raw == F64_EXP_MASK || exp_raw < F64_EXP_BIAS {
+  exp_raw = bitAnd(shr(bits, K[#f64FracBits]), K[#f64ExpMask]);
+  frac = bitAnd(bits, K[#f64FracMask]);
+  if exp_raw == 0 && frac == 0 { #some(0) } else if exp_raw == K[#f64ExpMask] || exp_raw < K[#f64ExpBias] {
     #none
   } else {
-    e = exp_raw - F64_EXP_BIAS;
+    e = exp_raw - K[#f64ExpBias];
     if e < 0 || e > 53 { #none } else if e == 53 {
       if frac == 0 {
         mag = shl(1, 53);
@@ -118,12 +104,12 @@ local f64_bits_exact_int(bits: int) -> #none | #some(int) {
 /// Decodes IEEE-754 `f32` bit pattern [bits] to an exact integer when lossless (`|v| <= 2^24`), else `#none`.
 local f32_bits_exact_int(bits: int) -> #none | #some(int) {
   sign = bitAnd(shr(bits, 31), 1);
-  exp_raw = bitAnd(shr(bits, F32_FRAC_BITS), F32_EXP_MASK);
-  frac = bitAnd(bits, F32_FRAC_MASK);
-  if exp_raw == 0 && frac == 0 { #some(0) } else if exp_raw == F32_EXP_MASK || exp_raw < F32_EXP_BIAS {
+  exp_raw = bitAnd(shr(bits, K[#f32FracBits]), K[#f32ExpMask]);
+  frac = bitAnd(bits, K[#f32FracMask]);
+  if exp_raw == 0 && frac == 0 { #some(0) } else if exp_raw == K[#f32ExpMask] || exp_raw < K[#f32ExpBias] {
     #none
   } else {
-    e = exp_raw - F32_EXP_BIAS;
+    e = exp_raw - K[#f32ExpBias];
     if e < 0 || e > 24 { #none } else if e == 24 {
       if frac == 0 {
         mag = shl(1, 24);
@@ -243,7 +229,7 @@ emit_transcendental_node(
       (b1, mst1, wrap_fid, werr) = if existing >= 0 { (b, mst, existing, refusal_ok()) } else {
         match builder_begin_function(
           b,
-          sym_id(U32_MAX_SENTINEL - op_k),
+          sym_id(K[#u32MaxSentinel] - op_k),
           [param_spec_new(fact)],
           false,
           span,

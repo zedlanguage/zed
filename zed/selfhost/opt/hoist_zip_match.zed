@@ -35,6 +35,7 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{NodeKind, PrimOp};
 
+/// Matched indexable `ArrayPush` producer metadata.
 struct IndexableProducer {
   prod: ArrayPushProducer,
   hi_val: ValueId,
@@ -71,7 +72,7 @@ push_all(dst: [int], src: [int]) -> [int] = loop i {
   acc' = acc.push(get_int(src, i, NO_IDX));
 }.acc;
 
-/// Looks up and sanitizes the [EdgeFact] for [v].
+/// Looks up and sanitizes the `EdgeFact` for [v].
 sanitized_edge_fact(m: ZirModule, v: ValueId) -> EdgeFact = match zir_edge_fact(m, v) {
   #some(f) -> f with { alias = #unknown, fact_addr = #none },
   #none -> edge_fact_unknown(),

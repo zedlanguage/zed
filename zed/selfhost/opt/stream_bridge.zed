@@ -4,6 +4,12 @@
 //! `.all`, `.none`, `.find`, and `.fold` under UMP Tier-0 (`Elided::FusedStream`), collapsing non-escaping
 //! chains into one flat `Theta` loop (`0 B` intermediate allocation) while failing closed on escaping
 //! streams, effectful predicates/transforms, `@cryptosafe`, `@fuel` drift, and parallel ordering conflicts.
+//!
+//! - Mirrors: crates/zed-opt/src/stream_bridge/mod.rs
+//! - Mirrors: crates/zed-opt/src/stream_bridge/types.rs
+//! - Mirrors: crates/zed-opt/src/stream_bridge/analyze.rs
+//! - Mirrors: crates/zed-opt/src/stream_bridge/analyze_stage.rs
+//! - Mirrors: crates/zed-opt/src/stream_bridge/guards.rs
 
 import hash.digest.{Digest};
 
@@ -27,11 +33,8 @@ import zir.stream_ir_validate.{validate_stream_plan};
 /// Domain-separated BLAKE3-256 commitment tag for UMP-8H stream bridge plans.
 local STREAM_BRIDGE_DOMAIN = "zed.opt.stream_bridge.v1";
 
-/// Default minimum estimated work units required before activating a parallel boundary.
-local DEFAULT_PAR_COST_THRESHOLD = 4096;
-
-/// Maximum combinator stages fused into a single flat `Theta` loop.
-local MAX_FUSED_STAGES = 64;
+/// File-local numeric constants.
+local K = { #defaultParCostThreshold -> 4096, #maxFusedStages -> 64 };
 
 /// Wire tags for canonical BLAKE3 commitment hashing.
 local TAG = {
@@ -108,8 +111,8 @@ type StreamTerminalOp = #anyTerm(StreamPredOp, StreamEffect)
 ///
 /// ## Variants
 /// - [#sequential]: `@sequential` — strictly sequential single flat `Theta` loop.
-/// - [#parBool]: Cost-gated `ParBool` temporal short-circuit boundary `(op, estimated_cost)`.
-/// - [#parFork]: Cost-gated `ParFork` parallel split boundary `(estimated_cost)`.
+/// - [#parBool]: Cost-checked `ParBool` temporal short-circuit boundary `(op, estimated_cost)`.
+/// - [#parFork]: Cost-checked `ParFork` parallel split boundary `(estimated_cost)`.
 type ParBoundaryPolicy = #sequential | #parBool(ParBoolOp, int) | #parFork(int);
 
 /// Soundness context governing UMP Tier-0 `Elided::FusedStream` eligibility.
@@ -195,7 +198,7 @@ stream_bridge_ctx_default() -> StreamBridgeContext = StreamBridgeContext(
   has_fuel_bound: false,
   fuel_steps_per_elem: 0,
   par_policy: #sequential,
-  par_cost_threshold: DEFAULT_PAR_COST_THRESHOLD,
+  par_cost_threshold: K[#defaultParCostThreshold],
 );
 
 /// Returns `true` iff [term] exits early via short-circuit semantics (`.any`/`.all`/`.none`/`.find`).
@@ -265,7 +268,7 @@ local validate_source(source: StreamSourceKind) -> #ok | #err(BridgeRejectReason
   #linesView(len) -> if len < 0 then #err(#invalidRange) else #ok,
 };
 
-/// Resolves the cost-gated parallel or sequential schedule, failing closed on ordering conflicts.
+/// Resolves the cost-checked parallel or sequential schedule, failing closed on ordering conflicts.
 local resolve_schedule(policy: ParBoundaryPolicy, threshold: int, term: StreamTerminalOp) -> #ok(
   ExecutionSchedule,
 )
@@ -366,7 +369,7 @@ local make_fallback_plan(chain: StreamBridgeChain, reason: BridgeRejectReason) -
 analyze_stream_bridge(chain: StreamBridgeChain) -> StreamBridgePlan {
   if chain.ctx.escapes { make_fallback_plan(chain, #escapingStream) } else if chain.ctx.in_cryptosafe {
     make_fallback_plan(chain, #cryptosafeBoundary)
-  } else if chain.stages.len > MAX_FUSED_STAGES { make_fallback_plan(chain, #stageLimitExceeded) } else {
+  } else if chain.stages.len > K[#maxFusedStages] { make_fallback_plan(chain, #stageLimitExceeded) } else {
     match validate_source(chain.source) {
       #err(r) -> make_fallback_plan(chain, r),
       #ok -> {

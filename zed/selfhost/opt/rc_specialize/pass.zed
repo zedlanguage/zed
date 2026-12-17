@@ -38,21 +38,15 @@ import zir.rc_model.{ModuleRcPlan, RcPlanError};
 
 import zir.validate.{validate_module};
 
-/// Default per-function polyvariant specialization cap (`K_spec_rc = 4`).
-local DEFAULT_MAX_CLONES_PER_FUNC = 4;
-
-/// Default maximum RVSDG node count for a specialized callee function.
-local DEFAULT_MAX_CALLEE_NODES = 128;
-
-/// Minimum default module node growth budget (`512`).
-local MIN_MODULE_GROWTH_BUDGET = 512;
+/// File-local numeric constants.
+local K = { #defaultMaxClonesPerFunc -> 4, #defaultMaxCalleeNodes -> 128, #minModuleGrowthBudget -> 512 };
 
 /// Structured error taxonomy returned by [specialize_rc_ownership].
 ///
 /// ## Variants
 /// - [#invalidZir]: Input or output ZIR failed structural validation.
 /// - [#invalidRcPlan]: Perceus RC planning or balance verification failed.
-/// - [#cert]: Building the [RcSpecCert] failed.
+/// - [#cert]: Building the `RcSpecCert` failed.
 type RcSpecError = #invalidZir(ZirError) | #invalidRcPlan(RcPlanError) | #cert(RcSpecCertError);
 
 /// Deterministic configuration for [specialize_rc_ownership].
@@ -107,8 +101,8 @@ struct BatchTrial {
 /// Returns the standard `Release` [RcSpecConfig] (`K_spec_rc = 4`).
 rc_spec_config_release() -> RcSpecConfig = RcSpecConfig(
   enabled: true,
-  max_clones_per_func: DEFAULT_MAX_CLONES_PER_FUNC,
-  max_callee_nodes: DEFAULT_MAX_CALLEE_NODES,
+  max_clones_per_func: K[#defaultMaxClonesPerFunc],
+  max_callee_nodes: K[#defaultMaxCalleeNodes],
   max_module_growth: #none,
 );
 
@@ -133,7 +127,7 @@ local effective_module_budget(cfg: RcSpecConfig, node_count: int) -> int = match
   #some(cap) -> cap,
   #none -> {
     doubled = node_count * 2;
-    if doubled > MIN_MODULE_GROWTH_BUDGET then doubled else MIN_MODULE_GROWTH_BUDGET
+    if doubled > K[#minModuleGrowthBudget] then doubled else K[#minModuleGrowthBudget]
   },
 };
 
@@ -375,11 +369,11 @@ local run_specialization_passes(
 
 /// Performs bounded (`K_spec_rc = 4`) polyvariant Perceus ownership specialization over [module] in
 /// `O(V + E)` batch passes, rolling back atomically whenever a candidate fails inductive uniqueness or
-/// profitability checks, and emitting a framed [RcSpecCert].
+/// profitability checks, and emitting a framed `RcSpecCert`.
 ///
 /// ## Params
-/// - [module]: Input [ZirModule].
-/// - [interner]: Symbol [StringInterner].
+/// - [module]: Input `ZirModule`.
+/// - [interner]: Symbol `StringInterner`.
 /// - [cfg]: Deterministic [RcSpecConfig].
 ///
 /// ## Returns

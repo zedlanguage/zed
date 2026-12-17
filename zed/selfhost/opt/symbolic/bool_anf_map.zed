@@ -13,17 +13,13 @@ import ds.id.{fill_ints, ints_eq, set_int};
 
 import zir.arr.{get_int};
 
-/// xxHash32 prime 1 (`0x9e37_79b1`).
-local XXH32_PRIME1 = 2654435761;
-
-/// xxHash32 prime 2 (`0x85eb_ca77`).
-local XXH32_PRIME2 = 2246822519;
-
-/// xxHash32 prime 3 (`0xc2b2_ae3d`).
-local XXH32_PRIME3 = 3266489917;
-
-/// Numerical Recipes 32-bit LCG increment (`1013904223`).
-local LCG_INC_32 = 1013904223;
+/// File-local numeric constants.
+local K = {
+  #xxh32Prime1 -> 2654435761,
+  #xxh32Prime2 -> 2246822519,
+  #xxh32Prime3 -> 3266489917,
+  #lcgInc32 -> 1013904223,
+};
 
 // --- ANF Monomial & Sorting ---
 
@@ -99,11 +95,11 @@ anf_mono_eq(a: AnfMono, b: AnfMono) -> bool = ints_eq(a.atoms, b.atoms);
 anf_mono_hash(m: AnfMono) -> int {
   mask64 = shl(1, 64) - 1;
   loop i {
-    initial .h = bitAnd(m.atoms.len * XXH32_PRIME1 + LCG_INC_32, mask64);
+    initial .h = bitAnd(m.atoms.len * K[#xxh32Prime1] + K[#lcgInc32], mask64);
     while i < m.atoms.len;
     a = get_int(m.atoms, i, 0);
-    h1 = bitXor(h, a * XXH32_PRIME2);
-    h' = bitAnd(bitXor(h1, shr(h1, 17)) * XXH32_PRIME3, mask64);
+    h1 = bitXor(h, a * K[#xxh32Prime2]);
+    h' = bitAnd(bitXor(h1, shr(h1, 17)) * K[#xxh32Prime3], mask64);
   }.h
 }
 

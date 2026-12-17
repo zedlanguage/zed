@@ -4,6 +4,8 @@
 //! Verifies mixed `Unique`+`Dynamic` specialization, self-recursive inductive specialization,
 //! `@cryptosafe`/`@memoized`/`Par*` isolation, `K_spec_rc = 4` budget capping, and fail-closed
 //! forged-certificate rejection.
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs.
 
 import hash.digest.{digest_zero};
 

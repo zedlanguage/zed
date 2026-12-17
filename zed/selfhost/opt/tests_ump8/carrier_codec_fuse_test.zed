@@ -6,6 +6,8 @@
 //!   Seqs.
 //! - Law M6 3-stage and 4-stage codec push-automaton composition with structured-record SROA forwarding.
 //! - Fail-closed rejection of escaping carriers, `@cryptosafe`, `@fuel`/`#impure`, and error-reordering.
+//!
+//! Mirrors: crates/zed-opt/src/carrier_fuse/tests.rs, crates/zed-opt/src/codec_fuse/tests.rs.
 
 import intern.interner.{sym_id};
 
@@ -35,22 +37,17 @@ import zir.ir_ids.{NodeId, RegionId, ValueId};
 
 import zir.ir_ops.{ConstVal, NodeKind, PrimOp, id_span_new};
 
-/// Named test constants avoiding bare magic literals.
-CONST_ZERO = 0;
-
-CONST_ONE = 1;
-
-CONST_TWO = 2;
-
-CONST_THREE = 3;
-
-CONST_FOUR = 4;
-
-CONST_FIVE = 5;
-
-CONST_EIGHT = 8;
-
-CONST_TEN = 10;
+/// File-local numeric constants.
+local K = {
+  #constZero -> 0,
+  #constOne -> 1,
+  #constTwo -> 2,
+  #constThree -> 3,
+  #constFour -> 4,
+  #constFive -> 5,
+  #constEight -> 8,
+  #constTen -> 10,
+};
 
 /// Creates a module with one function `f0` whose body region `r0` takes [param_tys].
 local mk_mod(param_tys: [ZirType]) -> (ZirModule, RegionId, [ValueId]) {
@@ -62,22 +59,22 @@ local mk_mod(param_tys: [ZirType]) -> (ZirModule, RegionId, [ValueId]) {
     while i < param_tys.len;
     ty = param_tys[i] else #outOfBounds -> #unknown;
     vid = vs.len;
-    vs' = vs.push(ValueDef(region: CONST_ZERO, origin: #regionParam(CONST_ZERO, i), name: #none));
+    vs' = vs.push(ValueDef(region: K[#constZero], origin: #regionParam(K[#constZero], i), name: #none));
     efs' = efs.push(edge_fact_typed(ty));
     pids' = pids.push(vid);
   };
   empty_n: [NodeId] = [];
   empty_v: [ValueId] = [];
   reg = Region(kind: #function, params: p.pids, nodes: empty_n, results: empty_v);
-  fdef = FuncDef(name: sym_id(CONST_ZERO), body: CONST_ZERO, exported: true, span: span_synthetic());
+  fdef = FuncDef(name: sym_id(K[#constZero]), body: K[#constZero], exported: true, span: span_synthetic());
   m1 = m0 with {
-    entry = #some(CONST_ZERO),
+    entry = #some(K[#constZero]),
     regions = [reg],
     values = p.vs,
     edge_facts = p.efs,
     funcs = [fdef],
   };
-  (m1, CONST_ZERO, p.pids)
+  (m1, K[#constZero], p.pids)
 }
 
 /// Appends a single-output node of [kind] with [inputs] and [fact] to region [rid].
@@ -100,7 +97,7 @@ local emit_node(m: ZirModule, rid: RegionId, kind: NodeKind, inputs: [ValueId], 
     region: rid,
     kind:,
     inputs: id_span_new(in_start, inputs.len),
-    outputs: id_span_new(out_start, CONST_ONE),
+    outputs: id_span_new(out_start, K[#constOne]),
   );
   reg = get_region_safe(m, rid);
   regs2 = m.regions.set(rid, reg with { nodes = reg.nodes.push(nid) }) else #outOfBounds -> [];
@@ -162,10 +159,10 @@ local add_theta_body(m: ZirModule, param_tys: [ZirType]) -> (ZirModule, RegionId
 local count_thetas(m: ZirModule, rid: RegionId) -> int {
   reg = get_region_safe(m, rid);
   loop i {
-    initial .c = CONST_ZERO;
+    initial .c = K[#constZero];
     while i < reg.nodes.len;
     nd = get_node_safe(m, get_int(reg.nodes, i, NO_IDX));
-    c' = c + match nd.kind { #theta(_) -> CONST_ONE, _ -> CONST_ZERO };
+    c' = c + match nd.kind { #theta(_) -> K[#constOne], _ -> K[#constZero] };
   }.c
 }
 
@@ -179,16 +176,16 @@ local build_carrier_pair(
   add_utf8_err: bool,
 ) -> ZirModule {
   (m0, r0, ps) = mk_mod([ty, #int]);
-  in_c = get_int(ps, CONST_ZERO, NO_IDX);
-  n_val = get_int(ps, CONST_ONE, NO_IDX);
+  in_c = get_int(ps, K[#constZero], NO_IDX);
+  n_val = get_int(ps, K[#constOne], NO_IDX);
   (m1, _, init_v) = match init_op {
     #some(op) -> emit_prim(m0, r0, op, [], ty),
     #none -> emit_const(m0, r0, #str(""), #str),
   };
   // Producer `#theta(pb)` accumulating carrier via `build_op`.
   (m2, pb, pbs) = add_theta_body(m1, [ty, #int]);
-  p_car = get_int(pbs, CONST_ZERO, NO_IDX);
-  p_n = get_int(pbs, CONST_ONE, NO_IDX);
+  p_car = get_int(pbs, K[#constZero], NO_IDX);
+  p_n = get_int(pbs, K[#constOne], NO_IDX);
   (m3, _, next_car) = emit_prim(m2, pb, build_op, [p_car, in_c], ty);
   m4 = if add_utf8_err {
     (me, _, _) = emit_prim(m3, pb, #strFromBytes, [p_car], #str);
@@ -198,8 +195,8 @@ local build_carrier_pair(
   (m6, _, mid_v) = emit_node(m5, r0, #theta(pb), [init_v, n_val], edge_fact_typed(ty));
   // Consumer `#theta(cb)` reading `mid_v` via `consume_op`.
   (m7, cb, cbs) = add_theta_body(m6, [ty, #int]);
-  c_car = get_int(cbs, CONST_ZERO, NO_IDX);
-  c_acc = get_int(cbs, CONST_ONE, NO_IDX);
+  c_car = get_int(cbs, K[#constZero], NO_IDX);
+  c_acc = get_int(cbs, K[#constOne], NO_IDX);
   (m8, _, item_v) = emit_prim(m7, cb, consume_op, [c_car, c_acc], #int);
   m9 = set_results(m8, cb, [c_acc, c_car, item_v]);
   (m10, _, out_v) = emit_node(m9, r0, #theta(cb), [mid_v, n_val], edge_fact_typed(#int));
@@ -210,7 +207,7 @@ local build_carrier_pair(
 /// Builds a multi-stage `#codecApply` chain from a list of `(tag, flags)` stage specs.
 local build_codec_chain_mod(tags: [Utf8String], fallible_idx: int, escape_stage: int) -> ZirModule {
   (m0, r0, ps) = mk_mod([#bytes]);
-  in0 = get_int(ps, CONST_ZERO, NO_IDX);
+  in0 = get_int(ps, K[#constZero], NO_IDX);
   built = loop i {
     initial .cur_m = m0;
     initial .prev_v = in0;
@@ -220,7 +217,7 @@ local build_codec_chain_mod(tags: [Utf8String], fallible_idx: int, escape_stage:
     fl = if i == fallible_idx then "fallible" else "pure";
     (m1, _, tag_v) = emit_const(cur_m, r0, #str(tag), #str);
     (m2, _, fl_v) = emit_const(m1, r0, #str(fl), #str);
-    out_ty = if i + CONST_ONE == tags.len then #int else #bytes;
+    out_ty = if i + K[#constOne] == tags.len then #int else #bytes;
     (m3, _, out_v) = emit_prim(m2, r0, #codecApply, [tag_v, prev_v, fl_v], out_ty);
     cur_m' = m3;
     prev_v' = out_v;
@@ -233,15 +230,15 @@ local build_codec_chain_mod(tags: [Utf8String], fallible_idx: int, escape_stage:
 /// Tests Law M5 algebraic laws: `slice(slice)`, `len(concat)`, and bounds-proved `get(slice)`.
 test_m5_algebraic_laws() -> bool {
   (m0, r0, ps) = mk_mod([#bytes, #str, #array(#int), #array(#int)]);
-  b0 = get_int(ps, CONST_ZERO, NO_IDX);
-  s0 = get_int(ps, CONST_ONE, NO_IDX);
-  a0 = get_int(ps, CONST_TWO, NO_IDX);
-  q0 = get_int(ps, CONST_THREE, NO_IDX);
-  (m1, _, c1) = emit_const(m0, r0, #int(CONST_ONE), #int);
-  (m2, _, c2) = emit_const(m1, r0, #int(CONST_TWO), #int);
-  (m3, _, c4) = emit_const(m2, r0, #int(CONST_FOUR), #int);
-  (m4, _, c8) = emit_const(m3, r0, #int(CONST_EIGHT), #int);
-  (m5, _, c10) = emit_const(m4, r0, #int(CONST_TEN), #int);
+  b0 = get_int(ps, K[#constZero], NO_IDX);
+  s0 = get_int(ps, K[#constOne], NO_IDX);
+  a0 = get_int(ps, K[#constTwo], NO_IDX);
+  q0 = get_int(ps, K[#constThree], NO_IDX);
+  (m1, _, c1) = emit_const(m0, r0, #int(K[#constOne]), #int);
+  (m2, _, c2) = emit_const(m1, r0, #int(K[#constTwo]), #int);
+  (m3, _, c4) = emit_const(m2, r0, #int(K[#constFour]), #int);
+  (m4, _, c8) = emit_const(m3, r0, #int(K[#constEight]), #int);
+  (m5, _, c10) = emit_const(m4, r0, #int(K[#constTen]), #int);
   // 1. slice(slice) on Bytes, Str, Array, Seq (4 folds)
   (m6, _, bs1) = emit_prim(m5, r0, #bytesSlice, [b0, c1, c10], #bytes);
   (m7, _, bs2) = emit_prim(m6, r0, #bytesSlice, [bs1, c2, c4], #bytes);
@@ -264,9 +261,9 @@ test_m5_algebraic_laws() -> bool {
   m22 = set_results(m21, r0, [bs2, ss2, as2, qs2, bl, sl, al, bg]);
   res = carrier_fuse_module_default(m22);
   res.changed
-    && res.stats.slice_slice_folded == CONST_FOUR
-    && res.stats.len_concat_folded == CONST_THREE
-    && res.stats.get_slice_folded == CONST_ONE
+    && res.stats.slice_slice_folded == K[#constFour]
+    && res.stats.len_concat_folded == K[#constThree]
+    && res.stats.get_slice_folded == K[#constOne]
 }
 
 /// Tests Law M5 producer-consumer hoisting into a single fused `#theta` across Bytes, Str, Array, Seq.
@@ -282,17 +279,17 @@ test_m5_hoist_all_carriers() -> bool {
     build_carrier_pair(#some(#seqMake), #seqConcat, #seqSlice, #array(#int), false, false),
   );
   rb.changed
-    && rb.stats.loops_fused == CONST_ONE
-    && count_thetas(rb.module, CONST_ZERO) == CONST_ONE
+    && rb.stats.loops_fused == K[#constOne]
+    && count_thetas(rb.module, K[#constZero]) == K[#constOne]
     && rs.changed
-    && rs.stats.loops_fused == CONST_ONE
-    && count_thetas(rs.module, CONST_ZERO) == CONST_ONE
+    && rs.stats.loops_fused == K[#constOne]
+    && count_thetas(rs.module, K[#constZero]) == K[#constOne]
     && ra.changed
-    && ra.stats.loops_fused == CONST_ONE
-    && count_thetas(ra.module, CONST_ZERO) == CONST_ONE
+    && ra.stats.loops_fused == K[#constOne]
+    && count_thetas(ra.module, K[#constZero]) == K[#constOne]
     && rq.changed
-    && rq.stats.loops_fused == CONST_ONE
-    && count_thetas(rq.module, CONST_ZERO) == CONST_ONE
+    && rq.stats.loops_fused == K[#constOne]
+    && count_thetas(rq.module, K[#constZero]) == K[#constOne]
 }
 
 /// Tests Law M5 fail-closed rejection on escape, `@cryptosafe`, `@fuel`/`#impure`, and error boundaries.
@@ -303,13 +300,13 @@ test_m5_fail_closed_guards() -> bool {
   );
   // 2. `@cryptosafe` function
   m_cs0 = build_carrier_pair(#some(#bytesMake), #bytesConcat, #bytesGet, #bytes, false, false);
-  r_cs = carrier_fuse_module_default(m_cs0 with { cryptosafe_funcs = [CONST_ZERO] });
+  r_cs = carrier_fuse_module_default(m_cs0 with { cryptosafe_funcs = [K[#constZero]] });
   // 3. `@fuel` / `#impure` region
   m_imp0 = build_carrier_pair(#some(#bytesMake), #bytesConcat, #bytesGet, #bytes, false, false);
   (m_imp1, _, _) = emit_node(
     m_imp0,
-    CONST_ZERO,
-    #portCall(sym_id(CONST_ONE), #push),
+    K[#constZero],
+    #portCall(sym_id(K[#constOne]), #push),
     [],
     edge_fact_with_purity(edge_fact_typed(#unit), #impure),
   );
@@ -318,23 +315,23 @@ test_m5_fail_closed_guards() -> bool {
   r_utf8 = carrier_fuse_module_default(build_carrier_pair(#none, #add, #strCharAt, #str, false, true));
   // 5. Unproved bounds `get(slice(b0, 1, 5), dynamic_idx)`
   (m_ub0, r0, ps) = mk_mod([#bytes, #int]);
-  b0 = get_int(ps, CONST_ZERO, NO_IDX);
-  dyn_i = get_int(ps, CONST_ONE, NO_IDX);
-  (m_ub1, _, c1) = emit_const(m_ub0, r0, #int(CONST_ONE), #int);
-  (m_ub2, _, c5) = emit_const(m_ub1, r0, #int(CONST_FIVE), #int);
+  b0 = get_int(ps, K[#constZero], NO_IDX);
+  dyn_i = get_int(ps, K[#constOne], NO_IDX);
+  (m_ub1, _, c1) = emit_const(m_ub0, r0, #int(K[#constOne]), #int);
+  (m_ub2, _, c5) = emit_const(m_ub1, r0, #int(K[#constFive]), #int);
   (m_ub3, _, sl) = emit_prim(m_ub2, r0, #bytesSlice, [b0, c1, c5], #bytes);
   (m_ub4, _, g) = emit_prim(m_ub3, r0, #bytesGet, [sl, dyn_i], #int);
   r_ub = carrier_fuse_module_default(set_results(m_ub4, r0, [g]));
   !r_esc.changed
-    && r_esc.stats.rejected_escape >= CONST_ONE
+    && r_esc.stats.rejected_escape >= K[#constOne]
     && !r_cs.changed
-    && r_cs.stats.rejected_cryptosafe == CONST_ONE
+    && r_cs.stats.rejected_cryptosafe == K[#constOne]
     && !r_imp.changed
-    && r_imp.stats.rejected_fuel >= CONST_ONE
+    && r_imp.stats.rejected_fuel >= K[#constOne]
     && !r_utf8.changed
-    && r_utf8.stats.rejected_error_boundary >= CONST_ONE
+    && r_utf8.stats.rejected_error_boundary >= K[#constOne]
     && !r_ub.changed
-    && r_ub.stats.rejected_error_boundary >= CONST_ONE
+    && r_ub.stats.rejected_error_boundary >= K[#constOne]
 }
 
 /// Tests Law M6 3-stage codec fusion (`RLE |> HexDecode |> VarintDecode |> SumSink`) into ONE `#theta`.
@@ -342,10 +339,10 @@ test_m6_three_stage_codec_fusion() -> bool {
   m = build_codec_chain_mod(["rle_decode", "hex_decode", "varint_decode", "sum_sink"], NO_IDX, NO_IDX);
   res = codec_fuse_module_default(m);
   res.changed
-    && res.stats.pipelines_fused == CONST_ONE
-    && res.stats.stages_fused == CONST_FOUR
-    && res.stats.carriers_eliminated == CONST_THREE
-    && count_thetas(res.module, CONST_ZERO) == CONST_ONE
+    && res.stats.pipelines_fused == K[#constOne]
+    && res.stats.stages_fused == K[#constFour]
+    && res.stats.carriers_eliminated == K[#constThree]
+    && count_thetas(res.module, K[#constZero]) == K[#constOne]
 }
 
 /// Tests Law M6 4-stage codec fusion with direct structured-record SROA forwarding (`csv_tokenize`,
@@ -360,55 +357,55 @@ test_m6_four_stage_codec_sroa_records() -> bool {
   m_tlv = build_codec_chain_mod(["split", "tlv_parse", "record_fold_sink"], NO_IDX, NO_IDX);
   r_tlv = codec_fuse_module_default(m_tlv);
   r_csv.changed
-    && r_csv.stats.pipelines_fused == CONST_ONE
-    && r_csv.stats.stages_fused == CONST_FIVE
-    && r_csv.stats.carriers_eliminated == CONST_FOUR
-    && r_csv.stats.record_allocs_eliminated == CONST_ONE
-    && r_csv.stats.record_fields_forwarded >= CONST_TWO
-    && count_thetas(r_csv.module, CONST_ZERO) == CONST_ONE
+    && r_csv.stats.pipelines_fused == K[#constOne]
+    && r_csv.stats.stages_fused == K[#constFive]
+    && r_csv.stats.carriers_eliminated == K[#constFour]
+    && r_csv.stats.record_allocs_eliminated == K[#constOne]
+    && r_csv.stats.record_fields_forwarded >= K[#constTwo]
+    && count_thetas(r_csv.module, K[#constZero]) == K[#constOne]
     && r_tlv.changed
-    && r_tlv.stats.record_allocs_eliminated == CONST_ONE
-    && count_thetas(r_tlv.module, CONST_ZERO) == CONST_ONE
+    && r_tlv.stats.record_allocs_eliminated == K[#constOne]
+    && count_thetas(r_tlv.module, K[#constZero]) == K[#constOne]
 }
 
 /// Tests Law M6 fail-closed rejection on escaping intermediate, `@cryptosafe`, `@fuel`, and error-reordering.
 test_m6_fail_closed_guards() -> bool {
   // 1. Escaping intermediate stage output
   r_esc = codec_fuse_module_default(
-    build_codec_chain_mod(["rle_decode", "hex_decode", "sum_sink"], NO_IDX, CONST_ZERO),
+    build_codec_chain_mod(["rle_decode", "hex_decode", "sum_sink"], NO_IDX, K[#constZero]),
   );
   // 2. `@cryptosafe`
   m_cs = build_codec_chain_mod(["rle_decode", "hex_decode", "sum_sink"], NO_IDX, NO_IDX);
-  r_cs = codec_fuse_module_default(m_cs with { cryptosafe_funcs = [CONST_ZERO] });
+  r_cs = codec_fuse_module_default(m_cs with { cryptosafe_funcs = [K[#constZero]] });
   // 3. `@fuel` / `#impure`
   m_imp0 = build_codec_chain_mod(["rle_decode", "hex_decode", "sum_sink"], NO_IDX, NO_IDX);
   (m_imp1, _, _) = emit_node(
     m_imp0,
-    CONST_ZERO,
-    #portCall(sym_id(CONST_ONE), #read),
+    K[#constZero],
+    #portCall(sym_id(K[#constOne]), #read),
     [],
     edge_fact_with_purity(edge_fact_typed(#unit), #impure),
   );
   r_imp = codec_fuse_module_default(m_imp1);
   // 4. Error-reordering (`fallible` stage in mid-pipeline)
   r_err = codec_fuse_module_default(
-    build_codec_chain_mod(["rle_decode", "hex_decode", "sum_sink"], CONST_ONE, NO_IDX),
+    build_codec_chain_mod(["rle_decode", "hex_decode", "sum_sink"], K[#constOne], NO_IDX),
   );
   !r_esc.changed
-    && r_esc.stats.rejected_escape >= CONST_ONE
+    && r_esc.stats.rejected_escape >= K[#constOne]
     && !r_cs.changed
-    && r_cs.stats.rejected_cryptosafe == CONST_ONE
+    && r_cs.stats.rejected_cryptosafe == K[#constOne]
     && !r_imp.changed
-    && r_imp.stats.rejected_fuel >= CONST_ONE
+    && r_imp.stats.rejected_fuel >= K[#constOne]
     && !r_err.changed
-    && r_err.stats.rejected_error_reorder >= CONST_ONE
+    && r_err.stats.rejected_error_reorder >= K[#constOne]
 }
 
 /// Tests combined Law M5 + Law M6 entrypoint `optimize_carrier_and_codec_module`.
 test_combined_m5_m6() -> bool {
   m = build_codec_chain_mod(["rle_decode", "hex_decode", "tlv_parse", "record_fold_sink"], NO_IDX, NO_IDX);
   res = optimize_carrier_and_codec_module(m, carrier_fuse_default_config(), codec_fuse_default_config());
-  res.codec.changed && res.codec.stats.pipelines_fused == CONST_ONE
+  res.codec.changed && res.codec.stats.pipelines_fused == K[#constOne]
 }
 
 /// Deterministic CLI entrypoint for 4-way differential parity (`zedc run` vs stripped AOT ELF `< 1 MB`).
@@ -420,9 +417,10 @@ main() -> int {
     && test_m6_four_stage_codec_sroa_records()
     && test_m6_fail_closed_guards()
     && test_combined_m5_m6();
-  if ok then CONST_ZERO else CONST_ONE
+  if ok then K[#constZero] else K[#constOne]
 }
 
 /// Constant-time `@cryptosafe` sentinel isolating the test/benchmark harness.
 @cryptosafe
+/// Compile-time harness sentinel returning [x].
 ct_harness_sentinel(x: int) -> int = x;

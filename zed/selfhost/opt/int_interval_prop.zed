@@ -181,7 +181,7 @@ prim_onesided_interval(op: PrimOp, has_a: bool, a: IntInterval, has_b: bool, b: 
   match cand { #some(iv) -> if interval_fits_i64(iv) then #some(iv) else #none, #none -> #none }
 }
 
-/// Returns a tight [EdgeFact] for an integer constant [v] if it fits in `i64`.
+/// Returns a tight `EdgeFact` for an integer constant [v] if it fits in `i64`.
 ///
 /// Mirrors `crates/zed-opt/src/int_interval_prop.rs::int_const_fact`.
 int_const_fact(v: int) -> EdgeFact {

@@ -88,7 +88,7 @@ record_keys_unique(keys: [int]) -> bool {
   }
 }
 
-/// Validates that [shape] is non-empty, within [MAX_UNPACK_ARITY], and has unique record keys.
+/// Validates that [shape] is non-empty, within `MAX_UNPACK_ARITY`, and has unique record keys.
 ///
 /// ## Params
 /// - [shape]: Candidate [AggregateShape] extracted from the loop next-state `Make` node.

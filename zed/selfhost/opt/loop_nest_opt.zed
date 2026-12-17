@@ -44,7 +44,7 @@ default_min_work_quantum() -> int = 65536;
 /// Configuration governing nested-loop optimization and parallel/SIMD planning (`LoopNestOptConfig`).
 ///
 /// ## Fields
-/// - [target]: Target hardware [SimdTargetSpec] (`128`-bit baseline by default).
+/// - [target]: Target hardware `SimdTargetSpec` (`128`-bit baseline by default).
 /// - [no_threads]: `true` when `--no-threads` or single-core S0 PE strips multi-core dispatch.
 /// - [parallel_workers]: Available parallel worker count (`>= 1`).
 /// - [min_work_quantum]: Minimum iteration work before spawning multi-core chunks.
