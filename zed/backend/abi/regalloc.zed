@@ -8,18 +8,7 @@
 //! shift `cl`, call clobber masks), Win64 `xmm6..xmm15` callee preservation, two-address x86-64 vs
 //! three-address AArch64 operand handling, and `8 B`/`16 B` spill layout with Win64 `32 B` shadow space.
 
-import consts.{
-  NO_REG,
-  RA_END_SHIFT,
-  RA_MAX_PHYS_REGS,
-  RA_SLOT_MASK,
-  RA_SLOT_MULT,
-  RA_SLOT_SHIFT,
-  RA_VID_MASK,
-  RA_VID_MULT,
-  STACK_ALIGN_MASK,
-  WORD_ALIGN_MASK,
-};
+import consts.{ABI_GEOM, NO_REG, RA_PACK};
 
 import reg_model.{
   ArchRegModel,
@@ -91,10 +80,10 @@ local expire_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_sta
     initial .v = av;
     initial .e = ae;
     initial .c = ac;
-    while hl > 0 && shr(gi(d, 0, 0), RA_END_SHIFT) < cur_start;
+    while hl > 0 && shr(gi(d, 0, 0), RA_PACK[#endShift]) < cur_start;
     top = gi(d, 0, 0);
-    vid = bitAnd(shr(top, RA_SLOT_SHIFT), RA_VID_MASK);
-    sl = bitAnd(top, RA_SLOT_MASK);
+    vid = bitAnd(shr(top, RA_PACK[#slotShift]), RA_PACK[#vidMask]);
+    sl = bitAnd(top, RA_PACK[#slotMask]);
     if gi(v, sl, NO_REG) == vid {
       v' = si(v, sl, NO_REG);
       e' = si(e, sl, NO_REG);
@@ -189,7 +178,7 @@ local alloc_in_one_bank(
   if slot < 0 { (vphys, si(vspill, vid, sp), hd, hl, av, ae, su, ac, ml, sp + 1, NO_REG) } else {
     phys = gi(pool_regs, slot, NO_REG);
     old_v = gi(av, slot, NO_REG);
-    (hd1, hl1) = iheap_push(hd, hl, (end_i * RA_VID_MULT + vid) * RA_SLOT_MULT + slot);
+    (hd1, hl1) = iheap_push(hd, hl, (end_i * RA_PACK[#vidMult] + vid) * RA_PACK[#slotMult] + slot);
     av1 = si(av, slot, vid);
     ae1 = si(ae, slot, end_i);
     su1 = si(su, slot, 1);
@@ -235,14 +224,14 @@ local sort_intervals_min_heap(prog: RaProgram) -> [int] {
   raw = loop i {
     initial .out: [int] = [];
     while i < n;
-    out' = out.push(gi(prog.start_pos, i, 0) * RA_VID_MULT + i);
+    out' = out.push(gi(prog.start_pos, i, 0) * RA_PACK[#vidMult] + i);
   }.out;
   loop {
     initial h = iheap_build(raw);
     initial hl = n;
     initial .order: [int] = [];
     while hl > 0;
-    vid = bitAnd(gi(h, 0, 0), RA_VID_MASK);
+    vid = bitAnd(gi(h, 0, 0), RA_PACK[#vidMask]);
     (h1, hl1) = iheap_pop(h, hl);
     h' = h1;
     hl' = hl1;
@@ -429,17 +418,17 @@ verify_ra_result(model: ArchRegModel, prog: RaProgram, res: RaResult) -> bool {
   loop idx {
     initial seen = fill_i(n, 0);
     initial prev_key = NO_REG;
-    initial g_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
-    initial v_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
+    initial g_end = fill_i(RA_PACK[#maxPhysRegs], NO_REG);
+    initial v_end = fill_i(RA_PACK[#maxPhysRegs], NO_REG);
     initial .ok = res.vreg_phys.len == n
       && res.vreg_spill.len == n
       && res.sorted_order.len == n
       && res.spill_layout.shadow_space_bytes == model.abi.shadow_space_bytes
-      && bitAnd(res.spill_layout.frame_bytes, STACK_ALIGN_MASK) == 0;
+      && bitAnd(res.spill_layout.frame_bytes, ABI_GEOM[#stackAlignMask]) == 0;
     while idx < n && ok;
     vid = gi(res.sorted_order, idx, NO_REG);
     s_pos = gi(prog.start_pos, vid, 0);
-    key = s_pos * RA_VID_MULT + vid;
+    key = s_pos * RA_PACK[#vidMult] + vid;
     if vid < 0 || vid >= n || gi(seen, vid, 1) != 0 || key <= prev_key {
       ok' = false;
     } else {
@@ -464,7 +453,7 @@ verify_ra_result(model: ArchRegModel, prog: RaProgram, res: RaResult) -> bool {
         };
       } else if sl < 0
         || off < model.abi.shadow_space_bytes
-        || bitAnd(off, if is_v then STACK_ALIGN_MASK else WORD_ALIGN_MASK) != 0 {
+        || bitAnd(off, if is_v then ABI_GEOM[#stackAlignMask] else ABI_GEOM[#wordAlignMask]) != 0 {
         ok' = false;
       };
     };

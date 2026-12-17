@@ -3,130 +3,66 @@
 //!
 //! Pure module (`PortCaps = []`).
 
-import consts.{
-  ARM64_INSN_BYTES,
-  ARM64_STP_MAX_OFF,
-  BYTE_MASK,
-  LE_SHIFT_B1,
-  LE_SHIFT_B2,
-  STACK_ALIGN_BYTES,
-  WORD_BYTES,
-};
+import consts.{A64_ARCH, ABI_GEOM, CODEC};
 
 import util.{gi, push_u32_le};
 
 // --- 1. Windows ARM64 SEH Unwind Opcode & Bitfield Constants ---
 
-/// ARM64 unwind `alloc_s` max 16-byte unit count (`31`).
-ARM64_UW_ALLOC_S_MAX = 31;
+/// Windows ARM64 SEH unwind opcodes and field masks.
+ARM64_UW = {
+  #allocSMax -> 31,
+  #allocMMax -> 2047,
+  #allocMBase -> 0xC0,
+  #allocMHiMask -> 7,
+  #allocL -> 0xE0,
+  #saveFplr -> 0x40,
+  #saveFplrX -> 0x80,
+  #saveRegp -> 0xC8,
+  #saveReg -> 0xD0,
+  #saveFregp -> 0xD8,
+  #saveFreg -> 0xDC,
+  #setFp -> 0xE1,
+  #addFp -> 0xE2,
+  #nop -> 0xE3,
+  #end -> 0xE4,
+  #off6Mask -> 0x3F,
+  #regLoSh -> 6,
+  #reg2bitMask -> 3,
+};
 
-/// ARM64 unwind `alloc_m` max 16-byte unit count (`2047`).
-ARM64_UW_ALLOC_M_MAX = 2047;
-
-/// ARM64 unwind `alloc_m` lead-byte base (`0xC0`).
-ARM64_UW_ALLOC_M_BASE = 0xC0;
-
-/// ARM64 unwind `alloc_m` high-3-bit mask (`7`).
-ARM64_UW_ALLOC_M_HI_MASK = 7;
-
-/// ARM64 unwind `alloc_l` opcode (`0xE0`).
-ARM64_UW_ALLOC_L = 0xE0;
-
-/// ARM64 unwind `save_fplr` base (`0x40`).
-ARM64_UW_SAVE_FPLR = 0x40;
-
-/// ARM64 unwind `save_fplr_x` base (`0x80`).
-ARM64_UW_SAVE_FPLR_X = 0x80;
-
-/// ARM64 unwind `save_regp` base (`0xC8`).
-ARM64_UW_SAVE_REGP = 0xC8;
-
-/// ARM64 unwind `save_reg` base (`0xD0`).
-ARM64_UW_SAVE_REG = 0xD0;
-
-/// ARM64 unwind `save_fregp` base (`0xD8`).
-ARM64_UW_SAVE_FREGP = 0xD8;
-
-/// ARM64 unwind `save_freg` base (`0xDC`).
-ARM64_UW_SAVE_FREG = 0xDC;
-
-/// ARM64 unwind `set_fp` opcode (`0xE1`).
-ARM64_UW_SET_FP = 0xE1;
-
-/// ARM64 unwind `add_fp` opcode (`0xE2`).
-ARM64_UW_ADD_FP = 0xE2;
-
-/// ARM64 unwind `nop` padding opcode (`0xE3`).
-ARM64_UW_NOP = 0xE3;
-
-/// ARM64 unwind `end` terminator opcode (`0xE4`).
-ARM64_UW_END = 0xE4;
-
-/// ARM64 unwind 6-bit scaled offset mask (`0x3F`).
-ARM64_UW_OFF6_MASK = 0x3F;
-
-/// ARM64 unwind register low-2-bit shift (`6`).
-ARM64_UW_REG_LO_SH = 6;
-
-/// ARM64 unwind 2-bit field mask (`3`).
-ARM64_UW_REG_2BIT_MASK = 3;
-
-/// ARM64 packed `.pdata` max function length in 4-byte words (`2047`).
-ARM64_PDATA_MAX_WORDS = 2047;
-
-/// ARM64 packed `.pdata` max frame size in 16-byte units (`511`).
-ARM64_PDATA_MAX_FRAME_UNITS = 511;
-
-/// ARM64 packed `.pdata` max saved GPR count (`10`).
-ARM64_PDATA_MAX_GPRS = 10;
-
-/// ARM64 packed `.pdata` max saved FP register count (`8`).
-ARM64_PDATA_MAX_FPS = 8;
-
-/// ARM64 packed `.pdata` `CR` field for chained frame (`3`).
-ARM64_PDATA_CR_CHAINED = 3;
-
-/// ARM64 packed `.pdata` `FunctionLength` bit shift (`2`).
-ARM64_PDATA_SH_WORDS = 2;
-
-/// ARM64 packed `.pdata` `RegF` bit shift (`13`).
-ARM64_PDATA_SH_REGF = 13;
-
-/// ARM64 packed `.pdata` `RegI` bit shift (`16`).
-ARM64_PDATA_SH_REGI = 16;
-
-/// ARM64 packed `.pdata` `CR` bit shift (`21`).
-ARM64_PDATA_SH_CR = 21;
-
-/// ARM64 packed `.pdata` `FrameSize` bit shift (`23`).
-ARM64_PDATA_SH_FRAME = 23;
-
-/// ARM64 `.xdata` header 18-bit `FunctionLength` mask (`0x3FFFF`).
-ARM64_XDATA_WORDS_MASK = 0x3FFFF;
-
-/// ARM64 `.xdata` header `E` (single epilog) bit shift (`21`).
-ARM64_XDATA_SH_E = 21;
-
-/// ARM64 `.xdata` header `CodeWords` bit shift (`27`).
-ARM64_XDATA_SH_CW = 27;
-
-/// ARM64 `.xdata` 4-byte-aligned RVA mask (`0xFFFF_FFFC`).
-ARM64_XDATA_RVA_MASK = 0xFFFF_FFFC;
+/// Windows ARM64 packed `.pdata` and `.xdata` header limits, shifts, and masks.
+ARM64_SEH = {
+  #pdataMaxWords -> 2047,
+  #pdataMaxFrameUnits -> 511,
+  #pdataMaxGprs -> 10,
+  #pdataMaxFps -> 8,
+  #pdataCrChained -> 3,
+  #pdataShWords -> 2,
+  #pdataShRegf -> 13,
+  #pdataShRegi -> 16,
+  #pdataShCr -> 21,
+  #pdataShFrame -> 23,
+  #xdataWordsMask -> 0x3FFFF,
+  #xdataShE -> 21,
+  #xdataShCw -> 27,
+  #xdataRvaMask -> 0xFFFF_FFFC,
+};
 
 /// Appends ARM64 `.xdata` unwind allocation opcode (`alloc_s`, `alloc_m`, or `alloc_l`) for [frame_bytes].
 local push_arm64_alloc_unwind(codes: [int], frame_bytes: int) -> [int] {
-  units = frame_bytes div STACK_ALIGN_BYTES;
-  if units <= 0 { codes } else if units <= ARM64_UW_ALLOC_S_MAX { codes.push(units) } else if units
-    <= ARM64_UW_ALLOC_M_MAX {
+  units = frame_bytes div ABI_GEOM[#stackAlignBytes];
+  if units <= 0 { codes } else if units <= ARM64_UW[#allocSMax] { codes.push(units) } else if units
+    <= ARM64_UW[#allocMMax] {
     codes
-      .push(bitOr(ARM64_UW_ALLOC_M_BASE, bitAnd(shr(units, LE_SHIFT_B1), ARM64_UW_ALLOC_M_HI_MASK)))
-      .push(bitAnd(units, BYTE_MASK))
+      .push(bitOr(ARM64_UW[#allocMBase], bitAnd(shr(units, CODEC[#leShiftB1]), ARM64_UW[#allocMHiMask])))
+      .push(bitAnd(units, CODEC[#byteMask]))
   } else {
     codes
-      .push(ARM64_UW_ALLOC_L)
-      .push(bitAnd(shr(units, LE_SHIFT_B2), BYTE_MASK))
-      .push(bitAnd(shr(units, LE_SHIFT_B1), BYTE_MASK))
-      .push(bitAnd(units, BYTE_MASK))
+      .push(ARM64_UW[#allocL])
+      .push(bitAnd(shr(units, CODEC[#leShiftB2]), CODEC[#byteMask]))
+      .push(bitAnd(shr(units, CODEC[#leShiftB1]), CODEC[#byteMask]))
+      .push(bitAnd(units, CODEC[#byteMask]))
   }
 }
 
@@ -138,7 +74,7 @@ local build_arm64_xdata_codes(
   saved_fp_cnt: int,
   has_chkstk: bool,
 ) -> [int] {
-  out_z = out_base div WORD_BYTES;
+  out_z = out_base div ABI_GEOM[#wordBytes];
   gpr_steps = (saved_gpr_cnt + 1) div 2;
   fp_steps = (saved_fp_cnt + 1) div 2;
   fp_z0 = out_z + 2 + gpr_steps * 2;
@@ -147,35 +83,37 @@ local build_arm64_xdata_codes(
     while i < fp_steps;
     k = fp_steps - 1 - i;
     xr = k * 2;
-    z = bitAnd(fp_z0 + k * 2, ARM64_UW_OFF6_MASK);
-    opc = if xr + 1 < saved_fp_cnt then ARM64_UW_SAVE_FREGP else ARM64_UW_SAVE_FREG;
+    z = bitAnd(fp_z0 + k * 2, ARM64_UW[#off6Mask]);
+    opc = if xr + 1 < saved_fp_cnt then ARM64_UW[#saveFregp] else ARM64_UW[#saveFreg];
     b' = b
       .push(bitOr(opc, bitAnd(shr(xr, 2), 1)))
-      .push(bitOr(shl(bitAnd(xr, ARM64_UW_REG_2BIT_MASK), ARM64_UW_REG_LO_SH), z));
+      .push(bitOr(shl(bitAnd(xr, ARM64_UW[#reg2bitMask]), ARM64_UW[#regLoSh]), z));
   }.b;
   c_gpr = loop i {
     initial .b = c_fp;
     while i < gpr_steps;
     k = gpr_steps - 1 - i;
     xr = k * 2;
-    z = bitAnd(out_z + k * 2 + 2, ARM64_UW_OFF6_MASK);
-    opc = if xr + 1 < saved_gpr_cnt then ARM64_UW_SAVE_REGP else ARM64_UW_SAVE_REG;
+    z = bitAnd(out_z + k * 2 + 2, ARM64_UW[#off6Mask]);
+    opc = if xr + 1 < saved_gpr_cnt then ARM64_UW[#saveRegp] else ARM64_UW[#saveReg];
     b' = b
-      .push(bitOr(opc, bitAnd(shr(xr, 2), ARM64_UW_REG_2BIT_MASK)))
-      .push(bitOr(shl(bitAnd(xr, ARM64_UW_REG_2BIT_MASK), ARM64_UW_REG_LO_SH), z));
+      .push(bitOr(opc, bitAnd(shr(xr, 2), ARM64_UW[#reg2bitMask])))
+      .push(bitOr(shl(bitAnd(xr, ARM64_UW[#reg2bitMask]), ARM64_UW[#regLoSh]), z));
   }.b;
-  c_setfp = if out_z == 0 { c_gpr.push(ARM64_UW_SET_FP) } else {
-    c_gpr.push(ARM64_UW_ADD_FP).push(bitAnd(out_z, BYTE_MASK))
+  c_setfp = if out_z == 0 { c_gpr.push(ARM64_UW[#setFp]) } else {
+    c_gpr.push(ARM64_UW[#addFp]).push(bitAnd(out_z, CODEC[#byteMask]))
   };
-  c_alloc = if has_chkstk || out_z > 0 || frame_bytes > ARM64_STP_MAX_OFF {
+  c_alloc = if has_chkstk || out_z > 0 || frame_bytes > A64_ARCH[#stpMaxOff] {
     push_arm64_alloc_unwind(
-      c_setfp.push(bitOr(ARM64_UW_SAVE_FPLR, bitAnd(out_z, ARM64_UW_OFF6_MASK))),
+      c_setfp.push(bitOr(ARM64_UW[#saveFplr], bitAnd(out_z, ARM64_UW[#off6Mask]))),
       frame_bytes,
     )
-  } else if frame_bytes >= STACK_ALIGN_BYTES {
-    c_setfp.push(bitOr(ARM64_UW_SAVE_FPLR_X, bitAnd(frame_bytes div WORD_BYTES - 1, ARM64_UW_OFF6_MASK)))
+  } else if frame_bytes >= ABI_GEOM[#stackAlignBytes] {
+    c_setfp.push(
+      bitOr(ARM64_UW[#saveFplrX], bitAnd(frame_bytes div ABI_GEOM[#wordBytes] - 1, ARM64_UW[#off6Mask])),
+    )
   } else { c_setfp };
-  c_alloc.push(ARM64_UW_END)
+  c_alloc.push(ARM64_UW[#end])
 }
 
 /// Emits raw Windows ARM64 SEH `(is_packed, prolog_bytes, unwind_code_count, pdata, xdata)`.
@@ -189,30 +127,33 @@ build_win_arm64_seh_raw(
   saved_fp_cnt: int,
   has_chkstk: bool,
 ) -> (bool, int, int, [int], [int]) {
-  words = code_bytes div ARM64_INSN_BYTES;
-  f_units = frame_bytes div STACK_ALIGN_BYTES;
+  words = code_bytes div A64_ARCH[#insnBytes];
+  f_units = frame_bytes div ABI_GEOM[#stackAlignBytes];
   sz_ok = code_bytes >= 0
     && frame_bytes >= 0
-    && words <= ARM64_PDATA_MAX_WORDS
-    && f_units <= ARM64_PDATA_MAX_FRAME_UNITS
-    && frame_bytes <= ARM64_STP_MAX_OFF;
+    && words <= ARM64_SEH[#pdataMaxWords]
+    && f_units <= ARM64_SEH[#pdataMaxFrameUnits]
+    && frame_bytes <= A64_ARCH[#stpMaxOff];
   reg_ok = saved_gpr_cnt >= 0
-    && saved_gpr_cnt <= ARM64_PDATA_MAX_GPRS
+    && saved_gpr_cnt <= ARM64_SEH[#pdataMaxGprs]
     && saved_fp_cnt >= 0
     && saved_fp_cnt != 1
-    && saved_fp_cnt <= ARM64_PDATA_MAX_FPS;
+    && saved_fp_cnt <= ARM64_SEH[#pdataMaxFps];
   can_pack = !has_chkstk && out_base == 0 && sz_ok && reg_ok;
   if can_pack {
     reg_f = if saved_fp_cnt == 0 then 0 else saved_fp_cnt - 1;
     packed = bitOr(
       1,
       bitOr(
-        shl(words, ARM64_PDATA_SH_WORDS),
+        shl(words, ARM64_SEH[#pdataShWords]),
         bitOr(
-          shl(reg_f, ARM64_PDATA_SH_REGF),
+          shl(reg_f, ARM64_SEH[#pdataShRegf]),
           bitOr(
-            shl(saved_gpr_cnt, ARM64_PDATA_SH_REGI),
-            bitOr(shl(ARM64_PDATA_CR_CHAINED, ARM64_PDATA_SH_CR), shl(f_units, ARM64_PDATA_SH_FRAME)),
+            shl(saved_gpr_cnt, ARM64_SEH[#pdataShRegi]),
+            bitOr(
+              shl(ARM64_SEH[#pdataCrChained], ARM64_SEH[#pdataShCr]),
+              shl(f_units, ARM64_SEH[#pdataShFrame]),
+            ),
           ),
         ),
       ),
@@ -221,23 +162,23 @@ build_win_arm64_seh_raw(
     (true, 2 + (saved_gpr_cnt + 1) div 2 + (saved_fp_cnt + 1) div 2, 1, pdata, [])
   } else {
     c3 = build_arm64_xdata_codes(frame_bytes, out_base, saved_gpr_cnt, saved_fp_cnt, has_chkstk);
-    pad_len = (c3.len + ARM64_INSN_BYTES - 1) div ARM64_INSN_BYTES * ARM64_INSN_BYTES;
+    pad_len = (c3.len + A64_ARCH[#insnBytes] - 1) div A64_ARCH[#insnBytes] * A64_ARCH[#insnBytes];
     padded = loop {
       initial .b = c3;
       while b.len < pad_len;
-      b' = b.push(ARM64_UW_NOP);
+      b' = b.push(ARM64_UW[#nop]);
     }.b;
-    code_words = pad_len div ARM64_INSN_BYTES;
+    code_words = pad_len div A64_ARCH[#insnBytes];
     hdr_word = bitOr(
-      bitAnd(words, ARM64_XDATA_WORDS_MASK),
-      bitOr(shl(1, ARM64_XDATA_SH_E), shl(code_words, ARM64_XDATA_SH_CW)),
+      bitAnd(words, ARM64_SEH[#xdataWordsMask]),
+      bitOr(shl(1, ARM64_SEH[#xdataShE]), shl(code_words, ARM64_SEH[#xdataShCw])),
     );
     xdata = loop i {
       initial .b = push_u32_le([], hdr_word);
       while i < padded.len;
-      b' = b.push(gi(padded, i, ARM64_UW_NOP));
+      b' = b.push(gi(padded, i, ARM64_UW[#nop]));
     }.b;
-    pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, ARM64_XDATA_RVA_MASK));
+    pdata = push_u32_le(push_u32_le([], begin_rva), bitAnd(xdata_rva, ARM64_SEH[#xdataRvaMask]));
     (false, c3.len, c3.len, pdata, xdata)
   }
 }

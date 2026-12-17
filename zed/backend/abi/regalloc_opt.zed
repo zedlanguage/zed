@@ -7,7 +7,7 @@
 //! - `O((N + C) log C)` call-boundary live-range splitting when callee-saved registers saturate;
 //! - Bidirectional SSA move/phi-backedge coalescing and independent `O(N)` result verification.
 
-import consts.{NO_REG, RA_MAX_PHYS_REGS, RA_SLOT_MULT, RA_VID_MULT, STACK_ALIGN_MASK, WORD_ALIGN_MASK};
+import consts.{ABI_GEOM, NO_REG, RA_PACK};
 
 import reg_model.{
   ArchRegModel,
@@ -252,7 +252,7 @@ local step_opt_vreg(cfg: OptCfg, st: BankState, vid: int) -> BankState {
   if slot < 0 { record_unassigned(st, vid, cur_c, hd1, hl1, av1, ae1, ac1) } else {
     phys = gi(cfg.pool, slot, NO_REG);
     old_v = gi(av1, slot, NO_REG);
-    (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * RA_VID_MULT + vid) * RA_SLOT_MULT + slot);
+    (hd2, hl2) = iheap_push(hd1, hl1, (e_pos * RA_PACK[#vidMult] + vid) * RA_PACK[#slotMult] + slot);
     t2 = if arch_is_destructive_op(cfg.model, opc) && s0_live == 1 && phys != s0_r then 1 else 0;
     fx = (if req >= 0 && phys == req then 1 else 0)
       + (if !cfg.scan_vec
@@ -422,18 +422,18 @@ verify_ra_opt_result(model: ArchRegModel, policy: RaSpillPolicy, opt: RaOptResul
   loop idx {
     initial seen = fill_i(n, 0);
     initial prev_key = NO_REG;
-    initial g_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
-    initial v_end = fill_i(RA_MAX_PHYS_REGS, NO_REG);
+    initial g_end = fill_i(RA_PACK[#maxPhysRegs], NO_REG);
+    initial v_end = fill_i(RA_PACK[#maxPhysRegs], NO_REG);
     initial .ok = res.vreg_phys.len == n
       && res.vreg_spill.len == n
       && res.sorted_order.len == n
       && opt.remat_vregs.len == n
       && res.spill_layout.shadow_space_bytes == model.abi.shadow_space_bytes
-      && bitAnd(res.spill_layout.frame_bytes, STACK_ALIGN_MASK) == 0;
+      && bitAnd(res.spill_layout.frame_bytes, ABI_GEOM[#stackAlignMask]) == 0;
     while idx < n && ok;
     vid = gi(res.sorted_order, idx, NO_REG);
     s_pos = gi(prog.start_pos, vid, 0);
-    key = s_pos * RA_VID_MULT + vid;
+    key = s_pos * RA_PACK[#vidMult] + vid;
     if vid < 0 || vid >= n || gi(seen, vid, 1) != 0 || key <= prev_key {
       ok' = false;
     } else {
@@ -463,7 +463,7 @@ verify_ra_opt_result(model: ArchRegModel, policy: RaSpillPolicy, opt: RaOptResul
         };
       } else if sl < 0
         || off < model.abi.shadow_space_bytes
-        || bitAnd(off, if is_v then STACK_ALIGN_MASK else WORD_ALIGN_MASK) != 0 {
+        || bitAnd(off, if is_v then ABI_GEOM[#stackAlignMask] else ABI_GEOM[#wordAlignMask]) != 0 {
         ok' = false;
       };
     };

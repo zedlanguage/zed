@@ -5,7 +5,7 @@
 //! Pure module (`PortCaps = []`). Every heap swap binds child/parent scalars before calling `si` on the
 //! uniquely owned heap buffer (`RC=1`), guaranteeing zero copy-on-write cloning during sift-up/sift-down.
 
-import consts.{NO_REG, RA_CLOBBER_SCAN_LIMIT, STACK_ALIGN_BYTES, VEC_SPILL_BYTES, WORD_BYTES};
+import consts.{ABI_GEOM, NO_REG, RA_PACK};
 
 import reg_model.{ArchRegModel};
 
@@ -142,7 +142,7 @@ range_clobber_mask(pos_arr: [int], mask_arr: [int], start_p: int, end_p: int) ->
     loop idx {
       initial .acc = 0;
       initial cur = lo;
-      while cur < pos_arr.len && gi(pos_arr, cur, end_p + 1) <= end_p && idx < RA_CLOBBER_SCAN_LIMIT;
+      while cur < pos_arr.len && gi(pos_arr, cur, end_p + 1) <= end_p && idx < RA_PACK[#clobberScanLimit];
       acc' = bitOr(acc, gi(mask_arr, cur, 0));
       cur' = cur + 1;
     }.acc
@@ -178,8 +178,8 @@ compute_spill_layout(
   out_arg_bytes: int,
 ) -> SpillLayout {
   shadow = model.abi.shadow_space_bytes;
-  out_area = align_up(if out_arg_bytes > shadow then out_arg_bytes else shadow, STACK_ALIGN_BYTES);
-  vec_base = align_up(out_area, STACK_ALIGN_BYTES);
+  out_area = align_up(if out_arg_bytes > shadow then out_arg_bytes else shadow, ABI_GEOM[#stackAlignBytes]);
+  vec_base = align_up(out_area, ABI_GEOM[#stackAlignBytes]);
   gpr_base = vec_base + vec_spill_count * model.vec_spill_bytes;
   total = align_up(gpr_base + gpr_spill_count * model.gpr_spill_bytes, model.abi.stack_align_bytes);
   SpillLayout(
@@ -195,8 +195,8 @@ compute_spill_layout(
 
 /// Computes exact `[sp + off]` byte offset for spill slot [slot] (`is_vec` selects `16 B` vs `8 B` stride).
 spill_slot_offset(layout: SpillLayout, slot: int, is_vec: bool) -> int = if is_vec {
-  layout.vec_spill_base + slot * VEC_SPILL_BYTES
-} else { layout.gpr_spill_base + slot * WORD_BYTES };
+  layout.vec_spill_base + slot * ABI_GEOM[#vecSpillBytes]
+} else { layout.gpr_spill_base + slot * ABI_GEOM[#wordBytes] };
 
 // --- 3. Cycle-Safe `O(k log k)` Parallel-Copy (`par_copy`) Lowering ---
 

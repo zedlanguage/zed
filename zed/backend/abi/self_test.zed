@@ -7,45 +7,9 @@
 
 import call_frame.{synthesize_call_frame};
 
-import consts.{
-  A64_FP,
-  A64_V8,
-  A64_V9,
-  A64_V10,
-  A64_V11,
-  A64_X18,
-  A64_X19,
-  A64_X20,
-  A64_X21,
-  A64_X22,
-  ARM64_CHKSTK_BYTES,
-  NO_REG,
-  STACK_ALIGN_BYTES,
-  WIN64_SHADOW_BYTES,
-  WIN_ARM64_CHKSTK_UNIT,
-  WIN_PAGE_BYTES,
-  X64_IDIV_CLOBBER_MASK,
-  X64_R11,
-  X64_R12,
-  X64_RBP,
-  X64_RBX,
-  X64_RDI,
-  X64_RSI,
-  X64_RSP,
-  X64_XMM6,
-  X64_XMM7,
-  X64_XMM8,
-  X64_XMM15,
-};
+import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, NO_REG, X64_ARCH, X64_GPR, X64_XMM};
 
-import reg_model.{
-  OP_CLASS_ALU,
-  OP_CLASS_CALL,
-  OP_CLASS_IDIV,
-  OP_CLASS_SHIFT_VAR,
-  OP_CLASS_VEC_ALU,
-  arch_reg_model_from_abi,
-};
+import reg_model.{OP_CLASS, arch_reg_model_from_abi};
 
 import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
 
@@ -53,53 +17,39 @@ import regalloc_heap.{lower_par_copy, verify_par_copy_semantics};
 
 import sched.{schedule_block};
 
-import sched_model.{
-  SOP_ALU,
-  SOP_BRANCH,
-  SOP_CMP_TEST,
-  SOP_CRYPTO_BARRIER,
-  SOP_FP_FMA,
-  SOP_LOAD,
-  SOP_MUL,
-  SOP_SPECTRE_GUARD,
-  SOP_STORE,
-  SchedBlock,
-  arch_sched_model_from_reg,
-  verify_schedule,
-};
+import sched_model.{SOP, SchedBlock, arch_sched_model_from_reg, verify_schedule};
 
-import spec.{
-  TARGET_AARCH64_LINUX,
-  TARGET_AARCH64_MACOS,
-  TARGET_AARCH64_WINDOWS,
-  TARGET_WASM32_WASI,
-  TARGET_X86_64_LINUX,
-  TARGET_X86_64_WINDOWS,
-  abi_spec_for_profile,
-  abi_spec_for_target,
-};
+import spec.{TARGET_ID, abi_spec_for_profile, abi_spec_for_target};
 
 import util.{gi, si};
 
 import self_test_profiles.{verify_arm64_and_wasm_profiles, verify_x64_abi_profiles};
 
-local PASS_SCORE = 100;
+local TEST_EXPECT = {
+  #passScore -> 100,
+  #leafRedZoneBytes -> 64,
+  #x64PdataBytes -> 12,
+  #arm64PdataBytes -> 8,
+  #parCopyCycleBreaks -> 2,
+};
 
 /// Verifies all 6 normative ABI profiles and 7 release target invariants (`100` on full pass).
 verify_all_6_abi_profiles() -> int {
   bad_neg = match abi_spec_for_target(99) { #invalidTarget -> true, _ -> false }
     && match abi_spec_for_profile(NO_REG) { #invalidAbi -> true, _ -> false };
-  if verify_x64_abi_profiles() && verify_arm64_and_wasm_profiles() && bad_neg then PASS_SCORE else -1
+  if verify_x64_abi_profiles()
+    && verify_arm64_and_wasm_profiles()
+    && bad_neg then TEST_EXPECT[#passScore] else -1
 }
 
 local verify_x64_call_frames() -> bool {
-  ok_sysv = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  ok_sysv = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
     #invalidTarget -> false,
     s -> {
       f_leaf = synthesize_call_frame(s, [], [], 64, 0, true, false);
       f_cs = synthesize_call_frame(s, [], [], 64, 0, true, true);
       f_leaf.roundtrip_ok
-        && f_leaf.red_zone_used == 64
+        && f_leaf.red_zone_used == TEST_EXPECT[#leafRedZoneBytes]
         && f_leaf.frame_bytes == 0
         && f_cs.roundtrip_ok
         && f_cs.red_zone_used == 0
@@ -107,31 +57,31 @@ local verify_x64_call_frames() -> bool {
         && f_cs.cfi.enabled
     },
   };
-  ok_win64 = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+  ok_win64 = match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
     #invalidTarget -> false,
     s -> {
       f_sm = synthesize_call_frame(
         s,
-        [X64_RBX, X64_RSI, X64_RDI],
-        [X64_XMM6, X64_XMM7],
+        [X64_GPR[#rbx], X64_GPR[#rsi], X64_GPR[#rdi]],
+        [X64_XMM[#xmm6], X64_XMM[#xmm7]],
         64,
-        WIN64_SHADOW_BYTES,
+        ABI_GEOM[#win64ShadowBytes],
         false,
         false,
       );
       f_lg = synthesize_call_frame(
         s,
-        [X64_RBX, X64_RSI, X64_RDI, X64_R12],
-        [X64_XMM6, X64_XMM7, X64_XMM8],
-        WIN_PAGE_BYTES,
-        WIN64_SHADOW_BYTES,
+        [X64_GPR[#rbx], X64_GPR[#rsi], X64_GPR[#rdi], X64_GPR[#r12]],
+        [X64_XMM[#xmm6], X64_XMM[#xmm7], X64_XMM[#xmm8]],
+        ABI_GEOM[#winPageBytes],
+        ABI_GEOM[#win64ShadowBytes],
         false,
         false,
       );
       f_sm.roundtrip_ok
         && !f_sm.uses_chkstk
         && f_sm.seh.enabled
-        && f_sm.seh.pdata.len == 12
+        && f_sm.seh.pdata.len == TEST_EXPECT[#x64PdataBytes]
         && f_lg.roundtrip_ok
         && f_lg.uses_chkstk
         && f_lg.chkstk_bytes.len > 20
@@ -144,29 +94,53 @@ local verify_x64_call_frames() -> bool {
 }
 
 local verify_arm64_wasm_call_frames() -> bool {
-  ok_aapcs = match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+  ok_aapcs = match abi_spec_for_target(TARGET_ID[#aarch64Linux]) {
     #invalidTarget -> false,
     s -> {
-      f = synthesize_call_frame(s, [A64_X19, A64_X20, A64_X21], [A64_V8, A64_V9], 48, 0, false, true);
+      f = synthesize_call_frame(
+        s,
+        [A64_GPR[#x19], A64_GPR[#x20], A64_GPR[#x21]],
+        [A64_VEC[#v8], A64_VEC[#v9]],
+        48,
+        0,
+        false,
+        true,
+      );
       f.roundtrip_ok && f.cfi.enabled && !f.seh.enabled && !f.uses_chkstk
     },
   };
-  ok_apple = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+  ok_apple = match abi_spec_for_target(TARGET_ID[#aarch64Macos]) {
     #invalidTarget -> false,
     s -> {
-      f = synthesize_call_frame(s, [A64_X19, A64_X20], [A64_V8, A64_V9], 80, 0, false, false);
+      f = synthesize_call_frame(
+        s,
+        [A64_GPR[#x19], A64_GPR[#x20]],
+        [A64_VEC[#v8], A64_VEC[#v9]],
+        80,
+        0,
+        false,
+        false,
+      );
       f.roundtrip_ok && f.cfi.enabled && !f.seh.enabled
     },
   };
-  ok_win_arm = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  ok_win_arm = match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> false,
     s -> {
-      f_pack = synthesize_call_frame(s, [A64_X19, A64_X20], [A64_V8, A64_V9], 64, 0, false, false);
+      f_pack = synthesize_call_frame(
+        s,
+        [A64_GPR[#x19], A64_GPR[#x20]],
+        [A64_VEC[#v8], A64_VEC[#v9]],
+        64,
+        0,
+        false,
+        false,
+      );
       f_big = synthesize_call_frame(
         s,
-        [A64_X19, A64_X20, A64_X21, A64_X22],
-        [A64_V8, A64_V9, A64_V10, A64_V11],
-        WIN_PAGE_BYTES,
+        [A64_GPR[#x19], A64_GPR[#x20], A64_GPR[#x21], A64_GPR[#x22]],
+        [A64_VEC[#v8], A64_VEC[#v9], A64_VEC[#v10], A64_VEC[#v11]],
+        ABI_GEOM[#winPageBytes],
         0,
         false,
         false,
@@ -175,21 +149,21 @@ local verify_arm64_wasm_call_frames() -> bool {
         && !f_pack.uses_chkstk
         && f_pack.seh.enabled
         && f_pack.seh.is_packed_arm64
-        && f_pack.seh.pdata.len == 8
+        && f_pack.seh.pdata.len == TEST_EXPECT[#arm64PdataBytes]
         && f_big.roundtrip_ok
         && f_big.uses_chkstk
         && !f_big.seh.is_packed_arm64
-        && f_big.seh.pdata.len == 8
+        && f_big.seh.pdata.len == TEST_EXPECT[#arm64PdataBytes]
         && f_big.seh.xdata.len >= 8
-        && f_big.chkstk_bytes.len == ARM64_CHKSTK_BYTES
-        && f_big.chkstk_arg_val == f_big.frame_bytes div WIN_ARM64_CHKSTK_UNIT
+        && f_big.chkstk_bytes.len == A64_ARCH[#chkstkBytes]
+        && f_big.chkstk_arg_val == f_big.frame_bytes div ABI_GEOM[#winArm64ChkstkUnit]
     },
   };
-  ok_wasm = match abi_spec_for_target(TARGET_WASM32_WASI) {
+  ok_wasm = match abi_spec_for_target(TARGET_ID[#wasm32Wasi]) {
     #invalidTarget -> false,
     s -> {
       f = synthesize_call_frame(s, [], [], 24, 0, false, false);
-      f.roundtrip_ok && f.frame_bytes == WIN64_SHADOW_BYTES && !f.seh.enabled && !f.cfi.enabled
+      f.roundtrip_ok && f.frame_bytes == ABI_GEOM[#win64ShadowBytes] && !f.seh.enabled && !f.cfi.enabled
     },
   };
   ok_aapcs && ok_apple && ok_win_arm && ok_wasm
@@ -198,7 +172,7 @@ local verify_arm64_wasm_call_frames() -> bool {
 /// Verifies prologue/epilogue/`__chkstk`/SEH/CFI synthesis and `decode(encode(inst)) == inst` round-trips
 /// across all 6 ABI profiles plus `@cryptosafe` red-zone disable (`100` on full pass).
 verify_call_frames_and_roundtrips() -> int = if verify_x64_call_frames() && verify_arm64_wasm_call_frames() {
-  PASS_SCORE
+  TEST_EXPECT[#passScore]
 } else { -1 };
 
 local sample_ra_program() -> RaProgram = RaProgram(
@@ -208,28 +182,28 @@ local sample_ra_program() -> RaProgram = RaProgram(
   is_vec: [0, 0, 1, 0, 0, 0, 0, 1],
   fixed_reg: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
   op_class: [
-    OP_CLASS_ALU,
-    OP_CLASS_ALU,
-    OP_CLASS_VEC_ALU,
-    OP_CLASS_SHIFT_VAR,
-    OP_CLASS_IDIV,
-    OP_CLASS_CALL,
-    OP_CLASS_ALU,
-    OP_CLASS_VEC_ALU,
+    OP_CLASS[#alu],
+    OP_CLASS[#alu],
+    OP_CLASS[#vecAlu],
+    OP_CLASS[#shiftVar],
+    OP_CLASS[#idiv],
+    OP_CLASS[#call],
+    OP_CLASS[#alu],
+    OP_CLASS[#vecAlu],
   ],
   src0_vreg: [1, NO_REG, NO_REG, 1, 1, NO_REG, 3, 2],
   src1_vreg: [NO_REG, NO_REG, NO_REG, 6, NO_REG, NO_REG, NO_REG, NO_REG],
   call_positions: [3],
   clobber_pos: [4],
-  clobber_mask: [X64_IDIV_CLOBBER_MASK],
-  out_arg_bytes: STACK_ALIGN_BYTES,
+  clobber_mask: [X64_ARCH[#idivClobberMask]],
+  out_arg_bytes: ABI_GEOM[#stackAlignBytes],
 );
 
 /// Verifies `ArchRegModel` Wimmer–Franz regalloc, reserved-reg negative controls (`x18`, `rsp`/`rbp`), Win64
 /// `xmm6..xmm15` preservation, 2-addr vs 3-addr copy count, and cyclic `par_copy` (`100` on pass).
 verify_regalloc_and_par_copy() -> int {
   prog = sample_ra_program();
-  ok_win64 = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+  ok_win64 = match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
     #invalidTarget -> false,
     s -> {
       m = arch_reg_model_from_abi(s);
@@ -239,15 +213,15 @@ verify_regalloc_and_par_copy() -> int {
           v2_r = gi(res.vreg_phys, 2, NO_REG);
           verify_ra_result(m, prog, res)
             && res.two_addr_copies > 0
-            && v2_r >= X64_XMM6
-            && v2_r <= X64_XMM15
+            && v2_r >= X64_XMM[#xmm6]
+            && v2_r <= X64_XMM[#xmm15]
             && res.used_callee_vecs.len >= 1
-            && res.spill_layout.shadow_space_bytes == WIN64_SHADOW_BYTES
+            && res.spill_layout.shadow_space_bytes == ABI_GEOM[#win64ShadowBytes]
         },
       }
     },
   };
-  ok_apple = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+  ok_apple = match abi_spec_for_target(TARGET_ID[#aarch64Macos]) {
     #invalidTarget -> false,
     s -> {
       m = arch_reg_model_from_abi(s);
@@ -255,32 +229,32 @@ verify_regalloc_and_par_copy() -> int {
         #reservedRegViolation -> false,
         res -> verify_ra_result(m, prog, res) && res.two_addr_copies == 0,
       };
-      ok_neg = match wimmer_franz_alloc(m, prog with { fixed_reg = si(prog.fixed_reg, 1, A64_X18) }) {
+      ok_neg = match wimmer_franz_alloc(m, prog with { fixed_reg = si(prog.fixed_reg, 1, A64_GPR[#x18]) }) {
         #reservedRegViolation -> true,
         _ -> false,
       };
       ok_norm && ok_neg
     },
   };
-  ok_win_arm_neg = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  ok_win_arm_neg = match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> false,
     s -> match wimmer_franz_alloc(
       arch_reg_model_from_abi(s),
-      prog with { fixed_reg = si(prog.fixed_reg, 0, A64_X18) },
+      prog with { fixed_reg = si(prog.fixed_reg, 0, A64_GPR[#x18]) },
     ) {
       #reservedRegViolation -> true,
       _ -> false,
     },
   };
-  ok_x64_neg = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  ok_x64_neg = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
     #invalidTarget -> false,
     s -> {
       m = arch_reg_model_from_abi(s);
-      b_rsp = match wimmer_franz_alloc(m, prog with { fixed_reg = si(prog.fixed_reg, 0, X64_RSP) }) {
+      b_rsp = match wimmer_franz_alloc(m, prog with { fixed_reg = si(prog.fixed_reg, 0, X64_GPR[#rsp]) }) {
         #reservedRegViolation -> true,
         _ -> false,
       };
-      b_rbp = match wimmer_franz_alloc(m, prog with { fixed_reg = si(prog.fixed_reg, 0, X64_RBP) }) {
+      b_rbp = match wimmer_franz_alloc(m, prog with { fixed_reg = si(prog.fixed_reg, 0, X64_GPR[#rbp]) }) {
         #reservedRegViolation -> true,
         _ -> false,
       };
@@ -290,12 +264,12 @@ verify_regalloc_and_par_copy() -> int {
       plan = lower_par_copy(m, pc_d, pc_s, false);
       b_rsp
         && b_rbp
-        && plan.cycle_breaks == 2
-        && plan.scratch_reg == X64_R11
+        && plan.cycle_breaks == TEST_EXPECT[#parCopyCycleBreaks]
+        && plan.scratch_reg == X64_GPR[#r11]
         && verify_par_copy_semantics(pc_d, pc_s, plan, init_v)
     },
   };
-  if ok_win64 && ok_apple && ok_win_arm_neg && ok_x64_neg then PASS_SCORE else -3
+  if ok_win64 && ok_apple && ok_win_arm_neg && ok_x64_neg then TEST_EXPECT[#passScore] else -3
 }
 
 /// Verifies `ArchSchedModel` list scheduler critical-path latency ranking, live pressure throttling, x86-64
@@ -304,16 +278,26 @@ verify_sched_and_cryptosafe() -> int {
   b1 = SchedBlock(
     num_nodes: 9,
     cryptosafe: false,
-    ops: [SOP_ALU, SOP_LOAD, SOP_LOAD, SOP_MUL, SOP_FP_FMA, SOP_ALU, SOP_CMP_TEST, SOP_BRANCH, SOP_STORE],
+    ops: [
+      SOP[#alu],
+      SOP[#load],
+      SOP[#load],
+      SOP[#mul],
+      SOP[#fpFma],
+      SOP[#alu],
+      SOP[#cmpTest],
+      SOP[#branch],
+      SOP[#store],
+    ],
     is_vec: [0, 0, 0, 0, 1, 0, NO_REG, NO_REG, NO_REG],
     is_secret: [0, 0, 0, 0, 0, 0, 0, 0, 0],
     dep0: [NO_REG, NO_REG, NO_REG, 1, 3, 0, 3, 6, 2],
     dep1: [NO_REG, NO_REG, NO_REG, 2, NO_REG, NO_REG, 5, NO_REG, NO_REG],
     ord_dep: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
-    base_reg: [NO_REG, A64_FP, A64_FP, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, A64_FP],
+    base_reg: [NO_REG, A64_GPR[#fp], A64_GPR[#fp], NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, A64_GPR[#fp]],
     mem_off: [0, 16, 24, 0, 0, 0, 0, 0, 32],
   );
-  ok_x64 = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  ok_x64 = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
     #invalidTarget -> false,
     s -> {
       sm = arch_sched_model_from_reg(arch_reg_model_from_abi(s));
@@ -324,7 +308,7 @@ verify_sched_and_cryptosafe() -> int {
         && r.paired_ldp_stp == 0
     },
   };
-  ok_arm = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+  ok_arm = match abi_spec_for_target(TARGET_ID[#aarch64Macos]) {
     #invalidTarget -> false,
     s -> {
       sm = arch_sched_model_from_reg(arch_reg_model_from_abi(s));
@@ -335,16 +319,24 @@ verify_sched_and_cryptosafe() -> int {
   b_cs = SchedBlock(
     num_nodes: 7,
     cryptosafe: true,
-    ops: [SOP_ALU, SOP_CMP_TEST, SOP_SPECTRE_GUARD, SOP_CRYPTO_BARRIER, SOP_LOAD, SOP_MUL, SOP_ALU],
+    ops: [
+      SOP[#alu],
+      SOP[#cmpTest],
+      SOP[#spectreGuard],
+      SOP[#cryptoBarrier],
+      SOP[#load],
+      SOP[#mul],
+      SOP[#alu],
+    ],
     is_vec: [0, NO_REG, 0, NO_REG, 0, 0, 0],
     is_secret: [1, 1, 1, 0, 1, 1, 1],
     dep0: [NO_REG, 0, 1, NO_REG, NO_REG, 4, 2],
     dep1: [NO_REG, NO_REG, 0, NO_REG, NO_REG, NO_REG, 5],
     ord_dep: [NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG],
-    base_reg: [NO_REG, NO_REG, NO_REG, NO_REG, A64_FP, NO_REG, NO_REG],
-    mem_off: [0, 0, 0, 0, STACK_ALIGN_BYTES, 0, 0],
+    base_reg: [NO_REG, NO_REG, NO_REG, NO_REG, A64_GPR[#fp], NO_REG, NO_REG],
+    mem_off: [0, 0, 0, 0, ABI_GEOM[#stackAlignBytes], 0, 0],
   );
-  ok_cs = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+  ok_cs = match abi_spec_for_target(TARGET_ID[#aarch64Macos]) {
     #invalidTarget -> false,
     s -> {
       sm = arch_sched_model_from_reg(arch_reg_model_from_abi(s));
@@ -357,7 +349,7 @@ verify_sched_and_cryptosafe() -> int {
         && !verify_schedule(b_cs, bad_split)
     },
   };
-  if ok_x64 && ok_arm && ok_cs then PASS_SCORE else -4
+  if ok_x64 && ok_arm && ok_cs then TEST_EXPECT[#passScore] else -4
 }
 
 /// Top-level 4-way differential parity entrypoint verifying all 4 suites (`400` on full pass).

@@ -2,57 +2,24 @@
 //!
 //! Pure module (`PortCaps = []`). Keeps `call_frame.zed` cleanly under the 500-LOC hygiene budget.
 
-import consts.{
-  A64_FP,
-  A64_LR,
-  A64_SP,
-  A64_X15,
-  ARM64_STP_MAX_OFF,
-  LEB_CONT_BIT,
-  LEB_LOW7_MASK,
-  LEB_SHIFT,
-  LEB_SIGN_BIT,
-  STACK_ALIGN_BYTES,
-  U16_MASK,
-};
+import consts.{A64_ARCH, A64_GPR, ABI_GEOM, CODEC};
 
-import inst_arm64.{
-  ARM_ADD_IMM,
-  ARM_BL,
-  ARM_MOVK,
-  ARM_MOVZ,
-  ARM_STP_OFF,
-  ARM_STP_PRE,
-  ARM_SUB_EXT_SP,
-  ARM_SUB_IMM,
-  ArmInst,
-};
+import inst_arm64.{ARM_OP, ArmInst};
 
 import util.{align_up};
 
-local A64_IMM12_SHIFT = 12;
+local A64_FRAME_ENC = { #imm12Shift -> 12, #imm12Mask -> 4095, #movkShift16 -> 16, #chkstkUxtxShift -> 4 };
 
-local A64_IMM12_MASK = 4095;
-
-local A64_MOVK_SHIFT_16 = 16;
-
-local A64_CHKSTK_UXTX_SHIFT = 4;
-
-local WASM_OP_RETURN = 0x0F;
-
-local WASM_OP_GLOBAL_GET = 0x23;
-
-local WASM_OP_GLOBAL_SET = 0x24;
-
-local WASM_OP_I32_CONST = 0x41;
-
-local WASM_OP_I32_ADD = 0x6A;
-
-local WASM_OP_I32_SUB = 0x6B;
-
-local WASM_SLEB_MAX_BYTES = 6;
-
-local WASM_FRAME_INST_COUNT = 9;
+local WASM_OP = {
+  #ret -> 0x0F,
+  #globalGet -> 0x23,
+  #globalSet -> 0x24,
+  #i32Const -> 0x41,
+  #i32Add -> 0x6A,
+  #i32Sub -> 0x6B,
+  #slebMaxBytes -> 6,
+  #frameInstCount -> 9,
+};
 
 local ai(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, shift: int) -> ArmInst = ArmInst(
   op:,
@@ -72,38 +39,56 @@ push_arm_if(ins: [ArmInst], cond: bool, extra: ArmInst) -> [ArmInst] = if cond {
 
 /// Emits 1–2 `ADD`/`SUB SP, SP, #imm` instructions covering an arbitrary 16-byte-aligned [bytes] delta.
 push_arm_sp_adj(ins: [ArmInst], is_sub: bool, bytes: int) -> [ArmInst] {
-  op = if is_sub then ARM_SUB_IMM else ARM_ADD_IMM;
-  hi = shr(bytes, A64_IMM12_SHIFT);
-  lo = bitAnd(bytes, A64_IMM12_MASK);
-  s1 = push_arm_if(ins, hi > 0, ai(op, A64_SP, A64_SP, 0, 0, hi, A64_IMM12_SHIFT));
-  push_arm_if(s1, lo > 0, ai(op, A64_SP, A64_SP, 0, 0, lo, 0))
+  op = if is_sub then ARM_OP[#subImm] else ARM_OP[#addImm];
+  hi = shr(bytes, A64_FRAME_ENC[#imm12Shift]);
+  lo = bitAnd(bytes, A64_FRAME_ENC[#imm12Mask]);
+  s1 = push_arm_if(ins, hi > 0, ai(op, A64_GPR[#sp], A64_GPR[#sp], 0, 0, hi, A64_FRAME_ENC[#imm12Shift]));
+  push_arm_if(s1, lo > 0, ai(op, A64_GPR[#sp], A64_GPR[#sp], 0, 0, lo, 0))
 }
 
 /// Builds the AArch64 prologue stack allocation + `(x29, x30)` save sequence (including optional `__chkstk`).
 build_arm64_alloc(frame_bytes: int, ob: int, needs_chk: bool, chk_arg: int) -> [ArmInst] {
   if needs_chk {
-    lo16 = bitAnd(chk_arg, U16_MASK);
-    hi16 = bitAnd(shr(chk_arg, A64_MOVK_SHIFT_16), U16_MASK);
-    m0 = [ai(ARM_MOVZ, A64_X15, 0, 0, 0, lo16, 0)];
-    m1 = push_arm_if(m0, hi16 > 0, ai(ARM_MOVK, A64_X15, 0, 0, 0, hi16, A64_MOVK_SHIFT_16));
+    lo16 = bitAnd(chk_arg, CODEC[#u16Mask]);
+    hi16 = bitAnd(shr(chk_arg, A64_FRAME_ENC[#movkShift16]), CODEC[#u16Mask]);
+    m0 = [ai(ARM_OP[#movz], A64_GPR[#x15], 0, 0, 0, lo16, 0)];
+    m1 = push_arm_if(
+      m0,
+      hi16 > 0,
+      ai(ARM_OP[#movk], A64_GPR[#x15], 0, 0, 0, hi16, A64_FRAME_ENC[#movkShift16]),
+    );
     m1
-      .push(ai(ARM_BL, 0, 0, 0, 0, 0, 0))
-      .push(ai(ARM_SUB_EXT_SP, A64_SP, A64_SP, A64_X15, 0, 0, A64_CHKSTK_UXTX_SHIFT))
-      .push(ai(ARM_STP_OFF, A64_FP, A64_SP, 0, A64_LR, ob, 0))
-  } else if ob == 0 && frame_bytes <= ARM64_STP_MAX_OFF {
-    [ai(ARM_STP_PRE, A64_FP, A64_SP, 0, A64_LR, -frame_bytes, 0)]
-  } else { push_arm_sp_adj([], true, frame_bytes).push(ai(ARM_STP_OFF, A64_FP, A64_SP, 0, A64_LR, ob, 0)) }
+      .push(ai(ARM_OP[#bl], 0, 0, 0, 0, 0, 0))
+      .push(
+        ai(
+          ARM_OP[#subExtSp],
+          A64_GPR[#sp],
+          A64_GPR[#sp],
+          A64_GPR[#x15],
+          0,
+          0,
+          A64_FRAME_ENC[#chkstkUxtxShift],
+        ),
+      )
+      .push(ai(ARM_OP[#stpOff], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], ob, 0))
+  } else if ob == 0 && frame_bytes <= A64_ARCH[#stpMaxOff] {
+    [ai(ARM_OP[#stpPre], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], -frame_bytes, 0)]
+  } else {
+    push_arm_sp_adj([], true, frame_bytes).push(
+      ai(ARM_OP[#stpOff], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], ob, 0),
+    )
+  }
 }
 
 local push_sleb_pos(buf: [int], val: int) -> [int] = loop t {
   initial rem = val;
   initial .out = buf;
   initial done = false;
-  while !done && t < WASM_SLEB_MAX_BYTES;
-  b7 = bitAnd(rem, LEB_LOW7_MASK);
-  nxt = shr(rem, LEB_SHIFT);
-  fin = nxt == 0 && b7 < LEB_SIGN_BIT;
-  out' = out.push(if fin then b7 else b7 + LEB_CONT_BIT);
+  while !done && t < WASM_OP[#slebMaxBytes];
+  b7 = bitAnd(rem, CODEC[#lebLow7Mask]);
+  nxt = shr(rem, CODEC[#lebShift]);
+  fin = nxt == 0 && b7 < CODEC[#lebSignBit];
+  out' = out.push(if fin then b7 else b7 + CODEC[#lebContBit]);
   rem' = nxt;
   done' = fin;
 }.out;
@@ -111,11 +96,11 @@ local push_sleb_pos(buf: [int], val: int) -> [int] = loop t {
 /// Synthesizes Wasm32 `$__stack_pointer` shadow-stack prologue/epilogue bytecode for [local_bytes], returning
 /// `(frame_bytes, prologue_bytes, epilogue_bytes, inst_count)`.
 synth_wasm_frame_raw(local_bytes: int) -> (int, [int], [int], int) {
-  fb = align_up(local_bytes, STACK_ALIGN_BYTES);
-  hdr = [WASM_OP_GLOBAL_GET, 0, WASM_OP_I32_CONST];
-  p = if fb > 0 then push_sleb_pos(hdr, fb).push(WASM_OP_I32_SUB).push(WASM_OP_GLOBAL_SET).push(0) else [];
+  fb = align_up(local_bytes, ABI_GEOM[#stackAlignBytes]);
+  hdr = [WASM_OP[#globalGet], 0, WASM_OP[#i32Const]];
+  p = if fb > 0 then push_sleb_pos(hdr, fb).push(WASM_OP[#i32Sub]).push(WASM_OP[#globalSet]).push(0) else [];
   e = if fb > 0 {
-    push_sleb_pos(hdr, fb).push(WASM_OP_I32_ADD).push(WASM_OP_GLOBAL_SET).push(0).push(WASM_OP_RETURN)
-  } else { [WASM_OP_RETURN] };
-  (fb, p, e, if fb > 0 then WASM_FRAME_INST_COUNT else 1)
+    push_sleb_pos(hdr, fb).push(WASM_OP[#i32Add]).push(WASM_OP[#globalSet]).push(0).push(WASM_OP[#ret])
+  } else { [WASM_OP[#ret]] };
+  (fb, p, e, if fb > 0 then WASM_OP[#frameInstCount] else 1)
 }

@@ -7,152 +7,97 @@
 //! Linux raw `syscall`/`svc #0` register maps, and Wasm32 WASI shadow-stack / import descriptors.
 
 import consts.{
+  A64_ARCH,
   A64_ARG_GPRS,
   A64_ARG_VECS,
-  A64_CALLEE_GPR_MASK,
-  A64_CALLEE_VEC_MASK,
-  A64_GPR_COUNT,
-  A64_GPR_MASK,
-  A64_RESERVED_GPR_MASK,
-  A64_RESERVED_X18_GPR_MASK,
+  A64_GPR,
   A64_RET_VECS,
   A64_SYSCALL_GPRS,
-  A64_VEC_COUNT,
-  A64_VEC_MASK,
-  A64_X0,
-  A64_X1,
-  A64_X15,
-  A64_X8,
-  ARM64_RELOC_BRANCH26,
-  ARM64_RELOC_GOT_LOAD_PAGE21,
-  ARM64_RELOC_GOT_LOAD_PAGEOFF12,
-  ARM64_RELOC_PAGE21,
-  ARM64_RELOC_PAGEOFF12,
-  MAP_JIT_FLAG,
+  ABI_GEOM,
+  ARM64_RELOC,
   NO_REG,
-  STACK_ALIGN_BYTES,
-  SYSV_RED_ZONE_BYTES,
-  VEC_SPILL_BYTES,
-  WIN64_SHADOW_BYTES,
-  WIN_ARM64_CHKSTK_UNIT,
-  WIN_PAGE_BYTES,
-  WORD_BYTES,
-  X64_GPR_COUNT,
-  X64_GPR_MASK,
-  X64_RAX,
-  X64_RCX,
-  X64_RDI,
-  X64_RDX,
-  X64_RESERVED_GPR_MASK,
+  X64_ARCH,
+  X64_GPR,
   X64_SYSCALL_GPRS,
   X64_SYSV_ARG_GPRS,
   X64_SYSV_ARG_VECS,
-  X64_SYSV_CALLEE_GPR_MASK,
-  X64_VEC_COUNT,
-  X64_VEC_MASK,
   X64_WIN64_ARG_GPRS,
-  X64_WIN64_CALLEE_GPR_MASK,
-  X64_WIN64_CALLEE_VEC_MASK,
-  X64_XMM0,
-  X64_XMM1,
-  X64_XMM2,
-  X64_XMM3,
+  X64_XMM,
 };
 
 import util.{mask_popcount};
 
 // --- 1. Target, ABI Profile, ISA, and Relocation Model Constants ---
 
-/// Release target `x86_64-linux` (`SysV AMD64`, ELF64).
-TARGET_X86_64_LINUX = 0;
+/// Release target IDs (`0..=6`).
+TARGET_ID = {
+  #x86_64Linux -> 0,
+  #x86_64Macos -> 1,
+  #x86_64Windows -> 2,
+  #aarch64Linux -> 3,
+  #aarch64Macos -> 4,
+  #aarch64Windows -> 5,
+  #wasm32Wasi -> 6,
+};
 
-/// Release target `x86_64-macos` (`SysV AMD64` with leading `_`, Mach-O 64).
-TARGET_X86_64_MACOS = 1;
+/// ABI profile IDs (`0..=5`).
+ABI_PROFILE = {
+  #sysvAmd64 -> 0,
+  #win64X64 -> 1,
+  #aapcs64Linux -> 2,
+  #appleArm64 -> 3,
+  #windowsArm64 -> 4,
+  #wasm32Wasi -> 5,
+};
 
-/// Release target `x86_64-windows` (`Win64 x64`, PE32+ / COFF + SEH).
-TARGET_X86_64_WINDOWS = 2;
+/// ISA tags (`#x86_64`, `#aarch64`, `#wasm32`).
+ISA_KIND = { #x86_64 -> 0, #aarch64 -> 1, #wasm32 -> 2 };
 
-/// Release target `aarch64-linux` (`AAPCS64 Linux`, ELF64).
-TARGET_AARCH64_LINUX = 3;
+/// Object-file relocation model tags (`0..=6`).
+RELOC_MODEL = {
+  #elfX64 -> 0,
+  #machoX64 -> 1,
+  #coffX64 -> 2,
+  #elfArm64 -> 3,
+  #machoArm64Page21 -> 4,
+  #coffArm64 -> 5,
+  #wasmWasi -> 6,
+};
 
-/// Release target `aarch64-macos` (`Apple ARM64`, Mach-O 64 + `x18` reserved + `MAP_JIT`).
-TARGET_AARCH64_MACOS = 4;
+local PROBE_CFG = {
+  #targetCount -> 7,
+  #calVecWin64 -> 10,
+  #calVecArm64 -> 8,
+  #allocX64 -> 14,
+  #allocAapcs64 -> 27,
+  #allocArm64X18 -> 26,
+  #mulX18 -> 512,
+  #mulSeh -> 1024,
+  #mulPfx -> 2048,
+  #mulCalVec -> 16,
+  #mulAlloc -> 8192,
+};
 
-/// Release target `aarch64-windows` (`Windows ARM64`, PE32+ / COFF + `x18` TEB + SEH).
-TARGET_AARCH64_WINDOWS = 5;
+/// External compatibility aliases for release target and ABI profile IDs.
+TARGET_X86_64_LINUX = TARGET_ID[#x86_64Linux];
 
-/// Release target `wasm32-wasi` (`Wasm32 WASI`, `$__stack_pointer`, `wasi_snapshot_preview1`).
-TARGET_WASM32_WASI = 6;
+TARGET_X86_64_MACOS = TARGET_ID[#x86_64Macos];
 
-/// ABI profile `sysv_amd64` (`x86_64-linux`, `x86_64-macos`).
-ABI_SYSV_AMD64 = 0;
+TARGET_X86_64_WINDOWS = TARGET_ID[#x86_64Windows];
 
-/// ABI profile `win64_x64` (`x86_64-windows`).
-ABI_WIN64_X64 = 1;
+TARGET_AARCH64_LINUX = TARGET_ID[#aarch64Linux];
 
-/// ABI profile `aapcs64_linux` (`aarch64-linux`).
-ABI_AAPCS64_LINUX = 2;
+TARGET_AARCH64_MACOS = TARGET_ID[#aarch64Macos];
 
-/// ABI profile `apple_arm64` (`aarch64-macos`).
-ABI_APPLE_ARM64 = 3;
+TARGET_AARCH64_WINDOWS = TARGET_ID[#aarch64Windows];
 
-/// ABI profile `windows_arm64` (`aarch64-windows`).
-ABI_WINDOWS_ARM64 = 4;
+TARGET_WASM32_WASI = TARGET_ID[#wasm32Wasi];
 
-/// ABI profile `wasm32_wasi` (`wasm32-wasi`).
-ABI_WASM32_WASI = 5;
+ABI_WIN64_X64 = ABI_PROFILE[#win64X64];
 
-/// ISA tag `x86_64` (two-address GPRs `0..=15`, XMM `0..=15`).
-ISA_X86_64 = 0;
+ABI_APPLE_ARM64 = ABI_PROFILE[#appleArm64];
 
-/// ISA tag `aarch64` (three-address GPRs `0..=31`, FP/SIMD `0..=31`).
-ISA_AARCH64 = 1;
-
-/// ISA tag `wasm32` (typed value stack + linear-memory shadow stack).
-ISA_WASM32 = 2;
-
-/// ELF64 x86-64 relocation model (`R_X86_64_*`).
-RELOC_ELF_X64 = 0;
-
-/// Mach-O 64 x86-64 relocation model (`X86_64_RELOC_*`).
-RELOC_MACHO_X64 = 1;
-
-/// COFF/PE32+ x86-64 relocation model (`IMAGE_REL_AMD64_*`).
-RELOC_COFF_X64 = 2;
-
-/// ELF64 AArch64 relocation model (`R_AARCH64_*`).
-RELOC_ELF_ARM64 = 3;
-
-/// Mach-O 64 ARM64 relocation model (`ARM64_RELOC_PAGE21`, `PAGEOFF12`, `GOT_LOAD_PAGE21`).
-RELOC_MACHO_ARM64_PAGE21 = 4;
-
-/// COFF/PE32+ ARM64 relocation model (`IMAGE_REL_ARM64_*`).
-RELOC_COFF_ARM64 = 5;
-
-/// Wasm32 WASI import/index relocation model (no hardware relocations).
-RELOC_WASM_WASI = 6;
-
-local TARGET_COUNT = 7;
-
-local PROBE_CAL_VEC_WIN64 = 10;
-
-local PROBE_CAL_VEC_ARM64 = 8;
-
-local PROBE_ALLOC_X64 = 14;
-
-local PROBE_ALLOC_AAPCS64 = 27;
-
-local PROBE_ALLOC_ARM64_X18 = 26;
-
-local PROBE_MUL_X18 = 512;
-
-local PROBE_MUL_SEH = 1024;
-
-local PROBE_MUL_PFX = 2048;
-
-local PROBE_MUL_CAL_VEC = 16;
-
-local PROBE_MUL_ALLOC = 8192;
+ABI_WINDOWS_ARM64 = ABI_PROFILE[#windowsArm64];
 
 // --- 2. Declarative Descriptor Records ---
 
@@ -215,42 +160,42 @@ struct AbiSpec {
 // --- 3. Canonical 6-Profile Constructors ---
 
 local mk_sysv_amd64(is_macos: bool) -> AbiSpec = AbiSpec(
-  profile_id: ABI_SYSV_AMD64,
-  target_id: if is_macos then TARGET_X86_64_MACOS else TARGET_X86_64_LINUX,
-  isa_id: ISA_X86_64,
+  profile_id: ABI_PROFILE[#sysvAmd64],
+  target_id: if is_macos then TARGET_ID[#x86_64Macos] else TARGET_ID[#x86_64Linux],
+  isa_id: ISA_KIND[#x86_64],
   is_two_address: true,
   symbol_prefix: if is_macos then "_" else "",
-  gpr_count: X64_GPR_COUNT,
-  vec_count: X64_VEC_COUNT,
-  isa_gpr_mask: X64_GPR_MASK,
-  isa_vec_mask: X64_VEC_MASK,
+  gpr_count: X64_ARCH[#gprCount],
+  vec_count: X64_ARCH[#vecCount],
+  isa_gpr_mask: X64_ARCH[#gprMask],
+  isa_vec_mask: X64_ARCH[#vecMask],
   gpr_arg_regs: X64_SYSV_ARG_GPRS,
   vec_arg_regs: X64_SYSV_ARG_VECS,
   shared_arg_slots: false,
   varargs_al_vec_count: true,
   varargs_all_on_stack: false,
   pack_sub8_stack_args: false,
-  gpr_ret_regs: [X64_RAX, X64_RDX],
-  fastcc_word_ret_regs: [X64_RAX, X64_RDX],
-  vec_ret_regs: [X64_XMM0, X64_XMM1],
-  sret_reg: X64_RDI,
+  gpr_ret_regs: [X64_GPR[#rax], X64_GPR[#rdx]],
+  fastcc_word_ret_regs: [X64_GPR[#rax], X64_GPR[#rdx]],
+  vec_ret_regs: [X64_XMM[#xmm0], X64_XMM[#xmm1]],
+  sret_reg: X64_GPR[#rdi],
   c_abi_word_uses_sret: false,
-  callee_saved_gpr_mask: X64_SYSV_CALLEE_GPR_MASK,
+  callee_saved_gpr_mask: X64_ARCH[#sysvCalleeGprMask],
   callee_saved_vec_mask: 0,
-  reserved_gpr_mask: X64_RESERVED_GPR_MASK,
+  reserved_gpr_mask: X64_ARCH[#reservedGprMask],
   reserved_vec_mask: 0,
   shadow_space_bytes: 0,
-  stack_align_bytes: STACK_ALIGN_BYTES,
-  red_zone_bytes: SYSV_RED_ZONE_BYTES,
+  stack_align_bytes: ABI_GEOM[#stackAlignBytes],
+  red_zone_bytes: ABI_GEOM[#sysvRedZoneBytes],
   stack_probe_threshold: 0,
   chkstk_arg_reg: NO_REG,
   chkstk_scale_div: 0,
   emit_seh_unwind: false,
   emit_dwarf_cfi: true,
   has_raw_syscall: !is_macos,
-  syscall_nr_reg: if is_macos then NO_REG else X64_RAX,
+  syscall_nr_reg: if is_macos then NO_REG else X64_GPR[#rax],
   syscall_arg_regs: if is_macos then [] else X64_SYSCALL_GPRS,
-  reloc_model: if is_macos then RELOC_MACHO_X64 else RELOC_ELF_X64,
+  reloc_model: if is_macos then RELOC_MODEL[#machoX64] else RELOC_MODEL[#elfX64],
   uses_apple_jit_hooks: false,
   uses_wasi_preview1: false,
   wasm_stack_global: "",
@@ -259,42 +204,42 @@ local mk_sysv_amd64(is_macos: bool) -> AbiSpec = AbiSpec(
 );
 
 local mk_win64_x64() -> AbiSpec = AbiSpec(
-  profile_id: ABI_WIN64_X64,
-  target_id: TARGET_X86_64_WINDOWS,
-  isa_id: ISA_X86_64,
+  profile_id: ABI_PROFILE[#win64X64],
+  target_id: TARGET_ID[#x86_64Windows],
+  isa_id: ISA_KIND[#x86_64],
   is_two_address: true,
   symbol_prefix: "",
-  gpr_count: X64_GPR_COUNT,
-  vec_count: X64_VEC_COUNT,
-  isa_gpr_mask: X64_GPR_MASK,
-  isa_vec_mask: X64_VEC_MASK,
+  gpr_count: X64_ARCH[#gprCount],
+  vec_count: X64_ARCH[#vecCount],
+  isa_gpr_mask: X64_ARCH[#gprMask],
+  isa_vec_mask: X64_ARCH[#vecMask],
   gpr_arg_regs: X64_WIN64_ARG_GPRS,
-  vec_arg_regs: [X64_XMM0, X64_XMM1, X64_XMM2, X64_XMM3],
+  vec_arg_regs: [X64_XMM[#xmm0], X64_XMM[#xmm1], X64_XMM[#xmm2], X64_XMM[#xmm3]],
   shared_arg_slots: true,
   varargs_al_vec_count: false,
   varargs_all_on_stack: false,
   pack_sub8_stack_args: false,
-  gpr_ret_regs: [X64_RAX],
-  fastcc_word_ret_regs: [X64_RAX, X64_RDX],
-  vec_ret_regs: [X64_XMM0],
-  sret_reg: X64_RCX,
+  gpr_ret_regs: [X64_GPR[#rax]],
+  fastcc_word_ret_regs: [X64_GPR[#rax], X64_GPR[#rdx]],
+  vec_ret_regs: [X64_XMM[#xmm0]],
+  sret_reg: X64_GPR[#rcx],
   c_abi_word_uses_sret: true,
-  callee_saved_gpr_mask: X64_WIN64_CALLEE_GPR_MASK,
-  callee_saved_vec_mask: X64_WIN64_CALLEE_VEC_MASK,
-  reserved_gpr_mask: X64_RESERVED_GPR_MASK,
+  callee_saved_gpr_mask: X64_ARCH[#win64CalleeGprMask],
+  callee_saved_vec_mask: X64_ARCH[#win64CalleeVecMask],
+  reserved_gpr_mask: X64_ARCH[#reservedGprMask],
   reserved_vec_mask: 0,
-  shadow_space_bytes: WIN64_SHADOW_BYTES,
-  stack_align_bytes: STACK_ALIGN_BYTES,
+  shadow_space_bytes: ABI_GEOM[#win64ShadowBytes],
+  stack_align_bytes: ABI_GEOM[#stackAlignBytes],
   red_zone_bytes: 0,
-  stack_probe_threshold: WIN_PAGE_BYTES,
-  chkstk_arg_reg: X64_RAX,
+  stack_probe_threshold: ABI_GEOM[#winPageBytes],
+  chkstk_arg_reg: X64_GPR[#rax],
   chkstk_scale_div: 1,
   emit_seh_unwind: true,
   emit_dwarf_cfi: false,
   has_raw_syscall: false,
   syscall_nr_reg: NO_REG,
   syscall_arg_regs: [],
-  reloc_model: RELOC_COFF_X64,
+  reloc_model: RELOC_MODEL[#coffX64],
   uses_apple_jit_hooks: false,
   uses_wasi_preview1: false,
   wasm_stack_global: "",
@@ -303,48 +248,51 @@ local mk_win64_x64() -> AbiSpec = AbiSpec(
 );
 
 local mk_arm64_spec(profile_id: int) -> AbiSpec {
-  is_apple = profile_id == ABI_APPLE_ARM64;
-  is_win = profile_id == ABI_WINDOWS_ARM64;
-  is_linux = profile_id == ABI_AAPCS64_LINUX;
-  tid = if is_apple { TARGET_AARCH64_MACOS } else if is_win { TARGET_AARCH64_WINDOWS } else {
-    TARGET_AARCH64_LINUX
+  is_apple = profile_id == ABI_PROFILE[#appleArm64];
+  is_win = profile_id == ABI_PROFILE[#windowsArm64];
+  is_linux = profile_id == ABI_PROFILE[#aapcs64Linux];
+  tid = if is_apple { TARGET_ID[#aarch64Macos] } else if is_win { TARGET_ID[#aarch64Windows] } else {
+    TARGET_ID[#aarch64Linux]
   };
-  rmod = if is_apple then RELOC_MACHO_ARM64_PAGE21 else if is_win then RELOC_COFF_ARM64 else RELOC_ELF_ARM64;
+  rmod = if is_apple { RELOC_MODEL[#machoArm64Page21] } else if is_win { RELOC_MODEL[#coffArm64] } else {
+    RELOC_MODEL[#elfArm64]
+  };
   AbiSpec(
     profile_id:,
     target_id: tid,
-    isa_id: ISA_AARCH64,
+    isa_id: ISA_KIND[#aarch64],
     is_two_address: false,
     symbol_prefix: if is_apple then "_" else "",
-    gpr_count: A64_GPR_COUNT,
-    vec_count: A64_VEC_COUNT,
-    isa_gpr_mask: A64_GPR_MASK,
-    isa_vec_mask: A64_VEC_MASK,
+    gpr_count: A64_ARCH[#gprCount],
+    vec_count: A64_ARCH[#vecCount],
+    isa_gpr_mask: A64_ARCH[#gprMask],
+    isa_vec_mask: A64_ARCH[#vecMask],
     gpr_arg_regs: A64_ARG_GPRS,
     vec_arg_regs: A64_ARG_VECS,
     shared_arg_slots: false,
     varargs_al_vec_count: false,
     varargs_all_on_stack: is_apple,
     pack_sub8_stack_args: is_apple,
-    gpr_ret_regs: [A64_X0, A64_X1],
-    fastcc_word_ret_regs: [A64_X0, A64_X1],
+    gpr_ret_regs: [A64_GPR[#x0], A64_GPR[#x1]],
+    fastcc_word_ret_regs: [A64_GPR[#x0], A64_GPR[#x1]],
     vec_ret_regs: A64_RET_VECS,
-    sret_reg: A64_X8,
+    sret_reg: A64_GPR[#x8],
     c_abi_word_uses_sret: false,
-    callee_saved_gpr_mask: A64_CALLEE_GPR_MASK,
-    callee_saved_vec_mask: A64_CALLEE_VEC_MASK,
-    reserved_gpr_mask: if is_apple || is_win then A64_RESERVED_X18_GPR_MASK else A64_RESERVED_GPR_MASK,
+    callee_saved_gpr_mask: A64_ARCH[#calleeGprMask],
+    callee_saved_vec_mask: A64_ARCH[#calleeVecMask],
+    reserved_gpr_mask: if is_apple
+      || is_win then A64_ARCH[#reservedX18GprMask] else A64_ARCH[#reservedGprMask],
     reserved_vec_mask: 0,
     shadow_space_bytes: 0,
-    stack_align_bytes: STACK_ALIGN_BYTES,
+    stack_align_bytes: ABI_GEOM[#stackAlignBytes],
     red_zone_bytes: 0,
-    stack_probe_threshold: if is_win then WIN_PAGE_BYTES else 0,
-    chkstk_arg_reg: if is_win then A64_X15 else NO_REG,
-    chkstk_scale_div: if is_win then WIN_ARM64_CHKSTK_UNIT else 0,
+    stack_probe_threshold: if is_win then ABI_GEOM[#winPageBytes] else 0,
+    chkstk_arg_reg: if is_win then A64_GPR[#x15] else NO_REG,
+    chkstk_scale_div: if is_win then ABI_GEOM[#winArm64ChkstkUnit] else 0,
     emit_seh_unwind: is_win,
     emit_dwarf_cfi: !is_win,
     has_raw_syscall: is_linux,
-    syscall_nr_reg: if is_linux then A64_X8 else NO_REG,
+    syscall_nr_reg: if is_linux then A64_GPR[#x8] else NO_REG,
     syscall_arg_regs: if is_linux then A64_SYSCALL_GPRS else [],
     reloc_model: rmod,
     uses_apple_jit_hooks: is_apple,
@@ -356,9 +304,9 @@ local mk_arm64_spec(profile_id: int) -> AbiSpec {
 }
 
 local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
-  profile_id: ABI_WASM32_WASI,
-  target_id: TARGET_WASM32_WASI,
-  isa_id: ISA_WASM32,
+  profile_id: ABI_PROFILE[#wasm32Wasi],
+  target_id: TARGET_ID[#wasm32Wasi],
+  isa_id: ISA_KIND[#wasm32],
   is_two_address: false,
   symbol_prefix: "",
   gpr_count: 0,
@@ -381,7 +329,7 @@ local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
   reserved_gpr_mask: 0,
   reserved_vec_mask: 0,
   shadow_space_bytes: 0,
-  stack_align_bytes: STACK_ALIGN_BYTES,
+  stack_align_bytes: ABI_GEOM[#stackAlignBytes],
   red_zone_bytes: 0,
   stack_probe_threshold: 0,
   chkstk_arg_reg: NO_REG,
@@ -391,7 +339,7 @@ local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
   has_raw_syscall: false,
   syscall_nr_reg: NO_REG,
   syscall_arg_regs: [],
-  reloc_model: RELOC_WASM_WASI,
+  reloc_model: RELOC_MODEL[#wasmWasi],
   uses_apple_jit_hooks: false,
   uses_wasi_preview1: true,
   wasm_stack_global: "$__stack_pointer",
@@ -402,25 +350,23 @@ local mk_wasm32_wasi() -> AbiSpec = AbiSpec(
 // --- 4. Public Target / Profile Resolution & Query API ---
 
 /// Returns the declarative `AbiSpec` for any of the 7 release targets (`0..=6`), failing closed otherwise.
-abi_spec_for_target(target_id: int) -> AbiSpec | #invalidTarget = if target_id == TARGET_X86_64_LINUX {
+abi_spec_for_target(target_id: int) -> AbiSpec | #invalidTarget = if target_id == TARGET_ID[#x86_64Linux] {
   mk_sysv_amd64(false)
-} else if target_id == TARGET_X86_64_MACOS { mk_sysv_amd64(true) } else if target_id
-  == TARGET_X86_64_WINDOWS { mk_win64_x64() } else if target_id == TARGET_AARCH64_LINUX {
-  mk_arm64_spec(ABI_AAPCS64_LINUX)
-} else if target_id == TARGET_AARCH64_MACOS { mk_arm64_spec(ABI_APPLE_ARM64) } else if target_id
-  == TARGET_AARCH64_WINDOWS { mk_arm64_spec(ABI_WINDOWS_ARM64) } else if target_id == TARGET_WASM32_WASI {
-  mk_wasm32_wasi()
-} else { #invalidTarget };
+} else if target_id == TARGET_ID[#x86_64Macos] { mk_sysv_amd64(true) } else if target_id
+  == TARGET_ID[#x86_64Windows] { mk_win64_x64() } else if target_id == TARGET_ID[#aarch64Linux] {
+  mk_arm64_spec(ABI_PROFILE[#aapcs64Linux])
+} else if target_id == TARGET_ID[#aarch64Macos] { mk_arm64_spec(ABI_PROFILE[#appleArm64]) } else if target_id
+  == TARGET_ID[#aarch64Windows] { mk_arm64_spec(ABI_PROFILE[#windowsArm64]) } else if target_id
+  == TARGET_ID[#wasm32Wasi] { mk_wasm32_wasi() } else { #invalidTarget };
 
 /// Returns the canonical `AbiSpec` for any of the 6 ABI profiles (`0..=5`), failing closed otherwise.
-abi_spec_for_profile(profile_id: int) -> AbiSpec | #invalidAbi = if profile_id == ABI_SYSV_AMD64 {
+abi_spec_for_profile(profile_id: int) -> AbiSpec | #invalidAbi = if profile_id == ABI_PROFILE[#sysvAmd64] {
   mk_sysv_amd64(false)
-} else if profile_id == ABI_WIN64_X64 { mk_win64_x64() } else if profile_id == ABI_AAPCS64_LINUX {
-  mk_arm64_spec(ABI_AAPCS64_LINUX)
-} else if profile_id == ABI_APPLE_ARM64 { mk_arm64_spec(ABI_APPLE_ARM64) } else if profile_id
-  == ABI_WINDOWS_ARM64 { mk_arm64_spec(ABI_WINDOWS_ARM64) } else if profile_id == ABI_WASM32_WASI {
-  mk_wasm32_wasi()
-} else { #invalidAbi };
+} else if profile_id == ABI_PROFILE[#win64X64] { mk_win64_x64() } else if profile_id
+  == ABI_PROFILE[#aapcs64Linux] { mk_arm64_spec(ABI_PROFILE[#aapcs64Linux]) } else if profile_id
+  == ABI_PROFILE[#appleArm64] { mk_arm64_spec(ABI_PROFILE[#appleArm64]) } else if profile_id
+  == ABI_PROFILE[#windowsArm64] { mk_arm64_spec(ABI_PROFILE[#windowsArm64]) } else if profile_id
+  == ABI_PROFILE[#wasm32Wasi] { mk_wasm32_wasi() } else { #invalidAbi };
 
 /// Applies target symbol prefixing (`_` on `x86_64-macos` and `aarch64-macos`, identity elsewhere).
 abi_mangle_symbol(spec: AbiSpec, name: Utf8String) -> Utf8String = spec.symbol_prefix ++ name;
@@ -449,13 +395,14 @@ local mk_reloc(kind_id: int, name: Utf8String, pcrel: bool) -> RelocDesc = Reloc
 );
 
 /// Returns the Apple Silicon Mach-O ARM64 relocation descriptors when `RELOC_MACHO_ARM64_PAGE21`, else `[]`.
-abi_apple_reloc_descriptors(spec: AbiSpec) -> [RelocDesc] = if spec.reloc_model == RELOC_MACHO_ARM64_PAGE21 {
+abi_apple_reloc_descriptors(spec: AbiSpec) -> [RelocDesc] = if spec.reloc_model
+  == RELOC_MODEL[#machoArm64Page21] {
   [
-    mk_reloc(ARM64_RELOC_BRANCH26, "ARM64_RELOC_BRANCH26", true),
-    mk_reloc(ARM64_RELOC_PAGE21, "ARM64_RELOC_PAGE21", true),
-    mk_reloc(ARM64_RELOC_PAGEOFF12, "ARM64_RELOC_PAGEOFF12", false),
-    mk_reloc(ARM64_RELOC_GOT_LOAD_PAGE21, "ARM64_RELOC_GOT_LOAD_PAGE21", true),
-    mk_reloc(ARM64_RELOC_GOT_LOAD_PAGEOFF12, "ARM64_RELOC_GOT_LOAD_PAGEOFF12", false),
+    mk_reloc(ARM64_RELOC[#branch26], "ARM64_RELOC_BRANCH26", true),
+    mk_reloc(ARM64_RELOC[#page21], "ARM64_RELOC_PAGE21", true),
+    mk_reloc(ARM64_RELOC[#pageoff12], "ARM64_RELOC_PAGEOFF12", false),
+    mk_reloc(ARM64_RELOC[#gotLoadPage21], "ARM64_RELOC_GOT_LOAD_PAGE21", true),
+    mk_reloc(ARM64_RELOC[#gotLoadPageoff12], "ARM64_RELOC_GOT_LOAD_PAGEOFF12", false),
   ]
 } else { [] };
 
@@ -463,7 +410,7 @@ abi_apple_reloc_descriptors(spec: AbiSpec) -> [RelocDesc] = if spec.reloc_model 
 abi_jit_hook_plan(spec: AbiSpec) -> JitHookPlan = if spec.uses_apple_jit_hooks {
   JitHookPlan(
     enabled: true,
-    map_jit_flag: MAP_JIT_FLAG,
+    map_jit_flag: ABI_GEOM[#mapJitFlag],
     write_protect_sym: abi_mangle_symbol(spec, "pthread_jit_write_protect_np"),
     icache_invalidate_sym: abi_mangle_symbol(spec, "sys_icache_invalidate"),
   )
@@ -471,27 +418,29 @@ abi_jit_hook_plan(spec: AbiSpec) -> JitHookPlan = if spec.uses_apple_jit_hooks {
 
 /// Strict `O(1)` zero-allocation ABI profile property probe for hardware-PMU `O(1)` scaling verification.
 abi_o1_profile_probe(target_id: int, cryptosafe: bool) -> int {
-  t = bitAnd(target_id, TARGET_COUNT);
-  tid = if t >= TARGET_COUNT then t - TARGET_COUNT else t;
-  shadow = if tid == TARGET_X86_64_WINDOWS then WIN64_SHADOW_BYTES else 0;
-  rz = if !cryptosafe && (tid == TARGET_X86_64_LINUX || tid == TARGET_X86_64_MACOS) {
-    SYSV_RED_ZONE_BYTES
+  t = bitAnd(target_id, PROBE_CFG[#targetCount]);
+  tid = if t >= PROBE_CFG[#targetCount] then t - PROBE_CFG[#targetCount] else t;
+  shadow = if tid == TARGET_ID[#x86_64Windows] then ABI_GEOM[#win64ShadowBytes] else 0;
+  rz = if !cryptosafe && (tid == TARGET_ID[#x86_64Linux] || tid == TARGET_ID[#x86_64Macos]) {
+    ABI_GEOM[#sysvRedZoneBytes]
   } else { 0 };
-  x18_res = if tid == TARGET_AARCH64_MACOS || tid == TARGET_AARCH64_WINDOWS then 1 else 0;
-  seh = if tid == TARGET_X86_64_WINDOWS || tid == TARGET_AARCH64_WINDOWS then 1 else 0;
-  pfx = if tid == TARGET_X86_64_MACOS || tid == TARGET_AARCH64_MACOS then 1 else 0;
-  chk = if seh == 1 then WIN_PAGE_BYTES else 0;
-  cal_vec = if tid == TARGET_X86_64_WINDOWS { PROBE_CAL_VEC_WIN64 } else if tid >= TARGET_AARCH64_LINUX
-    && tid <= TARGET_AARCH64_WINDOWS { PROBE_CAL_VEC_ARM64 } else { 0 };
-  alloc_gprs = if tid <= TARGET_X86_64_WINDOWS { PROBE_ALLOC_X64 } else if tid == TARGET_AARCH64_LINUX {
-    PROBE_ALLOC_AAPCS64
-  } else if tid <= TARGET_AARCH64_WINDOWS { PROBE_ALLOC_ARM64_X18 } else { 0 };
-  s0 = shadow + rz * 2 + x18_res * PROBE_MUL_X18 + seh * PROBE_MUL_SEH;
-  s0 + pfx * PROBE_MUL_PFX + chk + cal_vec * PROBE_MUL_CAL_VEC + alloc_gprs * PROBE_MUL_ALLOC
+  x18_res = if tid == TARGET_ID[#aarch64Macos] || tid == TARGET_ID[#aarch64Windows] then 1 else 0;
+  seh = if tid == TARGET_ID[#x86_64Windows] || tid == TARGET_ID[#aarch64Windows] then 1 else 0;
+  pfx = if tid == TARGET_ID[#x86_64Macos] || tid == TARGET_ID[#aarch64Macos] then 1 else 0;
+  chk = if seh == 1 then ABI_GEOM[#winPageBytes] else 0;
+  cal_vec = if tid == TARGET_ID[#x86_64Windows] { PROBE_CFG[#calVecWin64] } else if tid
+    >= TARGET_ID[#aarch64Linux]
+    && tid <= TARGET_ID[#aarch64Windows] { PROBE_CFG[#calVecArm64] } else { 0 };
+  alloc_gprs = if tid <= TARGET_ID[#x86_64Windows] { PROBE_CFG[#allocX64] } else if tid
+    == TARGET_ID[#aarch64Linux] { PROBE_CFG[#allocAapcs64] } else if tid <= TARGET_ID[#aarch64Windows] {
+    PROBE_CFG[#allocArm64X18]
+  } else { 0 };
+  s0 = shadow + rz * 2 + x18_res * PROBE_CFG[#mulX18] + seh * PROBE_CFG[#mulSeh];
+  s0 + pfx * PROBE_CFG[#mulPfx] + chk + cal_vec * PROBE_CFG[#mulCalVec] + alloc_gprs * PROBE_CFG[#mulAlloc]
 }
 
 /// Counts callee-saved vector bytes (`16 B` per XMM on Win64 x64, `8 B` per D-reg on AArch64).
 abi_callee_saved_vec_bytes(spec: AbiSpec) -> int {
   cnt = mask_popcount(spec.callee_saved_vec_mask, spec.vec_count);
-  if spec.isa_id == ISA_X86_64 then cnt * VEC_SPILL_BYTES else cnt * WORD_BYTES
+  if spec.isa_id == ISA_KIND[#x86_64] then cnt * ABI_GEOM[#vecSpillBytes] else cnt * ABI_GEOM[#wordBytes]
 }

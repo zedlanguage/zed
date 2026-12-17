@@ -6,41 +6,26 @@
 //! `cmp`/`test`+`jcc` and AArch64 `adds`/`cmp`+`b.cc` macro-fusion, AArch64 `ldp`/`stp` adjacent memory
 //! pairing, and strict `@cryptosafe` `DOIT`/`DIT` barrier & `select_spectre_guard` integrity in `O(N log N)`.
 
-import consts.{NO_REG, RA_VID_MASK, RA_VID_MULT, WORD_BYTES};
+import consts.{ABI_GEOM, NO_REG, RA_PACK};
 
 import regalloc_heap.{iheap_build, iheap_pop, iheap_push};
 
-import sched_model.{
-  ArchSchedModel,
-  DagMeta,
-  SOP_BRANCH,
-  SOP_CMP_TEST,
-  SOP_LOAD,
-  SOP_SPECTRE_GUARD,
-  SOP_STORE,
-  SchedBlock,
-  build_csr_meta,
-};
+import sched_model.{ArchSchedModel, DagMeta, SOP, SchedBlock, build_csr_meta};
 
 import util.{fill_i, gi, si};
 
 // --- 1. Private Scheduler Key-Packing Constants ---
 
-local MEM_KEY_EP_MUL = 65536;
-
-local MEM_KEY_BASE_MUL = 64;
-
-local MEM_KEY_OFF_MUL = 65536;
-
-local MEM_KEY_OFF_BIAS = 32768;
-
-local CP_HEIGHT_CAP = 1000000;
-
-local KILL_CP_CAP = 262143;
-
-local SCHED_EPOCH_MUL = 1099511627776;
-
-local SCHED_DELTA_MUL = 274877906944;
+local SCHED_PACK = {
+  #memKeyEpMul -> 65536,
+  #memKeyBaseMul -> 64,
+  #memKeyOffMul -> 65536,
+  #memKeyOffBias -> 32768,
+  #cpHeightCap -> 1000000,
+  #killCpCap -> 262143,
+  #epochMul -> 1099511627776,
+  #deltaMul -> 274877906944,
+};
 
 /// Result of scheduling one basic-block DAG under [ArchSchedModel].
 struct SchedResult {
@@ -57,17 +42,17 @@ struct SchedResult {
 
 // --- 2. Dual-Heap Priority Keys & `RC=1` Pop / Update Primitives ---
 
-local pack_mem_key(op: int, ep: int, base: int, off: int) -> int = ((op * MEM_KEY_EP_MUL + ep)
-  * MEM_KEY_BASE_MUL
+local pack_mem_key(op: int, ep: int, base: int, off: int) -> int = ((op * SCHED_PACK[#memKeyEpMul] + ep)
+  * SCHED_PACK[#memKeyBaseMul]
   + base)
-  * MEM_KEY_OFF_MUL
-  + (off + MEM_KEY_OFF_BIAS);
+  * SCHED_PACK[#memKeyOffMul]
+  + (off + SCHED_PACK[#memKeyOffBias]);
 
 local cp_key(meta: DagMeta, u: int) -> int {
   ep = gi(meta.epoch, u, 0);
   cp = gi(meta.cp_height, u, 0);
-  cp_c = if cp > CP_HEIGHT_CAP then CP_HEIGHT_CAP else cp;
-  ep * SCHED_EPOCH_MUL + (CP_HEIGHT_CAP - cp_c) * RA_VID_MULT + u
+  cp_c = if cp > SCHED_PACK[#cpHeightCap] then SCHED_PACK[#cpHeightCap] else cp;
+  ep * SCHED_PACK[#epochMul] + (SCHED_PACK[#cpHeightCap] - cp_c) * RA_PACK[#vidMult] + u
 }
 
 local kill_delta(blk: SchedBlock, rem_uses: [int], u: int) -> int {
@@ -82,8 +67,11 @@ local kill_delta(blk: SchedBlock, rem_uses: [int], u: int) -> int {
 local kill_key(meta: DagMeta, delta: int, u: int) -> int {
   ep = gi(meta.epoch, u, 0);
   cp = gi(meta.cp_height, u, 0);
-  cp_c = if cp > KILL_CP_CAP then KILL_CP_CAP else cp;
-  ep * SCHED_EPOCH_MUL + (delta + 2) * SCHED_DELTA_MUL + (KILL_CP_CAP - cp_c) * RA_VID_MULT + u
+  cp_c = if cp > SCHED_PACK[#killCpCap] then SCHED_PACK[#killCpCap] else cp;
+  ep * SCHED_PACK[#epochMul]
+    + (delta + 2) * SCHED_PACK[#deltaMul]
+    + (SCHED_PACK[#killCpCap] - cp_c) * RA_PACK[#vidMult]
+    + u
 }
 
 local pop_valid_iheap(d: [int], hl: int, scheduled: [int]) -> ([int], int, int) {
@@ -92,7 +80,7 @@ local pop_valid_iheap(d: [int], hl: int, scheduled: [int]) -> ([int], int, int) 
     initial .ln = hl;
     initial .found = NO_REG;
     while ln > 0 && found < 0;
-    u = bitAnd(gi(hd, 0, 0), RA_VID_MASK);
+    u = bitAnd(gi(hd, 0, 0), RA_PACK[#vidMask]);
     (nd, nln) = iheap_pop(hd, ln);
     hd' = nd;
     ln' = nln;
@@ -188,14 +176,14 @@ local release_succs(
       };
       v_op = gi(blk.ops, v, 0);
       v_base = gi(blk.base_reg, v, NO_REG);
-      if model.pair_ldp_stp && (v_op == SOP_LOAD || v_op == SOP_STORE) && v_base >= 0 {
+      if model.pair_ldp_stp && (v_op == SOP[#load] || v_op == SOP[#store]) && v_base >= 0 {
         m' = m.set(pack_mem_key(v_op, gi(meta.epoch, v, 0), v_base, gi(blk.mem_off, v, 0)), v);
       };
       same_ep = gi(meta.epoch, v, NO_REG) == u_ep;
-      if same_ep && fn < 0 && v_op == SOP_SPECTRE_GUARD {
+      if same_ep && fn < 0 && v_op == SOP[#spectreGuard] {
         fn' = v;
         gu' = gu + 1;
-      } else if same_ep && fn < 0 && model.fuse_cmp_branch && u_op == SOP_CMP_TEST && v_op == SOP_BRANCH {
+      } else if same_ep && fn < 0 && model.fuse_cmp_branch && u_op == SOP[#cmpTest] && v_op == SOP[#branch] {
         fn' = v;
         fu' = fu + 1;
       };
@@ -224,7 +212,7 @@ local build_init_ready(
       };
       op = gi(blk.ops, u, 0);
       base = gi(blk.base_reg, u, NO_REG);
-      if model.pair_ldp_stp && (op == SOP_LOAD || op == SOP_STORE) && base >= 0 {
+      if model.pair_ldp_stp && (op == SOP[#load] || op == SOP[#store]) && base >= 0 {
         mr' = mr.set(pack_mem_key(op, gi(meta.epoch, u, 0), base, gi(blk.mem_off, u, 0)), u);
       };
     };
@@ -242,11 +230,11 @@ local find_ldp_stp_partner(
 ) -> int {
   u_op = gi(blk.ops, u, 0);
   base = gi(blk.base_reg, u, NO_REG);
-  if !model.pair_ldp_stp || u_op != SOP_LOAD && u_op != SOP_STORE || base < 0 { NO_REG } else {
+  if !model.pair_ldp_stp || u_op != SOP[#load] && u_op != SOP[#store] || base < 0 { NO_REG } else {
     u_ep = gi(meta.epoch, u, 0);
     off = gi(blk.mem_off, u, 0);
-    p_hi = mr.get(pack_mem_key(u_op, u_ep, base, off + WORD_BYTES)) else #notFound -> NO_REG;
-    p_lo = mr.get(pack_mem_key(u_op, u_ep, base, off - WORD_BYTES)) else #notFound -> NO_REG;
+    p_hi = mr.get(pack_mem_key(u_op, u_ep, base, off + ABI_GEOM[#wordBytes])) else #notFound -> NO_REG;
+    p_lo = mr.get(pack_mem_key(u_op, u_ep, base, off - ABI_GEOM[#wordBytes])) else #notFound -> NO_REG;
     if p_hi >= 0 && gi(scheduled, p_hi, 1) == 0 then p_hi else if p_lo >= 0
       && gi(scheduled, p_lo, 1) == 0 then p_lo else NO_REG
   }

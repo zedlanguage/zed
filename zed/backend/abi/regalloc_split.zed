@@ -4,15 +4,7 @@
 //! Pure module (`PortCaps = []`). Provides `O((N + C) log C)` call-boundary splitting when callee-saved
 //! registers saturate, bidirectional forward + phi-backedge hint propagation, and shared `RC=1` heap helpers.
 
-import consts.{
-  NO_REG,
-  RA_END_SHIFT,
-  RA_HINT_PROP_PASSES,
-  RA_SLOT_MASK,
-  RA_SLOT_SHIFT,
-  RA_VID_MASK,
-  RA_VID_MULT,
-};
+import consts.{NO_REG, RA_PACK};
 
 import reg_model.{ArchRegModel, arch_gpr_is_allocatable, arch_vec_is_allocatable};
 
@@ -71,14 +63,14 @@ sort_opt_intervals_heap(prog: RaProgram) -> [int] {
   raw = loop i {
     initial .out: [int] = [];
     while i < n;
-    out' = out.push(gi(prog.start_pos, i, 0) * RA_VID_MULT + i);
+    out' = out.push(gi(prog.start_pos, i, 0) * RA_PACK[#vidMult] + i);
   }.out;
   loop {
     initial h = iheap_build(raw);
     initial hl = n;
     initial .order: [int] = [];
     while hl > 0;
-    vid = bitAnd(gi(h, 0, 0), RA_VID_MASK);
+    vid = bitAnd(gi(h, 0, 0), RA_PACK[#vidMask]);
     (h1, hl1) = iheap_pop(h, hl);
     h' = h1;
     hl' = hl1;
@@ -100,10 +92,10 @@ expire_opt_active(hd: [int], hlen: int, av: [int], ae: [int], ac: int, cur_start
     initial .v = av;
     initial .e = ae;
     initial .c = ac;
-    while hl > 0 && shr(gi(d, 0, 0), RA_END_SHIFT) < cur_start;
+    while hl > 0 && shr(gi(d, 0, 0), RA_PACK[#endShift]) < cur_start;
     top = gi(d, 0, 0);
-    vid = bitAnd(shr(top, RA_SLOT_SHIFT), RA_VID_MASK);
-    sl = bitAnd(top, RA_SLOT_MASK);
+    vid = bitAnd(shr(top, RA_PACK[#slotShift]), RA_PACK[#vidMask]);
+    sl = bitAnd(top, RA_PACK[#slotMask]);
     if gi(v, sl, NO_REG) == vid {
       v' = si(v, sl, NO_REG);
       e' = si(e, sl, NO_REG);
@@ -163,7 +155,7 @@ propagate_hints_bidir(prog: RaProgram, hints: RaMoveHints) -> ([int], [int]) {
   }.ps;
   eff = loop pass {
     initial .ep = p0;
-    while pass < RA_HINT_PROP_PASSES;
+    while pass < RA_PACK[#hintPropPasses];
     ep' = loop i {
       initial .cur = ep;
       while i < m;

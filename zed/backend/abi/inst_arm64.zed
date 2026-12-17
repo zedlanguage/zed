@@ -3,152 +3,41 @@
 //!
 //! Pure module (`PortCaps = []`). Enforces strict `decode(encode(inst)) == inst` round-trip bijectivity.
 
-import consts.{
-  A64_IP0,
-  A64_IP1,
-  A64_LR,
-  A64_SP,
-  A64_X15,
-  ARM64_INSN_BYTES,
-  ARM64_STP_MAX_OFF,
-  NO_REG,
-  U16_MASK,
-  WORD_ALIGN_MASK,
-  WORD_BYTES,
-};
+import consts.{A64_ARCH, A64_GPR, ABI_GEOM, CODEC, NO_REG};
 
-import inst_consts.{
-  A64_BASE_ADD_IMM,
-  A64_BASE_BCOND,
-  A64_BASE_BL,
-  A64_BASE_EOR,
-  A64_BASE_LDP_D_OFF,
-  A64_BASE_LDP_OFF,
-  A64_BASE_LDP_POST,
-  A64_BASE_LDR_FP,
-  A64_BASE_LDR_GP,
-  A64_BASE_MOVK,
-  A64_BASE_MOVZ,
-  A64_BASE_STP_D_OFF,
-  A64_BASE_STP_OFF,
-  A64_BASE_STP_PRE,
-  A64_BASE_STR_FP,
-  A64_BASE_STR_GP,
-  A64_BASE_SUBS_IMM,
-  A64_BASE_SUB_EXT_UXTX,
-  A64_BASE_SUB_IMM,
-  A64_BCOND_MAX_OFF,
-  A64_BCOND_MIN_OFF,
-  A64_BL_MAX_OFF,
-  A64_BL_MIN_OFF,
-  A64_COND_HI,
-  A64_COND_MAX,
-  A64_ENC_MSR_DIT_0,
-  A64_ENC_MSR_DIT_1,
-  A64_ENC_RET_X30,
-  A64_EXT_SHIFT_MAX,
-  A64_IMM12_MAX,
-  A64_INSN_ALIGN_MASK,
-  A64_MASK_EOR,
-  A64_MASK_SUB_EXT,
-  A64_MASK_TOP10,
-  A64_MASK_TOP6,
-  A64_MASK_TOP8,
-  A64_MASK_TOP9,
-  A64_REG_MAX,
-  A64_SHIFT_12,
-  A64_SHIFT_16,
-  A64_SHIFT_32,
-  A64_SHIFT_48,
-  A64_SH_DIT_IMM,
-  A64_SH_HW,
-  A64_SH_IMM12,
-  A64_SH_IMM12_LSL,
-  A64_SH_RA,
-  A64_SH_RM,
-  A64_SH_RN,
-  A64_SH_SIMM7,
-  A64_SIMM7_MASK,
-  A64_STP_MIN_OFF,
-  A64_UIMM12_MAX_OFF,
-  A64_W_COND,
-  A64_W_EXT_SH,
-  A64_W_IMM12,
-  A64_W_IMM16,
-  A64_W_IMM19,
-  A64_W_IMM26,
-  A64_W_REG,
-  A64_W_SIMM7,
-  CHKSTK_LOOP_OFF,
-  CHKSTK_PAGE_UNITS,
-};
+import inst_consts.{A64_BASE, A64_BIT, A64_LIM, A64_MASK};
 
 import util.{push_u32_le, read_u32_le};
 
 // --- 1. AArch64 Frame / `__chkstk` Instruction Tags (`0..=20`) ---
 
-/// 64-bit add immediate (`add xd/sp, xn/sp, #imm{, lsl #12}`).
-ARM_ADD_IMM = 0;
+/// AArch64 frame / `__chkstk` instruction opcode tags (`0..=20`).
+ARM_OP = {
+  #addImm -> 0,
+  #subImm -> 1,
+  #subsImm -> 2,
+  #subExtSp -> 3,
+  #stpPre -> 4,
+  #ldpPost -> 5,
+  #stpOff -> 6,
+  #ldpOff -> 7,
+  #stpDOff -> 8,
+  #ldpDOff -> 9,
+  #strOff -> 10,
+  #ldrOff -> 11,
+  #movz -> 12,
+  #movk -> 13,
+  #bl -> 14,
+  #bCond -> 15,
+  #eorRr -> 16,
+  #msrDit -> 17,
+  #ret -> 18,
+  #strDOff -> 19,
+  #ldrDOff -> 20,
+};
 
-/// 64-bit subtract immediate (`sub xd/sp, xn/sp, #imm{, lsl #12}`).
-ARM_SUB_IMM = 1;
-
-/// 64-bit flag-setting subtract immediate (`subs xd, xn, #imm{, lsl #12}`).
-ARM_SUBS_IMM = 2;
-
-/// 64-bit subtract extended register (`sub sp, sp, xm, uxtx #shift`).
-ARM_SUB_EXT_SP = 3;
-
-/// Store GPR pair with pre-indexed writeback (`stp xt1, xt2, [xn, #imm]!`).
-ARM_STP_PRE = 4;
-
-/// Load GPR pair with post-indexed writeback (`ldp xt1, xt2, [xn], #imm`).
-ARM_LDP_POST = 5;
-
-/// Store GPR pair with signed offset (`stp xt1, xt2, [xn, #imm]`).
-ARM_STP_OFF = 6;
-
-/// Load GPR pair with signed offset (`ldp xt1, xt2, [xn, #imm]`).
-ARM_LDP_OFF = 7;
-
-/// Store 64-bit FP pair with signed offset (`stp dt1, dt2, [xn, #imm]`).
-ARM_STP_D_OFF = 8;
-
-/// Load 64-bit FP pair with signed offset (`ldp dt1, dt2, [xn, #imm]`).
-ARM_LDP_D_OFF = 9;
-
-/// Store 64-bit GPR with unsigned offset (`str xt, [xn, #imm]`).
-ARM_STR_OFF = 10;
-
-/// Load 64-bit GPR with unsigned offset (`ldr xt, [xn, #imm]`).
-ARM_LDR_OFF = 11;
-
-/// Move wide with zero (`movz xd, #imm16, lsl #hw`).
-ARM_MOVZ = 12;
-
-/// Move wide with keep (`movk xd, #imm16, lsl #hw`).
-ARM_MOVK = 13;
-
-/// Branch with link (`bl #imm26`).
-ARM_BL = 14;
-
-/// Conditional branch (`b.cond #imm19`).
-ARM_B_COND = 15;
-
-/// Bitwise exclusive OR (`eor xd, xn, xm`).
-ARM_EOR_RR = 16;
-
-/// Data Independent Timing state update (`msr dit, #imm1`).
-ARM_MSR_DIT = 17;
-
-/// Subroutine return via link register (`ret x30`).
-ARM_RET = 18;
-
-/// Store 64-bit FP register with unsigned offset (`str dt, [xn, #imm]`).
-ARM_STR_D_OFF = 19;
-
-/// Load 64-bit FP register with unsigned offset (`ldr dt, [xn, #imm]`).
-ARM_LDR_D_OFF = 20;
+/// External compatibility alias for `ARM_OP[#ret]`.
+ARM_RET = ARM_OP[#ret];
 
 /// Canonical 32-bit AArch64 instruction for prologue/epilogue/`__chkstk` synthesis and round-trip decode.
 struct ArmInst { op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, shift: int }
@@ -163,122 +52,138 @@ local sb(w: int, sh: int[0..=31], width: int[1..=31]) -> int {
   if u >= h then u - shl(1, width) else u
 }
 
-local arm_ok_r(r: int) -> bool = r >= 0 && r <= A64_REG_MAX;
+local arm_ok_r(r: int) -> bool = r >= 0 && r <= A64_LIM[#regMax];
 
 local arm64_enc_mem_ctrl(i: ArmInst) -> int {
   op = i.op;
-  if op == ARM_STR_OFF || op == ARM_LDR_OFF || op == ARM_STR_D_OFF || op == ARM_LDR_D_OFF {
+  if op == ARM_OP[#strOff] || op == ARM_OP[#ldrOff] || op == ARM_OP[#strDOff] || op == ARM_OP[#ldrDOff] {
     if !arm_ok_r(i.rd)
       || !arm_ok_r(i.rn)
-      || bitAnd(i.imm, WORD_ALIGN_MASK) != 0
+      || bitAnd(i.imm, ABI_GEOM[#wordAlignMask]) != 0
       || i.imm < 0
-      || i.imm > A64_UIMM12_MAX_OFF { NO_REG } else {
-      base = if op == ARM_STR_OFF { A64_BASE_STR_GP } else if op == ARM_LDR_OFF { A64_BASE_LDR_GP } else if op
-        == ARM_STR_D_OFF { A64_BASE_STR_FP } else { A64_BASE_LDR_FP };
+      || i.imm > A64_LIM[#uimm12MaxOff] { NO_REG } else {
+      base = if op == ARM_OP[#strOff] { A64_BASE[#strGp] } else if op == ARM_OP[#ldrOff] {
+        A64_BASE[#ldrGp]
+      } else if op == ARM_OP[#strDOff] { A64_BASE[#strFp] } else { A64_BASE[#ldrFp] };
       bitOr(
         base,
         bitOr(
-          bf(i.imm div WORD_BYTES, A64_SH_IMM12, A64_W_IMM12),
-          bitOr(bf(i.rn, A64_SH_RN, A64_W_REG), bf(i.rd, 0, A64_W_REG)),
+          bf(i.imm div ABI_GEOM[#wordBytes], A64_BIT[#shImm12], A64_BIT[#wImm12]),
+          bitOr(bf(i.rn, A64_BIT[#shRn], A64_BIT[#wReg]), bf(i.rd, 0, A64_BIT[#wReg])),
         ),
       )
     }
-  } else if op == ARM_MOVZ || op == ARM_MOVK {
-    hw_ok = i.shift == 0 || i.shift == A64_SHIFT_16 || i.shift == A64_SHIFT_32 || i.shift == A64_SHIFT_48;
-    if !arm_ok_r(i.rd) || i.imm < 0 || i.imm > U16_MASK || !hw_ok { NO_REG } else {
-      base = if op == ARM_MOVZ then A64_BASE_MOVZ else A64_BASE_MOVK;
+  } else if op == ARM_OP[#movz] || op == ARM_OP[#movk] {
+    hw_ok = i.shift == 0
+      || i.shift == A64_LIM[#shift16]
+      || i.shift == A64_LIM[#shift32]
+      || i.shift == A64_LIM[#shift48];
+    if !arm_ok_r(i.rd) || i.imm < 0 || i.imm > CODEC[#u16Mask] || !hw_ok { NO_REG } else {
+      base = if op == ARM_OP[#movz] then A64_BASE[#movz] else A64_BASE[#movk];
       bitOr(
         base,
         bitOr(
-          bf(i.shift div A64_SHIFT_16, A64_SH_HW, 2),
-          bitOr(bf(i.imm, A64_SH_RN, A64_W_IMM16), bf(i.rd, 0, A64_W_REG)),
+          bf(i.shift div A64_LIM[#shift16], A64_BIT[#shHw], 2),
+          bitOr(bf(i.imm, A64_BIT[#shRn], A64_BIT[#wImm16]), bf(i.rd, 0, A64_BIT[#wReg])),
         ),
       )
     }
-  } else if op == ARM_BL {
-    if bitAnd(i.imm, A64_INSN_ALIGN_MASK) != 0 || i.imm < A64_BL_MIN_OFF || i.imm > A64_BL_MAX_OFF {
-      NO_REG
-    } else { bitOr(A64_BASE_BL, bf(i.imm div ARM64_INSN_BYTES, 0, A64_W_IMM26)) }
-  } else if op == ARM_B_COND {
+  } else if op == ARM_OP[#bl] {
+    if bitAnd(i.imm, A64_LIM[#insnAlignMask]) != 0
+      || i.imm < A64_LIM[#blMinOff]
+      || i.imm > A64_LIM[#blMaxOff] { NO_REG } else {
+      bitOr(A64_BASE[#bl], bf(i.imm div A64_ARCH[#insnBytes], 0, A64_BIT[#wImm26]))
+    }
+  } else if op == ARM_OP[#bCond] {
     if i.cond < 0
-      || i.cond > A64_COND_MAX
-      || bitAnd(i.imm, A64_INSN_ALIGN_MASK) != 0
-      || i.imm < A64_BCOND_MIN_OFF
-      || i.imm > A64_BCOND_MAX_OFF { NO_REG } else {
+      || i.cond > A64_LIM[#condMax]
+      || bitAnd(i.imm, A64_LIM[#insnAlignMask]) != 0
+      || i.imm < A64_LIM[#bcondMinOff]
+      || i.imm > A64_LIM[#bcondMaxOff] { NO_REG } else {
       bitOr(
-        A64_BASE_BCOND,
-        bitOr(bf(i.imm div ARM64_INSN_BYTES, A64_SH_RN, A64_W_IMM19), bf(i.cond, 0, A64_W_COND)),
+        A64_BASE[#bcond],
+        bitOr(
+          bf(i.imm div A64_ARCH[#insnBytes], A64_BIT[#shRn], A64_BIT[#wImm19]),
+          bf(i.cond, 0, A64_BIT[#wCond]),
+        ),
       )
     }
-  } else if op == ARM_EOR_RR {
+  } else if op == ARM_OP[#eorRr] {
     if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || !arm_ok_r(i.rm) { NO_REG } else {
       bitOr(
-        A64_BASE_EOR,
-        bitOr(bf(i.rm, A64_SH_RM, A64_W_REG), bitOr(bf(i.rn, A64_SH_RN, A64_W_REG), bf(i.rd, 0, A64_W_REG))),
+        A64_BASE[#eor],
+        bitOr(
+          bf(i.rm, A64_BIT[#shRm], A64_BIT[#wReg]),
+          bitOr(bf(i.rn, A64_BIT[#shRn], A64_BIT[#wReg]), bf(i.rd, 0, A64_BIT[#wReg])),
+        ),
       )
     }
-  } else if op == ARM_MSR_DIT {
-    if i.imm < 0 || i.imm > 1 { NO_REG } else { bitOr(A64_ENC_MSR_DIT_0, shl(i.imm, A64_SH_DIT_IMM)) }
-  } else if op == ARM_RET { A64_ENC_RET_X30 } else { NO_REG }
+  } else if op == ARM_OP[#msrDit] {
+    if i.imm < 0 || i.imm > 1 { NO_REG } else { bitOr(A64_BASE[#msrDit0], shl(i.imm, A64_BIT[#shDitImm])) }
+  } else if op == ARM_OP[#ret] { A64_BASE[#retX30] } else { NO_REG }
 }
 
 /// Algorithmically encodes one canonical [ArmInst] to a 32-bit word (`-1` on invalid operands).
 arm64_encode_word(i: ArmInst) -> int {
   op = i.op;
-  if op >= ARM_ADD_IMM && op <= ARM_SUBS_IMM {
-    sh_ok = i.shift == 0 || i.shift == A64_SHIFT_12;
-    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || i.imm < 0 || i.imm > A64_IMM12_MAX || !sh_ok { NO_REG } else {
-      base = if op == ARM_ADD_IMM { A64_BASE_ADD_IMM } else if op == ARM_SUBS_IMM { A64_BASE_SUBS_IMM } else {
-        A64_BASE_SUB_IMM
-      };
+  if op >= ARM_OP[#addImm] && op <= ARM_OP[#subsImm] {
+    sh_ok = i.shift == 0 || i.shift == A64_LIM[#shift12];
+    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || i.imm < 0 || i.imm > A64_LIM[#imm12Max] || !sh_ok {
+      NO_REG
+    } else {
+      base = if op == ARM_OP[#addImm] { A64_BASE[#addImm] } else if op == ARM_OP[#subsImm] {
+        A64_BASE[#subsImm]
+      } else { A64_BASE[#subImm] };
       bitOr(
         base,
         bitOr(
-          bf(i.shift div A64_SHIFT_12, A64_SH_IMM12_LSL, 1),
+          bf(i.shift div A64_LIM[#shift12], A64_BIT[#shImm12Lsl], 1),
           bitOr(
-            bf(i.imm, A64_SH_IMM12, A64_W_IMM12),
-            bitOr(bf(i.rn, A64_SH_RN, A64_W_REG), bf(i.rd, 0, A64_W_REG)),
+            bf(i.imm, A64_BIT[#shImm12], A64_BIT[#wImm12]),
+            bitOr(bf(i.rn, A64_BIT[#shRn], A64_BIT[#wReg]), bf(i.rd, 0, A64_BIT[#wReg])),
           ),
         ),
       )
     }
-  } else if op == ARM_SUB_EXT_SP {
-    if !arm_ok_r(i.rd) || !arm_ok_r(i.rn) || !arm_ok_r(i.rm) || i.shift < 0 || i.shift > A64_EXT_SHIFT_MAX {
-      NO_REG
-    } else {
+  } else if op == ARM_OP[#subExtSp] {
+    if !arm_ok_r(i.rd)
+      || !arm_ok_r(i.rn)
+      || !arm_ok_r(i.rm)
+      || i.shift < 0
+      || i.shift > A64_LIM[#extShiftMax] { NO_REG } else {
       bitOr(
-        A64_BASE_SUB_EXT_UXTX,
+        A64_BASE[#subExtUxtx],
         bitOr(
-          bf(i.rm, A64_SH_RM, A64_W_REG),
+          bf(i.rm, A64_BIT[#shRm], A64_BIT[#wReg]),
           bitOr(
-            bf(i.shift, A64_SH_IMM12, A64_W_EXT_SH),
-            bitOr(bf(i.rn, A64_SH_RN, A64_W_REG), bf(i.rd, 0, A64_W_REG)),
+            bf(i.shift, A64_BIT[#shImm12], A64_BIT[#wExtSh]),
+            bitOr(bf(i.rn, A64_BIT[#shRn], A64_BIT[#wReg]), bf(i.rd, 0, A64_BIT[#wReg])),
           ),
         ),
       )
     }
-  } else if op >= ARM_STP_PRE && op <= ARM_LDP_D_OFF {
-    is_ldp = op == ARM_LDP_POST || op == ARM_LDP_OFF || op == ARM_LDP_D_OFF;
+  } else if op >= ARM_OP[#stpPre] && op <= ARM_OP[#ldpDOff] {
+    is_ldp = op == ARM_OP[#ldpPost] || op == ARM_OP[#ldpOff] || op == ARM_OP[#ldpDOff];
     if !arm_ok_r(i.rd)
       || !arm_ok_r(i.rn)
       || !arm_ok_r(i.ra)
       || is_ldp && i.rd == i.ra
-      || bitAnd(i.imm, WORD_ALIGN_MASK) != 0
-      || i.imm < A64_STP_MIN_OFF
-      || i.imm > ARM64_STP_MAX_OFF { NO_REG } else {
-      base = if op == ARM_STP_PRE { A64_BASE_STP_PRE } else if op == ARM_LDP_POST {
-        A64_BASE_LDP_POST
-      } else if op == ARM_STP_OFF { A64_BASE_STP_OFF } else if op == ARM_LDP_OFF {
-        A64_BASE_LDP_OFF
-      } else if op == ARM_STP_D_OFF { A64_BASE_STP_D_OFF } else { A64_BASE_LDP_D_OFF };
-      simm7 = bitAnd(i.imm div WORD_BYTES, A64_SIMM7_MASK);
+      || bitAnd(i.imm, ABI_GEOM[#wordAlignMask]) != 0
+      || i.imm < A64_LIM[#stpMinOff]
+      || i.imm > A64_ARCH[#stpMaxOff] { NO_REG } else {
+      base = if op == ARM_OP[#stpPre] { A64_BASE[#stpPre] } else if op == ARM_OP[#ldpPost] {
+        A64_BASE[#ldpPost]
+      } else if op == ARM_OP[#stpOff] { A64_BASE[#stpOff] } else if op == ARM_OP[#ldpOff] {
+        A64_BASE[#ldpOff]
+      } else if op == ARM_OP[#stpDOff] { A64_BASE[#stpDOff] } else { A64_BASE[#ldpDOff] };
+      simm7 = bitAnd(i.imm div ABI_GEOM[#wordBytes], A64_LIM[#simm7Mask]);
       bitOr(
         base,
         bitOr(
-          bf(simm7, A64_SH_SIMM7, A64_W_SIMM7),
+          bf(simm7, A64_BIT[#shSimm7], A64_BIT[#wSimm7]),
           bitOr(
-            bf(i.ra, A64_SH_RA, A64_W_REG),
-            bitOr(bf(i.rn, A64_SH_RN, A64_W_REG), bf(i.rd, 0, A64_W_REG)),
+            bf(i.ra, A64_BIT[#shRa], A64_BIT[#wReg]),
+            bitOr(bf(i.rn, A64_BIT[#shRn], A64_BIT[#wReg]), bf(i.rd, 0, A64_BIT[#wReg])),
           ),
         ),
       )
@@ -287,66 +192,66 @@ arm64_encode_word(i: ArmInst) -> int {
 }
 
 local arm64_dec_pair_mem(w: int) -> ArmInst | #decodeError {
-  top10 = bitAnd(w, A64_MASK_TOP10);
-  top9 = bitAnd(w, A64_MASK_TOP9);
-  if top10 == A64_BASE_STP_PRE
-    || top10 == A64_BASE_LDP_POST
-    || top10 == A64_BASE_STP_OFF
-    || top10 == A64_BASE_LDP_OFF
-    || top10 == A64_BASE_STP_D_OFF
-    || top10 == A64_BASE_LDP_D_OFF {
-    op = if top10 == A64_BASE_STP_PRE { ARM_STP_PRE } else if top10 == A64_BASE_LDP_POST {
-      ARM_LDP_POST
-    } else if top10 == A64_BASE_STP_OFF { ARM_STP_OFF } else if top10 == A64_BASE_LDP_OFF {
-      ARM_LDP_OFF
-    } else if top10 == A64_BASE_STP_D_OFF { ARM_STP_D_OFF } else { ARM_LDP_D_OFF };
-    is_ld = op == ARM_LDP_POST || op == ARM_LDP_OFF || op == ARM_LDP_D_OFF;
-    rd = ub(w, 0, A64_W_REG);
-    ra = ub(w, A64_SH_RA, A64_W_REG);
+  top10 = bitAnd(w, A64_MASK[#top10]);
+  top9 = bitAnd(w, A64_MASK[#top9]);
+  if top10 == A64_BASE[#stpPre]
+    || top10 == A64_BASE[#ldpPost]
+    || top10 == A64_BASE[#stpOff]
+    || top10 == A64_BASE[#ldpOff]
+    || top10 == A64_BASE[#stpDOff]
+    || top10 == A64_BASE[#ldpDOff] {
+    op = if top10 == A64_BASE[#stpPre] { ARM_OP[#stpPre] } else if top10 == A64_BASE[#ldpPost] {
+      ARM_OP[#ldpPost]
+    } else if top10 == A64_BASE[#stpOff] { ARM_OP[#stpOff] } else if top10 == A64_BASE[#ldpOff] {
+      ARM_OP[#ldpOff]
+    } else if top10 == A64_BASE[#stpDOff] { ARM_OP[#stpDOff] } else { ARM_OP[#ldpDOff] };
+    is_ld = op == ARM_OP[#ldpPost] || op == ARM_OP[#ldpOff] || op == ARM_OP[#ldpDOff];
+    rd = ub(w, 0, A64_BIT[#wReg]);
+    ra = ub(w, A64_BIT[#shRa], A64_BIT[#wReg]);
     if is_ld && rd == ra then #decodeError else ArmInst(
       op:,
       rd:,
-      rn: ub(w, A64_SH_RN, A64_W_REG),
+      rn: ub(w, A64_BIT[#shRn], A64_BIT[#wReg]),
       rm: 0,
       ra:,
-      imm: sb(w, A64_SH_SIMM7, A64_W_SIMM7) * WORD_BYTES,
+      imm: sb(w, A64_BIT[#shSimm7], A64_BIT[#wSimm7]) * ABI_GEOM[#wordBytes],
       cond: 0,
       shift: 0,
     )
-  } else if top10 == A64_BASE_STR_GP
-    || top10 == A64_BASE_LDR_GP
-    || top10 == A64_BASE_STR_FP
-    || top10 == A64_BASE_LDR_FP {
-    op = if top10 == A64_BASE_STR_GP { ARM_STR_OFF } else if top10 == A64_BASE_LDR_GP {
-      ARM_LDR_OFF
-    } else if top10 == A64_BASE_STR_FP { ARM_STR_D_OFF } else { ARM_LDR_D_OFF };
+  } else if top10 == A64_BASE[#strGp]
+    || top10 == A64_BASE[#ldrGp]
+    || top10 == A64_BASE[#strFp]
+    || top10 == A64_BASE[#ldrFp] {
+    op = if top10 == A64_BASE[#strGp] { ARM_OP[#strOff] } else if top10 == A64_BASE[#ldrGp] {
+      ARM_OP[#ldrOff]
+    } else if top10 == A64_BASE[#strFp] { ARM_OP[#strDOff] } else { ARM_OP[#ldrDOff] };
     ArmInst(
       op:,
-      rd: ub(w, 0, A64_W_REG),
-      rn: ub(w, A64_SH_RN, A64_W_REG),
+      rd: ub(w, 0, A64_BIT[#wReg]),
+      rn: ub(w, A64_BIT[#shRn], A64_BIT[#wReg]),
       rm: 0,
       ra: 0,
-      imm: ub(w, A64_SH_IMM12, A64_W_IMM12) * WORD_BYTES,
+      imm: ub(w, A64_BIT[#shImm12], A64_BIT[#wImm12]) * ABI_GEOM[#wordBytes],
       cond: 0,
       shift: 0,
     )
-  } else if top9 == A64_BASE_MOVZ || top9 == A64_BASE_MOVK {
+  } else if top9 == A64_BASE[#movz] || top9 == A64_BASE[#movk] {
     ArmInst(
-      op: if top9 == A64_BASE_MOVZ then ARM_MOVZ else ARM_MOVK,
-      rd: ub(w, 0, A64_W_REG),
+      op: if top9 == A64_BASE[#movz] then ARM_OP[#movz] else ARM_OP[#movk],
+      rd: ub(w, 0, A64_BIT[#wReg]),
       rn: 0,
       rm: 0,
       ra: 0,
-      imm: ub(w, A64_SH_RN, A64_W_IMM16),
+      imm: ub(w, A64_BIT[#shRn], A64_BIT[#wImm16]),
       cond: 0,
-      shift: ub(w, A64_SH_HW, 2) * A64_SHIFT_16,
+      shift: ub(w, A64_BIT[#shHw], 2) * A64_LIM[#shift16],
     )
-  } else if bitAnd(w, A64_MASK_EOR) == A64_BASE_EOR {
+  } else if bitAnd(w, A64_MASK[#eor]) == A64_BASE[#eor] {
     ArmInst(
-      op: ARM_EOR_RR,
-      rd: ub(w, 0, A64_W_REG),
-      rn: ub(w, A64_SH_RN, A64_W_REG),
-      rm: ub(w, A64_SH_RM, A64_W_REG),
+      op: ARM_OP[#eorRr],
+      rd: ub(w, 0, A64_BIT[#wReg]),
+      rn: ub(w, A64_BIT[#shRn], A64_BIT[#wReg]),
+      rm: ub(w, A64_BIT[#shRm], A64_BIT[#wReg]),
       ra: 0,
       imm: 0,
       cond: 0,
@@ -357,69 +262,69 @@ local arm64_dec_pair_mem(w: int) -> ArmInst | #decodeError {
 
 /// Exact inverse decoder of a 32-bit AArch64 frame/`__chkstk` instruction word (`#decodeError` on mismatch).
 arm64_decode_word(w: int) -> ArmInst | #decodeError {
-  top9 = bitAnd(w, A64_MASK_TOP9);
-  if w == A64_ENC_RET_X30 {
-    ArmInst(op: ARM_RET, rd: 0, rn: A64_LR, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0)
-  } else if w == A64_ENC_MSR_DIT_0 || w == A64_ENC_MSR_DIT_1 {
+  top9 = bitAnd(w, A64_MASK[#top9]);
+  if w == A64_BASE[#retX30] {
+    ArmInst(op: ARM_OP[#ret], rd: 0, rn: A64_GPR[#lr], rm: 0, ra: 0, imm: 0, cond: 0, shift: 0)
+  } else if w == A64_BASE[#msrDit0] || w == A64_BASE[#msrDit1] {
     ArmInst(
-      op: ARM_MSR_DIT,
+      op: ARM_OP[#msrDit],
       rd: 0,
       rn: 0,
       rm: 0,
       ra: 0,
-      imm: ub(w, A64_SH_DIT_IMM, A64_W_COND),
+      imm: ub(w, A64_BIT[#shDitImm], A64_BIT[#wCond]),
       cond: 0,
       shift: 0,
     )
-  } else if bitAnd(w, A64_MASK_TOP6) == A64_BASE_BL {
+  } else if bitAnd(w, A64_MASK[#top6]) == A64_BASE[#bl] {
     ArmInst(
-      op: ARM_BL,
+      op: ARM_OP[#bl],
       rd: 0,
       rn: 0,
       rm: 0,
       ra: 0,
-      imm: sb(w, 0, A64_W_IMM26) * ARM64_INSN_BYTES,
+      imm: sb(w, 0, A64_BIT[#wImm26]) * A64_ARCH[#insnBytes],
       cond: 0,
       shift: 0,
     )
-  } else if bitAnd(w, A64_MASK_TOP8) == A64_BASE_BCOND
-    && ub(w, A64_W_COND, 1) == 0
-    && ub(w, 0, A64_W_COND) <= A64_COND_MAX {
+  } else if bitAnd(w, A64_MASK[#top8]) == A64_BASE[#bcond]
+    && ub(w, A64_BIT[#wCond], 1) == 0
+    && ub(w, 0, A64_BIT[#wCond]) <= A64_LIM[#condMax] {
     ArmInst(
-      op: ARM_B_COND,
+      op: ARM_OP[#bCond],
       rd: 0,
       rn: 0,
       rm: 0,
       ra: 0,
-      imm: sb(w, A64_SH_RN, A64_W_IMM19) * ARM64_INSN_BYTES,
-      cond: ub(w, 0, A64_W_COND),
+      imm: sb(w, A64_BIT[#shRn], A64_BIT[#wImm19]) * A64_ARCH[#insnBytes],
+      cond: ub(w, 0, A64_BIT[#wCond]),
       shift: 0,
     )
-  } else if top9 == A64_BASE_ADD_IMM || top9 == A64_BASE_SUB_IMM || top9 == A64_BASE_SUBS_IMM {
-    op = if top9 == A64_BASE_ADD_IMM { ARM_ADD_IMM } else if top9 == A64_BASE_SUBS_IMM { ARM_SUBS_IMM } else {
-      ARM_SUB_IMM
-    };
+  } else if top9 == A64_BASE[#addImm] || top9 == A64_BASE[#subImm] || top9 == A64_BASE[#subsImm] {
+    op = if top9 == A64_BASE[#addImm] { ARM_OP[#addImm] } else if top9 == A64_BASE[#subsImm] {
+      ARM_OP[#subsImm]
+    } else { ARM_OP[#subImm] };
     ArmInst(
       op:,
-      rd: ub(w, 0, A64_W_REG),
-      rn: ub(w, A64_SH_RN, A64_W_REG),
+      rd: ub(w, 0, A64_BIT[#wReg]),
+      rn: ub(w, A64_BIT[#shRn], A64_BIT[#wReg]),
       rm: 0,
       ra: 0,
-      imm: ub(w, A64_SH_IMM12, A64_W_IMM12),
+      imm: ub(w, A64_BIT[#shImm12], A64_BIT[#wImm12]),
       cond: 0,
-      shift: ub(w, A64_SH_IMM12_LSL, 1) * A64_SHIFT_12,
+      shift: ub(w, A64_BIT[#shImm12Lsl], 1) * A64_LIM[#shift12],
     )
-  } else if bitAnd(w, A64_MASK_SUB_EXT) == A64_BASE_SUB_EXT_UXTX
-    && ub(w, A64_SH_IMM12, A64_W_EXT_SH) <= A64_EXT_SHIFT_MAX {
+  } else if bitAnd(w, A64_MASK[#subExt]) == A64_BASE[#subExtUxtx]
+    && ub(w, A64_BIT[#shImm12], A64_BIT[#wExtSh]) <= A64_LIM[#extShiftMax] {
     ArmInst(
-      op: ARM_SUB_EXT_SP,
-      rd: ub(w, 0, A64_W_REG),
-      rn: ub(w, A64_SH_RN, A64_W_REG),
-      rm: ub(w, A64_SH_RM, A64_W_REG),
+      op: ARM_OP[#subExtSp],
+      rd: ub(w, 0, A64_BIT[#wReg]),
+      rn: ub(w, A64_BIT[#shRn], A64_BIT[#wReg]),
+      rm: ub(w, A64_BIT[#shRm], A64_BIT[#wReg]),
       ra: 0,
       imm: 0,
       cond: 0,
-      shift: ub(w, A64_SH_IMM12, A64_W_EXT_SH),
+      shift: ub(w, A64_BIT[#shImm12], A64_BIT[#wExtSh]),
     )
   } else { arm64_dec_pair_mem(w) }
 }
@@ -450,11 +355,11 @@ arm64_encode_and_verify(insts: [ArmInst]) -> ([int], bool) {
     };
   };
   dec = loop i {
-    initial .ok = enc.ok && enc.buf.len == insts.len * ARM64_INSN_BYTES;
+    initial .ok = enc.ok && enc.buf.len == insts.len * A64_ARCH[#insnBytes];
     while i < insts.len && ok;
     exp = insts[i]
       else #outOfBounds -> ArmInst(op: NO_REG, rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0);
-    match arm64_decode_word(read_u32_le(enc.buf, i * ARM64_INSN_BYTES)) {
+    match arm64_decode_word(read_u32_le(enc.buf, i * A64_ARCH[#insnBytes])) {
       #decodeError -> {
         ok' = false;
       },
@@ -470,22 +375,67 @@ arm64_encode_and_verify(insts: [ArmInst]) -> ([int], bool) {
 /// probing downward in 4 KiB steps via `x16`/`x17`) and verifies `decode(encode(inst)) == inst`.
 emit_win_arm64_chkstk() -> ([int], int, bool) {
   insts = [
-    ArmInst(op: ARM_ADD_IMM, rd: A64_IP0, rn: A64_SP, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
-    ArmInst(op: ARM_ADD_IMM, rd: A64_IP1, rn: A64_X15, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
-    ArmInst(op: ARM_SUB_IMM, rd: A64_IP0, rn: A64_IP0, rm: 0, ra: 0, imm: 1, cond: 0, shift: A64_SHIFT_12),
-    ArmInst(op: ARM_LDR_OFF, rd: A64_SP, rn: A64_IP0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
     ArmInst(
-      op: ARM_SUBS_IMM,
-      rd: A64_IP1,
-      rn: A64_IP1,
+      op: ARM_OP[#addImm],
+      rd: A64_GPR[#ip0],
+      rn: A64_GPR[#sp],
       rm: 0,
       ra: 0,
-      imm: CHKSTK_PAGE_UNITS,
+      imm: 0,
       cond: 0,
       shift: 0,
     ),
-    ArmInst(op: ARM_B_COND, rd: 0, rn: 0, rm: 0, ra: 0, imm: CHKSTK_LOOP_OFF, cond: A64_COND_HI, shift: 0),
-    ArmInst(op: ARM_RET, rd: 0, rn: A64_LR, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
+    ArmInst(
+      op: ARM_OP[#addImm],
+      rd: A64_GPR[#ip1],
+      rn: A64_GPR[#x15],
+      rm: 0,
+      ra: 0,
+      imm: 0,
+      cond: 0,
+      shift: 0,
+    ),
+    ArmInst(
+      op: ARM_OP[#subImm],
+      rd: A64_GPR[#ip0],
+      rn: A64_GPR[#ip0],
+      rm: 0,
+      ra: 0,
+      imm: 1,
+      cond: 0,
+      shift: A64_LIM[#shift12],
+    ),
+    ArmInst(
+      op: ARM_OP[#ldrOff],
+      rd: A64_GPR[#sp],
+      rn: A64_GPR[#ip0],
+      rm: 0,
+      ra: 0,
+      imm: 0,
+      cond: 0,
+      shift: 0,
+    ),
+    ArmInst(
+      op: ARM_OP[#subsImm],
+      rd: A64_GPR[#ip1],
+      rn: A64_GPR[#ip1],
+      rm: 0,
+      ra: 0,
+      imm: A64_LIM[#chkstkPageUnits],
+      cond: 0,
+      shift: 0,
+    ),
+    ArmInst(
+      op: ARM_OP[#bCond],
+      rd: 0,
+      rn: 0,
+      rm: 0,
+      ra: 0,
+      imm: A64_LIM[#chkstkLoopOff],
+      cond: A64_LIM[#condHi],
+      shift: 0,
+    ),
+    ArmInst(op: ARM_OP[#ret], rd: 0, rn: A64_GPR[#lr], rm: 0, ra: 0, imm: 0, cond: 0, shift: 0),
   ];
   (bytes, ok) = arm64_encode_and_verify(insts);
   (bytes, insts.len, ok)

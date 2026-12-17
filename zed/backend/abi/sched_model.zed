@@ -10,72 +10,59 @@ import consts.{NO_REG};
 
 import reg_model.{ArchRegModel};
 
-import spec.{ISA_AARCH64, ISA_WASM32, ISA_X86_64};
+import spec.{ISA_KIND};
 
 import util.{fill_i, gi, si, si_add};
 
 // --- 1. Scheduler Node Operation Kinds (`0..=10`) ---
 
-/// 1-cycle integer ALU operation (`add`/`sub`/`and`/`or`/`xor`/`shift`).
-SOP_ALU = 0;
+/// Scheduler operation classes (`0..=10`).
+SOP = {
+  #alu -> 0,
+  #mul -> 1,
+  #load -> 2,
+  #store -> 3,
+  #fpFma -> 4,
+  #cmpTest -> 5,
+  #branch -> 6,
+  #call -> 7,
+  #cryptoBarrier -> 8,
+  #spectreGuard -> 9,
+  #div -> 10,
+};
 
-/// Integer multiply (`imul` 3 cycles on x86-64, `mul`/`madd` 4 cycles on AArch64).
-SOP_MUL = 1;
+local SCHED_LAT = {
+  #x64Mul -> 3,
+  #x64Load -> 4,
+  #x64FpFma -> 4,
+  #x64Div -> 14,
+  #a64Mul -> 4,
+  #a64Load -> 4,
+  #a64FpFma -> 5,
+  #a64Div -> 14,
+  #wasmPressureLimit -> 64,
+  #wasmLoad -> 3,
+  #wasmFpFma -> 3,
+  #wasmDiv -> 10,
+  #call -> 5,
+};
 
-/// Memory load (`mov r, [mem]` / `ldr` 4 cycles; eligible for AArch64 `ldp` pairing).
-SOP_LOAD = 2;
+/// External compatibility aliases for scheduler operation classes.
+SOP_ALU = SOP[#alu];
 
-/// Memory store (`mov [mem], r` / `str` 1 cycle; eligible for AArch64 `stp` pairing).
-SOP_STORE = 3;
+SOP_MUL = SOP[#mul];
 
-/// Floating-point / SIMD FMA operation (`vfmadd*` 4 cycles on x86-64, `fmadd` 5 cycles on AArch64).
-SOP_FP_FMA = 4;
+SOP_LOAD = SOP[#load];
 
-/// Flag-producing comparison/test (`cmp`/`test` on x86-64, `adds`/`subs`/`cmp` on AArch64).
-SOP_CMP_TEST = 5;
+SOP_CMP_TEST = SOP[#cmpTest];
 
-/// Conditional branch consuming flags (`jcc` on x86-64, `b.cc` on AArch64).
-SOP_BRANCH = 6;
+SOP_BRANCH = SOP[#branch];
 
-/// Function call instruction (`call` / `bl`, 5 cycles).
-SOP_CALL = 7;
+SOP_CRYPTO_BARRIER = SOP[#cryptoBarrier];
 
-/// `@cryptosafe` hardware timing barrier (`DOIT` / `msr dit` boundary — strictly non-reorderable).
-SOP_CRYPTO_BARRIER = 8;
-
-/// `@cryptosafe` branchless `select_spectre_guard` (`cmov`+barrier / `csel`+`csdb`).
-SOP_SPECTRE_GUARD = 9;
-
-/// Hardware integer division (`idiv` / `sdiv`, 14 cycles).
-SOP_DIV = 10;
+SOP_SPECTRE_GUARD = SOP[#spectreGuard];
 
 // --- 2. Private Architectural Latency & Pressure Constants ---
-
-local X64_LAT_MUL = 3;
-
-local X64_LAT_LOAD = 4;
-
-local X64_LAT_FP_FMA = 4;
-
-local X64_LAT_DIV = 14;
-
-local A64_LAT_MUL = 4;
-
-local A64_LAT_LOAD = 4;
-
-local A64_LAT_FP_FMA = 5;
-
-local A64_LAT_DIV = 14;
-
-local WASM_PRESSURE_LIMIT = 64;
-
-local WASM_LAT_LOAD = 3;
-
-local WASM_LAT_FP_FMA = 3;
-
-local WASM_LAT_DIV = 10;
-
-local LAT_CALL = 5;
 
 /// Declarative per-architecture scheduling parameters derived from [ArchRegModel].
 struct ArchSchedModel {
@@ -110,47 +97,47 @@ struct SchedBlock {
 /// Constructs [ArchSchedModel] strictly from [reg_model] (setting pressure limits to `allocatable - 2`).
 arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
   isa = reg_model.abi.isa_id;
-  if isa == ISA_X86_64 {
+  if isa == ISA_KIND[#x86_64] {
     ArchSchedModel(
-      isa_id: ISA_X86_64,
+      isa_id: ISA_KIND[#x86_64],
       gpr_pressure_limit: reg_model.pressure_gpr_limit,
       vec_pressure_limit: reg_model.pressure_vec_limit,
       lat_alu: 1,
-      lat_mul: X64_LAT_MUL,
-      lat_load: X64_LAT_LOAD,
+      lat_mul: SCHED_LAT[#x64Mul],
+      lat_load: SCHED_LAT[#x64Load],
       lat_store: 1,
-      lat_fp_fma: X64_LAT_FP_FMA,
-      lat_div: X64_LAT_DIV,
+      lat_fp_fma: SCHED_LAT[#x64FpFma],
+      lat_div: SCHED_LAT[#x64Div],
       fuse_cmp_branch: true,
       pair_ldp_stp: false,
       has_doit_dit_barrier: true,
     )
-  } else if isa == ISA_AARCH64 {
+  } else if isa == ISA_KIND[#aarch64] {
     ArchSchedModel(
-      isa_id: ISA_AARCH64,
+      isa_id: ISA_KIND[#aarch64],
       gpr_pressure_limit: reg_model.pressure_gpr_limit,
       vec_pressure_limit: reg_model.pressure_vec_limit,
       lat_alu: 1,
-      lat_mul: A64_LAT_MUL,
-      lat_load: A64_LAT_LOAD,
+      lat_mul: SCHED_LAT[#a64Mul],
+      lat_load: SCHED_LAT[#a64Load],
       lat_store: 1,
-      lat_fp_fma: A64_LAT_FP_FMA,
-      lat_div: A64_LAT_DIV,
+      lat_fp_fma: SCHED_LAT[#a64FpFma],
+      lat_div: SCHED_LAT[#a64Div],
       fuse_cmp_branch: true,
       pair_ldp_stp: true,
       has_doit_dit_barrier: true,
     )
   } else {
     ArchSchedModel(
-      isa_id: ISA_WASM32,
-      gpr_pressure_limit: WASM_PRESSURE_LIMIT,
-      vec_pressure_limit: WASM_PRESSURE_LIMIT,
+      isa_id: ISA_KIND[#wasm32],
+      gpr_pressure_limit: SCHED_LAT[#wasmPressureLimit],
+      vec_pressure_limit: SCHED_LAT[#wasmPressureLimit],
       lat_alu: 1,
       lat_mul: 2,
-      lat_load: WASM_LAT_LOAD,
+      lat_load: SCHED_LAT[#wasmLoad],
       lat_store: 1,
-      lat_fp_fma: WASM_LAT_FP_FMA,
-      lat_div: WASM_LAT_DIV,
+      lat_fp_fma: SCHED_LAT[#wasmFpFma],
+      lat_div: SCHED_LAT[#wasmDiv],
       fuse_cmp_branch: false,
       pair_ldp_stp: false,
       has_doit_dit_barrier: false,
@@ -159,11 +146,11 @@ arch_sched_model_from_reg(reg_model: ArchRegModel) -> ArchSchedModel {
 }
 
 /// Returns architectural cycle latency for scheduler operation [op] under [model] (`O(1)` zero-alloc).
-sched_op_latency(model: ArchSchedModel, op: int) -> int = if op == SOP_ALU { model.lat_alu } else if op
-  == SOP_MUL { model.lat_mul } else if op == SOP_LOAD { model.lat_load } else if op == SOP_STORE {
+sched_op_latency(model: ArchSchedModel, op: int) -> int = if op == SOP[#alu] { model.lat_alu } else if op
+  == SOP[#mul] { model.lat_mul } else if op == SOP[#load] { model.lat_load } else if op == SOP[#store] {
   model.lat_store
-} else if op == SOP_FP_FMA { model.lat_fp_fma } else if op == SOP_CALL { LAT_CALL } else if op
-  == SOP_SPECTRE_GUARD { 2 } else if op == SOP_DIV { model.lat_div } else { 1 };
+} else if op == SOP[#fpFma] { model.lat_fp_fma } else if op == SOP[#call] { SCHED_LAT[#call] } else if op
+  == SOP[#spectreGuard] { 2 } else if op == SOP[#div] { model.lat_div } else { 1 };
 
 /// Precomputed `O(N)` CSR successor graph, downward critical-path heights, and `@cryptosafe` barrier epochs.
 struct DagMeta {
@@ -228,7 +215,7 @@ build_csr_meta(model: ArchSchedModel, blk: SchedBlock) -> (DagMeta, [int], [int]
     ind' = si(ind, u, cnt);
     scnt' = si_add(si_add(si_add(scnt, d0, 1), d1, 1), od, 1);
     ru' = si_add(si_add(ru, d0, 1), d1, 1);
-    if blk.cryptosafe && gi(blk.ops, u, 0) == SOP_CRYPTO_BARRIER {
+    if blk.cryptosafe && gi(blk.ops, u, 0) == SOP[#cryptoBarrier] {
       ep' = si(ep, u, cur_ep + 1);
       cur_ep' = cur_ep + 2;
     } else {
@@ -298,7 +285,7 @@ verify_schedule(blk: SchedBlock, order: [int]) -> bool {
         initial .ep = fill_i(n, 0);
         initial cur = 0;
         while u < n;
-        if blk.cryptosafe && gi(blk.ops, u, 0) == SOP_CRYPTO_BARRIER {
+        if blk.cryptosafe && gi(blk.ops, u, 0) == SOP[#cryptoBarrier] {
           ep' = si(ep, u, cur + 1);
           cur' = cur + 2;
         } else {
@@ -319,9 +306,9 @@ verify_schedule(blk: SchedBlock, order: [int]) -> bool {
         } else if blk.cryptosafe {
           if pu > 0 && gi(ep_arr, gi(order, pu - 1, 0), 0) > gi(ep_arr, u, 0) {
             ok' = false;
-          } else if gi(blk.ops, u, 0) == SOP_SPECTRE_GUARD
+          } else if gi(blk.ops, u, 0) == SOP[#spectreGuard]
             && d0 >= 0
-            && gi(blk.ops, d0, NO_REG) == SOP_CMP_TEST
+            && gi(blk.ops, d0, NO_REG) == SOP[#cmpTest]
             && gi(pos_st.pos, d0, NO_REG) + 1 != pu {
             ok' = false;
           };

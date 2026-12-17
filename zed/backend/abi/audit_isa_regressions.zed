@@ -6,55 +6,16 @@
 
 import call_frame.{synthesize_call_frame};
 
-import consts.{
-  A64_FP,
-  A64_SP,
-  A64_V8,
-  A64_V9,
-  A64_V10,
-  A64_V11,
-  A64_V12,
-  A64_V13,
-  A64_V14,
-  A64_V15,
-  A64_X19,
-  A64_X20,
-  ARM64_INSN_BYTES,
-  DEFAULT_BEGIN_RVA,
-  DEFAULT_XDATA_RVA,
-  NO_REG,
-  STACK_ALIGN_BYTES,
-  WIN64_SHADOW_BYTES,
-  WIN_PAGE_BYTES,
-  X64_RBX,
-  X64_XMM0,
-  X64_XMM5,
-  X64_XMM6,
-};
+import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, NO_REG, X64_GPR, X64_XMM};
 
-import inst_arm64.{
-  ARM_LDP_D_OFF,
-  ARM_LDP_OFF,
-  ARM_LDP_POST,
-  ARM_STP_OFF,
-  ArmInst,
-  arm64_decode_word,
-  arm64_encode_word,
-};
+import inst_arm64.{ARM_OP, ArmInst, arm64_decode_word, arm64_encode_word};
 
-import inst_x64.{X64_XORPS_RR, x64_decode_inst};
+import inst_x64.{X64_OP, x64_decode_inst};
 
-import seh_arm64.{
-  ARM64_PDATA_MAX_FRAME_UNITS,
-  ARM64_PDATA_SH_CR,
-  ARM64_PDATA_SH_FRAME,
-  ARM64_PDATA_SH_REGF,
-  ARM64_PDATA_SH_REGI,
-  ARM64_UW_REG_2BIT_MASK,
-};
+import seh_arm64.{ARM64_SEH, ARM64_UW};
 
 import seh_cfi.{
-  DW_CFA_DEF_CFA,
+  DW_CFA,
   emit_dwarf_cfi_data,
   emit_win64_seh,
   emit_win_arm64_seh,
@@ -62,26 +23,24 @@ import seh_cfi.{
   x64_dwarf_reg,
 };
 
-import spec.{
-  TARGET_AARCH64_LINUX,
-  TARGET_AARCH64_WINDOWS,
-  TARGET_WASM32_WASI,
-  TARGET_X86_64_LINUX,
-  TARGET_X86_64_WINDOWS,
-  abi_spec_for_target,
-};
+import spec.{TARGET_ID, abi_spec_for_target};
 
 import util.{gi, read_u32_le};
 
-local PDATA_REGF_MASK = 7;
-
-local PDATA_REGI_MASK = 15;
-
-local EPILOGUE_DECODE_CAP = 64;
+local ISA_AUDIT = {
+  #pdataRegfMask -> 7,
+  #pdataRegiMask -> 15,
+  #epilogueDecodeCap -> 64,
+  #largeXmmOff -> 1048576,
+  #largeXmmAlloc -> 1048608,
+  #arm64PackOkFrame -> 496,
+  #arm64OverStpFrame -> 512,
+  #uwopOpNibbleMask -> 15,
+};
 
 /// Regression test for Bug 1: Wasm32 shadow-stack prologue/epilogue must encode `fb >= 64` with SLEB128.
 reg_bug1_wasm32_sleb_frame(local_bytes: int) -> (int, int, int, int) {
-  match abi_spec_for_target(TARGET_WASM32_WASI) {
+  match abi_spec_for_target(TARGET_ID[#wasm32Wasi]) {
     #invalidTarget -> (NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
       f = synthesize_call_frame(spec, [], [], local_bytes, 0, true, false);
@@ -100,63 +59,63 @@ reg_bug1_wasm32_sleb_frame(local_bytes: int) -> (int, int, int, int) {
 reg_bug2_arm64_odd_fp_ldp(_k: int) -> (int, int, int, bool, bool) {
   e_d = arm64_encode_word(
     ArmInst(
-      op: ARM_LDP_D_OFF,
-      rd: A64_V8,
-      rn: A64_SP,
+      op: ARM_OP[#ldpDOff],
+      rd: A64_VEC[#v8],
+      rn: A64_GPR[#sp],
       rm: 0,
-      ra: A64_V8,
-      imm: STACK_ALIGN_BYTES,
+      ra: A64_VEC[#v8],
+      imm: ABI_GEOM[#stackAlignBytes],
       cond: 0,
       shift: 0,
     ),
   );
   e_g = arm64_encode_word(
     ArmInst(
-      op: ARM_LDP_OFF,
-      rd: A64_X19,
-      rn: A64_SP,
+      op: ARM_OP[#ldpOff],
+      rd: A64_GPR[#x19],
+      rn: A64_GPR[#sp],
       rm: 0,
-      ra: A64_X19,
-      imm: STACK_ALIGN_BYTES,
+      ra: A64_GPR[#x19],
+      imm: ABI_GEOM[#stackAlignBytes],
       cond: 0,
       shift: 0,
     ),
   );
   e_p = arm64_encode_word(
     ArmInst(
-      op: ARM_LDP_POST,
-      rd: A64_FP,
-      rn: A64_SP,
+      op: ARM_OP[#ldpPost],
+      rd: A64_GPR[#fp],
+      rn: A64_GPR[#sp],
       rm: 0,
-      ra: A64_FP,
-      imm: STACK_ALIGN_BYTES,
+      ra: A64_GPR[#fp],
+      imm: ABI_GEOM[#stackAlignBytes],
       cond: 0,
       shift: 0,
     ),
   );
-  match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Linux]) {
     #invalidTarget -> (e_d, e_g, e_p, false, false),
     spec -> {
       f = synthesize_call_frame(
         spec,
-        [A64_X19, A64_X20],
-        [A64_V8, A64_V9, A64_V10],
-        WIN64_SHADOW_BYTES,
+        [A64_GPR[#x19], A64_GPR[#x20]],
+        [A64_VEC[#v8], A64_VEC[#v9], A64_VEC[#v10]],
+        ABI_GEOM[#win64ShadowBytes],
         0,
         false,
         false,
       );
-      n_words = f.epilogue_bytes.len div ARM64_INSN_BYTES;
+      n_words = f.epilogue_bytes.len div A64_ARCH[#insnBytes];
       no_dup = loop i {
         initial .good = true;
         while i < n_words && good;
-        w = read_u32_le(f.epilogue_bytes, i * ARM64_INSN_BYTES);
+        w = read_u32_le(f.epilogue_bytes, i * A64_ARCH[#insnBytes]);
         match arm64_decode_word(w) {
           #decodeError -> {
             good' = false;
           },
           ins -> {
-            if ins.op == ARM_LDP_D_OFF && ins.rd == ins.ra {
+            if ins.op == ARM_OP[#ldpDOff] && ins.rd == ins.ra {
               good' = false;
             };
           },
@@ -170,18 +129,26 @@ reg_bug2_arm64_odd_fp_ldp(_k: int) -> (int, int, int, bool, bool) {
 /// Regression test for Bug 3: Windows ARM64 packed `.pdata` bitfields (`RegF = saved_fp_cnt - 1` for `2..=8`,
 /// `0` for `0`; `saved_fp_cnt == 1` falls back to full `.xdata`).
 reg_bug3_win_arm64_packed_pdata(_k: int) -> (bool, bool, int, int, int, int) {
-  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> (false, false, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      f = synthesize_call_frame(spec, [A64_X19], [A64_V8, A64_V9], WIN64_SHADOW_BYTES, 0, false, false);
-      w1 = read_u32_le(f.seh.pdata, ARM64_INSN_BYTES);
+      f = synthesize_call_frame(
+        spec,
+        [A64_GPR[#x19]],
+        [A64_VEC[#v8], A64_VEC[#v9]],
+        ABI_GEOM[#win64ShadowBytes],
+        0,
+        false,
+        false,
+      );
+      w1 = read_u32_le(f.seh.pdata, A64_ARCH[#insnBytes]);
       (
         f.seh.is_packed_arm64,
         f.roundtrip_ok,
-        bitAnd(shr(w1, ARM64_PDATA_SH_REGF), PDATA_REGF_MASK),
-        bitAnd(shr(w1, ARM64_PDATA_SH_REGI), PDATA_REGI_MASK),
-        bitAnd(shr(w1, ARM64_PDATA_SH_CR), ARM64_UW_REG_2BIT_MASK),
-        bitAnd(shr(w1, ARM64_PDATA_SH_FRAME), ARM64_PDATA_MAX_FRAME_UNITS),
+        bitAnd(shr(w1, ARM64_SEH[#pdataShRegf]), ISA_AUDIT[#pdataRegfMask]),
+        bitAnd(shr(w1, ARM64_SEH[#pdataShRegi]), ISA_AUDIT[#pdataRegiMask]),
+        bitAnd(shr(w1, ARM64_SEH[#pdataShCr]), ARM64_UW[#reg2bitMask]),
+        bitAnd(shr(w1, ARM64_SEH[#pdataShFrame]), ARM64_SEH[#pdataMaxFrameUnits]),
       )
     },
   }
@@ -190,10 +157,18 @@ reg_bug3_win_arm64_packed_pdata(_k: int) -> (bool, bool, int, int, int, int) {
 /// Regression test for Bug 4: Windows ARM64 full `.xdata` reverse-prologue order, `save_fregp`/`save_regp`
 /// packing, `set_fp (0xE1)`, `save_fplr #0 (0x40)` + `alloc_m(4096)` (no SP double-count).
 reg_bug4_win_arm64_xdata_pairs(_k: int) -> (bool, int, int, int, int, int, int) {
-  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> (false, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      seh = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, WIN_PAGE_BYTES, 10, 8, true);
+      seh = emit_win_arm64_seh(
+        ABI_GEOM[#defaultBeginRva],
+        64,
+        ABI_GEOM[#defaultXdataRva],
+        ABI_GEOM[#winPageBytes],
+        10,
+        8,
+        true,
+      );
       ok = !seh.is_packed_arm64 && verify_seh_unwind(spec, seh, 64);
       (
         ok,
@@ -211,10 +186,10 @@ reg_bug4_win_arm64_xdata_pairs(_k: int) -> (bool, int, int, int, int, int, int) 
 /// Regression test for Bug 5: AArch64 DWARF CFI ULEB128 CFA offset (`>= 128`), `DW_CFA_offset` for
 /// `x29`/`x30`/GPRs, 16-byte aligned `fp_base` for odd `saved_gprs.len`, and `DW_CFA_offset_extended`.
 reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int, int) {
-  match abi_spec_for_target(TARGET_AARCH64_LINUX) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Linux]) {
     #invalidTarget -> (NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      cfi = emit_dwarf_cfi_data(spec, [A64_X19], [A64_V8], 160);
+      cfi = emit_dwarf_cfi_data(spec, [A64_GPR[#x19]], [A64_VEC[#v8]], 160);
       (
         gi(cfi.cfa_bytes, 0, NO_REG),
         gi(cfi.cfa_bytes, 2, NO_REG),
@@ -226,57 +201,57 @@ reg_bug5_arm64_dwarf_cfi(_k: int) -> (int, int, int, int, int, int, int) {
       )
     },
   }
-} test { 0 -> (DW_CFA_DEF_CFA, 160, 1, 5, 72, 16, -128) }
+} test { 0 -> (DW_CFA[#defCfa], 160, 1, 5, 72, 16, -128) }
 
 local check_cryptosafe_tid(tid: int) -> (bool, int) = match abi_spec_for_target(tid) {
   #invalidTarget -> (false, NO_REG),
   spec -> {
-    f = synthesize_call_frame(spec, [X64_RBX], [], WIN64_SHADOW_BYTES, 0, false, true);
+    f = synthesize_call_frame(spec, [X64_GPR[#rbx]], [], ABI_GEOM[#win64ShadowBytes], 0, false, true);
     st = loop t {
       initial off = 0;
       initial .ok = f.roundtrip_ok;
       initial .xorps_dst = NO_REG;
-      while off < f.epilogue_bytes.len && ok && t < EPILOGUE_DECODE_CAP;
+      while off < f.epilogue_bytes.len && ok && t < ISA_AUDIT[#epilogueDecodeCap];
       match x64_decode_inst(f.epilogue_bytes, off) {
         #decodeError -> {
           ok' = false;
         },
         d -> {
-          if d.inst.op == X64_XORPS_RR {
+          if d.inst.op == X64_OP[#xorpsRr] {
             xorps_dst' = d.inst.dst;
           };
           off' = d.next_off;
         },
       };
     };
-    (st.ok && st.xorps_dst != X64_XMM0, st.xorps_dst)
+    (st.ok && st.xorps_dst != X64_XMM[#xmm0], st.xorps_dst)
   },
 };
 
 /// Regression test for Bug 6: `@cryptosafe` x86-64 epilogue must wipe scratch `xmm5` and never clobber `xmm0`
 /// FP return register (on both SysV AMD64 and Win64 x64).
 reg_bug6_cryptosafe_no_xmm0_wipe(_k: int) -> (bool, bool, int, int) {
-  (ok_l, d_l) = check_cryptosafe_tid(TARGET_X86_64_LINUX);
-  (ok_w, d_w) = check_cryptosafe_tid(TARGET_X86_64_WINDOWS);
+  (ok_l, d_l) = check_cryptosafe_tid(TARGET_ID[#x86_64Linux]);
+  (ok_w, d_w) = check_cryptosafe_tid(TARGET_ID[#x86_64Windows]);
   (ok_l, ok_w, d_l, d_w)
-} test { 0 -> (true, true, X64_XMM5, X64_XMM5) }
+} test { 0 -> (true, true, X64_XMM[#xmm5], X64_XMM[#xmm5]) }
 
 /// Regression test for Bug 7: Windows ARM64 `saved_fp_cnt == 1` falls back to full `.xdata` using `save_freg`
 /// (`0xDC`) + `save_reg` (`0xD0`) + `save_fplr_x`, while `saved_fp_cnt == 8` packs with `RegF=7`.
 reg_bug7_win_arm64_odd_and_single_fp_seh(_k: int) -> (bool, int, int, int, bool, int) {
-  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> (false, NO_REG, NO_REG, NO_REG, false, NO_REG),
     spec -> {
-      s1 = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 48, DEFAULT_XDATA_RVA, 64, 3, 1, false);
-      s8 = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, 128, 2, 8, false);
-      w8 = read_u32_le(s8.pdata, ARM64_INSN_BYTES);
+      s1 = emit_win_arm64_seh(ABI_GEOM[#defaultBeginRva], 48, ABI_GEOM[#defaultXdataRva], 64, 3, 1, false);
+      s8 = emit_win_arm64_seh(ABI_GEOM[#defaultBeginRva], 64, ABI_GEOM[#defaultXdataRva], 128, 2, 8, false);
+      w8 = read_u32_le(s8.pdata, A64_ARCH[#insnBytes]);
       (
         !s1.is_packed_arm64 && verify_seh_unwind(spec, s1, 48),
         gi(s1.xdata, 4, NO_REG),
         gi(s1.xdata, 6, NO_REG),
         gi(s1.xdata, 11, NO_REG),
         s8.is_packed_arm64 && verify_seh_unwind(spec, s8, 64),
-        bitAnd(shr(w8, ARM64_PDATA_SH_REGF), PDATA_REGF_MASK),
+        bitAnd(shr(w8, ARM64_SEH[#pdataShRegf]), ISA_AUDIT[#pdataRegfMask]),
       )
     },
   }
@@ -285,36 +260,67 @@ reg_bug7_win_arm64_odd_and_single_fp_seh(_k: int) -> (bool, int, int, int, bool,
 /// Regression test for Bug 7b: Windows ARM64 `RegF`, odd saves in reverse order, `save_fplr`, and
 /// `out_arg_bytes`.
 reg_bug7_win_arm64_unwind_and_out_args(_k: int) -> (int, int, bool, int, int, int, int) {
-  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> (NO_REG, NO_REG, false, NO_REG, NO_REG, NO_REG, NO_REG),
     spec -> {
-      f0 = synthesize_call_frame(spec, [A64_X19], [], WIN64_SHADOW_BYTES, 0, false, false);
+      f0 = synthesize_call_frame(spec, [A64_GPR[#x19]], [], ABI_GEOM[#win64ShadowBytes], 0, false, false);
       f8 = synthesize_call_frame(
         spec,
-        [A64_X19],
-        [A64_V8, A64_V9, A64_V10, A64_V11, A64_V12, A64_V13, A64_V14, A64_V15],
-        WIN64_SHADOW_BYTES,
+        [A64_GPR[#x19]],
+        [
+          A64_VEC[#v8],
+          A64_VEC[#v9],
+          A64_VEC[#v10],
+          A64_VEC[#v11],
+          A64_VEC[#v12],
+          A64_VEC[#v13],
+          A64_VEC[#v14],
+          A64_VEC[#v15],
+        ],
+        ABI_GEOM[#win64ShadowBytes],
         0,
         false,
         false,
       );
-      f1 = synthesize_call_frame(spec, [A64_X19], [A64_V8], WIN64_SHADOW_BYTES, 0, false, false);
-      f_odd = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, WIN_PAGE_BYTES, 3, 3, true);
-      f_out = synthesize_call_frame(
+      f1 = synthesize_call_frame(
         spec,
-        [A64_X19],
-        [A64_V8, A64_V9],
-        WIN64_SHADOW_BYTES,
-        WIN64_SHADOW_BYTES,
+        [A64_GPR[#x19]],
+        [A64_VEC[#v8]],
+        ABI_GEOM[#win64ShadowBytes],
+        0,
         false,
         false,
       );
-      stp_off = match arm64_decode_word(read_u32_le(f_out.prologue_bytes, ARM64_INSN_BYTES)) {
+      f_odd = emit_win_arm64_seh(
+        ABI_GEOM[#defaultBeginRva],
+        64,
+        ABI_GEOM[#defaultXdataRva],
+        ABI_GEOM[#winPageBytes],
+        3,
+        3,
+        true,
+      );
+      f_out = synthesize_call_frame(
+        spec,
+        [A64_GPR[#x19]],
+        [A64_VEC[#v8], A64_VEC[#v9]],
+        ABI_GEOM[#win64ShadowBytes],
+        ABI_GEOM[#win64ShadowBytes],
+        false,
+        false,
+      );
+      stp_off = match arm64_decode_word(read_u32_le(f_out.prologue_bytes, A64_ARCH[#insnBytes])) {
         #decodeError -> NO_REG,
-        ins -> if ins.op == ARM_STP_OFF then ins.imm else -2,
+        ins -> if ins.op == ARM_OP[#stpOff] then ins.imm else -2,
       };
-      rf0 = bitAnd(shr(read_u32_le(f0.seh.pdata, ARM64_INSN_BYTES), ARM64_PDATA_SH_REGF), PDATA_REGF_MASK);
-      rf8 = bitAnd(shr(read_u32_le(f8.seh.pdata, ARM64_INSN_BYTES), ARM64_PDATA_SH_REGF), PDATA_REGF_MASK);
+      rf0 = bitAnd(
+        shr(read_u32_le(f0.seh.pdata, A64_ARCH[#insnBytes]), ARM64_SEH[#pdataShRegf]),
+        ISA_AUDIT[#pdataRegfMask],
+      );
+      rf8 = bitAnd(
+        shr(read_u32_le(f8.seh.pdata, A64_ARCH[#insnBytes]), ARM64_SEH[#pdataShRegf]),
+        ISA_AUDIT[#pdataRegfMask],
+      );
       no_pack1 = !f1.seh.is_packed_arm64 && f8.seh.is_packed_arm64 && !f_out.seh.is_packed_arm64;
       g4 = gi(f_odd.xdata, 4, NO_REG);
       g8 = gi(f_odd.xdata, 8, NO_REG);
@@ -324,27 +330,17 @@ reg_bug7_win_arm64_unwind_and_out_args(_k: int) -> (int, int, bool, int, int, in
   }
 } test { 0 -> (0, 7, true, 220, 208, 64, 32) }
 
-local LARGE_XMM_OFF = 1048576;
-
-local LARGE_XMM_ALLOC = 1048608;
-
-local ARM64_PACK_OK_FRAME = 496;
-
-local ARM64_OVER_STP_FRAME = 512;
-
-local UWOP_OP_NIBBLE_MASK = 15;
-
 /// Regression test for Bug 8: SysV AMD64 leaf frame with non-empty `saved_vecs` must NOT use the red zone,
 /// because `MOVAPS [RSP + 0], XMM6` with `sub_rsp == 0` would overwrite saved `RBP` and the return address.
 reg_bug8_sysv_leaf_saved_vecs_no_redzone(_k: int) -> (bool, bool, bool, bool) {
-  match abi_spec_for_target(TARGET_X86_64_LINUX) {
+  match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
     #invalidTarget -> (false, false, false, false),
     spec -> {
-      f = synthesize_call_frame(spec, [], [X64_XMM6], STACK_ALIGN_BYTES, 0, true, false);
+      f = synthesize_call_frame(spec, [], [X64_XMM[#xmm6]], ABI_GEOM[#stackAlignBytes], 0, true, false);
       (
         f.red_zone_used == 0,
         f.frame_bytes > 0,
-        bitAnd(f.frame_bytes, STACK_ALIGN_BYTES - 1) == 0,
+        bitAnd(f.frame_bytes, ABI_GEOM[#stackAlignBytes] - 1) == 0,
         f.roundtrip_ok,
       )
     },
@@ -354,27 +350,35 @@ reg_bug8_sysv_leaf_saved_vecs_no_redzone(_k: int) -> (bool, bool, bool, bool) {
 /// Regression test for Bug 9: Windows ARM64 SEH must fall back to unpacked `.xdata` whenever
 /// `frame_bytes > ARM64_STP_MAX_OFF` (`504`), matching `build_arm64_alloc`'s 2-instruction `SUB SP` + `STP`.
 reg_bug9_win_arm64_seh_over_stp_max_unpacked(_k: int) -> (bool, bool, bool, bool, bool) {
-  match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+  match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
     #invalidTarget -> (false, false, false, false, false),
     spec -> {
-      f = synthesize_call_frame(spec, [A64_X19], [], ARM64_OVER_STP_FRAME, 0, false, false);
+      f = synthesize_call_frame(spec, [A64_GPR[#x19]], [], ISA_AUDIT[#arm64OverStpFrame], 0, false, false);
       s_over = emit_win_arm64_seh(
-        DEFAULT_BEGIN_RVA,
+        ABI_GEOM[#defaultBeginRva],
         64,
-        DEFAULT_XDATA_RVA,
-        ARM64_OVER_STP_FRAME,
+        ABI_GEOM[#defaultXdataRva],
+        ISA_AUDIT[#arm64OverStpFrame],
         1,
         0,
         false,
       );
-      s_ok = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, ARM64_PACK_OK_FRAME, 1, 0, false);
+      s_ok = emit_win_arm64_seh(
+        ABI_GEOM[#defaultBeginRva],
+        64,
+        ABI_GEOM[#defaultXdataRva],
+        ISA_AUDIT[#arm64PackOkFrame],
+        1,
+        0,
+        false,
+      );
       code_len = f.prologue_bytes.len + f.epilogue_bytes.len;
       (
         !f.seh.is_packed_arm64,
         verify_seh_unwind(spec, f.seh, code_len) && f.roundtrip_ok,
         !s_over.is_packed_arm64 && verify_seh_unwind(spec, s_over, 64),
         s_ok.is_packed_arm64 && verify_seh_unwind(spec, s_ok, 64),
-        bitAnd(f.frame_bytes, STACK_ALIGN_BYTES - 1) == 0,
+        bitAnd(f.frame_bytes, ABI_GEOM[#stackAlignBytes] - 1) == 0,
       )
     },
   }
@@ -383,32 +387,48 @@ reg_bug9_win_arm64_seh_over_stp_max_unpacked(_k: int) -> (bool, bool, bool, bool
 /// Regression test for Bug 10: Win64 SEH must emit `UWOP_SAVE_XMM128_FAR` (`9`) with an unscaled 32-bit byte
 /// offset when `xmm_stack_off > 1048560` (`65535 * 16`).
 reg_bug10_win64_seh_xmm128_far(_k: int) -> (bool, int, int) {
-  match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+  match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
     #invalidTarget -> (false, NO_REG, NO_REG),
     spec -> {
       s = emit_win64_seh(
-        DEFAULT_BEGIN_RVA,
+        ABI_GEOM[#defaultBeginRva],
         32,
-        DEFAULT_XDATA_RVA,
+        ABI_GEOM[#defaultXdataRva],
         12,
-        LARGE_XMM_ALLOC,
+        ISA_AUDIT[#largeXmmAlloc],
         [],
         [],
         4,
-        [X64_XMM6],
-        [LARGE_XMM_OFF],
+        [X64_XMM[#xmm6]],
+        [ISA_AUDIT[#largeXmmOff]],
         [12],
       );
-      op = bitAnd(gi(s.xdata, 5, 0), UWOP_OP_NIBBLE_MASK);
+      op = bitAnd(gi(s.xdata, 5, 0), ISA_AUDIT[#uwopOpNibbleMask]);
       off32 = read_u32_le(s.xdata, 6);
       (verify_seh_unwind(spec, s, 32), op, off32)
     },
   }
-} test { 0 -> (true, 9, LARGE_XMM_OFF) }
+} test { 0 -> (true, 9, ISA_AUDIT[#largeXmmOff]) }
 
 /// Regression test for negative ARM64 SEH inputs (must not pack corrupted `.pdata`) and x64 DWARF RSI/RDI.
 reg_bug11_arm64_seh_neg_and_dwarf_reg(_k: int) -> (bool, bool, int, int) {
-  s_neg_frame = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, -16, 0, 0, false);
-  s_neg_gpr = emit_win_arm64_seh(DEFAULT_BEGIN_RVA, 64, DEFAULT_XDATA_RVA, 32, -1, 0, false);
+  s_neg_frame = emit_win_arm64_seh(
+    ABI_GEOM[#defaultBeginRva],
+    64,
+    ABI_GEOM[#defaultXdataRva],
+    -16,
+    0,
+    0,
+    false,
+  );
+  s_neg_gpr = emit_win_arm64_seh(
+    ABI_GEOM[#defaultBeginRva],
+    64,
+    ABI_GEOM[#defaultXdataRva],
+    32,
+    -1,
+    0,
+    false,
+  );
   (!s_neg_frame.is_packed_arm64, !s_neg_gpr.is_packed_arm64, x64_dwarf_reg(6), x64_dwarf_reg(7))
 } test { 0 -> (true, true, 4, 5) }

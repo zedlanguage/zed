@@ -1,484 +1,260 @@
 //! Shared architectural register, byte-codec, ABI geometry, and allocator constants for `zed/backend/abi/`.
 //!
 //! Pure module (`PortCaps = []`). Centralizes domain constants across the 6 ABI profiles, instruction codecs,
-//! SEH/CFI unwind emitters, register allocator, and list scheduler.
-
-// --- 1. Sentinel & Fixed-Width Byte/Bit Codec Constants ---
+//! SEH/CFI unwind emitters, register allocator, and list scheduler using total singleton-key constant maps.
 
 /// Sentinel value indicating no register, no slot, or no dependency.
 NO_REG = -1;
 
-/// Low-byte mask (`0xFF`).
-BYTE_MASK = 0xFF;
-
-/// Unsigned byte modulus (`256`).
-BYTE_MOD = 256;
-
-/// Signed byte sign bit (`128`).
-BYTE_SIGN_BIT = 128;
-
-/// Minimum signed 8-bit integer (`-128`).
-I8_MIN = -128;
-
-/// Maximum signed 8-bit integer (`127`).
-I8_MAX = 127;
-
-/// Low 16-bit mask (`0xFFFF`).
-U16_MASK = 0xFFFF;
-
-/// Maximum unsigned 32-bit integer (`0xFFFF_FFFF`).
-U32_MAX = 0xFFFF_FFFF;
-
-/// Unsigned 32-bit modulus (`2^32`).
-U32_MOD = 0x1_0000_0000;
-
-/// Signed 32-bit sign bit (`0x8000_0000`).
-I32_SIGN_BIT = 0x8000_0000;
-
-/// Minimum signed 32-bit integer (`-2^31`).
-I32_MIN = -2147483648;
-
-/// Maximum signed 32-bit integer (`2^31 - 1`).
-I32_MAX = 2147483647;
-
-/// Little-endian byte-1 shift (`8` bits).
-LE_SHIFT_B1 = 8;
-
-/// Little-endian byte-2 shift (`16` bits).
-LE_SHIFT_B2 = 16;
-
-/// Little-endian byte-3 shift (`24` bits).
-LE_SHIFT_B3 = 24;
-
-/// Maximum valid bit index in a 32-bit register mask (`31`).
-MASK_BIT_MAX = 31;
-
-/// ULEB128/SLEB128 7-bit payload mask (`0x7F`).
-LEB_LOW7_MASK = 0x7F;
-
-/// ULEB128/SLEB128 continuation bit (`0x80`).
-LEB_CONT_BIT = 0x80;
-
-/// SLEB128 sign bit within a 7-bit chunk (`0x40`).
-LEB_SIGN_BIT = 0x40;
-
-/// ULEB128/SLEB128 shift per byte (`7` bits).
-LEB_SHIFT = 7;
-
-// --- 2. x86-64 Architectural Register IDs ---
-
-/// x86-64 GPR `rax` (`0`).
-X64_RAX = 0;
-
-/// x86-64 GPR `rcx` (`1`).
-X64_RCX = 1;
-
-/// x86-64 GPR `rdx` (`2`).
-X64_RDX = 2;
-
-/// x86-64 GPR `rbx` (`3`).
-X64_RBX = 3;
-
-/// x86-64 GPR `rsp` (`4`).
-X64_RSP = 4;
-
-/// x86-64 GPR `rbp` (`5`).
-X64_RBP = 5;
-
-/// x86-64 GPR `rsi` (`6`).
-X64_RSI = 6;
-
-/// x86-64 GPR `rdi` (`7`).
-X64_RDI = 7;
-
-/// x86-64 GPR `r8` (`8`).
-X64_R8 = 8;
-
-/// x86-64 GPR `r9` (`9`).
-X64_R9 = 9;
-
-/// x86-64 GPR `r10` (`10`).
-X64_R10 = 10;
-
-/// x86-64 GPR `r11` (`11`).
-X64_R11 = 11;
-
-/// x86-64 GPR `r12` (`12`).
-X64_R12 = 12;
-
-/// x86-64 GPR `r13` (`13`).
-X64_R13 = 13;
-
-/// x86-64 GPR `r14` (`14`).
-X64_R14 = 14;
-
-/// x86-64 GPR `r15` (`15`).
-X64_R15 = 15;
-
-/// Number of x86-64 architectural GPRs (`16`).
-X64_GPR_COUNT = 16;
-
-/// Full 16-bit mask covering all x86-64 GPRs (`0xFFFF`).
-X64_GPR_MASK = 0xFFFF;
-
-/// x86-64 vector register `xmm0` (`0`).
-X64_XMM0 = 0;
-
-/// x86-64 vector register `xmm1` (`1`).
-X64_XMM1 = 1;
-
-/// x86-64 vector register `xmm2` (`2`).
-X64_XMM2 = 2;
-
-/// x86-64 vector register `xmm3` (`3`).
-X64_XMM3 = 3;
-
-/// x86-64 vector register `xmm4` (`4`).
-X64_XMM4 = 4;
-
-/// x86-64 vector register `xmm5` (`5`).
-X64_XMM5 = 5;
-
-/// x86-64 vector register `xmm6` (`6`).
-X64_XMM6 = 6;
-
-/// x86-64 vector register `xmm7` (`7`).
-X64_XMM7 = 7;
-
-/// x86-64 vector register `xmm8` (`8`).
-X64_XMM8 = 8;
-
-/// x86-64 vector register `xmm9` (`9`).
-X64_XMM9 = 9;
-
-/// x86-64 vector register `xmm10` (`10`).
-X64_XMM10 = 10;
-
-/// x86-64 vector register `xmm11` (`11`).
-X64_XMM11 = 11;
-
-/// x86-64 vector register `xmm12` (`12`).
-X64_XMM12 = 12;
-
-/// x86-64 vector register `xmm13` (`13`).
-X64_XMM13 = 13;
-
-/// x86-64 vector register `xmm14` (`14`).
-X64_XMM14 = 14;
-
-/// x86-64 vector register `xmm15` (`15`).
-X64_XMM15 = 15;
-
-/// Number of x86-64 architectural XMM registers (`16`).
-X64_VEC_COUNT = 16;
-
-/// Full 16-bit mask covering all x86-64 XMM registers (`0xFFFF`).
-X64_VEC_MASK = 0xFFFF;
-
-/// Clobber mask for x86-64 `idiv` (`rax | rdx = 0x5`).
-X64_IDIV_CLOBBER_MASK = 0x5;
-
-/// Single-byte x86-64 `ret` opcode (`0xC3`).
-X64_RET_OPCODE = 0xC3;
-
-// --- 3. AArch64 Architectural Register IDs ---
-
-/// AArch64 GPR `x0` (`0`).
-A64_X0 = 0;
-
-/// AArch64 GPR `x1` (`1`).
-A64_X1 = 1;
-
-/// AArch64 GPR `x2` (`2`).
-A64_X2 = 2;
-
-/// AArch64 GPR `x3` (`3`).
-A64_X3 = 3;
-
-/// AArch64 GPR `x4` (`4`).
-A64_X4 = 4;
-
-/// AArch64 GPR `x5` (`5`).
-A64_X5 = 5;
-
-/// AArch64 GPR `x6` (`6`).
-A64_X6 = 6;
-
-/// AArch64 GPR `x7` (`7`).
-A64_X7 = 7;
-
-/// AArch64 GPR `x8` (indirect result / Linux syscall nr, `8`).
-A64_X8 = 8;
-
-/// AArch64 GPR `x9` (`9`).
-A64_X9 = 9;
-
-/// AArch64 GPR `x10` (`10`).
-A64_X10 = 10;
-
-/// AArch64 GPR `x11` (`11`).
-A64_X11 = 11;
-
-/// AArch64 GPR `x12` (`12`).
-A64_X12 = 12;
-
-/// AArch64 GPR `x13` (`13`).
-A64_X13 = 13;
-
-/// AArch64 GPR `x14` (`14`).
-A64_X14 = 14;
-
-/// AArch64 GPR `x15` (`15`).
-A64_X15 = 15;
-
-/// AArch64 intra-procedure scratch `x16` (`ip0`, `16`).
-A64_IP0 = 16;
-
-/// AArch64 intra-procedure scratch `x17` (`ip1`, `17`).
-A64_IP1 = 17;
-
-/// AArch64 platform register `x18` (reserved on Apple ARM64 / Windows ARM64, `18`).
-A64_X18 = 18;
-
-/// AArch64 callee-saved GPR `x19` (`19`).
-A64_X19 = 19;
-
-/// AArch64 callee-saved GPR `x20` (`20`).
-A64_X20 = 20;
-
-/// AArch64 callee-saved GPR `x21` (`21`).
-A64_X21 = 21;
-
-/// AArch64 callee-saved GPR `x22` (`22`).
-A64_X22 = 22;
-
-/// AArch64 callee-saved GPR `x23` (`23`).
-A64_X23 = 23;
-
-/// AArch64 callee-saved GPR `x24` (`24`).
-A64_X24 = 24;
-
-/// AArch64 callee-saved GPR `x25` (`25`).
-A64_X25 = 25;
-
-/// AArch64 callee-saved GPR `x26` (`26`).
-A64_X26 = 26;
-
-/// AArch64 callee-saved GPR `x27` (`27`).
-A64_X27 = 27;
-
-/// AArch64 callee-saved GPR `x28` (`28`).
-A64_X28 = 28;
-
-/// AArch64 frame pointer `x29` (`fp`, `29`).
-A64_FP = 29;
-
-/// AArch64 link register `x30` (`lr`, `30`).
-A64_LR = 30;
-
-/// AArch64 stack pointer / zero register encoding (`31`).
-A64_SP = 31;
-
-/// Number of AArch64 architectural GPR encodings (`32`).
-A64_GPR_COUNT = 32;
-
-/// Full 32-bit mask covering all AArch64 GPR encodings (`0xFFFF_FFFF`).
-A64_GPR_MASK = 0xFFFF_FFFF;
-
-/// AArch64 FP/SIMD register `v0` (`0`).
-A64_V0 = 0;
-
-/// AArch64 FP/SIMD register `v1` (`1`).
-A64_V1 = 1;
-
-/// AArch64 FP/SIMD register `v2` (`2`).
-A64_V2 = 2;
-
-/// AArch64 FP/SIMD register `v3` (`3`).
-A64_V3 = 3;
-
-/// AArch64 FP/SIMD register `v4` (`4`).
-A64_V4 = 4;
-
-/// AArch64 FP/SIMD register `v5` (`5`).
-A64_V5 = 5;
-
-/// AArch64 FP/SIMD register `v6` (`6`).
-A64_V6 = 6;
-
-/// AArch64 FP/SIMD register `v7` (`7`).
-A64_V7 = 7;
-
-/// AArch64 callee-saved FP/SIMD register `v8` (`8`).
-A64_V8 = 8;
-
-/// AArch64 callee-saved FP/SIMD register `v9` (`9`).
-A64_V9 = 9;
-
-/// AArch64 callee-saved FP/SIMD register `v10` (`10`).
-A64_V10 = 10;
-
-/// AArch64 callee-saved FP/SIMD register `v11` (`11`).
-A64_V11 = 11;
-
-/// AArch64 callee-saved FP/SIMD register `v12` (`12`).
-A64_V12 = 12;
-
-/// AArch64 callee-saved FP/SIMD register `v13` (`13`).
-A64_V13 = 13;
-
-/// AArch64 callee-saved FP/SIMD register `v14` (`14`).
-A64_V14 = 14;
-
-/// AArch64 callee-saved FP/SIMD register `v15` (`15`).
-A64_V15 = 15;
-
-/// AArch64 scratch FP/SIMD register `v31` (`31`).
-A64_V31 = 31;
-
-/// Number of AArch64 architectural FP/SIMD registers (`32`).
-A64_VEC_COUNT = 32;
-
-/// Full 32-bit mask covering all AArch64 FP/SIMD registers (`0xFFFF_FFFF`).
-A64_VEC_MASK = 0xFFFF_FFFF;
-
-// --- 4. ABI Geometry, Alignment, Platform & Mach-O Relocation Constants ---
-
-/// Machine word / 64-bit GPR spill slot width in bytes (`8`).
-WORD_BYTES = 8;
-
-/// 128-bit vector spill slot width in bytes (`16`).
-VEC_SPILL_BYTES = 16;
-
-/// Stack alignment requirement across all 6 ABI profiles (`16` bytes).
-STACK_ALIGN_BYTES = 16;
-
-/// Bitmask for checking 16-byte alignment (`15`).
-STACK_ALIGN_MASK = 15;
-
-/// Bitmask for checking 8-byte alignment (`7`).
-WORD_ALIGN_MASK = 7;
-
-/// Windows x64 caller-allocated shadow space (`32` bytes).
-WIN64_SHADOW_BYTES = 32;
-
-/// System V AMD64 leaf-function red zone (`128` bytes).
-SYSV_RED_ZONE_BYTES = 128;
-
-/// Windows guard-page size / `__chkstk` probe threshold (`4096` bytes).
-WIN_PAGE_BYTES = 4096;
-
-/// Windows ARM64 `__chkstk` unit divisor (`x15 = frame_bytes / 16`).
-WIN_ARM64_CHKSTK_UNIT = 16;
-
-/// macOS `mmap` `MAP_JIT` flag (`0x0800`).
-MAP_JIT_FLAG = 0x0800;
-
-/// AArch64 fixed instruction width in bytes (`4`).
-ARM64_INSN_BYTES = 4;
-
-/// Maximum signed 7-bit scaled offset for AArch64 64-bit `STP`/`LDP` (`504` bytes).
-ARM64_STP_MAX_OFF = 504;
-
-/// Byte length of the Windows ARM64 `__chkstk` probe sequence (`28` bytes = 7 instructions).
-ARM64_CHKSTK_BYTES = 28;
-
-/// Default synthetic function begin RVA for SEH unit synthesis (`0x1000`).
-DEFAULT_BEGIN_RVA = 0x1000;
-
-/// Default synthetic `.xdata` RVA for SEH unit synthesis (`0x2000`).
-DEFAULT_XDATA_RVA = 0x2000;
-
-/// Mach-O `ARM64_RELOC_BRANCH26` relocation type (`2`).
-ARM64_RELOC_BRANCH26 = 2;
-
-/// Mach-O `ARM64_RELOC_PAGE21` relocation type (`3`).
-ARM64_RELOC_PAGE21 = 3;
-
-/// Mach-O `ARM64_RELOC_PAGEOFF12` relocation type (`4`).
-ARM64_RELOC_PAGEOFF12 = 4;
-
-/// Mach-O `ARM64_RELOC_GOT_LOAD_PAGE21` relocation type (`5`).
-ARM64_RELOC_GOT_LOAD_PAGE21 = 5;
-
-/// Mach-O `ARM64_RELOC_GOT_LOAD_PAGEOFF12` relocation type (`6`).
-ARM64_RELOC_GOT_LOAD_PAGEOFF12 = 6;
-
-// --- 5. Register Allocator Heap & Packing Constants ---
-
-/// Packed heap key multiplier for 20-bit virtual register IDs (`2^20 = 1048576`).
-RA_VID_MULT = 1048576;
-
-/// Packed heap key bitmask for 20-bit virtual register IDs (`0xFFFFF`).
-RA_VID_MASK = 0xFFFFF;
-
-/// Packed active-heap bit shift for 5-bit pool slot (`5`).
-RA_SLOT_SHIFT = 5;
-
-/// Packed active-heap multiplier for 5-bit pool slot (`32`).
-RA_SLOT_MULT = 32;
-
-/// Packed active-heap bitmask for 5-bit pool slot (`31`).
-RA_SLOT_MASK = 31;
-
-/// Packed active-heap bit shift for interval end position (`25`).
-RA_END_SHIFT = 25;
-
-/// Upper bound on fixed-clobber entries scanned per interval (`32`).
-RA_CLOBBER_SCAN_LIMIT = 32;
-
-/// Maximum architectural physical register count per bank (`32`).
-RA_MAX_PHYS_REGS = 32;
-
-/// Number of fixed-point copy-hint propagation passes (`3`).
-RA_HINT_PROP_PASSES = 3;
-
-// --- 6. Precomputed ABI Register Bitmasks & Probe Constants ---
-
-/// SysV AMD64 callee-saved GPR mask (`rbx, rbp, r12..r15`).
-X64_SYSV_CALLEE_GPR_MASK = 0xF028;
-
-/// Win64 x64 callee-saved GPR mask (`rbx, rbp, rsi, rdi, r12..r15`).
-X64_WIN64_CALLEE_GPR_MASK = 0xF0E8;
-
-/// Win64 x64 callee-saved vector mask (`xmm6..xmm15`).
-X64_WIN64_CALLEE_VEC_MASK = 0xFFC0;
-
-/// x86-64 reserved GPR mask (`rsp, rbp`).
-X64_RESERVED_GPR_MASK = 0x0030;
-
-/// AArch64 callee-saved GPR mask (`x19..x30`).
-A64_CALLEE_GPR_MASK = 0x7FF8_0000;
-
-/// AArch64 callee-saved vector mask (`v8..v15`).
-A64_CALLEE_VEC_MASK = 0xFF00;
-
-/// AAPCS64 Linux reserved GPR mask (`x16, x17, x29, x30, sp`).
-A64_RESERVED_GPR_MASK = 0xE003_0000;
-
-/// Apple/Windows ARM64 reserved GPR mask (`x16, x17, x18, x29, x30, sp`).
-A64_RESERVED_X18_GPR_MASK = 0xE007_0000;
+/// Fixed-width byte, integer-range, little-endian shift, and LEB128 codec constants.
+CODEC = {
+  #byteMask -> 0xFF,
+  #byteMod -> 256,
+  #byteSignBit -> 128,
+  #i8Min -> -128,
+  #i8Max -> 127,
+  #u16Mask -> 0xFFFF,
+  #u32Max -> 0xFFFF_FFFF,
+  #u32Mod -> 0x1_0000_0000,
+  #i32SignBit -> 0x8000_0000,
+  #i32Min -> -2147483648,
+  #i32Max -> 2147483647,
+  #leShiftB1 -> 8,
+  #leShiftB2 -> 16,
+  #leShiftB3 -> 24,
+  #maskBitMax -> 31,
+  #lebLow7Mask -> 0x7F,
+  #lebContBit -> 0x80,
+  #lebSignBit -> 0x40,
+  #lebShift -> 7,
+};
+
+/// x86-64 architectural GPR IDs (`0..=15`).
+X64_GPR = {
+  #rax -> 0,
+  #rcx -> 1,
+  #rdx -> 2,
+  #rbx -> 3,
+  #rsp -> 4,
+  #rbp -> 5,
+  #rsi -> 6,
+  #rdi -> 7,
+  #r8 -> 8,
+  #r9 -> 9,
+  #r10 -> 10,
+  #r11 -> 11,
+  #r12 -> 12,
+  #r13 -> 13,
+  #r14 -> 14,
+  #r15 -> 15,
+};
+
+/// x86-64 architectural XMM register IDs (`0..=15`).
+X64_XMM = {
+  #xmm0 -> 0,
+  #xmm1 -> 1,
+  #xmm2 -> 2,
+  #xmm3 -> 3,
+  #xmm4 -> 4,
+  #xmm5 -> 5,
+  #xmm6 -> 6,
+  #xmm7 -> 7,
+  #xmm8 -> 8,
+  #xmm9 -> 9,
+  #xmm10 -> 10,
+  #xmm11 -> 11,
+  #xmm12 -> 12,
+  #xmm13 -> 13,
+  #xmm14 -> 14,
+  #xmm15 -> 15,
+};
+
+/// x86-64 architectural register-bank counts, clobber/callee-saved masks, and `ret` opcode.
+X64_ARCH = {
+  #gprCount -> 16,
+  #gprMask -> 0xFFFF,
+  #vecCount -> 16,
+  #vecMask -> 0xFFFF,
+  #idivClobberMask -> 0x5,
+  #retOpcode -> 0xC3,
+  #sysvCalleeGprMask -> 0xF028,
+  #win64CalleeGprMask -> 0xF0E8,
+  #win64CalleeVecMask -> 0xFFC0,
+  #reservedGprMask -> 0x0030,
+};
+
+/// AArch64 architectural GPR IDs (`x0..x28`, `fp=29`, `lr=30`, `sp=31`).
+A64_GPR = {
+  #x0 -> 0,
+  #x1 -> 1,
+  #x2 -> 2,
+  #x3 -> 3,
+  #x4 -> 4,
+  #x5 -> 5,
+  #x6 -> 6,
+  #x7 -> 7,
+  #x8 -> 8,
+  #x9 -> 9,
+  #x10 -> 10,
+  #x11 -> 11,
+  #x12 -> 12,
+  #x13 -> 13,
+  #x14 -> 14,
+  #x15 -> 15,
+  #ip0 -> 16,
+  #ip1 -> 17,
+  #x18 -> 18,
+  #x19 -> 19,
+  #x20 -> 20,
+  #x21 -> 21,
+  #x22 -> 22,
+  #x23 -> 23,
+  #x24 -> 24,
+  #x25 -> 25,
+  #x26 -> 26,
+  #x27 -> 27,
+  #x28 -> 28,
+  #fp -> 29,
+  #lr -> 30,
+  #sp -> 31,
+};
+
+/// AArch64 architectural FP/SIMD register IDs (`v0..v15`, `v31`).
+A64_VEC = {
+  #v0 -> 0,
+  #v1 -> 1,
+  #v2 -> 2,
+  #v3 -> 3,
+  #v4 -> 4,
+  #v5 -> 5,
+  #v6 -> 6,
+  #v7 -> 7,
+  #v8 -> 8,
+  #v9 -> 9,
+  #v10 -> 10,
+  #v11 -> 11,
+  #v12 -> 12,
+  #v13 -> 13,
+  #v14 -> 14,
+  #v15 -> 15,
+  #v31 -> 31,
+};
+
+/// AArch64 architectural register-bank counts, ABI masks, and fixed instruction geometry.
+A64_ARCH = {
+  #gprCount -> 32,
+  #gprMask -> 0xFFFF_FFFF,
+  #vecCount -> 32,
+  #vecMask -> 0xFFFF_FFFF,
+  #calleeGprMask -> 0x7FF8_0000,
+  #calleeVecMask -> 0xFF00,
+  #reservedGprMask -> 0xE003_0000,
+  #reservedX18GprMask -> 0xE007_0000,
+  #insnBytes -> 4,
+  #stpMaxOff -> 504,
+  #chkstkBytes -> 28,
+};
+
+/// Shared ABI stack, alignment, shadow-space, red-zone, guard-page, and synthetic SEH RVA constants.
+ABI_GEOM = {
+  #wordBytes -> 8,
+  #vecSpillBytes -> 16,
+  #stackAlignBytes -> 16,
+  #stackAlignMask -> 15,
+  #wordAlignMask -> 7,
+  #win64ShadowBytes -> 32,
+  #sysvRedZoneBytes -> 128,
+  #winPageBytes -> 4096,
+  #winArm64ChkstkUnit -> 16,
+  #mapJitFlag -> 0x0800,
+  #defaultBeginRva -> 0x1000,
+  #defaultXdataRva -> 0x2000,
+};
+
+/// Mach-O `ARM64_RELOC_*` relocation type codes.
+ARM64_RELOC = { #branch26 -> 2, #page21 -> 3, #pageoff12 -> 4, #gotLoadPage21 -> 5, #gotLoadPageoff12 -> 6 };
+
+/// Register allocator heap-key packing, bit-shift, and search-limit constants.
+RA_PACK = {
+  #vidMult -> 1048576,
+  #vidMask -> 0xFFFFF,
+  #slotShift -> 5,
+  #slotMult -> 32,
+  #slotMask -> 31,
+  #endShift -> 25,
+  #clobberScanLimit -> 32,
+  #maxPhysRegs -> 32,
+  #hintPropPasses -> 3,
+};
 
 /// AArch64 standard GPR argument registers (`x0..x7`).
-A64_ARG_GPRS: [int] = [A64_X0, A64_X1, A64_X2, A64_X3, A64_X4, A64_X5, A64_X6, A64_X7];
+A64_ARG_GPRS: [int] = [
+  A64_GPR[#x0],
+  A64_GPR[#x1],
+  A64_GPR[#x2],
+  A64_GPR[#x3],
+  A64_GPR[#x4],
+  A64_GPR[#x5],
+  A64_GPR[#x6],
+  A64_GPR[#x7],
+];
 
 /// AArch64 standard vector argument registers (`v0..v7`).
-A64_ARG_VECS: [int] = [A64_V0, A64_V1, A64_V2, A64_V3, A64_V4, A64_V5, A64_V6, A64_V7];
+A64_ARG_VECS: [int] = [
+  A64_VEC[#v0],
+  A64_VEC[#v1],
+  A64_VEC[#v2],
+  A64_VEC[#v3],
+  A64_VEC[#v4],
+  A64_VEC[#v5],
+  A64_VEC[#v6],
+  A64_VEC[#v7],
+];
 
 /// SysV AMD64 vector argument registers (`xmm0..xmm7`).
-X64_SYSV_ARG_VECS: [int] = [X64_XMM0, X64_XMM1, X64_XMM2, X64_XMM3, X64_XMM4, X64_XMM5, X64_XMM6, X64_XMM7];
+X64_SYSV_ARG_VECS: [int] = [
+  X64_XMM[#xmm0],
+  X64_XMM[#xmm1],
+  X64_XMM[#xmm2],
+  X64_XMM[#xmm3],
+  X64_XMM[#xmm4],
+  X64_XMM[#xmm5],
+  X64_XMM[#xmm6],
+  X64_XMM[#xmm7],
+];
 
 /// AArch64 Linux raw `svc #0` syscall argument registers (`x0..x5`).
-A64_SYSCALL_GPRS: [int] = [A64_X0, A64_X1, A64_X2, A64_X3, A64_X4, A64_X5];
+A64_SYSCALL_GPRS: [int] = [
+  A64_GPR[#x0],
+  A64_GPR[#x1],
+  A64_GPR[#x2],
+  A64_GPR[#x3],
+  A64_GPR[#x4],
+  A64_GPR[#x5],
+];
 
 /// AArch64 HFA vector return registers (`v0..v3`).
-A64_RET_VECS: [int] = [A64_V0, A64_V1, A64_V2, A64_V3];
+A64_RET_VECS: [int] = [A64_VEC[#v0], A64_VEC[#v1], A64_VEC[#v2], A64_VEC[#v3]];
 
 /// SysV AMD64 GPR argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
-X64_SYSV_ARG_GPRS: [int] = [X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9];
+X64_SYSV_ARG_GPRS: [int] = [
+  X64_GPR[#rdi],
+  X64_GPR[#rsi],
+  X64_GPR[#rdx],
+  X64_GPR[#rcx],
+  X64_GPR[#r8],
+  X64_GPR[#r9],
+];
 
 /// Win64 x64 GPR argument registers (`rcx, rdx, r8, r9`).
-X64_WIN64_ARG_GPRS: [int] = [X64_RCX, X64_RDX, X64_R8, X64_R9];
+X64_WIN64_ARG_GPRS: [int] = [X64_GPR[#rcx], X64_GPR[#rdx], X64_GPR[#r8], X64_GPR[#r9]];
 
 /// Linux x86-64 raw `syscall` argument registers (`rdi, rsi, rdx, r10, r8, r9`).
-X64_SYSCALL_GPRS: [int] = [X64_RDI, X64_RSI, X64_RDX, X64_R10, X64_R8, X64_R9];
+X64_SYSCALL_GPRS: [int] = [
+  X64_GPR[#rdi],
+  X64_GPR[#rsi],
+  X64_GPR[#rdx],
+  X64_GPR[#r10],
+  X64_GPR[#r8],
+  X64_GPR[#r9],
+];

@@ -3,126 +3,39 @@
 //!
 //! Pure module (`PortCaps = []`). Enforces strict `decode(encode(inst)) == inst` round-trip bijectivity.
 
-import consts.{
-  BYTE_MASK,
-  BYTE_MOD,
-  BYTE_SIGN_BIT,
-  NO_REG,
-  STACK_ALIGN_BYTES,
-  WIN_PAGE_BYTES,
-  WORD_BYTES,
-  X64_R10,
-  X64_R11,
-  X64_RAX,
-  X64_RBP,
-  X64_RET_OPCODE,
-  X64_RSP,
-};
+import consts.{ABI_GEOM, CODEC, NO_REG, X64_ARCH, X64_GPR};
 
-import inst_consts.{
-  ALU_RI32_LEN,
-  ALU_RI8_LEN,
-  CALL_REL32_LEN,
-  CHKSTK_LOOP_REL8,
-  CHKSTK_RET_DISP,
-  EXT_SUB_RI,
-  I32_LEN,
-  OPC_0F_MOVAPS_LD,
-  OPC_0F_MOVAPS_ST,
-  OPC_0F_XORPS_RR,
-  OPC_ALU_RI32,
-  OPC_ALU_RI8,
-  OPC_CALL_REL32,
-  OPC_CMP_RR,
-  OPC_JCC_BASE,
-  OPC_JCC_MAX,
-  OPC_LEA_RM,
-  OPC_MOV_MR,
-  OPC_MOV_RI32,
-  OPC_MOV_RM,
-  OPC_POP_BASE,
-  OPC_POP_MAX,
-  OPC_PUSH_BASE,
-  OPC_SUB_RR,
-  OPC_TEST_RM,
-  OPC_TWO_BYTE,
-  OPC_XOR_RR,
-  X64_CC_JA,
-  X64_CC_MAX,
-  X64_MOD_DISP32,
-  X64_MOD_DISP8,
-  X64_MOD_REG,
-  X64_MOD_REG_BITS,
-  X64_MOD_SHIFT,
-  X64_REG_HI_MUL,
-  X64_REG_LO_MASK,
-  X64_REG_MAX,
-  X64_REG_SHIFT,
-  X64_REX_BASE,
-  X64_REX_MAX,
-  X64_SIB_BASE_RSP,
-};
+import inst_consts.{X64_ENC, X64_OPC};
 
 import util.{fits_i32, fits_i8, gi, push_u32_le, read_i32_le};
 
 // --- 1. x86-64 Frame / `__chkstk` Instruction Tags (`0..=18`) ---
 
-/// Push 64-bit GPR (`push r64`).
-X64_PUSH_R = 0;
+/// x86-64 frame / `__chkstk` instruction opcode tags (`0..=18`).
+X64_OP = {
+  #pushR -> 0,
+  #popR -> 1,
+  #movRr -> 2,
+  #subRi -> 3,
+  #addRi -> 4,
+  #subRr -> 5,
+  #cmpRr -> 6,
+  #xorRr -> 7,
+  #movRi32 -> 8,
+  #leaMem -> 9,
+  #loadMem -> 10,
+  #storeMem -> 11,
+  #testMem -> 12,
+  #movapsStore -> 13,
+  #movapsLoad -> 14,
+  #callRel32 -> 15,
+  #jccRel8 -> 16,
+  #ret -> 17,
+  #xorpsRr -> 18,
+};
 
-/// Pop 64-bit GPR (`pop r64`).
-X64_POP_R = 1;
-
-/// Move 64-bit GPR-to-GPR (`mov r64, r64`).
-X64_MOV_RR = 2;
-
-/// Subtract signed immediate from 64-bit GPR (`sub r64, imm`).
-X64_SUB_RI = 3;
-
-/// Add signed immediate to 64-bit GPR (`add r64, imm`).
-X64_ADD_RI = 4;
-
-/// Subtract 64-bit GPR from GPR (`sub r64, r64`).
-X64_SUB_RR = 5;
-
-/// Compare 64-bit GPRs (`cmp r64, r64`).
-X64_CMP_RR = 6;
-
-/// Bitwise XOR 64-bit GPRs (`xor r64, r64`).
-X64_XOR_RR = 7;
-
-/// Move sign-extended 32-bit immediate into 64-bit GPR (`mov r64, imm32`).
-X64_MOV_RI32 = 8;
-
-/// Load effective address (`lea r64, [base + disp]`).
-X64_LEA_MEM = 9;
-
-/// Load 64-bit GPR from memory (`mov r64, [base + disp]`).
-X64_LOAD_MEM = 10;
-
-/// Store 64-bit GPR to memory (`mov [base + disp], r64`).
-X64_STORE_MEM = 11;
-
-/// Test memory against GPR (`test [base + disp], r64`).
-X64_TEST_MEM = 12;
-
-/// Aligned 128-bit XMM store (`movaps [base + disp], xmm`).
-X64_MOVAPS_STORE = 13;
-
-/// Aligned 128-bit XMM load (`movaps xmm, [base + disp]`).
-X64_MOVAPS_LOAD = 14;
-
-/// Near relative 32-bit call (`call rel32`).
-X64_CALL_REL32 = 15;
-
-/// Short conditional jump (`jcc rel8`).
-X64_JCC_REL8 = 16;
-
-/// Near return (`ret`).
-X64_RET = 17;
-
-/// Bitwise XOR XMM registers (`xorps xmm, xmm`).
-X64_XORPS_RR = 18;
+/// External compatibility alias for `X64_OP[#subRi]`.
+X64_SUB_RI = X64_OP[#subRi];
 
 /// Canonical x86-64 instruction for prologue/epilogue/`__chkstk` synthesis and round-trip decode.
 struct X64Inst { op: int, dst: int, src: int, disp: int, imm: int, cc: int }
@@ -130,77 +43,80 @@ struct X64Inst { op: int, dst: int, src: int, disp: int, imm: int, cc: int }
 /// Result of decoding one canonical x86-64 instruction at a byte offset.
 struct X64Dec { inst: X64Inst, next_off: int }
 
-local x64_reg_ok(r: int) -> bool = r >= 0 && r <= X64_REG_MAX;
+local x64_reg_ok(r: int) -> bool = r >= 0 && r <= X64_ENC[#regMax];
 
 local x64_rex(buf: [int], w: int, r: int, b: int, force: bool) -> [int] {
-  v = X64_REX_BASE + shl(w, X64_REG_SHIFT) + shl(shr(r, X64_REG_SHIFT), 2) + shr(b, X64_REG_SHIFT);
-  if force || v != X64_REX_BASE then buf.push(v) else buf
+  v = X64_ENC[#rexBase]
+    + shl(w, X64_ENC[#regShift])
+    + shl(shr(r, X64_ENC[#regShift]), 2)
+    + shr(b, X64_ENC[#regShift]);
+  if force || v != X64_ENC[#rexBase] then buf.push(v) else buf
 }
 
-local x64_modrm_rr(reg: int, rm: int) -> int = X64_MOD_REG_BITS
-  + shl(bitAnd(reg, X64_REG_LO_MASK), X64_REG_SHIFT)
-  + bitAnd(rm, X64_REG_LO_MASK);
+local x64_modrm_rr(reg: int, rm: int) -> int = X64_ENC[#modRegBits]
+  + shl(bitAnd(reg, X64_ENC[#regLoMask]), X64_ENC[#regShift])
+  + bitAnd(rm, X64_ENC[#regLoMask]);
 
 local x64_emit_mem(buf: [int], reg: int, base: int, disp: int) -> [int] {
-  r3 = bitAnd(reg, X64_REG_LO_MASK);
-  b3 = bitAnd(base, X64_REG_LO_MASK);
-  sib = b3 == X64_RSP;
-  if disp == 0 && b3 != X64_RBP {
-    b0 = buf.push(shl(r3, X64_REG_SHIFT) + b3);
-    if sib then b0.push(X64_SIB_BASE_RSP) else b0
+  r3 = bitAnd(reg, X64_ENC[#regLoMask]);
+  b3 = bitAnd(base, X64_ENC[#regLoMask]);
+  sib = b3 == X64_GPR[#rsp];
+  if disp == 0 && b3 != X64_GPR[#rbp] {
+    b0 = buf.push(shl(r3, X64_ENC[#regShift]) + b3);
+    if sib then b0.push(X64_ENC[#sibBaseRsp]) else b0
   } else if fits_i8(disp) {
-    b0 = buf.push(X64_MOD_DISP8 + shl(r3, X64_REG_SHIFT) + b3);
-    b1 = if sib then b0.push(X64_SIB_BASE_RSP) else b0;
-    b1.push(bitAnd(disp, BYTE_MASK))
+    b0 = buf.push(X64_ENC[#modDisp8] + shl(r3, X64_ENC[#regShift]) + b3);
+    b1 = if sib then b0.push(X64_ENC[#sibBaseRsp]) else b0;
+    b1.push(bitAnd(disp, CODEC[#byteMask]))
   } else {
-    b0 = buf.push(X64_MOD_DISP32 + shl(r3, X64_REG_SHIFT) + b3);
-    b1 = if sib then b0.push(X64_SIB_BASE_RSP) else b0;
+    b0 = buf.push(X64_ENC[#modDisp32] + shl(r3, X64_ENC[#regShift]) + b3);
+    b1 = if sib then b0.push(X64_ENC[#sibBaseRsp]) else b0;
     push_u32_le(b1, disp)
   }
 }
 
 local x64_enc_mem_ctrl(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
-  if op == X64_LEA_MEM || op == X64_LOAD_MEM {
-    opc = if op == X64_LEA_MEM then OPC_LEA_RM else OPC_MOV_RM;
+  if op == X64_OP[#leaMem] || op == X64_OP[#loadMem] {
+    opc = if op == X64_OP[#leaMem] then X64_OPC[#leaRm] else X64_OPC[#movRm];
     if !x64_reg_ok(i.dst) || !x64_reg_ok(i.src) || !fits_i32(i.disp) then #invalidInst else x64_emit_mem(
       x64_rex(buf, 1, i.dst, i.src, true).push(opc),
       i.dst,
       i.src,
       i.disp,
     )
-  } else if op == X64_STORE_MEM || op == X64_TEST_MEM {
-    opc = if op == X64_STORE_MEM then OPC_MOV_MR else OPC_TEST_RM;
+  } else if op == X64_OP[#storeMem] || op == X64_OP[#testMem] {
+    opc = if op == X64_OP[#storeMem] then X64_OPC[#movMr] else X64_OPC[#testRm];
     if !x64_reg_ok(i.dst) || !x64_reg_ok(i.src) || !fits_i32(i.disp) then #invalidInst else x64_emit_mem(
       x64_rex(buf, 1, i.src, i.dst, true).push(opc),
       i.src,
       i.dst,
       i.disp,
     )
-  } else if op == X64_MOVAPS_STORE {
+  } else if op == X64_OP[#movapsStore] {
     if !x64_reg_ok(i.dst) || !x64_reg_ok(i.src) || !fits_i32(i.disp) then #invalidInst else x64_emit_mem(
-      x64_rex(buf, 0, i.src, i.dst, false).push(OPC_TWO_BYTE).push(OPC_0F_MOVAPS_ST),
+      x64_rex(buf, 0, i.src, i.dst, false).push(X64_OPC[#twoByte]).push(X64_OPC[#movapsSt]),
       i.src,
       i.dst,
       i.disp,
     )
-  } else if op == X64_MOVAPS_LOAD {
+  } else if op == X64_OP[#movapsLoad] {
     if !x64_reg_ok(i.dst) || !x64_reg_ok(i.src) || !fits_i32(i.disp) then #invalidInst else x64_emit_mem(
-      x64_rex(buf, 0, i.dst, i.src, false).push(OPC_TWO_BYTE).push(OPC_0F_MOVAPS_LD),
+      x64_rex(buf, 0, i.dst, i.src, false).push(X64_OPC[#twoByte]).push(X64_OPC[#movapsLd]),
       i.dst,
       i.src,
       i.disp,
     )
-  } else if op == X64_CALL_REL32 {
-    if !fits_i32(i.imm) then #invalidInst else push_u32_le(buf.push(OPC_CALL_REL32), i.imm)
-  } else if op == X64_JCC_REL8 {
-    if i.cc < 0 || i.cc > X64_CC_MAX || !fits_i8(i.imm) then #invalidInst else buf
-      .push(OPC_JCC_BASE + i.cc)
-      .push(bitAnd(i.imm, BYTE_MASK))
-  } else if op == X64_RET { buf.push(X64_RET_OPCODE) } else if op == X64_XORPS_RR {
+  } else if op == X64_OP[#callRel32] {
+    if !fits_i32(i.imm) then #invalidInst else push_u32_le(buf.push(X64_OPC[#callRel32]), i.imm)
+  } else if op == X64_OP[#jccRel8] {
+    if i.cc < 0 || i.cc > X64_ENC[#ccMax] || !fits_i8(i.imm) then #invalidInst else buf
+      .push(X64_OPC[#jccBase] + i.cc)
+      .push(bitAnd(i.imm, CODEC[#byteMask]))
+  } else if op == X64_OP[#ret] { buf.push(X64_ARCH[#retOpcode]) } else if op == X64_OP[#xorpsRr] {
     if !x64_reg_ok(i.dst) || !x64_reg_ok(i.src) then #invalidInst else x64_rex(buf, 0, i.dst, i.src, false)
-      .push(OPC_TWO_BYTE)
-      .push(OPC_0F_XORPS_RR)
+      .push(X64_OPC[#twoByte])
+      .push(X64_OPC[#xorpsRr])
       .push(x64_modrm_rr(i.dst, i.src))
   } else { #invalidInst }
 }
@@ -208,31 +124,32 @@ local x64_enc_mem_ctrl(buf: [int], i: X64Inst) -> [int] | #invalidInst {
 /// Algorithmically encodes one canonical [X64Inst] into [buf], failing closed with `#invalidInst`.
 x64_encode_into(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
-  if op == X64_PUSH_R {
+  if op == X64_OP[#pushR] {
     if !x64_reg_ok(i.src) then #invalidInst else x64_rex(buf, 0, 0, i.src, false).push(
-      OPC_PUSH_BASE + bitAnd(i.src, X64_REG_LO_MASK),
+      X64_OPC[#pushBase] + bitAnd(i.src, X64_ENC[#regLoMask]),
     )
-  } else if op == X64_POP_R {
+  } else if op == X64_OP[#popR] {
     if !x64_reg_ok(i.dst) then #invalidInst else x64_rex(buf, 0, 0, i.dst, false).push(
-      OPC_POP_BASE + bitAnd(i.dst, X64_REG_LO_MASK),
+      X64_OPC[#popBase] + bitAnd(i.dst, X64_ENC[#regLoMask]),
     )
-  } else if op == X64_MOV_RR || op == X64_SUB_RR || op == X64_CMP_RR || op == X64_XOR_RR {
-    opc = if op == X64_MOV_RR { OPC_MOV_MR } else if op == X64_SUB_RR { OPC_SUB_RR } else if op
-      == X64_CMP_RR { OPC_CMP_RR } else { OPC_XOR_RR };
+  } else if op == X64_OP[#movRr] || op == X64_OP[#subRr] || op == X64_OP[#cmpRr] || op == X64_OP[#xorRr] {
+    opc = if op == X64_OP[#movRr] { X64_OPC[#movMr] } else if op == X64_OP[#subRr] {
+      X64_OPC[#subRr]
+    } else if op == X64_OP[#cmpRr] { X64_OPC[#cmpRr] } else { X64_OPC[#xorRr] };
     if !x64_reg_ok(i.dst) || !x64_reg_ok(i.src) then #invalidInst else x64_rex(buf, 1, i.src, i.dst, true)
       .push(opc)
       .push(x64_modrm_rr(i.src, i.dst))
-  } else if op == X64_SUB_RI || op == X64_ADD_RI {
-    ext = if op == X64_SUB_RI then EXT_SUB_RI else 0;
+  } else if op == X64_OP[#subRi] || op == X64_OP[#addRi] {
+    ext = if op == X64_OP[#subRi] then X64_ENC[#extSubRi] else 0;
     if !x64_reg_ok(i.dst) || !fits_i32(i.imm) { #invalidInst } else {
       b0 = x64_rex(buf, 1, 0, i.dst, true);
       if fits_i8(i.imm) {
-        b0.push(OPC_ALU_RI8).push(x64_modrm_rr(ext, i.dst)).push(bitAnd(i.imm, BYTE_MASK))
-      } else { push_u32_le(b0.push(OPC_ALU_RI32).push(x64_modrm_rr(ext, i.dst)), i.imm) }
+        b0.push(X64_OPC[#aluRi8]).push(x64_modrm_rr(ext, i.dst)).push(bitAnd(i.imm, CODEC[#byteMask]))
+      } else { push_u32_le(b0.push(X64_OPC[#aluRi32]).push(x64_modrm_rr(ext, i.dst)), i.imm) }
     }
-  } else if op == X64_MOV_RI32 {
+  } else if op == X64_OP[#movRi32] {
     if !x64_reg_ok(i.dst) || !fits_i32(i.imm) then #invalidInst else push_u32_le(
-      x64_rex(buf, 1, 0, i.dst, true).push(OPC_MOV_RI32).push(x64_modrm_rr(0, i.dst)),
+      x64_rex(buf, 1, 0, i.dst, true).push(X64_OPC[#movRi32]).push(x64_modrm_rr(0, i.dst)),
       i.imm,
     )
   } else { x64_enc_mem_ctrl(buf, i) }
@@ -242,15 +159,15 @@ local x64_dec_mem(buf: [int], off: int, op: int, rr: int, rb: int, reg_is_dst: b
   | #decodeError {
   if off >= buf.len { #decodeError } else {
     m = gi(buf, off, NO_REG);
-    md = shr(m, X64_MOD_SHIFT);
-    r3 = bitAnd(shr(m, X64_REG_SHIFT), X64_REG_LO_MASK);
-    b3 = bitAnd(m, X64_REG_LO_MASK);
-    if md == X64_MOD_REG || md == 0 && b3 == X64_RBP { #decodeError } else {
-      has_sib = b3 == X64_RSP;
-      sib_ok = !has_sib || off + 1 < buf.len && gi(buf, off + 1, NO_REG) == X64_SIB_BASE_RSP;
+    md = shr(m, X64_ENC[#modShift]);
+    r3 = bitAnd(shr(m, X64_ENC[#regShift]), X64_ENC[#regLoMask]);
+    b3 = bitAnd(m, X64_ENC[#regLoMask]);
+    if md == X64_ENC[#modReg] || md == 0 && b3 == X64_GPR[#rbp] { #decodeError } else {
+      has_sib = b3 == X64_GPR[#rsp];
+      sib_ok = !has_sib || off + 1 < buf.len && gi(buf, off + 1, NO_REG) == X64_ENC[#sibBaseRsp];
       d_off = off + 1 + (if has_sib then 1 else 0);
-      reg = r3 + rr * X64_REG_HI_MUL;
-      base = b3 + rb * X64_REG_HI_MUL;
+      reg = r3 + rr * X64_ENC[#regHiMul];
+      base = b3 + rb * X64_ENC[#regHiMul];
       dst = if reg_is_dst then reg else base;
       src = if reg_is_dst then base else reg;
       if !sib_ok { #decodeError } else if md == 0 {
@@ -258,17 +175,17 @@ local x64_dec_mem(buf: [int], off: int, op: int, rr: int, rb: int, reg_is_dst: b
       } else if md == 1 {
         if d_off >= buf.len { #decodeError } else {
           db = gi(buf, d_off, 0);
-          disp = if db >= BYTE_SIGN_BIT then db - BYTE_MOD else db;
-          if disp == 0 && b3 != X64_RBP then #decodeError else X64Dec(
+          disp = if db >= CODEC[#byteSignBit] then db - CODEC[#byteMod] else db;
+          if disp == 0 && b3 != X64_GPR[#rbp] then #decodeError else X64Dec(
             inst: X64Inst(op:, dst:, src:, disp:, imm: 0, cc: 0),
             next_off: d_off + 1,
           )
         }
-      } else if d_off + I32_LEN > buf.len { #decodeError } else {
+      } else if d_off + X64_ENC[#i32Len] > buf.len { #decodeError } else {
         disp = read_i32_le(buf, d_off);
         if fits_i8(disp) then #decodeError else X64Dec(
           inst: X64Inst(op:, dst:, src:, disp:, imm: 0, cc: 0),
-          next_off: d_off + I32_LEN,
+          next_off: d_off + X64_ENC[#i32Len],
         )
       }
     }
@@ -278,116 +195,152 @@ local x64_dec_mem(buf: [int], off: int, op: int, rr: int, rb: int, reg_is_dst: b
 local x64_dec_0f(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rb: int) -> X64Dec | #decodeError {
   if off + 2 >= buf.len || rw != 0 { #decodeError } else {
     op2 = gi(buf, off + 1, NO_REG);
-    if op2 == OPC_0F_MOVAPS_LD || op2 == OPC_0F_MOVAPS_ST {
-      is_ld = op2 == OPC_0F_MOVAPS_LD;
-      match x64_dec_mem(buf, off + 2, if is_ld then X64_MOVAPS_LOAD else X64_MOVAPS_STORE, rr, rb, is_ld) {
+    if op2 == X64_OPC[#movapsLd] || op2 == X64_OPC[#movapsSt] {
+      is_ld = op2 == X64_OPC[#movapsLd];
+      match x64_dec_mem(
+        buf,
+        off + 2,
+        if is_ld then X64_OP[#movapsLoad] else X64_OP[#movapsStore],
+        rr,
+        rb,
+        is_ld,
+      ) {
         #decodeError -> #decodeError,
         d -> if has_rex != (rr != 0 || rb != 0) then #decodeError else d,
       }
-    } else if op2 == OPC_0F_XORPS_RR {
+    } else if op2 == X64_OPC[#xorpsRr] {
       m = gi(buf, off + 2, NO_REG);
-      if shr(m, X64_MOD_SHIFT) != X64_MOD_REG
+      if shr(m, X64_ENC[#modShift]) != X64_ENC[#modReg]
         || has_rex != (rr != 0 || rb != 0) then #decodeError else X64Dec(
         inst: X64Inst(
-          op: X64_XORPS_RR,
-          dst: bitAnd(shr(m, X64_REG_SHIFT), X64_REG_LO_MASK) + rr * X64_REG_HI_MUL,
-          src: bitAnd(m, X64_REG_LO_MASK) + rb * X64_REG_HI_MUL,
+          op: X64_OP[#xorpsRr],
+          dst: bitAnd(shr(m, X64_ENC[#regShift]), X64_ENC[#regLoMask]) + rr * X64_ENC[#regHiMul],
+          src: bitAnd(m, X64_ENC[#regLoMask]) + rb * X64_ENC[#regHiMul],
           disp: 0,
           imm: 0,
           cc: 0,
         ),
-        next_off: off + ALU_RI8_LEN,
+        next_off: off + X64_ENC[#aluRi8Len],
       )
     } else { #decodeError }
   }
 }
 
 local x64_dec_alu_rr_ri(buf: [int], pos: int, opc: int, rr: int, rb: int) -> X64Dec | #decodeError {
-  if pos + 1 >= buf.len || shr(gi(buf, pos + 1, 0), X64_MOD_SHIFT) != X64_MOD_REG { #decodeError } else {
+  if pos + 1 >= buf.len || shr(gi(buf, pos + 1, 0), X64_ENC[#modShift]) != X64_ENC[#modReg] {
+    #decodeError
+  } else {
     m = gi(buf, pos + 1, 0);
-    ext = bitAnd(shr(m, X64_REG_SHIFT), X64_REG_LO_MASK);
-    dst = bitAnd(m, X64_REG_LO_MASK) + rb * X64_REG_HI_MUL;
-    if opc == OPC_SUB_RR || opc == OPC_XOR_RR || opc == OPC_CMP_RR {
-      rop = if opc == OPC_SUB_RR then X64_SUB_RR else if opc == OPC_XOR_RR then X64_XOR_RR else X64_CMP_RR;
+    ext = bitAnd(shr(m, X64_ENC[#regShift]), X64_ENC[#regLoMask]);
+    dst = bitAnd(m, X64_ENC[#regLoMask]) + rb * X64_ENC[#regHiMul];
+    if opc == X64_OPC[#subRr] || opc == X64_OPC[#xorRr] || opc == X64_OPC[#cmpRr] {
+      rop = if opc == X64_OPC[#subRr] then X64_OP[#subRr] else if opc
+        == X64_OPC[#xorRr] then X64_OP[#xorRr] else X64_OP[#cmpRr];
       X64Dec(
-        inst: X64Inst(op: rop, dst:, src: ext + rr * X64_REG_HI_MUL, disp: 0, imm: 0, cc: 0),
+        inst: X64Inst(op: rop, dst:, src: ext + rr * X64_ENC[#regHiMul], disp: 0, imm: 0, cc: 0),
         next_off: pos + 2,
       )
-    } else if rr != 0 { #decodeError } else if opc == OPC_ALU_RI8
-      && pos + ALU_RI8_LEN <= buf.len
-      && (ext == 0 || ext == EXT_SUB_RI) {
+    } else if rr != 0 { #decodeError } else if opc == X64_OPC[#aluRi8]
+      && pos + X64_ENC[#aluRi8Len] <= buf.len
+      && (ext == 0 || ext == X64_ENC[#extSubRi]) {
       ib = gi(buf, pos + 2, 0);
-      imm = if ib >= BYTE_SIGN_BIT then ib - BYTE_MOD else ib;
+      imm = if ib >= CODEC[#byteSignBit] then ib - CODEC[#byteMod] else ib;
       X64Dec(
         inst: X64Inst(
-          op: if ext == EXT_SUB_RI then X64_SUB_RI else X64_ADD_RI,
+          op: if ext == X64_ENC[#extSubRi] then X64_OP[#subRi] else X64_OP[#addRi],
           dst:,
           src: 0,
           disp: 0,
           imm:,
           cc: 0,
         ),
-        next_off: pos + ALU_RI8_LEN,
+        next_off: pos + X64_ENC[#aluRi8Len],
       )
-    } else if opc == OPC_ALU_RI32 && pos + ALU_RI32_LEN <= buf.len && (ext == 0 || ext == EXT_SUB_RI) {
+    } else if opc == X64_OPC[#aluRi32]
+      && pos + X64_ENC[#aluRi32Len] <= buf.len
+      && (ext == 0 || ext == X64_ENC[#extSubRi]) {
       imm = read_i32_le(buf, pos + 2);
       if fits_i8(imm) then #decodeError else X64Dec(
         inst: X64Inst(
-          op: if ext == EXT_SUB_RI then X64_SUB_RI else X64_ADD_RI,
+          op: if ext == X64_ENC[#extSubRi] then X64_OP[#subRi] else X64_OP[#addRi],
           dst:,
           src: 0,
           disp: 0,
           imm:,
           cc: 0,
         ),
-        next_off: pos + ALU_RI32_LEN,
+        next_off: pos + X64_ENC[#aluRi32Len],
       )
-    } else if opc == OPC_MOV_RI32 && ext == 0 && pos + ALU_RI32_LEN <= buf.len {
+    } else if opc == X64_OPC[#movRi32] && ext == 0 && pos + X64_ENC[#aluRi32Len] <= buf.len {
       X64Dec(
-        inst: X64Inst(op: X64_MOV_RI32, dst:, src: 0, disp: 0, imm: read_i32_le(buf, pos + 2), cc: 0),
-        next_off: pos + ALU_RI32_LEN,
+        inst: X64Inst(op: X64_OP[#movRi32], dst:, src: 0, disp: 0, imm: read_i32_le(buf, pos + 2), cc: 0),
+        next_off: pos + X64_ENC[#aluRi32Len],
       )
     } else { #decodeError }
   }
 }
 
+local x64_dec_mov_mr(buf: [int], pos: int, rr: int, rb: int) -> X64Dec | #decodeError = if pos + 1
+  >= buf.len { #decodeError } else if shr(gi(buf, pos + 1, 0), X64_ENC[#modShift]) == X64_ENC[#modReg] {
+  m = gi(buf, pos + 1, 0);
+  X64Dec(
+    inst: X64Inst(
+      op: X64_OP[#movRr],
+      dst: bitAnd(m, X64_ENC[#regLoMask]) + rb * X64_ENC[#regHiMul],
+      src: bitAnd(shr(m, X64_ENC[#regShift]), X64_ENC[#regLoMask]) + rr * X64_ENC[#regHiMul],
+      disp: 0,
+      imm: 0,
+      cc: 0,
+    ),
+    next_off: pos + 2,
+  )
+} else { x64_dec_mem(buf, pos + 1, X64_OP[#storeMem], rr, rb, false) };
+
 /// Decodes one canonical x86-64 frame/`__chkstk` instruction at [off], failing closed with `#decodeError`.
 x64_decode_inst(buf: [int], off: int) -> X64Dec | #decodeError {
   if off < 0 || off >= buf.len { #decodeError } else {
     b0 = gi(buf, off, NO_REG);
-    has_rex = b0 >= X64_REX_BASE && b0 <= X64_REX_MAX;
-    rw = if has_rex then bitAnd(shr(b0, X64_REG_SHIFT), 1) else 0;
+    has_rex = b0 >= X64_ENC[#rexBase] && b0 <= X64_ENC[#rexMax];
+    rw = if has_rex then bitAnd(shr(b0, X64_ENC[#regShift]), 1) else 0;
     rr = if has_rex then bitAnd(shr(b0, 2), 1) else 0;
     rx = if has_rex then bitAnd(shr(b0, 1), 1) else 0;
     rb = if has_rex then bitAnd(b0, 1) else 0;
     pos = if has_rex then off + 1 else off;
     if rx != 0 || pos >= buf.len { #decodeError } else {
       opc = gi(buf, pos, NO_REG);
-      if opc == X64_RET_OPCODE {
+      if opc == X64_ARCH[#retOpcode] {
         if has_rex then #decodeError else X64Dec(
-          inst: X64Inst(op: X64_RET, dst: 0, src: 0, disp: 0, imm: 0, cc: 0),
+          inst: X64Inst(op: X64_OP[#ret], dst: 0, src: 0, disp: 0, imm: 0, cc: 0),
           next_off: pos + 1,
         )
-      } else if opc == OPC_CALL_REL32 {
-        if has_rex || pos + CALL_REL32_LEN > buf.len then #decodeError else X64Dec(
-          inst: X64Inst(op: X64_CALL_REL32, dst: 0, src: 0, disp: 0, imm: read_i32_le(buf, pos + 1), cc: 0),
-          next_off: pos + CALL_REL32_LEN,
+      } else if opc == X64_OPC[#callRel32] {
+        if has_rex || pos + X64_ENC[#callRel32Len] > buf.len then #decodeError else X64Dec(
+          inst: X64Inst(
+            op: X64_OP[#callRel32],
+            dst: 0,
+            src: 0,
+            disp: 0,
+            imm: read_i32_le(buf, pos + 1),
+            cc: 0,
+          ),
+          next_off: pos + X64_ENC[#callRel32Len],
         )
-      } else if opc >= OPC_JCC_BASE && opc <= OPC_JCC_MAX {
+      } else if opc >= X64_OPC[#jccBase] && opc <= X64_OPC[#jccMax] {
         if has_rex || pos + 2 > buf.len { #decodeError } else {
           ib = gi(buf, pos + 1, 0);
-          imm = if ib >= BYTE_SIGN_BIT then ib - BYTE_MOD else ib;
+          imm = if ib >= CODEC[#byteSignBit] then ib - CODEC[#byteMod] else ib;
           X64Dec(
-            inst: X64Inst(op: X64_JCC_REL8, dst: 0, src: 0, disp: 0, imm:, cc: opc - OPC_JCC_BASE),
+            inst: X64Inst(op: X64_OP[#jccRel8], dst: 0, src: 0, disp: 0, imm:, cc: opc - X64_OPC[#jccBase]),
             next_off: pos + 2,
           )
         }
-      } else if opc >= OPC_PUSH_BASE && opc <= OPC_POP_MAX {
-        is_pop = opc >= OPC_POP_BASE;
-        reg = (if is_pop then opc - OPC_POP_BASE else opc - OPC_PUSH_BASE) + rb * X64_REG_HI_MUL;
+      } else if opc >= X64_OPC[#pushBase] && opc <= X64_OPC[#popMax] {
+        is_pop = opc >= X64_OPC[#popBase];
+        reg = (if is_pop then opc - X64_OPC[#popBase] else opc - X64_OPC[#pushBase])
+          + rb * X64_ENC[#regHiMul];
         if rw != 0 || rr != 0 || has_rex != (rb != 0) then #decodeError else X64Dec(
           inst: X64Inst(
-            op: if is_pop then X64_POP_R else X64_PUSH_R,
+            op: if is_pop then X64_OP[#popR] else X64_OP[#pushR],
             dst: if is_pop then reg else 0,
             src: if is_pop then 0 else reg,
             disp: 0,
@@ -396,27 +349,21 @@ x64_decode_inst(buf: [int], off: int) -> X64Dec | #decodeError {
           ),
           next_off: pos + 1,
         )
-      } else if opc == OPC_TWO_BYTE { x64_dec_0f(buf, pos, has_rex, rw, rr, rb) } else if !has_rex
-        || rw != 1 { #decodeError } else if opc == OPC_MOV_RM || opc == OPC_LEA_RM {
-        x64_dec_mem(buf, pos + 1, if opc == OPC_MOV_RM then X64_LOAD_MEM else X64_LEA_MEM, rr, rb, true)
-      } else if opc == OPC_TEST_RM { x64_dec_mem(buf, pos + 1, X64_TEST_MEM, rr, rb, false) } else if opc
-        == OPC_MOV_MR {
-        if pos + 1 >= buf.len { #decodeError } else if shr(gi(buf, pos + 1, 0), X64_MOD_SHIFT)
-          == X64_MOD_REG {
-          m = gi(buf, pos + 1, 0);
-          X64Dec(
-            inst: X64Inst(
-              op: X64_MOV_RR,
-              dst: bitAnd(m, X64_REG_LO_MASK) + rb * X64_REG_HI_MUL,
-              src: bitAnd(shr(m, X64_REG_SHIFT), X64_REG_LO_MASK) + rr * X64_REG_HI_MUL,
-              disp: 0,
-              imm: 0,
-              cc: 0,
-            ),
-            next_off: pos + 2,
-          )
-        } else { x64_dec_mem(buf, pos + 1, X64_STORE_MEM, rr, rb, false) }
-      } else { x64_dec_alu_rr_ri(buf, pos, opc, rr, rb) }
+      } else if opc == X64_OPC[#twoByte] { x64_dec_0f(buf, pos, has_rex, rw, rr, rb) } else if !has_rex
+        || rw != 1 { #decodeError } else if opc == X64_OPC[#movRm] || opc == X64_OPC[#leaRm] {
+        x64_dec_mem(
+          buf,
+          pos + 1,
+          if opc == X64_OPC[#movRm] then X64_OP[#loadMem] else X64_OP[#leaMem],
+          rr,
+          rb,
+          true,
+        )
+      } else if opc == X64_OPC[#testRm] {
+        x64_dec_mem(buf, pos + 1, X64_OP[#testMem], rr, rb, false)
+      } else if opc == X64_OPC[#movMr] { x64_dec_mov_mr(buf, pos, rr, rb) } else {
+        x64_dec_alu_rr_ri(buf, pos, opc, rr, rb)
+      }
     }
   }
 }
@@ -467,20 +414,48 @@ x64_encode_and_verify(insts: [X64Inst]) -> ([int], bool) {
 /// verifies `decode(encode(inst)) == inst` on every emitted byte.
 emit_win64_chkstk() -> ([int], int, bool) {
   insts = [
-    X64Inst(op: X64_SUB_RI, dst: X64_RSP, src: 0, disp: 0, imm: STACK_ALIGN_BYTES, cc: 0),
-    X64Inst(op: X64_STORE_MEM, dst: X64_RSP, src: X64_R10, disp: 0, imm: 0, cc: 0),
-    X64Inst(op: X64_STORE_MEM, dst: X64_RSP, src: X64_R11, disp: WORD_BYTES, imm: 0, cc: 0),
-    X64Inst(op: X64_LEA_MEM, dst: X64_R10, src: X64_RSP, disp: CHKSTK_RET_DISP, imm: 0, cc: 0),
-    X64Inst(op: X64_SUB_RR, dst: X64_R10, src: X64_RAX, disp: 0, imm: 0, cc: 0),
-    X64Inst(op: X64_LEA_MEM, dst: X64_R11, src: X64_RSP, disp: CHKSTK_RET_DISP, imm: 0, cc: 0),
-    X64Inst(op: X64_SUB_RI, dst: X64_R11, src: 0, disp: 0, imm: WIN_PAGE_BYTES, cc: 0),
-    X64Inst(op: X64_TEST_MEM, dst: X64_R11, src: X64_R11, disp: 0, imm: 0, cc: 0),
-    X64Inst(op: X64_CMP_RR, dst: X64_R11, src: X64_R10, disp: 0, imm: 0, cc: 0),
-    X64Inst(op: X64_JCC_REL8, dst: 0, src: 0, disp: 0, imm: CHKSTK_LOOP_REL8, cc: X64_CC_JA),
-    X64Inst(op: X64_LOAD_MEM, dst: X64_R10, src: X64_RSP, disp: 0, imm: 0, cc: 0),
-    X64Inst(op: X64_LOAD_MEM, dst: X64_R11, src: X64_RSP, disp: WORD_BYTES, imm: 0, cc: 0),
-    X64Inst(op: X64_ADD_RI, dst: X64_RSP, src: 0, disp: 0, imm: STACK_ALIGN_BYTES, cc: 0),
-    X64Inst(op: X64_RET, dst: 0, src: 0, disp: 0, imm: 0, cc: 0),
+    X64Inst(op: X64_OP[#subRi], dst: X64_GPR[#rsp], src: 0, disp: 0, imm: ABI_GEOM[#stackAlignBytes], cc: 0),
+    X64Inst(op: X64_OP[#storeMem], dst: X64_GPR[#rsp], src: X64_GPR[#r10], disp: 0, imm: 0, cc: 0),
+    X64Inst(
+      op: X64_OP[#storeMem],
+      dst: X64_GPR[#rsp],
+      src: X64_GPR[#r11],
+      disp: ABI_GEOM[#wordBytes],
+      imm: 0,
+      cc: 0,
+    ),
+    X64Inst(
+      op: X64_OP[#leaMem],
+      dst: X64_GPR[#r10],
+      src: X64_GPR[#rsp],
+      disp: X64_ENC[#chkstkRetDisp],
+      imm: 0,
+      cc: 0,
+    ),
+    X64Inst(op: X64_OP[#subRr], dst: X64_GPR[#r10], src: X64_GPR[#rax], disp: 0, imm: 0, cc: 0),
+    X64Inst(
+      op: X64_OP[#leaMem],
+      dst: X64_GPR[#r11],
+      src: X64_GPR[#rsp],
+      disp: X64_ENC[#chkstkRetDisp],
+      imm: 0,
+      cc: 0,
+    ),
+    X64Inst(op: X64_OP[#subRi], dst: X64_GPR[#r11], src: 0, disp: 0, imm: ABI_GEOM[#winPageBytes], cc: 0),
+    X64Inst(op: X64_OP[#testMem], dst: X64_GPR[#r11], src: X64_GPR[#r11], disp: 0, imm: 0, cc: 0),
+    X64Inst(op: X64_OP[#cmpRr], dst: X64_GPR[#r11], src: X64_GPR[#r10], disp: 0, imm: 0, cc: 0),
+    X64Inst(op: X64_OP[#jccRel8], dst: 0, src: 0, disp: 0, imm: X64_ENC[#chkstkLoopRel8], cc: X64_ENC[#ccJa]),
+    X64Inst(op: X64_OP[#loadMem], dst: X64_GPR[#r10], src: X64_GPR[#rsp], disp: 0, imm: 0, cc: 0),
+    X64Inst(
+      op: X64_OP[#loadMem],
+      dst: X64_GPR[#r11],
+      src: X64_GPR[#rsp],
+      disp: ABI_GEOM[#wordBytes],
+      imm: 0,
+      cc: 0,
+    ),
+    X64Inst(op: X64_OP[#addRi], dst: X64_GPR[#rsp], src: 0, disp: 0, imm: ABI_GEOM[#stackAlignBytes], cc: 0),
+    X64Inst(op: X64_OP[#ret], dst: 0, src: 0, disp: 0, imm: 0, cc: 0),
   ];
   (bytes, ok) = x64_encode_and_verify(insts);
   (bytes, insts.len, ok)

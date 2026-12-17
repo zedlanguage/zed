@@ -7,48 +7,13 @@
 
 import call_frame.{synthesize_call_frame};
 
-import consts.{
-  A64_FP,
-  A64_IP0,
-  A64_V8,
-  A64_V9,
-  A64_V10,
-  A64_V11,
-  A64_X19,
-  A64_X20,
-  A64_X21,
-  A64_X22,
-  ARM64_CHKSTK_BYTES,
-  NO_REG,
-  STACK_ALIGN_BYTES,
-  WIN64_SHADOW_BYTES,
-  WIN_PAGE_BYTES,
-  WORD_BYTES,
-  X64_IDIV_CLOBBER_MASK,
-  X64_R12,
-  X64_RBP,
-  X64_RBX,
-  X64_RDI,
-  X64_RET_OPCODE,
-  X64_RSI,
-  X64_XMM5,
-  X64_XMM6,
-  X64_XMM7,
-  X64_XMM8,
-};
+import consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, NO_REG, X64_ARCH, X64_GPR, X64_XMM};
 
 import inst_arm64.{emit_win_arm64_chkstk};
 
 import inst_x64.{emit_win64_chkstk};
 
-import reg_model.{
-  OP_CLASS_ALU,
-  OP_CLASS_CALL,
-  OP_CLASS_IDIV,
-  OP_CLASS_SHIFT_VAR,
-  OP_CLASS_VEC_ALU,
-  arch_reg_model_from_abi,
-};
+import reg_model.{OP_CLASS, arch_reg_model_from_abi};
 
 import regalloc.{RaProgram, verify_ra_result, wimmer_franz_alloc};
 
@@ -56,66 +21,36 @@ import regalloc_heap.{lower_par_copy, verify_par_copy_semantics};
 
 import sched.{schedule_block};
 
-import sched_model.{
-  SOP_ALU,
-  SOP_BRANCH,
-  SOP_CMP_TEST,
-  SOP_CRYPTO_BARRIER,
-  SOP_FP_FMA,
-  SOP_LOAD,
-  SOP_MUL,
-  SOP_SPECTRE_GUARD,
-  SOP_STORE,
-  SchedBlock,
-  arch_sched_model_from_reg,
-  verify_schedule,
-};
+import sched_model.{SOP, SchedBlock, arch_sched_model_from_reg, verify_schedule};
 
-import spec.{
-  TARGET_AARCH64_MACOS,
-  TARGET_AARCH64_WINDOWS,
-  TARGET_X86_64_LINUX,
-  TARGET_X86_64_WINDOWS,
-  abi_spec_for_target,
-};
+import spec.{TARGET_ID, abi_spec_for_target};
 
 import util.{append_i, gi};
 
 // --- 1. Private Benchmark Workload Shape Constants ---
 
-local BENCH_RA_WIN_SIZE = 8;
+local SCHED_SLOT_KIND = [#load, #load, #mul, #fpFma, #cmpTest, #branch, #store, #alu];
 
-local BENCH_RA_SHUF_MUL = 5;
-
-local BENCH_RA_SHUF_ADD = 3;
-
-local BENCH_RA_WIN_MASK = 7;
-
-local BENCH_RA_SPAN_BASE = 4;
-
-local BENCH_RA_SPAN_MASK = 15;
-
-local BENCH_RA_VEC_MASK = 3;
-
-local BENCH_RA_REM_MASK = 15;
-
-local BENCH_RA_REM_CALL = 7;
-
-local BENCH_RA_REM_IDIV = 11;
-
-local BENCH_RA_REM_SHIFT = 13;
-
-local BENCH_SCHED_GRP_SIZE = 8;
-
-local BENCH_SCHED_GRP_MASK = 7;
-
-local BENCH_SCHED_STORE_BASE = 1024;
-
-local BENCH_PRESSURE_LOADS = 18;
-
-local BENCH_PRESSURE_TOTAL = 27;
-
-local BENCH_PRESSURE_SCORE_MUL = 100;
+local BENCH_CFG = {
+  #raWinSize -> 8,
+  #raShufMul -> 5,
+  #raShufAdd -> 3,
+  #raWinMask -> 7,
+  #raSpanBase -> 4,
+  #raSpanMask -> 15,
+  #raVecMask -> 3,
+  #raRemMask -> 15,
+  #raRemCall -> 7,
+  #raRemIdiv -> 11,
+  #raRemShift -> 13,
+  #schedGrpSize -> 8,
+  #schedGrpMask -> 7,
+  #schedStoreBase -> 1024,
+  #pressureLoads -> 18,
+  #pressureTotal -> 27,
+  #pressureScoreMul -> 100,
+  #parCopyCycleBreaks -> 2,
+};
 
 /// Pre-builds a realistic `n`-interval SSA `RaProgram` with mixed GPR/Vec intervals, periodic calls,
 /// `idiv`/`shift_var` fixed constraints, and live-through two-address operands (`O(n)`).
@@ -132,30 +67,31 @@ bench_build_ra_workload(n: int) -> RaProgram {
     initial .cpos: [int] = [];
     initial .cmsk: [int] = [];
     while i < n;
-    base = i div BENCH_RA_WIN_SIZE * BENCH_RA_WIN_SIZE;
-    shuf = bitAnd(i * BENCH_RA_SHUF_MUL + BENCH_RA_SHUF_ADD, BENCH_RA_WIN_MASK);
+    base = i div BENCH_CFG[#raWinSize] * BENCH_CFG[#raWinSize];
+    shuf = bitAnd(i * BENCH_CFG[#raShufMul] + BENCH_CFG[#raShufAdd], BENCH_CFG[#raWinMask]);
     s = base + shuf;
-    span = BENCH_RA_SPAN_BASE + bitAnd(i * BENCH_RA_SHUF_ADD, BENCH_RA_SPAN_MASK);
+    span = BENCH_CFG[#raSpanBase] + bitAnd(i * BENCH_CFG[#raShufAdd], BENCH_CFG[#raSpanMask]);
     e = s + span;
-    is_v = if bitAnd(i, BENCH_RA_VEC_MASK) == BENCH_RA_VEC_MASK then 1 else 0;
-    rem = bitAnd(i, BENCH_RA_REM_MASK);
-    opc = if is_v == 1 { OP_CLASS_VEC_ALU } else if rem == BENCH_RA_REM_CALL { OP_CLASS_CALL } else if rem
-      == BENCH_RA_REM_IDIV { OP_CLASS_IDIV } else if rem == BENCH_RA_REM_SHIFT { OP_CLASS_SHIFT_VAR } else {
-      OP_CLASS_ALU
-    };
+    is_v = if bitAnd(i, BENCH_CFG[#raVecMask]) == BENCH_CFG[#raVecMask] then 1 else 0;
+    rem = bitAnd(i, BENCH_CFG[#raRemMask]);
+    opc = if is_v == 1 { OP_CLASS[#vecAlu] } else if rem == BENCH_CFG[#raRemCall] {
+      OP_CLASS[#call]
+    } else if rem == BENCH_CFG[#raRemIdiv] { OP_CLASS[#idiv] } else if rem == BENCH_CFG[#raRemShift] {
+      OP_CLASS[#shiftVar]
+    } else { OP_CLASS[#alu] };
     sp' = sp.push(s);
     ep' = ep.push(e);
     iv' = iv.push(is_v);
     fx' = fx.push(NO_REG);
     oc' = oc.push(opc);
     s0' = s0.push(if i > 0 then i - 1 else NO_REG);
-    s1' = s1.push(if opc == OP_CLASS_SHIFT_VAR && i > 1 then i - 2 else NO_REG);
-    if opc == OP_CLASS_CALL {
+    s1' = s1.push(if opc == OP_CLASS[#shiftVar] && i > 1 then i - 2 else NO_REG);
+    if opc == OP_CLASS[#call] {
       calls' = calls.push(i);
     };
-    if opc == OP_CLASS_IDIV {
+    if opc == OP_CLASS[#idiv] {
       cpos' = cpos.push(i);
-      cmsk' = cmsk.push(X64_IDIV_CLOBBER_MASK);
+      cmsk' = cmsk.push(X64_ARCH[#idivClobberMask]);
     };
   };
   RaProgram(
@@ -170,7 +106,7 @@ bench_build_ra_workload(n: int) -> RaProgram {
     call_positions: st.calls,
     clobber_pos: st.cpos,
     clobber_mask: st.cmsk,
-    out_arg_bytes: WIN64_SHADOW_BYTES,
+    out_arg_bytes: ABI_GEOM[#win64ShadowBytes],
   )
 }
 
@@ -189,44 +125,46 @@ bench_run_ra_workload(prog: RaProgram, target_id: int) -> int = match abi_spec_f
 };
 
 local sched_node_spec(i: int, cryptosafe: bool) -> (int, int, int, int, int, int, int) {
-  slot = bitAnd(i, BENCH_SCHED_GRP_MASK);
+  slot = bitAnd(i, BENCH_CFG[#schedGrpMask]);
   grp = i - slot;
-  if cryptosafe && slot == BENCH_SCHED_GRP_MASK {
-    (SOP_CRYPTO_BARRIER, NO_REG, 0, NO_REG, NO_REG, NO_REG, 0)
-  } else if slot == 0 || slot == 1 {
-    (
-      SOP_LOAD,
-      0,
-      if cryptosafe then 1 else 0,
-      NO_REG,
-      NO_REG,
-      A64_FP,
-      i div BENCH_SCHED_GRP_SIZE * STACK_ALIGN_BYTES + slot * WORD_BYTES,
-    )
-  } else if slot == 2 { (SOP_MUL, 0, if cryptosafe then 1 else 0, grp, grp + 1, NO_REG, 0) } else if slot
-    == 3 { (SOP_FP_FMA, 1, 0, grp + 2, NO_REG, NO_REG, 0) } else if slot == 4 {
-    (SOP_CMP_TEST, NO_REG, if cryptosafe then 1 else 0, grp + 2, grp, NO_REG, 0)
-  } else if slot == 5 {
-    (
-      if cryptosafe then SOP_SPECTRE_GUARD else SOP_BRANCH,
-      if cryptosafe then 0 else NO_REG,
-      if cryptosafe then 1 else 0,
-      grp + 4,
-      if cryptosafe then grp + 2 else NO_REG,
-      NO_REG,
-      0,
-    )
-  } else if slot == 6 {
-    (
-      SOP_STORE,
-      NO_REG,
-      0,
-      grp + 2,
-      NO_REG,
-      A64_FP,
-      i div BENCH_SCHED_GRP_SIZE * STACK_ALIGN_BYTES + BENCH_SCHED_STORE_BASE,
-    )
-  } else { (SOP_ALU, 0, 0, grp + 2, grp + 1, NO_REG, 0) }
+  slot_kind = SCHED_SLOT_KIND[slot];
+  if cryptosafe && slot == BENCH_CFG[#schedGrpMask] {
+    (SOP[#cryptoBarrier], NO_REG, 0, NO_REG, NO_REG, NO_REG, 0)
+  } else {
+    match slot_kind {
+      #load -> (
+        SOP[#load],
+        0,
+        if cryptosafe then 1 else 0,
+        NO_REG,
+        NO_REG,
+        A64_GPR[#fp],
+        i div BENCH_CFG[#schedGrpSize] * ABI_GEOM[#stackAlignBytes] + slot * ABI_GEOM[#wordBytes],
+      ),
+      #mul -> (SOP[#mul], 0, if cryptosafe then 1 else 0, grp, grp + 1, NO_REG, 0),
+      #fpFma -> (SOP[#fpFma], 1, 0, grp + 2, NO_REG, NO_REG, 0),
+      #cmpTest -> (SOP[#cmpTest], NO_REG, if cryptosafe then 1 else 0, grp + 2, grp, NO_REG, 0),
+      #branch -> (
+        if cryptosafe then SOP[#spectreGuard] else SOP[#branch],
+        if cryptosafe then 0 else NO_REG,
+        if cryptosafe then 1 else 0,
+        grp + 4,
+        if cryptosafe then grp + 2 else NO_REG,
+        NO_REG,
+        0,
+      ),
+      #store -> (
+        SOP[#store],
+        NO_REG,
+        0,
+        grp + 2,
+        NO_REG,
+        A64_GPR[#fp],
+        i div BENCH_CFG[#schedGrpSize] * ABI_GEOM[#stackAlignBytes] + BENCH_CFG[#schedStoreBase],
+      ),
+      #alu -> (SOP[#alu], 0, 0, grp + 2, grp + 1, NO_REG, 0),
+    }
+  }
 }
 
 /// Pre-builds a realistic `n`-node DAG basic block exercising loads, muls, FMAs, `cmp`+`branch`, adjacent
@@ -283,15 +221,15 @@ bench_run_sched_workload(blk: SchedBlock, target_id: int) -> int = match abi_spe
 };
 
 /// Emits concatenated x86-64 prologue + epilogue + `__chkstk` bytes for external `llvm-mc` disassembly.
-extract_x64_win64_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+extract_x64_win64_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
   #invalidTarget -> [],
   s -> {
     f = synthesize_call_frame(
       s,
-      [X64_RBX, X64_RSI, X64_RDI, X64_R12],
-      [X64_XMM6, X64_XMM7, X64_XMM8],
-      WIN_PAGE_BYTES,
-      WIN64_SHADOW_BYTES,
+      [X64_GPR[#rbx], X64_GPR[#rsi], X64_GPR[#rdi], X64_GPR[#r12]],
+      [X64_XMM[#xmm6], X64_XMM[#xmm7], X64_XMM[#xmm8]],
+      ABI_GEOM[#winPageBytes],
+      ABI_GEOM[#win64ShadowBytes],
       false,
       false,
     );
@@ -300,14 +238,14 @@ extract_x64_win64_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGE
 };
 
 /// Emits concatenated AArch64 Windows large-frame prologue + epilogue + `__chkstk` bytes for `llvm-mc`.
-extract_arm64_win_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+extract_arm64_win_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
   #invalidTarget -> [],
   s -> {
     f = synthesize_call_frame(
       s,
-      [A64_X19, A64_X20, A64_X21],
-      [A64_V8, A64_V9],
-      WIN_PAGE_BYTES,
+      [A64_GPR[#x19], A64_GPR[#x20], A64_GPR[#x21]],
+      [A64_VEC[#v8], A64_VEC[#v9]],
+      ABI_GEOM[#winPageBytes],
       0,
       false,
       true,
@@ -317,15 +255,15 @@ extract_arm64_win_large_frame_bytes() -> [int] = match abi_spec_for_target(TARGE
 };
 
 /// Emits Win64 x64 SEH `.pdata` + `.xdata` bytes (`[pdata_len, xdata_len, ...pdata, ...xdata]`) for audit.
-extract_win64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+extract_win64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
   #invalidTarget -> [],
   s -> {
     f = synthesize_call_frame(
       s,
-      [X64_RBX, X64_RSI, X64_RDI, X64_R12],
-      [X64_XMM6, X64_XMM7, X64_XMM8],
-      WIN_PAGE_BYTES,
-      WIN64_SHADOW_BYTES,
+      [X64_GPR[#rbx], X64_GPR[#rsi], X64_GPR[#rdi], X64_GPR[#r12]],
+      [X64_XMM[#xmm6], X64_XMM[#xmm7], X64_XMM[#xmm8]],
+      ABI_GEOM[#winPageBytes],
+      ABI_GEOM[#win64ShadowBytes],
       false,
       false,
     );
@@ -337,15 +275,23 @@ extract_win64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_X86_64_WI
 };
 
 /// Emits Windows ARM64 SEH packed & full `.pdata`/`.xdata` lengths and raw bytes for binary audit.
-extract_win_arm64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_AARCH64_WINDOWS) {
+extract_win_arm64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_ID[#aarch64Windows]) {
   #invalidTarget -> [],
   s -> {
-    f_p = synthesize_call_frame(s, [A64_X19, A64_X20], [A64_V8, A64_V9], 64, 0, false, false);
+    f_p = synthesize_call_frame(
+      s,
+      [A64_GPR[#x19], A64_GPR[#x20]],
+      [A64_VEC[#v8], A64_VEC[#v9]],
+      64,
+      0,
+      false,
+      false,
+    );
     f_f = synthesize_call_frame(
       s,
-      [A64_X19, A64_X20, A64_X21, A64_X22],
-      [A64_V8, A64_V9, A64_V10, A64_V11],
-      WIN_PAGE_BYTES,
+      [A64_GPR[#x19], A64_GPR[#x20], A64_GPR[#x21], A64_GPR[#x22]],
+      [A64_VEC[#v8], A64_VEC[#v9], A64_VEC[#v10], A64_VEC[#v11]],
+      ABI_GEOM[#winPageBytes],
       0,
       false,
       false,
@@ -362,7 +308,7 @@ extract_win_arm64_seh_bundle() -> [int] = match abi_spec_for_target(TARGET_AARCH
 };
 
 /// Exercises a wide high-pressure DAG under x86-64 (`limit = 12`) to prove pressure throttling activates.
-verify_pressure_throttling_workload() -> int = match abi_spec_for_target(TARGET_X86_64_LINUX) {
+verify_pressure_throttling_workload() -> int = match abi_spec_for_target(TARGET_ID[#x86_64Linux]) {
   #invalidTarget -> -1,
   s -> {
     sm = arch_sched_model_from_reg(arch_reg_model_from_abi(s));
@@ -375,19 +321,19 @@ verify_pressure_throttling_workload() -> int = match abi_spec_for_target(TARGET_
       initial .od: [int] = [];
       initial .br: [int] = [];
       initial .mo: [int] = [];
-      while i < BENCH_PRESSURE_TOTAL;
-      if i < BENCH_PRESSURE_LOADS {
-        ops' = ops.push(SOP_LOAD);
+      while i < BENCH_CFG[#pressureTotal];
+      if i < BENCH_CFG[#pressureLoads] {
+        ops' = ops.push(SOP[#load]);
         iv' = iv.push(0);
         sec' = sec.push(0);
         d0' = d0.push(NO_REG);
         d1' = d1.push(NO_REG);
         od' = od.push(NO_REG);
-        br' = br.push(X64_RBP);
-        mo' = mo.push(i * WORD_BYTES);
+        br' = br.push(X64_GPR[#rbp]);
+        mo' = mo.push(i * ABI_GEOM[#wordBytes]);
       } else {
-        k = i - BENCH_PRESSURE_LOADS;
-        ops' = ops.push(SOP_ALU);
+        k = i - BENCH_CFG[#pressureLoads];
+        ops' = ops.push(SOP[#alu]);
         iv' = iv.push(0);
         sec' = sec.push(0);
         d0' = d0.push(k * 2);
@@ -398,7 +344,7 @@ verify_pressure_throttling_workload() -> int = match abi_spec_for_target(TARGET_
       };
     };
     blk = SchedBlock(
-      num_nodes: BENCH_PRESSURE_TOTAL,
+      num_nodes: BENCH_CFG[#pressureTotal],
       cryptosafe: false,
       ops: st.ops,
       is_vec: st.iv,
@@ -412,15 +358,15 @@ verify_pressure_throttling_workload() -> int = match abi_spec_for_target(TARGET_
     res = schedule_block(sm, blk);
     if verify_schedule(blk, res.order)
       && res.throttle_events > 0
-      && res.peak_gpr_live < BENCH_PRESSURE_LOADS {
-      res.throttle_events * BENCH_PRESSURE_SCORE_MUL + res.peak_gpr_live
+      && res.peak_gpr_live < BENCH_CFG[#pressureLoads] {
+      res.throttle_events * BENCH_CFG[#pressureScoreMul] + res.peak_gpr_live
     } else { -2 }
   },
 };
 
 /// Verifies cyclic `par_copy` across x86-64 (`r11`) and Apple ARM64 (`x16`/`x17`) plus Win64 `xmm5` scratch.
 verify_cross_isa_par_copy() -> int {
-  ok_a64 = match abi_spec_for_target(TARGET_AARCH64_MACOS) {
+  ok_a64 = match abi_spec_for_target(TARGET_ID[#aarch64Macos]) {
     #invalidTarget -> false,
     s -> {
       m = arch_reg_model_from_abi(s);
@@ -428,18 +374,20 @@ verify_cross_isa_par_copy() -> int {
       ss = [1, 2, 0, 4, 3];
       init = [100, 200, 300, 400, 500, 600, 700, 800, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 777];
       p = lower_par_copy(m, ds, ss, false);
-      p.scratch_reg == A64_IP0 && p.cycle_breaks == 2 && verify_par_copy_semantics(ds, ss, p, init)
+      p.scratch_reg == A64_GPR[#ip0]
+        && p.cycle_breaks == BENCH_CFG[#parCopyCycleBreaks]
+        && verify_par_copy_semantics(ds, ss, p, init)
     },
   };
-  ok_w64_vec = match abi_spec_for_target(TARGET_X86_64_WINDOWS) {
+  ok_w64_vec = match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
     #invalidTarget -> false,
     s -> {
       m = arch_reg_model_from_abi(s);
-      ds = [X64_XMM6, X64_XMM7];
-      ss = [X64_XMM7, X64_XMM6];
+      ds = [X64_XMM[#xmm6], X64_XMM[#xmm7]];
+      ss = [X64_XMM[#xmm7], X64_XMM[#xmm6]];
       init = [1, 2, 3, 4, 5, 0, 66, 77, 88, 99, 10, 11, 12, 13, 14, 15];
       p = lower_par_copy(m, ds, ss, true);
-      p.scratch_reg == X64_XMM5 && p.cycle_breaks == 1 && verify_par_copy_semantics(ds, ss, p, init)
+      p.scratch_reg == X64_XMM[#xmm5] && p.cycle_breaks == 1 && verify_par_copy_semantics(ds, ss, p, init)
     },
   };
   (c64, _, ok64) = emit_win64_chkstk();
@@ -448,6 +396,6 @@ verify_cross_isa_par_copy() -> int {
     && ok_w64_vec
     && ok64
     && oka64
-    && gi(c64, c64.len - 1, 0) == X64_RET_OPCODE
-    && ca64.len == ARM64_CHKSTK_BYTES then 1 else 0
+    && gi(c64, c64.len - 1, 0) == X64_ARCH[#retOpcode]
+    && ca64.len == A64_ARCH[#chkstkBytes] then 1 else 0
 }
