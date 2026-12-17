@@ -1,28 +1,23 @@
 //! Global bounded-LRU content-addressed `$ZED_CACHE_DIR` store & `.zedi` cutoff planner (`§9.2` / `§10.2`).
 //!
-//! Provides:
-//! 1. Deterministic `$ZED_CACHE_DIR` resolution (with zero hardcoded home paths) and `--no-cache` bypass.
-//! 2. Crash-safe atomic write-temp-then-rename publication of `.zedi` summaries.
-//! 3. `O(1)` warm lookups and deterministic LRU eviction enforcing `max_bytes` and `max_entries`.
-//! 4. `O(edited_units)` incremental workspace cutoff planning when private-body edits preserve
-//!    `interface_hash`, propagating invalidation strictly to transitive dependents on signature changes.
+//! Deterministic `$ZED_CACHE_DIR` resolution, crash-safe exclusive atomic publication,
+//! `O(1)` bounded-LRU lookups/eviction, and `O(edited_units)` interface-hash cutoff planning.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zed_hash::{Digest, Domain, FxHashMap, FxHashSet, Hasher};
 
 use crate::zedi_codec::{
-    ZediCodecError, ZediDepDigest, ZediSummary, ZediUnitInput, build_zedi_summary, decode_zedi,
-    encode_zedi, interface_cutoff_unchanged,
+    ZEDI_MAX_FRAME_BYTES, ZediCodecError, ZediDepDigest, ZediSummary, ZediUnitInput,
+    build_zedi_summary, decode_zedi, encode_zedi, interface_cutoff_unchanged,
 };
 
 /// Environment variable overriding the global `.zedi` disk cache directory.
 pub const ENV_ZED_CACHE_DIR: &str = "ZED_CACHE_DIR";
-/// Secondary XDG cache root environment variable.
 const ENV_XDG_CACHE_HOME: &str = "XDG_CACHE_HOME";
 /// Default disk budget for cached `.zedi` artifacts (`256 MiB`).
 pub const DEFAULT_ZEDI_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -32,9 +27,7 @@ pub const DEFAULT_ZEDI_MAX_ENTRIES: usize = 4096;
 pub const ZEDI_SUBDIR: &str = "zedi_v1";
 /// File extension for serialized `.zedi` summaries.
 pub const ZEDI_EXT: &str = ".zedi";
-/// Prefix used for atomic staging temp files before rename publication.
 const ZEDI_TMP_PREFIX: &str = ".tmp-zedi-";
-/// Domain sub-tag for cache key derivation.
 const TAG_CACHE_KEY: u8 = 0x41;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -48,8 +41,7 @@ pub struct ZediCacheConfig {
     pub max_bytes: u64,
     /// Maximum number of `.zedi` entries retained before LRU eviction.
     pub max_entries: usize,
-    /// When `true` (`--no-cache`), all lookups miss with [`ZediMissReason::Bypassed`]
-    /// and writes are skipped without touching disk.
+    /// When `true` (`--no-cache`), lookups miss as `Bypassed` and writes skip disk.
     pub no_cache: bool,
 }
 
@@ -64,15 +56,14 @@ impl ZediCacheConfig {
         }
     }
 
-    /// Resolves cache root from `ZED_CACHE_DIR`, then `XDG_CACHE_HOME/zed`, falling back
-    /// to `<temp_dir>/zed-cache`.
+    /// Resolves cache root from `ZED_CACHE_DIR`, `XDG_CACHE_HOME/zed`, or `<temp_dir>/zed-cache`.
     pub fn from_env(no_cache: bool) -> Self {
-        let root = resolve_cache_root_from_pairs(
-            std::env::var_os(ENV_ZED_CACHE_DIR).map(PathBuf::from),
-            std::env::var_os(ENV_XDG_CACHE_HOME).map(PathBuf::from),
-            std::env::temp_dir(),
-        );
-        Self::with_root(root, no_cache)
+        let z = std::env::var_os(ENV_ZED_CACHE_DIR).map(PathBuf::from);
+        let x = std::env::var_os(ENV_XDG_CACHE_HOME).map(PathBuf::from);
+        Self::with_root(
+            resolve_cache_root_from_pairs(z, x, std::env::temp_dir()),
+            no_cache,
+        )
     }
 }
 
@@ -201,21 +192,15 @@ impl ZediLruIndex {
 
     /// Removes `key` from the index, returning its byte size if present.
     pub fn remove(&mut self, key: &Digest) -> Option<u64> {
-        let slot = self.slots.remove(key)?;
-        self.order.remove(&(slot.tick, *key));
-        self.total_bytes = self.total_bytes.saturating_sub(slot.bytes);
-        Some(slot.bytes)
+        let s = self.slots.remove(key)?;
+        self.order.remove(&(s.tick, *key));
+        self.total_bytes = self.total_bytes.saturating_sub(s.bytes);
+        Some(s.bytes)
     }
 
-    /// Inserts or updates `key` with `bytes`, evicting least-recently-used keys until
-    /// `total_bytes <= max_bytes` and `entry_count <= max_entries`.
-    ///
-    /// Returns the deterministically ordered list of evicted keys and bytes freed.
+    /// Inserts/updates `key` with `bytes`, evicting LRU entries to enforce caps.
     pub fn insert_and_evict(&mut self, key: Digest, bytes: u64) -> Vec<(Digest, u64)> {
-        if let Some(prev) = self.slots.remove(&key) {
-            self.order.remove(&(prev.tick, key));
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-        }
+        let _ = self.remove(&key);
         if self.max_entries == 0 || bytes > self.max_bytes {
             return vec![(key, bytes)];
         }
@@ -274,19 +259,14 @@ impl ZediDiskCache {
             for entry in fs::read_dir(&store_dir)? {
                 let entry = entry?;
                 let name = entry.file_name();
-                let Some(name_str) = name.to_str() else {
-                    continue;
-                };
-                if name_str.starts_with(ZEDI_TMP_PREFIX) {
+                let Some(s) = name.to_str() else { continue };
+                if s.starts_with(ZEDI_TMP_PREFIX) {
                     let _ = fs::remove_file(entry.path());
-                    continue;
-                }
-                let Some(hex) = name_str.strip_suffix(ZEDI_EXT) else {
-                    continue;
-                };
-                if let Ok(key) = Digest::from_hex(hex) {
-                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    existing.push((key, len));
+                } else if let Some(hex) = s.strip_suffix(ZEDI_EXT)
+                    && entry.file_type().is_ok_and(|ft| ft.is_file())
+                    && let Ok(key) = Digest::from_hex(hex)
+                {
+                    existing.push((key, entry.metadata().map(|m| m.len()).unwrap_or(0)));
                 }
             }
             existing.sort_by_key(|a| a.0);
@@ -313,10 +293,7 @@ impl ZediDiskCache {
         self.index.stats()
     }
 
-    /// Looks up `key` in the disk cache (`O(1)` index probe + fail-closed BLAKE3 decode).
-    ///
-    /// Corrupt or tampered `.zedi` files are immediately deleted and reported as
-    /// [`ZediMissReason::Corrupt`].
+    /// Looks up `key` (`O(1)` index probe + fail-closed BLAKE3 decode; evicts corrupt files).
     pub fn get(&mut self, key: Digest) -> ZediCacheLookup {
         if self.config.no_cache {
             return ZediCacheLookup::Miss(ZediMissReason::Bypassed);
@@ -325,11 +302,11 @@ impl ZediDiskCache {
             return ZediCacheLookup::Miss(ZediMissReason::NotFound);
         }
         let path = entry_path(&self.store_dir, key);
-        let bytes = match fs::read(&path) {
+        let bytes = match read_verified_cache_file(&path) {
             Ok(b) => b,
-            Err(_) => {
+            Err(reason) => {
                 self.index.remove(&key);
-                return ZediCacheLookup::Miss(ZediMissReason::IoError);
+                return ZediCacheLookup::Miss(reason);
             }
         };
         match decode_zedi(&bytes) {
@@ -345,8 +322,7 @@ impl ZediDiskCache {
         }
     }
 
-    /// Atomically publishes `summary` under `key` (write-temp-then-rename) and enforces
-    /// deterministic LRU eviction against `max_bytes` and `max_entries`.
+    /// Atomically publishes `summary` under `key` and enforces bounded-LRU eviction.
     pub fn put(&mut self, key: Digest, summary: &ZediSummary) -> io::Result<ZediCacheStats> {
         if self.config.no_cache {
             return Ok(self.index.stats());
@@ -358,26 +334,17 @@ impl ZediDiskCache {
         }
 
         let target = entry_path(&self.store_dir, key);
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = self.store_dir.join(format!(
-            "{ZEDI_TMP_PREFIX}{}-{}-{seq}",
-            key.to_short_hex(),
-            std::process::id()
-        ));
-        fs::write(&tmp, &frame)?;
-        fs::rename(&tmp, &target)?;
+        write_exclusive_and_publish(&self.store_dir, key, &frame, &target)?;
 
         let evicted = self.index.insert_and_evict(key, frame_len);
-        let mut evicted_bytes = 0u64;
-        for (ev_key, bytes) in &evicted {
-            evicted_bytes = evicted_bytes.saturating_add(*bytes);
-            if *ev_key != key {
-                let _ = fs::remove_file(entry_path(&self.store_dir, *ev_key));
-            }
-        }
         let mut st = self.index.stats();
         st.evicted_entries = evicted.len();
-        st.evicted_bytes = evicted_bytes;
+        for (ev_key, bytes) in evicted {
+            st.evicted_bytes = st.evicted_bytes.saturating_add(bytes);
+            if ev_key != key {
+                let _ = fs::remove_file(entry_path(&self.store_dir, ev_key));
+            }
+        }
         Ok(st)
     }
 
@@ -389,6 +356,57 @@ impl ZediDiskCache {
 
 fn entry_path(store_dir: &Path, key: Digest) -> PathBuf {
     store_dir.join(format!("{}{ZEDI_EXT}", key.to_hex()))
+}
+
+fn read_verified_cache_file(path: &Path) -> Result<Vec<u8>, ZediMissReason> {
+    let meta = fs::symlink_metadata(path).map_err(|_| ZediMissReason::IoError)?;
+    if !meta.file_type().is_file() {
+        let _ = fs::remove_file(path);
+        return Err(ZediMissReason::IoError);
+    }
+    if meta.len() > ZEDI_MAX_FRAME_BYTES as u64 {
+        let _ = fs::remove_file(path);
+        return Err(ZediMissReason::Corrupt(ZediCodecError::FrameTooLarge(
+            usize::try_from(meta.len()).unwrap_or(usize::MAX),
+        )));
+    }
+    fs::read(path).map_err(|_| ZediMissReason::IoError)
+}
+
+struct ZediTmpGuard(Option<PathBuf>);
+impl Drop for ZediTmpGuard {
+    fn drop(&mut self) {
+        let _ = self.0.take().map(fs::remove_file);
+    }
+}
+
+fn write_exclusive_and_publish(
+    dir: &Path,
+    key: Digest,
+    frame: &[u8],
+    dst: &Path,
+) -> io::Result<()> {
+    let (short, pid) = (key.to_short_hex(), std::process::id());
+    for _ in 0..64 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{ZEDI_TMP_PREFIX}{short}-{pid}-{seq}"));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut f) => {
+                let mut g = ZediTmpGuard(Some(tmp.clone()));
+                f.write_all(frame)?;
+                drop(f);
+                fs::rename(&tmp, dst)?;
+                g.0 = None;
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "zedi temp collision",
+    ))
 }
 
 /// Result of an incremental `.zedi` interface-hash cutoff rebuild pass.
@@ -406,7 +424,7 @@ pub struct ZediRebuildPlan {
 #[derive(Clone, Debug, Default)]
 pub struct ZediWorkspaceCutoff {
     summaries: FxHashMap<String, ZediSummary>,
-    dependents: FxHashMap<String, Vec<String>>,
+    dependents: FxHashMap<String, FxHashSet<String>>,
 }
 
 impl ZediWorkspaceCutoff {
@@ -419,10 +437,10 @@ impl ZediWorkspaceCutoff {
     pub fn register_unit(&mut self, summary: ZediSummary) {
         let unit = summary.unit_path.clone();
         for dep in &summary.deps {
-            let rev = self.dependents.entry(dep.unit.clone()).or_default();
-            if !rev.contains(&unit) {
-                rev.push(unit.clone());
-            }
+            self.dependents
+                .entry(dep.unit.clone())
+                .or_default()
+                .insert(unit.clone());
         }
         self.summaries.insert(unit, summary);
     }
@@ -433,15 +451,19 @@ impl ZediWorkspaceCutoff {
     }
 
     /// Applies updated unit inputs and computes the minimal incremental rebuild cone.
-    ///
-    /// - Private-body edits preserve `interface_hash` -> `0` downstream dependents invalidated
-    ///   (`O(edited_units)` work, independent of total workspace size).
-    /// - Public-signature/effect/cap edits change `interface_hash` -> strictly propagates to
-    ///   reachable transitive dependents.
     pub fn apply_edits(&mut self, edits: &[ZediUnitInput]) -> ZediRebuildPlan {
-        let mut plan = ZediRebuildPlan::default();
-        let mut frontier = VecDeque::new();
-        let mut visited: FxHashSet<String> = FxHashSet::default();
+        let (mut plan, mut frontier, mut visited) = (
+            ZediRebuildPlan::default(),
+            VecDeque::new(),
+            FxHashSet::default(),
+        );
+        let push_revs = |u: &str, vis: &mut FxHashSet<String>, q: &mut VecDeque<String>| {
+            for d in self.dependents.get(u).into_iter().flatten() {
+                if vis.insert(d.clone()) {
+                    q.push_back(d.clone());
+                }
+            }
+        };
 
         for input in edits {
             let next = build_zedi_summary(input);
@@ -453,25 +475,14 @@ impl ZediWorkspaceCutoff {
             visited.insert(input.unit_path.clone());
             if unchanged {
                 plan.cutoff_units.push(input.unit_path.clone());
-            } else if let Some(revs) = self.dependents.get(&input.unit_path) {
-                for dep_unit in revs {
-                    if visited.insert(dep_unit.clone()) {
-                        frontier.push_back(dep_unit.clone());
-                    }
-                }
+            } else {
+                push_revs(&input.unit_path, &mut visited, &mut frontier);
             }
             self.summaries.insert(input.unit_path.clone(), next);
         }
-
         while let Some(unit) = frontier.pop_front() {
             plan.invalidated_dependents.push(unit.clone());
-            if let Some(revs) = self.dependents.get(&unit) {
-                for dep_unit in revs {
-                    if visited.insert(dep_unit.clone()) {
-                        frontier.push_back(dep_unit.clone());
-                    }
-                }
-            }
+            push_revs(&unit, &mut visited, &mut frontier);
         }
         plan.invalidated_dependents.sort();
         plan

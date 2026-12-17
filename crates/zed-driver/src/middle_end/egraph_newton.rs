@@ -131,7 +131,9 @@ fn snapshot_boundaries(
                     .map_or(ValueRepr::Mixed, EdgeFact::value_repr)
             })
             .collect();
-        let res_vid = reg.results[0];
+        let Some(&res_vid) = reg.results.first() else {
+            return Err(egraph_err(&"missing replaced function result"));
+        };
         let result_repr = module
             .edge_fact(res_vid)
             .map_or(ValueRepr::Mixed, EdgeFact::value_repr);

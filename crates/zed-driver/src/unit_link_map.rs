@@ -269,7 +269,12 @@ pub(crate) fn apply_edits_tracked(
     let mut out = String::with_capacity(source.len() + 64);
     let mut cursor = 0usize;
     for (s, e, rep) in edits {
-        if s >= cursor && e <= source.len() && s <= e {
+        if s >= cursor
+            && e <= source.len()
+            && s <= e
+            && source.is_char_boundary(s)
+            && source.is_char_boundary(e)
+        {
             if s > cursor {
                 let os = out.len();
                 out.push_str(&source[cursor..s]);

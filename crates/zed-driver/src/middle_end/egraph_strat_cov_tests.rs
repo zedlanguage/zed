@@ -394,3 +394,20 @@ fn egraph_newton_wipe_selective_superior_and_boundary_error_paths() {
         .is_ok()
     );
 }
+
+#[test]
+fn snapshot_boundaries_rejects_empty_results_without_panic() {
+    let unit = crate::compile_source(
+        "empty_res.zed",
+        "f(x: int) -> int = x + 1;\nmain() -> int = f(2);\n",
+        crate::CompileConfig::default(),
+    )
+    .expect("compile");
+    let mut zir = unit.residual().expect("residual").residual_module.clone();
+    if let Some(fdef) = zir.funcs.get(FuncId(0))
+        && let Some(reg) = zir.regions.get_mut(fdef.body)
+    {
+        reg.results.clear();
+    }
+    assert!(snapshot_boundaries(&zir, &[(FuncId(0), empty_extracted_dag())]).is_err());
+}

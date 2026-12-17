@@ -323,6 +323,9 @@ pub(crate) fn discover_all_zed_units(root: &Path) -> Vec<String> {
 }
 
 pub(crate) fn find_ident_offset(slice: &str, ident: &str) -> Option<usize> {
+    if ident.is_empty() {
+        return None;
+    }
     let mut offset = 0usize;
     let bytes = slice.as_bytes();
     while offset < bytes.len() {
@@ -334,13 +337,18 @@ pub(crate) fn find_ident_offset(slice: &str, ident: &str) -> Option<usize> {
         if before_ok && after_ok {
             return Some(pos);
         }
-        offset = pos + 1;
+        let step = slice[pos..].chars().next().map_or(1, char::len_utf8);
+        offset = pos + step;
     }
     None
 }
 
 pub(crate) const fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_valid_utf8_range(s: &str, start: usize, end: usize) -> bool {
+    start <= end && end <= s.len() && s.is_char_boundary(start) && s.is_char_boundary(end)
 }
 
 pub(crate) fn push_valid_edit(
@@ -350,7 +358,7 @@ pub(crate) fn push_valid_edit(
     replacement: String,
     edits: &mut Vec<(usize, usize, String)>,
 ) {
-    if start <= end && end <= source.len() {
+    if is_valid_utf8_range(source, start, end) {
         edits.push((start, end, replacement));
     }
 }
@@ -367,12 +375,7 @@ pub(crate) fn apply_non_overlapping_edits(
     let mut out = String::with_capacity(source.len().saturating_add(extra));
     let mut cursor = 0usize;
     for (s, e, rep) in edits {
-        if s < cursor
-            || s > e
-            || e > source.len()
-            || !source.is_char_boundary(s)
-            || !source.is_char_boundary(e)
-        {
+        if s < cursor || !is_valid_utf8_range(source, s, e) {
             continue;
         }
         out.push_str(&source[cursor..s]);

@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 use zed_codegen::rt_owned;
+use zed_hash::FastHashSet;
 use zed_intern::SymId;
 use zed_kernel::Value;
 use zed_rt::{OwnedWord, RtContext};
@@ -257,17 +258,16 @@ fn merge_unique(found: &mut Option<TypeId>, conflict: &mut bool, ty: TypeId) -> 
 }
 
 fn visit_type_nodes(arena: &TypeArena, root: TypeId, mut visit: impl FnMut(&TypeNode) -> bool) {
-    let mut stack = vec![root];
+    let (mut stack, mut seen) = (vec![root], FastHashSet::default());
     while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
         match arena.get(cur) {
             Some(TypeNode::Union(members)) => stack.extend(members.iter().copied()),
             Some(TypeNode::Mu { body, .. }) => stack.push(*body),
-            Some(node) => {
-                if !visit(node) {
-                    return;
-                }
-            }
-            None => {}
+            Some(node) if !visit(node) => return,
+            _ => {}
         }
     }
 }

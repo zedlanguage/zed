@@ -48,3 +48,40 @@ pub(super) fn run_cross_fn_fuse_pass(
                 })
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_fn_fusion_reemits_ddg_when_prepopulated() {
+        let src = concat!(
+            "make_xs(n: int) -> [int] = for i in 0..<n { i + 1 };\n",
+            "sum_xs(xs: [int]) -> int = loop i {\n",
+            "  initial acc = 0;\n",
+            "  while i < xs.len;\n",
+            "  v = xs[i] else #outOfBounds -> 0;\n",
+            "  acc' = acc + v;\n",
+            "  acc'\n",
+            "};\n",
+            "main() -> int = sum_xs(make_xs(8));\n",
+        );
+        let unit = crate::compile_source(
+            "cf_ddg.zed",
+            src,
+            crate::CompileConfig {
+                middle_end: crate::MiddleEndLevel::Off,
+                ..crate::CompileConfig::default()
+            },
+        )
+        .expect("compile");
+        let mut opt = unit.residual().expect("residual").residual_module.clone();
+        let _ = crate::ddg_emit::emit_module_ddg_ranks(&mut opt, &unit.interner);
+        let mut rc = validate_and_plan_rc(&mut opt).expect("rc");
+        let mut report = MiddleEndReport::default();
+        let changed = run_cross_fn_fuse_pass(&mut opt, &mut rc, &unit.interner, true, &mut report)
+            .expect("fuse");
+        assert!(changed);
+        assert!(report.cross_fn_collections_fused >= 1);
+    }
+}

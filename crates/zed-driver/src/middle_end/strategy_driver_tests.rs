@@ -212,3 +212,32 @@ fn enrich_ddg_unlocks_handles_parbool_and_uncertified_rec_while_rejecting_forger
         .is_err()
     );
 }
+
+#[test]
+fn is_par_bool_value_covers_node_output_parbool() {
+    let unit = crate::compile_source(
+        "pb_node.zed",
+        "f(x: int) -> int = x + 1;\nmain() -> int = f(2);\n",
+        crate::CompileConfig::default(),
+    )
+    .expect("compile");
+    let mut m = unit.residual().expect("residual").residual_module.clone();
+    if let Some(fdef) = m.funcs.get(zed_zir::FuncId(0))
+        && let Some(mut node) = m.nodes.get(zed_zir::NodeId(0)).cloned()
+        && let Some(mut vdef) = m.values.get(zed_zir::ValueId(0)).cloned()
+    {
+        node.kind = zed_zir::NodeKind::ParBool {
+            op: zed_zir::ParBoolOp::And,
+            full_scan: false,
+            branches: zed_zir::IdSpan::EMPTY,
+        };
+        let nid = m.nodes.push(node);
+        vdef.region = fdef.body;
+        vdef.origin = zed_zir::ValueOrigin::NodeOutput {
+            node: nid,
+            index: 0,
+        };
+        let vid = m.values.push(vdef);
+        assert!(is_par_bool_value(&m, vid));
+    }
+}
