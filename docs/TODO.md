@@ -33,6 +33,9 @@ This document is the single consolidated roadmap and backlog for [`ZedPL/zedc`](
 
 ## 3. Gardel Tier-A Developer & Agent Tooling
 
+- [ ] **LSP-backed `zedc mcp` server + embedded Zed agent authoring prompt (`crates/zedc/`, `zed/selfhost/zedc/`):**
+  - Wire `zedc mcp [--root <dir>] [--dot-assign] [--once]` directly to a stateful incremental `LspWorkspaceSession` (`CompileDag` dirty-cone early cutoff, canonical `--root` confinement) exposing semantic LSP tools (`lsp_hover`, `lsp_definition`, `lsp_references`, `lsp_completions`, `lsp_inlay_hints`, `lsp_diagnostics`, `lsp_symbols`, `lsp_semantic_tokens`, `query`, `view`, plus live-invalidating `patch_apply`, `dev`, `explain`, `ports`, `cover`).
+  - Expose [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) (`zedc skill --full` / summary) and version-pinned topic skills (`crates/zed-driver/src/skills/*.md`) directly through MCP `tools` (`agent_prompt` / `skills`), MCP `resources/list` + `resources/read` (`zed://prompt/authoring`, `zed://prompt/summary`, `zed://skills/<topic>`), and MCP `prompts/list` + `prompts/get` (`zed_authoring`, `zed_skill`), plus lockstep pure-Zed mirror (`zed/selfhost/zedc/mcp_*.zed`).
 - [ ] **Tier-A CLI, LSP & MCP ergonomics:** Polish incremental dirty-cone `zedc lsp`, `zedc mcp`, `zedc dev --json`, `zedc view`/`query`/`edit`/`rewrite`/`diff`, `zedc live-debug`, and `zedc doc --test --strict-links` for sub-100 ms interactive turnaround.
 - [ ] **Periodic blind fresh-agent convergence trials:** Evaluate zero-context agents given only [`design/ZED_AUTHORING_PROMPT.md`](../design/ZED_AUTHORING_PROMPT.md) (`zedc skill --full`) and `zedc` on real-world workloads to systematically eliminate diagnostic, repair-menu, and specification friction.
 
