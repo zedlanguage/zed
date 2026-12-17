@@ -213,8 +213,9 @@ pub struct RtSymbols {
     pub pair: ps::PairRtSymbols,
     /// Unconditional statically-unique (`rc == 1`) Perceus shims (`UMP-1B-SHIMS`).
     pub ump: crate::rt_ump_fast::UmpRtSymbols,
+    /// Scoped bump `RegionArena` C-ABI entrypoints (`UMP-3B-WIRE`).
+    pub ump_arena: crate::rt_ump_arena::UmpArenaRtSymbols,
 }
-
 const I64: Type = types::I64;
 const I32: Type = types::I32;
 const I16: Type = types::I16;
@@ -351,6 +352,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_math_fast_rt_symbols(builder);
     ps::register_pair_rt_symbols(builder);
     crate::rt_ump_fast::register_ump_rt_symbols(builder);
+    crate::rt_ump_arena::register_ump_arena_rt_symbols(builder);
 }
 macro_rules! reg_syms {
     ($builder:expr, $mod_path:ident => [$($sym:ident),* $(,)?]) => {
@@ -359,8 +361,7 @@ macro_rules! reg_syms {
 }
 fn register_core_rt_symbols(builder: &mut JITBuilder) {
     reg_syms!(builder, abi => [
-        zed_rt_inc_rc, zed_rt_dec_rc, zed_rt_promote_rc_atomic,
-        zed_rt_inc_rc_atomic, zed_rt_dec_rc_atomic,
+        zed_rt_inc_rc, zed_rt_dec_rc, zed_rt_promote_rc_atomic, zed_rt_inc_rc_atomic, zed_rt_dec_rc_atomic,
         zed_rt_stack_enter, zed_rt_stack_leave, zed_rt_fuel_enter, zed_rt_fuel_exit,
         zed_rt_str_new, zed_rt_str_concat, zed_rt_closure_fn_ptr, zed_rt_closure_capture,
         zed_rt_codec_apply, zed_rt_check_limits, zed_rt_ctx_new_with_limits,
@@ -370,7 +371,6 @@ fn register_core_rt_symbols(builder: &mut JITBuilder) {
         zed_rt_tls_match_hostname, zed_rt_tls_verify_chain, zed_rt_tls_seal_record,
     ]);
 }
-
 fn register_jit_helper_symbols(builder: &mut JITBuilder) {
     reg_syms!(builder, rt_shims => [
         zed_jit_tuple_new_owned, zed_jit_tuple_reuse_owned, zed_jit_tuple_get_owned,
@@ -396,7 +396,6 @@ fn register_jit_helper_symbols(builder: &mut JITBuilder) {
     reg_syms!(builder, rt_arith => [zed_jit_const_bigint, zed_jit_const_rat, zed_jit_prim_unary, zed_jit_prim_binary, zed_jit_i64_div_euclid, zed_jit_i64_rem_pos]);
     crate::rt_symbols_slim::register_slim_prim_rt_symbols(builder);
 }
-
 macro_rules! build_rt_symbols {
     ($ids:ident, $ports:ident, $module:ident) => {
         RtSymbols {
@@ -484,6 +483,7 @@ macro_rules! build_rt_symbols {
             pair: ps::declare_pair_rt_symbols($module)?,
             slim_prim: crate::rt_symbols_slim::declare_slim_prim_rt_symbols($module)?,
             ump: crate::rt_ump_fast::declare_ump_rt_symbols($module)?,
+            ump_arena: crate::rt_ump_arena::declare_ump_arena_rt_symbols($module)?,
         }
     };
 }

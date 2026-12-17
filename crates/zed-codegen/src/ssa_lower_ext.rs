@@ -9,6 +9,8 @@ use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirMo
 
 #[path = "ssa_theta_pingpong.rs"]
 pub(crate) mod ssa_theta_pingpong;
+#[path = "ssa_ump_arena.rs"]
+pub(crate) mod ssa_ump_arena;
 #[path = "ssa_ump_elide.rs"]
 pub(crate) mod ssa_ump_elide;
 #[path = "ssa_ump_reuse.rs"]
@@ -85,7 +87,7 @@ impl LowerExtState {
         let scalar = sr::build_scalar_ret_plan(zir, opt, &tail_borrow, &fueled_workers, rest_funcs);
         let frame_index = FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow);
         let ump = if opt.enabled {
-            ssa_ump_elide::UmpLowerState::build(zir, rc, &frame_index)
+            ssa_ump_elide::UmpLowerState::build(zir, rc, opt, &frame_index, &scalar)
         } else {
             ssa_ump_elide::UmpLowerState::disabled()
         };
@@ -270,6 +272,7 @@ pub(crate) fn emit_tail_jump_frame_and_fuel<M: Module>(
     jump_vals: &[SsaVal],
     borrowed_slots: &[BorrowedLoopSlot],
 ) {
+    ssa_ump_arena::emit_arena_leave_all_active(fl);
     drop_frame_scope_slots(fl, body_rid);
     if fl.mctx.ext.active_fuel.is_some() {
         let res = fl

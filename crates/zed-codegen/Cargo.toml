@@ -25,6 +25,7 @@ zed-intern.workspace = true
 zed-num.workspace = true
 zed-rt = { path = "../zed-rt" }
 zed-span.workspace = true
+zed-verify = { path = "../zed-verify" }
 zed-zir.workspace = true
 
 [dev-dependencies]

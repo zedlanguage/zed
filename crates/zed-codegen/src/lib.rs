@@ -125,6 +125,7 @@ pub mod rt_symbols;
 mod rt_symbols_slim;
 pub(crate) mod rt_type_test;
 mod rt_type_test_ops;
+pub mod rt_ump_arena;
 pub mod rt_ump_fast;
 mod rt_ump_fast_shims;
 #[cfg(test)]

@@ -1004,6 +1004,7 @@ dependencies = [
  "zed-num",
  "zed-rt",
  "zed-span",
+ "zed-verify",
  "zed-zir",
 ]
 

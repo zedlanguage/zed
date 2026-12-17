@@ -36,7 +36,13 @@ fn stack_origin_tracks_gamma_load_param_and_depth_limit() -> Result<(), Box<dyn 
     mb.set_region_results(mr, &[gm[0]])?;
     let m = mb.finish();
     let rc = zed_zir::plan_module_rc(&m)?;
-    let mut st = UmpLowerState::build(&m, &rc, &crate::ssa_lower_frame::FrameLowerIndex::default());
+    let mut st = UmpLowerState::build(
+        &m,
+        &rc,
+        &crate::proof_opts::analyze_module_opts(&m, &rc, true),
+        &crate::ssa_lower_frame::FrameLowerIndex::default(),
+        &crate::scalar_ret_lower::ScalarRetState::default(),
+    );
     let mut ex = FastHashSet::default();
     ex.insert(mps[0]);
     assert!(st.is_stack_excluded(&m, &ex, gm[0]));
@@ -125,7 +131,13 @@ fn stack_origin_tracks_gamma_branch_else_handle_record_and_push_params()
     mb.set_region_results(mr, &[eh_out[0]])?;
     let m = mb.finish();
     let rc = zed_zir::plan_module_rc(&m)?;
-    let mut st = UmpLowerState::build(&m, &rc, &crate::ssa_lower_frame::FrameLowerIndex::default());
+    let mut st = UmpLowerState::build(
+        &m,
+        &rc,
+        &crate::proof_opts::analyze_module_opts(&m, &rc, true),
+        &crate::ssa_lower_frame::FrameLowerIndex::default(),
+        &crate::scalar_ret_lower::ScalarRetState::default(),
+    );
     st.mark_func_stack_resident(a_empty);
     let empty = FastHashSet::default();
     assert!(st.is_stack_excluded(&m, &empty, gfp[0]));

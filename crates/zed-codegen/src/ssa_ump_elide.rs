@@ -38,6 +38,12 @@ pub struct UmpElisionStats {
     pub reuse_checks_elided: usize,
     /// Number of `RcOp::DropResidual` sites lowered to `zed_jit_drop_residual_unique_owned`.
     pub drop_residual_elided: usize,
+    /// Number of regions bracketed with `zed_rt_arena_enter` / `zed_rt_arena_leave`.
+    pub arena_regions_lowered: usize,
+    /// Number of `ArrayMake`/`TupleMake` allocations routed to `RegionArena`.
+    pub arena_allocs_lowered: usize,
+    /// Number of `RcOp::Dup`/`RcOp::Drop` ops elided on `RegionArena` values.
+    pub arena_rc_ops_elided: usize,
 }
 
 /// Paired bitmasks identifying `Unique` and `KnownShared` `RcOp::Drop` slots.
@@ -64,6 +70,7 @@ pub(crate) struct UmpLowerState {
     pub(crate) active_node: Option<NodeId>,
     stack: StackOriginTracker,
     pub(crate) unique_dismantled_aggs: FastHashSet<ValueId>,
+    pub(crate) arena: crate::ssa_lower_ext::ssa_ump_arena::ArenaLowerState,
     pub(crate) stats: UmpElisionStats,
 }
 
@@ -74,11 +81,28 @@ impl UmpLowerState {
     }
 
     /// Builds a fail-closed [`UmpLowerState`] for `zir` and `rc`.
-    pub(crate) fn build(zir: &ZirModule, rc: &ModuleRcPlan, frame_index: &FrameLowerIndex) -> Self {
-        let plan = plan_static_memory(zir, rc).ok();
+    pub(crate) fn build(
+        zir: &ZirModule,
+        rc: &ModuleRcPlan,
+        opt: &crate::proof_opts::ModuleOptPlan,
+        frame_index: &FrameLowerIndex,
+        scalar: &crate::scalar_ret_lower::ScalarRetState,
+    ) -> Self {
+        let mut plan = plan_static_memory(zir, rc).ok();
         let stack = StackOriginTracker::build(zir, frame_index);
         let unique_dismantled_aggs = plan.as_ref().map_or_default(|p| {
             crate::ssa_lower_ext::ssa_ump_reuse::collect_unique_dismantled_aggs(zir, rc, p)
+        });
+        let empty = FastHashSet::default();
+        let arena = plan.as_mut().map_or_else(Default::default, |p| {
+            crate::ssa_lower_ext::ssa_ump_arena::ArenaLowerState::build(
+                zir,
+                rc,
+                opt,
+                p,
+                |v| stack.is_stack_excluded(zir, &empty, v),
+                scalar,
+            )
         });
         Self {
             plan,
@@ -86,6 +110,7 @@ impl UmpLowerState {
             active_node: None,
             stack,
             unique_dismantled_aggs,
+            arena,
             stats: UmpElisionStats::default(),
         }
     }
@@ -93,6 +118,7 @@ impl UmpLowerState {
     pub(crate) fn clear_func(&mut self) {
         self.active_node = None;
         self.stack.clear_func();
+        self.arena.clear_func();
     }
 
     /// Marks `vid` as backed by a stack slot (`STACK_UNIQ_RC`) within the active function.
@@ -157,6 +183,7 @@ fn can_elide_node_flag<M: Module>(
         .is_stack_excluded(fl.mctx.zir, &fl.mctx.ext.o15b.stack_uniq_vids, vid)
         && !fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, vid)
         && !fl.mctx.share.is_atomic(fl.mctx.zir, vid)
+        && !fl.mctx.ext.ump.arena.is_arena_elided(vid)
 }
 
 /// Returns `true` iff `nid` is certified for static CoW `rc == 1` elision on `container_vid`.
@@ -380,6 +407,16 @@ pub(crate) fn emit_rc_ops_ump<M: Module>(
                         if fl.mctx.ext.o15b.borrowed_tuple_gets.contains(&v)
                             || fl.mctx.ext.pingpong.suppressed_drops.contains(&v)
                 ) => {}
+            RcOp::Dup(vid) if fl.mctx.ext.ump.arena.is_arena_elided(vid) => {
+                fl.mctx.ext.ump.stats.arena_rc_ops_elided += 1;
+            }
+            RcOp::Drop(vid)
+            | RcOp::DropResidual { agg: vid, .. }
+            | RcOp::TryReuse { from: vid, .. }
+                if fl.mctx.ext.ump.arena.is_arena_elided(vid) =>
+            {
+                fl.mctx.ext.ump.stats.arena_rc_ops_elided += 1;
+            }
             RcOp::Dup(vid) => crate::ssa_niche_pair::emit_heap_or_niched_inc_rc(fl, vid),
             RcOp::Drop(vid) => {
                 if !emit_ump_drop_if_eligible(fl, rid, vid, orig_idx, masks) {

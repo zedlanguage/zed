@@ -66,6 +66,7 @@ fn is_ump_value_safe<M: Module>(
         .is_stack_excluded(fl.mctx.zir, &fl.mctx.ext.o15b.stack_uniq_vids, vid)
         && !fl.mctx.ct_rc_scopes.is_ct(fl.mctx.zir, vid)
         && !fl.mctx.share.is_atomic(fl.mctx.zir, vid)
+        && !fl.mctx.ext.ump.arena.is_arena_elided(vid)
         && !rid.is_some_and(|r| {
             fl.restitute_mask.is_some()
                 && fl

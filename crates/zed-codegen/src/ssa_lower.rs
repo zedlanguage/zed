@@ -29,6 +29,7 @@ use crate::ssa_ctrl::{
 pub use crate::ssa_ctrl_branch::FuncValMap;
 pub use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 use crate::ssa_entry::{declare_top_funcs, define_entry_wrapper};
+use crate::ssa_lower_ext::ssa_ump_arena as ua;
 use crate::ssa_lower_ext::{
     LowerExtState, enter_lambda_frame_scope, is_compound_node, lower_lambda_node,
 };
@@ -262,6 +263,10 @@ pub(crate) fn lower_module_inner<M: Module>(
         wavefront_2d_families,
         ct_rc_scopes: crate::ssa_flat_mut::CtRcScopeIndex::build(zir),
     });
+    mctx.ext
+        .ump
+        .arena
+        .prune_excluded(zir, &mctx.share, &mctx.ct_rc_scopes);
     let mut fb_ctx = Box::new(FunctionBuilderContext::new());
     let func_metas: Vec<FuncMeta> = mctx.funcs.iter().map(|(_, &m)| m).collect();
     for meta in &func_metas {
@@ -333,6 +338,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
         .flatten();
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
+    let arena_mark = ua::enter(fl, rid);
     let entry_masks = fl.mctx.ext.ump.region_masks(rid, false);
     crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &entry_ops, None, entry_masks);
     emit_region_refills(fl, rid);
@@ -357,11 +363,13 @@ pub(crate) fn lower_region_outcome<M: Module>(
     });
     match tail_jumped {
         Ok(true) => {
+            ua::pop_mark(fl, arena_mark);
             fl.rc_ledger.pop_scope();
             return Ok(RegionOutcome::TailJumped);
         }
         Ok(false) => {}
         Err(err) => {
+            ua::pop_mark(fl, arena_mark);
             fl.rc_ledger.pop_scope();
             return Err(err);
         }
@@ -369,6 +377,7 @@ pub(crate) fn lower_region_outcome<M: Module>(
     emit_region_exit_promotions(fl, rid);
     let exit_masks = fl.mctx.ext.ump.region_masks(rid, true);
     crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &exit_ops, None, exit_masks);
+    ua::leave(fl, arena_mark);
     fl.rc_ledger.pop_scope();
     if is_lambda_root {
         drop_frame_scope_slots(fl, rid);
@@ -413,9 +422,9 @@ pub(crate) fn lower_node<M: Module>(
     let prev_ump_node = fl.mctx.ext.ump.active_node.replace(nid);
     let out_vals = if let Some(v) =
         crate::ssa_lower_ext::ssa_theta_pingpong::try_lower_pingpong_seed(fl, nid)
+            .or_else(|| ua::try_lower(fl, nid, &inputs, &outputs, opt))
+            .or_else(|| sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt))
     {
-        v
-    } else if let Some(v) = sr::try_lower_fast_node(fl, nid, &inputs, &outputs, opt) {
         v
     } else if let Some(sc) = opt.const_fold {
         vec![emit_const_scalar(fl, sc, first_out_repr(fl, &outputs))]

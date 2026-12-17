@@ -184,8 +184,10 @@ fn elides_cow_dismantle_unique_and_shared_drops_with_zero_poison_trips() -> Test
     let mut mb2 = ModuleBuilder::new();
     let (mf2, mr2, _) = mb2.begin_function(f_main, &[], true, sp)?;
     mb2.set_entry(mf2);
-    let (_, k2a) = mb2.emit_const(mr2, ConstVal::Int(Int::from(7)), i64_f(), sp)?;
-    let (n_mk, a_sd) = mb2.emit_prim(mr2, PrimOp::ArrayMake, &[k2a], arr_i64_f(), sp)?;
+    let bool_f = EdgeFact::typed(ZirType::Bool);
+    let arr_b_f = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Bool)));
+    let (_, k2a) = mb2.emit_const(mr2, ConstVal::Bool(true), bool_f, sp)?;
+    let (n_mk, a_sd) = mb2.emit_prim(mr2, PrimOp::ArrayMake, &[k2a], arr_b_f, sp)?;
     let (_, l_sd) = mb2.emit_prim(mr2, PrimOp::ArrayLen, &[a_sd], i64_f(), sp)?;
     mb2.set_region_results(mr2, &[l_sd])?;
     let m2 = mb2.finish();
