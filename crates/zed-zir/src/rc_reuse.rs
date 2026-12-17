@@ -15,10 +15,11 @@ use zed_ds::DenseMap;
 
 #[path = "rc_reuse_pool.rs"]
 mod pool;
-use pool::{DropSource, ReuseCandidate, ReusePool};
+pub(crate) use pool::promote_reuse_owned_params;
+use pool::{DropSource, ReuseCandidate, ReusePool, union_single_tuple_layout};
 
 use crate::facts::{AliasClass, ZirType};
-use crate::ir::{NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
+use crate::ir::{ApplyTarget, NodeId, NodeKind, PrimOp, RegionId, ValueId, ValueOrigin, ZirModule};
 use crate::rc_borrow::value_needs_rc;
 use crate::rc_liveness::ModuleLiveness;
 pub use crate::rc_model::RcOp;
@@ -141,6 +142,7 @@ fn direct_value_layout(
     match module.edge_fact(vid).map(|f| &f.ty) {
         Some(ZirType::Tuple(elems)) => u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple),
         Some(ZirType::Range(_)) => crate::prim_meta::range_fact_layout(module, origin),
+        Some(ZirType::Union(arms)) => union_single_tuple_layout(arms),
         _ => None,
     }
 }
@@ -276,8 +278,15 @@ fn push_drops(
         if let Some((v, holds_children)) = drop_candidate_info(op, t.aliases)
             && !t.callee_restitute.is_restitutable_value(rid, v)
         {
+            let zero_residual = matches!(
+                op,
+                RcOp::DropResidual {
+                    remaining_mask: 0,
+                    ..
+                }
+            );
             let source = src_node.map_or(DropSource::Entry(idx), |nid| DropSource::Post(nid, idx));
-            push_candidate(t, v, source, holds_children, pool);
+            push_candidate(t, v, source, holds_children, zero_residual, pool);
         }
     }
 }
@@ -307,7 +316,14 @@ fn pair_node(
         record_pick(acc, nid, cand);
     }
 
-    if is_reuse_barrier(node.kind) {
+    if matches!(
+        node.kind,
+        NodeKind::Apply {
+            target: ApplyTarget::Direct(_),
+        }
+    ) {
+        acc.pool.evict_for_infallible_call();
+    } else if is_reuse_barrier(node.kind) {
         acc.pool.clear();
     } else if matches!(node.kind, NodeKind::Prim(op) if crate::prim_meta::prim_is_cow_mutator(op)) {
         acc.pool.evict_child_holders();
@@ -381,6 +397,7 @@ fn push_candidate(
     v: ValueId,
     source: DropSource,
     holds_children: bool,
+    zero_residual: bool,
     pool: &mut ReusePool,
 ) {
     let alias = t.aliases.get(v).copied().unwrap_or(AliasClass::Unknown);
@@ -390,13 +407,14 @@ fn push_candidate(
     let Some(layout) = t.layouts.get(v).copied().flatten() else {
         return;
     };
-    pool.push(
+    pool.push_with_shell(
         ReuseCandidate {
             from: v,
             layout,
             source,
         },
         holds_children,
+        zero_residual,
     );
 }
 

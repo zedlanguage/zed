@@ -27,7 +27,9 @@ use crate::rc_plan::OwnershipMode;
 use crate::rc_restitute_plan::{
     RestitutionPlan, compute_local_outer_last_use, is_live_after_in, plan_restitutions,
 };
-use crate::rc_reuse::{RcOp, infer_value_layouts, run_module_reuse_pairing};
+use crate::rc_reuse::{
+    RcOp, infer_value_layouts, promote_reuse_owned_params, run_module_reuse_pairing,
+};
 use crate::rc_verify::check_no_uncaptured_lambda_refs;
 pub use crate::rc_verify::verify_rc_balance;
 use crate::validate::validate_module;
@@ -44,6 +46,14 @@ pub fn plan_module_rc(module: &ZirModule) -> Result<ModuleRcPlan, RcPlanError> {
     let outcomes = analyze_outcomes(module, &liveness, &borrows)?;
     let mut rest = plan_restitutions(module, &liveness, &mut borrows, &outcomes);
     let layouts = infer_value_layouts(module, &liveness);
+    promote_reuse_owned_params(
+        module,
+        &liveness,
+        &outcomes,
+        &layouts,
+        &mut borrows,
+        &mut rest,
+    );
     let mut bufs = init_module_buffers(module);
     let mut regions = DenseMap::with_capacity(module.regions.len());
     let mut scratch = RegionInsertScratch::new(module.values.len());

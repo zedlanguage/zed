@@ -67,12 +67,41 @@ impl AggregateOwnershipLayout {
     }
 }
 
+/// Extracts the unique RC-tracked aggregate arm (`Record` or `Tuple`) from `ty`,
+/// allowing unions whose other arms are all non-RC scalars/bare atoms (e.g. `#leaf | (int, T, T)`).
+fn single_rc_aggregate_arm(ty: &ZirType) -> Option<&ZirType> {
+    match ty {
+        ZirType::Record(_) | ZirType::Tuple(_) => Some(ty),
+        ZirType::Union(arms) => {
+            let mut found: Option<&ZirType> = None;
+            let mut stack: Vec<&ZirType> = arms.iter().collect();
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    ZirType::Union(inner) => stack.extend(inner.iter()),
+                    _ if !cur.value_repr(None).needs_rc() => {}
+                    ZirType::Record(_) | ZirType::Tuple(_) => {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(cur);
+                    }
+                    _ => return None,
+                }
+            }
+            found
+        }
+        _ => None,
+    }
+}
+
 /// Computes the flattened ownership-slot layout for `ZirType::Record` or `ZirType::Tuple`
+/// (including single-aggregate unions whose other arms are non-RC scalars/bare atoms)
 /// iteratively (zero native recursion). Returns `None` for non-aggregates or aggregates
 /// whose flattened ownership slots exceed `64`.
 #[must_use]
 pub fn compute_ownership_layout(ty: &ZirType) -> Option<AggregateOwnershipLayout> {
-    let (is_record, entries): (bool, Vec<(Option<SymId>, &ZirType)>) = match ty {
+    let agg = single_rc_aggregate_arm(ty)?;
+    let (is_record, entries): (bool, Vec<(Option<SymId>, &ZirType)>) = match agg {
         ZirType::Record(fields) => (true, fields.iter().map(|(s, t)| (Some(*s), t)).collect()),
         ZirType::Tuple(elems) => (false, elems.iter().map(|t| (None, t)).collect()),
         _ => return None,

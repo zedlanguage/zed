@@ -152,9 +152,10 @@ fn propagate_unique_to_children(
         .get(rid)
         .map_or(&[][..], |r| r.nodes.as_slice())
     {
-        if let Some(node) = module.nodes.get(nid)
-            && let NodeKind::Gamma { branches } = node.kind
-        {
+        let Some(node) = module.nodes.get(nid) else {
+            continue;
+        };
+        if let NodeKind::Gamma { branches } = node.kind {
             let inputs = module.node_inputs(nid).unwrap_or(&[]);
             let modes = borrows.node_inputs(nid);
             let brs = module.gamma_branches(branches).unwrap_or(&[]);
@@ -177,6 +178,42 @@ fn propagate_unique_to_children(
                     }
                 }
             }
+        } else if let NodeKind::Theta { body } = node.kind {
+            propagate_theta_param_aliases(module, nid, body, was_duped, aliases);
+        }
+    }
+}
+
+fn propagate_theta_param_aliases(
+    module: &ZirModule,
+    nid: crate::ir::NodeId,
+    body: RegionId,
+    was_duped: &BitSet,
+    aliases: &mut DenseMap<ValueId, AliasClass>,
+) {
+    let inputs = module.node_inputs(nid).unwrap_or(&[]);
+    let Some(breg) = module.regions.get(body) else {
+        return;
+    };
+    for (slot, &init) in inputs.iter().enumerate() {
+        let Some(&param) = breg.params.get(slot) else {
+            continue;
+        };
+        if !value_needs_rc(module, param) || was_duped.contains(param.index()) {
+            continue;
+        }
+        let init_alias = aliases.get(init).copied().unwrap_or(AliasClass::Unknown);
+        if was_duped.contains(init.index()) || init_alias == AliasClass::Shared {
+            aliases.insert(param, AliasClass::Shared);
+            continue;
+        }
+        if init_alias == AliasClass::Unique
+            && let Some(&next) = breg.results.get(slot + 1)
+            && (next == param
+                || !value_needs_rc(module, next)
+                || aliases.get(next).copied() == Some(AliasClass::Unique))
+        {
+            aliases.insert(param, AliasClass::Unique);
         }
     }
 }
@@ -253,5 +290,7 @@ fn region_result_unique(
         .regions
         .get(rid)
         .and_then(|r| r.results.get(out_idx))
-        .is_some_and(|&v| aliases.get(v).copied() == Some(AliasClass::Unique))
+        .is_some_and(|&v| {
+            !value_needs_rc(module, v) || aliases.get(v).copied() == Some(AliasClass::Unique)
+        })
 }

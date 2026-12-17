@@ -207,8 +207,28 @@ fn edge_fact_layout(fact: &EdgeFact) -> Option<ReuseLayout> {
     match &fact.ty {
         ZirType::Tuple(elems) => u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple),
         ZirType::Range(_) => Some(ReuseLayout::Range),
+        ZirType::Union(arms) => indep_union_single_tuple_layout(arms),
         _ => None,
     }
+}
+
+fn indep_union_single_tuple_layout(arms: &[ZirType]) -> Option<ReuseLayout> {
+    let mut found: Option<ReuseLayout> = None;
+    let mut stack: Vec<&ZirType> = arms.iter().collect();
+    while let Some(cur) = stack.pop() {
+        match cur {
+            ZirType::Union(inner) => stack.extend(inner.iter()),
+            _ if !cur.value_repr(None).needs_rc() => {}
+            ZirType::Tuple(elems) => {
+                if found.is_some() {
+                    return None;
+                }
+                found = u32::try_from(elems.len()).ok().map(ReuseLayout::Tuple);
+            }
+            _ => return None,
+        }
+    }
+    found
 }
 
 fn edge_fact_allows_layout(fact: &EdgeFact, layout: ReuseLayout) -> bool {
