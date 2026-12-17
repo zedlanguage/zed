@@ -18,7 +18,7 @@ import num.float.{canon_f64_from_bits};
 
 import num.float32.{canon_f32_from_bits};
 
-import opt.egraph.extract.model_dag.{ExtractedNode};
+import opt.egraph.extract.model_dag.{EXN_TAG, ExtractedNode};
 
 import opt.egraph.zir_bridge.types.{
   ZirBridgeError,
@@ -193,7 +193,7 @@ local decode_ieee_op(tag: int, n: int) -> (bool, PrimOp) {
 /// ## Returns
 /// Tuple `(prim_op, arg_ids, is_ieee, err)`.
 decode_extracted_prim(node: ExtractedNode) -> (PrimOp, [int], bool, ZirBridgeError) {
-  if node.tag == 7 {
+  if node.tag == EXN_TAG[#unary] {
     match node.op {
       1 -> (#neg, node.children.slice(0, 1), false, zbe_ok()),
       2 -> (#not, node.children.slice(0, 1), false, zbe_ok()),
@@ -201,12 +201,12 @@ decode_extracted_prim(node: ExtractedNode) -> (PrimOp, [int], bool, ZirBridgeErr
       4 -> (#abs, node.children.slice(0, 1), false, zbe_ok()),
       _ -> (#neg, [], false, zbe_reconstruct("unsupported extracted unary op")),
     }
-  } else if node.tag == 8 {
+  } else if node.tag == EXN_TAG[#binary] {
     (ok, pop) = bin_op_to_prim(node.op);
     if ok { (pop, node.children.slice(0, 2), false, zbe_ok()) } else {
       (#sub, [], false, zbe_reconstruct("unsupported extracted node"))
     }
-  } else if node.tag == 11 {
+  } else if node.tag == EXN_TAG[#op] {
     (ok, pop) = decode_ieee_op(node.op, node.children.len);
     if ok { (pop, node.children, true, zbe_ok()) } else {
       (#add, [], true, zbe_reconstruct("unsupported custom op tag"))

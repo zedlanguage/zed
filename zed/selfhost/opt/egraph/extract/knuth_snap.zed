@@ -29,7 +29,7 @@ import opt.egraph.extract.verify.{cmp_enode_canonical};
 
 import opt.egraph.fold_ops.{TaintState, taint_build, taint_is_float, taint_is_wipe};
 
-import opt.egraph.node.{ENode, enode_empty, enode_is_wipe};
+import opt.egraph.node.{EAC_OP, EBOP, ENODE_TAG, EUOP, ENode, enode_empty, enode_is_wipe};
 
 import opt.egraph.node_ops.{enode_canonicalize_imm};
 
@@ -210,19 +210,23 @@ local sort_enodes_canonical(xs: [ENode]) -> [ENode] {
 /// ## Returns
 /// `true` when [node] is float-valued.
 local is_float_valued_node(node: ENode, taint: TaintState) -> bool {
-  if node.tag == 3 || node.tag == 4 { true } else if node.tag == 7 {
+  if node.tag == ENODE_TAG[#constF64] || node.tag == ENODE_TAG[#constF32] { true } else if node.tag
+    == ENODE_TAG[#unary] {
     // `Neg(1)`, `Abs(4)`, `Exp(5)`, `Log(6)`, `Sin(7)`, `Cos(8)` preserve float carrier.
-    is_f_un = node.op == 1 || node.op >= 4 && node.op <= 8;
+    is_f_un = node.op == EUOP[#neg] || node.op >= EUOP[#abs] && node.op <= EUOP[#cos];
     is_f_un && taint_is_float(taint, get_int(node.children, 0, 0))
-  } else if node.tag == 8 {
+  } else if node.tag == ENODE_TAG[#binary] {
     // `Sub(1)`, `Div(2)`, `Mod(3)`, `Pow(4)` preserve float carrier when either child is float.
-    is_f_bin = node.op >= 1 && node.op <= 4;
+    is_f_bin = node.op >= EBOP[#sub] && node.op <= EBOP[#pow];
     is_f_bin
       && (taint_is_float(taint, get_int(node.children, 0, 0))
         || taint_is_float(taint, get_int(node.children, 1, 0)))
-  } else if node.tag == 9 {
+  } else if node.tag == ENODE_TAG[#acMulti] {
     // `Add(1)`, `Mul(2)`, `Min(6)`, `Max(7)` preserve float carrier when any child is float.
-    is_f_ac = node.op == 1 || node.op == 2 || node.op == 6 || node.op == 7;
+    is_f_ac = node.op == EAC_OP[#add]
+      || node.op == EAC_OP[#mul]
+      || node.op == EAC_OP[#min]
+      || node.op == EAC_OP[#max];
     if !is_f_ac { false } else {
       loop i {
         initial .hit = false;
@@ -232,7 +236,7 @@ local is_float_valued_node(node: ENode, taint: TaintState) -> bool {
         };
       }.hit
     }
-  } else if node.tag == 10 {
+  } else if node.tag == ENODE_TAG[#ctSelect] {
     // `CtSelect`: float-valued iff either selected branch (`then_val` or `else_val`) is float.
     taint_is_float(taint, get_int(node.children, 1, 0)) || taint_is_float(taint, get_int(node.children, 2, 0))
   } else { false }
@@ -266,8 +270,9 @@ local is_admissible_node(
       };
     }.found
   };
-  if !wipe_ok { false } else if class_is_float && (node.tag == 1 || node.tag == 2) { false } else {
-    !(class_is_float_valued && node.tag == 5)
+  if !wipe_ok { false } else if class_is_float
+    && (node.tag == ENODE_TAG[#constInt] || node.tag == ENODE_TAG[#constRat]) { false } else {
+    !(class_is_float_valued && node.tag == ENODE_TAG[#constBool])
   }
 }
 

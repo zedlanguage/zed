@@ -19,12 +19,8 @@ import check.elab.lower_expr_step.{
 };
 
 import check.elab.lower_gen.rec_zir_work_types.{
+  WORK_OP,
   ONE_INT,
-  OP_APPLY_ALG,
-  OP_ARR_COLLECT,
-  OP_ENTER,
-  OP_MAP_COLLECT,
-  OP_REBUILD,
   POP_SLOT_ITEM,
   POP_SLOT_REST,
   StepEnv,
@@ -50,19 +46,19 @@ local COLL_ST_SLOT_SECOND = 1;
 local COLL_ST_SLOT_MAP_IDX = 2;
 
 /// Opcode tag for entering a recursive node on the explicit ZIR work stack (`0`).
-rec_op_enter() -> int = OP_ENTER;
+rec_op_enter() -> int = WORK_OP[#enter];
 
 /// Opcode tag for rebuilding evaluated child values of an atom, record, or tuple (`1`).
-rec_op_collect() -> int = OP_REBUILD;
+rec_op_collect() -> int = WORK_OP[#rebuild];
 
 /// Opcode tag for applying a fold algebra to a contracted layer (`2`).
-rec_op_apply_alg() -> int = OP_APPLY_ALG;
+rec_op_apply_alg() -> int = WORK_OP[#applyAlg];
 
 /// Opcode tag for collecting mapped array elements (`3`).
-rec_op_arr_collect() -> int = OP_ARR_COLLECT;
+rec_op_arr_collect() -> int = WORK_OP[#arrCollect];
 
 /// Opcode tag for collecting mapped map values (`4`).
-rec_op_map_collect() -> int = OP_MAP_COLLECT;
+rec_op_map_collect() -> int = WORK_OP[#mapCollect];
 
 /// Emits an `int` constant [n] inside [region].
 ///
@@ -184,7 +180,7 @@ local emit_rebuild_node(
   _ -> (ctx, res),
 };
 
-/// Builds the `OP_REBUILD` gamma branch dispatching across all `shape.nodes`.
+/// Builds the `WORK_OP[#rebuild]` gamma branch dispatching across all `shape.nodes`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_ops.rs::build_rebuild_op_branch`.
 build_rebuild_op_branch(ctx: ZirLowerer, shape: RecShapeGraph, env: StepEnv, wt: WorkTypes, span: Span) -> (
@@ -216,7 +212,7 @@ build_rebuild_op_branch(ctx: ZirLowerer, shape: RecShapeGraph, env: StepEnv, wt:
   }
 }
 
-/// Builds the `OP_APPLY_ALG` gamma branch dispatching fold algebras per SCC member.
+/// Builds the `WORK_OP[#applyAlg]` gamma branch dispatching fold algebras per SCC member.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_ops.rs::build_alg_op_branch`.
 build_alg_op_branch(ctx: ZirLowerer, shape: RecShapeGraph, env: StepEnv, wt: WorkTypes, span: Span) -> (
@@ -299,7 +295,7 @@ local build_collect_more_branch(
   (c5, st1) = zir_emit_prim(c4, br_more, #tupleMake, st_elems, wt.unk_f, span);
   (c6, w1) = push_collect_or_enter_frame(c5, br_more, work, collect_op, child_id, st1, acc_next, wt, span);
   (c7, item) = zir_emit_prim(c6, br_more, #arrayGet, [items_arr, idx], wt.unk_f, span);
-  (c8, w2) = push_collect_or_enter_frame(c7, br_more, w1, OP_ENTER, child_id, item, zero, wt, span);
+  (c8, w2) = push_collect_or_enter_frame(c7, br_more, w1, WORK_OP[#enter], child_id, item, zero, wt, span);
   (zir_set_region_results(c8, br_more, [w2, cur_res, f_b, abort_default]), br_more)
 }
 
@@ -334,7 +330,7 @@ local emit_collect_loop_gamma(
   (c7, br)
 }
 
-/// Builds the `OP_ARR_COLLECT` gamma branch appending one mapped element and scheduling the next.
+/// Builds the `WORK_OP[#arrCollect]` gamma branch appending one mapped element and scheduling the next.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_ops.rs::build_arr_collect_branch`.
 build_arr_collect_branch(ctx: ZirLowerer, env: StepEnv, wt: WorkTypes, span: Span) -> (ZirLowerer, RegionId) {
@@ -350,14 +346,14 @@ build_arr_collect_branch(ctx: ZirLowerer, env: StepEnv, wt: WorkTypes, span: Spa
     c7,
     br,
     (more, idx, arr_v, acc_next),
-    (OP_ARR_COLLECT, env.id, [arr_v]),
+    (WORK_OP[#arrCollect], env.id, [arr_v]),
     (env.work_rest, cur_res, env.prev_abort_v),
     wt,
     span,
   )
 }
 
-/// Builds the `OP_MAP_COLLECT` gamma branch inserting one mapped value and scheduling the next.
+/// Builds the `WORK_OP[#mapCollect]` gamma branch inserting one mapped value and scheduling the next.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_ops.rs::build_map_collect_branch`.
 build_map_collect_branch(ctx: ZirLowerer, env: StepEnv, wt: WorkTypes, span: Span) -> (ZirLowerer, RegionId) {
@@ -378,7 +374,7 @@ build_map_collect_branch(ctx: ZirLowerer, env: StepEnv, wt: WorkTypes, span: Spa
     c11,
     br,
     (more, idx, mvals, map_next),
-    (OP_MAP_COLLECT, env.id, [keys, mvals]),
+    (WORK_OP[#mapCollect], env.id, [keys, mvals]),
     (env.work_rest, cur_res, env.prev_abort_v),
     wt,
     span,

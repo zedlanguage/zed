@@ -176,6 +176,9 @@ def_type_bound(env: CheckEnv, def_id: DefId) -> IntBound = match check_env_def_t
   t -> type_bound(env, t),
 };
 
+/// Binary arithmetic bound operator tags (`0=none`, `1=add`, `2=sub`, `3=mul`).
+BIN_BOUND_OP = { #none -> 0, #add -> 1, #sub -> 2, #mul -> 3 };
+
 /// Evaluates binary arithmetic bound for `+` (`1`), `-` (`2`), `*` (`3`).
 ///
 /// ## Params
@@ -189,15 +192,15 @@ eval_bin_bound(op_tag: int, lhs: IntBound, rhs: IntBound) -> IntBound = match lh
   #top -> #top,
   #fin(a0, a1) -> match rhs {
     #top -> #top,
-    #fin(b0, b1) -> if op_tag == 1 {
+    #fin(b0, b1) -> if op_tag == BIN_BOUND_OP[#add] {
       lo = a0 + b0;
       hi = a1 + b1;
       if lo >= I64_MIN && hi <= I64_MAX then #fin(lo, hi) else #top
-    } else if op_tag == 2 {
+    } else if op_tag == BIN_BOUND_OP[#sub] {
       lo = a0 - b1;
       hi = a1 - b0;
       if lo >= I64_MIN && hi <= I64_MAX then #fin(lo, hi) else #top
-    } else if op_tag == 3 {
+    } else if op_tag == BIN_BOUND_OP[#mul] {
       p0 = a0 * b0;
       p1 = a0 * b1;
       p2 = a1 * b0;

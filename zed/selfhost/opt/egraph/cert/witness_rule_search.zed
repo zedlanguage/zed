@@ -20,11 +20,11 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_ops.{eg_raw_node};
 
-import opt.egraph.node.{ENode};
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import opt.egraph.node_limits.{eg_err_is_ok};
 
-import opt.egraph.pat.{EPatNode, epat_node_empty};
+import opt.egraph.pat.{EPAT_TAG, EPatNode, epat_node_empty};
 
 import opt.egraph.rules.{EGraphRewriteRule};
 
@@ -150,7 +150,7 @@ run_pat_search_frame(
     popped = f with { work = f.work.slice(0, n - 4) };
     pat = if is_rhs then rule.rhs else rule.lhs;
     pnode = pat.nodes[pid] else #outOfBounds -> epat_node_empty();
-    if pnode.tag == 1 {
+    if pnode.tag == EPAT_TAG[#var] {
       (v_ok, vf) = bind_pat_var(lca, limit, popped, is_rhs, slot, pnode.op, seed);
       ok' = v_ok;
       f' = vf;
@@ -285,19 +285,26 @@ local iota(n: int) -> [int] {
 local head_orders(p: EPatNode, raw: ENode) -> [[int]] {
   same_op = p.op == raw.op;
   same_len = p.children.len == raw.children.len;
-  if p.tag == 2 && raw.tag == 1 && p.i_val == raw.i_val { [[]] } else if p.tag == 3
-    && raw.tag == 2
-    && rat_eq(p.r_val, raw.r_val) { [[]] } else if (p.tag == 4 && raw.tag == 3 || p.tag == 5 && raw.tag == 4)
-    && p.i_val == raw.i_val { [[]] } else if p.tag == 6 && raw.tag == 5 && p.b_val == raw.b_val {
+  if p.tag == EPAT_TAG[#constInt] && raw.tag == ENODE_TAG[#constInt] && p.i_val == raw.i_val {
     [[]]
-  } else if p.tag == 7 && raw.tag == 7 && same_op { [[0]] } else if p.tag == 8 && raw.tag == 8 && same_op {
+  } else if p.tag == EPAT_TAG[#constRat] && raw.tag == ENODE_TAG[#constRat] && rat_eq(p.r_val, raw.r_val) {
+    [[]]
+  } else if (p.tag == EPAT_TAG[#constF64] && raw.tag == ENODE_TAG[#constF64]
+    || p.tag == EPAT_TAG[#constF32] && raw.tag == ENODE_TAG[#constF32])
+    && p.i_val == raw.i_val { [[]] } else if p.tag == EPAT_TAG[#constBool]
+    && raw.tag == ENODE_TAG[#constBool]
+    && p.b_val == raw.b_val { [[]] } else if p.tag == EPAT_TAG[#unary]
+    && raw.tag == ENODE_TAG[#unary]
+    && same_op { [[0]] } else if p.tag == EPAT_TAG[#binary] && raw.tag == ENODE_TAG[#binary] && same_op {
     [[0, 1]]
-  } else if p.tag == 10 && raw.tag == 10 { [[0, 1, 2]] } else if p.tag == 11
-    && raw.tag == 11
+  } else if p.tag == EPAT_TAG[#ctSelect] && raw.tag == ENODE_TAG[#ctSelect] { [[0, 1, 2]] } else if p.tag
+    == EPAT_TAG[#op]
+    && raw.tag == ENODE_TAG[#op]
     && same_op
-    && same_len { [iota(p.children.len)] } else if p.tag == 9 && raw.tag == 9 && same_op && same_len {
-    if p.children.len == 2 { [[0, 1], [1, 0]] } else { [iota(p.children.len)] }
-  } else { [] }
+    && same_len { [iota(p.children.len)] } else if p.tag == EPAT_TAG[#acMulti]
+    && raw.tag == ENODE_TAG[#acMulti]
+    && same_op
+    && same_len { if p.children.len == 2 { [[0, 1], [1, 0]] } else { [iota(p.children.len)] } } else { [] }
 }
 
 /// Lists raw nodes below [limit] in [seed]'s component whose head matches [pnode].

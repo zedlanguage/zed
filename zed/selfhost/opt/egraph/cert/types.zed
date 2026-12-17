@@ -155,9 +155,24 @@ struct CertEmitError {
   trace_err: OptTraceOrderError,
 }
 
+/// Total singleton-key discriminant map for [CertEmitError] tags.
+CE_ERR_TAG = {
+  #ok -> 0,
+  #egraph -> 1,
+  #dirtyEgraph -> 2,
+  #notEquivalent -> 3,
+  #malformedExtractedDag -> 4,
+  #extractedNodeNotFound -> 5,
+  #unknownRuleId -> 6,
+  #witnessNotFound -> 7,
+  #limitExceeded -> 8,
+  #traceOrderFailed -> 9,
+  #invalidVersionProvenance -> 10,
+};
+
 /// Constructs a no-error sentinel [CertEmitError] (`tag == 0`).
 ce_err_ok() -> CertEmitError = CertEmitError(
-  tag: 0,
+  tag: CE_ERR_TAG[#ok],
   eg_err: eg_err_ok(),
   index: 0,
   class_id: 0,
@@ -175,7 +190,7 @@ ce_err_ok() -> CertEmitError = CertEmitError(
 ///
 /// ## Returns
 /// `true` on success.
-ce_err_is_ok(err: CertEmitError) -> bool = err.tag == 0;
+ce_err_is_ok(err: CertEmitError) -> bool = err.tag == CE_ERR_TAG[#ok];
 
 /// Constructs `CertEmitError::EGraph` (`tag == 1`).
 ///
@@ -184,16 +199,21 @@ ce_err_is_ok(err: CertEmitError) -> bool = err.tag == 0;
 ///
 /// ## Returns
 /// Wrapped [CertEmitError].
-ce_err_egraph(eg_err: EGraphError) -> CertEmitError = ce_err_ok() with { tag = 1, eg_err = eg_err };
+ce_err_egraph(eg_err: EGraphError) -> CertEmitError = ce_err_ok() with {
+  tag = CE_ERR_TAG[#egraph],
+  eg_err = eg_err,
+};
 
 /// Constructs `CertEmitError::DirtyEGraph` (`tag == 2`).
-ce_err_dirty_egraph() -> CertEmitError = ce_err_ok() with { tag = 2 };
+ce_err_dirty_egraph() -> CertEmitError = ce_err_ok() with { tag = CE_ERR_TAG[#dirtyEgraph] };
 
 /// Constructs `CertEmitError::NotEquivalent` (`tag == 3`).
-ce_err_not_equivalent() -> CertEmitError = ce_err_ok() with { tag = 3 };
+ce_err_not_equivalent() -> CertEmitError = ce_err_ok() with { tag = CE_ERR_TAG[#notEquivalent] };
 
 /// Constructs `CertEmitError::MalformedExtractedDag` (`tag == 4`).
-ce_err_malformed_extracted_dag() -> CertEmitError = ce_err_ok() with { tag = 4 };
+ce_err_malformed_extracted_dag() -> CertEmitError = ce_err_ok() with {
+  tag = CE_ERR_TAG[#malformedExtractedDag],
+};
 
 /// Constructs `CertEmitError::ExtractedNodeNotFound` (`tag == 5`).
 ///
@@ -204,7 +224,7 @@ ce_err_malformed_extracted_dag() -> CertEmitError = ce_err_ok() with { tag = 4 }
 /// ## Returns
 /// Error value with `tag == 5`.
 ce_err_extracted_node_not_found(index: int, class_id: int) -> CertEmitError = ce_err_ok() with {
-  tag = 5,
+  tag = CE_ERR_TAG[#extractedNodeNotFound],
   index = index,
   class_id = class_id,
 };
@@ -216,7 +236,10 @@ ce_err_extracted_node_not_found(index: int, class_id: int) -> CertEmitError = ce
 ///
 /// ## Returns
 /// Error value with `tag == 6`.
-ce_err_unknown_rule_id(rule_id: int) -> CertEmitError = ce_err_ok() with { tag = 6, id = rule_id };
+ce_err_unknown_rule_id(rule_id: int) -> CertEmitError = ce_err_ok() with {
+  tag = CE_ERR_TAG[#unknownRuleId],
+  id = rule_id,
+};
 
 /// Constructs `CertEmitError::WitnessNotFound` (`tag == 7`).
 ///
@@ -225,7 +248,10 @@ ce_err_unknown_rule_id(rule_id: int) -> CertEmitError = ce_err_ok() with { tag =
 ///
 /// ## Returns
 /// Error value with `tag == 7`.
-ce_err_witness_not_found(edge_id: int) -> CertEmitError = ce_err_ok() with { tag = 7, id = edge_id };
+ce_err_witness_not_found(edge_id: int) -> CertEmitError = ce_err_ok() with {
+  tag = CE_ERR_TAG[#witnessNotFound],
+  id = edge_id,
+};
 
 /// Constructs `CertEmitError::LimitExceeded` (`tag == 8`).
 ///
@@ -237,7 +263,7 @@ ce_err_witness_not_found(edge_id: int) -> CertEmitError = ce_err_ok() with { tag
 /// ## Returns
 /// Error value with `tag == 8`.
 ce_err_limit_exceeded(field: Utf8String, count: int, limit: int) -> CertEmitError = ce_err_ok() with {
-  tag = 8,
+  tag = CE_ERR_TAG[#limitExceeded],
   field = field,
   count = count,
   limit = limit,
@@ -252,7 +278,7 @@ ce_err_limit_exceeded(field: Utf8String, count: int, limit: int) -> CertEmitErro
 /// ## Returns
 /// Error value with `tag == 9`.
 ce_err_trace_order_failed(side: Utf8String, source: TraceOrderError) -> CertEmitError = ce_err_ok() with {
-  tag = 9,
+  tag = CE_ERR_TAG[#traceOrderFailed],
   field = side,
   trace_err = #some(source),
 };
@@ -264,7 +290,10 @@ ce_err_trace_order_failed(side: Utf8String, source: TraceOrderError) -> CertEmit
 ///
 /// ## Returns
 /// Error value with `tag == 10`.
-ce_err_invalid_version_provenance(value: int) -> CertEmitError = ce_err_ok() with { tag = 10, id = value };
+ce_err_invalid_version_provenance(value: int) -> CertEmitError = ce_err_ok() with {
+  tag = CE_ERR_TAG[#invalidVersionProvenance],
+  id = value,
+};
 
 /// Result of `build_trace_preservation_witness` (mirroring `BuiltTraceWitness`).
 ///

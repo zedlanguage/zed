@@ -51,6 +51,7 @@ import opt.egraph.node.{
 };
 
 import opt.egraph.zir_bridge.types.{
+  IEEE_OP_TAG,
   ZirBridgeError,
   tag_ieee_fabs,
   tag_ieee_fadd,
@@ -174,7 +175,7 @@ local lower_ieee_float_prim(op: PrimOp, args: [int], tys: [int], out_ty: int) ->
   tag = ieee_tag(op, args.len);
   if out_ty != ty || !all_ty(tys, ty) {
     (enode_empty(), zbe_unsupported("heterogeneous float prim types"))
-  } else if tag == 0 { (enode_empty(), zbe_unsupported("unsupported float prim op")) } else {
+  } else if tag == IEEE_OP_TAG[#none] { (enode_empty(), zbe_unsupported("unsupported float prim op")) } else {
     (enode_op(tag, args), zbe_ok())
   }
 }
@@ -187,9 +188,10 @@ local lower_bool_prim(op: PrimOp, args: [int], tys: [int], out_ty: int) -> (ENod
   bop = if n == 2 { match op { #eq -> ebop_eq(), #ne -> ebop_ne(), _ -> 0 } } else { 0 };
   if out_ty != zty_bool() || !all_ty(tys, zty_bool()) {
     (enode_empty(), zbe_unsupported("heterogeneous bool prim types"))
-  } else if op is #not && n == 1 { (enode_unary(euop_not(), a), zbe_ok()) } else if bop != 0 {
-    (enode_binary(bop, a, b), zbe_ok())
-  } else { (enode_empty(), zbe_unsupported("unsupported bool prim op")) }
+  } else if op is #not && n == 1 { (enode_unary(euop_not(), a), zbe_ok()) } else if bop
+    != IEEE_OP_TAG[#none] { (enode_binary(bop, a, b), zbe_ok()) } else {
+    (enode_empty(), zbe_unsupported("unsupported bool prim op"))
+  }
 }
 
 /// Returns `true` iff a constant right operand exists and lies in `0..=64` (`is_small_nonneg_const`).
@@ -235,9 +237,9 @@ local lower_int_prim(op: PrimOp, args: [int], tys: [int], out_ty: int, has_k: bo
   bop = if n == 2 && int_out then int_arith_binary_op(op, has_k, k) else 0;
   cop = if n == 2 && out_ty == zty_bool() then int_cmp_binary_op(op) else 0;
   if !all_ty(tys, zty_int()) { (enode_empty(), zbe_unsupported("heterogeneous int prim types")) } else if uop
-    != 0 { (enode_unary(uop, a), zbe_ok()) } else if bop != 0 {
+    != IEEE_OP_TAG[#none] { (enode_unary(uop, a), zbe_ok()) } else if bop != IEEE_OP_TAG[#none] {
     (enode_binary(bop, a, b), zbe_ok())
-  } else if cop != 0 { (enode_binary(cop, a, b), zbe_ok()) } else {
+  } else if cop != IEEE_OP_TAG[#none] { (enode_binary(cop, a, b), zbe_ok()) } else {
     (enode_empty(), zbe_unsupported("unsupported or non-total int prim op"))
   }
 }

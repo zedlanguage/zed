@@ -20,17 +20,15 @@ local MAX_ALIGN_CORTEX_M = 8;
 /// Constant `MAX_ALIGN_DEFAULT` (`16`): max align default.
 local MAX_ALIGN_DEFAULT = 16;
 
-/// Target ABI discriminant tags.
-local ABI_TAG_WIN64 = 3;
-
-/// Constant `ABI_TAG_WASM32` (`4`): abi tag wasm32.
-local ABI_TAG_WASM32 = 4;
-
-/// Constant `ABI_TAG_RV32IM` (`5`): abi tag rv32im.
-local ABI_TAG_RV32IM = 5;
-
-/// Constant `ABI_TAG_CORTEX_M` (`6`): abi tag cortex m.
-local ABI_TAG_CORTEX_M = 6;
+/// Target ABI discriminant tags (`1..=6`) for BLAKE3 digests.
+local ABI_TAG = {
+  #sysVAmd64 -> 1,
+  #aarch64Aapcs64 -> 2,
+  #win64 -> 3,
+  #wasm32 -> 4,
+  #rv32Im -> 5,
+  #cortexM -> 6,
+};
 
 /// Framed `Domain::Type` BLAKE3 tag for verified FFI signature digests.
 FFI_SIG_HASH_DOMAIN = "zed.check.ffi.sig.v1";
@@ -70,14 +68,7 @@ ffi_target_max_align(
 ffi_target_msvc_bitfields(t: FfiTargetAbi) -> bool = t is #win64;
 
 /// Stable discriminant tag for BLAKE3 digests (`1..=6`).
-ffi_target_tag(t: FfiTargetAbi) -> int = match t {
-  #sysVAmd64 -> 1,
-  #aarch64Aapcs64 -> 2,
-  #win64 -> ABI_TAG_WIN64,
-  #wasm32 -> ABI_TAG_WASM32,
-  #rv32Im -> ABI_TAG_RV32IM,
-  #cortexM -> ABI_TAG_CORTEX_M,
-};
+ffi_target_tag(t: FfiTargetAbi) -> int = ABI_TAG[t];
 
 /// Canonical display name of [t].
 ffi_target_name(t: FfiTargetAbi) -> Utf8String = match t {

@@ -24,20 +24,8 @@ import check.elab.lower_expr_step.{
 
 import check.s4_core.plan_types.{AbortAtomCheck, RecShapeGraph};
 
-/// Worklist opcode tag for entering a `ShapeNode` (`0`).
-OP_ENTER = 0;
-
-/// Worklist opcode tag for rebuilding an atom, tuple, or record from popped child results (`1`).
-OP_REBUILD = 1;
-
-/// Worklist opcode tag for applying a fold algebra to a contracted layer (`2`).
-OP_APPLY_ALG = 2;
-
-/// Worklist opcode tag for collecting evaluated array elements (`3`).
-OP_ARR_COLLECT = 3;
-
-/// Worklist opcode tag for collecting evaluated map values (`4`).
-OP_MAP_COLLECT = 4;
+/// Total singleton-key map for iterative ZIR recursion work-frame opcodes (`0..=4`).
+WORK_OP = { #enter -> 0, #rebuild -> 1, #applyAlg -> 2, #arrCollect -> 3, #mapCollect -> 4 };
 
 /// Tuple slot index for the opcode field in a 4-slot work-stack frame (`0`).
 FRAME_SLOT_OP = 0;

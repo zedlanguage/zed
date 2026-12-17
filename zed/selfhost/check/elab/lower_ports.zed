@@ -75,23 +75,15 @@ import check.elab.lower_expr_step.{ZirLowerer, zir_emit_const};
 
 import check.s4_core.ast_walk.{push_expr_children};
 
-/// `PortOp::Sync` sub-op code for `pmu_open` (`90`).
-OP_PMU_OPEN = 90;
-
-/// `PortOp::Sync` sub-op code for `pmu_start` (`91`).
-OP_PMU_START = 91;
-
-/// `PortOp::Sync` sub-op code for `pmu_stop_read` (`92`).
-OP_PMU_STOP_READ = 92;
-
-/// `PortOp::Sync` sub-op code for `pmu_close` (`93`).
-OP_PMU_CLOSE = 93;
-
-/// `PortOp::Sync` sub-op code for `heap_alloc_bytes` (`94`).
-OP_HEAP_ALLOC_BYTES = 94;
-
-/// `PortOp::Sync` sub-op code for `heap_live_objects` (`95`).
-OP_HEAP_LIVE_OBJECTS = 95;
+/// Total singleton-key map for PMU and heap port operator discriminants (`90..=95`).
+PORT_OP = {
+  #pmuOpen -> 90,
+  #pmuStart -> 91,
+  #pmuStopRead -> 92,
+  #pmuClose -> 93,
+  #heapAllocBytes -> 94,
+  #heapLiveObjects -> 95,
+};
 
 /// Classification of one Phase-2 capability port, store, PMU, or resilience prelude builtin.
 ///
@@ -128,12 +120,12 @@ local classify_port_io(name: Utf8String) -> PortBuiltinSpec | #none = match name
   "clockNow" -> sync_spec("clock", op_clock_now(), 0) with { use_read_op = true },
   "now" -> sync_spec("clock", op_clock_monotonic_ns(), 0),
   "wallTime" -> sync_spec("clock", op_clock_wall_ns(), 0),
-  "pmu_open" -> sync_spec("clock", OP_PMU_OPEN, 0),
-  "pmu_start" -> sync_spec("clock", OP_PMU_START, 1),
-  "pmu_stop_read" -> sync_spec("clock", OP_PMU_STOP_READ, 1),
-  "pmu_close" -> sync_spec("clock", OP_PMU_CLOSE, 1),
-  "heap_alloc_bytes" -> sync_spec("clock", OP_HEAP_ALLOC_BYTES, 0),
-  "heap_live_objects" -> sync_spec("clock", OP_HEAP_LIVE_OBJECTS, 0),
+  "pmu_open" -> sync_spec("clock", PORT_OP[#pmuOpen], 0),
+  "pmu_start" -> sync_spec("clock", PORT_OP[#pmuStart], 1),
+  "pmu_stop_read" -> sync_spec("clock", PORT_OP[#pmuStopRead], 1),
+  "pmu_close" -> sync_spec("clock", PORT_OP[#pmuClose], 1),
+  "heap_alloc_bytes" -> sync_spec("clock", PORT_OP[#heapAllocBytes], 0),
+  "heap_live_objects" -> sync_spec("clock", PORT_OP[#heapLiveObjects], 0),
   "netTcpListen" -> sync_spec("net", op_net_tcp_listen(), 1),
   "netTcpConnect" -> sync_spec("net", op_net_tcp_connect(), 1),
   "netTcpAccept" -> sync_spec("net", op_net_tcp_accept(), 1),

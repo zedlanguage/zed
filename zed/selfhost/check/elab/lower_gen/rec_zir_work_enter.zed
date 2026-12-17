@@ -1,4 +1,4 @@
-//! `OP_ENTER` phase shape-node worklist emitters backing `check.elab.lower_gen.rec_zir_work`
+//! `WORK_OP[#enter]` phase shape-node worklist emitters backing `check.elab.lower_gen.rec_zir_work`
 //! (`design/04-01 §5.3`, `R4-02a`).
 //!
 //! Mirrors: crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs
@@ -22,12 +22,8 @@ import check.elab.lower_expr_step.{
 import check.elab.lower_gen.rec_zir_work_ops.{push_frame, rec_op_collect, rec_op_enter};
 
 import check.elab.lower_gen.rec_zir_work_types.{
+  WORK_OP,
   ONE_INT,
-  OP_APPLY_ALG,
-  OP_ARR_COLLECT,
-  OP_ENTER,
-  OP_MAP_COLLECT,
-  OP_REBUILD,
   StepEnv,
   WorkTypes,
   ZERO_INT,
@@ -42,7 +38,7 @@ import check.s4_core.plan_types.{RecShapeGraph, ShapeNode, VariantDisc};
 
 import check.s4_core.util.{get_int_or};
 
-/// Builds the full `OP_ENTER` gamma branch dispatching over every node in `shape.nodes`.
+/// Builds the full `WORK_OP[#enter]` gamma branch dispatching over every node in `shape.nodes`.
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work_enter.rs::build_enter_op_branch`.
 build_enter_op_region(ctx: ZirLowerer, shape: RecShapeGraph, env: StepEnv, wt: WorkTypes, span: Span) -> (
@@ -105,9 +101,9 @@ local emit_enter_shape_node(
     #memberRef(m) -> {
       root_m = match shape.members[m] { #outOfBounds -> ZERO_INT, ms -> ms.root_node };
       (c3, w1) = if shape.is_fold {
-        push_frame_wt(c2, reg, work, OP_APPLY_ALG, m, zero, zero, wt, span)
+        push_frame_wt(c2, reg, work, WORK_OP[#applyAlg], m, zero, zero, wt, span)
       } else { (c2, work) };
-      (c4, w2) = push_frame_wt(c3, reg, w1, OP_ENTER, root_m, val, zero, wt, span);
+      (c4, w2) = push_frame_wt(c3, reg, w1, WORK_OP[#enter], root_m, val, zero, wt, span);
       (c4, [w2, res, f_b, abort_default])
     },
     #mappedParam(idx) -> {
@@ -155,7 +151,7 @@ local emit_enter_compound_node(
       (c1, [w1, r1, f_b, abort_default])
     },
     #tuple(elems) -> {
-      (c1, w0) = push_frame_wt(ctx, reg, work, OP_REBUILD, nid, zero, zero, wt, span);
+      (c1, w0) = push_frame_wt(ctx, reg, work, WORK_OP[#rebuild], nid, zero, zero, wt, span);
       st = loop i {
         initial .c = c1;
         initial .w = w0;
@@ -163,14 +159,14 @@ local emit_enter_compound_node(
         j = elems.len - ONE_INT - i;
         eid = get_int_or(elems, j, ZERO_INT);
         (ca, ej) = zir_emit_prim(c, reg, #tupleGet(j), [val], wt.unk_f, span);
-        (cb, w_next) = push_frame_wt(ca, reg, w, OP_ENTER, eid, ej, zero, wt, span);
+        (cb, w_next) = push_frame_wt(ca, reg, w, WORK_OP[#enter], eid, ej, zero, wt, span);
         c' = cb;
         w' = w_next;
       };
       (st.c, [st.w, res, f_b, abort_default])
     },
     #record(fields) -> {
-      (c1, w0) = push_frame_wt(ctx, reg, work, OP_REBUILD, nid, zero, zero, wt, span);
+      (c1, w0) = push_frame_wt(ctx, reg, work, WORK_OP[#rebuild], nid, zero, zero, wt, span);
       st = loop i {
         initial .c = c1;
         initial .w = w0;
@@ -180,7 +176,7 @@ local emit_enter_compound_node(
           #outOfBounds -> (c, w),
           (fname, fid) -> {
             (ca, fv) = zir_emit_prim(c, reg, #recordGet(fname), [val], wt.unk_f, span);
-            push_frame_wt(ca, reg, w, OP_ENTER, fid, fv, zero, wt, span)
+            push_frame_wt(ca, reg, w, WORK_OP[#enter], fid, fv, zero, wt, span)
           },
         };
       };
@@ -213,10 +209,10 @@ local emit_enter_atom_slots(
     (c1, work, r1)
   } else {
     (c1, pay) = zir_emit_prim(ctx, reg, #atomPayload, [val], wt.unk_f, span);
-    (c2, w1) = push_frame_wt(c1, reg, work, OP_REBUILD, nid, zero, zero, wt, span);
+    (c2, w1) = push_frame_wt(c1, reg, work, WORK_OP[#rebuild], nid, zero, zero, wt, span);
     if slots.len == ONE_INT {
       s0 = get_int_or(slots, ZERO_INT, ZERO_INT);
-      (c3, w2) = push_frame_wt(c2, reg, w1, OP_ENTER, s0, pay, zero, wt, span);
+      (c3, w2) = push_frame_wt(c2, reg, w1, WORK_OP[#enter], s0, pay, zero, wt, span);
       (c3, w2, res)
     } else {
       st = loop i {
@@ -226,7 +222,7 @@ local emit_enter_atom_slots(
         j = slots.len - ONE_INT - i;
         sid = get_int_or(slots, j, ZERO_INT);
         (ca, pj) = zir_emit_prim(c, reg, #tupleGet(j), [pay], wt.unk_f, span);
-        (cb, w_next) = push_frame_wt(ca, reg, w, OP_ENTER, sid, pj, zero, wt, span);
+        (cb, w_next) = push_frame_wt(ca, reg, w, WORK_OP[#enter], sid, pj, zero, wt, span);
         c' = cb;
         w' = w_next;
       };
@@ -256,7 +252,7 @@ local emit_enter_array_node(
     c5,
     reg,
     (non_empty, empty_arr, arr_v, zero),
-    (OP_ARR_COLLECT, elem, [arr_v, one]),
+    (WORK_OP[#arrCollect], elem, [arr_v, one]),
     (work, res, abort_default),
     wt,
     span,
@@ -287,7 +283,7 @@ local emit_enter_map_node(
     c7,
     reg,
     (non_empty, empty_map, mvals, zero),
-    (OP_MAP_COLLECT, val_node, [keys, mvals, one]),
+    (WORK_OP[#mapCollect], val_node, [keys, mvals, one]),
     (work, res, abort_default),
     wt,
     span,
@@ -317,7 +313,7 @@ local emit_collection_enter_gamma(
   (c6, st_v) = zir_emit_prim(c5, br_non, #tupleMake, st_elems, wt.unk_f, span);
   (c7, w1) = push_frame_wt(c6, br_non, work, collect_op, child_node, st_v, empty_acc, wt, span);
   (c8, item0) = zir_emit_prim(c7, br_non, #arrayGet, [items_arr, zero], wt.unk_f, span);
-  (c9, w2) = push_frame_wt(c8, br_non, w1, OP_ENTER, child_node, item0, zero, wt, span);
+  (c9, w2) = push_frame_wt(c8, br_non, w1, WORK_OP[#enter], child_node, item0, zero, wt, span);
   c10 = zir_set_region_results(c9, br_non, [w2, res, f_b, abort_default]);
   zir_emit_gamma_multi(c10, reg, non_empty, [], [br_empty, br_non], work_types_step_facts(wt), span)
 }
@@ -362,7 +358,7 @@ local emit_enter_union_node(
       },
     };
   };
-  (c5, op_c) = emit_i64_wt(st.c, reg, OP_ENTER, wt, span);
+  (c5, op_c) = emit_i64_wt(st.c, reg, WORK_OP[#enter], wt, span);
   (c6, fr) = zir_emit_prim(c5, reg, #tupleMake, [op_c, st.chosen, val, zero], wt.frame_f, span);
   (c7, next_w) = zir_emit_prim(c6, reg, #arrayPush, [work, fr], wt.work_f, span);
   (c7, [next_w, res, f_b, abort_default])

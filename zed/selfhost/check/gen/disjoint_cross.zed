@@ -8,6 +8,7 @@ import check.gen.boundary_types.{PiecewiseCollision, opt_sym_eq};
 import check.gen.disjoint_cross_bridge.{
   IndexedSym,
   push_ordered_collision,
+  SYM_SORT_MODE,
   sort_indexed_syms,
   sweep_bridge_vs_bridge,
   sym_key,
@@ -42,7 +43,7 @@ local sweep_diagonal_groups(
     initial cross_diag = arm_horizon_new();
     while ki < keys.len;
     k = keys[ki] else #outOfBounds -> -1;
-    grp = sort_indexed_syms(diags.get(k) else #notFound -> ei, 0);
+    grp = sort_indexed_syms(diags.get(k) else #notFound -> ei, SYM_SORT_MODE[#loHiIdx]);
     diags' = diags.set(k, grp);
     g_res = loop i {
       initial .c = cols;
@@ -96,7 +97,7 @@ local sweep_bridge_diag_key(
     is_iv: false,
     idx: 0,
   );
-  b_hi = sort_indexed_syms(b_hi_raw, 1);
+  b_hi = sort_indexed_syms(b_hi_raw, SYM_SORT_MODE[#hiIdx]);
   c1 = loop i {
     initial .c = collisions;
     initial h = arm_horizon_new();
@@ -118,8 +119,8 @@ local sweep_bridge_diag_key(
       (pi, ps) -> push_ordered_collision(pi, ps, b.idx, b.e.span, c),
     };
   }.c;
-  b_lo = sort_indexed_syms(b_lo_raw, 3);
-  ds = sort_indexed_syms(d_grp, 2);
+  b_lo = sort_indexed_syms(b_lo_raw, SYM_SORT_MODE[#negLoIdx]);
+  ds = sort_indexed_syms(d_grp, SYM_SORT_MODE[#negHiIdx]);
   loop i {
     initial .c = c1;
     initial h = arm_horizon_new();

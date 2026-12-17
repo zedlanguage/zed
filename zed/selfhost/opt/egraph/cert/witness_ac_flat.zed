@@ -23,6 +23,8 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_ops.{eg_raw_node};
 
+import opt.egraph.node.{ENODE_TAG};
+
 import opt.egraph.node_limits.{eg_err_is_ok};
 
 import ds.id.{fill_bools, set_bool};
@@ -153,7 +155,7 @@ local collect_raw_ac_leaves(eg: EGraph, root: int, op: int) -> (bool, [int]) {
     (raw, err) = eg_raw_node(eg, cur);
     if visits + 1 > 2 * max_arity {
       ok' = false;
-    } else if eg_err_is_ok(err) && raw.tag == 9 && raw.op == op {
+    } else if eg_err_is_ok(err) && raw.tag == ENODE_TAG[#acMulti] && raw.op == op {
       if out.len + rest.len + raw.children.len > max_arity {
         ok' = false;
       } else {
@@ -213,7 +215,7 @@ local build_ac_flat_tree(eg: EGraph, root: int, op: int) -> (bool, int, [AcFlatN
     visits' = visits + 1;
     slot = out.len;
     (raw, err) = eg_raw_node(eg, nid);
-    inner = eg_err_is_ok(err) && raw.tag == 9 && raw.op == op;
+    inner = eg_err_is_ok(err) && raw.tag == ENODE_TAG[#acMulti] && raw.op == op;
     over = inner && leaves.len div 2 + rest_n.len + raw.children.len > max_arity;
     if visits + 1 > 2 * max_arity || over {
       ok' = false;

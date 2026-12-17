@@ -375,7 +375,7 @@ collect_einsum_operands(
 /// ## Params
 /// - [env]: Unit checking environment.
 /// - [spec]: Parsed [EinsumSpec].
-/// - [st]: Collected [EinsumState].
+/// - [st]: Collected `EinsumState`.
 /// - [interner]: Domains interner.
 /// - [span]: Diagnostic span.
 ///

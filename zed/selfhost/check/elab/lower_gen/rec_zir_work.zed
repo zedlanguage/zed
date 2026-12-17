@@ -34,12 +34,11 @@ import check.elab.lower_gen.rec_zir_work_ops.{
 };
 
 import check.elab.lower_gen.rec_zir_work_types.{
+  WORK_OP,
   FRAME_SLOT_AUX,
   FRAME_SLOT_ID,
   FRAME_SLOT_OP,
   FRAME_SLOT_VAL,
-  OP_APPLY_ALG,
-  OP_ENTER,
   POP_SLOT_ITEM,
   POP_SLOT_REST,
   StepEnv,
@@ -89,7 +88,8 @@ local STEP_OUT_ABORTED = 2;
 /// Step-output index for the step abort payload (`3`).
 local STEP_OUT_ABORT_VAL = 3;
 
-/// Initializes the driver's work stack with the root `OP_ENTER` frame (and `OP_APPLY_ALG` for folds).
+/// Initializes the driver's work stack with the root `WORK_OP[#enter]` frame (and `WORK_OP[#applyAlg]` for
+/// folds).
 ///
 /// Mirrors `crates/zed-check/src/elab/lower_gen/rec_zir_work.rs::init_driver_work_stack`.
 local init_driver_work_stack(
@@ -102,9 +102,9 @@ local init_driver_work_stack(
   span: Span,
 ) -> (ZirLowerer, ValueId) {
   root_node = match shape.members[shape.root_member] { #outOfBounds -> ZERO_INT, m -> m.root_node };
-  (c1, enter_fr) = emit_frame_wt(ctx, body, OP_ENTER, root_node, root_val, zero, wt, span);
+  (c1, enter_fr) = emit_frame_wt(ctx, body, WORK_OP[#enter], root_node, root_val, zero, wt, span);
   if shape.is_fold {
-    (c2, alg_fr) = emit_frame_wt(c1, body, OP_APPLY_ALG, shape.root_member, zero, zero, wt, span);
+    (c2, alg_fr) = emit_frame_wt(c1, body, WORK_OP[#applyAlg], shape.root_member, zero, zero, wt, span);
     zir_emit_prim(c2, body, #arrayMake, [alg_fr, enter_fr], wt.work_f, span)
   } else { zir_emit_prim(c1, body, #arrayMake, [enter_fr], wt.work_f, span) }
 }

@@ -30,6 +30,8 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_ops.{eg_raw_node};
 
+import opt.egraph.node.{EAC_OP, ENODE_TAG};
+
 import opt.egraph.node_limits.{eg_err_is_ok};
 
 import opt.egraph.proof_log.{ProofEdge};
@@ -164,7 +166,7 @@ local try_plan_ac_dir(
     while li < src_nodes.len && !found;
     l_nid = get_int(src_nodes, li, 0);
     (l_raw, l_err) = eg_raw_node(eg, l_nid);
-    if eg_err_is_ok(l_err) && l_raw.tag == 9 {
+    if eg_err_is_ok(l_err) && l_raw.tag == ENODE_TAG[#acMulti] {
       // Direct reduction wins over nested flattening for each target node.
       hit = loop ri {
         initial .ok = false;
@@ -220,7 +222,7 @@ local try_direct_ac_reduce(
   (r_raw, r_err) = eg_raw_node(eg, r_nid);
   if !eg_err_is_ok(r_err) { (false, ac_plan_empty()) } else {
     // Candidate 1: the same-operator children of `r_nid`; candidate 2: `r_nid` itself.
-    same_op = r_raw.tag == 9 && r_raw.op == op;
+    same_op = r_raw.tag == ENODE_TAG[#acMulti] && r_raw.op == op;
     (c_ok, c_targets) = if same_op {
       try_direct_targets(eg, lca, op, l_args, raw_child_reps(eg, r_nid), limit)
     } else { (false, []) };
@@ -273,14 +275,14 @@ local try_direct_targets(
 ///
 /// ## Returns
 /// Whether `x op x == x`.
-is_idempotent_ac_op(op: int) -> bool = op == 8
-  || op == 9
-  || op == 3
-  || op == 4
-  || op == 6
-  || op == 7
-  || op == 10
-  || op == 11;
+is_idempotent_ac_op(op: int) -> bool = op == EAC_OP[#and]
+  || op == EAC_OP[#or]
+  || op == EAC_OP[#bitAnd]
+  || op == EAC_OP[#bitOr]
+  || op == EAC_OP[#min]
+  || op == EAC_OP[#max]
+  || op == EAC_OP[#setUnion]
+  || op == EAC_OP[#setInter];
 
 /// Returns `true` when every flag in [xs] is set.
 ///
@@ -398,12 +400,12 @@ local find_ac_identity_below(eg: EGraph, lca: ProofTreeIndex, op: int, seed: int
     while i < nodes.len && hit < 0 && !abort;
     nid = get_int(nodes, i, 0);
     (raw, err) = eg_raw_node(eg, nid);
-    is_int = raw.tag == 1;
-    is_bool = raw.tag == 5;
-    ok = op == 1 && is_int && raw.i_val == 0
-      || op == 2 && is_int && raw.i_val == 1
-      || op == 8 && is_bool && raw.b_val
-      || op == 9 && is_bool && !raw.b_val;
+    is_int = raw.tag == ENODE_TAG[#constInt];
+    is_bool = raw.tag == ENODE_TAG[#constBool];
+    ok = op == EAC_OP[#add] && is_int && raw.i_val == 0
+      || op == EAC_OP[#mul] && is_int && raw.i_val == 1
+      || op == EAC_OP[#and] && is_bool && raw.b_val
+      || op == EAC_OP[#or] && is_bool && !raw.b_val;
     if !eg_err_is_ok(err) {
       abort' = true;
     } else if ok {

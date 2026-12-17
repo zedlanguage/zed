@@ -35,6 +35,8 @@ import types.atoms.{extract_atoms, without_atoms};
 
 import types.coll.key_valid.{MissAtomKind, is_valid_key_type, is_valid_key_type_declared_fields};
 
+import types.coll.key_valid.{LookupOutcome};
+
 import types.coll_lookup.{classify_lookup};
 
 import types.coll_rules.{is_finite_collection};
@@ -283,6 +285,49 @@ check_index_op(
   }
 }
 
+/// Finalizes a classified collection index lookup outcome onto [env1].
+local finish_coll_index_outcome(
+  env1: TypeEnv,
+  interner: StringInterner,
+  pure_r: TypeId,
+  key_ty: TypeId,
+  bub: TypeId,
+  span: Span,
+  outcome: LookupOutcome,
+) -> (TypeEnv, TypeId) = match outcome {
+  #total(v) -> {
+    (ar2, res) = coll_with_atoms(env1.arena, TypeId(raw: v), bub);
+    (env1 with { arena = ar2 }, res)
+  },
+  #fallible(fp) -> {
+    (v, miss) = fp;
+    u = ty_union(env1.arena, [TypeId(raw: v), miss_atom_ty(env1, miss), bub]);
+    (env1 with { arena = u.arena }, u.id)
+  },
+  #alwaysMiss -> {
+    d = invalid_op_diag(
+      env1.arena,
+      interner,
+      span,
+      "[]",
+      [pure_r, key_ty],
+      "key type is provably disjoint from the collection's permitted domain",
+    );
+    (push_constrained_diag(env1, interner, d), env1.arena.never)
+  },
+  #invalidReceiver -> {
+    d = invalid_op_diag(
+      env1.arena,
+      interner,
+      span,
+      "[]",
+      [pure_r, key_ty],
+      "receiver is not an indexable collection",
+    );
+    (push_constrained_diag(env1, interner, d), env1.arena.never)
+  },
+};
+
 /// Checks collection indexing once tuple constant-indexing has been ruled out.
 local check_coll_index_op(
   env: TypeEnv,
@@ -336,39 +381,7 @@ local check_coll_index_op(
       #alwaysMiss -> (ar_m, #alwaysMiss),
     };
     env1 = env with { arena = ar_l, coll_ops = env.coll_ops.set(id, cop) };
-    match outcome {
-      #total(v) -> {
-        (ar2, res) = coll_with_atoms(env1.arena, TypeId(raw: v), bub);
-        (env1 with { arena = ar2 }, res)
-      },
-      #fallible(fp) -> {
-        (v, miss) = fp;
-        u = ty_union(env1.arena, [TypeId(raw: v), miss_atom_ty(env1, miss), bub]);
-        (env1 with { arena = u.arena }, u.id)
-      },
-      #alwaysMiss -> {
-        d = invalid_op_diag(
-          env1.arena,
-          interner,
-          span,
-          "[]",
-          [pure_r, key_ty],
-          "key type is provably disjoint from the collection's permitted domain",
-        );
-        (push_constrained_diag(env1, interner, d), env1.arena.never)
-      },
-      #invalidReceiver -> {
-        d = invalid_op_diag(
-          env1.arena,
-          interner,
-          span,
-          "[]",
-          [pure_r, key_ty],
-          "receiver is not an indexable collection",
-        );
-        (push_constrained_diag(env1, interner, d), env1.arena.never)
-      },
-    }
+    finish_coll_index_outcome(env1, interner, pure_r, key_ty, bub, span, outcome)
   },
 };
 

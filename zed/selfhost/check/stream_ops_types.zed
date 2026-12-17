@@ -15,62 +15,28 @@ import types.arena_node.{TypeArena, TypeId, arena_get};
 
 import types.subtype.{is_subtype};
 
-/// DBSP opcode for `zset(...)`.
-OP_ZSET_NEW = 1;
-
-/// DBSP opcode for `zset_insert`.
-OP_ZSET_INSERT = 2;
-
-/// DBSP opcode for `zset_add`.
-OP_ZSET_ADD = 3;
-
-/// DBSP opcode for `zset_negate`.
-OP_ZSET_NEGATE = 4;
-
-/// DBSP opcode for `zset_filter`.
-OP_ZSET_FILTER = 5;
-
-/// DBSP opcode for `zset_map`.
-OP_ZSET_MAP = 6;
-
-/// DBSP opcode for `zset_join`.
-OP_ZSET_JOIN = 7;
-
-/// DBSP opcode for `zset_distinct`.
-OP_ZSET_DISTINCT = 8;
-
-/// DBSP opcode for `zset_count`.
-OP_ZSET_COUNT = 9;
-
-/// DBSP opcode for `delay`.
-OP_STREAM_DELAY = 10;
-
-/// DBSP opcode for `integrate`.
-OP_STREAM_INTEGRATE = 11;
-
-/// DBSP opcode for `differentiate`.
-OP_STREAM_DIFFERENTIATE = 12;
-
-/// DBSP opcode for `window`.
-OP_STREAM_WINDOW = 13;
-
-/// DBSP opcode for `sliding_window`.
-OP_STREAM_SLIDING_WINDOW = 14;
-
-/// DBSP opcode for `stream_join`.
-OP_STREAM_JOIN = 15;
-
-/// DBSP opcode for `stream_distinct`.
-OP_STREAM_DISTINCT = 16;
-
-/// DBSP opcode for `nested_fix`.
-OP_STREAM_NESTED_FIX = 17;
-
-/// DBSP opcode for `wave_advance`.
-OP_WAVE_ADVANCE = 18;
-
-/// DBSP opcode for `wave_validate_graph`.
-OP_WAVE_VALIDATE_GRAPH = 19;
+/// Total singleton-key map for stream/ZSet/wave operator discriminants (`1..=19`).
+STREAM_OP = {
+  #zsetNew -> 1,
+  #zsetInsert -> 2,
+  #zsetAdd -> 3,
+  #zsetNegate -> 4,
+  #zsetFilter -> 5,
+  #zsetMap -> 6,
+  #zsetJoin -> 7,
+  #zsetDistinct -> 8,
+  #zsetCount -> 9,
+  #streamDelay -> 10,
+  #streamIntegrate -> 11,
+  #streamDifferentiate -> 12,
+  #streamWindow -> 13,
+  #streamSlidingWindow -> 14,
+  #streamJoin -> 15,
+  #streamDistinct -> 16,
+  #streamNestedFix -> 17,
+  #waveAdvance -> 18,
+  #waveValidateGraph -> 19,
+};
 
 /// Built-in DBSP / streaming function names added to `standard_prelude_with_collections`.
 STREAM_PRELUDE_FUNCS: [Utf8String] = [
@@ -118,25 +84,25 @@ type StreamOpKind = #zsetNew
 
 /// Returns the runtime `zed_rt_dbsp_apply` opcode for [kind].
 stream_op_code(kind: StreamOpKind) -> int = match kind {
-  #zsetNew -> OP_ZSET_NEW,
-  #zsetInsert -> OP_ZSET_INSERT,
-  #zsetAdd -> OP_ZSET_ADD,
-  #zsetNegate -> OP_ZSET_NEGATE,
-  #zsetFilter -> OP_ZSET_FILTER,
-  #zsetMap -> OP_ZSET_MAP,
-  #zsetJoin -> OP_ZSET_JOIN,
-  #zsetDistinct -> OP_ZSET_DISTINCT,
-  #zsetCount -> OP_ZSET_COUNT,
-  #streamDelay -> OP_STREAM_DELAY,
-  #streamIntegrate -> OP_STREAM_INTEGRATE,
-  #streamDifferentiate -> OP_STREAM_DIFFERENTIATE,
-  #streamWindow -> OP_STREAM_WINDOW,
-  #streamSlidingWindow -> OP_STREAM_SLIDING_WINDOW,
-  #streamJoin -> OP_STREAM_JOIN,
-  #streamDistinct -> OP_STREAM_DISTINCT,
-  #streamNestedFix -> OP_STREAM_NESTED_FIX,
-  #waveAdvance -> OP_WAVE_ADVANCE,
-  #waveValidateGraph -> OP_WAVE_VALIDATE_GRAPH,
+  #zsetNew -> STREAM_OP[#zsetNew],
+  #zsetInsert -> STREAM_OP[#zsetInsert],
+  #zsetAdd -> STREAM_OP[#zsetAdd],
+  #zsetNegate -> STREAM_OP[#zsetNegate],
+  #zsetFilter -> STREAM_OP[#zsetFilter],
+  #zsetMap -> STREAM_OP[#zsetMap],
+  #zsetJoin -> STREAM_OP[#zsetJoin],
+  #zsetDistinct -> STREAM_OP[#zsetDistinct],
+  #zsetCount -> STREAM_OP[#zsetCount],
+  #streamDelay -> STREAM_OP[#streamDelay],
+  #streamIntegrate -> STREAM_OP[#streamIntegrate],
+  #streamDifferentiate -> STREAM_OP[#streamDifferentiate],
+  #streamWindow -> STREAM_OP[#streamWindow],
+  #streamSlidingWindow -> STREAM_OP[#streamSlidingWindow],
+  #streamJoin -> STREAM_OP[#streamJoin],
+  #streamDistinct -> STREAM_OP[#streamDistinct],
+  #streamNestedFix -> STREAM_OP[#streamNestedFix],
+  #waveAdvance -> STREAM_OP[#waveAdvance],
+  #waveValidateGraph -> STREAM_OP[#waveValidateGraph],
 };
 
 /// Checked elaboration plan for one DBSP / streaming expression site.

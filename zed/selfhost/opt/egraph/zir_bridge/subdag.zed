@@ -5,7 +5,7 @@
 //!
 //! Mirrors: crates/zed-opt/src/egraph/zir_bridge/subdag_lower.rs
 
-import opt.egraph.zir_bridge.types.{zir_type_scalar_tag, zty_is_scalar};
+import opt.egraph.zir_bridge.types.{ZTY_TAG, zir_type_scalar_tag, zty_is_scalar};
 
 import zir.arr.{get_int};
 
@@ -95,7 +95,7 @@ collect_nested_regions(m: ZirModule, root_region: int, max_regions: int) -> [int
 /// Returns `true` when [op] is a pure total scalar primitive eligible for e-graph sub-DAG lowering on scalar
 /// tag [first_tag] with arity [arity] and result tag [out_tag].
 is_supported_subdag_prim(op: PrimOp, first_tag: int, arity: int, out_tag: int) -> bool {
-  if first_tag == 5 || first_tag == 6 {
+  if first_tag == ZTY_TAG[#f64] || first_tag == ZTY_TAG[#f32] {
     out_tag == first_tag
       && match op {
         #add -> arity == 2,
@@ -106,8 +106,8 @@ is_supported_subdag_prim(op: PrimOp, first_tag: int, arity: int, out_tag: int) -
         #abs -> arity == 1,
         _ -> false,
       }
-  } else if first_tag == 2 {
-    out_tag == 2
+  } else if first_tag == ZTY_TAG[#bool] {
+    out_tag == ZTY_TAG[#bool]
       && match op {
         #and -> arity == 2,
         #or -> arity == 2,
@@ -116,23 +116,23 @@ is_supported_subdag_prim(op: PrimOp, first_tag: int, arity: int, out_tag: int) -
         #ne -> arity == 2,
         _ -> false,
       }
-  } else if first_tag == 3 {
+  } else if first_tag == ZTY_TAG[#int] {
     match op {
-      #add -> arity == 2 && out_tag == 3,
-      #sub -> arity == 2 && out_tag == 3,
-      #mul -> arity == 2 && out_tag == 3,
-      #bitAnd -> arity == 2 && out_tag == 3,
-      #bitOr -> arity == 2 && out_tag == 3,
-      #bitXor -> arity == 2 && out_tag == 3,
-      #neg -> arity == 1 && out_tag == 3,
-      #abs -> arity == 1 && out_tag == 3,
-      #bitNot -> arity == 1 && out_tag == 3,
-      #eq -> arity == 2 && out_tag == 2,
-      #ne -> arity == 2 && out_tag == 2,
-      #lt -> arity == 2 && out_tag == 2,
-      #le -> arity == 2 && out_tag == 2,
-      #gt -> arity == 2 && out_tag == 2,
-      #ge -> arity == 2 && out_tag == 2,
+      #add -> arity == 2 && out_tag == ZTY_TAG[#int],
+      #sub -> arity == 2 && out_tag == ZTY_TAG[#int],
+      #mul -> arity == 2 && out_tag == ZTY_TAG[#int],
+      #bitAnd -> arity == 2 && out_tag == ZTY_TAG[#int],
+      #bitOr -> arity == 2 && out_tag == ZTY_TAG[#int],
+      #bitXor -> arity == 2 && out_tag == ZTY_TAG[#int],
+      #neg -> arity == 1 && out_tag == ZTY_TAG[#int],
+      #abs -> arity == 1 && out_tag == ZTY_TAG[#int],
+      #bitNot -> arity == 1 && out_tag == ZTY_TAG[#int],
+      #eq -> arity == 2 && out_tag == ZTY_TAG[#bool],
+      #ne -> arity == 2 && out_tag == ZTY_TAG[#bool],
+      #lt -> arity == 2 && out_tag == ZTY_TAG[#bool],
+      #le -> arity == 2 && out_tag == ZTY_TAG[#bool],
+      #gt -> arity == 2 && out_tag == ZTY_TAG[#bool],
+      #ge -> arity == 2 && out_tag == ZTY_TAG[#bool],
       _ -> false,
     }
   } else { false }

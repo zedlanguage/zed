@@ -35,40 +35,54 @@ import zir.facts.{ZirType};
 
 // --- Non-Associative IEEE 754 Op Tags ---
 
+/// Total singleton-key map for non-associative IEEE 754 float op tags (`0x1001..=0x1006`).
+IEEE_OP_TAG = {
+  #none -> 0,
+  #fadd -> 4097,
+  #fsub -> 4098,
+  #fmul -> 4099,
+  #fdiv -> 4100,
+  #fneg -> 4101,
+  #fabs -> 4102,
+};
+
 /// Non-associative IEEE 754 float addition op tag (`0x1001`, never flattened into `AcMulti`).
-tag_ieee_fadd() -> int = 4097;
+tag_ieee_fadd() -> int = IEEE_OP_TAG[#fadd];
 
 /// Non-associative IEEE 754 float subtraction op tag (`0x1002`, never matched by exact `x - x -> 0`).
-tag_ieee_fsub() -> int = 4098;
+tag_ieee_fsub() -> int = IEEE_OP_TAG[#fsub];
 
 /// Non-associative IEEE 754 float multiplication op tag (`0x1003`, never flattened into `AcMulti`).
-tag_ieee_fmul() -> int = 4099;
+tag_ieee_fmul() -> int = IEEE_OP_TAG[#fmul];
 
 /// Non-associative IEEE 754 float division op tag (`0x1004`).
-tag_ieee_fdiv() -> int = 4100;
+tag_ieee_fdiv() -> int = IEEE_OP_TAG[#fdiv];
 
 /// IEEE 754 float unary negation op tag (`0x1005`).
-tag_ieee_fneg() -> int = 4101;
+tag_ieee_fneg() -> int = IEEE_OP_TAG[#fneg];
 
 /// IEEE 754 float unary absolute value op tag (`0x1006`).
-tag_ieee_fabs() -> int = 4102;
+tag_ieee_fabs() -> int = IEEE_OP_TAG[#fabs];
 
 // --- Scalar Type Tags (`ScalarTy`) ---
 
+/// Total singleton-key map for compact scalar `ZirType` tags.
+ZTY_TAG = { #other -> 0, #bool -> 2, #int -> 3, #rat -> 4, #f64 -> 5, #f32 -> 6 };
+
 /// Compact scalar tag for `ZirType::Bool` (`2`).
-zty_bool() -> int = 2;
+zty_bool() -> int = ZTY_TAG[#bool];
 
 /// Compact scalar tag for `ZirType::Int` (`3`).
-zty_int() -> int = 3;
+zty_int() -> int = ZTY_TAG[#int];
 
 /// Compact scalar tag for `ZirType::Rat` (`4`).
-zty_rat() -> int = 4;
+zty_rat() -> int = ZTY_TAG[#rat];
 
 /// Compact scalar tag for `ZirType::F64` (`5`).
-zty_f64() -> int = 5;
+zty_f64() -> int = ZTY_TAG[#f64];
 
 /// Compact scalar tag for `ZirType::F32` (`6`).
-zty_f32() -> int = 6;
+zty_f32() -> int = ZTY_TAG[#f32];
 
 /// Returns `true` iff [tag] is one of the five scalar type tags accepted by the bridge.
 ///
@@ -77,7 +91,7 @@ zty_f32() -> int = 6;
 ///
 /// ## Returns
 /// `true` for `Bool`, `Int`, `Rat`, `F64`, or `F32`.
-zty_is_scalar(tag: int) -> bool = tag >= 2 && tag <= 6;
+zty_is_scalar(tag: int) -> bool = tag >= ZTY_TAG[#bool] && tag <= ZTY_TAG[#f32];
 
 /// Returns `true` iff [tag] is an IEEE float type tag (`F64` or `F32`).
 ///
@@ -86,7 +100,7 @@ zty_is_scalar(tag: int) -> bool = tag >= 2 && tag <= 6;
 ///
 /// ## Returns
 /// `true` for `F64` or `F32`.
-zty_is_float(tag: int) -> bool = tag == 5 || tag == 6;
+zty_is_float(tag: int) -> bool = tag == ZTY_TAG[#f64] || tag == ZTY_TAG[#f32];
 
 /// Maps live `ZirType` [ty] to its compact scalar tag (`2..=6`), or `0` for non-scalar types.
 ///
@@ -152,9 +166,23 @@ struct ZirBridgeError {
   zir_err: OptZirError,
 }
 
+/// Total singleton-key discriminant map for [ZirBridgeError] tags.
+ZBE_TAG = {
+  #ok -> 0,
+  #invalidFunction -> 1,
+  #unsupported -> 2,
+  #egraph -> 3,
+  #ematch -> 4,
+  #saturation -> 5,
+  #extract -> 6,
+  #certEmit -> 7,
+  #reconstruct -> 8,
+  #zir -> 9,
+};
+
 /// Constructs the no-error sentinel [ZirBridgeError] (`tag == 0`).
 zbe_ok() -> ZirBridgeError = ZirBridgeError(
-  tag: 0,
+  tag: ZBE_TAG[#ok],
   func: 0,
   detail: "",
   eg_err: eg_err_ok(),
@@ -172,7 +200,7 @@ zbe_ok() -> ZirBridgeError = ZirBridgeError(
 ///
 /// ## Returns
 /// `true` when `err.tag == 0`.
-zbe_is_ok(err: ZirBridgeError) -> bool = err.tag == 0;
+zbe_is_ok(err: ZirBridgeError) -> bool = err.tag == ZBE_TAG[#ok];
 
 /// Constructs `InvalidFunction { func }` (`tag == 1`).
 ///
@@ -181,7 +209,10 @@ zbe_is_ok(err: ZirBridgeError) -> bool = err.tag == 0;
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 1`.
-zbe_invalid_function(func: int) -> ZirBridgeError = zbe_ok() with { tag = 1, func = func };
+zbe_invalid_function(func: int) -> ZirBridgeError = zbe_ok() with {
+  tag = ZBE_TAG[#invalidFunction],
+  func = func,
+};
 
 /// Constructs `UnsupportedNode { detail }` (`tag == 2`).
 ///
@@ -190,7 +221,10 @@ zbe_invalid_function(func: int) -> ZirBridgeError = zbe_ok() with { tag = 1, fun
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 2`.
-zbe_unsupported(detail: Utf8String) -> ZirBridgeError = zbe_ok() with { tag = 2, detail = detail };
+zbe_unsupported(detail: Utf8String) -> ZirBridgeError = zbe_ok() with {
+  tag = ZBE_TAG[#unsupported],
+  detail = detail,
+};
 
 /// Wraps an `EGraphError` (`tag == 3`).
 ///
@@ -199,7 +233,7 @@ zbe_unsupported(detail: Utf8String) -> ZirBridgeError = zbe_ok() with { tag = 2,
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 3`.
-zbe_egraph(e: EGraphError) -> ZirBridgeError = zbe_ok() with { tag = 3, eg_err = e };
+zbe_egraph(e: EGraphError) -> ZirBridgeError = zbe_ok() with { tag = ZBE_TAG[#egraph], eg_err = e };
 
 /// Wraps an `EmatchError` (`tag == 4`).
 ///
@@ -208,7 +242,7 @@ zbe_egraph(e: EGraphError) -> ZirBridgeError = zbe_ok() with { tag = 3, eg_err =
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 4`.
-zbe_ematch(e: EmatchError) -> ZirBridgeError = zbe_ok() with { tag = 4, em_err = e };
+zbe_ematch(e: EmatchError) -> ZirBridgeError = zbe_ok() with { tag = ZBE_TAG[#ematch], em_err = e };
 
 /// Wraps a `SaturationError` (`tag == 5`).
 ///
@@ -217,7 +251,10 @@ zbe_ematch(e: EmatchError) -> ZirBridgeError = zbe_ok() with { tag = 4, em_err =
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 5`.
-zbe_saturation(e: SaturationError) -> ZirBridgeError = zbe_ok() with { tag = 5, sat_err = e };
+zbe_saturation(e: SaturationError) -> ZirBridgeError = zbe_ok() with {
+  tag = ZBE_TAG[#saturation],
+  sat_err = e,
+};
 
 /// Wraps an `ExtractError` (`tag == 6`).
 ///
@@ -226,7 +263,7 @@ zbe_saturation(e: SaturationError) -> ZirBridgeError = zbe_ok() with { tag = 5, 
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 6`.
-zbe_extract(e: ExtractError) -> ZirBridgeError = zbe_ok() with { tag = 6, ex_err = e };
+zbe_extract(e: ExtractError) -> ZirBridgeError = zbe_ok() with { tag = ZBE_TAG[#extract], ex_err = e };
 
 /// Wraps a `CertEmitError` (`tag == 7`).
 ///
@@ -235,7 +272,7 @@ zbe_extract(e: ExtractError) -> ZirBridgeError = zbe_ok() with { tag = 6, ex_err
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 7`.
-zbe_cert_emit(e: CertEmitError) -> ZirBridgeError = zbe_ok() with { tag = 7, ce_err = e };
+zbe_cert_emit(e: CertEmitError) -> ZirBridgeError = zbe_ok() with { tag = ZBE_TAG[#certEmit], ce_err = e };
 
 /// Constructs `Reconstruct { detail }` (`tag == 8`).
 ///
@@ -244,7 +281,10 @@ zbe_cert_emit(e: CertEmitError) -> ZirBridgeError = zbe_ok() with { tag = 7, ce_
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 8`.
-zbe_reconstruct(detail: Utf8String) -> ZirBridgeError = zbe_ok() with { tag = 8, detail = detail };
+zbe_reconstruct(detail: Utf8String) -> ZirBridgeError = zbe_ok() with {
+  tag = ZBE_TAG[#reconstruct],
+  detail = detail,
+};
 
 /// Wraps a live `ZirError` (`tag == 9`).
 ///
@@ -253,7 +293,7 @@ zbe_reconstruct(detail: Utf8String) -> ZirBridgeError = zbe_ok() with { tag = 8,
 ///
 /// ## Returns
 /// [ZirBridgeError] with `tag == 9`.
-zbe_zir(e: ZirError) -> ZirBridgeError = zbe_ok() with { tag = 9, zir_err = #some(e) };
+zbe_zir(e: ZirError) -> ZirBridgeError = zbe_ok() with { tag = ZBE_TAG[#zir], zir_err = #some(e) };
 
 // --- Configuration ---
 

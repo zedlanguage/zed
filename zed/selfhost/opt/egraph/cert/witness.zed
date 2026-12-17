@@ -36,7 +36,9 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_ops.{eg_raw_node};
 
-import opt.egraph.node.{ENode};
+import opt.egraph.analysis.{MR_TAG};
+
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import opt.egraph.node_limits.{eg_err_is_ok};
 
@@ -50,17 +52,20 @@ import ds.union_find.{uf_find_immutable};
 
 import zir.arr.{get_int};
 
+/// Total singleton-key discriminant map for [EdgePlan] kinds.
+EDGE_PLAN_KIND = { #none -> 0, #congruence -> 1, #rule -> 2, #fold -> 3, #acCanon -> 4 };
+
 /// `EdgePlan::Congruence` kind (`1`).
-edge_plan_congruence() -> int = 1;
+edge_plan_congruence() -> int = EDGE_PLAN_KIND[#congruence];
 
 /// `EdgePlan::Rule` kind (`2`).
-edge_plan_rule() -> int = 2;
+edge_plan_rule() -> int = EDGE_PLAN_KIND[#rule];
 
 /// `EdgePlan::Fold` kind (`3`).
-edge_plan_fold() -> int = 3;
+edge_plan_fold() -> int = EDGE_PLAN_KIND[#fold];
 
 /// `EdgePlan::AcCanon` kind (`4`).
-edge_plan_ac_canon() -> int = 4;
+edge_plan_ac_canon() -> int = EDGE_PLAN_KIND[#acCanon];
 
 /// Congruence witness plan: child representative pairs and an optional AC reordering.
 ///
@@ -91,7 +96,7 @@ congruence_plan_empty() -> CongruencePlan = CongruencePlan(child_pairs: [], ac_r
 /// ## Returns
 /// Sentinel plan returned alongside an error.
 edge_plan_empty() -> EdgePlan = EdgePlan(
-  kind: 0,
+  kind: EDGE_PLAN_KIND[#none],
   cong: congruence_plan_empty(),
   rule: rule_plan_empty(),
   fold: fold_plan_empty(),
@@ -152,13 +157,13 @@ plan_edge_witness(
   r = edge.reason;
   base = edge_plan_empty();
   // `MergeReason` tags: `1=Explicit, 2=Congruence, 3=AcCanonicalize, 4=ConstantFold`.
-  if r.tag == 2 {
+  if r.tag == MR_TAG[#congruence] {
     (cp, err) = plan_congruence_edge(eg, lca, edge);
     (base with { kind = edge_plan_congruence(), cong = cp }, err)
-  } else if r.tag == 1 {
+  } else if r.tag == MR_TAG[#explicit] {
     (rp, err) = plan_rule_edge(eg, lca, edge, r.rule_id, r.safety, rules, rule_map);
     (base with { kind = edge_plan_rule(), rule = rp }, err)
-  } else if r.tag == 4 {
+  } else if r.tag == MR_TAG[#constFold] {
     (fp, err) = plan_fold_edge(eg, lca, edge, r.safety);
     (base with { kind = edge_plan_fold(), fold = fp }, err)
   } else {
@@ -191,7 +196,7 @@ local plan_congruence_edge(eg: EGraph, lca: ProofTreeIndex, edge: ProofEdge) -> 
   // Rust's `?` reports the first invalid endpoint, `lhs` before `rhs`.
   if !eg_err_is_ok(l_err) { (congruence_plan_empty(), ce_err_egraph(l_err)) } else if !eg_err_is_ok(r_err) {
     (congruence_plan_empty(), ce_err_egraph(r_err))
-  } else if ln.tag == 9 && rn.tag == 9 {
+  } else if ln.tag == ENODE_TAG[#acMulti] && rn.tag == ENODE_TAG[#acMulti] {
     plan_ac_congruence(eg, lca, ln, rn, limit)
   } else if !same_enode_head(ln, rn) { (congruence_plan_empty(), not_found) } else {
     lc = class_reps_of(eg, ln.children);
@@ -420,9 +425,9 @@ same_enode_head(a: ENode, b: ENode) -> bool {
   same_len = a.children.len == b.children.len;
   // Tags: `7=Unary, 8=Binary, 9=AcMulti, 10=CtSelect, 11=Op`.
   a.tag == b.tag
-    && (a.tag == 7 && same_op
-      || a.tag == 8 && same_op
-      || a.tag == 9 && same_op && same_len
-      || a.tag == 10
-      || a.tag == 11 && same_op && same_len)
+    && (a.tag == ENODE_TAG[#unary] && same_op
+      || a.tag == ENODE_TAG[#binary] && same_op
+      || a.tag == ENODE_TAG[#acMulti] && same_op && same_len
+      || a.tag == ENODE_TAG[#ctSelect]
+      || a.tag == ENODE_TAG[#op] && same_op && same_len)
 }

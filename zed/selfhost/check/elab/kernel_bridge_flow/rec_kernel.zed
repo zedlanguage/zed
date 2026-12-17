@@ -14,11 +14,7 @@ import span.types.{Span};
 import check.elab.kernel_bridge_flow.gen_loop.{kint, klet, kprim, ktuple_get, kvar};
 
 import check.elab.kernel_bridge_flow.rec_kernel_ops.{
-  OP_APPLY_ALG,
-  OP_ARR_COLLECT,
-  OP_ENTER,
-  OP_MAP_COLLECT,
-  OP_REBUILD,
+  REC_KERNEL_OP,
   RecStepSyms,
   build_kalg_dispatch,
   build_karr_collect_arm,
@@ -172,9 +168,9 @@ emit_kdriver_body(
   (va1, uv) = val_unit(c14.va);
   (c15, unit_t) = kalloc(c14 with { va = va1 }, #lit(uv), span);
   (c16, rv) = kvar(c15, recv_sym, span);
-  (c17, enter_fr) = kframe4(c16, OP_ENTER, root_node, rv, unit_t, span);
+  (c17, enter_fr) = kframe4(c16, REC_KERNEL_OP[#enter], root_node, rv, unit_t, span);
   (c18, work0) = if shape.is_fold {
-    (ca, alg_fr) = kframe4(c17, OP_APPLY_ALG, shape.root_member, unit_t, unit_t, span);
+    (ca, alg_fr) = kframe4(c17, REC_KERNEL_OP[#applyAlg], shape.root_member, unit_t, unit_t, span);
     kprim(ca, #seqMake, [alg_fr, enter_fr], span)
   } else { kprim(c17, #seqMake, [enter_fr], span) };
   (c19, res0) = kprim(c18, #seqMake, [], span);
@@ -208,10 +204,10 @@ local build_kstep_non_empty(
   (c10, alg_arm) = build_kalg_dispatch(c9, shape, ssyms, cb_syms, span);
   (c11, arr_arm) = build_karr_collect_arm(c10, ssyms, span);
   (c12, map_arm) = build_kmap_collect_arm(c11, ssyms, span);
-  (c13, a0) = int_arm(c12, OP_ENTER, enter_arm);
-  (c14, a1) = int_arm(c13, OP_REBUILD, rebuild_arm);
-  (c15, a2) = int_arm(c14, OP_APPLY_ALG, alg_arm);
-  (c16, a3) = int_arm(c15, OP_ARR_COLLECT, arr_arm);
+  (c13, a0) = int_arm(c12, REC_KERNEL_OP[#enter], enter_arm);
+  (c14, a1) = int_arm(c13, REC_KERNEL_OP[#rebuild], rebuild_arm);
+  (c15, a2) = int_arm(c14, REC_KERNEL_OP[#applyAlg], alg_arm);
+  (c16, a3) = int_arm(c15, REC_KERNEL_OP[#arrCollect], arr_arm);
   (ar1, pw) = pat_alloc(c16.arena, #wildcard);
   arms: [MatchArm] = [a0, a1, a2, a3, MatchArm(pattern: pw, body: map_arm)];
   (c17, op_v) = kvar(c16 with { arena = ar1 }, op_sym, span);
@@ -239,7 +235,7 @@ local build_kstep_non_empty(
   klet(c38, pop_sym, popped, b1, span)
 }
 
-/// Emits the `OP_ENTER` dispatch `Match` over all shape node IDs in [shape].
+/// Emits the `REC_KERNEL_OP[#enter]` dispatch `Match` over all shape node IDs in [shape].
 ///
 /// Mirrors `build_kenter_dispatch` in `rec_kernel.rs`.
 local build_kenter_dispatch(
@@ -268,7 +264,7 @@ local build_kenter_dispatch(
   kalloc(c4, #matchExpr(scrut, arms), span)
 }
 
-/// Emits the `OP_ENTER` transition for one [snode] in [shape].
+/// Emits the `REC_KERNEL_OP[#enter]` transition for one [snode] in [shape].
 ///
 /// Mirrors `emit_kenter_node` in `rec_kernel.rs`.
 local emit_kenter_node(
@@ -292,10 +288,10 @@ local emit_kenter_node(
     },
     #memberRef(m) -> {
       root_m = match shape.members[m] { #outOfBounds -> ZERO_INT, ms -> ms.root_node };
-      (c5, w0) = if shape.is_fold { kpush_frame4(c4, wr, OP_APPLY_ALG, m, unit_t, unit_t, span) } else {
-        (c4, wr)
-      };
-      (c6, w1) = kpush_frame4(c5, w0, OP_ENTER, root_m, val_t, unit_t, span);
+      (c5, w0) = if shape.is_fold {
+        kpush_frame4(c4, wr, REC_KERNEL_OP[#applyAlg], m, unit_t, unit_t, span)
+      } else { (c4, wr) };
+      (c6, w1) = kpush_frame4(c5, w0, REC_KERNEL_OP[#enter], root_m, val_t, unit_t, span);
       tail_step_call(c6, ssyms.step_sym, w1, res, span)
     },
     #mappedParam(idx) -> {
@@ -317,11 +313,11 @@ local emit_kenter_node(
     #tuple(elems) -> emit_kenter_tuple(c4, nid, elems, wr, res, val_t, unit_t, ssyms.step_sym, span),
     #record(fields) -> emit_kenter_record(c4, nid, fields, wr, res, val_t, unit_t, ssyms.step_sym, span),
     #array(elem) -> {
-      (c5, w1) = kpush_frame4(c4, wr, OP_ARR_COLLECT, elem, val_t, unit_t, span);
+      (c5, w1) = kpush_frame4(c4, wr, REC_KERNEL_OP[#arrCollect], elem, val_t, unit_t, span);
       tail_step_call(c5, ssyms.step_sym, w1, res, span)
     },
     #mapVal(vnode) -> {
-      (c5, w1) = kpush_frame4(c4, wr, OP_MAP_COLLECT, vnode, val_t, unit_t, span);
+      (c5, w1) = kpush_frame4(c4, wr, REC_KERNEL_OP[#mapCollect], vnode, val_t, unit_t, span);
       tail_step_call(c5, ssyms.step_sym, w1, res, span)
     },
     #union(_) -> {
@@ -331,7 +327,7 @@ local emit_kenter_node(
   }
 }
 
-/// Emits the `OP_ENTER` transition for a tuple shape node.
+/// Emits the `REC_KERNEL_OP[#enter]` transition for a tuple shape node.
 local emit_kenter_tuple(
   ctx: KernelLowerer,
   nid: int,
@@ -343,7 +339,7 @@ local emit_kenter_tuple(
   step_sym: SymId,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  (c5, w0) = kpush_frame4(ctx, wr, OP_REBUILD, nid, unit_t, unit_t, span);
+  (c5, w0) = kpush_frame4(ctx, wr, REC_KERNEL_OP[#rebuild], nid, unit_t, unit_t, span);
   st = loop k {
     initial .c = c5;
     initial .w = w0;
@@ -351,14 +347,14 @@ local emit_kenter_tuple(
     j = elems.len - ONE_INT - k;
     eid = elems[j] else #outOfBounds -> ZERO_INT;
     (ca, ej) = ktuple_get(c, val_t, j, span);
-    (cb, wn) = kpush_frame4(ca, w, OP_ENTER, eid, ej, unit_t, span);
+    (cb, wn) = kpush_frame4(ca, w, REC_KERNEL_OP[#enter], eid, ej, unit_t, span);
     c' = cb;
     w' = wn;
   };
   tail_step_call(st.c, step_sym, st.w, res, span)
 }
 
-/// Emits the `OP_ENTER` transition for a record shape node.
+/// Emits the `REC_KERNEL_OP[#enter]` transition for a record shape node.
 local emit_kenter_record(
   ctx: KernelLowerer,
   nid: int,
@@ -370,7 +366,7 @@ local emit_kenter_record(
   step_sym: SymId,
   span: Span,
 ) -> (KernelLowerer, TermId) {
-  (c5, w0) = kpush_frame4(ctx, wr, OP_REBUILD, nid, unit_t, unit_t, span);
+  (c5, w0) = kpush_frame4(ctx, wr, REC_KERNEL_OP[#rebuild], nid, unit_t, unit_t, span);
   st = loop k {
     initial .c = c5;
     initial .w = w0;
@@ -378,14 +374,14 @@ local emit_kenter_record(
     j = fields.len - ONE_INT - k;
     (fname, fid) = fields[j] else #outOfBounds -> (SymId(raw: ZERO_INT), ZERO_INT);
     (ca, fv) = kalloc(c, #field(val_t, fname), span);
-    (cb, wn) = kpush_frame4(ca, w, OP_ENTER, fid, fv, unit_t, span);
+    (cb, wn) = kpush_frame4(ca, w, REC_KERNEL_OP[#enter], fid, fv, unit_t, span);
     c' = cb;
     w' = wn;
   };
   tail_step_call(st.c, step_sym, st.w, res, span)
 }
 
-/// Emits the `OP_ENTER` transition destructuring a tagged atom node with [slots].
+/// Emits the `REC_KERNEL_OP[#enter]` transition destructuring a tagged atom node with [slots].
 ///
 /// Mirrors `emit_kenter_atom` in `rec_kernel.rs`.
 local emit_kenter_atom(
@@ -413,7 +409,7 @@ local emit_kenter_atom(
       c' = ca;
       ps' = ps.push(psym);
     };
-    (c5, w0) = kpush_frame4(pst.c, wr, OP_REBUILD, nid, unit_t, unit_t, span);
+    (c5, w0) = kpush_frame4(pst.c, wr, REC_KERNEL_OP[#rebuild], nid, unit_t, unit_t, span);
     wst = loop k {
       initial .c = c5;
       initial .w = w0;
@@ -422,7 +418,7 @@ local emit_kenter_atom(
       sid = slots[idx] else #outOfBounds -> ZERO_INT;
       ps = pst.ps[idx] else #outOfBounds -> SymId(raw: ZERO_INT);
       (ca, pv) = kvar(c, ps, span);
-      (cb, wn) = kpush_frame4(ca, w, OP_ENTER, sid, pv, unit_t, span);
+      (cb, wn) = kpush_frame4(ca, w, REC_KERNEL_OP[#enter], sid, pv, unit_t, span);
       c' = cb;
       w' = wn;
     };

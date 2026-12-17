@@ -46,11 +46,11 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_ops.{eg_raw_node};
 
-import opt.egraph.node.{ENode};
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import opt.egraph.node_limits.{eg_err_is_ok};
 
-import opt.egraph.pat.{EPat, EPatNode, epat_node_empty};
+import opt.egraph.pat.{EPAT_TAG, EPat, EPatNode, epat_node_empty};
 
 import opt.egraph.rules.{EGraphRewriteRule, ProofLawSet, rule_empty};
 
@@ -209,16 +209,17 @@ raw_enode_to_cert(raw: ENode, classes: [EClassData], cache: [int]) -> CertNode {
 cert_node_with_children(raw: ENode, tids: [int]) -> CertNode {
   t0 = get_int(tids, 0, 0);
   t1 = get_int(tids, 1, 0);
-  if raw.tag == 1 { cn_const_int(raw.i_val) } else if raw.tag == 2 { cn_const_rat(raw.r_val) } else if raw.tag
-    == 3 { cn_const_f64(raw.i_val) } else if raw.tag == 4 { cn_const_f32(raw.i_val) } else if raw.tag == 5 {
-    cn_const_bool(raw.b_val)
-  } else if raw.tag == 6 { cn_var(raw.op) } else if raw.tag == 7 {
-    cn_unary(unary_to_cert(raw.op), t0)
-  } else if raw.tag == 8 { cn_binary(bin_to_cert(raw.op), t0, t1) } else if raw.tag == 9 {
+  if raw.tag == ENODE_TAG[#constInt] { cn_const_int(raw.i_val) } else if raw.tag == ENODE_TAG[#constRat] {
+    cn_const_rat(raw.r_val)
+  } else if raw.tag == 3 { cn_const_f64(raw.i_val) } else if raw.tag == ENODE_TAG[#constF32] {
+    cn_const_f32(raw.i_val)
+  } else if raw.tag == ENODE_TAG[#constBool] { cn_const_bool(raw.b_val) } else if raw.tag == ENODE_TAG[#var] {
+    cn_var(raw.op)
+  } else if raw.tag == ENODE_TAG[#unary] { cn_unary(unary_to_cert(raw.op), t0) } else if raw.tag
+    == ENODE_TAG[#binary] { cn_binary(bin_to_cert(raw.op), t0, t1) } else if raw.tag == ENODE_TAG[#acMulti] {
     cn_ac_multi(ac_to_cert(raw.op), tids)
-  } else if raw.tag == 10 { cn_ct_select(t0, t1, get_int(tids, 2, 0)) } else if raw.tag == 11 {
-    cn_op(raw.op, tids)
-  } else { cn_empty() }
+  } else if raw.tag == ENODE_TAG[#ctSelect] { cn_ct_select(t0, t1, get_int(tids, 2, 0)) } else if raw.tag
+    == ENODE_TAG[#op] { cn_op(raw.op, tids) } else { cn_empty() }
 }
 
 /// Pushes `2 * rep` for every child representative of [raw] whose term is not yet cached.
@@ -423,14 +424,18 @@ local convert_pat_node(node: EPatNode, remap: [int]) -> CertPatNode {
   }.out;
   k0 = get_int(kids, 0, -1);
   k1 = get_int(kids, 1, -1);
-  if node.tag == 1 { #cpVar(node.op) } else if node.tag == 2 { #cpConstInt(node.i_val) } else if node.tag
-    == 3 { #cpConstRat(node.r_val) } else if node.tag == 4 { #cpConstF64(node.i_val) } else if node.tag == 5 {
-    #cpConstF32(node.i_val)
-  } else if node.tag == 6 { #cpConstBool(node.b_val) } else if node.tag == 7 {
+  if node.tag == EPAT_TAG[#var] { #cpVar(node.op) } else if node.tag == EPAT_TAG[#constInt] {
+    #cpConstInt(node.i_val)
+  } else if node.tag == 3 { #cpConstRat(node.r_val) } else if node.tag == EPAT_TAG[#constF64] {
+    #cpConstF64(node.i_val)
+  } else if node.tag == EPAT_TAG[#constF32] { #cpConstF32(node.i_val) } else if node.tag
+    == EPAT_TAG[#constBool] { #cpConstBool(node.b_val) } else if node.tag == EPAT_TAG[#unary] {
     #cpUnary(PatUnary(op: cert_unary_op(node.op), arg: k0))
-  } else if node.tag == 8 {
+  } else if node.tag == EPAT_TAG[#binary] {
     #cpBinary(PatBinary(op: cert_bin_op(node.op), lhs: k0, rhs: k1))
-  } else if node.tag == 9 { #cpAcMulti(PatAc(op: cert_ac_op(node.op), args: kids)) } else if node.tag == 10 {
+  } else if node.tag == EPAT_TAG[#acMulti] {
+    #cpAcMulti(PatAc(op: cert_ac_op(node.op), args: kids))
+  } else if node.tag == EPAT_TAG[#ctSelect] {
     #cpCtSelect(PatCtSelect(cond: k0, then_val: k1, else_val: get_int(kids, 2, -1)))
   } else { #cpOp(PatOp(tag: node.op, args: kids)) }
 }

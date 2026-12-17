@@ -19,20 +19,8 @@ import check.elab.kernel_bridge_step.{KernelLowerer, kalloc, kfresh_sym};
 
 import check.s4_core.plan_types.{AbortAtomCheck, RecShapeGraph, ShapeNode};
 
-/// Worklist opcode: enter a shape node.
-OP_ENTER = 0;
-
-/// Worklist opcode: rebuild a composite node after descending into children.
-OP_REBUILD = 1;
-
-/// Worklist opcode: apply a fold algebra callback to a contracted member value.
-OP_APPLY_ALG = 2;
-
-/// Worklist opcode: collect mapped/folded elements of an array container.
-OP_ARR_COLLECT = 3;
-
-/// Worklist opcode: collect mapped/folded values of a map container.
-OP_MAP_COLLECT = 4;
+/// Total singleton-key map for iterative recursion-kernel frame opcodes (`0..=4`).
+REC_KERNEL_OP = { #enter -> 0, #rebuild -> 1, #applyAlg -> 2, #arrCollect -> 3, #mapCollect -> 4 };
 
 /// Zero integer constant for tuple slot 0.
 local ZERO_INT = 0;
@@ -234,7 +222,7 @@ pop_k_res_wrap(ctx: KernelLowerer, binds: [PopResBind], body: TermId, span: Span
   (res.c, res.cur)
 }
 
-/// Emits the `OP_REBUILD` dispatch `Match` over all node IDs in [shape].
+/// Emits the `REC_KERNEL_OP[#rebuild]` dispatch `Match` over all node IDs in [shape].
 ///
 /// Mirrors `build_krebuild_dispatch` in `rec_kernel_ops.rs`.
 build_krebuild_dispatch(ctx: KernelLowerer, shape: RecShapeGraph, ssyms: RecStepSyms, span: Span) -> (
@@ -305,7 +293,7 @@ local emit_krebuild_node(ctx: KernelLowerer, snode: ShapeNode, ssyms: RecStepSym
   },
 };
 
-/// Emits the `OP_APPLY_ALG` dispatch `Match` invoking each SCC member's algebra callback.
+/// Emits the `REC_KERNEL_OP[#applyAlg]` dispatch `Match` invoking each SCC member's algebra callback.
 ///
 /// Mirrors `build_kalg_dispatch` in `rec_kernel_ops.rs`.
 build_kalg_dispatch(
@@ -351,7 +339,7 @@ build_kalg_dispatch(
   kalloc(c4, #matchExpr(scrut, arms), span)
 }
 
-/// Emits the `OP_ARR_COLLECT` arm accumulating mapped/folded array elements one step at a time.
+/// Emits the `REC_KERNEL_OP[#arrCollect]` arm accumulating mapped/folded array elements one step at a time.
 ///
 /// Mirrors `build_karr_collect_arm` in `rec_kernel_ops.rs`.
 build_karr_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (KernelLowerer, TermId) {
@@ -369,14 +357,14 @@ build_karr_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (K
   (c10, one_t) = kint(c9, ONE_INT, span);
   (c11, idx1) = kprim(c10, #add, [idx, one_t], span);
   (c12, st1) = kalloc(c11, #tuple([arr_v, idx1]), span);
-  (c13, c_op) = kint(c12, OP_ARR_COLLECT, span);
+  (c13, c_op) = kint(c12, REC_KERNEL_OP[#arrCollect], span);
   (c14, id_v) = kvar(c13, ssyms.id_sym, span);
   (c15, acc_v) = kvar(c14, acc_s, span);
   (c16, fr_c) = kalloc(c15, #tuple([c_op, id_v, st1, acc_v]), span);
   (c17, wr_v) = kvar(c16, ssyms.wr_sym, span);
   (c18, w1) = kprim(c17, #arrayPush, [wr_v, fr_c], span);
   (c19, next_it) = kprim(c18, #tupleGet, [arr_v, idx], span);
-  (c20, e_op) = kint(c19, OP_ENTER, span);
+  (c20, e_op) = kint(c19, REC_KERNEL_OP[#enter], span);
   (c21, fr_e) = kalloc(c20, #tuple([e_op, id_v, next_it, unit_t]), span);
   (c22, w2) = kprim(c21, #arrayPush, [w1, fr_e], span);
   (c23, then_br) = tail_step_call(c22, ssyms.step_sym, w2, cur_r, span);
@@ -389,7 +377,7 @@ build_karr_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (K
   pop_k_res_wrap(c29, binds, body, span)
 }
 
-/// Emits the `OP_MAP_COLLECT` arm inserting mapped/folded map entries one step at a time.
+/// Emits the `REC_KERNEL_OP[#mapCollect]` arm inserting mapped/folded map entries one step at a time.
 ///
 /// Mirrors `build_kmap_collect_arm` in `rec_kernel_ops.rs`.
 build_kmap_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (KernelLowerer, TermId) {
@@ -412,14 +400,14 @@ build_kmap_collect_arm(ctx: KernelLowerer, ssyms: RecStepSyms, span: Span) -> (K
   (c15, one_b) = kint(c14, ONE_INT, span);
   (c16, idx1) = kprim(c15, #add, [idx, one_b], span);
   (c17, st1) = kalloc(c16, #tuple([keys, mvals, idx1]), span);
-  (c18, c_op) = kint(c17, OP_MAP_COLLECT, span);
+  (c18, c_op) = kint(c17, REC_KERNEL_OP[#mapCollect], span);
   (c19, id_v) = kvar(c18, ssyms.id_sym, span);
   (c20, map_v) = kvar(c19, map_s, span);
   (c21, fr_c) = kalloc(c20, #tuple([c_op, id_v, st1, map_v]), span);
   (c22, wr_v) = kvar(c21, ssyms.wr_sym, span);
   (c23, w1) = kprim(c22, #arrayPush, [wr_v, fr_c], span);
   (c24, next_v) = kprim(c23, #tupleGet, [mvals, idx], span);
-  (c25, e_op) = kint(c24, OP_ENTER, span);
+  (c25, e_op) = kint(c24, REC_KERNEL_OP[#enter], span);
   (c26, fr_e) = kalloc(c25, #tuple([e_op, id_v, next_v, unit_t]), span);
   (c27, w2) = kprim(c26, #arrayPush, [w1, fr_e], span);
   (c28, then_br) = tail_step_call(c27, ssyms.step_sym, w2, cur_r, span);

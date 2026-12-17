@@ -11,6 +11,8 @@
 //! fails with `UnknownRuleId`; the forward direction is tried before the backward one. Complexity: bounded by
 //! `MAX_WITNESS_SEARCH_FRAMES` frames, each $O(p \cdot n)$ for pattern size $p$ and component size $n$.
 
+import opt.egraph.analysis.{RS_TAG};
+
 import opt.egraph.cert.convert.{safety_to_cert};
 
 import opt.egraph.cert.lca.{ProofTreeIndex};
@@ -73,7 +75,7 @@ struct RulePlan {
 /// Empty plan.
 rule_plan_empty() -> RulePlan = RulePlan(
   rule_id: 0,
-  safety: 0,
+  safety: RS_TAG[#secretSafe],
   forward: true,
   l_anchor: 0,
   r_anchor: 0,

@@ -12,7 +12,7 @@
 
 import opt.egraph.extract.model.{ExtractError, ex_err_cyclic_dag, ex_err_is_ok, ex_err_ok};
 
-import opt.egraph.extract.model_dag.{ExtractedDag, ExtractedNode, extracted_node_empty};
+import opt.egraph.extract.model_dag.{EXN_TAG, ExtractedDag, ExtractedNode, extracted_node_empty};
 
 import ds.id.{fill_ints, ints_eq, set_int};
 
@@ -20,7 +20,7 @@ import num.error.{ord_to_int};
 
 import num.rat.{rat_cmp, rat_eq};
 
-import opt.egraph.node.{ENode};
+import opt.egraph.node.{ENODE_TAG, ENode};
 
 import opt.egraph.node_ops.{ints_cmp};
 
@@ -47,10 +47,13 @@ local cmp_int(a: int, b: int) -> int = if a < b then -1 else if a > b then 1 els
 /// ## Returns
 /// `true` iff tags, operator discriminants, literal payloads, and children all match.
 extracted_node_eq(a: ExtractedNode, b: ExtractedNode) -> bool {
-  if a.tag != b.tag { false } else if a.tag == 1 || a.tag == 3 || a.tag == 4 {
-    a.i_val == b.i_val
-  } else if a.tag == 2 { rat_eq(a.r_val, b.r_val) } else if a.tag == 5 { a.b_val == b.b_val } else if a.tag
-    == 6 { a.op == b.op } else if a.tag == 10 { ints_eq(a.children, b.children) } else {
+  if a.tag != b.tag { false } else if a.tag == EXN_TAG[#constInt]
+    || a.tag == EXN_TAG[#constF64]
+    || a.tag == EXN_TAG[#constF32] { a.i_val == b.i_val } else if a.tag == EXN_TAG[#constRat] {
+    rat_eq(a.r_val, b.r_val)
+  } else if a.tag == EXN_TAG[#constBool] { a.b_val == b.b_val } else if a.tag == EXN_TAG[#var] {
+    a.op == b.op
+  } else if a.tag == EXN_TAG[#ctSelect] { ints_eq(a.children, b.children) } else {
     a.op == b.op && ints_eq(a.children, b.children)
   }
 }
@@ -88,7 +91,10 @@ extracted_dag_is_postorder(dag: ExtractedDag) -> bool {
 ///
 /// ## Fields
 /// - [idx]: `ExtractedId` index in `dag.nodes`.
-/// - [exiting]: `false` on entry, `true` when closing the node after its children finish.
+/// - [exiting]: `false` on entry, `true` when closing the node after its children finish. Three-color DFS
+///   state tags (`0=unvisited`, `1=visiting`, `2=visited`).
+local DFS_COLOR = { #unvisited -> 0, #visiting -> 1, #visited -> 2 };
+
 struct DfsFrame { idx: int, exiting: bool }
 
 /// Pushes or overwrites slot [top] of reusable stack buffer [buf] without `RC=2` fallback.
@@ -151,13 +157,13 @@ local dfs_check_component(dag: ExtractedDag, start: int, color: [int]) -> ([int]
     fr = sbuf[stop - 1] else #outOfBounds -> DfsFrame(idx: 0, exiting: false);
     t0 = stop - 1;
     if fr.exiting {
-      col' = set_int(col, fr.idx, 2);
+      col' = set_int(col, fr.idx, DFS_COLOR[#visited]);
       stop' = t0;
-    } else if get_int(col, fr.idx, 0) == 2 {
+    } else if get_int(col, fr.idx, DFS_COLOR[#unvisited]) == DFS_COLOR[#visited] {
       stop' = t0;
     } else {
       // Mark node on active stack (`1`) and push exit marker before reverse-ordered children.
-      col' = set_int(col, fr.idx, 1);
+      col' = set_int(col, fr.idx, DFS_COLOR[#visiting]);
       sb1 = dfs_push(sbuf, t0, DfsFrame(idx: fr.idx, exiting: true));
       t1 = t0 + 1;
       nd = dag.nodes[fr.idx] else #outOfBounds -> extracted_node_empty();
@@ -169,10 +175,10 @@ local dfs_check_component(dag: ExtractedDag, start: int, color: [int]) -> ([int]
         initial .cerr = ex_err_ok();
         while j < nc && ex_err_is_ok(cerr);
         c_idx = get_int(nd.children, nc - 1 - j, 0);
-        c_col = get_int(col, c_idx, 0);
-        if c_col == 1 {
+        c_col = get_int(col, c_idx, DFS_COLOR[#unvisited]);
+        if c_col == DFS_COLOR[#visiting] {
           cerr' = ex_err_cyclic_dag(c_idx);
-        } else if c_col == 0 {
+        } else if c_col == DFS_COLOR[#unvisited] {
           sb' = dfs_push(sb, st, DfsFrame(idx: c_idx, exiting: false));
           st' = st + 1;
         };
@@ -202,10 +208,10 @@ verify_extracted_dag_acyclic(dag: ExtractedDag) -> ExtractError {
     if !ex_err_is_ok(berr) { berr } else {
       // Run iterative 3-color DFS across every connected component.
       loop start {
-        initial color = fill_ints(n, 0);
+        initial color = fill_ints(n, DFS_COLOR[#unvisited]);
         initial .err = ex_err_ok();
         while start < n && ex_err_is_ok(err);
-        if get_int(color, start, 0) == 0 {
+        if get_int(color, start, DFS_COLOR[#unvisited]) == DFS_COLOR[#unvisited] {
           (col2, derr) = dfs_check_component(dag, start, color);
           color' = col2;
           err' = derr;
@@ -256,17 +262,17 @@ local canonical_rank(tag: int) -> int = match tag {
 /// `-1` if `a < b`, `0` if `a == b`, `1` if `a > b`.
 cmp_enode_canonical(a: ENode, b: ENode) -> int {
   rc = cmp_int(canonical_rank(a.tag), canonical_rank(b.tag));
-  if rc != 0 { rc } else if a.tag == 5 {
+  if rc != 0 { rc } else if a.tag == ENODE_TAG[#constBool] {
     cmp_int(if a.b_val then 1 else 0, if b.b_val then 1 else 0)
-  } else if a.tag == 1 || a.tag == 3 || a.tag == 4 {
+  } else if a.tag == ENODE_TAG[#constInt] || a.tag == ENODE_TAG[#constF64] || a.tag == ENODE_TAG[#constF32] {
     // Compare exact integers and raw IEEE-754 bit patterns (`to_bits()`).
     cmp_int(a.i_val, b.i_val)
-  } else if a.tag == 2 { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag == 6 {
-    cmp_int(a.op, b.op)
-  } else if a.tag == 7 || a.tag == 8 {
+  } else if a.tag == ENODE_TAG[#constRat] { ord_to_int(rat_cmp(a.r_val, b.r_val)) } else if a.tag
+    == ENODE_TAG[#var] { cmp_int(a.op, b.op) } else if a.tag == ENODE_TAG[#unary]
+    || a.tag == ENODE_TAG[#binary] {
     oc = cmp_int(a.op, b.op);
     if oc != 0 then oc else ints_cmp(a.children, b.children)
-  } else if a.tag == 10 { ints_cmp(a.children, b.children) } else {
+  } else if a.tag == ENODE_TAG[#ctSelect] { ints_cmp(a.children, b.children) } else {
     // `AcMulti` (9) and `Op` (11): compare `(op/tag, arity, children)`.
     oc = cmp_int(a.op, b.op);
     if oc != 0 { oc } else {

@@ -147,6 +147,9 @@ local sort_pending(xs: [(Span, int, int)]) -> [(Span, int, int)] {
   }
 }
 
+/// Pending warning item kind tags (`0=binder`, `1=exprStmt`).
+local PENDING_KIND = { #binder -> 0, #exprStmt -> 1 };
+
 /// Emits all sorted pending `W_UNUSED_VALUE` warnings onto `fin.env`.
 local emit_pending_unused(fin: CollectCtx, inputs: CheckInputs, live: [bool]) -> CheckEnv {
   p0 = loop i {
@@ -154,20 +157,25 @@ local emit_pending_unused(fin: CollectCtx, inputs: CheckInputs, live: [bool]) ->
     while i < fin.graph.binders.len;
     out' = match fin.graph.binders[i] {
       #outOfBounds -> out,
-      b -> if !(live[b.node] else #outOfBounds -> false) then out.push((b.stmt_span, 0, i)) else out,
+      b -> if !(live[b.node] else #outOfBounds -> false) then out.push(
+        (b.stmt_span, PENDING_KIND[#binder], i),
+      ) else out,
     };
   }.out;
   p1 = loop i {
     initial .out = p0;
     while i < fin.graph.expr_stmts.len;
-    out' = match fin.graph.expr_stmts[i] { #outOfBounds -> out, es -> out.push((es.stmt_span, 1, i)) };
+    out' = match fin.graph.expr_stmts[i] {
+      #outOfBounds -> out,
+      es -> out.push((es.stmt_span, PENDING_KIND[#exprStmt], i)),
+    };
   }.out;
   pending = sort_pending(p1);
   loop i {
     initial .e = fin.env;
     while i < pending.len;
-    (_, tag, idx) = pending[i] else #outOfBounds -> (span_synthetic(), 0, -1);
-    e' = if tag == 0 {
+    (_, tag, idx) = pending[i] else #outOfBounds -> (span_synthetic(), PENDING_KIND[#binder], -1);
+    e' = if tag == PENDING_KIND[#binder] {
       match fin.graph.binders[idx] {
         #outOfBounds -> e,
         b -> {

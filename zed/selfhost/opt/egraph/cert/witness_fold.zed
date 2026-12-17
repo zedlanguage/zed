@@ -10,7 +10,7 @@
 //! value must equal the target constant; the forward direction is tried before the backward one. Complexity:
 //! $O(n \cdot a)$ for $n$ component nodes and $a$ operands.
 
-import opt.egraph.analysis.{eclass_data_empty};
+import opt.egraph.analysis.{RS_TAG, eclass_data_empty};
 
 import opt.egraph.cert.convert.{safety_to_cert};
 
@@ -22,7 +22,7 @@ import opt.egraph.core.{EGraph};
 
 import opt.egraph.core_ops.{eg_raw_node};
 
-import opt.egraph.node.{ENode, enode_empty};
+import opt.egraph.node.{EAC_OP, EBOP, ENODE_TAG, EUOP, ENode, enode_empty};
 
 import opt.egraph.node_limits.{eg_err_is_ok};
 
@@ -47,7 +47,7 @@ struct FoldPlan { safety: int, forward: bool, l_anchor: int, r_anchor: int, chil
 /// ## Returns
 /// Empty [FoldPlan].
 fold_plan_empty() -> FoldPlan = FoldPlan(
-  safety: 0,
+  safety: RS_TAG[#secretSafe],
   forward: true,
   l_anchor: 0,
   r_anchor: 0,
@@ -287,16 +287,16 @@ local match_scalar_fold(eg: EGraph, lca: ProofTreeIndex, raw: ENode, expected: E
   [int],
 ) {
   a = class_rep(eg, get_int(raw.children, 0, 0));
-  want_int = expected.tag == 1;
-  if raw.tag == 7 && (raw.op == 1 || raw.op == 4) && want_int {
+  want_int = expected.tag == ENODE_TAG[#constInt];
+  if raw.tag == ENODE_TAG[#unary] && (raw.op == EUOP[#neg] || raw.op == EUOP[#abs]) && want_int {
     // `Neg` is op 1 and `Abs` is op 4.
     (kn, k) = find_const_below(eg, lca, a, limit, 1);
-    v = if raw.op == 1 then 0 - k.i_val else if k.i_val < 0 then 0 - k.i_val else k.i_val;
+    v = if raw.op == EUOP[#neg] then 0 - k.i_val else if k.i_val < 0 then 0 - k.i_val else k.i_val;
     (kn >= 0 && v == expected.i_val, [kn])
-  } else if raw.tag == 7 && raw.op == 2 && expected.tag == 5 {
+  } else if raw.tag == ENODE_TAG[#unary] && raw.op == EUOP[#not] && expected.tag == ENODE_TAG[#constBool] {
     (kn, k) = find_const_below(eg, lca, a, limit, 5);
     (kn >= 0 && !k.b_val == expected.b_val, [kn])
-  } else if raw.tag == 8 && raw.op == 1 && want_int {
+  } else if raw.tag == ENODE_TAG[#binary] && raw.op == EBOP[#sub] && want_int {
     (ka, va) = find_const_below(eg, lca, a, limit, 1);
     b = class_rep(eg, get_int(raw.children, 1, 0));
     (kb, vb) = find_const_below(eg, lca, b, limit, 1);
@@ -320,14 +320,16 @@ local match_fold_node(eg: EGraph, lca: ProofTreeIndex, l_nid: int, expected: ENo
   [int],
 ) {
   (raw, err) = eg_raw_node(eg, l_nid);
-  ac = raw.tag == 9 && raw.children.len > 0;
-  if !eg_err_is_ok(err) { (false, []) } else if ac && raw.op == 1 && expected.tag == 1 {
+  ac = raw.tag == ENODE_TAG[#acMulti] && raw.children.len > 0;
+  if !eg_err_is_ok(err) { (false, []) } else if ac
+    && raw.op == EAC_OP[#add]
+    && expected.tag == ENODE_TAG[#constInt] {
     match_ac_add_fold(eg, lca, raw.children, expected.i_val, limit)
-  } else if ac && raw.op == 2 && expected.tag == 1 {
+  } else if ac && raw.op == EAC_OP[#mul] && expected.tag == ENODE_TAG[#constInt] {
     match_ac_mul_fold(eg, lca, raw.children, expected.i_val, limit)
-  } else if ac && (raw.op == 8 || raw.op == 9) && expected.tag == 5 {
+  } else if ac && (raw.op == EAC_OP[#and] || raw.op == EAC_OP[#or]) && expected.tag == ENODE_TAG[#constBool] {
     // `And` is op 8 and `Or` is op 9.
-    match_ac_bool_fold(eg, lca, raw.op == 8, raw.children, expected.b_val, limit)
+    match_ac_bool_fold(eg, lca, raw.op == EAC_OP[#and], raw.children, expected.b_val, limit)
   } else { match_scalar_fold(eg, lca, raw, expected, limit) }
 }
 
@@ -362,7 +364,7 @@ local try_plan_fold_dir(
     while ri < dst_nodes.len && !found;
     r_nid = get_int(dst_nodes, ri, 0);
     (r_raw, r_err) = eg_raw_node(eg, r_nid);
-    if eg_err_is_ok(r_err) && (r_raw.tag == 1 || r_raw.tag == 5) {
+    if eg_err_is_ok(r_err) && (r_raw.tag == ENODE_TAG[#constInt] || r_raw.tag == ENODE_TAG[#constBool]) {
       hit = loop li {
         initial .ok = false;
         initial .p = fold_plan_empty();

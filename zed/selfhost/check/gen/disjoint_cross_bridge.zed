@@ -60,15 +60,19 @@ push_ordered_collision(
   collisions.push(PiecewiseCollision(first_span: fs, second_span: ss, witness: #none))
 }
 
+/// Sort order modes for [sort_indexed_syms] (`0=(lo,hi,idx)`, `1=(hi,idx)`, `2=(-hi,idx)`, `3=(-lo,idx)`).
+SYM_SORT_MODE = { #loHiIdx -> 0, #hiIdx -> 1, #negHiIdx -> 2, #negLoIdx -> 3 };
+
 /// Comparison predicate for [sort_indexed_syms].
-local indexed_sym_le(a: IndexedSym, b: IndexedSym, mode: int) -> bool = if mode == 0 {
+local indexed_sym_le(a: IndexedSym, b: IndexedSym, mode: int) -> bool = if mode == SYM_SORT_MODE[#loHiIdx] {
   if a.e.lo_off != b.e.lo_off { a.e.lo_off < b.e.lo_off } else if a.e.hi_off != b.e.hi_off {
     a.e.hi_off < b.e.hi_off
   } else { a.idx <= b.idx }
-} else if mode == 1 { a.e.hi_off < b.e.hi_off || a.e.hi_off == b.e.hi_off && a.idx <= b.idx } else if mode
-  == 2 { a.e.hi_off > b.e.hi_off || a.e.hi_off == b.e.hi_off && a.idx <= b.idx } else {
-  a.e.lo_off > b.e.lo_off || a.e.lo_off == b.e.lo_off && a.idx <= b.idx
-};
+} else if mode == SYM_SORT_MODE[#hiIdx] {
+  a.e.hi_off < b.e.hi_off || a.e.hi_off == b.e.hi_off && a.idx <= b.idx
+} else if mode == SYM_SORT_MODE[#negHiIdx] {
+  a.e.hi_off > b.e.hi_off || a.e.hi_off == b.e.hi_off && a.idx <= b.idx
+} else { a.e.lo_off > b.e.lo_off || a.e.lo_off == b.e.lo_off && a.idx <= b.idx };
 
 /// Sorts `[IndexedSym]` according to mode `0=(lo,hi,idx)`, `1=(hi,idx)`, `2=(-hi,idx)`, `3=(-lo,idx)`.
 ///

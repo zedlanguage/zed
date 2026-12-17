@@ -24,7 +24,13 @@ import hash.hasher.{hasher_new};
 
 import intern.interner.{StringInterner, SymId};
 
-import opt.egraph.extract.model_dag.{ExtractedDag, ExtractedNode, extracted_dag_empty, extracted_node_empty};
+import opt.egraph.extract.model_dag.{
+  EXN_TAG,
+  ExtractedDag,
+  ExtractedNode,
+  extracted_dag_empty,
+  extracted_node_empty,
+};
 
 import opt.egraph.zir_bridge.emitter_ops.{
   OrderedOperand,
@@ -270,9 +276,9 @@ local emit_extracted_node(ctx: EmitCtx, node: ExtractedNode) -> (
   Digest,
   ZirBridgeError,
 ) {
-  if node.tag == 6 { emit_var_node(ctx, node.op) } else {
+  if node.tag == EXN_TAG[#var] { emit_var_node(ctx, node.op) } else {
     (is_const, cv, ty) = extracted_const(node);
-    if is_const { emit_const_node(ctx, cv, ty) } else if node.tag == 9 {
+    if is_const { emit_const_node(ctx, cv, ty) } else if node.tag == EXN_TAG[#acMulti] {
       emit_ac_chain(ctx, node.op, node.children)
     } else { emit_prim_node(ctx, node) }
   }

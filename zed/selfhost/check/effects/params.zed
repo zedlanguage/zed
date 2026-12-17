@@ -31,6 +31,9 @@ import syntax.ast.ids.{ExprId};
 
 /// Vertex in the Horn-clause parameter invocation graph.
 ///
+/// Parameter call-graph vertex tag discriminants (`0=param`, `1=node`).
+local PG_VTAG = { #param -> 0, #node -> 1 };
+
 /// Encoded as `(tag, a, b)`: `tag == 0` is `Param(owner, pidx)` and `tag == 1` is `Node(nid)`.
 local struct ParamCallGraph {
   vertex_ids: Map((int, int, int), int),
@@ -166,9 +169,9 @@ local pg_solve(pg: ParamCallGraph) -> Set((int, int)) {
   loop i {
     initial .out: Set((int, int)) = Set();
     while i < pg.vertices.len;
-    (tag, owner, pidx) = pg.vertices[i] else #outOfBounds -> (1, 0, 0);
+    (tag, owner, pidx) = pg.vertices[i] else #outOfBounds -> (PG_VTAG[#node], 0, 0);
     is_c = solved.called[i] else #outOfBounds -> false;
-    out' = if tag == 0 && is_c then out.insert((owner, pidx)) else out;
+    out' = if tag == PG_VTAG[#param] && is_c then out.insert((owner, pidx)) else out;
   }.out
 }
 
@@ -185,15 +188,15 @@ local connect_forwarded_vertex(
   pg: ParamCallGraph,
 ) -> ParamCallGraph {
   pg0 = if is_hof {
-    if guarded then pg_add_imply(pg, (1, caller_nid, 0), head) else pg_mark_direct(pg, head)
+    if guarded then pg_add_imply(pg, (PG_VTAG[#node], caller_nid, 0), head) else pg_mark_direct(pg, head)
   } else { pg };
   loop i {
     initial .g = pg0;
     while i < callees.len;
     cn = callees[i] else #outOfBounds -> 0;
     cidx = gb_match_arg_param_idx(gb, cn, arg, arg_pos);
-    dst = (0, cn, cidx);
-    g' = if guarded { pg_add_guarded_imply(g, (1, caller_nid, 0), dst, head) } else {
+    dst = (PG_VTAG[#param], cn, cidx);
+    g' = if guarded { pg_add_guarded_imply(g, (PG_VTAG[#node], caller_nid, 0), dst, head) } else {
       pg_add_imply(g, dst, head)
     };
   }.g
@@ -227,7 +230,7 @@ local record_forwarded_args(
               gb,
               nid,
               is_lambda,
-              (1, at, 0),
+              (PG_VTAG[#node], at, 0),
               arg,
               pos + pos_offset,
               is_hof,
@@ -243,7 +246,7 @@ local record_forwarded_args(
             gb,
             nid,
             guarded,
-            (0, owner, pidx),
+            (PG_VTAG[#param], owner, pidx),
             arg,
             pos + pos_offset,
             is_hof,
@@ -266,8 +269,8 @@ local mark_invoked_callees(
   initial .g = pg;
   while i < callees.len;
   t = callees[i] else #outOfBounds -> 0;
-  g' = if caller_is_lambda { pg_add_imply(g, (1, caller_nid, 0), (1, t, 0)) } else {
-    pg_mark_direct(g, (1, t, 0))
+  g' = if caller_is_lambda { pg_add_imply(g, (PG_VTAG[#node], caller_nid, 0), (PG_VTAG[#node], t, 0)) } else {
+    pg_mark_direct(g, (PG_VTAG[#node], t, 0))
   };
 }.g;
 
@@ -290,8 +293,8 @@ local scan_node_param_calls(
           #none -> g,
           pair -> {
             (owner, pidx) = pair;
-            pv = (0, owner, pidx);
-            if owner == nid then pg_mark_direct(g, pv) else pg_add_imply(g, (1, nid, 0), pv)
+            pv = (PG_VTAG[#param], owner, pidx);
+            if owner == nid then pg_mark_direct(g, pv) else pg_add_imply(g, (PG_VTAG[#node], nid, 0), pv)
           },
         };
         is_hof = is_hof_call_expr(gb, ec.callee);
@@ -345,12 +348,12 @@ compute_called_params(gb: GraphBuild) -> Set((int, int)) {
                 initial .gg = g;
                 while j < callees.len;
                 t = callees[j] else #outOfBounds -> 0;
-                gg' = pg_add_imply(gg, (1, nid, 0), (1, t, 0));
+                gg' = pg_add_imply(gg, (PG_VTAG[#node], nid, 0), (PG_VTAG[#node], t, 0));
               }.gg
             },
             pair -> {
               (owner, pidx) = pair;
-              pg_add_imply(g, (1, nid, 0), (0, owner, pidx))
+              pg_add_imply(g, (PG_VTAG[#node], nid, 0), (PG_VTAG[#param], owner, pidx))
             },
           }
         } else {

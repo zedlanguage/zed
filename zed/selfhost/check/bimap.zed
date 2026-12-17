@@ -77,17 +77,17 @@ check_dup_bimap_entries(entries: [BiMapLitEntry]) -> BiMapDupResult = check_dup_
   [{ key: #atom(1), val: #intVal(0) }, { key: #atom(2), val: #intVal(0) }] -> #dupVal(1),
 }
 
-/// Result of resolving a built-in field on a [BiMapType] receiver.
+/// Result of resolving a built-in field on a `BiMapType` receiver.
 ///
 /// ## Variants
-/// - `#inv(BiMapType)`: `.inv` returns the inverted [BiMapType].
+/// - `#inv(BiMapType)`: `.inv` returns the inverted `BiMapType`.
 /// - `#len`: `.len` / `.count` returns non-negative `int[0..]`.
 /// - `#keys(int)`: `.keys` returns `[K]`.
 /// - `#values(int)`: `.values` returns `[V]`.
 /// - `#unknown`: unrecognized field name.
 type BiMapFieldResult = #inv(BiMapType) | #len | #keys(int) | #values(int) | #unknown;
 
-/// Resolves built-in fields (`.inv`, `.len`, `.count`, `.keys`, `.values`) on a [BiMapType].
+/// Resolves built-in fields (`.inv`, `.len`, `.count`, `.keys`, `.values`) on a `BiMapType`.
 ///
 /// Mirrors `try_check_bimap_field` in `crates/zed-check/src/bimap.rs`.
 ///

@@ -10,6 +10,8 @@
 
 import opt.egraph.extract.model.{ExtractError};
 
+import opt.egraph.node.{EUOP};
+
 import num.float.{CanonF64, canon_f64_from_bits};
 
 import num.float32.{CanonF32, canon_f32_from_bits};
@@ -18,38 +20,54 @@ import num.rat.{Rat, rat_zero};
 
 // --- Extracted DAG Nodes & Arena ---
 
+/// Total singleton-key discriminant map for [ExtractedNode] tags.
+EXN_TAG = {
+  #empty -> 0,
+  #constInt -> 1,
+  #constRat -> 2,
+  #constF64 -> 3,
+  #constF32 -> 4,
+  #constBool -> 5,
+  #var -> 6,
+  #unary -> 7,
+  #binary -> 8,
+  #acMulti -> 9,
+  #ctSelect -> 10,
+  #op -> 11,
+};
+
 /// `ExtractedNode::ConstInt` tag (`1`).
-exn_const_int() -> int = 1;
+exn_const_int() -> int = EXN_TAG[#constInt];
 
 /// `ExtractedNode::ConstRat` tag (`2`).
-exn_const_rat() -> int = 2;
+exn_const_rat() -> int = EXN_TAG[#constRat];
 
 /// `ExtractedNode::ConstF64` tag (`3`).
-exn_const_f64() -> int = 3;
+exn_const_f64() -> int = EXN_TAG[#constF64];
 
 /// `ExtractedNode::ConstF32` tag (`4`).
-exn_const_f32() -> int = 4;
+exn_const_f32() -> int = EXN_TAG[#constF32];
 
 /// `ExtractedNode::ConstBool` tag (`5`).
-exn_const_bool() -> int = 5;
+exn_const_bool() -> int = EXN_TAG[#constBool];
 
 /// `ExtractedNode::Var` tag (`6`).
-exn_var() -> int = 6;
+exn_var() -> int = EXN_TAG[#var];
 
 /// `ExtractedNode::Unary` tag (`7`).
-exn_unary() -> int = 7;
+exn_unary() -> int = EXN_TAG[#unary];
 
 /// `ExtractedNode::Binary` tag (`8`).
-exn_binary() -> int = 8;
+exn_binary() -> int = EXN_TAG[#binary];
 
 /// `ExtractedNode::AcMulti` tag (`9`).
-exn_ac_multi() -> int = 9;
+exn_ac_multi() -> int = EXN_TAG[#acMulti];
 
 /// `ExtractedNode::CtSelect` tag (`10`).
-exn_ct_select() -> int = 10;
+exn_ct_select() -> int = EXN_TAG[#ctSelect];
 
 /// `ExtractedNode::Op` tag (`11`).
-exn_op() -> int = 11;
+exn_op() -> int = EXN_TAG[#op];
 
 /// One node inside a strictly acyclic [ExtractedDag].
 ///
@@ -67,7 +85,7 @@ struct ExtractedNode { tag: int, op: int, i_val: int, r_val: Rat, b_val: bool, c
 
 /// Returns an empty sentinel [ExtractedNode] for typed array-indexing fallbacks.
 extracted_node_empty() -> ExtractedNode = ExtractedNode(
-  tag: 0,
+  tag: EXN_TAG[#empty],
   op: 0,
   i_val: 0,
   r_val: rat_zero(),
@@ -83,7 +101,7 @@ extracted_node_empty() -> ExtractedNode = ExtractedNode(
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_const_int(v: int) -> ExtractedNode = ExtractedNode(
-  tag: 1,
+  tag: EXN_TAG[#constInt],
   op: 0,
   i_val: v,
   r_val: rat_zero(),
@@ -99,7 +117,7 @@ extracted_node_const_int(v: int) -> ExtractedNode = ExtractedNode(
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_const_rat(r: Rat) -> ExtractedNode = ExtractedNode(
-  tag: 2,
+  tag: EXN_TAG[#constRat],
   op: 0,
   i_val: 0,
   r_val: r,
@@ -116,7 +134,7 @@ extracted_node_const_rat(r: Rat) -> ExtractedNode = ExtractedNode(
 /// Encoded [ExtractedNode].
 extracted_node_const_f64(f: CanonF64) -> ExtractedNode {
   c = canon_f64_from_bits(f.bits);
-  ExtractedNode(tag: 3, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+  ExtractedNode(tag: EXN_TAG[#constF64], op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
 }
 
 /// Constructs a `ConstF32` [ExtractedNode] with canonical NaN normalization.
@@ -128,7 +146,7 @@ extracted_node_const_f64(f: CanonF64) -> ExtractedNode {
 /// Encoded [ExtractedNode].
 extracted_node_const_f32(f: CanonF32) -> ExtractedNode {
   c = canon_f32_from_bits(f.bits);
-  ExtractedNode(tag: 4, op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
+  ExtractedNode(tag: EXN_TAG[#constF32], op: 0, i_val: c.bits, r_val: rat_zero(), b_val: false, children: [])
 }
 
 /// Constructs a `ConstBool` [ExtractedNode].
@@ -139,7 +157,7 @@ extracted_node_const_f32(f: CanonF32) -> ExtractedNode {
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_const_bool(b: bool) -> ExtractedNode = ExtractedNode(
-  tag: 5,
+  tag: EXN_TAG[#constBool],
   op: 0,
   i_val: 0,
   r_val: rat_zero(),
@@ -155,7 +173,7 @@ extracted_node_const_bool(b: bool) -> ExtractedNode = ExtractedNode(
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_var(idx: int) -> ExtractedNode = ExtractedNode(
-  tag: 6,
+  tag: EXN_TAG[#var],
   op: idx,
   i_val: 0,
   r_val: rat_zero(),
@@ -172,7 +190,7 @@ extracted_node_var(idx: int) -> ExtractedNode = ExtractedNode(
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_unary(op: int, arg: int) -> ExtractedNode = ExtractedNode(
-  tag: 7,
+  tag: EXN_TAG[#unary],
   op:,
   i_val: 0,
   r_val: rat_zero(),
@@ -190,7 +208,7 @@ extracted_node_unary(op: int, arg: int) -> ExtractedNode = ExtractedNode(
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_binary(op: int, lhs: int, rhs: int) -> ExtractedNode = ExtractedNode(
-  tag: 8,
+  tag: EXN_TAG[#binary],
   op:,
   i_val: 0,
   r_val: rat_zero(),
@@ -207,7 +225,7 @@ extracted_node_binary(op: int, lhs: int, rhs: int) -> ExtractedNode = ExtractedN
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_ac_multi(op: int, args: [int]) -> ExtractedNode = ExtractedNode(
-  tag: 9,
+  tag: EXN_TAG[#acMulti],
   op:,
   i_val: 0,
   r_val: rat_zero(),
@@ -225,7 +243,7 @@ extracted_node_ac_multi(op: int, args: [int]) -> ExtractedNode = ExtractedNode(
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_ct_select(cond: int, then_val: int, else_val: int) -> ExtractedNode = ExtractedNode(
-  tag: 10,
+  tag: EXN_TAG[#ctSelect],
   op: 0,
   i_val: 0,
   r_val: rat_zero(),
@@ -242,7 +260,7 @@ extracted_node_ct_select(cond: int, then_val: int, else_val: int) -> ExtractedNo
 /// ## Returns
 /// Encoded [ExtractedNode].
 extracted_node_op(op_tag: int, args: [int]) -> ExtractedNode = ExtractedNode(
-  tag: 11,
+  tag: EXN_TAG[#op],
   op: op_tag,
   i_val: 0,
   r_val: rat_zero(),
@@ -257,7 +275,7 @@ extracted_node_op(op_tag: int, args: [int]) -> ExtractedNode = ExtractedNode(
 ///
 /// ## Returns
 /// `true` iff `n.tag == 7 && n.op == 9`.
-extracted_node_is_wipe(n: ExtractedNode) -> bool = n.tag == 7 && n.op == 9;
+extracted_node_is_wipe(n: ExtractedNode) -> bool = n.tag == EXN_TAG[#unary] && n.op == EUOP[#wipe];
 
 /// Strictly acyclic, topologically post-ordered extracted DAG arena.
 ///

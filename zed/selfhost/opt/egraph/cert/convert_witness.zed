@@ -32,7 +32,7 @@ import opt.egraph.cert.types.{
 
 import opt.egraph.core.{EGraph};
 
-import opt.egraph.node.{enode_empty};
+import opt.egraph.node.{ENODE_TAG, enode_empty};
 
 import verify.egraph_verify.term.{CertNode};
 
@@ -81,7 +81,7 @@ local collect_secret_vars(eg: EGraph, cache: [int], extra: [int]) -> [int] {
     initial .out = extra;
     while ni < cache.len;
     raw = eg.raw_nodes[ni] else #outOfBounds -> enode_empty();
-    if get_int(cache, ni, -1) >= 0 && ni < eg.raw_nodes.len && raw.tag == 6 {
+    if get_int(cache, ni, -1) >= 0 && ni < eg.raw_nodes.len && raw.tag == ENODE_TAG[#var] {
       (_root, secret) = node_root_secret(eg, ni);
       if secret {
         out' = out.push(raw.op);
@@ -132,7 +132,7 @@ local classes_with_secret_var(eg: EGraph) -> [bool] {
     raw = eg.raw_nodes[ni] else #outOfBounds -> enode_empty();
     (root, secret) = node_root_secret(eg, ni);
     has_sv = loop k {
-      initial .acc = raw.tag == 6 && secret;
+      initial .acc = raw.tag == ENODE_TAG[#var] && secret;
       while k < raw.children.len;
       cls = eg.classes[get_int(raw.children, k, 0)] else #outOfBounds -> eclass_data_empty();
       acc' = acc || (raw_sv[cls.rep_node] else #outOfBounds -> false);

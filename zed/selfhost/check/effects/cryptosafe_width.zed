@@ -19,6 +19,7 @@ import check.effects.cryptosafe_width_bounds.{
   I64_MIN,
   IntBound,
   def_type_bound,
+  BIN_BOUND_OP,
   eval_bin_bound,
   eval_call_bound,
   ib_join,
@@ -147,7 +148,12 @@ local compute_expr_bound(
       #not -> #top,
     },
     #binary(b) -> {
-      tag = match b.op { #add -> 1, #sub -> 2, #mul -> 3, _ -> 0 };
+      tag = match b.op {
+        #add -> BIN_BOUND_OP[#add],
+        #sub -> BIN_BOUND_OP[#sub],
+        #mul -> BIN_BOUND_OP[#mul],
+        _ -> BIN_BOUND_OP[#none],
+      };
       eval_bin_bound(tag, memo.get(b.lhs) else #notFound -> #top, memo.get(b.rhs) else #notFound -> #top)
     },
     #call(c) -> eval_call_bound(ctx.ast, ctx.interner, memo, c.callee, c.args),

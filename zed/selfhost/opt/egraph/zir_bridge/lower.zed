@@ -31,6 +31,8 @@ import opt.egraph.node_limits.{eg_err_ac_arity_limit, eg_err_is_ok, eg_err_ok};
 import opt.egraph.zir_bridge.lower_prim.{zb_classify_pure_ac_op, zb_lower_const_val, zb_lower_prim_operands};
 
 import opt.egraph.zir_bridge.types.{
+  ZTY_TAG,
+  IEEE_OP_TAG,
   ZirBridgeError,
   zbe_egraph,
   zbe_invalid_function,
@@ -275,8 +277,13 @@ local record_prim_ac(
     b = get_int(ins, 1, -1);
     ta = get_int(an.val_tys, a, 0);
     tb = get_int(an.val_tys, b, 0);
-    ac_op = if ta != 0 && tb != 0 then zb_classify_pure_ac_op(op, ta, tb, out_ty) else 0;
-    if ac_op != 0 {
+    ac_op = if ta != ZTY_TAG[#other] && tb != ZTY_TAG[#other] then zb_classify_pure_ac_op(
+      op,
+      ta,
+      tb,
+      out_ty,
+    ) else 0;
+    if ac_op != IEEE_OP_TAG[#none] {
       su1 = if get_int(an.ac_op, a, 0) == ac_op then inc_slot(an.same_op_uses, a) else an.same_op_uses;
       su2 = if get_int(an.ac_op, b, 0) == ac_op then inc_slot(su1, b) else su1;
       an with {
