@@ -97,6 +97,7 @@ impl RtHeap {
             return Ok(());
         }
         let ptr = Self::ptr_of(word)?;
+        self.reject_arena_rc_ptr(ptr)?;
         if self.assert_unique_poison {
             let raw_rc = Self::rc_load_raw(ptr);
             if raw_rc != 1 {

@@ -35,6 +35,8 @@ pub mod interproc_sroa_check;
 mod interproc_sroa_replay;
 mod law_replay;
 mod linear;
+pub mod memory_plan_arena_check;
+mod memory_plan_arena_graph;
 pub mod memory_plan_check;
 pub mod par_fork_verify;
 pub mod proof_kernel;
@@ -155,6 +157,7 @@ pub use linear::{
     Combine, FarkasCert, FarkasStep, LinearCert, LinearIneq, LinearProblem, LinearTerm, RowDefect,
     VarDomain,
 };
+pub use memory_plan_arena_check::{RegionArenaAuditReport, verify_region_arena_placements};
 pub use memory_plan_check::{
     MEMORY_PLAN_CERT_HASH_TAG, MemoryPlanAuditReport, MemoryPlanCert, MemoryPlanCertError,
     build_memory_plan_cert, compute_memory_plan_cert_digest, verify_memory_plan_cert,

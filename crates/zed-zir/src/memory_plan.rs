@@ -108,6 +108,12 @@ impl StaticPlacement {
     pub const fn is_stack_local(self) -> bool {
         matches!(self, Self::StackLocal { .. })
     }
+
+    /// Returns `true` iff this value is placed in a scoped bump `RegionArena`.
+    #[must_use]
+    pub const fn is_region_arena(self) -> bool {
+        matches!(self, Self::RegionArena { .. })
+    }
 }
 
 /// Per-node certified Perceus runtime-check elision flags.
@@ -192,6 +198,8 @@ pub struct StaticMemoryPlanStats {
     pub borrowed_values: usize,
     /// Non-escaping allocations classified as `StackLocal`.
     pub stack_local_values: usize,
+    /// Non-escaping component allocations classified as `RegionArena`.
+    pub region_arena_values: usize,
     /// Mutating container nodes with `rc == 1` + CoW check elided.
     pub elided_cow_checks: usize,
     /// `RcOp::TryReuse` sites lowered to unconditional in-place reuse.

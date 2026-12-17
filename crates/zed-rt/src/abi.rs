@@ -135,7 +135,7 @@ pub use crate::ffi_runtime_dl::{
     ExportInvokeArg, zed_rt_export_invoke, zed_rt_ffi_call_direct, zed_rt_ffi_call_isolated,
     zed_rt_ffi_handle_release,
 };
-pub use crate::heap::heap_unique_drop::*;
+pub use crate::heap::{heap_unique_drop::*, region_arena::*};
 pub use crate::math_fast::{
     zed_rt_fma_f64, zed_rt_math_cos_f64, zed_rt_math_exp_f64, zed_rt_math_ln_f64,
     zed_rt_math_sin_f64,

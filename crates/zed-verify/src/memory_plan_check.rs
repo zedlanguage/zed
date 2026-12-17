@@ -21,6 +21,7 @@ use zed_zir::{
 
 use crate::Grade;
 use crate::fuse_check::find_multi_use_unique_values_with_rc;
+use crate::memory_plan_arena_check::verify_region_arena_placements;
 
 /// Domain-separation version tag for [`MemoryPlanCert`] BLAKE3 commitments.
 pub const MEMORY_PLAN_CERT_HASH_TAG: &str = "zed.verify.memory_plan_cert.v1";
@@ -44,6 +45,8 @@ pub struct MemoryPlanAuditReport {
     pub unique_values_verified: usize,
     /// Certified non-escaping `StackLocal` allocations.
     pub stack_local_verified: usize,
+    /// Certified non-escaping `RegionArena` allocations.
+    pub region_arena_verified: usize,
     /// Certified elided CoW / `rc == 1` mutator checks.
     pub elided_cow_checks_verified: usize,
     /// Certified unconditional `TryReuse` sites.
@@ -226,7 +229,8 @@ pub fn verify_memory_plan_cert(
                 reason: v.reason,
             }
         })?;
-    let mut report = verify_value_claims(module, plan, &truth)?;
+    let arena_rep = verify_region_arena_placements(module, rc_plan, plan)?;
+    let mut report = verify_value_claims(module, plan, &truth, arena_rep.verified_arena_values)?;
     verify_node_elisions(module, plan, &truth, &mut report)?;
     verify_region_elisions(module, plan, &truth, &mut report)?;
     verify_func_return_cards(module, plan, &truth)?;
@@ -246,13 +250,17 @@ fn placement_is_sound_demotion(claimed: StaticPlacement, proved: StaticPlacement
     if claimed == proved {
         return true;
     }
-    matches!(claimed, StaticPlacement::Heap) && !matches!(proved, StaticPlacement::Register)
+    matches!(
+        claimed,
+        StaticPlacement::Heap | StaticPlacement::RegionArena { .. }
+    ) && !matches!(proved, StaticPlacement::Register)
 }
 
 fn verify_value_claims(
     module: &ZirModule,
     plan: &StaticMemoryPlan,
     truth: &StaticMemoryPlan,
+    region_arena_verified: usize,
 ) -> Result<MemoryPlanAuditReport, MemoryPlanCertError> {
     if plan.value_card.len() != module.values.len()
         || plan.value_placement.len() != module.values.len()
@@ -264,6 +272,7 @@ fn verify_value_claims(
     let mut report = MemoryPlanAuditReport {
         unique_values_verified: 0,
         stack_local_verified: 0,
+        region_arena_verified,
         elided_cow_checks_verified: 0,
         unconditional_reuses_verified: 0,
         unconditional_dismantles_verified: 0,

@@ -4,6 +4,9 @@
 /// Statically-unique (`rc == 1`) Perceus teardown fast path and poisoned-heap oracle (`UMP-1B`).
 #[path = "heap_unique_drop.rs"]
 pub mod heap_unique_drop;
+/// Scoped bump `RegionArena` allocator with `O(1)` bulk teardown (`UMP-3B`).
+#[path = "region_arena.rs"]
+pub mod region_arena;
 
 use std::alloc::alloc;
 use std::marker::PhantomData;
@@ -150,6 +153,7 @@ pub struct RtHeap {
     pub(crate) retire_quantum: usize,
     pub(crate) resources: Option<Box<crate::abi_resource::RtResourceTable>>,
     pub(crate) pair_slab: Option<Box<crate::pair_slab::PairSlab>>,
+    pub(crate) region_arena: Option<Box<region_arena::RegionArena>>,
     pub(crate) assert_unique_poison: bool,
     pub(crate) unique_poison_trips: u64,
     _not_send_sync: PhantomData<*mut RcHeader>,
@@ -181,6 +185,7 @@ impl RtHeap {
             retire_quantum: 0,
             resources: None,
             pair_slab: None,
+            region_arena: None,
             assert_unique_poison: false,
             unique_poison_trips: 0,
             _not_send_sync: PhantomData,
@@ -329,6 +334,7 @@ impl RtHeap {
     }
 
     pub(crate) fn inc_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
+        self.reject_arena_rc_word(word)?;
         if word.is_scalar() {
             return Ok(());
         }
@@ -358,6 +364,7 @@ impl RtHeap {
     }
 
     pub(crate) fn dec_rc_inner(&mut self, word: Word) -> Result<(), RtError> {
+        self.reject_arena_rc_word(word)?;
         let mut telemetry = DropTelemetry::default();
         self.iter_drop_word_mut(word, &mut telemetry)
     }

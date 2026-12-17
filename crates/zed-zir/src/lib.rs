@@ -95,6 +95,9 @@ pub mod layout;
 pub mod linalg_ad_meta;
 /// Unified Memory Plan (UMP) static ownership cardinality, placement, and Perceus elision analysis (`design/05-10`).
 pub mod memory_plan;
+/// Certified `O(V + E)` `StaticPlacement::RegionArena` connected-component planner (`UMP-3B`).
+pub mod memory_plan_arena;
+mod memory_plan_arena_tree;
 mod memory_plan_ctrl;
 mod memory_plan_eval;
 mod memory_plan_ops;
@@ -316,6 +319,10 @@ pub use memory_plan::{
     MEMORY_PLAN_HASH_TAG, MemoryPlanSeedViolation, NodeElisionPlan, RegionElisionPlan, StaticCard,
     StaticMemoryPlan, StaticMemoryPlanStats, StaticPlacement, plan_static_memory,
     plan_static_memory_with_seeds, verify_param_seeds_inductive,
+};
+pub use memory_plan_arena::{
+    ArenaComponent, REGION_ARENA_PLAN_HASH_TAG, RegionArenaPlan, is_arena_fresh_alloc,
+    plan_region_arenas, prim_links_heap_values,
 };
 pub use niche::{
     CANON_F64_NAN_BITS, CanonicalNicheContext, CanonicalNicheKind, CanonicalNichePlan,

@@ -1,0 +1,140 @@
+//! Certified `O(V + E)` `StaticPlacement::RegionArena` connected-component planner mirror
+//! (`design/05-compilation-and-runtime/10-unified-memory-plan.md` §3.3, UMP-3B).
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_arena.rs
+//!
+//! Provides pure `SyntaxMode::DotAssign` lockstep data structures, BLAKE3-256 content addressing
+//! (`REGION_ARENA_PLAN_HASH_TAG`), Euler-tour ancestor queries, and non-escaping arena component
+//! classification parity with Rust `zed_zir::memory_plan_arena`.
+
+import hash.digest.{Digest};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.memory_plan.{StaticPlacement};
+
+/// Domain-separated version tag for [RegionArenaPlan] BLAKE3-256 digests.
+local REGION_ARENA_PLAN_HASH_TAG = "zed.zir.region_arena_plan.v1";
+
+/// One connected component of non-escaping heap allocations placed in a region's bump arena.
+///
+/// ## Fields
+/// - [enclosing_region]: Region whose exit releases all [values] in `O(1)`.
+/// - [values]: Deterministic sorted list of promoted [ValueId]s.
+struct ArenaComponent { enclosing_region: RegionId, values: [ValueId] }
+
+/// Summary plan returned by region-arena component classification.
+///
+/// ## Fields
+/// - [components]: Certified non-escaping arena components.
+/// - [promoted_values]: Total promoted [ValueId] count.
+struct RegionArenaPlan { components: [ArenaComponent], promoted_values: int }
+
+/// Euler-tour region tree metadata for `O(1)` ancestor and isolation checks.
+///
+/// ## Fields
+/// - [depth]: Nesting depth per region (`0` for top-level function body).
+/// - [tin]: DFS entry timestamp (`>= 1` for reachable regions).
+/// - [tout]: DFS exit timestamp.
+/// - [in_crypto]: `true` when inside a `@cryptosafe` function.
+/// - [in_par]: `true` when inside `ParBool` / `ParFork` / `DagSchedule`.
+/// - [theta_depth]: Depth of innermost enclosing `ThetaBody` (`0` if none).
+struct RegionTreeInfo {
+  depth: [int],
+  tin: [int],
+  tout: [int],
+  in_crypto: [bool],
+  in_par: [bool],
+  theta_depth: [int],
+}
+
+/// Returns an empty [RegionArenaPlan] with zero promoted values.
+///
+/// ## Returns
+/// Empty [RegionArenaPlan].
+region_arena_plan_empty() -> RegionArenaPlan = RegionArenaPlan(components: [], promoted_values: 0);
+
+/// Returns `true` iff [pl] is `#regionArena(_)`.
+///
+/// ## Params
+/// - [pl]: Static placement tier.
+///
+/// ## Returns
+/// `true` iff [pl] is region-arena placed.
+placement_is_region_arena(pl: StaticPlacement) -> bool = match pl {
+  #regionArena(_) -> true,
+  #register -> false,
+  #stackLocal(_) -> false,
+  #heap -> false,
+};
+
+/// Returns `true` iff [anc] is an ancestor of (or equal to) [child] in [tree] in `O(1)`.
+///
+/// ## Params
+/// - [tree]: Precomputed Euler-tour [RegionTreeInfo].
+/// - [anc]: Candidate ancestor [RegionId].
+/// - [child]: Candidate descendant [RegionId].
+///
+/// ## Returns
+/// `true` iff `tin[anc] > 0 && tin[anc] <= tin[child] && tout[child] <= tout[anc]`.
+region_is_ancestor(tree: RegionTreeInfo, anc: RegionId, child: RegionId) -> bool {
+  tin_a = tree.tin[anc] else #outOfBounds -> 0;
+  tout_a = tree.tout[anc] else #outOfBounds -> 0;
+  tin_d = tree.tin[child] else #outOfBounds -> 0;
+  tout_d = tree.tout[child] else #outOfBounds -> 0;
+  tin_a > 0 && tin_a <= tin_d && tout_d <= tout_a
+}
+
+/// Checks whether a candidate value defined in [def_reg] can soundly join a bump arena owned by [enc] without
+/// violating `@cryptosafe`, `Par*`, dominance, or `ThetaBody` containment.
+///
+/// ## Params
+/// - [tree]: Precomputed Euler-tour [RegionTreeInfo].
+/// - [enc]: Enclosing region owning the bump arena.
+/// - [def_reg]: Defining region of the candidate allocation.
+///
+/// ## Returns
+/// `true` iff [def_reg] is soundly contained within [enc]'s bump arena.
+region_arena_containment_ok(tree: RegionTreeInfo, enc: RegionId, def_reg: RegionId) -> bool {
+  enc_crypto = tree.in_crypto[enc] else #outOfBounds -> true;
+  enc_par = tree.in_par[enc] else #outOfBounds -> true;
+  def_crypto = tree.in_crypto[def_reg] else #outOfBounds -> true;
+  def_par = tree.in_par[def_reg] else #outOfBounds -> true;
+  enc_depth = tree.depth[enc] else #outOfBounds -> 0;
+  def_theta = tree.theta_depth[def_reg] else #outOfBounds -> 0;
+  !enc_crypto
+    && !enc_par
+    && !def_crypto
+    && !def_par
+    && region_is_ancestor(tree, enc, def_reg)
+    && def_theta <= enc_depth
+}
+
+/// Computes the deterministic domain-separated BLAKE3-256 digest of [plan], bit-for-bit identical to Rust
+/// `zed_zir::RegionArenaPlan::digest`.
+///
+/// ## Params
+/// - [plan]: Certified or candidate [RegionArenaPlan].
+///
+/// ## Returns
+/// Framed 256-bit [Digest].
+region_arena_plan_digest(plan: RegionArenaPlan) -> Digest {
+  h0 = hasher_new(#zir).write_str(REGION_ARENA_PLAN_HASH_TAG).write_u64(plan.components.len);
+  empty_vals: [ValueId] = [];
+  empty_comp = ArenaComponent(enclosing_region: 0, values: empty_vals);
+  h1 = loop ci {
+    initial .acc = h0;
+    while ci < plan.components.len;
+    comp = plan.components[ci] else #outOfBounds -> empty_comp;
+    hc = acc.write_u32(comp.enclosing_region).write_u64(comp.values.len);
+    acc' = loop vi {
+      initial .inner = hc;
+      while vi < comp.values.len;
+      vid = comp.values[vi] else #outOfBounds -> 0;
+      inner' = inner.write_u32(vid);
+    }.inner;
+  }.acc;
+  h1.finish
+}

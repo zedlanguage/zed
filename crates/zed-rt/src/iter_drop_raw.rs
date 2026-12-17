@@ -311,6 +311,11 @@ fn dec_header_nonatomic_raw(
     raw: u64,
 ) -> Result<Option<(ObjTag, Layout)>, RtError> {
     check_rc_live(raw, "double free detected (refcount already zero)")?;
+    if crate::heap::region_arena::is_region_arena_ptr(ptr) {
+        return Err(RtError::RefCount {
+            reason: "poisoned-heap guard: RC release called on RegionArena object",
+        });
+    }
     if raw > 1 {
         #[expect(
             unsafe_code,
