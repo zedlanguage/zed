@@ -12,7 +12,7 @@
 /// Immutable 2D integer vector struct.
 struct Vec2 { x: int, y: int }
 
-/// Translates [this] by `(dx, dy)`.
+/// Translates `this` by `(dx, dy)`.
 ///
 /// ## Params
 /// - [dx]: X offset.
@@ -22,7 +22,7 @@ struct Vec2 { x: int, y: int }
 /// Shifted `Vec2`.
 Vec2.translate(dx: int, dy: int) -> Vec2 = Vec2(x: this.x + dx, y: this.y + dy);
 
-/// Manhattan length `|x| + |y|` of [this].
+/// Manhattan length `|x| + |y|` of `this`.
 ///
 /// ## Returns
 /// Non-negative L1 norm.

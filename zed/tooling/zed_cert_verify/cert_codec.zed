@@ -4,30 +4,15 @@
 //! length (zero trailing bytes), and round-trip identity `decode(encode(b)) == b`.
 
 import cert_format.{
-  CERT_HEADER_BYTES,
-  CERT_MAGIC_0,
-  CERT_MAGIC_1,
-  CERT_MAGIC_2,
-  CERT_MAGIC_3,
-  CERT_MAGIC_4,
-  CERT_VERSION_1,
+  CERT_WIRE,
   CertBundle,
   CertHeader,
-  EDGE_FACT_BYTES,
   EdgeFactHint,
-  ISA_AARCH64,
-  ISA_RISCV64,
-  ISA_X86_64,
-  MOP_STEP_BYTES,
+  CERT_ISA,
   MOpStep,
-  PRESBURGER_CERT_HDR_BYTES,
-  PRESBURGER_ROW_BYTES,
   PresburgerCert,
   PresburgerRow,
-  REL_SEG_BYTES,
   RelSegment,
-  U32_BYTES,
-  U64_BYTES,
   push_s32_le,
   push_u32_le,
   push_u64_le,
@@ -85,11 +70,11 @@ struct RelSegsDec { segs: [RelSegment], next_off: int }
 /// Byte array extended by `CERT_HEADER_BYTES` bytes.
 local encode_header(buf: [int], h: CertHeader) -> [int] {
   b0 = buf
-    .push(CERT_MAGIC_0)
-    .push(CERT_MAGIC_1)
-    .push(CERT_MAGIC_2)
-    .push(CERT_MAGIC_3)
-    .push(CERT_MAGIC_4)
+    .push(CERT_WIRE[#magic0])
+    .push(CERT_WIRE[#magic1])
+    .push(CERT_WIRE[#magic2])
+    .push(CERT_WIRE[#magic3])
+    .push(CERT_WIRE[#magic4])
     .push(h.version)
     .push(h.isa)
     .push(h.flags);
@@ -252,8 +237,8 @@ encode_cert_bundle(bundle: CertBundle) -> [int] {
 /// `#ok(rows, next_off)` or `#certTruncated`.
 local decode_pb_rows(data: [int], off: int, end_off: int, rem: int, acc: [PresburgerRow]) -> #ok(PbRowsDec)
   | #certTruncated = if rem <= 0 { #ok(PbRowsDec(rows: acc, next_off: off)) } else if off
-  + PRESBURGER_ROW_BYTES
-  + U32_BYTES
+  + CERT_WIRE[#presburgerRowBytes]
+  + CERT_WIRE[#u32Bytes]
   > end_off { #certTruncated } else {
   row = PresburgerRow(
     a0: read_s32_le(data, off),
@@ -279,8 +264,8 @@ local decode_pb_rows(data: [int], off: int, end_off: int, rem: int, acc: [Presbu
 /// `#ok(certs, next_off)` or `#certTruncated`.
 local decode_pb_certs(data: [int], off: int, end_off: int, rem: int, acc: [PresburgerCert]) -> #ok(PbCertsDec)
   | #certTruncated = if rem <= 0 { #ok(PbCertsDec(certs: acc, next_off: off)) } else if off
-  + PRESBURGER_CERT_HDR_BYTES
-  + U32_BYTES
+  + CERT_WIRE[#presburgerCertHdrBytes]
+  + CERT_WIRE[#u32Bytes]
   > end_off { #certTruncated } else {
   nrows = read_u32_le(data, off);
   if nrows < 0 || nrows > MAX_CERT_SECTION_ITEMS { #certTruncated } else {
@@ -323,7 +308,7 @@ local decode_edge_facts(data: [int], off: int, end_off: int, rem: int, acc: [Edg
   EdgeFactsDec,
 )
   | #certTruncated = if rem <= 0 { #ok(EdgeFactsDec(facts: acc, next_off: off)) } else if off
-  + EDGE_FACT_BYTES
+  + CERT_WIRE[#edgeFactBytes]
   > end_off { #certTruncated } else {
   ef = EdgeFactHint(
     pc: read_s32_le(data, off),
@@ -333,7 +318,7 @@ local decode_edge_facts(data: [int], off: int, end_off: int, rem: int, acc: [Edg
     modulus: read_s32_le(data, off + 16),
     rem: read_s32_le(data, off + 20),
   );
-  decode_edge_facts(data, off + EDGE_FACT_BYTES, end_off, rem - 1, acc.push(ef))
+  decode_edge_facts(data, off + CERT_WIRE[#edgeFactBytes], end_off, rem - 1, acc.push(ef))
 };
 
 /// Decodes [rem] `MOpStep` records starting at [off].
@@ -348,7 +333,8 @@ local decode_edge_facts(data: [int], off: int, end_off: int, rem: int, acc: [Edg
 /// ## Returns
 /// `#ok(mops, next_off)` or `#certTruncated`.
 local decode_mops(data: [int], off: int, end_off: int, rem: int, acc: [MOpStep]) -> #ok(MopsDec)
-  | #certTruncated = if rem <= 0 { #ok(MopsDec(mops: acc, next_off: off)) } else if off + MOP_STEP_BYTES
+  | #certTruncated = if rem <= 0 { #ok(MopsDec(mops: acc, next_off: off)) } else if off
+  + CERT_WIRE[#mopStepBytes]
   > end_off { #certTruncated } else {
   m = MOpStep(
     kind: read_s32_le(data, off),
@@ -362,7 +348,7 @@ local decode_mops(data: [int], off: int, end_off: int, rem: int, acc: [MOpStep])
     write_mask: read_s32_le(data, off + 32),
     secret_init_mask: read_s32_le(data, off + 36),
   );
-  decode_mops(data, off + MOP_STEP_BYTES, end_off, rem - 1, acc.push(m))
+  decode_mops(data, off + CERT_WIRE[#mopStepBytes], end_off, rem - 1, acc.push(m))
 };
 
 /// Decodes [rem] `RelSegment` records starting at [off].
@@ -377,7 +363,8 @@ local decode_mops(data: [int], off: int, end_off: int, rem: int, acc: [MOpStep])
 /// ## Returns
 /// `#ok(segs, next_off)` or `#certTruncated`.
 local decode_rel_segs(data: [int], off: int, end_off: int, rem: int, acc: [RelSegment]) -> #ok(RelSegsDec)
-  | #certTruncated = if rem <= 0 { #ok(RelSegsDec(segs: acc, next_off: off)) } else if off + REL_SEG_BYTES
+  | #certTruncated = if rem <= 0 { #ok(RelSegsDec(segs: acc, next_off: off)) } else if off
+  + CERT_WIRE[#relSegBytes]
   > end_off { #certTruncated } else {
   s = RelSegment(
     seg_id: read_s32_le(data, off),
@@ -389,7 +376,7 @@ local decode_rel_segs(data: [int], off: int, end_off: int, rem: int, acc: [RelSe
     dst_digest: read_s32_le(data, off + 24),
     meets_flag: read_s32_le(data, off + 28),
   );
-  decode_rel_segs(data, off + REL_SEG_BYTES, end_off, rem - 1, acc.push(s))
+  decode_rel_segs(data, off + CERT_WIRE[#relSegBytes], end_off, rem - 1, acc.push(s))
 };
 
 /// Strictly decodes a [CertBundle] from [data]`[off .. off + len)`, failing closed on bad magic, unsupported
@@ -409,18 +396,21 @@ decode_cert_bundle(data: [int], off: int, len: int) -> #ok(CertBundle)
   | #certBadIsa
   | #certTrailingBytes {
   end_off = off + len;
-  if off < 0 || len < CERT_HEADER_BYTES || end_off > data.len { #certTruncated } else if read_u8(data, off)
-    != CERT_MAGIC_0
-    || read_u8(data, off + 1) != CERT_MAGIC_1
-    || read_u8(data, off + 2) != CERT_MAGIC_2
-    || read_u8(data, off + 3) != CERT_MAGIC_3
-    || read_u8(data, off + 4) != CERT_MAGIC_4 { #certBadMagic } else {
+  if off < 0 || len < CERT_WIRE[#headerBytes] || end_off > data.len { #certTruncated } else if read_u8(
+    data,
+    off,
+  )
+    != CERT_WIRE[#magic0]
+    || read_u8(data, off + 1) != CERT_WIRE[#magic1]
+    || read_u8(data, off + 2) != CERT_WIRE[#magic2]
+    || read_u8(data, off + 3) != CERT_WIRE[#magic3]
+    || read_u8(data, off + 4) != CERT_WIRE[#magic4] { #certBadMagic } else {
     ver = read_u8(data, off + 5);
     isa = read_u8(data, off + 6);
     flags = read_u8(data, off + 7);
-    if ver != CERT_VERSION_1 { #certBadVersion } else if isa != ISA_X86_64
-      && isa != ISA_AARCH64
-      && isa != ISA_RISCV64 { #certBadIsa } else {
+    if ver != CERT_WIRE[#version1] { #certBadVersion } else if isa != CERT_ISA[#x86_64]
+      && isa != CERT_ISA[#aarch64]
+      && isa != CERT_ISA[#riscv64] { #certBadIsa } else {
       hdr = CertHeader(
         version: ver,
         isa:,
@@ -437,7 +427,7 @@ decode_cert_bundle(data: [int], off: int, len: int) -> #ok(CertBundle)
         || hdr.edge_fact_count > MAX_CERT_SECTION_ITEMS
         || hdr.mop_count > MAX_CERT_SECTION_ITEMS
         || hdr.rel_seg_count > MAX_CERT_SECTION_ITEMS { #certTruncated } else {
-        decode_sections(data, off + CERT_HEADER_BYTES, end_off, hdr)
+        decode_sections(data, off + CERT_WIRE[#headerBytes], end_off, hdr)
       }
     }
   }

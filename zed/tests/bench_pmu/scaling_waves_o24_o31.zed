@@ -5,14 +5,7 @@
 //! - Ports: crates/zed-driver/tests/r10_wave_o25_levenshtein_cparity.rs
 //! - Ports: crates/zed-driver/tests/r10_wave_o30_licm_and_cryptosafe.rs
 
-/// Bitmask restricting table indices to `0..=7`.
-local MASK_8 = 7;
-
-/// Number of opcode variants in `OpCode`.
-local OP_COUNT = 6;
-
-/// Elements per unit `n` in `bench_alloc_o25_row_push` so both `small_n` and `large_n` heap-allocate.
-local ROW_STRIDE = 4;
+local WAVE_CFG = { #mask8 -> 7, #opCount -> 6, #rowStride -> 4 };
 
 /// Atom-keyed constant opcode table for zero-allocation `O(1)` and `O(n)` PMU benchmarks.
 local OP_TABLE = { #bic -> 10, #orn -> 20, #eon -> 30, #add -> 40, #sub -> 50, #mul -> 60 };
@@ -22,7 +15,7 @@ type OpCode = #bic | #orn | #eon | #add | #sub | #mul;
 
 /// Maps an integer index modulo 6 to an `OpCode` atom.
 local pick_opcode(i: int) -> OpCode {
-  r = i mod OP_COUNT;
+  r = i mod WAVE_CFG[#opCount];
   if r == 0 { #bic } else if r == 1 { #orn } else if r == 2 { #eon } else if r == 3 { #add } else if r == 4 {
     #sub
   } else { #mul }
@@ -59,27 +52,29 @@ bench_zero_o24_fp64_slp(n: int[1..=1000000]) -> int {
 bench_zero_o31_bitand_shl(n: int[1..=1000000]) -> int = loop i {
   initial acc = 0;
   while i < n;
-  sh = bitAnd(i, MASK_8);
+  sh = bitAnd(i, WAVE_CFG[#mask8]);
   acc' = acc + shl(1, sh);
   acc'
 };
 
 /// `O(n)` allocating Wave O25 row-push build and sum benchmark.
 bench_alloc_o25_row_push(n: int[1..=1000000]) -> int {
-  lim = n * ROW_STRIDE;
+  lim = n * WAVE_CFG[#rowStride];
   row = loop i {
     initial xs: [int] = [];
     while i < lim;
     xs' = xs.push(i * 3 + 1);
     xs'
   };
-  loop i {
+  tot = loop i {
     initial s = 0;
     while i < row.len;
-    v = row[i] else #outOfBounds -> 0;
-    s' = s + v;
+    a = row[i] else #outOfBounds -> 0;
+    b = row[row.len - 1 - i] else #outOfBounds -> 0;
+    s' = s + a + b;
     s'
-  }
+  };
+  tot div 2
 }
 
 /// Verifies `bench_o1_const_map_direct` returns the exact mapped opcode value.

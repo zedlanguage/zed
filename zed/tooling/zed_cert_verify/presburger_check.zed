@@ -7,17 +7,13 @@
 
 import cert_format.{EdgeFactHint, PresburgerCert, PresburgerRow};
 
-/// Maximum absolute value allowed for a single linear coefficient or RHS (`10^6`).
-MAX_PRESBURGER_COEFF = 1000000;
-
-/// Maximum non-negative Farkas multiplier (`10^6`) ensuring `lambda * coeff` never overflows `i64`.
-MAX_PRESBURGER_MULT = 1000000;
-
-/// Maximum cutting-plane Chvatal-Gomory divisor (`10^6`).
-MAX_PRESBURGER_DIVISOR = 1000000;
-
-/// Maximum architectural register index allowed in `EdgeFactHint` records.
-MAX_EDGE_FACT_REG = 63;
+/// Coefficient, multiplier, divisor, and register limits for Presburger cutting-plane checks.
+PRESBURGER_LIMIT = {
+  #maxCoeff -> 1000000,
+  #maxMult -> 1000000,
+  #maxDivisor -> 1000000,
+  #maxEdgeFactReg -> 63,
+};
 
 /// Single-word boxed accumulator returned by `sum_farkas_rows`.
 ///
@@ -60,12 +56,12 @@ floor_div_pos(num: int, den: int) -> int {
 /// ## Returns
 /// `true` iff all coefficients and RHS are bounded by `MAX_PRESBURGER_COEFF` and multiplier by
 /// `MAX_PRESBURGER_MULT`.
-local row_within_bounds(r: PresburgerRow) -> bool = abs_i(r.a0) <= MAX_PRESBURGER_COEFF
-  && abs_i(r.a1) <= MAX_PRESBURGER_COEFF
-  && abs_i(r.a2) <= MAX_PRESBURGER_COEFF
-  && abs_i(r.a3) <= MAX_PRESBURGER_COEFF
-  && abs_i(r.rhs) <= MAX_PRESBURGER_COEFF
-  && r.lambda <= MAX_PRESBURGER_MULT;
+local row_within_bounds(r: PresburgerRow) -> bool = abs_i(r.a0) <= PRESBURGER_LIMIT[#maxCoeff]
+  && abs_i(r.a1) <= PRESBURGER_LIMIT[#maxCoeff]
+  && abs_i(r.a2) <= PRESBURGER_LIMIT[#maxCoeff]
+  && abs_i(r.a3) <= PRESBURGER_LIMIT[#maxCoeff]
+  && abs_i(r.rhs) <= PRESBURGER_LIMIT[#maxCoeff]
+  && r.lambda <= PRESBURGER_LIMIT[#maxMult];
 
 /// Accumulates the weighted linear combination `sum_i lambda_i * row_i` over [rows] in `O(|rows|)`.
 ///
@@ -116,13 +112,13 @@ verify_presburger_cert(cert: PresburgerCert) -> #ok
   | #invalidDivisor
   | #negativeMultiplier
   | #coeffOverflow
-  | #residualMismatch = if cert.divisor < 1 || cert.divisor > MAX_PRESBURGER_DIVISOR {
+  | #residualMismatch = if cert.divisor < 1 || cert.divisor > PRESBURGER_LIMIT[#maxDivisor] {
   #invalidDivisor
-} else if abs_i(cert.target_a0) > MAX_PRESBURGER_COEFF
-  || abs_i(cert.target_a1) > MAX_PRESBURGER_COEFF
-  || abs_i(cert.target_a2) > MAX_PRESBURGER_COEFF
-  || abs_i(cert.target_a3) > MAX_PRESBURGER_COEFF
-  || abs_i(cert.target_rhs) > MAX_PRESBURGER_COEFF { #coeffOverflow } else {
+} else if abs_i(cert.target_a0) > PRESBURGER_LIMIT[#maxCoeff]
+  || abs_i(cert.target_a1) > PRESBURGER_LIMIT[#maxCoeff]
+  || abs_i(cert.target_a2) > PRESBURGER_LIMIT[#maxCoeff]
+  || abs_i(cert.target_a3) > PRESBURGER_LIMIT[#maxCoeff]
+  || abs_i(cert.target_rhs) > PRESBURGER_LIMIT[#maxCoeff] { #coeffOverflow } else {
   match sum_farkas_rows(cert.rows, 0, 0, 0, 0, 0, 0) {
     #negativeMultiplier -> #negativeMultiplier,
     #coeffOverflow -> #coeffOverflow,
@@ -187,7 +183,7 @@ verify_edge_fact(ef: EdgeFactHint, max_pc: int) -> #ok
   | #emptyIntersection = if ef.pc < 0
   || max_pc > 0 && ef.pc >= max_pc
   || ef.reg < 0
-  || ef.reg > MAX_EDGE_FACT_REG { #invalidEdgePc } else if ef.lo > ef.hi {
+  || ef.reg > PRESBURGER_LIMIT[#maxEdgeFactReg] { #invalidEdgePc } else if ef.lo > ef.hi {
   #invalidInterval
 } else if ef.modulus < 1 || ef.rem < 0 || ef.rem >= ef.modulus { #invalidCongruence } else {
   raw_rem = ef.lo mod ef.modulus else #divByZero -> 0;

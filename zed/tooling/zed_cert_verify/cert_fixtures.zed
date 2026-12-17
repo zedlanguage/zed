@@ -4,15 +4,11 @@
 import cert_codec.{encode_cert_bundle};
 
 import cert_format.{
-  CERT_FLAG_CRYPTOSAFE,
-  CERT_VERSION_1,
+  CERT_WIRE,
   CertBundle,
   CertHeader,
   EdgeFactHint,
-  KERNEL_BIT_LEAN4LEAN,
-  KERNEL_BIT_LEAN_KERNEL,
-  KERNEL_BIT_NANODA,
-  KERNEL_BIT_NATIVE_DECIDE,
+  CERT_KERNEL_BIT,
   MOpStep,
   PresburgerCert,
   PresburgerRow,
@@ -20,35 +16,27 @@ import cert_format.{
   compute_slice_digest,
 };
 
-import cryptosafe_trace.{CT_OP_ADD, CT_OP_MOV, CT_OP_XOR};
+import cryptosafe_trace.{CT_OP};
 
 import elf_reader.{build_synthetic_elf64};
 
-import mop_check.{MOP_LOAD, MOP_NO_REG, MOP_SET_REG};
+import mop_check.{MOP_OP, MOP_LIMIT};
 
-/// Canonical synthetic `.text` machine code length for self-check fixtures.
-FIXTURE_TEXT_LEN = 16;
-
-/// Base byte value used when synthesizing deterministic `.text` fixtures.
-FIXTURE_TEXT_BASE_BYTE = 144;
-
-/// Stride applied per byte when synthesizing deterministic `.text` fixtures.
-FIXTURE_TEXT_BYTE_STRIDE = 7;
-
-/// Byte modulus (`256`) for synthetic fixture generation.
-FIXTURE_BYTE_MOD = 256;
-
-/// Cycle length of micro-op patterns generated in scaling fixtures.
-FIXTURE_MOP_CYCLE = 3;
-
-/// Canonical witness digest for synthetic relational segments.
-FIXTURE_SEG_DIGEST = 1001;
+/// Default synthetic `.text` and relational-segment fixture parameters.
+FIXTURE_CFG = {
+  #textLen -> 16,
+  #textBaseByte -> 144,
+  #textByteStride -> 7,
+  #byteMod -> 256,
+  #mopCycle -> 3,
+  #segDigest -> 1001,
+};
 
 /// Full 4-kernel attestation mask (`native_decide | lean_kernel | lean4lean | nanoda`).
-ALL_KERNELS_MASK = KERNEL_BIT_NATIVE_DECIDE
-  + KERNEL_BIT_LEAN_KERNEL
-  + KERNEL_BIT_LEAN4LEAN
-  + KERNEL_BIT_NANODA;
+ALL_KERNELS_MASK = CERT_KERNEL_BIT[#nativeDecide]
+  + CERT_KERNEL_BIT[#leanKernel]
+  + CERT_KERNEL_BIT[#lean4lean]
+  + CERT_KERNEL_BIT[#nanoda];
 
 /// Generates deterministic synthetic `.text` bytes of length [len].
 ///
@@ -60,7 +48,7 @@ ALL_KERNELS_MASK = KERNEL_BIT_NATIVE_DECIDE
 /// ## Returns
 /// Deterministic byte array of length [len].
 make_text_bytes(len: int, idx: int, acc: [int]) -> [int] = if idx >= len { acc } else {
-  b = (FIXTURE_TEXT_BASE_BYTE + idx * FIXTURE_TEXT_BYTE_STRIDE) mod FIXTURE_BYTE_MOD;
+  b = (FIXTURE_CFG[#textBaseByte] + idx * FIXTURE_CFG[#textByteStride]) mod FIXTURE_CFG[#byteMod];
   make_text_bytes(len, idx + 1, acc ++ [b])
 };
 
@@ -117,55 +105,55 @@ make_edge_fact_list(count: int, idx: int, acc: [EdgeFactHint]) -> [EdgeFactHint]
 /// ## Returns
 /// Array of [count] valid [MOpStep] values.
 make_mop_list(count: int, idx: int, acc: [MOpStep]) -> [MOpStep] = if idx >= count { acc } else {
-  slot = idx mod FIXTURE_MOP_CYCLE;
+  slot = idx mod FIXTURE_CFG[#mopCycle];
   step = if idx == 0 {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: 0,
       dst: 1,
       src1: 0,
-      src2: MOP_NO_REG,
+      src2: MOP_LIMIT[#noReg],
       imm: 0,
-      op_code: CT_OP_MOV,
+      op_code: CT_OP[#mov],
       read_mask: 1,
       write_mask: 2,
       secret_init_mask: 2,
     )
   } else if slot == 1 {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: idx,
       dst: 2,
       src1: 1,
       src2: 0,
       imm: 0,
-      op_code: CT_OP_XOR,
+      op_code: CT_OP[#xor],
       read_mask: 3,
       write_mask: 4,
       secret_init_mask: 0,
     )
   } else if slot == 2 {
     MOpStep(
-      kind: MOP_LOAD,
+      kind: MOP_OP[#load],
       pc: idx,
       dst: 3,
       src1: 0,
-      src2: MOP_NO_REG,
+      src2: MOP_LIMIT[#noReg],
       imm: 8,
-      op_code: CT_OP_MOV,
+      op_code: CT_OP[#mov],
       read_mask: 1,
       write_mask: 8,
       secret_init_mask: 0,
     )
   } else {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: idx,
       dst: 4,
       src1: 2,
       src2: 3,
       imm: 0,
-      op_code: CT_OP_ADD,
+      op_code: CT_OP[#add],
       read_mask: 12,
       write_mask: 16,
       secret_init_mask: 0,
@@ -196,15 +184,15 @@ build_canonical_bundle(text_bytes: [int], isa: int, n_scale: int) -> CertBundle 
       exit_pc: n,
       live_in_mask: 3,
       live_out_mask: 28,
-      src_digest: FIXTURE_SEG_DIGEST,
-      dst_digest: FIXTURE_SEG_DIGEST,
+      src_digest: FIXTURE_CFG[#segDigest],
+      dst_digest: FIXTURE_CFG[#segDigest],
       meets_flag: 1,
     ),
   ];
   hdr = CertHeader(
-    version: CERT_VERSION_1,
+    version: CERT_WIRE[#version1],
     isa:,
-    flags: CERT_FLAG_CRYPTOSAFE,
+    flags: CERT_WIRE[#flagCryptosafe],
     text_digest: digest,
     text_len: text_bytes.len,
     presburger_count: p_certs.len,
@@ -225,7 +213,7 @@ build_canonical_bundle(text_bytes: [int], isa: int, n_scale: int) -> CertBundle 
 /// ## Returns
 /// Valid ELF64 byte buffer passing all verification stages.
 build_canonical_elf(isa: int, n_scale: int) -> [int] {
-  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  text = make_text_bytes(FIXTURE_CFG[#textLen], 0, []);
   bundle = build_canonical_bundle(text, isa, n_scale);
   cert_bytes = encode_cert_bundle(bundle);
   build_synthetic_elf64(text, cert_bytes)

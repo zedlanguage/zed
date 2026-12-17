@@ -8,23 +8,8 @@
 //! - Constant-folded struct/grammar dispatch table vs dynamic dispatch parity
 //! - Static vs dynamic contract erasure parity on valid and trap-boundary inputs
 
-/// Expression node kind: integer constant (`val = literal`).
-EX_CONST = 0;
-
-/// Expression node kind: static variable (`val = slot index`).
-EX_SVAR = 1;
-
-/// Expression node kind: dynamic variable (`val = slot index`).
-EX_DVAR = 2;
-
-/// Expression node kind: binary addition (`lhs + rhs`).
-EX_ADD = 3;
-
-/// Expression node kind: binary multiplication (`lhs * rhs`).
-EX_MUL = 4;
-
-/// Expression node kind: conditional (`if cond != 0 then lhs else rhs`).
-EX_IF = 5;
+/// Expression AST node tags for partial evaluation.
+EX_OP = { #const -> 0, #svar -> 1, #dvar -> 2, #add -> 3, #mul -> 4, #if -> 5 };
 
 /// Flat expression AST node used by the binding-time partial evaluator (`mix`).
 ///
@@ -72,7 +57,7 @@ local gi(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> de
 
 /// Safe expression node lookup returning `EX_CONST(0)` on out-of-bounds access.
 local ge(ns: [Expr], idx: int) -> Expr = ns[idx]
-  else #outOfBounds -> Expr(kind: EX_CONST, val: 0, lhs: -1, rhs: -1);
+  else #outOfBounds -> Expr(kind: EX_OP[#const], val: 0, lhs: -1, rhs: -1);
 
 /// Evaluates expression [root] in [nodes] under static env [s_env] and dynamic env [d_env].
 ///
@@ -86,10 +71,10 @@ local ge(ns: [Expr], idx: int) -> Expr = ns[idx]
 /// Exact evaluated integer result.
 full_eval(nodes: [Expr], root: int, s_env: [int], d_env: [int]) -> int {
   n = ge(nodes, root);
-  if n.kind == EX_CONST { n.val } else if n.kind == EX_SVAR { gi(s_env, n.val, 0) } else if n.kind
-    == EX_DVAR { gi(d_env, n.val, 0) } else if n.kind == EX_ADD {
+  if n.kind == EX_OP[#const] { n.val } else if n.kind == EX_OP[#svar] { gi(s_env, n.val, 0) } else if n.kind
+    == EX_OP[#dvar] { gi(d_env, n.val, 0) } else if n.kind == EX_OP[#add] {
     full_eval(nodes, n.lhs, s_env, d_env) + full_eval(nodes, n.rhs, s_env, d_env)
-  } else if n.kind == EX_MUL {
+  } else if n.kind == EX_OP[#mul] {
     full_eval(nodes, n.lhs, s_env, d_env) * full_eval(nodes, n.rhs, s_env, d_env)
   } else {
     c = full_eval(nodes, n.val, s_env, d_env);
@@ -113,36 +98,38 @@ local emit_pe(out: [Expr], e: Expr) -> PeOut = PeOut(nodes: out.push(e), root: o
 /// Residualized [PeOut].
 pe_mix(nodes: [Expr], root: int, s_env: [int], out: [Expr]) -> PeOut {
   n = ge(nodes, root);
-  if n.kind == EX_CONST { emit_pe(out, n) } else if n.kind == EX_SVAR {
-    emit_pe(out, Expr(kind: EX_CONST, val: gi(s_env, n.val, 0), lhs: -1, rhs: -1))
-  } else if n.kind == EX_DVAR { emit_pe(out, n) } else if n.kind == EX_ADD || n.kind == EX_MUL {
+  if n.kind == EX_OP[#const] { emit_pe(out, n) } else if n.kind == EX_OP[#svar] {
+    emit_pe(out, Expr(kind: EX_OP[#const], val: gi(s_env, n.val, 0), lhs: -1, rhs: -1))
+  } else if n.kind == EX_OP[#dvar] { emit_pe(out, n) } else if n.kind == EX_OP[#add]
+    || n.kind == EX_OP[#mul] {
     l = pe_mix(nodes, n.lhs, s_env, out);
     r = pe_mix(nodes, n.rhs, s_env, l.nodes);
     le = ge(r.nodes, l.root);
     re = ge(r.nodes, r.root);
-    if le.kind == EX_CONST && re.kind == EX_CONST {
-      v = if n.kind == EX_ADD then le.val + re.val else le.val * re.val;
-      emit_pe(r.nodes, Expr(kind: EX_CONST, val: v, lhs: -1, rhs: -1))
-    } else if n.kind == EX_ADD && le.kind == EX_CONST && le.val == 0 {
+    if le.kind == EX_OP[#const] && re.kind == EX_OP[#const] {
+      v = if n.kind == EX_OP[#add] then le.val + re.val else le.val * re.val;
+      emit_pe(r.nodes, Expr(kind: EX_OP[#const], val: v, lhs: -1, rhs: -1))
+    } else if n.kind == EX_OP[#add] && le.kind == EX_OP[#const] && le.val == 0 {
       PeOut(nodes: r.nodes, root: r.root)
-    } else if n.kind == EX_ADD && re.kind == EX_CONST && re.val == 0 {
+    } else if n.kind == EX_OP[#add] && re.kind == EX_OP[#const] && re.val == 0 {
       PeOut(nodes: r.nodes, root: l.root)
-    } else if n.kind == EX_MUL && (le.kind == EX_CONST && le.val == 0 || re.kind == EX_CONST && re.val == 0) {
-      emit_pe(r.nodes, Expr(kind: EX_CONST, val: 0, lhs: -1, rhs: -1))
-    } else if n.kind == EX_MUL && le.kind == EX_CONST && le.val == 1 {
+    } else if n.kind == EX_OP[#mul]
+      && (le.kind == EX_OP[#const] && le.val == 0 || re.kind == EX_OP[#const] && re.val == 0) {
+      emit_pe(r.nodes, Expr(kind: EX_OP[#const], val: 0, lhs: -1, rhs: -1))
+    } else if n.kind == EX_OP[#mul] && le.kind == EX_OP[#const] && le.val == 1 {
       PeOut(nodes: r.nodes, root: r.root)
-    } else if n.kind == EX_MUL && re.kind == EX_CONST && re.val == 1 {
+    } else if n.kind == EX_OP[#mul] && re.kind == EX_OP[#const] && re.val == 1 {
       PeOut(nodes: r.nodes, root: l.root)
     } else { emit_pe(r.nodes, Expr(kind: n.kind, val: 0, lhs: l.root, rhs: r.root)) }
   } else {
     c = pe_mix(nodes, n.val, s_env, out);
     ce = ge(c.nodes, c.root);
-    if ce.kind == EX_CONST {
+    if ce.kind == EX_OP[#const] {
       if ce.val != 0 then pe_mix(nodes, n.lhs, s_env, c.nodes) else pe_mix(nodes, n.rhs, s_env, c.nodes)
     } else {
       l = pe_mix(nodes, n.lhs, s_env, c.nodes);
       r = pe_mix(nodes, n.rhs, s_env, l.nodes);
-      emit_pe(r.nodes, Expr(kind: EX_IF, val: c.root, lhs: l.root, rhs: r.root))
+      emit_pe(r.nodes, Expr(kind: EX_OP[#if], val: c.root, lhs: l.root, rhs: r.root))
     }
   }
 }
@@ -224,24 +211,24 @@ contract_div(num: int, den: int, erased: bool) -> int | #contractTrap {
 test_pe_futamura_parity_and_branch_pruning() -> bool {
   // Expr: if s0 != 0 then (d0 * s1 + s2) else (d0 * 1 + 0)
   nodes = [
-    Expr(kind: EX_SVAR, val: 0, lhs: -1, rhs: -1),
-    Expr(kind: EX_DVAR, val: 0, lhs: -1, rhs: -1),
-    Expr(kind: EX_SVAR, val: 1, lhs: -1, rhs: -1),
-    Expr(kind: EX_MUL, val: 0, lhs: 1, rhs: 2),
-    Expr(kind: EX_SVAR, val: 2, lhs: -1, rhs: -1),
-    Expr(kind: EX_ADD, val: 0, lhs: 3, rhs: 4),
-    Expr(kind: EX_CONST, val: 1, lhs: -1, rhs: -1),
-    Expr(kind: EX_MUL, val: 0, lhs: 1, rhs: 6),
-    Expr(kind: EX_CONST, val: 0, lhs: -1, rhs: -1),
-    Expr(kind: EX_ADD, val: 0, lhs: 7, rhs: 8),
-    Expr(kind: EX_IF, val: 0, lhs: 5, rhs: 9),
+    Expr(kind: EX_OP[#svar], val: 0, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#dvar], val: 0, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#svar], val: 1, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#mul], val: 0, lhs: 1, rhs: 2),
+    Expr(kind: EX_OP[#svar], val: 2, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#add], val: 0, lhs: 3, rhs: 4),
+    Expr(kind: EX_OP[#const], val: 1, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#mul], val: 0, lhs: 1, rhs: 6),
+    Expr(kind: EX_OP[#const], val: 0, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#add], val: 0, lhs: 7, rhs: 8),
+    Expr(kind: EX_OP[#if], val: 0, lhs: 5, rhs: 9),
   ];
   // Case 1: s0=1, s1=0, s2=77 -> folds completely to constant 77!
   pe1 = pe_mix(nodes, 10, [1, 0, 77], []);
-  r1_const = ge(pe1.nodes, pe1.root).kind == EX_CONST && ge(pe1.nodes, pe1.root).val == 77;
+  r1_const = ge(pe1.nodes, pe1.root).kind == EX_OP[#const] && ge(pe1.nodes, pe1.root).val == 77;
   // Case 2: s0=0 -> prunes then-branch and folds `d0 * 1 + 0` straight to `EX_DVAR(0)`!
   pe2 = pe_mix(nodes, 10, [0, 99, 88], []);
-  r2_dvar = ge(pe2.nodes, pe2.root).kind == EX_DVAR && ge(pe2.nodes, pe2.root).val == 0;
+  r2_dvar = ge(pe2.nodes, pe2.root).kind == EX_OP[#dvar] && ge(pe2.nodes, pe2.root).val == 0;
   // Case 3: s0=1, s1=3, s2=5 -> residual `d0 * 3 + 5` matches full_eval for all d0 in -10..10
   pe3 = pe_mix(nodes, 10, [1, 3, 5], []);
   parity = loop i {
@@ -288,11 +275,11 @@ test_target_spec_single_core_and_cryptosafe_specialization() -> bool {
 test_constant_folded_grammar_dispatch_parity() -> bool {
   // Build PE AST for tag 1 (`d0 * 2 + 3`) and specialize with static tag=1
   ast = [
-    Expr(kind: EX_DVAR, val: 0, lhs: -1, rhs: -1),
-    Expr(kind: EX_CONST, val: 2, lhs: -1, rhs: -1),
-    Expr(kind: EX_MUL, val: 0, lhs: 0, rhs: 1),
-    Expr(kind: EX_CONST, val: 3, lhs: -1, rhs: -1),
-    Expr(kind: EX_ADD, val: 0, lhs: 2, rhs: 3),
+    Expr(kind: EX_OP[#dvar], val: 0, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#const], val: 2, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#mul], val: 0, lhs: 0, rhs: 1),
+    Expr(kind: EX_OP[#const], val: 3, lhs: -1, rhs: -1),
+    Expr(kind: EX_OP[#add], val: 0, lhs: 2, rhs: 3),
   ];
   pe = pe_mix(ast, 4, [], []);
   loop i {

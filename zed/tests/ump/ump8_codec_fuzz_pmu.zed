@@ -4,32 +4,27 @@
 //! CSV/varint, UTF-8 rope scan, early-exit stream quantifiers, zero-alloc scalar varint, and `O(1)`
 //! `@cryptosafe` nibble decode, plus fail-closed negative controls.
 
-local HEX_RADIX = 16;
+local CODEC_CFG = {
+  #hexRadix -> 16,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #hexAlphaBase -> 10,
+  #tlvHdrLen -> 2,
+  #varintCont -> 128,
+  #rleRun -> 3,
+  #checksumMod -> 1000000007,
+};
 
-local ASCII_ZERO = 48;
+local hex_nib(b: int) -> int = if b >= CODEC_CFG[#asciiZero] && b <= CODEC_CFG[#asciiNine] {
+  b - CODEC_CFG[#asciiZero]
+} else if b >= CODEC_CFG[#asciiLowerA] && b <= CODEC_CFG[#asciiLowerF] {
+  b - CODEC_CFG[#asciiLowerA] + CODEC_CFG[#hexAlphaBase]
+} else { 0 };
 
-local ASCII_NINE = 57;
-
-local ASCII_LOWER_A = 97;
-
-local ASCII_LOWER_F = 102;
-
-local HEX_ALPHA_BASE = 10;
-
-local TLV_HDR_LEN = 2;
-
-local VARINT_CONT = 128;
-
-local RLE_RUN = 3;
-
-local CHECKSUM_MOD = 1000000007;
-
-local hex_nib(b: int) -> int = if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b
-  >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + HEX_ALPHA_BASE } else { 0 };
-
-local hex_ch(nib: int) -> int = if nib < HEX_ALPHA_BASE { ASCII_ZERO + nib } else {
-  ASCII_LOWER_A + (nib - HEX_ALPHA_BASE)
+local hex_ch(nib: int) -> int = if nib < CODEC_CFG[#hexAlphaBase] { CODEC_CFG[#asciiZero] + nib } else {
+  CODEC_CFG[#asciiLowerA] + (nib - CODEC_CFG[#hexAlphaBase])
 };
 
 /// Multi-stage 2-to-1 hex decode -> N-to-1 TLV frame checksum (`O(n)`, `MustAllocate`).
@@ -40,12 +35,12 @@ bench_alloc_hex_to_tlv(n: int) -> int {
     tag = i mod 7 + 1;
     val = i * 13 mod 127;
     out' = out
-      .push(hex_ch(tag div HEX_RADIX))
-      .push(hex_ch(tag mod HEX_RADIX))
+      .push(hex_ch(tag div CODEC_CFG[#hexRadix]))
+      .push(hex_ch(tag mod CODEC_CFG[#hexRadix]))
       .push(hex_ch(0))
       .push(hex_ch(1))
-      .push(hex_ch(val div HEX_RADIX))
-      .push(hex_ch(val mod HEX_RADIX));
+      .push(hex_ch(val div CODEC_CFG[#hexRadix]))
+      .push(hex_ch(val mod CODEC_CFG[#hexRadix]));
     out'
   };
   pairs = raw.len div 2;
@@ -54,18 +49,18 @@ bench_alloc_hex_to_tlv(n: int) -> int {
     while j < pairs;
     hi = hex_nib(raw[j * 2] else #outOfBounds -> 0);
     lo = hex_nib(raw[j * 2 + 1] else #outOfBounds -> 0);
-    buf' = buf.push(hi * HEX_RADIX + lo);
+    buf' = buf.push(hi * CODEC_CFG[#hexRadix] + lo);
     buf'
   };
   loop pos {
     initial idx = 0;
     initial acc = 0;
-    while idx + TLV_HDR_LEN < decoded.len;
+    while idx + CODEC_CFG[#tlvHdrLen] < decoded.len;
     tag = decoded[idx] else #outOfBounds -> 0;
     plen = decoded[idx + 1] else #outOfBounds -> 0;
     pay = decoded[idx + 2] else #outOfBounds -> 0;
-    acc' = (acc + tag * 31 + pay) mod CHECKSUM_MOD;
-    idx' = idx + TLV_HDR_LEN + plen;
+    acc' = (acc + tag * 31 + pay) mod CODEC_CFG[#checksumMod];
+    idx' = idx + CODEC_CFG[#tlvHdrLen] + plen;
     acc'
   }
 }
@@ -83,7 +78,7 @@ bench_alloc_rle_to_csv(n: int) -> int {
     initial acc = 0;
     while j < expanded.len;
     x = expanded[j] else #outOfBounds -> 0;
-    acc' = (acc + x * RLE_RUN + 1) mod CHECKSUM_MOD;
+    acc' = (acc + x * CODEC_CFG[#rleRun] + 1) mod CODEC_CFG[#checksumMod];
     acc'
   }
 }
@@ -129,10 +124,10 @@ bench_zero_varint_decode(n: int) -> int = loop i {
   initial acc = 0;
   while i < n;
   v = (i * 17 + 9) mod 16000;
-  lo = v mod VARINT_CONT;
-  hi = v div VARINT_CONT;
-  dec = lo + hi * VARINT_CONT;
-  acc' = (acc + dec) mod CHECKSUM_MOD;
+  lo = v mod CODEC_CFG[#varintCont];
+  hi = v div CODEC_CFG[#varintCont];
+  dec = lo + hi * CODEC_CFG[#varintCont];
+  acc' = (acc + dec) mod CODEC_CFG[#checksumMod];
   acc'
 };
 
@@ -142,7 +137,7 @@ local ct_pick(mask: int, a: int, b: int) -> int = b + mask * (a - b);
 /// Constant-time `@cryptosafe` nibble decode (`O(1)`, `ExpectZero`).
 bench_o1_cryptosafe_nibble(n: int) -> int {
   m = n mod 2;
-  ct_pick(m, hex_nib(ASCII_LOWER_F), hex_nib(ASCII_NINE))
+  ct_pick(m, hex_nib(CODEC_CFG[#asciiLowerF]), hex_nib(CODEC_CFG[#asciiNine]))
 }
 
 /// Fail-closed negative control: quadratic `O(n^2)` TLV scan.

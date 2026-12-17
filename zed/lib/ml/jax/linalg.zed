@@ -258,22 +258,26 @@ cholesky_2d(a: [[f64]]) -> [[f64]] | #dimensionMismatch | #notPositiveDefinite {
 /// Batched Cholesky factorization over [batch].
 bcholesky(batch: [[[f64]]]) -> [[[f64]]] | #dimensionMismatch | #notPositiveDefinite {
   res = loop i {
-    initial .err = 0;
+    initial .err: #ok | #dimensionMismatch | #notPositiveDefinite = #ok;
     initial .out: [[[f64]]] = [];
-    while i < batch.len && err == 0;
+    while i < batch.len && err == #ok;
     match cholesky_2d(batch[i] else #outOfBounds -> []) {
       #dimensionMismatch -> {
-        err' = 1;
+        err' = #dimensionMismatch;
       },
       #notPositiveDefinite -> {
-        err' = 2;
+        err' = #notPositiveDefinite;
       },
       l -> {
         out' = out.push(l);
       },
     };
   };
-  if res.err == 1 { #dimensionMismatch } else if res.err == 2 { #notPositiveDefinite } else { res.out }
+  match res.err {
+    #ok -> res.out,
+    #dimensionMismatch -> #dimensionMismatch,
+    #notPositiveDefinite -> #notPositiveDefinite,
+  }
 }
 
 /// Forward substitution solving `L @ y = b` for lower-triangular [l].
@@ -349,22 +353,26 @@ solve_spd(a: [[f64]], b: [f64]) -> [f64] | #dimensionMismatch | #notPositiveDefi
 bsolve_spd(as_: [[[f64]]], bs: [[f64]]) -> [[f64]] | #dimensionMismatch | #notPositiveDefinite {
   if as_.len != bs.len { #dimensionMismatch } else {
     res = loop i {
-      initial .err = 0;
+      initial .err: #ok | #dimensionMismatch | #notPositiveDefinite = #ok;
       initial .out: [[f64]] = [];
-      while i < as_.len && err == 0;
+      while i < as_.len && err == #ok;
       match solve_spd(as_[i] else #outOfBounds -> [], get_row(bs, i)) {
         #dimensionMismatch -> {
-          err' = 1;
+          err' = #dimensionMismatch;
         },
         #notPositiveDefinite -> {
-          err' = 2;
+          err' = #notPositiveDefinite;
         },
         x -> {
           out' = out.push(x);
         },
       };
     };
-    if res.err == 1 { #dimensionMismatch } else if res.err == 2 { #notPositiveDefinite } else { res.out }
+    match res.err {
+      #ok -> res.out,
+      #dimensionMismatch -> #dimensionMismatch,
+      #notPositiveDefinite -> #notPositiveDefinite,
+    }
   }
 }
 
@@ -437,20 +445,24 @@ qr_mgs(a: [[f64]]) -> QrResult | #dimensionMismatch | #singularMatrix {
 /// Batched Modified Gram-Schmidt QR decomposition over [batch].
 bqr_mgs(batch: [[[f64]]]) -> [QrResult] | #dimensionMismatch | #singularMatrix {
   res = loop i {
-    initial .err = 0;
+    initial .err: #ok | #dimensionMismatch | #singularMatrix = #ok;
     initial .out: [QrResult] = [];
-    while i < batch.len && err == 0;
+    while i < batch.len && err == #ok;
     match qr_mgs(batch[i] else #outOfBounds -> []) {
       #dimensionMismatch -> {
-        err' = 1;
+        err' = #dimensionMismatch;
       },
       #singularMatrix -> {
-        err' = 2;
+        err' = #singularMatrix;
       },
       qr -> {
         out' = out.push(qr);
       },
     };
   };
-  if res.err == 1 { #dimensionMismatch } else if res.err == 2 { #singularMatrix } else { res.out }
+  match res.err {
+    #ok -> res.out,
+    #dimensionMismatch -> #dimensionMismatch,
+    #singularMatrix -> #singularMatrix,
+  }
 }

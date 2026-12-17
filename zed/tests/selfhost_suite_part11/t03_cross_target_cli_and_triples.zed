@@ -10,15 +10,7 @@ struct ResolvedTarget {
   exe_ext: Utf8String,
 }
 
-local OBJ_ELF = 1;
-
-local OBJ_MACHO = 2;
-
-local OBJ_PE_COFF = 3;
-
-local OBJ_WASM = 4;
-
-local ASCII_DASH = 45;
+local OBJ_FMT = { #elf -> 1, #macho -> 2, #peCoff -> 3, #wasm -> 4, #asciiDash -> 45 };
 
 local TARGET_TRIPLE_IDS = {
   "x86_64-linux" -> 1,
@@ -45,49 +37,49 @@ resolve_target_triple(raw: Utf8String) -> ResolvedTarget | #unknownTarget = matc
   1 -> ResolvedTarget(
     target_id: "x86_64-linux",
     arch_bits: 64,
-    obj_fmt: OBJ_ELF,
+    obj_fmt: OBJ_FMT[#elf],
     is_wasi: false,
     exe_ext: "",
   ),
   2 -> ResolvedTarget(
     target_id: "aarch64-linux",
     arch_bits: 64,
-    obj_fmt: OBJ_ELF,
+    obj_fmt: OBJ_FMT[#elf],
     is_wasi: false,
     exe_ext: "",
   ),
   3 -> ResolvedTarget(
     target_id: "x86_64-macos",
     arch_bits: 64,
-    obj_fmt: OBJ_MACHO,
+    obj_fmt: OBJ_FMT[#macho],
     is_wasi: false,
     exe_ext: "",
   ),
   4 -> ResolvedTarget(
     target_id: "aarch64-macos",
     arch_bits: 64,
-    obj_fmt: OBJ_MACHO,
+    obj_fmt: OBJ_FMT[#macho],
     is_wasi: false,
     exe_ext: "",
   ),
   5 -> ResolvedTarget(
     target_id: "x86_64-windows",
     arch_bits: 64,
-    obj_fmt: OBJ_PE_COFF,
+    obj_fmt: OBJ_FMT[#peCoff],
     is_wasi: false,
     exe_ext: ".exe",
   ),
   6 -> ResolvedTarget(
     target_id: "aarch64-windows",
     arch_bits: 64,
-    obj_fmt: OBJ_PE_COFF,
+    obj_fmt: OBJ_FMT[#peCoff],
     is_wasi: false,
     exe_ext: ".exe",
   ),
   7 -> ResolvedTarget(
     target_id: "wasm32-wasi",
     arch_bits: 32,
-    obj_fmt: OBJ_WASM,
+    obj_fmt: OBJ_FMT[#wasm],
     is_wasi: true,
     exe_ext: ".wasm",
   ),
@@ -177,7 +169,7 @@ parse_cli_args(argv: [Utf8String]) -> CliParseState {
             rt -> st with { target = rt.target_id, wasi = st.wasi || rt.is_wasi },
           };
         }
-      } else if tok.byte_len > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == ASCII_DASH {
+      } else if tok.byte_len > 0 && (tok.byte_at(0) else #outOfBounds -> 0) == OBJ_FMT[#asciiDash] {
         idx' = idx + 1;
         st' = st with { err_code = 2 };
       } else {

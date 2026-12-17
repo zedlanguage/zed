@@ -5,7 +5,7 @@ import cert_codec.{decode_cert_bundle, encode_cert_bundle};
 
 import cert_fixtures.{
   ALL_KERNELS_MASK,
-  FIXTURE_TEXT_LEN,
+  FIXTURE_CFG,
   build_canonical_bundle,
   build_canonical_elf,
   flip_single_bit,
@@ -13,17 +13,12 @@ import cert_fixtures.{
 };
 
 import cert_format.{
-  CERT_FLAG_CRYPTOSAFE,
-  CERT_VERSION_1,
+  CERT_WIRE,
   CertBundle,
   CertHeader,
   EdgeFactHint,
-  ISA_AARCH64,
-  ISA_RISCV64,
-  ISA_X86_64,
-  KERNEL_BIT_LEAN_KERNEL,
-  KERNEL_BIT_NANODA,
-  KERNEL_BIT_NATIVE_DECIDE,
+  CERT_ISA,
+  CERT_KERNEL_BIT,
   PresburgerCert,
   PresburgerRow,
 };
@@ -34,11 +29,8 @@ import presburger_check.{verify_edge_fact, verify_presburger_cert};
 
 import verify_core.{VerifyOptions, format_report, verify_binary_and_cert};
 
-/// Byte offset inside synthetic ELF64 `.text` used for single-bit-flip tamper tests.
-TEXT_FLIP_OFF = 65;
-
-/// Default scale used in end-to-end certificate verification tests.
-TEST_SCALE = 4;
+/// End-to-end test fixture offset and scaling parameters.
+TEST_CFG = { #textFlipOff -> 65, #scale -> 4 };
 
 /// Verifies valid embedded `.zed.cert` binaries across x86-64, AArch64, and RISC-V.
 ///
@@ -46,9 +38,9 @@ TEST_SCALE = 4;
 /// `true` iff all 3 target ISAs verify with full 4-kernel attestation and strict `@cryptosafe`.
 test_valid_embedded_all_isas() -> bool {
   opts = VerifyOptions(strict_cryptosafe: true, require_kernels: ALL_KERNELS_MASK);
-  r1 = verify_binary_and_cert(build_canonical_elf(ISA_X86_64, TEST_SCALE), [], false, opts);
-  r2 = verify_binary_and_cert(build_canonical_elf(ISA_AARCH64, TEST_SCALE), [], false, opts);
-  r3 = verify_binary_and_cert(build_canonical_elf(ISA_RISCV64, TEST_SCALE), [], false, opts);
+  r1 = verify_binary_and_cert(build_canonical_elf(CERT_ISA[#x86_64], TEST_CFG[#scale]), [], false, opts);
+  r2 = verify_binary_and_cert(build_canonical_elf(CERT_ISA[#aarch64], TEST_CFG[#scale]), [], false, opts);
+  r3 = verify_binary_and_cert(build_canonical_elf(CERT_ISA[#riscv64], TEST_CFG[#scale]), [], false, opts);
   r1.ok
     && r1.status_code == "ok"
     && r1.isa_name == "x86_64"
@@ -63,9 +55,9 @@ test_valid_embedded_all_isas() -> bool {
 /// ## Returns
 /// `true` iff missing embedded cert fails closed and explicit sidecar cert succeeds.
 test_sidecar_cert_and_missing_cert() -> bool {
-  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  text = make_text_bytes(FIXTURE_CFG[#textLen], 0, []);
   elf_no_cert = build_synthetic_elf64(text, []);
-  bundle = build_canonical_bundle(text, ISA_X86_64, TEST_SCALE);
+  bundle = build_canonical_bundle(text, CERT_ISA[#x86_64], TEST_CFG[#scale]);
   cert_bytes = encode_cert_bundle(bundle);
   opts = VerifyOptions(strict_cryptosafe: true, require_kernels: ALL_KERNELS_MASK);
   r_miss = verify_binary_and_cert(elf_no_cert, [], false, opts);
@@ -79,13 +71,13 @@ test_sidecar_cert_and_missing_cert() -> bool {
 /// `true` iff every ELF corruption and single-bit-flip vector is rejected fail-closed.
 test_elf_fail_closed_and_bit_flip() -> bool {
   opts = VerifyOptions(strict_cryptosafe: true, require_kernels: 0);
-  valid_elf = build_canonical_elf(ISA_X86_64, TEST_SCALE);
+  valid_elf = build_canonical_elf(CERT_ISA[#x86_64], TEST_CFG[#scale]);
   r_trunc = verify_binary_and_cert([127, 69, 76, 70], [], false, opts);
   bad_magic_elf = flip_single_bit(valid_elf, 0, 0, []);
   r_magic = verify_binary_and_cert(bad_magic_elf, [], false, opts);
   bad_class_elf = flip_single_bit(valid_elf, 4, 0, []);
   r_hdr = verify_binary_and_cert(bad_class_elf, [], false, opts);
-  tampered_text = flip_single_bit(valid_elf, TEXT_FLIP_OFF, 0, []);
+  tampered_text = flip_single_bit(valid_elf, TEST_CFG[#textFlipOff], 0, []);
   r_flip = verify_binary_and_cert(tampered_text, [], false, opts);
   !r_trunc.ok
     && r_trunc.status_code == "elf_truncated"
@@ -103,9 +95,9 @@ test_elf_fail_closed_and_bit_flip() -> bool {
 /// ## Returns
 /// `true` iff every certificate wire-format and attestation tamper is rejected.
 test_cert_wire_and_kernel_attestation() -> bool {
-  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
+  text = make_text_bytes(FIXTURE_CFG[#textLen], 0, []);
   elf_no_cert = build_synthetic_elf64(text, []);
-  bundle = build_canonical_bundle(text, ISA_AARCH64, 2);
+  bundle = build_canonical_bundle(text, CERT_ISA[#aarch64], 2);
   cert = encode_cert_bundle(bundle);
   bad_magic = flip_single_bit(cert, 0, 0, []);
   bad_ver = flip_single_bit(cert, 5, 0, []);
@@ -115,16 +107,16 @@ test_cert_wire_and_kernel_attestation() -> bool {
   r_ver = verify_binary_and_cert(elf_no_cert, bad_ver, true, opts);
   r_trail = verify_binary_and_cert(elf_no_cert, trailing, true, opts);
   partial_hdr = CertHeader(
-    version: CERT_VERSION_1,
-    isa: ISA_AARCH64,
-    flags: CERT_FLAG_CRYPTOSAFE,
+    version: CERT_WIRE[#version1],
+    isa: CERT_ISA[#aarch64],
+    flags: CERT_WIRE[#flagCryptosafe],
     text_digest: bundle.header.text_digest,
     text_len: bundle.header.text_len,
     presburger_count: bundle.presburger.len,
     edge_fact_count: bundle.edge_facts.len,
     mop_count: bundle.mops.len,
     rel_seg_count: bundle.rel_segments.len,
-    kernel_mask: KERNEL_BIT_NATIVE_DECIDE + KERNEL_BIT_LEAN_KERNEL,
+    kernel_mask: CERT_KERNEL_BIT[#nativeDecide] + CERT_KERNEL_BIT[#leanKernel],
   );
   partial_cert = encode_cert_bundle(
     CertBundle(
@@ -135,7 +127,7 @@ test_cert_wire_and_kernel_attestation() -> bool {
       rel_segments: bundle.rel_segments,
     ),
   );
-  opts_nanoda = VerifyOptions(strict_cryptosafe: false, require_kernels: KERNEL_BIT_NANODA);
+  opts_nanoda = VerifyOptions(strict_cryptosafe: false, require_kernels: CERT_KERNEL_BIT[#nanoda]);
   r_kern = verify_binary_and_cert(elf_no_cert, partial_cert, true, opts_nanoda);
   !r_magic.ok
     && r_magic.status_code == "cert_bad_magic"
@@ -229,16 +221,18 @@ test_edge_fact_checks() -> bool {
 /// ## Returns
 /// `true` iff round-trip decode matches and formatted reports are non-empty.
 test_codec_roundtrip_and_report_format() -> bool {
-  text = make_text_bytes(FIXTURE_TEXT_LEN, 0, []);
-  b0 = build_canonical_bundle(text, ISA_RISCV64, TEST_SCALE);
+  text = make_text_bytes(FIXTURE_CFG[#textLen], 0, []);
+  b0 = build_canonical_bundle(text, CERT_ISA[#riscv64], TEST_CFG[#scale]);
   raw = encode_cert_bundle(b0);
   dec_ok = match decode_cert_bundle(raw, 0, raw.len) {
-    #ok(b1) -> b1.header.isa == ISA_RISCV64 && b1.presburger.len == TEST_SCALE && b1.mops.len == TEST_SCALE,
+    #ok(b1) -> b1.header.isa == CERT_ISA[#riscv64]
+      && b1.presburger.len == TEST_CFG[#scale]
+      && b1.mops.len == TEST_CFG[#scale],
     _ -> false,
   };
-  elf = build_canonical_elf(ISA_RISCV64, TEST_SCALE);
+  elf = build_canonical_elf(CERT_ISA[#riscv64], TEST_CFG[#scale]);
   elf_ok = match parse_elf64(elf) {
-    #ok(info) -> info.text_len == FIXTURE_TEXT_LEN && info.has_cert_sec,
+    #ok(info) -> info.text_len == FIXTURE_CFG[#textLen] && info.has_cert_sec,
     _ -> false,
   };
   opts = VerifyOptions(strict_cryptosafe: true, require_kernels: ALL_KERNELS_MASK);

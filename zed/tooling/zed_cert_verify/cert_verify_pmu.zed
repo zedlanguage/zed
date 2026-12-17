@@ -5,22 +5,16 @@
 //! - Zero-allocation `MOp` structural + `RelSegment` verification (`bench_zero_mop_rel_replay`)
 //! - Full `MOp` + 1-bit `@cryptosafe` DOIT/DIT/`Zkt` trace verification (`bench_cryptosafe_trace_linear`)
 
-import cert_format.{EdgeFactHint, ISA_X86_64, MOpStep, PresburgerCert, PresburgerRow, RelSegment};
+import cert_format.{EdgeFactHint, CERT_ISA, MOpStep, PresburgerCert, PresburgerRow, RelSegment};
 
-import cryptosafe_trace.{CT_OP_ADD, CT_OP_MOV, CT_OP_XOR, verify_cryptosafe_trace};
+import cryptosafe_trace.{CT_OP, verify_cryptosafe_trace};
 
-import mop_check.{MOP_LOAD, MOP_NO_REG, MOP_SET_REG, verify_mop_step};
+import mop_check.{MOP_OP, MOP_LIMIT, verify_mop_step};
 
 import presburger_check.{verify_edge_fact, verify_presburger_cert};
 
-/// Cycle length of constant-time micro-op pattern used in linear PMU benchmarks.
-PMU_MOP_CYCLE = 3;
-
-/// Divisor used in synthetic Chvatal-Gomory cutting-plane benchmark certificates.
-PMU_CG_DIVISOR = 2;
-
-/// Congruence modulus used in synthetic `EdgeFactHint` benchmark records.
-PMU_EDGE_MOD = 4;
+/// Benchmark fixture sizing and modulus constants.
+PMU_CFG = { #mopCycle -> 3, #cgDivisor -> 2, #edgeMod -> 4 };
 
 /// Runs [n] independent cutting-plane Presburger + `EdgeFactHint` checks in `O(n)` work.
 ///
@@ -42,9 +36,9 @@ local presburger_edge_loop(idx: int, n: int, acc: int) -> int = if idx >= n { ac
     target_a2: 0,
     target_a3: 0,
     target_rhs: 5,
-    divisor: PMU_CG_DIVISOR,
+    divisor: PMU_CFG[#cgDivisor],
   );
-  ef = EdgeFactHint(pc: idx, reg: 1, lo: 0, hi: 64, modulus: PMU_EDGE_MOD, rem: 0);
+  ef = EdgeFactHint(pc: idx, reg: 1, lo: 0, hi: 64, modulus: PMU_CFG[#edgeMod], rem: 0);
   p_ok = if verify_presburger_cert(cert) == #ok then 1 else 0;
   e_ok = if verify_edge_fact(ef, n) == #ok then 1 else 0;
   presburger_edge_loop(idx + 1, n, acc + p_ok + e_ok)
@@ -69,42 +63,42 @@ bench_presburger_edge_linear(n: int) -> int = presburger_edge_loop(0, n, 0);
 /// ## Returns
 /// Total verified micro-op count (`n`).
 local mop_step_loop(idx: int, n: int, acc: int) -> int = if idx >= n { acc } else {
-  slot = idx mod PMU_MOP_CYCLE;
+  slot = idx mod PMU_CFG[#mopCycle];
   step = if slot == 0 {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: idx,
       dst: 1,
       src1: 0,
-      src2: MOP_NO_REG,
+      src2: MOP_LIMIT[#noReg],
       imm: 0,
-      op_code: CT_OP_MOV,
+      op_code: CT_OP[#mov],
       read_mask: 1,
       write_mask: 2,
       secret_init_mask: 0,
     )
   } else if slot == 1 {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: idx,
       dst: 2,
       src1: 1,
       src2: 0,
       imm: 0,
-      op_code: CT_OP_XOR,
+      op_code: CT_OP[#xor],
       read_mask: 3,
       write_mask: 4,
       secret_init_mask: 0,
     )
   } else {
     MOpStep(
-      kind: MOP_LOAD,
+      kind: MOP_OP[#load],
       pc: idx,
       dst: 3,
       src1: 0,
-      src2: MOP_NO_REG,
+      src2: MOP_LIMIT[#noReg],
       imm: 8,
-      op_code: CT_OP_MOV,
+      op_code: CT_OP[#mov],
       read_mask: 1,
       write_mask: 8,
       secret_init_mask: 0,
@@ -133,42 +127,42 @@ bench_mop_structural_linear(n: int) -> int = mop_step_loop(0, n, 0);
 /// ## Returns
 /// Valid `@cryptosafe` trace of length [n].
 local build_ct_trace_linear(idx: int, n: int, acc: [MOpStep]) -> [MOpStep] = if idx >= n { acc } else {
-  slot = idx mod PMU_MOP_CYCLE;
+  slot = idx mod PMU_CFG[#mopCycle];
   step = if idx == 0 {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: 0,
       dst: 1,
       src1: 0,
-      src2: MOP_NO_REG,
+      src2: MOP_LIMIT[#noReg],
       imm: 0,
-      op_code: CT_OP_MOV,
+      op_code: CT_OP[#mov],
       read_mask: 1,
       write_mask: 2,
       secret_init_mask: 2,
     )
   } else if slot == 1 {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: idx,
       dst: 2,
       src1: 1,
       src2: 0,
       imm: 0,
-      op_code: CT_OP_XOR,
+      op_code: CT_OP[#xor],
       read_mask: 3,
       write_mask: 4,
       secret_init_mask: 0,
     )
   } else {
     MOpStep(
-      kind: MOP_SET_REG,
+      kind: MOP_OP[#setReg],
       pc: idx,
       dst: 4,
       src1: 2,
       src2: 0,
       imm: 0,
-      op_code: CT_OP_ADD,
+      op_code: CT_OP[#add],
       read_mask: 5,
       write_mask: 16,
       secret_init_mask: 0,
@@ -186,7 +180,7 @@ local build_ct_trace_linear(idx: int, n: int, acc: [MOpStep]) -> [MOpStep] = if 
 /// [n] when `@cryptosafe` verification succeeds, else `0`.
 bench_cryptosafe_trace_linear(n: int) -> int {
   trace = build_ct_trace_linear(0, n, []);
-  if verify_cryptosafe_trace(ISA_X86_64, trace) == #ok then n else 0
+  if verify_cryptosafe_trace(CERT_ISA[#x86_64], trace) == #ok then n else 0
 }
 
 /// Functional sanity test pinning all PMU benchmark workloads.

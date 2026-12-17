@@ -79,17 +79,11 @@ hpack_decode_int(bs: [int], prefix_bits: int) -> DecInt | #badInt {
   }
 }
 
-local H2_HDR_BYTES = 9;
-
-local H2_FRAME_DATA = 0;
-
-local H2_FRAME_SETTINGS = 4;
-
-local H2_SETTINGS_ENTRY_BYTES = 6;
+local H2_CONST = { #hdrBytes -> 9, #frameData -> 0, #frameSettings -> 4, #settingsEntryBytes -> 6 };
 
 /// Parses a 9-byte HTTP/2 frame header and enforces `max_frame_size` and stream-0 rules.
 parse_h2_frame_hdr(bs: [int], max_frame_size: int) -> H2FrameHdr | #badH2Frame {
-  if bs.len < H2_HDR_BYTES { #badH2Frame } else {
+  if bs.len < H2_CONST[#hdrBytes] { #badH2Frame } else {
     flen = bitOr(bitOr(shl(gb(bs, 0), 16), shl(gb(bs, 1), 8)), gb(bs, 2));
     ft = gb(bs, 3);
     fl = gb(bs, 4);
@@ -97,8 +91,9 @@ parse_h2_frame_hdr(bs: [int], max_frame_size: int) -> H2FrameHdr | #badH2Frame {
       bitOr(shl(bitAnd(gb(bs, 5), 127), 24), shl(gb(bs, 6), 16)),
       bitOr(shl(gb(bs, 7), 8), gb(bs, 8)),
     );
-    bad_settings = ft == H2_FRAME_SETTINGS && (sid != 0 || flen mod H2_SETTINGS_ENTRY_BYTES != 0);
-    bad_data = ft == H2_FRAME_DATA && sid == 0;
+    bad_settings = ft == H2_CONST[#frameSettings]
+      && (sid != 0 || flen mod H2_CONST[#settingsEntryBytes] != 0);
+    bad_data = ft == H2_CONST[#frameData] && sid == 0;
     if flen > max_frame_size || bad_settings || bad_data { #badH2Frame } else {
       H2FrameHdr(length: flen, ftype: ft, flags: fl, stream_id: sid)
     }

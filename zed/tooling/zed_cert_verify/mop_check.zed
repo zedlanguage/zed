@@ -3,48 +3,27 @@
 
 import cert_format.{MOpStep, RelSegment};
 
-/// `MOp` kind discriminant for `#setReg`.
-MOP_SET_REG = 0;
+/// Micro-op kind discriminants for machine-operation trace verification.
+MOP_OP = {
+  #setReg -> 0,
+  #load -> 1,
+  #store -> 2,
+  #flags -> 3,
+  #branch -> 4,
+  #guard -> 5,
+  #opaque -> 6,
+  #sys -> 7,
+  #ite -> 8,
+};
 
-/// `MOp` kind discriminant for `#load`.
-MOP_LOAD = 1;
-
-/// `MOp` kind discriminant for `#store`.
-MOP_STORE = 2;
-
-/// `MOp` kind discriminant for `#flags`.
-MOP_FLAGS = 3;
-
-/// `MOp` kind discriminant for `#branch`.
-MOP_BRANCH = 4;
-
-/// `MOp` kind discriminant for `#guard`.
-MOP_GUARD = 5;
-
-/// `MOp` kind discriminant for `#opaque` (`unmodeledStep`).
-MOP_OPAQUE = 6;
-
-/// `MOp` kind discriminant for `#sys`.
-MOP_SYS = 7;
-
-/// `MOp` kind discriminant for `#ite` (branchless conditional select).
-MOP_ITE = 8;
-
-/// Sentinel indicating an unused register operand (`-1`).
-MOP_NO_REG = -1;
-
-/// Maximum architectural GPR index (`0..31`).
-MAX_ARCH_REG = 31;
-
-/// Bitmask of reserved frame/link/stack pointer registers (`SP = r31`, `LR = r30`, `FP = r29`) that an
-/// `#opaque` (`unmodeledStep`) instruction is forbidden from clobbering.
-RESERVED_FRAME_MASK = 1879048192;
-
-/// Bitmask of architectural general-purpose registers (`0..31` -> `2^32 - 1` capped to 30-bit safe mask).
-ALLOWED_OPAQUE_MASK = 536870911;
-
-/// Maximum permitted immediate stack/memory displacement magnitude (`1 MiB`).
-MAX_MEM_DISP = 1048576;
+/// Architectural register and memory-displacement limits for micro-op verification.
+MOP_LIMIT = {
+  #noReg -> -1,
+  #maxArchReg -> 31,
+  #reservedFrameMask -> 1879048192,
+  #allowedOpaqueMask -> 536870911,
+  #maxMemDisp -> 1048576,
+};
 
 /// Returns `true` when [reg] is a valid architectural register index (`0..MAX_ARCH_REG`).
 ///
@@ -53,7 +32,7 @@ MAX_MEM_DISP = 1048576;
 ///
 /// ## Returns
 /// `true` iff `0 <= reg <= MAX_ARCH_REG`.
-local is_valid_reg(reg: int) -> bool = reg >= 0 && reg <= MAX_ARCH_REG;
+local is_valid_reg(reg: int) -> bool = reg >= 0 && reg <= MOP_LIMIT[#maxArchReg];
 
 /// Returns `true` when [reg] is either `MOP_NO_REG` or a valid architectural register index.
 ///
@@ -62,7 +41,7 @@ local is_valid_reg(reg: int) -> bool = reg >= 0 && reg <= MAX_ARCH_REG;
 ///
 /// ## Returns
 /// `true` iff [reg] is `MOP_NO_REG` or in `0..MAX_ARCH_REG`.
-local is_opt_reg(reg: int) -> bool = reg == MOP_NO_REG || is_valid_reg(reg);
+local is_opt_reg(reg: int) -> bool = reg == MOP_LIMIT[#noReg] || is_valid_reg(reg);
 
 /// Returns `true` when [mask] contains no negative bits and stays within [allowed_mask].
 ///
@@ -90,26 +69,26 @@ verify_mop_step(m: MOpStep, expected_pc: int, mop_count: int) -> #ok
   | #badMopReg
   | #badBranchTarget
   | #badMemOffset
-  | #badOpaqueFootprint = if m.pc != expected_pc { #badMopPc } else if m.kind == MOP_SET_REG
-  || m.kind == MOP_ITE {
+  | #badOpaqueFootprint = if m.pc != expected_pc { #badMopPc } else if m.kind == MOP_OP[#setReg]
+  || m.kind == MOP_OP[#ite] {
   if is_valid_reg(m.dst) && is_opt_reg(m.src1) && is_opt_reg(m.src2) then #ok else #badMopReg
-} else if m.kind == MOP_LOAD {
+} else if m.kind == MOP_OP[#load] {
   if !is_valid_reg(m.dst) || !is_valid_reg(m.src1) || !is_opt_reg(m.src2) { #badMopReg } else if m.imm
-    < 0 - MAX_MEM_DISP
-    || m.imm > MAX_MEM_DISP { #badMemOffset } else { #ok }
-} else if m.kind == MOP_STORE {
-  if !is_valid_reg(m.src1) || !is_valid_reg(m.src2) { #badMopReg } else if m.imm < 0 - MAX_MEM_DISP
-    || m.imm > MAX_MEM_DISP { #badMemOffset } else { #ok }
-} else if m.kind == MOP_FLAGS {
+    < 0 - MOP_LIMIT[#maxMemDisp]
+    || m.imm > MOP_LIMIT[#maxMemDisp] { #badMemOffset } else { #ok }
+} else if m.kind == MOP_OP[#store] {
+  if !is_valid_reg(m.src1) || !is_valid_reg(m.src2) { #badMopReg } else if m.imm < 0 - MOP_LIMIT[#maxMemDisp]
+    || m.imm > MOP_LIMIT[#maxMemDisp] { #badMemOffset } else { #ok }
+} else if m.kind == MOP_OP[#flags] {
   if is_valid_reg(m.src1) && is_opt_reg(m.src2) then #ok else #badMopReg
-} else if m.kind == MOP_BRANCH {
+} else if m.kind == MOP_OP[#branch] {
   if m.imm < 0 || m.imm >= mop_count then #badBranchTarget else #ok
-} else if m.kind == MOP_GUARD { if is_opt_reg(m.src1) then #ok else #badMopReg } else if m.kind
-  == MOP_OPAQUE {
-  if mask_within(m.read_mask, ALLOWED_OPAQUE_MASK)
-    && mask_within(m.write_mask, ALLOWED_OPAQUE_MASK)
+} else if m.kind == MOP_OP[#guard] { if is_opt_reg(m.src1) then #ok else #badMopReg } else if m.kind
+  == MOP_OP[#opaque] {
+  if mask_within(m.read_mask, MOP_LIMIT[#allowedOpaqueMask])
+    && mask_within(m.write_mask, MOP_LIMIT[#allowedOpaqueMask])
     && (m.read_mask > 0 || m.write_mask > 0) { #ok } else { #badOpaqueFootprint }
-} else if m.kind == MOP_SYS {
+} else if m.kind == MOP_OP[#sys] {
   if is_opt_reg(m.dst) && is_opt_reg(m.src1) && is_opt_reg(m.src2) then #ok else #badMopReg
 } else { #badMopKind };
 

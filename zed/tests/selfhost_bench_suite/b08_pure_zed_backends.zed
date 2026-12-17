@@ -6,13 +6,12 @@
 //! - Ports: crates/zed-driver/tests/r9_wasm_full_scaling.rs
 //! - Ports: crates/zed-driver/tests/r10_abi_regalloc_sched_scaling.rs
 
-local X64_REX_W_BASE = 0x48;
-
-local ARM64_ADD_X_BASE = 0x8B00;
-
-local WASM_I32_ADD_OP = 0x6A;
-
-local KNUTH_MIX_32 = 2654435761;
+local BE_ENC = {
+  #x64RexWBase -> 0x48,
+  #arm64AddXBase -> 0x8B00,
+  #wasmI32AddOp -> 0x6A,
+  #knuthMix32 -> 2654435761,
+};
 
 /// O(1) calling-convention argument register class mapping (`0`=GP, `1`=FP, `2`=stack).
 bench_o1_abi_reg_class_map(n: int) -> int {
@@ -55,9 +54,9 @@ bench_zero_linear_scan_regalloc(n: int) -> int = regalloc_rec(0, if n < 0 then 0
 bench_alloc_x64_arm64_wasm_emit(n: int) -> int {
   count = if n < 1 then 1 else n;
   code = for i in 0..<count {
-    x64_b = bitOr(X64_REX_W_BASE, bitAnd(i, 7));
-    arm64_w = bitOr(ARM64_ADD_X_BASE, bitAnd(i, 31));
-    wasm_op = bitOr(WASM_I32_ADD_OP, bitAnd(i, 3));
+    x64_b = bitOr(BE_ENC[#x64RexWBase], bitAnd(i, 7));
+    arm64_w = bitOr(BE_ENC[#arm64AddXBase], bitAnd(i, 31));
+    wasm_op = bitOr(BE_ENC[#wasmI32AddOp], bitAnd(i, 3));
     bitXor(x64_b + arm64_w, wasm_op)
   };
   last = code[count - 1] else #outOfBounds -> 0;
@@ -72,7 +71,7 @@ bench_icf_section_hash_dedup(n: int) -> int {
     initial .folded = 0;
     while i < count;
     // 16 distinct canonical body hashes so duplicates fold in O(1) expected Map lookup.
-    h = i mod 16 * KNUTH_MIX_32;
+    h = i mod 16 * BE_ENC[#knuthMix32];
     exists = seen[h] else #notFound -> 0;
     seen' = if exists == 0 then seen.set(h, 1) else seen;
     folded' = if exists != 0 then folded + 1 else folded;

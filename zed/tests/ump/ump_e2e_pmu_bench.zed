@@ -4,26 +4,13 @@
 //! (Laws M1, M2a, M3), producer-consumer pipelines (Law M4), an `O(1)` `@cryptosafe` control, and fail-closed
 //! negative controls (quadratic work & unexpected allocation).
 
-/// Stride for distinct-key Law M1 map construction.
-local KEY_STRIDE = 3;
-
-/// Offset for distinct-key Law M1 map construction.
-local KEY_OFFSET = 7;
-
-/// Bucket count for overwrite-exact Law M2a and idempotent Set Law M3 benchmarks.
-local BUCKET_MOD = 8;
-
-/// Multiplier used in value updates.
-local VAL_MULT = 2;
-
-/// Sentinel returned when a lookup misses.
-local MISS_VAL = -1;
+local E2E_CFG = { #keyStride -> 3, #keyOffset -> 7, #bucketMod -> 8, #valMult -> 2, #missVal -> -1 };
 
 /// Helper mutating an array (invoked from both unique and aliased call sites).
 local helper_bump_arr(xs: [int], v: int) -> [int] {
   xs1 = xs.push(v);
   last = xs1.len - 1;
-  xs1.set(last, v * VAL_MULT) else #outOfBounds -> xs1
+  xs1.set(last, v * E2E_CFG[#valMult]) else #outOfBounds -> xs1
 }
 
 /// Constant-time `@cryptosafe` byte selector for the `O(1)` zero-alloc control.
@@ -41,7 +28,7 @@ local crypto_sel(
 local prod_seq(n: int) -> [int] = for i in 0..<n { i + 1 };
 
 /// Law M4 producer generating `2*i + 1`.
-local prod_odd(n: int) -> [int] = for i in 0..<n { i * VAL_MULT + 1 };
+local prod_odd(n: int) -> [int] = for i in 0..<n { i * E2E_CFG[#valMult] + 1 };
 
 /// Law M4 zipped dot product consumer.
 local zip_dot_sum(xs: [int], ys: [int]) -> int {
@@ -76,7 +63,7 @@ bench_alloc_unique_map_loop(n: int[0..=65536]) -> int {
   m1 = loop i {
     initial .m: Map(int, int) = Map();
     while i < n;
-    m' = m.set(i, i * VAL_MULT);
+    m' = m.set(i, i * E2E_CFG[#valMult]);
   }.m;
   m2 = loop i {
     initial .m = m1;
@@ -106,7 +93,7 @@ bench_alloc_m1_distinct_map_fold(n: int[0..=65536]) -> int {
   m = loop i {
     initial .acc: Map(int, int) = Map();
     while i < n;
-    acc' = acc.set(i * KEY_STRIDE + KEY_OFFSET, i + 1);
+    acc' = acc.set(i * E2E_CFG[#keyStride] + E2E_CFG[#keyOffset], i + 1);
   }.acc;
   m >< (+) else #empty -> 0
 }
@@ -116,9 +103,9 @@ bench_alloc_m2a_overwrite_query(n: int[0..=65536]) -> int {
   m = loop i {
     initial .acc: Map(int, int) = Map();
     while i < n;
-    acc' = acc.set(i mod BUCKET_MOD, i * VAL_MULT + 1);
+    acc' = acc.set(i mod E2E_CFG[#bucketMod], i * E2E_CFG[#valMult] + 1);
   }.acc;
-  m[0] else #notFound -> MISS_VAL
+  m[0] else #notFound -> E2E_CFG[#missVal]
 }
 
 /// Linear Law M3 idempotent `Set` build with duplicates -> fold (`MustAllocate`).
@@ -126,7 +113,7 @@ bench_alloc_m3_set_idempotent(n: int[0..=65536]) -> int {
   s = loop i {
     initial .acc: Set(int) = Set();
     while i < n;
-    acc' = acc.insert(i mod BUCKET_MOD);
+    acc' = acc.insert(i mod E2E_CFG[#bucketMod]);
   }.acc;
   s >< (+) else #empty -> 0
 }
@@ -144,7 +131,7 @@ bench_o1_cryptosafe_select(n: int[0..=65536]) -> int {
 bench_zero_scalar_prefix_sum(n: int[0..=65536]) -> int = loop i {
   initial .acc = 0;
   while i < n;
-  acc' = acc + (i * VAL_MULT + 1);
+  acc' = acc + (i * E2E_CFG[#valMult] + 1);
 }.acc;
 
 /// Fail-closed negative control: quadratic `O(n^2)` loop (exceeds `10.5x` work cap).

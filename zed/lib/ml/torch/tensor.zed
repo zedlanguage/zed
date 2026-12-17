@@ -333,8 +333,8 @@ broadcast_to(t: Tensor, target_shape: [int]) -> Tensor | #notBroadcastable {
   }
 }
 
-/// Internal broadcasted binary elementwise kernel (`op`: `0` add, `1` sub, `2` mul).
-local tensor_binop(a: Tensor, b: Tensor, op: int[0..=2]) -> Tensor | #notBroadcastable {
+/// Internal broadcasted binary elementwise kernel over `#add`, `#sub`, or `#mul`.
+local tensor_binop(a: Tensor, b: Tensor, op: #add | #sub | #mul) -> Tensor | #notBroadcastable {
   match broadcast_shapes(a.shape, b.shape) {
     #notBroadcastable -> #notBroadcastable,
     out_shape -> match broadcast_to(a, out_shape) {
@@ -348,7 +348,7 @@ local tensor_binop(a: Tensor, b: Tensor, op: int[0..=2]) -> Tensor | #notBroadca
             while i < n;
             x = get_f64(va.data, tensor_flat_offset(va, i));
             y = get_f64(vb.data, tensor_flat_offset(vb, i));
-            v = match op { 0 -> x + y, 1 -> x - y, 2 -> x * y };
+            v = match op { #add -> x + y, #sub -> x - y, #mul -> x * y };
             out' = out.push(v);
           }.out;
           Tensor(shape: out_shape, strides: contiguous_strides(out_shape), offset: 0, data: buf)
@@ -359,13 +359,13 @@ local tensor_binop(a: Tensor, b: Tensor, op: int[0..=2]) -> Tensor | #notBroadca
 }
 
 /// Broadcasted elementwise addition `a + b`.
-tensor_add(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, 0);
+tensor_add(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, #add);
 
 /// Broadcasted elementwise subtraction `a - b`.
-tensor_sub(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, 1);
+tensor_sub(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, #sub);
 
 /// Broadcasted elementwise multiplication `a * b`.
-tensor_mul(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, 2);
+tensor_mul(a: Tensor, b: Tensor) -> Tensor | #notBroadcastable = tensor_binop(a, b, #mul);
 
 /// Scales every element of [t] by scalar [s].
 tensor_scale(t: Tensor, s: f64) -> Tensor {

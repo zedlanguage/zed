@@ -1,0 +1,51 @@
+//! Core-0 Hardware-PMU `1x -> 8x` linear scaling benchmarks for `zed/lib/ml/torch/`.
+//!
+//! Verifies that `tensor_arange`, `tensor_add`, `tensor_scale`, `tensor_sum`, and `adamw_step` scale linearly
+//! in retired instructions and heap allocation bytes from `n` to `8 * n`.
+
+import optim.{AdamWConfig, adamw_init, adamw_step};
+
+import tensor.{tensor_add, tensor_arange, tensor_scale, tensor_sum};
+
+/// Linear `O(n)` elementwise tensor add + scale + reduction benchmark.
+///
+/// ## Params
+/// - [n]: Vector length (`n >= 1`).
+///
+/// ## Returns
+/// Deterministic truncated sum of `(a + b) * 0.5`.
+bench_alloc_torch_add_scale_sum(n: int[1..=65536]) -> int {
+  a = tensor_arange(n, 1.0, 0.25);
+  b = tensor_arange(n, 0.5, 0.125);
+  c = tensor_add(a, b) else #notBroadcastable -> a;
+  s = tensor_sum(tensor_scale(c, 0.5));
+  int(s) else #notFinite -> 0
+}
+
+/// Linear `O(n)` deterministic AdamW parameter-update benchmark.
+///
+/// ## Params
+/// - [n]: Parameter vector length (`n >= 1`).
+///
+/// ## Returns
+/// Deterministic truncated sum of updated parameter weights.
+bench_alloc_torch_adamw_step(n: int[1..=65536]) -> int {
+  params = tensor_arange(n, 1.0, 0.01);
+  grad = tensor_arange(n, 0.05, 0.001);
+  st = adamw_init(n);
+  cfg = AdamWConfig(lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 0.00000001, weight_decay: 0.01);
+  match adamw_step(params, grad, st, cfg) {
+    #shapeMismatch -> -1,
+    (p2, _) -> int(tensor_sum(p2)) else #notFinite -> 0,
+  }
+}
+
+/// Pins functional correctness of the `torch` PMU benchmark workloads.
+///
+/// ## Returns
+/// `true` iff both linear tensor and AdamW workloads produce expected finite results.
+test_torch_pmu_workloads() -> bool {
+  s1 = bench_alloc_torch_add_scale_sum(16);
+  s2 = bench_alloc_torch_adamw_step(16);
+  s1 > 0 && s2 > 0
+}

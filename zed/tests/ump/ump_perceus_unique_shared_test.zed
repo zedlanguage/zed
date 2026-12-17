@@ -2,29 +2,16 @@
 //! safety, polyvariant RC specialization, non-escaping aggregates, error restitution, `@fuel(n)` bounded
 //! recursion, `@cryptosafe` isolation, and `|||`/`&&&`.
 
-/// Named constants for test sizing and deterministic checks.
-local LOOP_STEPS = 16;
-
-/// Step count for recursive builder specialization tests.
-local REC_STEPS = 12;
-
-/// Fuel cap sufficient for normal completion.
-local FUEL_SUFFICIENT = 64;
-
-/// Tight fuel cap that deterministically triggers `#fuelExhausted`.
-local FUEL_EXHAUST_CAP = 5;
-
-/// Sentinel value returned on out-of-bounds or missing lookups.
-local MISSING_VAL = -1;
-
-/// Initial counter value for record update tests.
-local INIT_COUNT = 10;
-
-/// Increment delta used in record and array mutation loops.
-local DELTA_STEP = 3;
-
-/// Bitmask width for all nine Perceus test cases (`(1 << 9) - 1`).
-local ALL_PERCEUS_MASK = 511;
+local PERCEUS_CFG = {
+  #loopSteps -> 16,
+  #recSteps -> 12,
+  #fuelSufficient -> 64,
+  #fuelExhaustCap -> 5,
+  #missingVal -> -1,
+  #initCount -> 10,
+  #deltaStep -> 3,
+  #allMask -> 511,
+};
 
 /// Record used to test `with` updates, non-escaping lifecycles, and CoW snapshots.
 struct CounterBox { label: Utf8String, count: int, tags: [int] }
@@ -34,7 +21,7 @@ local build_unique_array(n: int) -> [int] {
   pushed = loop i {
     initial .xs: [int] = [];
     while i < n;
-    xs' = xs.push(i * DELTA_STEP);
+    xs' = xs.push(i * PERCEUS_CFG[#deltaStep]);
   }.xs;
   loop i {
     initial .ys = pushed;
@@ -56,7 +43,7 @@ local sum_array(xs: [int]) -> int = loop i {
 local append_and_bump(xs: [int], extra: int) -> [int] {
   xs1 = xs.push(extra);
   last_idx = xs1.len - 1;
-  xs1.set(last_idx, extra * DELTA_STEP) else #outOfBounds -> xs1
+  xs1.set(last_idx, extra * PERCEUS_CFG[#deltaStep]) else #outOfBounds -> xs1
 }
 
 /// Self-recursive builder called with both unique and shared accumulators (UMP-2 polyvariant).
@@ -69,7 +56,7 @@ local build_unique_map(n: int) -> Map(int, int) {
   m1 = loop i {
     initial .m: Map(int, int) = Map();
     while i < n;
-    m' = m.set(i, i * DELTA_STEP);
+    m' = m.set(i, i * PERCEUS_CFG[#deltaStep]);
   }.m;
   loop i {
     initial .m = m1;
@@ -89,7 +76,7 @@ local map_bump_key(m: Map(int, int), key: int, delta: int) -> Map(int, int) {
 local bump_box_loop(box: CounterBox, steps: int) -> CounterBox = loop i {
   initial .b = box;
   while i < steps;
-  b' = b with { count = b.count + DELTA_STEP, tags = b.tags.push(i) };
+  b' = b with { count = b.count + PERCEUS_CFG[#deltaStep], tags = b.tags.push(i) };
 }.b;
 
 /// Fallible map update returning `#badKey` or `#notFound` to exercise error restitution.
@@ -103,7 +90,7 @@ local non_escaping_score(seed: int) -> int {
   pair = (box.count, box.tags.len);
   (c, l) = pair;
   adder = (x: int) -> x + c + l;
-  adder(DELTA_STEP) + box.label.len
+  adder(PERCEUS_CFG[#deltaStep]) + box.label.len
 }
 
 /// Non-contractive Collatz recursion admitted via `@fuel(64)` returning `#fuelExhausted` on overrun.
@@ -111,7 +98,7 @@ local non_escaping_score(seed: int) -> int {
 local fueled_collatz_steps(n: int, fuel: int) -> int | #fuelExhausted = if n <= 1 { 0 } else if fuel <= 0 {
   #fuelExhausted
 } else {
-  next = if n mod 2 == 0 then n div 2 else n * DELTA_STEP + 1;
+  next = if n mod 2 == 0 then n div 2 else n * PERCEUS_CFG[#deltaStep] + 1;
   match fueled_collatz_steps(next, fuel - 1) { #fuelExhausted -> #fuelExhausted, steps -> steps + 1 }
 };
 
@@ -136,98 +123,108 @@ local array_has_gt(xs: [int], threshold: int) -> bool = loop i {
 
 /// Tests unique `Array` push/set loops vs. deliberately aliased CoW snapshots.
 test_unique_and_shared_array_cow() -> bool {
-  u = build_unique_array(LOOP_STEPS);
+  u = build_unique_array(PERCEUS_CFG[#loopSteps]);
   snap = u;
   mutated = loop i {
     initial .xs = u;
-    while i < LOOP_STEPS;
+    while i < PERCEUS_CFG[#loopSteps];
     xs' = xs.set(i, i) else #outOfBounds -> xs;
   }.xs;
-  snap_first = snap[0] else #outOfBounds -> MISSING_VAL;
-  snap_last = snap[LOOP_STEPS - 1] else #outOfBounds -> MISSING_VAL;
-  mut_last = mutated[LOOP_STEPS - 1] else #outOfBounds -> MISSING_VAL;
+  snap_first = snap[0] else #outOfBounds -> PERCEUS_CFG[#missingVal];
+  snap_last = snap[PERCEUS_CFG[#loopSteps] - 1] else #outOfBounds -> PERCEUS_CFG[#missingVal];
+  mut_last = mutated[PERCEUS_CFG[#loopSteps] - 1] else #outOfBounds -> PERCEUS_CFG[#missingVal];
   snap_first == 1
-    && snap_last == (LOOP_STEPS - 1) * DELTA_STEP + 1
-    && mut_last == LOOP_STEPS - 1
+    && snap_last == (PERCEUS_CFG[#loopSteps] - 1) * PERCEUS_CFG[#deltaStep] + 1
+    && mut_last == PERCEUS_CFG[#loopSteps] - 1
     && sum_array(snap) != sum_array(mutated)
 }
 
 /// Tests unique `Map` insert/overwrite loops vs. aliased CoW snapshots.
 test_unique_and_shared_map_cow() -> bool {
-  m_unique = build_unique_map(LOOP_STEPS);
+  m_unique = build_unique_map(PERCEUS_CFG[#loopSteps]);
   m_snap = m_unique;
   m_cow = loop i {
     initial .m = m_unique;
-    while i < LOOP_STEPS;
-    m' = m.set(i, i + INIT_COUNT);
+    while i < PERCEUS_CFG[#loopSteps];
+    m' = m.set(i, i + PERCEUS_CFG[#initCount]);
   }.m;
-  s0 = m_snap[0] else #notFound -> MISSING_VAL;
-  s_last = m_snap[LOOP_STEPS - 1] else #notFound -> MISSING_VAL;
-  c_last = m_cow[LOOP_STEPS - 1] else #notFound -> MISSING_VAL;
-  s0 == 1 && s_last == (LOOP_STEPS - 1) * DELTA_STEP + 1 && c_last == LOOP_STEPS - 1 + INIT_COUNT
+  s0 = m_snap[0] else #notFound -> PERCEUS_CFG[#missingVal];
+  s_last = m_snap[PERCEUS_CFG[#loopSteps] - 1] else #notFound -> PERCEUS_CFG[#missingVal];
+  c_last = m_cow[PERCEUS_CFG[#loopSteps] - 1] else #notFound -> PERCEUS_CFG[#missingVal];
+  s0 == 1
+    && s_last == (PERCEUS_CFG[#loopSteps] - 1) * PERCEUS_CFG[#deltaStep] + 1
+    && c_last == PERCEUS_CFG[#loopSteps] - 1 + PERCEUS_CFG[#initCount]
 }
 
 /// Tests unique `Record` `with` updates vs. aliased snapshot preservation.
 test_unique_and_shared_record_with() -> bool {
-  b0 = CounterBox(label: "box", count: INIT_COUNT, tags: []);
-  b1 = bump_box_loop(b0, REC_STEPS);
+  b0 = CounterBox(label: "box", count: PERCEUS_CFG[#initCount], tags: []);
+  b1 = bump_box_loop(b0, PERCEUS_CFG[#recSteps]);
   snap = b1;
-  b2 = b1 with { count = b1.count + 1, tags = b1.tags.push(INIT_COUNT) };
-  snap.count == INIT_COUNT + REC_STEPS * DELTA_STEP
-    && snap.tags.len == REC_STEPS
+  b2 = b1 with { count = b1.count + 1, tags = b1.tags.push(PERCEUS_CFG[#initCount]) };
+  snap.count == PERCEUS_CFG[#initCount] + PERCEUS_CFG[#recSteps] * PERCEUS_CFG[#deltaStep]
+    && snap.tags.len == PERCEUS_CFG[#recSteps]
     && b2.count == snap.count + 1
-    && b2.tags.len == REC_STEPS + 1
+    && b2.tags.len == PERCEUS_CFG[#recSteps] + 1
 }
 
 /// Tests UMP-2 polyvariant RC specialization on mixed unique + shared direct and recursive callers.
 test_polyvariant_mixed_unique_and_shared_callers() -> bool {
-  u_direct = append_and_bump([1, 2], DELTA_STEP);
+  u_direct = append_and_bump([1, 2], PERCEUS_CFG[#deltaStep]);
   shared_src = [1, 2];
-  s_direct = append_and_bump(shared_src, DELTA_STEP);
-  u_rec = rec_fill_array(REC_STEPS, []);
-  shared_seed = [INIT_COUNT];
-  s_rec = rec_fill_array(REC_STEPS, shared_seed);
-  m_u = map_bump_key(Map((0, INIT_COUNT)), 0, DELTA_STEP);
-  m_shared = Map((0, INIT_COUNT));
-  m_s = map_bump_key(m_shared, 0, DELTA_STEP);
-  (u_direct[2] else #outOfBounds -> MISSING_VAL) == DELTA_STEP * DELTA_STEP
-    && (s_direct[2] else #outOfBounds -> MISSING_VAL) == DELTA_STEP * DELTA_STEP
+  s_direct = append_and_bump(shared_src, PERCEUS_CFG[#deltaStep]);
+  u_rec = rec_fill_array(PERCEUS_CFG[#recSteps], []);
+  shared_seed = [PERCEUS_CFG[#initCount]];
+  s_rec = rec_fill_array(PERCEUS_CFG[#recSteps], shared_seed);
+  m_u = map_bump_key(Map((0, PERCEUS_CFG[#initCount])), 0, PERCEUS_CFG[#deltaStep]);
+  m_shared = Map((0, PERCEUS_CFG[#initCount]));
+  m_s = map_bump_key(m_shared, 0, PERCEUS_CFG[#deltaStep]);
+  (u_direct[2] else #outOfBounds -> PERCEUS_CFG[#missingVal])
+    == PERCEUS_CFG[#deltaStep] * PERCEUS_CFG[#deltaStep]
+    && (s_direct[2] else #outOfBounds -> PERCEUS_CFG[#missingVal])
+      == PERCEUS_CFG[#deltaStep] * PERCEUS_CFG[#deltaStep]
     && shared_src.len == 2
-    && u_rec.len == REC_STEPS
-    && s_rec.len == REC_STEPS + 1
+    && u_rec.len == PERCEUS_CFG[#recSteps]
+    && s_rec.len == PERCEUS_CFG[#recSteps] + 1
     && shared_seed.len == 1
-    && (m_u[0] else #notFound -> MISSING_VAL) == INIT_COUNT + DELTA_STEP
-    && (m_s[0] else #notFound -> MISSING_VAL) == INIT_COUNT + DELTA_STEP
-    && m_shared[0] == INIT_COUNT
+    && (m_u[0] else #notFound -> PERCEUS_CFG[#missingVal])
+      == PERCEUS_CFG[#initCount] + PERCEUS_CFG[#deltaStep]
+    && (m_s[0] else #notFound -> PERCEUS_CFG[#missingVal])
+      == PERCEUS_CFG[#initCount] + PERCEUS_CFG[#deltaStep]
+    && m_shared[0] == PERCEUS_CFG[#initCount]
 }
 
 /// Tests non-escaping record, tuple, and closure lifecycles.
 test_non_escaping_record_tuple_closure() -> bool {
-  score = non_escaping_score(INIT_COUNT);
-  score == INIT_COUNT + 2 + DELTA_STEP + 5
+  score = non_escaping_score(PERCEUS_CFG[#initCount]);
+  score == PERCEUS_CFG[#initCount] + 2 + PERCEUS_CFG[#deltaStep] + 5
 }
 
 /// Tests `else` error-restitution rollback on mutated arrays and maps without leaks.
 test_else_error_restitution_rollback() -> bool {
-  base_arr = [INIT_COUNT, INIT_COUNT + 1];
-  kept_arr = base_arr.set(LOOP_STEPS, 0) else #outOfBounds -> base_arr;
+  base_arr = [PERCEUS_CFG[#initCount], PERCEUS_CFG[#initCount] + 1];
+  kept_arr = base_arr.set(PERCEUS_CFG[#loopSteps], 0) else #outOfBounds -> base_arr;
   empty_arr: [int] = [];
   popped_empty = match empty_arr.pop() { #empty -> empty_arr, (rest, _) -> rest };
-  base_map = Map((0, INIT_COUNT), (1, INIT_COUNT + 1));
+  base_map = Map((0, PERCEUS_CFG[#initCount]), (1, PERCEUS_CFG[#initCount] + 1));
   m_after_bad = checked_map_put(base_map, -1, 0) else (#badKey | #notFound) -> base_map;
-  m_after_miss = checked_map_put(m_after_bad, LOOP_STEPS, 0) else (#badKey | #notFound) -> m_after_bad;
-  m_after_ok = checked_map_put(m_after_miss, 1, DELTA_STEP) else (#badKey | #notFound) -> m_after_miss;
+  m_after_miss = checked_map_put(m_after_bad, PERCEUS_CFG[#loopSteps], 0)
+    else (#badKey | #notFound) -> m_after_bad;
+  m_after_ok = checked_map_put(m_after_miss, 1, PERCEUS_CFG[#deltaStep])
+    else (#badKey | #notFound) -> m_after_miss;
   kept_arr.len == 2
     && popped_empty.len == 0
-    && (m_after_miss[1] else #notFound -> MISSING_VAL) == INIT_COUNT + 1
-    && (m_after_ok[1] else #notFound -> MISSING_VAL) == DELTA_STEP
+    && (m_after_miss[1] else #notFound -> PERCEUS_CFG[#missingVal]) == PERCEUS_CFG[#initCount] + 1
+    && (m_after_ok[1] else #notFound -> PERCEUS_CFG[#missingVal]) == PERCEUS_CFG[#deltaStep]
 }
 
 /// Tests `@fuel(n)` bounded recursion on both succeeding and exhausting paths.
 test_fuel_bounded_recursion() -> bool {
-  ok_steps = fueled_collatz_steps(INIT_COUNT, FUEL_SUFFICIENT) else #fuelExhausted -> MISSING_VAL;
-  exhaust_val = fueled_collatz_steps(INIT_COUNT, FUEL_EXHAUST_CAP) else #fuelExhausted -> MISSING_VAL;
-  ok_steps == 6 && exhaust_val == MISSING_VAL
+  ok_steps = fueled_collatz_steps(PERCEUS_CFG[#initCount], PERCEUS_CFG[#fuelSufficient])
+    else #fuelExhausted -> PERCEUS_CFG[#missingVal];
+  exhaust_val = fueled_collatz_steps(PERCEUS_CFG[#initCount], PERCEUS_CFG[#fuelExhaustCap])
+    else #fuelExhausted -> PERCEUS_CFG[#missingVal];
+  ok_steps == 6 && exhaust_val == PERCEUS_CFG[#missingVal]
 }
 
 /// Tests `@cryptosafe` secret-tainted branchless selection.
@@ -239,12 +236,13 @@ test_cryptosafe_secret_select() -> bool {
 
 /// Tests parallel `|||` and `&&&` short-circuiting with shared array captures.
 test_parallel_short_circuit_shared_captures() -> bool {
-  shared = build_unique_array(LOOP_STEPS);
-  p_or = true ||| array_has_gt(shared, INIT_COUNT);
-  p_and = false &&& array_has_gt(shared, INIT_COUNT);
-  p_both = array_has_gt(shared, INIT_COUNT) &&& shared.len == LOOP_STEPS;
-  p_either = array_has_gt(shared, LOOP_STEPS * INIT_COUNT) ||| array_has_gt(shared, DELTA_STEP);
-  p_or && !p_and && p_both && p_either && shared.len == LOOP_STEPS
+  shared = build_unique_array(PERCEUS_CFG[#loopSteps]);
+  p_or = true ||| array_has_gt(shared, PERCEUS_CFG[#initCount]);
+  p_and = false &&& array_has_gt(shared, PERCEUS_CFG[#initCount]);
+  p_both = array_has_gt(shared, PERCEUS_CFG[#initCount]) &&& shared.len == PERCEUS_CFG[#loopSteps];
+  p_either = array_has_gt(shared, PERCEUS_CFG[#loopSteps] * PERCEUS_CFG[#initCount])
+    ||| array_has_gt(shared, PERCEUS_CFG[#deltaStep]);
+  p_or && !p_and && p_both && p_either && shared.len == PERCEUS_CFG[#loopSteps]
 }
 
 /// Runs all nine Perceus UMP test predicates and returns a 9-bit pass bitmask (`511`).
@@ -259,5 +257,5 @@ ump_perceus_all_pass() -> int {
   b7 = if test_cryptosafe_secret_select() then 128 else 0;
   b8 = if test_parallel_short_circuit_shared_captures() then 256 else 0;
   total = b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8;
-  if total == ALL_PERCEUS_MASK then total else -total
+  if total == PERCEUS_CFG[#allMask] then total else -total
 }

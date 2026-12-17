@@ -3,33 +3,11 @@
 //! Covers deterministic micro-op structural checks, `unmodeledStep` opaque footprint soundness, `Meets` +
 //! `PartialEquiv` relational segments, and DOIT/DIT/`Zkt` constant-time trace verification.
 
-import cert_format.{ISA_AARCH64, ISA_RISCV64, ISA_X86_64, MOpStep, RelSegment};
+import cert_format.{CERT_ISA, MOpStep, RelSegment};
 
-import cryptosafe_trace.{
-  CT_OP_ADD,
-  CT_OP_CMP,
-  CT_OP_MOV,
-  CT_OP_SELECT,
-  VTIME_OP_DIV,
-  VTIME_OP_VAR_SHIFT,
-  verify_cryptosafe_trace,
-};
+import cryptosafe_trace.{CT_OP, verify_cryptosafe_trace};
 
-import mop_check.{
-  MOP_BRANCH,
-  MOP_FLAGS,
-  MOP_GUARD,
-  MOP_ITE,
-  MOP_LOAD,
-  MOP_NO_REG,
-  MOP_OPAQUE,
-  MOP_SET_REG,
-  MOP_STORE,
-  MOP_SYS,
-  RESERVED_FRAME_MASK,
-  verify_all_mops,
-  verify_rel_segments,
-};
+import mop_check.{MOP_OP, MOP_LIMIT, verify_all_mops, verify_rel_segments};
 
 /// Constructs a concise [MOpStep] for unit tests.
 ///
@@ -77,15 +55,17 @@ local mk_op(
 /// `true` iff valid micro-ops/segments pass and invalid footprints, branches, overlaps, or `Meets` fail.
 test_mop_and_rel_segment_checks() -> bool {
   valid_mops = [
-    mk_op(MOP_SET_REG, 0, 1, 0, MOP_NO_REG, 0, CT_OP_MOV, 1, 2, 0),
-    mk_op(MOP_FLAGS, 1, MOP_NO_REG, 1, 0, 0, CT_OP_CMP, 3, 0, 0),
-    mk_op(MOP_BRANCH, 2, MOP_NO_REG, 1, MOP_NO_REG, 4, CT_OP_CMP, 2, 0, 0),
-    mk_op(MOP_OPAQUE, 3, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 0),
-    mk_op(MOP_GUARD, 4, MOP_NO_REG, 2, MOP_NO_REG, 0, CT_OP_CMP, 4, 0, 0),
+    mk_op(MOP_OP[#setReg], 0, 1, 0, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 1, 2, 0),
+    mk_op(MOP_OP[#flags], 1, MOP_LIMIT[#noReg], 1, 0, 0, CT_OP[#cmp], 3, 0, 0),
+    mk_op(MOP_OP[#branch], 2, MOP_LIMIT[#noReg], 1, MOP_LIMIT[#noReg], 4, CT_OP[#cmp], 2, 0, 0),
+    mk_op(MOP_OP[#opaque], 3, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 2, 4, 0),
+    mk_op(MOP_OP[#guard], 4, MOP_LIMIT[#noReg], 2, MOP_LIMIT[#noReg], 0, CT_OP[#cmp], 4, 0, 0),
   ];
-  bad_opaque_empty = [mk_op(MOP_OPAQUE, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 0, 0, 0)];
-  bad_opaque_frame = [mk_op(MOP_OPAQUE, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, RESERVED_FRAME_MASK, 0)];
-  bad_br = [mk_op(MOP_BRANCH, 0, MOP_NO_REG, 0, MOP_NO_REG, 9, CT_OP_CMP, 1, 0, 0)];
+  bad_opaque_empty = [mk_op(MOP_OP[#opaque], 0, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 0, 0, 0)];
+  bad_opaque_frame = [
+    mk_op(MOP_OP[#opaque], 0, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 2, MOP_LIMIT[#reservedFrameMask], 0),
+  ];
+  bad_br = [mk_op(MOP_OP[#branch], 0, MOP_LIMIT[#noReg], 0, MOP_LIMIT[#noReg], 9, CT_OP[#cmp], 1, 0, 0)];
   ok_segs = [
     RelSegment(
       seg_id: 0,
@@ -157,30 +137,30 @@ test_mop_and_rel_segment_checks() -> bool {
 /// `true` iff constant-time `#ite` select passes and secret branch/load/div/syscall all fail closed.
 test_cryptosafe_trace_checks() -> bool {
   ok_ct = [
-    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
-    mk_op(MOP_ITE, 1, 3, 2, 0, 0, CT_OP_SELECT, 5, 8, 0),
-    mk_op(MOP_STORE, 2, MOP_NO_REG, 0, 3, 16, CT_OP_MOV, 9, 0, 0),
+    mk_op(MOP_OP[#setReg], 0, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 2, 4, 2),
+    mk_op(MOP_OP[#ite], 1, 3, 2, 0, 0, CT_OP[#select], 5, 8, 0),
+    mk_op(MOP_OP[#store], 2, MOP_LIMIT[#noReg], 0, 3, 16, CT_OP[#mov], 9, 0, 0),
   ];
   sec_br = [
-    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
-    mk_op(MOP_BRANCH, 1, MOP_NO_REG, 2, MOP_NO_REG, 0, CT_OP_CMP, 4, 0, 0),
+    mk_op(MOP_OP[#setReg], 0, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 2, 4, 2),
+    mk_op(MOP_OP[#branch], 1, MOP_LIMIT[#noReg], 2, MOP_LIMIT[#noReg], 0, CT_OP[#cmp], 4, 0, 0),
   ];
   sec_mem = [
-    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
-    mk_op(MOP_LOAD, 1, 3, 2, MOP_NO_REG, 0, CT_OP_MOV, 4, 8, 0),
+    mk_op(MOP_OP[#setReg], 0, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 2, 4, 2),
+    mk_op(MOP_OP[#load], 1, 3, 2, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 4, 8, 0),
   ];
-  vtime_div = [mk_op(MOP_SET_REG, 0, 2, 1, 0, 0, VTIME_OP_DIV, 3, 4, 2)];
-  vtime_sh = [mk_op(MOP_SET_REG, 0, 2, 1, 0, 0, VTIME_OP_VAR_SHIFT, 3, 4, 2)];
+  vtime_div = [mk_op(MOP_OP[#setReg], 0, 2, 1, 0, 0, CT_OP[#vtimeDiv], 3, 4, 2)];
+  vtime_sh = [mk_op(MOP_OP[#setReg], 0, 2, 1, 0, 0, CT_OP[#vtimeVarShift], 3, 4, 2)];
   sec_sys = [
-    mk_op(MOP_SET_REG, 0, 2, 1, MOP_NO_REG, 0, CT_OP_MOV, 2, 4, 2),
-    mk_op(MOP_SYS, 1, MOP_NO_REG, 2, MOP_NO_REG, 1, CT_OP_ADD, 4, 0, 0),
+    mk_op(MOP_OP[#setReg], 0, 2, 1, MOP_LIMIT[#noReg], 0, CT_OP[#mov], 2, 4, 2),
+    mk_op(MOP_OP[#sys], 1, MOP_LIMIT[#noReg], 2, MOP_LIMIT[#noReg], 1, CT_OP[#add], 4, 0, 0),
   ];
-  verify_cryptosafe_trace(ISA_X86_64, ok_ct) == #ok
-    && verify_cryptosafe_trace(ISA_AARCH64, ok_ct) == #ok
-    && verify_cryptosafe_trace(ISA_RISCV64, ok_ct) == #ok
-    && verify_cryptosafe_trace(ISA_X86_64, sec_br) == #secretBranch
-    && verify_cryptosafe_trace(ISA_AARCH64, sec_mem) == #secretMemoryAddress
-    && verify_cryptosafe_trace(ISA_RISCV64, vtime_div) == #nonConstantTimeOp
-    && verify_cryptosafe_trace(ISA_X86_64, vtime_sh) == #nonConstantTimeOp
-    && verify_cryptosafe_trace(ISA_X86_64, sec_sys) == #secretSyscall
+  verify_cryptosafe_trace(CERT_ISA[#x86_64], ok_ct) == #ok
+    && verify_cryptosafe_trace(CERT_ISA[#aarch64], ok_ct) == #ok
+    && verify_cryptosafe_trace(CERT_ISA[#riscv64], ok_ct) == #ok
+    && verify_cryptosafe_trace(CERT_ISA[#x86_64], sec_br) == #secretBranch
+    && verify_cryptosafe_trace(CERT_ISA[#aarch64], sec_mem) == #secretMemoryAddress
+    && verify_cryptosafe_trace(CERT_ISA[#riscv64], vtime_div) == #nonConstantTimeOp
+    && verify_cryptosafe_trace(CERT_ISA[#x86_64], vtime_sh) == #nonConstantTimeOp
+    && verify_cryptosafe_trace(CERT_ISA[#x86_64], sec_sys) == #secretSyscall
 }

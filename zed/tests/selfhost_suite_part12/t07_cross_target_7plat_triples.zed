@@ -5,20 +5,8 @@
 /// Resolved target metadata record for one of the 7 supported platforms.
 struct TargetSpec { id: int, ptr_bits: int, obj_fmt: int, linker_kind: int, diag_code: int }
 
-/// Object format enum codes: `1 = ELF64`, `2 = Mach-O64`, `3 = COFF/PE64`, `4 = Wasm32`.
-OBJ_ELF64 = 1;
-
-/// Mach-O 64-bit object format code.
-OBJ_MACHO64 = 2;
-
-/// COFF/PE 64-bit object format code.
-OBJ_PE64 = 3;
-
-/// WebAssembly 32-bit module format code.
-OBJ_WASM32 = 4;
-
-/// Deterministic error code for unknown target triples (`E_CLI_UNKNOWN_TARGET = 4001`).
-ERR_UNKNOWN_TARGET = 4001;
+/// Object file format tags and unknown-target sentinel.
+OBJ_FMT = { #elf64 -> 1, #macho64 -> 2, #pe64 -> 3, #wasm32 -> 4, #errUnknown -> 4001 };
 
 local TRIPLE_IDS = {
   "x86_64-linux" -> 1,
@@ -39,14 +27,14 @@ local TRIPLE_IDS = {
 
 /// Resolves a canonical platform triple string to its [TargetSpec] (or `diag_code = 4001`).
 resolve_triple(triple: Utf8String) -> TargetSpec = match TRIPLE_IDS[triple] else #notFound -> 0 {
-  1 -> TargetSpec(id: 1, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0),
-  2 -> TargetSpec(id: 2, ptr_bits: 64, obj_fmt: OBJ_ELF64, linker_kind: 1, diag_code: 0),
-  3 -> TargetSpec(id: 3, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0),
-  4 -> TargetSpec(id: 4, ptr_bits: 64, obj_fmt: OBJ_MACHO64, linker_kind: 2, diag_code: 0),
-  5 -> TargetSpec(id: 5, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0),
-  6 -> TargetSpec(id: 6, ptr_bits: 64, obj_fmt: OBJ_PE64, linker_kind: 3, diag_code: 0),
-  7 -> TargetSpec(id: 7, ptr_bits: 32, obj_fmt: OBJ_WASM32, linker_kind: 4, diag_code: 0),
-  _ -> TargetSpec(id: 0, ptr_bits: 0, obj_fmt: 0, linker_kind: 0, diag_code: ERR_UNKNOWN_TARGET),
+  1 -> TargetSpec(id: 1, ptr_bits: 64, obj_fmt: OBJ_FMT[#elf64], linker_kind: 1, diag_code: 0),
+  2 -> TargetSpec(id: 2, ptr_bits: 64, obj_fmt: OBJ_FMT[#elf64], linker_kind: 1, diag_code: 0),
+  3 -> TargetSpec(id: 3, ptr_bits: 64, obj_fmt: OBJ_FMT[#macho64], linker_kind: 2, diag_code: 0),
+  4 -> TargetSpec(id: 4, ptr_bits: 64, obj_fmt: OBJ_FMT[#macho64], linker_kind: 2, diag_code: 0),
+  5 -> TargetSpec(id: 5, ptr_bits: 64, obj_fmt: OBJ_FMT[#pe64], linker_kind: 3, diag_code: 0),
+  6 -> TargetSpec(id: 6, ptr_bits: 64, obj_fmt: OBJ_FMT[#pe64], linker_kind: 3, diag_code: 0),
+  7 -> TargetSpec(id: 7, ptr_bits: 32, obj_fmt: OBJ_FMT[#wasm32], linker_kind: 4, diag_code: 0),
+  _ -> TargetSpec(id: 0, ptr_bits: 0, obj_fmt: 0, linker_kind: 0, diag_code: OBJ_FMT[#errUnknown]),
 };
 
 /// Returns `true` when [triple] resolves cleanly to target id [want_id] and pointer width [want_bits].
@@ -89,7 +77,7 @@ check_all_seven_targets() -> bool {
 /// Verifies invalid, empty, and unsupported target triples fail closed with `ERR_UNKNOWN_TARGET`.
 check_invalid_triple_rejected(bad: Utf8String) -> bool {
   s = resolve_triple(bad);
-  s.id == 0 && s.diag_code == ERR_UNKNOWN_TARGET
+  s.id == 0 && s.diag_code == OBJ_FMT[#errUnknown]
 } test { "" -> true, "mips64-linux" -> true, "riscv32-unknown" -> true, "x86_64-freebsd" -> true }
 
 /// Entrypoint returning deterministic check count (`4`) for 4-way differential parity.

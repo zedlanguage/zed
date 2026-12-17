@@ -6,14 +6,7 @@
 
 import cert_codec.{decode_cert_bundle};
 
-import cert_format.{
-  CERT_FLAG_CRYPTOSAFE,
-  CertBundle,
-  ISA_AARCH64,
-  ISA_RISCV64,
-  ISA_X86_64,
-  compute_slice_digest,
-};
+import cert_format.{CERT_WIRE, CertBundle, CERT_ISA, compute_slice_digest};
 
 import cryptosafe_trace.{verify_cryptosafe_trace};
 
@@ -111,9 +104,8 @@ int_to_str(n: int) -> Utf8String = if n == 0 { "0" } else if n < 0 { "-" ++ int_
 ///
 /// ## Returns
 /// Canonical ISA name string.
-isa_to_name(isa: int) -> Utf8String = if isa == ISA_X86_64 { "x86_64" } else if isa == ISA_AARCH64 {
-  "aarch64"
-} else if isa == ISA_RISCV64 { "riscv64" } else { "unknown" };
+isa_to_name(isa: int) -> Utf8String = if isa == CERT_ISA[#x86_64] { "x86_64" } else if isa
+  == CERT_ISA[#aarch64] { "aarch64" } else if isa == CERT_ISA[#riscv64] { "riscv64" } else { "unknown" };
 
 /// Checks whether bitmask [have] contains every bit set in [req].
 ///
@@ -222,7 +214,7 @@ local verify_bundle_rel_and_ct(
     ),
     #relBadDigest -> fail_report("rel_bad_digest", hdr.isa, elf_info.text_len, text_digest, hdr.kernel_mask),
     #ok -> {
-      need_ct = opts.strict_cryptosafe || has_all_bits(hdr.flags, CERT_FLAG_CRYPTOSAFE);
+      need_ct = opts.strict_cryptosafe || has_all_bits(hdr.flags, CERT_WIRE[#flagCryptosafe]);
       if need_ct {
         match verify_cryptosafe_trace(hdr.isa, bundle.mops) {
           #nonConstantTimeOp -> fail_report(

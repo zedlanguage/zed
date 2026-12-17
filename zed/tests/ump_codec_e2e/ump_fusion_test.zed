@@ -3,27 +3,19 @@
 
 type LexTok = #num(int) | #opAdd | #opMul | #eof;
 
-local KEY_STRIDE = 7;
-
-local KEY_MOD = 31;
-
-local CHECKSUM_MOD = 1000003;
-
-local ASCII_ZERO = 48;
-
-local ASCII_NINE = 57;
-
-local ASCII_UPPER_A = 65;
-
-local ASCII_UPPER_F = 70;
-
-local ASCII_LOWER_A = 97;
-
-local ASCII_LOWER_F = 102;
-
-local HEX_BASE = 16;
-
-local VARINT_CONT = 128;
+local FUSE_CFG = {
+  #keyStride -> 7,
+  #keyMod -> 31,
+  #checksumMod -> 1000003,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiUpperA -> 65,
+  #asciiUpperF -> 70,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #hexBase -> 16,
+  #varintCont -> 128,
+};
 
 /// 1. UMP Map/Set Algebraic Fusion (Laws M1 distinct-insert fold, M2a/M2b overwrite/erase, M3 set
 ///    idempotence).
@@ -65,13 +57,13 @@ local m3_set_idempotent(n: int) -> int {
   s = loop i {
     initial acc: Set(int) = Set();
     while i < n;
-    k = i * KEY_STRIDE mod KEY_MOD;
+    k = i * FUSE_CFG[#keyStride] mod FUSE_CFG[#keyMod];
     acc' = acc.insert(k).insert(k);
     acc'
   };
   hits = loop i {
     initial cnt = 0;
-    while i < KEY_MOD;
+    while i < FUSE_CFG[#keyMod];
     cnt' = if s.contains(i) then cnt + 1 else cnt;
     cnt'
   };
@@ -173,10 +165,13 @@ test_m4_lexer_parser_product_fusion() -> bool {
 }
 
 /// 3. Multi-Stage Zero-Alloc Codec Pipeline: Hex (`2->1`) -> TLV Frame -> Checksum.
-local hex_nibble(b: int) -> int | #badEncoding = if b >= ASCII_ZERO && b <= ASCII_NINE {
-  b - ASCII_ZERO
-} else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + 10 } else if b >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + 10 } else { #badEncoding };
+local hex_nibble(b: int) -> int | #badEncoding = if b >= FUSE_CFG[#asciiZero] && b <= FUSE_CFG[#asciiNine] {
+  b - FUSE_CFG[#asciiZero]
+} else if b >= FUSE_CFG[#asciiUpperA] && b <= FUSE_CFG[#asciiUpperF] {
+  b - FUSE_CFG[#asciiUpperA] + 10
+} else if b >= FUSE_CFG[#asciiLowerA] && b <= FUSE_CFG[#asciiLowerF] {
+  b - FUSE_CFG[#asciiLowerA] + 10
+} else { #badEncoding };
 
 local hex_decode(raw: [int]) -> [int] | #badEncoding = if raw.len mod 2 != 0 { #badEncoding } else {
   pairs = raw.len div 2;
@@ -189,7 +184,7 @@ local hex_decode(raw: [int]) -> [int] | #badEncoding = if raw.len mod 2 != 0 { #
     if hi < 0 || lo < 0 {
       bad' = true;
     } else {
-      out' = out.push(hi * HEX_BASE + lo);
+      out' = out.push(hi * FUSE_CFG[#hexBase] + lo);
     };
     if bad' { #badEncoding } else { out' }
   }
@@ -211,7 +206,7 @@ local tlv_checksum(bytes: [int]) -> int = loop step {
       s' = s + (bytes[pos + 2 + j] else #outOfBounds -> 0);
       s'
     };
-    acc' = (acc + tag * 31 + body_sum) mod CHECKSUM_MOD;
+    acc' = (acc + tag * 31 + body_sum) mod FUSE_CFG[#checksumMod];
     pos' = end_pos;
   };
   acc'
@@ -244,9 +239,9 @@ local varint_fold(vals: [int]) -> int = loop i {
   initial acc = 0;
   while i < vals.len;
   v = vals[i] else #outOfBounds -> 0;
-  lo = v mod VARINT_CONT;
-  hi = v div VARINT_CONT;
-  acc' = (acc + lo + hi * VARINT_CONT) mod CHECKSUM_MOD;
+  lo = v mod FUSE_CFG[#varintCont];
+  hi = v div FUSE_CFG[#varintCont];
+  acc' = (acc + lo + hi * FUSE_CFG[#varintCont]) mod FUSE_CFG[#checksumMod];
   acc'
 };
 

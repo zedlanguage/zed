@@ -2,20 +2,11 @@
 //! termination, ambiguity detection), Euler-tour capture-avoiding rename invariants, and live-patch AST
 //! cursor & dirty-cone minimal invalidation (`PortCaps = []`).
 
-/// Edge label: lexical parent (`P`, specificity rank 1).
-EDGE_P = 1;
+/// Scope-graph edge kind tags.
+EDGE_KIND = { #p -> 1, #i -> 2, #w -> 3 };
 
-/// Edge label: explicit import (`I`, specificity rank 2).
-EDGE_I = 2;
-
-/// Edge label: wildcard import (`W`, specificity rank 3).
-EDGE_W = 3;
-
-/// Namespace tag: value namespace (`0`).
-NS_VAL = 0;
-
-/// Namespace tag: type namespace (`1`).
-NS_TYPE = 1;
+/// Scope-graph namespace tags.
+NS_KIND = { #val -> 0, #type -> 1 };
 
 /// Declaration binding inside a scope node.
 ///
@@ -62,7 +53,7 @@ mix_hash(val: int, child_sum: int) -> int = bitXor(
   shr(val, 3),
 ) test { (0, 0) -> 0, (1, 0) -> 1315423911, (0, 1) -> 2654435761 }
 
-/// Returns `true` iff scope/node [anc] is an ancestor of (or equal to) [desc] via Euler-tour intervals.
+/// Returns `true` iff scope/node [anc] is an ancestor of (or equal to) [child] via Euler-tour intervals.
 ///
 /// ## Params
 /// - [spans]: Per-node `[tin, tout]` Euler-tour table.
@@ -82,7 +73,7 @@ euler_is_ancestor(spans: [EulerSpan], anc: int, child: int) -> bool {
   ([EulerSpan(tin: 0, tout: 5), EulerSpan(tin: 1, tout: 2)], 1, 1) -> true,
 }
 
-/// Checks whether renaming binder at [binder_scope] to [new_name] would be captured by an existing
+/// Checks whether renaming binder at [binder_scope] to `new_name` would be captured by an existing
 /// declaration at [existing_scope] along the path to reference [ref_scope] (upper-bound capture guard).
 ///
 /// Capture occurs iff [existing_scope] is a strict descendant of [binder_scope] AND an ancestor of
@@ -92,7 +83,7 @@ euler_is_ancestor(spans: [EulerSpan], anc: int, child: int) -> bool {
 /// - [spans]: Euler-tour interval table.
 /// - [binder_scope]: Scope owning the binder being renamed.
 /// - [ref_scope]: Scope containing a reference to the binder.
-/// - [existing_scope]: Scope already declaring [new_name].
+/// - [existing_scope]: Scope already declaring `new_name`.
 ///
 /// ## Returns
 /// `true` iff renaming would cause variable capture or duplicate binding.
@@ -277,28 +268,28 @@ count_dirty(nodes: [AstNode]) -> int = loop i {
 test_scope_graph_specificity_and_namespace_isolation() -> bool {
   // Scopes: 0=block ->P 1=fn ->I 2=modA, 1 ->W 3=modB
   edges = [
-    Edge(src: 0, dst: 1, label: EDGE_P),
-    Edge(src: 1, dst: 2, label: EDGE_I),
-    Edge(src: 1, dst: 3, label: EDGE_W),
+    Edge(src: 0, dst: 1, label: EDGE_KIND[#p]),
+    Edge(src: 1, dst: 2, label: EDGE_KIND[#i]),
+    Edge(src: 1, dst: 3, label: EDGE_KIND[#w]),
   ];
   decls = [
-    Decl(scope: 0, ns: NS_VAL, name: 1, target: 100),
-    Decl(scope: 1, ns: NS_VAL, name: 1, target: 101),
-    Decl(scope: 1, ns: NS_TYPE, name: 1, target: 201),
-    Decl(scope: 2, ns: NS_VAL, name: 2, target: 102),
-    Decl(scope: 3, ns: NS_VAL, name: 2, target: 103),
-    Decl(scope: 3, ns: NS_VAL, name: 3, target: 104),
+    Decl(scope: 0, ns: NS_KIND[#val], name: 1, target: 100),
+    Decl(scope: 1, ns: NS_KIND[#val], name: 1, target: 101),
+    Decl(scope: 1, ns: NS_KIND[#type], name: 1, target: 201),
+    Decl(scope: 2, ns: NS_KIND[#val], name: 2, target: 102),
+    Decl(scope: 3, ns: NS_KIND[#val], name: 2, target: 103),
+    Decl(scope: 3, ns: NS_KIND[#val], name: 3, target: 104),
   ];
   // Local D beats parent P
-  r_d = match scope_resolve(decls, edges, 0, NS_VAL, 1) { 100 -> true, _ -> false };
+  r_d = match scope_resolve(decls, edges, 0, NS_KIND[#val], 1) { 100 -> true, _ -> false };
   // Type namespace is isolated from Value namespace (resolves to 201 in parent scope 1)
-  r_ty = match scope_resolve(decls, edges, 0, NS_TYPE, 1) { 201 -> true, _ -> false };
+  r_ty = match scope_resolve(decls, edges, 0, NS_KIND[#type], 1) { 201 -> true, _ -> false };
   // Explicit import I beats wildcard W
-  r_iw = match scope_resolve(decls, edges, 0, NS_VAL, 2) { 102 -> true, _ -> false };
+  r_iw = match scope_resolve(decls, edges, 0, NS_KIND[#val], 2) { 102 -> true, _ -> false };
   // Wildcard W resolves when no closer binding exists
-  r_w = match scope_resolve(decls, edges, 0, NS_VAL, 3) { 104 -> true, _ -> false };
+  r_w = match scope_resolve(decls, edges, 0, NS_KIND[#val], 3) { 104 -> true, _ -> false };
   // Unknown name fails closed with #unresolved
-  r_un = match scope_resolve(decls, edges, 0, NS_VAL, 99) { #unresolved -> true, _ -> false };
+  r_un = match scope_resolve(decls, edges, 0, NS_KIND[#val], 99) { #unresolved -> true, _ -> false };
   r_d && r_ty && r_iw && r_w && r_un
 }
 
@@ -306,19 +297,19 @@ test_scope_graph_specificity_and_namespace_isolation() -> bool {
 test_scope_graph_cycles_and_ambiguity() -> bool {
   // Cycle 0 ->I 1 ->I 0, plus two equal-rank wildcard imports 0 ->W 2 and 0 ->W 3
   edges = [
-    Edge(src: 0, dst: 1, label: EDGE_I),
-    Edge(src: 1, dst: 0, label: EDGE_I),
-    Edge(src: 0, dst: 2, label: EDGE_W),
-    Edge(src: 0, dst: 3, label: EDGE_W),
+    Edge(src: 0, dst: 1, label: EDGE_KIND[#i]),
+    Edge(src: 1, dst: 0, label: EDGE_KIND[#i]),
+    Edge(src: 0, dst: 2, label: EDGE_KIND[#w]),
+    Edge(src: 0, dst: 3, label: EDGE_KIND[#w]),
   ];
   decls = [
-    Decl(scope: 2, ns: NS_VAL, name: 7, target: 500),
-    Decl(scope: 3, ns: NS_VAL, name: 7, target: 501),
+    Decl(scope: 2, ns: NS_KIND[#val], name: 7, target: 500),
+    Decl(scope: 3, ns: NS_KIND[#val], name: 7, target: 501),
   ];
   // Cycle must terminate cleanly with #unresolved for missing name 42
-  cyc_ok = match scope_resolve(decls, edges, 0, NS_VAL, 42) { #unresolved -> true, _ -> false };
+  cyc_ok = match scope_resolve(decls, edges, 0, NS_KIND[#val], 42) { #unresolved -> true, _ -> false };
   // Equal-rank distinct targets in 2 and 3 must report #ambiguous
-  amb_ok = match scope_resolve(decls, edges, 0, NS_VAL, 7) { #ambiguous -> true, _ -> false };
+  amb_ok = match scope_resolve(decls, edges, 0, NS_KIND[#val], 7) { #ambiguous -> true, _ -> false };
   cyc_ok && amb_ok
 }
 

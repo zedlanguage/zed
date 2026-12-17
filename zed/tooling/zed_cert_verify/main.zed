@@ -9,28 +9,12 @@
 //! - `zed_cert_verify verify <bin> [--cert <p>] [--json] [--strict-cryptosafe] [--require-kernels <m>]`
 //! - `zed_cert_verify --self-check [--json]`
 
+import elf_reader.{ELF_HDR};
+
 import verify_core.{VerifyOptions, format_report, verify_binary_and_cert};
 
-/// Bitmask requiring all four proof kernels (Lean 4 + Rocq + Isabelle/HOL + Metamath Zero).
-KERNEL_ALL_MASK = 15;
-
-/// Exit code returned when certificate verification succeeds.
-EXIT_OK = 0;
-
-/// Exit code returned when certificate verification fails closed or CLI input is invalid.
-EXIT_FAIL = 1;
-
-/// Synthetic ELF magic byte 0 (`0x7f`) for lightweight CLI `--self-check`.
-ELF_MAGIC_0 = 127;
-
-/// Synthetic ELF magic byte 1 (`'E'`) for lightweight CLI `--self-check`.
-ELF_MAGIC_1 = 69;
-
-/// Synthetic ELF magic byte 2 (`'L'`) for lightweight CLI `--self-check`.
-ELF_MAGIC_2 = 76;
-
-/// Synthetic ELF magic byte 3 (`'F'`) for lightweight CLI `--self-check`.
-ELF_MAGIC_3 = 70;
+/// CLI exit codes and full four-kernel requirement bitmask.
+CLI_CONST = { #kernelAllMask -> 15, #exitOk -> 0, #exitFail -> 1 };
 
 /// Buffered CLI execution outcome returned to `main` for final stdio emission.
 ///
@@ -100,7 +84,7 @@ local parse_kernel_mask(s: Utf8String) -> int = match s {
   "13" -> 13,
   "14" -> 14,
   "15" -> 15,
-  "all" -> KERNEL_ALL_MASK,
+  "all" -> CLI_CONST[#kernelAllMask],
   _ -> -1,
 };
 
@@ -227,7 +211,7 @@ local parse_cli(args: [Utf8String]) -> CliConfig {
       has_cert: false,
       as_json: false,
       strict_cryptosafe: true,
-      require_kernels: KERNEL_ALL_MASK,
+      require_kernels: CLI_CONST[#kernelAllMask],
       error_msg: "",
     )
   } else {
@@ -251,7 +235,7 @@ local parse_cli(args: [Utf8String]) -> CliConfig {
         has_cert: false,
         as_json: false,
         strict_cryptosafe: true,
-        require_kernels: KERNEL_ALL_MASK,
+        require_kernels: CLI_CONST[#kernelAllMask],
         error_msg: "",
       );
       parse_flags(args, start + 1, base)
@@ -284,8 +268,13 @@ local parse_cli(args: [Utf8String]) -> CliConfig {
 /// ## Returns
 /// [CliOut] with `ok = true` iff both fail-closed negative probes reject with expected status codes.
 local run_self_check(as_json: bool) -> CliOut {
-  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: KERNEL_ALL_MASK);
-  r_small = verify_binary_and_cert([ELF_MAGIC_0, ELF_MAGIC_1, ELF_MAGIC_2, ELF_MAGIC_3], [], false, opts);
+  opts = VerifyOptions(strict_cryptosafe: true, require_kernels: CLI_CONST[#kernelAllMask]);
+  r_small = verify_binary_and_cert(
+    [ELF_HDR[#magic0], ELF_HDR[#magic1], ELF_HDR[#magic2], ELF_HDR[#magic3]],
+    [],
+    false,
+    opts,
+  );
   r_empty = verify_binary_and_cert([], [], false, opts);
   out = format_report(r_small, as_json) ++ format_report(r_empty, as_json);
   all_good = !r_small.ok
@@ -370,9 +359,9 @@ main(m: MainArgs) -> int {
   res = dispatch_cli(m.args);
   if len(res.stderr_text) > 0 {
     m.stderr <- res.stderr_text;
-    EXIT_FAIL
+    CLI_CONST[#exitFail]
   } else {
     m.stdout <- res.stdout_text;
-    if res.ok then EXIT_OK else EXIT_FAIL
+    if res.ok then CLI_CONST[#exitOk] else CLI_CONST[#exitFail]
   }
 }

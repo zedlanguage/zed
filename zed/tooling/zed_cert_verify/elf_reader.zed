@@ -5,73 +5,36 @@
 //! non-overlapping file ranges for all loadable/data sections before extracting `.text` and optional embedded
 //! `.zed.cert` payloads.
 
-import cert_format.{U32_BYTES, U64_BYTES, push_u32_le, push_u64_le, read_u32_le, read_u64_le, read_u8};
+import cert_format.{CERT_WIRE, push_u32_le, push_u64_le, read_u32_le, read_u64_le, read_u8};
 
-/// ELF magic byte 0 (`0x7F`).
-ELF_MAGIC_0 = 127;
+/// ELF64 header identification bytes and fixed header sizes.
+ELF_HDR = {
+  #magic0 -> 127,
+  #magic1 -> 69,
+  #magic2 -> 76,
+  #magic3 -> 70,
+  #class64 -> 2,
+  #dataLsb -> 1,
+  #ehdrSize -> 64,
+  #shdrSize -> 64,
+};
 
-/// ELF magic byte 1 (`'E'`).
-ELF_MAGIC_1 = 69;
+/// ELF64 section header type (`sh_type`) constants.
+ELF_SHT = { #null -> 0, #progbits -> 1, #strtab -> 3, #nobits -> 8 };
 
-/// ELF magic byte 2 (`'L'`).
-ELF_MAGIC_2 = 76;
-
-/// ELF magic byte 3 (`'F'`).
-ELF_MAGIC_3 = 70;
-
-/// ELF class constant for 64-bit objects (`ELFCLASS64`).
-ELF_CLASS_64 = 2;
-
-/// ELF data encoding constant for little-endian (`ELFDATA2LSB`).
-ELF_DATA_LSB = 1;
-
-/// Minimum and standard byte size of an ELF64 file header (`Ehdr`).
-ELF64_EHDR_SIZE = 64;
-
-/// Minimum and standard byte size of an ELF64 section header (`Shdr`).
-ELF64_SHDR_SIZE = 64;
-
-/// Section type discriminant for `SHT_NULL`.
-SHT_NULL = 0;
-
-/// Section type discriminant for `SHT_PROGBITS`.
-SHT_PROGBITS = 1;
-
-/// Section type discriminant for `SHT_STRTAB`.
-SHT_STRTAB = 3;
-
-/// Section type discriminant for `SHT_NOBITS` (occupies zero bytes in file).
-SHT_NOBITS = 8;
-
-/// Offset of `e_shoff` inside `Elf64_Ehdr`.
-EHDR_OFF_SHOFF = 40;
-
-/// Offset of `e_ehsize` inside `Elf64_Ehdr`.
-EHDR_OFF_EHSIZE = 52;
-
-/// Offset of `e_shentsize` inside `Elf64_Ehdr`.
-EHDR_OFF_SHENTSIZE = 58;
-
-/// Offset of `e_shnum` inside `Elf64_Ehdr`.
-EHDR_OFF_SHNUM = 60;
-
-/// Offset of `e_shstrndx` inside `Elf64_Ehdr`.
-EHDR_OFF_SHSTRNDX = 62;
-
-/// Offset of `sh_name` inside `Elf64_Shdr`.
-SHDR_OFF_NAME = 0;
-
-/// Offset of `sh_type` inside `Elf64_Shdr`.
-SHDR_OFF_TYPE = 4;
-
-/// Offset of `sh_offset` inside `Elf64_Shdr`.
-SHDR_OFF_OFFSET = 24;
-
-/// Offset of `sh_size` inside `Elf64_Shdr`.
-SHDR_OFF_SIZE = 32;
-
-/// Offset of `sh_addralign` inside `Elf64_Shdr`.
-SHDR_OFF_ALIGN = 48;
+/// Byte offsets inside ELF64 file and section headers.
+ELF_OFF = {
+  #ehdrShoff -> 40,
+  #ehdrEhsize -> 52,
+  #ehdrShentsize -> 58,
+  #ehdrShnum -> 60,
+  #ehdrShstrndx -> 62,
+  #shdrName -> 0,
+  #shdrType -> 4,
+  #shdrOffset -> 24,
+  #shdrSize -> 32,
+  #shdrAlign -> 48,
+};
 
 /// Extracted ELF64 section metadata and `.text` / `.zed.cert` slice descriptors.
 ///
@@ -218,33 +181,33 @@ parse_elf64(data: [int]) -> #ok(ElfImageInfo)
   | #elfBadAlign
   | #elfSectionOverlap
   | #elfMissingText {
-  if data.len < ELF64_EHDR_SIZE { #elfTruncated } else if read_u8(data, 0) != ELF_MAGIC_0
-    || read_u8(data, 1) != ELF_MAGIC_1
-    || read_u8(data, 2) != ELF_MAGIC_2
-    || read_u8(data, 3) != ELF_MAGIC_3 { #elfBadMagic } else if read_u8(data, 4) != ELF_CLASS_64
-    || read_u8(data, 5) != ELF_DATA_LSB { #elfBadHeader } else {
-    shoff = read_u64_le(data, EHDR_OFF_SHOFF);
-    ehsize = read_u16_le(data, EHDR_OFF_EHSIZE);
-    shentsize = read_u16_le(data, EHDR_OFF_SHENTSIZE);
-    shnum = read_u16_le(data, EHDR_OFF_SHNUM);
-    shstrndx = read_u16_le(data, EHDR_OFF_SHSTRNDX);
+  if data.len < ELF_HDR[#ehdrSize] { #elfTruncated } else if read_u8(data, 0) != ELF_HDR[#magic0]
+    || read_u8(data, 1) != ELF_HDR[#magic1]
+    || read_u8(data, 2) != ELF_HDR[#magic2]
+    || read_u8(data, 3) != ELF_HDR[#magic3] { #elfBadMagic } else if read_u8(data, 4) != ELF_HDR[#class64]
+    || read_u8(data, 5) != ELF_HDR[#dataLsb] { #elfBadHeader } else {
+    shoff = read_u64_le(data, ELF_OFF[#ehdrShoff]);
+    ehsize = read_u16_le(data, ELF_OFF[#ehdrEhsize]);
+    shentsize = read_u16_le(data, ELF_OFF[#ehdrShentsize]);
+    shnum = read_u16_le(data, ELF_OFF[#ehdrShnum]);
+    shstrndx = read_u16_le(data, ELF_OFF[#ehdrShstrndx]);
     sh_table_end = shoff + shnum * shentsize;
-    if ehsize < ELF64_EHDR_SIZE
-      || shentsize < ELF64_SHDR_SIZE
+    if ehsize < ELF_HDR[#ehdrSize]
+      || shentsize < ELF_HDR[#shdrSize]
       || shnum <= 0
       || shstrndx < 0
       || shstrndx >= shnum
-      || shoff < ELF64_EHDR_SIZE
+      || shoff < ELF_HDR[#ehdrSize]
       || sh_table_end > data.len { #elfBadHeader } else {
       str_sh = shoff + shstrndx * shentsize;
-      str_type = read_u32_le(data, str_sh + SHDR_OFF_TYPE);
-      str_off = read_u64_le(data, str_sh + SHDR_OFF_OFFSET);
-      str_size = read_u64_le(data, str_sh + SHDR_OFF_SIZE);
-      if str_type != SHT_STRTAB || str_off < ELF64_EHDR_SIZE || str_off + str_size > data.len {
+      str_type = read_u32_le(data, str_sh + ELF_OFF[#shdrType]);
+      str_off = read_u64_le(data, str_sh + ELF_OFF[#shdrOffset]);
+      str_size = read_u64_le(data, str_sh + ELF_OFF[#shdrSize]);
+      if str_type != ELF_SHT[#strtab] || str_off < ELF_HDR[#ehdrSize] || str_off + str_size > data.len {
         #elfSectionOob
       } else {
         init_spans = [
-          FileSpan(start: 0, end_off: ELF64_EHDR_SIZE),
+          FileSpan(start: 0, end_off: ELF_HDR[#ehdrSize]),
           FileSpan(start: shoff, end_off: sh_table_end),
         ];
         scan_sections(
@@ -309,13 +272,13 @@ local scan_sections(
   }
 } else {
   base = shoff + idx * shentsize;
-  sh_name = read_u32_le(data, base + SHDR_OFF_NAME);
-  sh_type = read_u32_le(data, base + SHDR_OFF_TYPE);
-  sec_off = read_u64_le(data, base + SHDR_OFF_OFFSET);
-  sec_size = read_u64_le(data, base + SHDR_OFF_SIZE);
-  sec_align = read_u64_le(data, base + SHDR_OFF_ALIGN);
-  if !is_valid_align(sec_align) { #elfBadAlign } else if sh_type == SHT_NULL
-    || sh_type == SHT_NOBITS
+  sh_name = read_u32_le(data, base + ELF_OFF[#shdrName]);
+  sh_type = read_u32_le(data, base + ELF_OFF[#shdrType]);
+  sec_off = read_u64_le(data, base + ELF_OFF[#shdrOffset]);
+  sec_size = read_u64_le(data, base + ELF_OFF[#shdrSize]);
+  sec_align = read_u64_le(data, base + ELF_OFF[#shdrAlign]);
+  if !is_valid_align(sec_align) { #elfBadAlign } else if sh_type == ELF_SHT[#null]
+    || sh_type == ELF_SHT[#nobits]
     || sec_size == 0 {
     scan_sections(
       data,
@@ -332,7 +295,7 @@ local scan_sections(
       cert_off,
       cert_len,
     )
-  } else if sec_off < ELF64_EHDR_SIZE || sec_size < 0 || sec_off + sec_size > data.len {
+  } else if sec_off < ELF_HDR[#ehdrSize] || sec_size < 0 || sec_off + sec_size > data.len {
     #elfSectionOob
   } else {
     sp = FileSpan(start: sec_off, end_off: sec_off + sec_size);
@@ -450,22 +413,30 @@ build_synthetic_elf64(text_bytes: [int], cert_bytes: [int]) -> [int] {
     116,
     0,
   ];
-  text_off = ELF64_EHDR_SIZE;
+  text_off = ELF_HDR[#ehdrSize];
   cert_off = text_off + text_bytes.len;
   str_off = cert_off + cert_bytes.len;
   shoff = str_off + shstrtab.len;
   // 64-byte Elf64_Ehdr
-  e0 = [ELF_MAGIC_0, ELF_MAGIC_1, ELF_MAGIC_2, ELF_MAGIC_3, ELF_CLASS_64, ELF_DATA_LSB, 1];
+  e0 = [
+    ELF_HDR[#magic0],
+    ELF_HDR[#magic1],
+    ELF_HDR[#magic2],
+    ELF_HDR[#magic3],
+    ELF_HDR[#class64],
+    ELF_HDR[#dataLsb],
+    1,
+  ];
   e1 = push_zeros(e0, 9);
   e2 = push_u32_le(push_u16_le(push_u16_le(e1, 2), 62), 1);
   e3 = push_u64_le(push_u64_le(push_u64_le(e2, 0), 0), shoff);
-  e4 = push_u16_le(push_u16_le(push_u32_le(e3, 0), ELF64_EHDR_SIZE), 0);
-  e5 = push_u16_le(push_u16_le(push_u16_le(push_u16_le(e4, 0), ELF64_SHDR_SIZE), shnum), shstrndx);
+  e4 = push_u16_le(push_u16_le(push_u32_le(e3, 0), ELF_HDR[#ehdrSize]), 0);
+  e5 = push_u16_le(push_u16_le(push_u16_le(push_u16_le(e4, 0), ELF_HDR[#shdrSize]), shnum), shstrndx);
   body0 = append_bytes(e5, text_bytes, 0);
   body1 = append_bytes(body0, cert_bytes, 0);
   body2 = append_bytes(body1, shstrtab, 0);
-  s0 = push_shdr(body2, 0, SHT_NULL, 0, 0, 0);
-  s1 = push_shdr(s0, 1, SHT_PROGBITS, text_off, text_bytes.len, 16);
-  s2 = if has_cert then push_shdr(s1, 17, SHT_PROGBITS, cert_off, cert_bytes.len, 8) else s1;
-  push_shdr(s2, 7, SHT_STRTAB, str_off, shstrtab.len, 1)
+  s0 = push_shdr(body2, 0, ELF_SHT[#null], 0, 0, 0);
+  s1 = push_shdr(s0, 1, ELF_SHT[#progbits], text_off, text_bytes.len, 16);
+  s2 = if has_cert then push_shdr(s1, 17, ELF_SHT[#progbits], cert_off, cert_bytes.len, 8) else s1;
+  push_shdr(s2, 7, ELF_SHT[#strtab], str_off, shstrtab.len, 1)
 }

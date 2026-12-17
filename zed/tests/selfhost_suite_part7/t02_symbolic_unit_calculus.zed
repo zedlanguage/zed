@@ -2,20 +2,8 @@
 //! conservation (`m`, `s`, `m s^-1`, `m s^-2`, `kg m s^-2`, kinematics, harmonic oscillator, affine point vs
 //! delta discipline) (`PortCaps = []`).
 
-/// Symbolic AST node: `f64` constant.
-SYM_CONST = 0;
-
-/// Symbolic AST node: indeterminate variable `x`.
-SYM_VAR = 1;
-
-/// Symbolic AST node: `lhs + rhs`.
-SYM_ADD = 2;
-
-/// Symbolic AST node: `lhs * rhs`.
-SYM_MUL = 3;
-
-/// Symbolic AST node: `lhs ^ exp` (`exp >= 0` integer exponent in `ival`).
-SYM_POW = 4;
+/// Symbolic expression AST tags for unit calculus.
+SYM_OP = { #const -> 0, #var -> 1, #add -> 2, #mul -> 3, #pow -> 4 };
 
 /// Flat symbolic expression node.
 ///
@@ -44,7 +32,7 @@ local approx(a: f64, b: f64, tol: f64) -> bool = fabs(a - b) <= tol;
 
 /// Safe node lookup returning `SYM_CONST(0.0)` on out-of-bounds access.
 local gn(ns: [SymNode], idx: int) -> SymNode = ns[idx]
-  else #outOfBounds -> SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1);
+  else #outOfBounds -> SymNode(kind: SYM_OP[#const], fval: 0.0, ival: 0, lhs: -1, rhs: -1);
 
 /// Pushes [n] onto [ns] and returns the resulting [SymGraph].
 local push_n(ns: [SymNode], n: SymNode) -> SymGraph = SymGraph(nodes: ns.push(n), root: ns.len);
@@ -74,9 +62,10 @@ fpow_int(base: f64, exp: int) -> f64 = loop i {
 /// Exact `f64` value of the expression at [xv].
 sym_eval(ns: [SymNode], root: int, xv: f64) -> f64 {
   n = gn(ns, root);
-  if n.kind == SYM_CONST { n.fval } else if n.kind == SYM_VAR { xv } else if n.kind == SYM_ADD {
-    sym_eval(ns, n.lhs, xv) + sym_eval(ns, n.rhs, xv)
-  } else if n.kind == SYM_MUL { sym_eval(ns, n.lhs, xv) * sym_eval(ns, n.rhs, xv) } else {
+  if n.kind == SYM_OP[#const] { n.fval } else if n.kind == SYM_OP[#var] { xv } else if n.kind
+    == SYM_OP[#add] { sym_eval(ns, n.lhs, xv) + sym_eval(ns, n.rhs, xv) } else if n.kind == SYM_OP[#mul] {
+    sym_eval(ns, n.lhs, xv) * sym_eval(ns, n.rhs, xv)
+  } else {
     e = if n.ival < 0 then 0 else if n.ival > 32 then 32 else n.ival;
     fpow_int(sym_eval(ns, n.lhs, xv), e)
   }
@@ -93,31 +82,36 @@ sym_eval(ns: [SymNode], root: int, xv: f64) -> f64 {
 /// [SymGraph] representing `d/dx(root)`.
 sym_diff(ns: [SymNode], root: int, out: [SymNode]) -> SymGraph {
   n = gn(ns, root);
-  if n.kind == SYM_CONST {
-    push_n(out, SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1))
-  } else if n.kind == SYM_VAR {
-    push_n(out, SymNode(kind: SYM_CONST, fval: 1.0, ival: 0, lhs: -1, rhs: -1))
-  } else if n.kind == SYM_ADD {
+  if n.kind == SYM_OP[#const] {
+    push_n(out, SymNode(kind: SYM_OP[#const], fval: 0.0, ival: 0, lhs: -1, rhs: -1))
+  } else if n.kind == SYM_OP[#var] {
+    push_n(out, SymNode(kind: SYM_OP[#const], fval: 1.0, ival: 0, lhs: -1, rhs: -1))
+  } else if n.kind == SYM_OP[#add] {
     dl = sym_diff(ns, n.lhs, out);
     dr = sym_diff(ns, n.rhs, dl.nodes);
-    push_n(dr.nodes, SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: dl.root, rhs: dr.root))
-  } else if n.kind == SYM_MUL {
+    push_n(dr.nodes, SymNode(kind: SYM_OP[#add], fval: 0.0, ival: 0, lhs: dl.root, rhs: dr.root))
+  } else if n.kind == SYM_OP[#mul] {
     // (u * v)' = u' * v + u * v'
     du = sym_diff(ns, n.lhs, out);
     dv = sym_diff(ns, n.rhs, du.nodes);
     u_copy = sym_simplify(ns, n.lhs, dv.nodes);
     v_copy = sym_simplify(ns, n.rhs, u_copy.nodes);
-    t1 = push_n(v_copy.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: du.root, rhs: v_copy.root));
-    t2 = push_n(t1.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: u_copy.root, rhs: dv.root));
-    push_n(t2.nodes, SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: t1.root, rhs: t2.root))
-  } else if n.ival <= 0 { push_n(out, SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1)) } else {
+    t1 = push_n(
+      v_copy.nodes,
+      SymNode(kind: SYM_OP[#mul], fval: 0.0, ival: 0, lhs: du.root, rhs: v_copy.root),
+    );
+    t2 = push_n(t1.nodes, SymNode(kind: SYM_OP[#mul], fval: 0.0, ival: 0, lhs: u_copy.root, rhs: dv.root));
+    push_n(t2.nodes, SymNode(kind: SYM_OP[#add], fval: 0.0, ival: 0, lhs: t1.root, rhs: t2.root))
+  } else if n.ival <= 0 {
+    push_n(out, SymNode(kind: SYM_OP[#const], fval: 0.0, ival: 0, lhs: -1, rhs: -1))
+  } else {
     // (u^k)' = k * u^(k-1) * u'
     u_c = sym_simplify(ns, n.lhs, out);
     du = sym_diff(ns, n.lhs, u_c.nodes);
-    ck = push_n(du.nodes, SymNode(kind: SYM_CONST, fval: f64(n.ival), ival: 0, lhs: -1, rhs: -1));
-    pw = push_n(ck.nodes, SymNode(kind: SYM_POW, fval: 0.0, ival: n.ival - 1, lhs: u_c.root, rhs: -1));
-    t1 = push_n(pw.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: ck.root, rhs: pw.root));
-    push_n(t1.nodes, SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: t1.root, rhs: du.root))
+    ck = push_n(du.nodes, SymNode(kind: SYM_OP[#const], fval: f64(n.ival), ival: 0, lhs: -1, rhs: -1));
+    pw = push_n(ck.nodes, SymNode(kind: SYM_OP[#pow], fval: 0.0, ival: n.ival - 1, lhs: u_c.root, rhs: -1));
+    t1 = push_n(pw.nodes, SymNode(kind: SYM_OP[#mul], fval: 0.0, ival: 0, lhs: ck.root, rhs: pw.root));
+    push_n(t1.nodes, SymNode(kind: SYM_OP[#mul], fval: 0.0, ival: 0, lhs: t1.root, rhs: du.root))
   }
 }
 
@@ -132,33 +126,33 @@ sym_diff(ns: [SymNode], root: int, out: [SymNode]) -> SymGraph {
 /// Simplified [SymGraph].
 sym_simplify(ns: [SymNode], root: int, out: [SymNode]) -> SymGraph {
   n = gn(ns, root);
-  if n.kind == SYM_CONST || n.kind == SYM_VAR { push_n(out, n) } else if n.kind == SYM_POW {
+  if n.kind == SYM_OP[#const] || n.kind == SYM_OP[#var] { push_n(out, n) } else if n.kind == SYM_OP[#pow] {
     l = sym_simplify(ns, n.lhs, out);
     le = gn(l.nodes, l.root);
     if n.ival == 0 {
-      push_n(l.nodes, SymNode(kind: SYM_CONST, fval: 1.0, ival: 0, lhs: -1, rhs: -1))
-    } else if n.ival == 1 { SymGraph(nodes: l.nodes, root: l.root) } else if le.kind == SYM_CONST {
+      push_n(l.nodes, SymNode(kind: SYM_OP[#const], fval: 1.0, ival: 0, lhs: -1, rhs: -1))
+    } else if n.ival == 1 { SymGraph(nodes: l.nodes, root: l.root) } else if le.kind == SYM_OP[#const] {
       e = if n.ival < 0 then 0 else if n.ival > 32 then 32 else n.ival;
-      push_n(l.nodes, SymNode(kind: SYM_CONST, fval: fpow_int(le.fval, e), ival: 0, lhs: -1, rhs: -1))
-    } else { push_n(l.nodes, SymNode(kind: SYM_POW, fval: 0.0, ival: n.ival, lhs: l.root, rhs: -1)) }
+      push_n(l.nodes, SymNode(kind: SYM_OP[#const], fval: fpow_int(le.fval, e), ival: 0, lhs: -1, rhs: -1))
+    } else { push_n(l.nodes, SymNode(kind: SYM_OP[#pow], fval: 0.0, ival: n.ival, lhs: l.root, rhs: -1)) }
   } else {
     l = sym_simplify(ns, n.lhs, out);
     r = sym_simplify(ns, n.rhs, l.nodes);
     le = gn(r.nodes, l.root);
     re = gn(r.nodes, r.root);
-    if le.kind == SYM_CONST && re.kind == SYM_CONST {
-      v = if n.kind == SYM_ADD then le.fval + re.fval else le.fval * re.fval;
-      push_n(r.nodes, SymNode(kind: SYM_CONST, fval: v, ival: 0, lhs: -1, rhs: -1))
-    } else if n.kind == SYM_ADD && le.kind == SYM_CONST && le.fval == 0.0 {
+    if le.kind == SYM_OP[#const] && re.kind == SYM_OP[#const] {
+      v = if n.kind == SYM_OP[#add] then le.fval + re.fval else le.fval * re.fval;
+      push_n(r.nodes, SymNode(kind: SYM_OP[#const], fval: v, ival: 0, lhs: -1, rhs: -1))
+    } else if n.kind == SYM_OP[#add] && le.kind == SYM_OP[#const] && le.fval == 0.0 {
       SymGraph(nodes: r.nodes, root: r.root)
-    } else if n.kind == SYM_ADD && re.kind == SYM_CONST && re.fval == 0.0 {
+    } else if n.kind == SYM_OP[#add] && re.kind == SYM_OP[#const] && re.fval == 0.0 {
       SymGraph(nodes: r.nodes, root: l.root)
-    } else if n.kind == SYM_MUL
-      && (le.kind == SYM_CONST && le.fval == 0.0 || re.kind == SYM_CONST && re.fval == 0.0) {
-      push_n(r.nodes, SymNode(kind: SYM_CONST, fval: 0.0, ival: 0, lhs: -1, rhs: -1))
-    } else if n.kind == SYM_MUL && le.kind == SYM_CONST && le.fval == 1.0 {
+    } else if n.kind == SYM_OP[#mul]
+      && (le.kind == SYM_OP[#const] && le.fval == 0.0 || re.kind == SYM_OP[#const] && re.fval == 0.0) {
+      push_n(r.nodes, SymNode(kind: SYM_OP[#const], fval: 0.0, ival: 0, lhs: -1, rhs: -1))
+    } else if n.kind == SYM_OP[#mul] && le.kind == SYM_OP[#const] && le.fval == 1.0 {
       SymGraph(nodes: r.nodes, root: r.root)
-    } else if n.kind == SYM_MUL && re.kind == SYM_CONST && re.fval == 1.0 {
+    } else if n.kind == SYM_OP[#mul] && re.kind == SYM_OP[#const] && re.fval == 1.0 {
       SymGraph(nodes: r.nodes, root: l.root)
     } else { push_n(r.nodes, SymNode(kind: n.kind, fval: 0.0, ival: 0, lhs: l.root, rhs: r.root)) }
   }
@@ -284,15 +278,15 @@ affine_sub(a: AffineQty, b: AffineQty) -> AffineQty | #unitMismatch | #affineInv
 test_symbolic_diff_and_simplify() -> bool {
   // f(x) = 3 * x^3 + 2 * x + 5 => f'(x) = 9 * x^2 + 2
   ns = [
-    SymNode(kind: SYM_CONST, fval: 3.0, ival: 0, lhs: -1, rhs: -1),
-    SymNode(kind: SYM_VAR, fval: 0.0, ival: 0, lhs: -1, rhs: -1),
-    SymNode(kind: SYM_POW, fval: 0.0, ival: 3, lhs: 1, rhs: -1),
-    SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: 0, rhs: 2),
-    SymNode(kind: SYM_CONST, fval: 2.0, ival: 0, lhs: -1, rhs: -1),
-    SymNode(kind: SYM_MUL, fval: 0.0, ival: 0, lhs: 4, rhs: 1),
-    SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: 3, rhs: 5),
-    SymNode(kind: SYM_CONST, fval: 5.0, ival: 0, lhs: -1, rhs: -1),
-    SymNode(kind: SYM_ADD, fval: 0.0, ival: 0, lhs: 6, rhs: 7),
+    SymNode(kind: SYM_OP[#const], fval: 3.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_OP[#var], fval: 0.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_OP[#pow], fval: 0.0, ival: 3, lhs: 1, rhs: -1),
+    SymNode(kind: SYM_OP[#mul], fval: 0.0, ival: 0, lhs: 0, rhs: 2),
+    SymNode(kind: SYM_OP[#const], fval: 2.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_OP[#mul], fval: 0.0, ival: 0, lhs: 4, rhs: 1),
+    SymNode(kind: SYM_OP[#add], fval: 0.0, ival: 0, lhs: 3, rhs: 5),
+    SymNode(kind: SYM_OP[#const], fval: 5.0, ival: 0, lhs: -1, rhs: -1),
+    SymNode(kind: SYM_OP[#add], fval: 0.0, ival: 0, lhs: 6, rhs: 7),
   ];
   df_raw = sym_diff(ns, 8, []);
   df = sym_simplify(df_raw.nodes, df_raw.root, []);

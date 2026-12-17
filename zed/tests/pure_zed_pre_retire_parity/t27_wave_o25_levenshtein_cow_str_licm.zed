@@ -6,14 +6,7 @@
 /// Pair of original and CoW-updated arrays returned for isolation verification.
 type CowPair = { orig: [int], updated: [int] };
 
-/// ASCII code for lowercase `'a'`.
-local ASCII_LOWER_A = 97;
-
-/// ASCII code for lowercase `'z'`.
-local ASCII_LOWER_Z = 122;
-
-/// Number of lowercase English letters (`'a'..='z'`).
-local ALPHA_SPAN = 26;
+local ALPHA_CFG = { #lowerA -> 97, #lowerZ -> 122, #span -> 26 };
 
 /// Returns the minimum of three integers.
 min3(a: int, b: int, c: int) -> int {
@@ -70,7 +63,7 @@ count_lowercase_bytes(s: Utf8String, reps: int[1..=32]) -> int = loop r {
     initial acc = 0;
     while i < n;
     ch = bs[i] else #outOfBounds -> 0;
-    is_lo = ch >= ASCII_LOWER_A && ch <= ASCII_LOWER_Z;
+    is_lo = ch >= ALPHA_CFG[#lowerA] && ch <= ALPHA_CFG[#lowerZ];
     acc' = if is_lo { acc + 1 } else { acc };
     acc'
   };
@@ -133,7 +126,7 @@ test_o25_utf8_licm_and_byte_interval_join() -> bool {
   quad = count_lowercase_bytes(sample, 4);
   alpha = count_lowercase_bytes("abcdefghijklmnopqrstuvwxyz", 2);
   // "ed" (2) + "abcxyz" (6) = 8 lowercase bytes
-  once == 8 && quad == 32 && alpha == ALPHA_SPAN * 2
+  once == 8 && quad == 32 && alpha == ALPHA_CFG[#span] * 2
 }
 
 /// Verifies CoW shared-array isolation preserves the original array when a derived copy changes.

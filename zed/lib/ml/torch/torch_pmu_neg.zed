@@ -1,0 +1,49 @@
+//! Fail-closed quadratic negative control for `zed/lib/ml/torch/` PMU scaling.
+//!
+//! - expect-bench-fail: bench_zero_torch_quadratic_pairs WorkLimitExceeded
+//!
+//! Proves the hardware-PMU harness rejects an `O(n^2)` pairwise tensor scan (`~64x` retired instructions at
+//! `1x -> 8x`, failing the `10.5x` linear hard cap).
+
+/// Inner pairwise loop accumulating `(i + j) mod 7 == 0` over `j in [j, n)`.
+///
+/// ## Params
+/// - [i]: Outer index.
+/// - [j]: Inner index.
+/// - [n]: Problem size.
+/// - [acc]: Running match count.
+///
+/// ## Returns
+/// Accumulated pair count for row [i].
+local inner_pairs(i: int, j: int, n: int, acc: int) -> int = if j >= n { acc } else {
+  hit = if (i + j) mod 7 == 0 then 1 else 0;
+  inner_pairs(i, j + 1, n, acc + hit)
+};
+
+/// Outer `O(n^2)` pairwise scan (deliberate quadratic negative control).
+///
+/// ## Params
+/// - [i]: Current outer index.
+/// - [n]: Problem size.
+/// - [acc]: Running match count.
+///
+/// ## Returns
+/// Total matching pairs over `0 <= i < j < n`.
+local outer_pairs(i: int, n: int, acc: int) -> int = if i >= n { acc } else {
+  outer_pairs(i + 1, n, inner_pairs(i, i + 1, n, acc))
+};
+
+/// Deliberate quadratic negative control for `zedc bench --require-pmu`.
+///
+/// ## Params
+/// - [n]: Pairwise problem size.
+///
+/// ## Returns
+/// Total matching pairs.
+bench_zero_torch_quadratic_pairs(n: int[0..=65536]) -> int = outer_pairs(0, n, 0);
+
+/// Pins functional result of the quadratic negative control.
+///
+/// ## Returns
+/// `true` iff `bench_zero_torch_quadratic_pairs(8)` matches exact pair count `4`.
+test_torch_pmu_neg_result() -> bool = bench_zero_torch_quadratic_pairs(8) == 4;

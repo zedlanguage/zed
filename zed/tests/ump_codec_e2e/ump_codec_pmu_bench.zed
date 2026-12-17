@@ -4,21 +4,16 @@
 
 type LogicOp = #bic | #orn | #eon;
 
-local CHECKSUM_MOD = 1000003;
-
-local KEY_STRIDE = 7;
-
-local KEY_MOD = 251;
-
-local ASCII_ZERO = 48;
-
-local ASCII_NINE = 57;
-
-local ASCII_LOWER_A = 97;
-
-local ASCII_LOWER_F = 102;
-
-local HEX_BASE = 16;
+local BENCH_CFG = {
+  #checksumMod -> 1000003,
+  #keyStride -> 7,
+  #keyMod -> 251,
+  #asciiZero -> 48,
+  #asciiNine -> 57,
+  #asciiLowerA -> 97,
+  #asciiLowerF -> 102,
+  #hexBase -> 16,
+};
 
 local A64_LOGIC = { #bic -> 3, #orn -> 7, #eon -> 11 };
 
@@ -27,9 +22,11 @@ local op_for(i: int) -> LogicOp {
   if r == 0 then #bic else if r == 1 then #orn else #eon
 }
 
-local hex_nib(b: int) -> int = if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b
-  >= ASCII_LOWER_A
-  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + 10 } else { 0 };
+local hex_nib(b: int) -> int = if b >= BENCH_CFG[#asciiZero] && b <= BENCH_CFG[#asciiNine] {
+  b - BENCH_CFG[#asciiZero]
+} else if b >= BENCH_CFG[#asciiLowerA] && b <= BENCH_CFG[#asciiLowerF] {
+  b - BENCH_CFG[#asciiLowerA] + 10
+} else { 0 };
 
 /// 1. Linear Wave Q2 `.where` + `.whereMap` + `.partition` pipeline (`MustAllocate`, `O(n)`).
 bench_alloc_q2_where_partition(n: int) -> int {
@@ -49,7 +46,7 @@ bench_alloc_q2_where_partition(n: int) -> int {
 bench_zero_total_const_map_dispatch(n: int) -> int = loop i {
   initial acc = 0;
   while i < n;
-  acc' = (acc + A64_LOGIC[op_for(i)]) mod CHECKSUM_MOD;
+  acc' = (acc + A64_LOGIC[op_for(i)]) mod BENCH_CFG[#checksumMod];
   acc'
 };
 
@@ -64,7 +61,7 @@ bench_alloc_ump_map_set_fusion(n: int) -> int {
   s = loop i {
     initial acc: Set(int) = Set();
     while i < n;
-    k = i * KEY_STRIDE mod KEY_MOD;
+    k = i * BENCH_CFG[#keyStride] mod BENCH_CFG[#keyMod];
     acc' = acc.insert(k).insert(k);
     acc'
   };
@@ -84,10 +81,10 @@ bench_zero_m4_lexer_parser_fused(n: int) -> int = loop i {
   } else {
     v = i mod 7 + 1;
     if pending_mul {
-      acc' = (acc + v * 3) mod CHECKSUM_MOD;
+      acc' = (acc + v * 3) mod BENCH_CFG[#checksumMod];
       pending_mul' = false;
     } else {
-      acc' = (acc + v) mod CHECKSUM_MOD;
+      acc' = (acc + v) mod BENCH_CFG[#checksumMod];
     };
   };
   acc'
@@ -97,9 +94,11 @@ bench_zero_m4_lexer_parser_fused(n: int) -> int = loop i {
 bench_zero_multistage_hex_tlv_codec(n: int) -> int = loop i {
   initial acc = 0;
   while i < n;
-  tag = hex_nib(ASCII_ZERO + i mod 10) * HEX_BASE + hex_nib(ASCII_LOWER_A + i mod 6);
-  payload = hex_nib(ASCII_ZERO + (i + 3) mod 10) * HEX_BASE + hex_nib(ASCII_ZERO + (i + 5) mod 10);
-  acc' = (acc + tag * 31 + payload) mod CHECKSUM_MOD;
+  tag = hex_nib(BENCH_CFG[#asciiZero] + i mod 10) * BENCH_CFG[#hexBase]
+    + hex_nib(BENCH_CFG[#asciiLowerA] + i mod 6);
+  payload = hex_nib(BENCH_CFG[#asciiZero] + (i + 3) mod 10) * BENCH_CFG[#hexBase]
+    + hex_nib(BENCH_CFG[#asciiZero] + (i + 5) mod 10);
+  acc' = (acc + tag * 31 + payload) mod BENCH_CFG[#checksumMod];
   acc'
 };
 

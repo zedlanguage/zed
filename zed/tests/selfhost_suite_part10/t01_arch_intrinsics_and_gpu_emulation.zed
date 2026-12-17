@@ -2,26 +2,11 @@
 //! software-emulated numeric formats (`fp8` E4M3FN/E5M2, `fp4` E2M1, `bf16` RNE, sub-byte signed/unsigned
 //! ints `i1..i7`, `u1..u7`) with fail-closed `@cryptosafe` & NaN/Inf invariants (`PortCaps = []`).
 
-/// Architecture family: x86-64.
-ARCH_X64 = 0;
+/// Target architecture identifiers.
+ARCH = { #x64 -> 0, #arm64 -> 1, #wasm32 -> 2 };
 
-/// Architecture family: AArch64.
-ARCH_ARM64 = 1;
-
-/// Architecture family: WebAssembly 32-bit.
-ARCH_WASM32 = 2;
-
-/// CPU feature bitmask: x86-64 SSSE3 (`PSHUFB`).
-FEAT_SSSE3 = 1;
-
-/// CPU feature bitmask: x86-64 SSE4.1.
-FEAT_SSE41 = 2;
-
-/// CPU feature bitmask: x86-64 AVX2 / ARM64 NEON / Wasm SIMD128.
-FEAT_VEC128 = 4;
-
-/// CPU feature bitmask: x86-64 AVX-512 / ARM64 SVE.
-FEAT_VEC256 = 8;
+/// CPU SIMD feature bitmasks.
+FEAT = { #ssse3 -> 1, #sse41 -> 2, #vec128 -> 4, #vec256 -> 8 };
 
 /// Hardware capability descriptor for platform intrinsic dispatch.
 struct CpuCaps { arch: int, feats: int, is_cryptosafe: bool }
@@ -33,41 +18,41 @@ struct SimdTier { lanes: int, allow_pshufb: bool, allow_approx: bool }
 /// that `PSHUFB` requires `FEAT_SSSE3` rather than `FEAT_SSE41` as a proxy.
 select_simd_tier(caps: CpuCaps) -> SimdTier {
   has_ssse3 = caps.feats mod 2 == 1;
-  has_v128 = caps.feats div FEAT_VEC128 mod 2 == 1;
-  has_v256 = caps.feats div FEAT_VEC256 mod 2 == 1;
+  has_v128 = caps.feats div FEAT[#vec128] mod 2 == 1;
+  has_v256 = caps.feats div FEAT[#vec256] mod 2 == 1;
   if caps.is_cryptosafe { SimdTier(lanes: 1, allow_pshufb: false, allow_approx: false) } else if caps.arch
-    == ARCH_X64 {
+    == ARCH[#x64] {
     lanes = if has_v256 then 8 else if has_v128 then 4 else 1;
     SimdTier(lanes:, allow_pshufb: has_ssse3, allow_approx: true)
-  } else if caps.arch == ARCH_ARM64 {
+  } else if caps.arch == ARCH[#arm64] {
     lanes = if has_v256 then 4 else if has_v128 then 2 else 1;
     SimdTier(lanes:, allow_pshufb: false, allow_approx: true)
-  } else if caps.arch == ARCH_WASM32 {
+  } else if caps.arch == ARCH[#wasm32] {
     lanes = if has_v128 then 2 else 1;
     SimdTier(lanes:, allow_pshufb: false, allow_approx: false)
   } else { SimdTier(lanes: 1, allow_pshufb: false, allow_approx: false) }
 } test {
-  CpuCaps(arch: ARCH_X64, feats: FEAT_SSE41, is_cryptosafe: false) -> SimdTier(
+  CpuCaps(arch: ARCH[#x64], feats: FEAT[#sse41], is_cryptosafe: false) -> SimdTier(
     lanes: 1,
     allow_pshufb: false,
     allow_approx: true,
   ),
-  CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: false) -> SimdTier(
+  CpuCaps(arch: ARCH[#x64], feats: FEAT[#ssse3] + FEAT[#vec256], is_cryptosafe: false) -> SimdTier(
     lanes: 8,
     allow_pshufb: true,
     allow_approx: true,
   ),
-  CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: true) -> SimdTier(
+  CpuCaps(arch: ARCH[#x64], feats: FEAT[#ssse3] + FEAT[#vec256], is_cryptosafe: true) -> SimdTier(
     lanes: 1,
     allow_pshufb: false,
     allow_approx: false,
   ),
-  CpuCaps(arch: ARCH_ARM64, feats: FEAT_VEC128, is_cryptosafe: false) -> SimdTier(
+  CpuCaps(arch: ARCH[#arm64], feats: FEAT[#vec128], is_cryptosafe: false) -> SimdTier(
     lanes: 2,
     allow_pshufb: false,
     allow_approx: true,
   ),
-  CpuCaps(arch: ARCH_WASM32, feats: FEAT_VEC128, is_cryptosafe: false) -> SimdTier(
+  CpuCaps(arch: ARCH[#wasm32], feats: FEAT[#vec128], is_cryptosafe: false) -> SimdTier(
     lanes: 2,
     allow_pshufb: false,
     allow_approx: false,
@@ -172,11 +157,17 @@ f32_bits_to_bf16_rne(u32_bits: int) -> int {
 
 /// Verifies CPU feature-tier dispatch, SSSE3 vs SSE4.1 `PSHUFB` gating, and `@cryptosafe` downgrade.
 test_arch_simd_tier_and_cryptosafe_gating() -> bool {
-  t_sse41 = select_simd_tier(CpuCaps(arch: ARCH_X64, feats: FEAT_SSE41 + FEAT_VEC128, is_cryptosafe: false));
-  t_ssse3 = select_simd_tier(CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: false));
-  t_crypto = select_simd_tier(CpuCaps(arch: ARCH_X64, feats: FEAT_SSSE3 + FEAT_VEC256, is_cryptosafe: true));
-  t_arm = select_simd_tier(CpuCaps(arch: ARCH_ARM64, feats: FEAT_VEC256, is_cryptosafe: false));
-  t_wasm = select_simd_tier(CpuCaps(arch: ARCH_WASM32, feats: FEAT_VEC128, is_cryptosafe: false));
+  t_sse41 = select_simd_tier(
+    CpuCaps(arch: ARCH[#x64], feats: FEAT[#sse41] + FEAT[#vec128], is_cryptosafe: false),
+  );
+  t_ssse3 = select_simd_tier(
+    CpuCaps(arch: ARCH[#x64], feats: FEAT[#ssse3] + FEAT[#vec256], is_cryptosafe: false),
+  );
+  t_crypto = select_simd_tier(
+    CpuCaps(arch: ARCH[#x64], feats: FEAT[#ssse3] + FEAT[#vec256], is_cryptosafe: true),
+  );
+  t_arm = select_simd_tier(CpuCaps(arch: ARCH[#arm64], feats: FEAT[#vec256], is_cryptosafe: false));
+  t_wasm = select_simd_tier(CpuCaps(arch: ARCH[#wasm32], feats: FEAT[#vec128], is_cryptosafe: false));
   !t_sse41.allow_pshufb
     && t_sse41.lanes == 4
     && t_ssse3.allow_pshufb
