@@ -84,7 +84,11 @@ impl LowerExtState {
         let tier_index = TierVariantIndex::build(zir, clif.isa())?;
         let scalar = sr::build_scalar_ret_plan(zir, opt, &tail_borrow, &fueled_workers, rest_funcs);
         let frame_index = FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow);
-        let ump = ssa_ump_elide::UmpLowerState::build(zir, rc, &frame_index);
+        let ump = if opt.enabled {
+            ssa_ump_elide::UmpLowerState::build(zir, rc, &frame_index)
+        } else {
+            ssa_ump_elide::UmpLowerState::disabled()
+        };
         Ok(Self {
             frame_index,
             fueled_workers,

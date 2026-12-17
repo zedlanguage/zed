@@ -7,18 +7,21 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MachMemFlags, Value, types};
 use cranelift_module::Module;
-use zed_hash::{FastHashMap, FastHashSet};
+use zed_hash::FastHashSet;
 use zed_rt::heap::heap_unique_drop::env_assert_unique_enabled;
 use zed_rt::{ObjTag, tag};
 use zed_zir::{
-    ModuleRcPlan, NodeId, NodeKind, RcOp, RegionId, StaticMemoryPlan, ValueId, ValueOrigin,
-    ZirModule, plan_static_memory,
+    ModuleRcPlan, NodeId, RcOp, RegionId, StaticMemoryPlan, ValueId, ZirModule, plan_static_memory,
 };
 
 use crate::abi_map::SsaVal;
 use crate::ssa_flat_vec::{FLAT_RC_OFF, FLAT_TAG_OFF, FlatElemSsa, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 use crate::ssa_lower_frame::FrameLowerIndex;
+
+#[path = "ssa_ump_stack.rs"]
+mod stack;
+use stack::StackOriginTracker;
 
 /// Counters recording statically elided Perceus checks during module lowering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,50 +58,37 @@ pub(crate) struct UmpLowerState {
     pub(crate) plan: Option<StaticMemoryPlan>,
     pub(crate) poison_assert: bool,
     pub(crate) active_node: Option<NodeId>,
-    frame_excluded: FastHashSet<ValueId>,
-    func_stack_excluded: FastHashSet<ValueId>,
-    theta_of_body: FastHashMap<RegionId, NodeId>,
+    stack: StackOriginTracker,
     pub(crate) stats: UmpElisionStats,
 }
 
 impl UmpLowerState {
+    /// Returns a disabled no-op [`UmpLowerState`] when optimization is turned off.
+    pub(crate) fn disabled() -> Self {
+        Self::default()
+    }
+
     /// Builds a fail-closed [`UmpLowerState`] for `zir` and `rc`.
     pub(crate) fn build(zir: &ZirModule, rc: &ModuleRcPlan, frame_index: &FrameLowerIndex) -> Self {
         let plan = plan_static_memory(zir, rc).ok();
-        let mut frame_excluded = FastHashSet::default();
-        let mut theta_of_body = FastHashMap::default();
-        for (nid, node) in zir.nodes.iter_enumerated() {
-            match node.kind {
-                NodeKind::Lambda { .. } if frame_index.is_frame_callable(nid) => {
-                    for &ov in zir.node_outputs(nid).unwrap_or(&[]) {
-                        frame_excluded.insert(ov);
-                    }
-                }
-                NodeKind::Theta { body } => {
-                    theta_of_body.insert(body, nid);
-                }
-                _ => {}
-            }
-        }
+        let stack = StackOriginTracker::build(zir, frame_index);
         Self {
             plan,
             poison_assert: env_assert_unique_enabled(),
             active_node: None,
-            frame_excluded,
-            func_stack_excluded: FastHashSet::default(),
-            theta_of_body,
+            stack,
             stats: UmpElisionStats::default(),
         }
     }
 
     pub(crate) fn clear_func(&mut self) {
         self.active_node = None;
-        self.func_stack_excluded.clear();
+        self.stack.clear_func();
     }
 
     /// Marks `vid` as backed by a stack slot (`STACK_UNIQ_RC`) within the active function.
     pub(crate) fn mark_func_stack_resident(&mut self, vid: ValueId) {
-        self.func_stack_excluded.insert(vid);
+        self.stack.mark_func_stack_resident(vid);
     }
 
     pub(crate) fn is_stack_excluded(
@@ -107,77 +97,7 @@ impl UmpLowerState {
         o15b_stack_uniq: &FastHashSet<ValueId>,
         vid: ValueId,
     ) -> bool {
-        (!self.frame_excluded.is_empty()
-            || !self.func_stack_excluded.is_empty()
-            || !o15b_stack_uniq.is_empty())
-            && self.may_originate_on_stack(zir, o15b_stack_uniq, vid, 8)
-    }
-
-    fn may_originate_on_stack(
-        &self,
-        zir: &ZirModule,
-        o15b_ex: &FastHashSet<ValueId>,
-        vid: ValueId,
-        depth: u8,
-    ) -> bool {
-        if self.frame_excluded.contains(&vid)
-            || self.func_stack_excluded.contains(&vid)
-            || o15b_ex.contains(&vid)
-        {
-            return true;
-        }
-        let Some(vdef) = (depth > 0).then(|| zir.values.get(vid)).flatten() else {
-            return false;
-        };
-        let rec = |v: ValueId| self.may_originate_on_stack(zir, o15b_ex, v, depth - 1);
-        let reg_res = |r: RegionId, idx: usize| {
-            zir.regions
-                .get(r)
-                .and_then(|reg| reg.results.get(idx).copied())
-                .is_some_and(rec)
-        };
-        match vdef.origin {
-            ValueOrigin::RegionParam { index, .. } => {
-                self.theta_of_body.get(&vdef.region).is_some_and(|&nid| {
-                    zir.node_inputs(nid)
-                        .and_then(|ins| ins.get(index as usize).copied())
-                        .is_some_and(rec)
-                })
-            }
-            ValueOrigin::NodeOutput { node: nid, index } => {
-                let idx = index as usize;
-                match zir.nodes.get(nid).map(|n| (n.region, n.kind)) {
-                    Some((_, NodeKind::Gamma { branches })) => zir
-                        .gamma_branches(branches)
-                        .unwrap_or(&[])
-                        .iter()
-                        .any(|&br| reg_res(br, idx)),
-                    Some((_, NodeKind::Theta { body })) => reg_res(body, idx + 1),
-                    Some((
-                        _,
-                        NodeKind::ElseHandle {
-                            body,
-                            arms,
-                            default_arm,
-                        },
-                    )) => {
-                        reg_res(body, idx)
-                            || zir
-                                .else_arms(arms)
-                                .unwrap_or(&[])
-                                .iter()
-                                .any(|a| reg_res(a.handler, idx))
-                            || default_arm.is_some_and(|dr| reg_res(dr, idx))
-                    }
-                    Some((nreg, NodeKind::LoadParam { index: pi })) => zir
-                        .regions
-                        .get(nreg)
-                        .and_then(|r| r.params.get(pi as usize).copied())
-                        .is_some_and(rec),
-                    _ => false,
-                }
-            }
-        }
+        self.stack.is_stack_excluded(zir, o15b_stack_uniq, vid)
     }
 
     pub(crate) fn node_masks(&self, nid: NodeId, post: bool) -> UmpDropMasks {

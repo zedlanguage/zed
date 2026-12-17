@@ -40,8 +40,103 @@ fn stack_origin_tracks_gamma_load_param_and_depth_limit() -> Result<(), Box<dyn 
     let mut ex = FastHashSet::default();
     ex.insert(mps[0]);
     assert!(st.is_stack_excluded(&m, &ex, gm[0]));
-    assert!(!st.may_originate_on_stack(&m, &ex, gm[0], 0));
-    st.frame_excluded.insert(a0);
+    assert!(!st.stack.may_originate_on_stack(&m, &ex, gm[0], 0));
+    st.stack.frame_excluded.insert(a0);
     assert!(st.is_stack_excluded(&m, &FastHashSet::default(), a0));
+    assert!(UmpLowerState::disabled().plan.is_none());
+    Ok(())
+}
+
+#[test]
+fn stack_origin_tracks_gamma_branch_else_handle_record_and_push_params()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sp = Span::synthetic();
+    let mut it = Interner::new();
+    let f_main = it.intern("main");
+    let k_arr = it.intern("arr");
+    let err_a = it.intern("outOfBounds");
+    let af = EdgeFact::typed(ZirType::Array(Box::new(ZirType::Int)));
+    let bf = EdgeFact::typed(ZirType::Bool);
+    let ifact = EdgeFact::typed(ZirType::Int);
+    let mut mb = ModuleBuilder::new();
+    let (mf, mr, mps) = mb.begin_function(f_main, &[ParamSpec::new(bf)], true, sp)?;
+    mb.set_entry(mf);
+    let (_, a_empty) = mb.emit_prim(mr, PrimOp::ArrayMake, &[], af.clone(), sp)?;
+    let (_, b_empty) = mb.emit_prim(mr, PrimOp::ArrayMake, &[], af.clone(), sp)?;
+    let (gf, gfp) = mb.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(af.clone()), ParamSpec::new(af.clone())],
+    )?;
+    mb.set_region_results(gf, &[gfp[0]])?;
+    let (gt, gtp) = mb.create_region(
+        RegionKind::GammaBranch,
+        &[ParamSpec::new(af.clone()), ParamSpec::new(af.clone())],
+    )?;
+    mb.set_region_results(gt, &[gtp[1]])?;
+    let (_, gm) = mb.emit_gamma(
+        mr,
+        mps[0],
+        &[a_empty, b_empty],
+        &[gf, gt],
+        std::slice::from_ref(&af),
+        sp,
+    )?;
+    let (_, ka) = mb.emit_const(mr, ConstVal::Atom(k_arr), EdgeFact::unknown(), sp)?;
+    let (_, rec) = mb.emit_prim(
+        mr,
+        PrimOp::RecordMake,
+        &[ka, gm[0]],
+        EdgeFact::unknown(),
+        sp,
+    )?;
+    let (_, proj) = mb.emit_prim(mr, PrimOp::RecordGet(k_arr), &[rec], af.clone(), sp)?;
+    let (_, c1) = mb.emit_const(mr, ConstVal::Int(Int::from(1)), ifact, sp)?;
+    let (_, pushed) = mb.emit_prim(mr, PrimOp::ArrayPush, &[proj, c1], af.clone(), sp)?;
+    let (eb, ebp) = mb.create_region(RegionKind::ElseBody, &[ParamSpec::new(af.clone())])?;
+    mb.set_region_results(eb, &[ebp[0]])?;
+    let (eh, ehp) = mb.create_region(
+        RegionKind::ElseHandler,
+        &[
+            ParamSpec::new(EdgeFact::unknown()),
+            ParamSpec::new(af.clone()),
+        ],
+    )?;
+    mb.set_region_results(eh, &[ehp[1]])?;
+    let (ed, edp) = mb.create_region(
+        RegionKind::ElseHandler,
+        &[
+            ParamSpec::new(EdgeFact::unknown()),
+            ParamSpec::new(af.clone()),
+        ],
+    )?;
+    mb.set_region_results(ed, &[edp[1]])?;
+    let (_, eh_out) = mb.emit_else_handle(
+        mr,
+        eb,
+        &[zed_zir::ElseArm {
+            atom: err_a,
+            handler: eh,
+        }],
+        Some(ed),
+        &[pushed],
+        std::slice::from_ref(&af),
+        sp,
+    )?;
+    mb.set_region_results(mr, &[eh_out[0]])?;
+    let m = mb.finish();
+    let rc = zed_zir::plan_module_rc(&m)?;
+    let mut st = UmpLowerState::build(&m, &rc, &crate::ssa_lower_frame::FrameLowerIndex::default());
+    st.mark_func_stack_resident(a_empty);
+    let empty = FastHashSet::default();
+    assert!(st.is_stack_excluded(&m, &empty, gfp[0]));
+    assert!(st.is_stack_excluded(&m, &empty, gm[0]));
+    assert!(st.is_stack_excluded(&m, &empty, proj));
+    assert!(st.is_stack_excluded(&m, &empty, pushed));
+    assert!(st.is_stack_excluded(&m, &empty, ebp[0]));
+    assert!(st.is_stack_excluded(&m, &empty, ehp[1]));
+    assert!(st.is_stack_excluded(&m, &empty, edp[1]));
+    assert!(st.is_stack_excluded(&m, &empty, eh_out[0]));
+    assert!(!st.is_stack_excluded(&m, &empty, gtp[1]));
+    assert!(!st.is_stack_excluded(&m, &empty, ehp[0]));
     Ok(())
 }
