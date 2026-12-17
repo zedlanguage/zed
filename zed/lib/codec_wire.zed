@@ -1,32 +1,18 @@
 //! Strict RFC 8259 iterative O(N) depth-capped JSON validator & UTF-8 string encoder
 //! (`zed/lib/codec_wire.zed`, `PortCaps = []`). Pure, zero recursion, zero host I/O.
 
-/// ASCII digit `'0'` (`0x30`).
-local CW_DIGIT_0 = 48;
-
-/// Offset mapping uppercase hex `'A'..'F'` to `10..=15`.
-local CW_HEX_UPPER_OFF = 55;
-
-/// Offset mapping lowercase hex `'a'..'f'` to `10..=15`.
-local CW_HEX_LOWER_OFF = 87;
-
-/// Base-10 decimal radix.
-local CW_DEC_RADIX = 10;
-
-/// Base-16 hexadecimal radix.
-local CW_HEX_RADIX = 16;
-
-/// Shift for 4-bit hex nibble (`4`).
-local CW_NIBBLE_SHIFT = 4;
-
-/// Mask for 4-bit hex nibble (`0x0F`).
-local CW_NIBBLE_MASK = 15;
-
-/// Multiplier for nibble 1 in a 4-digit hex escape (`16^2 = 256`).
-local CW_HEX_M2 = 256;
-
-/// Multiplier for nibble 0 in a 4-digit hex escape (`16^3 = 4096`).
-local CW_HEX_M3 = 4096;
+/// Numeric/hex decoding constants for RFC 8259 JSON escapes and digits.
+local CW_NUM = {
+  #digit0 -> 48,
+  #hexUpperOff -> 55,
+  #hexLowerOff -> 87,
+  #decRadix -> 10,
+  #hexRadix -> 16,
+  #nibbleShift -> 4,
+  #nibbleMask -> 15,
+  #hexM2 -> 256,
+  #hexM3 -> 4096,
+};
 
 /// ASCII space (`0x20`), first printable byte.
 local CW_SPACE = 32;
@@ -127,18 +113,19 @@ json_is_ws(b: int) -> bool = b is int[9..=10, 13, 32];
 json_is_digit(b: int) -> bool = b is int[48..=57];
 
 /// Decodes ASCII hex byte [b] to `0..=15`, or `-1` if invalid.
-json_hex_nibble(b: int) -> int = if b is int[48..=57] then b - CW_DIGIT_0 else if b is int[65..=70] then b
-  - CW_HEX_UPPER_OFF else if b is int[97..=102] then b - CW_HEX_LOWER_OFF else -1;
+json_hex_nibble(b: int) -> int = if b is int[48..=57] then b
+  - CW_NUM[#digit0] else if b is int[65..=70] then b - CW_NUM[#hexUpperOff] else if b is int[97..=102] then b
+  - CW_NUM[#hexLowerOff] else -1;
 
 /// Parses four ASCII hex digits from [raw] at [pos], returning `-1` on invalid input.
 json_parse_hex4(raw: [int], pos: int) -> int {
-  if pos + CW_NIBBLE_SHIFT > raw.len() { -1 } else {
+  if pos + CW_NUM[#nibbleShift] > raw.len() { -1 } else {
     d0 = json_hex_nibble(raw[pos] else #outOfBounds -> -1);
     d1 = json_hex_nibble(raw[pos + 1] else #outOfBounds -> -1);
     d2 = json_hex_nibble(raw[pos + 2] else #outOfBounds -> -1);
     d3 = json_hex_nibble(raw[pos + 3] else #outOfBounds -> -1);
     if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { -1 } else {
-      d0 * CW_HEX_M3 + d1 * CW_HEX_M2 + d2 * CW_HEX_RADIX + d3
+      d0 * CW_NUM[#hexM3] + d1 * CW_NUM[#hexM2] + d2 * CW_NUM[#hexRadix] + d3
     }
   }
 }
@@ -241,7 +228,7 @@ json_scan_number(raw: [int], start: int) -> int {
   p0 = if start < n && (raw[start] else #outOfBounds -> 0) == CW_MINUS { start + 1 } else { start };
   if p0 >= n { -1 } else {
     first = raw[p0] else #outOfBounds -> 0;
-    p_int = if first == CW_DIGIT_0 {
+    p_int = if first == CW_NUM[#digit0] {
       nxt = if p0 + 1 < n { raw[p0 + 1] else #outOfBounds -> 0 } else { 0 };
       if json_is_digit(nxt) { -1 } else { p0 + 1 }
     } else if first is int[49..=57] { json_scan_digits(raw, p0) } else { -1 };
@@ -280,6 +267,12 @@ json_match_lit(raw: [int], pos: int, lit: [int]) -> int {
 
 struct JsonStats { values: int = 0, max_observed_depth: int = 0, bytes_consumed: int = 0 }
 
+local CW_FRAME = { #arr -> 1, #obj -> 2 };
+
+local CW_MODE = { #val -> 0, #after -> 1, #key -> 2, #colon -> 3, #arrVal -> 4 };
+
+local CW_ERR = { #ok -> 0, #syntax -> 1, #depth -> 2, #escape -> 3, #trailing -> 4 };
+
 struct JsonStep {
   pos: int = 0,
   mode: int = 0,
@@ -299,9 +292,9 @@ json_stack_push(stack: [int], sp: int, kind: int) -> [int] = if sp >= 0 && sp < 
 local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> JsonStep = if b == CW_LBRACK
   || b == CW_LBRACE {
   nd = s.sp + 1;
-  if nd > max_depth { s with { pos = p, err = 2 } } else {
-    kind = if b == CW_LBRACK then 1 else 2;
-    nm = if b == CW_LBRACK then 4 else 2;
+  if nd > max_depth { s with { pos = p, err = CW_ERR[#depth] } } else {
+    kind = if b == CW_LBRACK then CW_FRAME[#arr] else CW_FRAME[#obj];
+    nm = if b == CW_LBRACK then CW_MODE[#arrVal] else CW_MODE[#key];
     np = if nd > s.peak then nd else s.peak;
     JsonStep(
       pos: p + 1,
@@ -311,16 +304,15 @@ local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> 
       vals: s.vals + 1,
       peak: np,
       done: false,
-      err: 0,
+      err: CW_ERR[#ok],
     )
   }
 } else if b == CW_QUOTE {
   ss = json_scan_string(raw, p);
-  if ss == -2 then s with { pos = p, err = 3 } else if ss < 0 then s with { pos = p, err = 1 } else s with {
-    pos = ss,
-    mode = 1,
-    vals = s.vals + 1,
-  }
+  if ss == -2 then s with { pos = p, err = CW_ERR[#escape] } else if ss < 0 then s with {
+    pos = p,
+    err = CW_ERR[#syntax],
+  } else s with { pos = ss, mode = CW_MODE[#after], vals = s.vals + 1 }
 } else if b is int[102, 110, 116] {
   lit = if b == CW_LOWER_T then [116, 114, 117, 101] else if b == CW_LOWER_F then [
     102,
@@ -330,11 +322,19 @@ local json_step_val(raw: [int], p: int, b: int, max_depth: int, s: JsonStep) -> 
     101,
   ] else [110, 117, 108, 108];
   nt = json_match_lit(raw, p, lit);
-  if nt < 0 then s with { pos = p, err = 1 } else s with { pos = nt, mode = 1, vals = s.vals + 1 }
+  if nt < 0 then s with { pos = p, err = CW_ERR[#syntax] } else s with {
+    pos = nt,
+    mode = CW_MODE[#after],
+    vals = s.vals + 1,
+  }
 } else if b == CW_MINUS || json_is_digit(b) {
   nu = json_scan_number(raw, p);
-  if nu < 0 then s with { pos = p, err = 1 } else s with { pos = nu, mode = 1, vals = s.vals + 1 }
-} else { s with { pos = p, err = 1 } };
+  if nu < 0 then s with { pos = p, err = CW_ERR[#syntax] } else s with {
+    pos = nu,
+    mode = CW_MODE[#after],
+    vals = s.vals + 1,
+  }
+} else { s with { pos = p, err = CW_ERR[#syntax] } };
 
 /// Validates RFC 8259 JSON bytes [raw] with an iterative container stack capped at [max_depth]. Returns
 /// [JsonStats] or [#jsonSyntaxError] / [#jsonDepthExceeded] / [#jsonInvalidEscape] / [#jsonTrailingBytes].
@@ -354,38 +354,45 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
       b = if p < n then (raw[p] else #outOfBounds -> -1) else -1;
       s' = match s.mode {
         1 -> if s.sp == 0 {
-          if p < n then s with { pos = p, err = 4 } else s with { pos = p, done = true }
+          if p < n then s with { pos = p, err = CW_ERR[#trailing] } else s with { pos = p, done = true }
         } else {
           top = s.stack[s.sp - 1] else #outOfBounds -> 0;
           if b == CW_COMMA {
-            nm = if top == 1 then 0 else 2;
+            nm = if top == CW_FRAME[#arr] then CW_MODE[#val] else CW_MODE[#key];
             pa = json_skip_ws(raw, p + 1);
             ba = if pa < n then (raw[pa] else #outOfBounds -> -1) else -1;
-            if top == 1 && ba == CW_RBRACK || top == 2 && ba == CW_RBRACE then s with {
+            if top == CW_FRAME[#arr] && ba == CW_RBRACK
+              || top == CW_FRAME[#obj] && ba == CW_RBRACE then s with {
               pos = p,
-              err = 1,
+              err = CW_ERR[#syntax],
             } else s with { pos = pa, mode = nm }
-          } else if top == 1 && b == CW_RBRACK || top == 2 && b == CW_RBRACE {
-            s with { pos = p + 1, mode = 1, sp = s.sp - 1 }
-          } else { s with { pos = p, err = 1 } }
+          } else if top == CW_FRAME[#arr] && b == CW_RBRACK || top == CW_FRAME[#obj] && b == CW_RBRACE {
+            s with { pos = p + 1, mode = CW_MODE[#after], sp = s.sp - 1 }
+          } else { s with { pos = p, err = CW_ERR[#syntax] } }
         },
-        2 -> if b == CW_RBRACE { s with { pos = p + 1, mode = 1, sp = s.sp - 1 } } else if b == CW_QUOTE {
+        2 -> if b == CW_RBRACE { s with { pos = p + 1, mode = CW_MODE[#after], sp = s.sp - 1 } } else if b
+          == CW_QUOTE {
           ks = json_scan_string(raw, p);
-          if ks == -2 then s with { pos = p, err = 3 } else if ks < 0 then s with {
+          if ks == -2 then s with { pos = p, err = CW_ERR[#escape] } else if ks < 0 then s with {
             pos = p,
-            err = 1,
-          } else s with { pos = ks, mode = 3 }
-        } else { s with { pos = p, err = 1 } },
-        3 -> if b == CW_COLON then s with { pos = p + 1, mode = 0 } else s with { pos = p, err = 1 },
-        _ -> if s.mode == 4 && b == CW_RBRACK then s with {
+            err = CW_ERR[#syntax],
+          } else s with { pos = ks, mode = CW_MODE[#colon] }
+        } else { s with { pos = p, err = CW_ERR[#syntax] } },
+        3 -> if b == CW_COLON then s with { pos = p + 1, mode = CW_MODE[#val] } else s with {
+          pos = p,
+          err = CW_ERR[#syntax],
+        },
+        _ -> if s.mode == CW_MODE[#arrVal] && b == CW_RBRACK then s with {
           pos = p + 1,
-          mode = 1,
+          mode = CW_MODE[#after],
           sp = s.sp - 1,
         } else json_step_val(raw, p, b, max_depth, s),
       };
     }.s;
-    if lp.err == 2 then #jsonDepthExceeded else if lp.err == 3 then #jsonInvalidEscape else if lp.err
-      == 4 then #jsonTrailingBytes else if lp.err != 0 || !lp.done then #jsonSyntaxError else JsonStats(
+    if lp.err == CW_ERR[#depth] then #jsonDepthExceeded else if lp.err
+      == CW_ERR[#escape] then #jsonInvalidEscape else if lp.err
+      == CW_ERR[#trailing] then #jsonTrailingBytes else if lp.err != CW_ERR[#ok]
+      || !lp.done then #jsonSyntaxError else JsonStats(
       values: lp.vals,
       max_observed_depth: lp.peak,
       bytes_consumed: lp.pos,
@@ -393,7 +400,9 @@ json_validate_bytes(raw: [int], max_depth: int) -> JsonStats
   }
 }
 
-json_hex_digit(n: int) -> int = if n < CW_DEC_RADIX { CW_DIGIT_0 + n } else { CW_HEX_LOWER_OFF + n };
+json_hex_digit(n: int) -> int = if n < CW_NUM[#decRadix] { CW_NUM[#digit0] + n } else {
+  CW_NUM[#hexLowerOff] + n
+};
 
 local cw_push_span(out: [int], raw: [int], p: int, len: int) -> [int] = if len == 2 {
   out.push(raw[p] else #outOfBounds -> 0).push(raw[p + 1] else #outOfBounds -> 0)
@@ -433,10 +442,10 @@ json_encode_string(raw: [int]) -> [int] | #jsonSyntaxError {
         (c is int[0..=31]) -> out
           .push(CW_BACKSLASH)
           .push(CW_LOWER_U)
-          .push(CW_DIGIT_0)
-          .push(CW_DIGIT_0)
-          .push(json_hex_digit(shr(c, CW_NIBBLE_SHIFT)))
-          .push(json_hex_digit(bitAnd(c, CW_NIBBLE_MASK))),
+          .push(CW_NUM[#digit0])
+          .push(CW_NUM[#digit0])
+          .push(json_hex_digit(shr(c, CW_NUM[#nibbleShift])))
+          .push(json_hex_digit(bitAnd(c, CW_NUM[#nibbleMask]))),
         _ -> if u8 > 1 then cw_push_span(out, raw, p, u8) else out.push(b),
       };
       p' = p + u8;
@@ -454,7 +463,7 @@ json_bench_linear(n: int) -> int {
     initial .buf: [int] = [CW_LBRACK];
     while i < count;
     b1 = if i > 0 { buf.push(CW_COMMA) } else { buf };
-    buf' = b1.push(CW_DIGIT_0 + i mod CW_DEC_RADIX);
+    buf' = b1.push(CW_NUM[#digit0] + i mod CW_NUM[#decRadix]);
   };
   jbuf = jbuf_lp.buf.push(CW_RBRACK);
   st = json_validate_bytes(jbuf, 32)

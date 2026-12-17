@@ -73,9 +73,10 @@ trunc_to_int(x: f64) -> int {
   }
 }
 
-/// Rounds finite [x] to the nearest integer (halfway away from zero), clamped to `[lo..=hi]`.
+/// Rounds [x] to nearest int clamped to `[lo..=hi]` (`+Inf->hi`, `-Inf->lo`, `NaN->clamp(0)`).
 round_clamp_int(x: f64, lo: int, hi: int) -> int {
-  r = if x >= 0.0 then trunc_to_int(x + 0.5) else trunc_to_int(x - 0.5);
+  r = if !(x == x) then 0 else if !is_finite_f64(x) then if x > 0.0 then hi else lo else if x
+    >= 0.0 then trunc_to_int(x + 0.5) else trunc_to_int(x - 0.5);
   if r < lo then lo else if r > hi then hi else r
 }
 

@@ -5,6 +5,7 @@
 /// Relational join mode codes (`0=INNER, 1=LEFT, 2=RIGHT, 3=OUTER, 4=SEMI, 5=ANTI`).
 
 import dataframe.join_ops.{
+  GJ_JOIN,
   GjConcatPlan,
   GjJoinOut,
   gj_cmp_pair,
@@ -13,17 +14,17 @@ import dataframe.join_ops.{
   gj_sort_valid_pairs,
 };
 
-GJ_JOIN_INNER() -> int = 0;
+GJ_JOIN_INNER() -> int = GJ_JOIN[#inner];
 
-GJ_JOIN_LEFT() -> int = 1;
+GJ_JOIN_LEFT() -> int = GJ_JOIN[#left];
 
-GJ_JOIN_RIGHT() -> int = 2;
+GJ_JOIN_RIGHT() -> int = GJ_JOIN[#right];
 
-GJ_JOIN_OUTER() -> int = 3;
+GJ_JOIN_OUTER() -> int = GJ_JOIN[#outer];
 
-GJ_JOIN_SEMI() -> int = 4;
+GJ_JOIN_SEMI() -> int = GJ_JOIN[#semi];
 
-GJ_JOIN_ANTI() -> int = 5;
+GJ_JOIN_ANTI() -> int = GJ_JOIN[#anti];
 
 /// Output of [gj_groupby_agg] carrying all 11 float aggregations per distinct `(k1, k2)` group.
 struct GjGroupAgg {

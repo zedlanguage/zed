@@ -155,7 +155,8 @@ gqa_attention(
     loop h {
       initial .out: [f64] = [];
       while h < n_heads;
-      kv_h = h div g_safe;
+      raw_kv_h = h div g_safe;
+      kv_h = if raw_kv_h >= n_kv_heads then n_kv_heads - 1 else raw_kv_h;
       q_off = h * head_dim;
       kv_h_off = kv_h * head_dim;
       scores = loop t {

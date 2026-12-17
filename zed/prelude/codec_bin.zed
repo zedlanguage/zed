@@ -13,103 +13,48 @@ type BinWidth = #w1 | #w2 | #w4 | #w8;
 /// 7-bit LEB128 payload radix (`2^7 = 128`).
 local LEB128_RADIX = 128;
 
-/// 4-byte length-prefix width.
-local BIN_WIDTH_4 = 4;
+/// Total singleton-key map of binary length-prefix byte widths.
+local CODEC_BIN_WIDTH = { #w1 -> 1, #w2 -> 2, #w4 -> 4, #w8 -> 8 };
 
-/// 8-byte length-prefix width.
-local BIN_WIDTH_8 = 8;
+/// Total singleton-key map of endianness sign tags.
+local CODEC_ENDIAN = { #big -> 1, #little -> -1 };
 
-/// Codec opcode for unsigned 16-bit integer layer.
-local OP_BIN_U16 = 3;
-
-/// Codec opcode for signed 16-bit integer layer.
-local OP_BIN_I16 = 4;
-
-/// Codec opcode for unsigned 32-bit integer layer.
-local OP_BIN_U32 = 5;
-
-/// Codec opcode for signed 32-bit integer layer.
-local OP_BIN_I32 = 6;
-
-/// Codec opcode for unsigned 64-bit integer layer.
-local OP_BIN_U64 = 7;
-
-/// Codec opcode for signed 64-bit integer layer.
-local OP_BIN_I64 = 8;
-
-/// Codec opcode for IEEE-754 `f32` layer.
-local OP_BIN_F32 = 9;
-
-/// Codec opcode for IEEE-754 `f64` layer.
-local OP_BIN_F64 = 10;
-
-/// Codec opcode for unsigned LEB128 varint layer.
-local OP_BIN_ULEB128 = 11;
-
-/// Codec opcode for signed LEB128 varint layer.
-local OP_BIN_SLEB128 = 12;
-
-/// Codec opcode for fixed-size binary frame layer.
-local OP_BIN_FIXED_SIZE = 13;
-
-/// Codec opcode for length-prefixed binary frame layer.
-local OP_BIN_LENGTH_PREFIXED = 14;
-
-/// Codec opcode for sentinel-delimited binary frame layer.
-local OP_BIN_DELIMITED = 15;
-
-/// Codec opcode for hexadecimal byte-to-text layer.
-local OP_BIN_HEX = 16;
-
-/// Codec opcode for Base64 byte-to-text layer.
-local OP_BIN_BASE64 = 17;
-
-/// Codec opcode for gzip compression layer.
-local OP_ARCHIVE_GZIP = 31;
-
-/// Codec opcode for bzip2 compression layer.
-local OP_ARCHIVE_BZIP2 = 32;
-
-/// Codec opcode for xz/LZMA2 compression layer.
-local OP_ARCHIVE_XZ = 33;
-
-/// Codec opcode for POSIX tar archive layer.
-local OP_ARCHIVE_TAR = 34;
-
-/// Codec opcode for ZIP archive layer.
-local OP_ARCHIVE_ZIP = 35;
-
-/// Codec opcode for archive virtual-filesystem listing.
-local OP_VFS_LIST = 36;
-
-/// Codec opcode for archive virtual-filesystem entry read.
-local OP_VFS_READ = 37;
-
-/// Codec opcode for uncompressed RAR archive layer.
-local OP_ARCHIVE_RAR = 39;
-
-/// Codec opcode for compressed RAR archive layer.
-local OP_ARCHIVE_RAR_COMPRESSED = 40;
-
-/// Byte widths `1` and `2`, endian sign tags, and 8-bit integer codec opcodes.
-local BIN_WIDTH_1 = 1;
-
-local BIN_WIDTH_2 = 2;
-
-local ENDIAN_BIG = 1;
-
-local ENDIAN_LITTLE = -1;
-
-local OP_BIN_U8 = 1;
-
-local OP_BIN_I8 = 2;
+/// Total singleton-key map of binary, framing, and archive codec opcodes.
+local CODEC_BIN_OP = {
+  #u8 -> 1,
+  #i8 -> 2,
+  #u16 -> 3,
+  #i16 -> 4,
+  #u32 -> 5,
+  #i32 -> 6,
+  #u64 -> 7,
+  #i64 -> 8,
+  #f32 -> 9,
+  #f64 -> 10,
+  #uleb128 -> 11,
+  #sleb128 -> 12,
+  #fixedSize -> 13,
+  #lengthPrefixed -> 14,
+  #delimited -> 15,
+  #hex -> 16,
+  #base64 -> 17,
+  #gzip -> 31,
+  #bzip2 -> 32,
+  #xz -> 33,
+  #tar -> 34,
+  #zip -> 35,
+  #vfsList -> 36,
+  #vfsRead -> 37,
+  #rar -> 39,
+  #rarCompressed -> 40,
+};
 
 /// Returns the byte count for width tag [w].
 local bin_width_bytes(w: BinWidth) -> int = match w {
-  #w1 -> BIN_WIDTH_1,
-  #w2 -> BIN_WIDTH_2,
-  #w4 -> BIN_WIDTH_4,
-  #w8 -> BIN_WIDTH_8,
+  #w1 -> CODEC_BIN_WIDTH[#w1],
+  #w2 -> CODEC_BIN_WIDTH[#w2],
+  #w4 -> CODEC_BIN_WIDTH[#w4],
+  #w8 -> CODEC_BIN_WIDTH[#w8],
 };
 
 /// Returns the short `"be"` / `"le"` suffix for endianness [e].
@@ -131,7 +76,7 @@ local bin_canon(n: Utf8String, op: int, param: int, off: int) -> CodecLayer = Co
 );
 
 /// Encodes endianness [e] as `1` (big-endian) or `-1` (little-endian).
-local bin_order(e: Endian) -> int = match e { #big -> ENDIAN_BIG, #little -> ENDIAN_LITTLE };
+local bin_order(e: Endian) -> int = match e { #big -> CODEC_ENDIAN[#big], #little -> CODEC_ENDIAN[#little] };
 
 /// Builds an endian-parameterized canonical integer codec layer.
 local bin_int(p: Utf8String, op: int, e: Endian) -> CodecLayer = bin_canon(
@@ -166,60 +111,60 @@ bin_zigzag_decode(u: int[0..]) -> int = if u mod 2 == 0 then u div 2 else -(u di
 bin_uleb128_size(u: int) -> int = if u <= 0 then 1 else bin_uleb128_steps(u, 1);
 
 /// Canonical 8-bit unsigned integer codec layer.
-bin_u8() -> CodecLayer = bin_canon("u8", OP_BIN_U8, 0, 0);
+bin_u8() -> CodecLayer = bin_canon("u8", CODEC_BIN_OP[#u8], 0, 0);
 
 /// Canonical 8-bit signed integer codec layer.
-bin_i8() -> CodecLayer = bin_canon("i8", OP_BIN_I8, 0, 0);
+bin_i8() -> CodecLayer = bin_canon("i8", CODEC_BIN_OP[#i8], 0, 0);
 
 /// Canonical 16-bit unsigned integer codec layer with byte order [endian].
-bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", OP_BIN_U16, endian);
+bin_u16(endian: Endian) -> CodecLayer = bin_int("u16", CODEC_BIN_OP[#u16], endian);
 
 /// Canonical 16-bit signed integer codec layer with byte order [endian].
-bin_i16(endian: Endian) -> CodecLayer = bin_int("i16", OP_BIN_I16, endian);
+bin_i16(endian: Endian) -> CodecLayer = bin_int("i16", CODEC_BIN_OP[#i16], endian);
 
 /// Canonical 32-bit unsigned integer codec layer with byte order [endian].
-bin_u32(endian: Endian) -> CodecLayer = bin_int("u32", OP_BIN_U32, endian);
+bin_u32(endian: Endian) -> CodecLayer = bin_int("u32", CODEC_BIN_OP[#u32], endian);
 
 /// Canonical 32-bit signed integer codec layer with byte order [endian].
-bin_i32(endian: Endian) -> CodecLayer = bin_int("i32", OP_BIN_I32, endian);
+bin_i32(endian: Endian) -> CodecLayer = bin_int("i32", CODEC_BIN_OP[#i32], endian);
 
 /// Canonical 64-bit unsigned integer codec layer with byte order [endian].
-bin_u64(endian: Endian) -> CodecLayer = bin_int("u64", OP_BIN_U64, endian);
+bin_u64(endian: Endian) -> CodecLayer = bin_int("u64", CODEC_BIN_OP[#u64], endian);
 
 /// Canonical 64-bit signed integer codec layer with byte order [endian].
-bin_i64(endian: Endian) -> CodecLayer = bin_int("i64", OP_BIN_I64, endian);
+bin_i64(endian: Endian) -> CodecLayer = bin_int("i64", CODEC_BIN_OP[#i64], endian);
 
 /// Injective IEEE-754 `f32` codec layer with byte order [endian].
-bin_f32(endian: Endian) -> CodecLayer = bin_flt("f32", OP_BIN_F32, endian);
+bin_f32(endian: Endian) -> CodecLayer = bin_flt("f32", CODEC_BIN_OP[#f32], endian);
 
 /// Injective IEEE-754 `f64` codec layer with byte order [endian].
-bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", OP_BIN_F64, endian);
+bin_f64(endian: Endian) -> CodecLayer = bin_flt("f64", CODEC_BIN_OP[#f64], endian);
 
 /// Canonical unsigned LEB128 varint codec layer.
-bin_uleb128() -> CodecLayer = bin_canon("uleb128", OP_BIN_ULEB128, 0, 0);
+bin_uleb128() -> CodecLayer = bin_canon("uleb128", CODEC_BIN_OP[#uleb128], 0, 0);
 
 /// Canonical signed LEB128 varint codec layer.
-bin_sleb128() -> CodecLayer = bin_canon("sleb128", OP_BIN_SLEB128, 0, 0);
+bin_sleb128() -> CodecLayer = bin_canon("sleb128", CODEC_BIN_OP[#sleb128], 0, 0);
 
 /// Canonical fixed-size binary frame codec of exact length [n] bytes.
-bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", OP_BIN_FIXED_SIZE, n, 0);
+bin_fixed_size(n: int) -> CodecLayer = bin_canon("fixedSize", CODEC_BIN_OP[#fixedSize], n, 0);
 
 /// Canonical length-prefixed binary frame codec with prefix [width] and byte order [endian].
 bin_length_prefixed(width: BinWidth, endian: Endian) -> CodecLayer = bin_canon(
   "lengthPrefixed_" ++ bin_endian_label(endian),
-  OP_BIN_LENGTH_PREFIXED,
+  CODEC_BIN_OP[#lengthPrefixed],
   bin_order(endian) * bin_width_bytes(width),
   bin_width_bytes(width),
 );
 
 /// Canonical sentinel-delimited binary frame codec terminated by [byte].
-bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", OP_BIN_DELIMITED, byte, 0);
+bin_delimited(byte: int) -> CodecLayer = bin_canon("delimited", CODEC_BIN_OP[#delimited], byte, 0);
 
 /// Canonical hexadecimal byte-to-text codec layer.
-bin_hex() -> CodecLayer = bin_canon("hex", OP_BIN_HEX, 0, 0);
+bin_hex() -> CodecLayer = bin_canon("hex", CODEC_BIN_OP[#hex], 0, 0);
 
 /// Canonical Base64 byte-to-text codec layer.
-bin_base64() -> CodecLayer = bin_canon("base64", OP_BIN_BASE64, 0, 0);
+bin_base64() -> CodecLayer = bin_canon("base64", CODEC_BIN_OP[#base64], 0, 0);
 
 /// Builds an `#injective` compression or archive codec layer with name [n] and opcode [op].
 local archive_layer(n: Utf8String, op: int) -> CodecLayer = CodecLayer(
@@ -231,7 +176,7 @@ local archive_layer(n: Utf8String, op: int) -> CodecLayer = CodecLayer(
 );
 
 /// Injective gzip compression codec layer.
-gzip() -> CodecLayer = archive_layer("gzip", OP_ARCHIVE_GZIP);
+gzip() -> CodecLayer = archive_layer("gzip", CODEC_BIN_OP[#gzip]);
 
 /// Injective gzip compression codec layer enforcing a per-call [max_bytes] decompression bomb cap.
 gzipWithLimit(max_bytes: int[1..]) -> CodecLayer = CodecLayer(
@@ -239,32 +184,32 @@ gzipWithLimit(max_bytes: int[1..]) -> CodecLayer = CodecLayer(
   class: #codec,
   tier: #injective,
   base_offset: 0,
-  steps: [(OP_ARCHIVE_GZIP, max_bytes)],
+  steps: [(CODEC_BIN_OP[#gzip], max_bytes)],
 );
 
 /// Injective bzip2 compression codec layer.
-bzip2() -> CodecLayer = archive_layer("bzip2", OP_ARCHIVE_BZIP2);
+bzip2() -> CodecLayer = archive_layer("bzip2", CODEC_BIN_OP[#bzip2]);
 
 /// Injective xz/LZMA2 compression codec layer.
-xz() -> CodecLayer = archive_layer("xz", OP_ARCHIVE_XZ);
+xz() -> CodecLayer = archive_layer("xz", CODEC_BIN_OP[#xz]);
 
 /// Injective POSIX tar archive codec layer.
-tar() -> CodecLayer = archive_layer("tar", OP_ARCHIVE_TAR);
+tar() -> CodecLayer = archive_layer("tar", CODEC_BIN_OP[#tar]);
 
 /// Injective ZIP archive codec layer.
-zipArchive() -> CodecLayer = archive_layer("zip", OP_ARCHIVE_ZIP);
+zipArchive() -> CodecLayer = archive_layer("zip", CODEC_BIN_OP[#zip]);
 
 /// Injective RAR archive codec layer.
-rar() -> CodecLayer = archive_layer("rar", OP_ARCHIVE_RAR);
+rar() -> CodecLayer = archive_layer("rar", CODEC_BIN_OP[#rar]);
 
 /// Injective RAR archive codec layer (alias for [rar]).
-rarArchive() -> CodecLayer = archive_layer("rar", OP_ARCHIVE_RAR);
+rarArchive() -> CodecLayer = archive_layer("rar", CODEC_BIN_OP[#rar]);
 
 /// Injective compressed RAR archive codec layer.
-rarCompressed() -> CodecLayer = archive_layer("rar", OP_ARCHIVE_RAR_COMPRESSED);
+rarCompressed() -> CodecLayer = archive_layer("rar", CODEC_BIN_OP[#rarCompressed]);
 
 /// Lists virtual-filesystem entry paths inside archive payload [wire].
-vfsList(wire: Bytes) -> Any = codec_apply(OP_VFS_LIST, 0, wire);
+vfsList(wire: Bytes) -> Any = codec_apply(CODEC_BIN_OP[#vfsList], 0, wire);
 
 /// Reads the entry at [path] from archive payload [wire].
-vfsRead(wire: Bytes, path: Utf8String) -> Any = codec_apply(OP_VFS_READ, 0, (wire, path));
+vfsRead(wire: Bytes, path: Utf8String) -> Any = codec_apply(CODEC_BIN_OP[#vfsRead], 0, (wire, path));

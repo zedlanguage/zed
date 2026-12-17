@@ -2,17 +2,23 @@
 //! (`0..5`), packed 60-bit `NullMask` bitsets, checked exact `astype`, Kleene 3-valued logic, IEEE-754
 //! `NaN`/`-0.0` handling, and Neumaier / quantile reductions.
 
-COL_DTYPE_INT64() -> int = 0;
+/// Total singleton-key constant map of column dtype IDs (`0..=5`).
+COL_DTYPE = { #int64 -> 0, #float64 -> 1, #bool -> 2, #str -> 3, #bytes -> 4, #timestamp -> 5 };
 
-COL_DTYPE_FLOAT64() -> int = 1;
+/// Total singleton-key constant map of elementwise float binary opcodes (`0..=3`).
+COL_OP = { #add -> 0, #sub -> 1, #mul -> 2, #div -> 3 };
 
-COL_DTYPE_BOOL() -> int = 2;
+COL_DTYPE_INT64() -> int = COL_DTYPE[#int64];
 
-COL_DTYPE_STR() -> int = 3;
+COL_DTYPE_FLOAT64() -> int = COL_DTYPE[#float64];
 
-COL_DTYPE_BYTES() -> int = 4;
+COL_DTYPE_BOOL() -> int = COL_DTYPE[#bool];
 
-COL_DTYPE_TIMESTAMP() -> int = 5;
+COL_DTYPE_STR() -> int = COL_DTYPE[#str];
+
+COL_DTYPE_BYTES() -> int = COL_DTYPE[#bytes];
+
+COL_DTYPE_TIMESTAMP() -> int = COL_DTYPE[#timestamp];
 
 struct ColVec { status: int, dtype: int, len: int, mask: Vec(int), iv: Vec(int), fv: Vec(f64) }
 
@@ -211,7 +217,7 @@ col_fillna_f(c: ColVec, fill: f64) -> ColVec {
 
 /// Compacts `c` to non-null (and non-NaN for floats) elements in original order.
 col_dropna(c: ColVec) -> ColVec {
-  if c.status != 0 { col_err(-1) } else if c.dtype == 1 {
+  if c.status != 0 { col_err(-1) } else if c.dtype == COL_DTYPE[#float64] {
     kept = loop i {
       initial .out: Vec(f64) = [];
       while i < c.len;
@@ -236,7 +242,7 @@ col_dropna(c: ColVec) -> ColVec {
 col_astype(c: ColVec, target: int) -> ColVec {
   if c.status != 0 || target < 0 || target > 5 { col_err(-2) } else if c.dtype == target {
     c
-  } else if (c.dtype == 0 || c.dtype == 2) && target == 1 {
+  } else if (c.dtype == COL_DTYPE[#int64] || c.dtype == COL_DTYPE[#bool]) && target == COL_DTYPE[#float64] {
     lp = loop i {
       initial .ok = 1;
       initial .out: Vec(f64) = [];
@@ -251,7 +257,7 @@ col_astype(c: ColVec, target: int) -> ColVec {
     if lp.ok == 0 { col_err(-2) } else {
       ColVec(status: 0, dtype: 1, len: c.len, mask: c.mask, iv: zi, fv: lp.out)
     }
-  } else if c.dtype == 1 && target == 0 {
+  } else if c.dtype == COL_DTYPE[#float64] && target == COL_DTYPE[#int64] {
     lp = loop i {
       initial .ok = 1;
       initial .out: Vec(int) = [];
@@ -268,9 +274,9 @@ col_astype(c: ColVec, target: int) -> ColVec {
     if lp.ok == 0 { col_err(-2) } else {
       ColVec(status: 0, dtype: 0, len: c.len, mask: c.mask, iv: lp.out, fv: zf)
     }
-  } else if (c.dtype == 2 || c.dtype == 5) && target == 0 {
+  } else if (c.dtype == COL_DTYPE[#bool] || c.dtype == COL_DTYPE[#timestamp]) && target == COL_DTYPE[#int64] {
     ColVec(status: 0, dtype: 0, len: c.len, mask: c.mask, iv: c.iv, fv: c.fv)
-  } else if c.dtype == 0 && target == 2 {
+  } else if c.dtype == COL_DTYPE[#int64] && target == COL_DTYPE[#bool] {
     ok_b = loop i {
       initial .ok = 1;
       while i < c.len;
@@ -300,9 +306,12 @@ col_binop_f(a: ColVec, b: ColVec, op_code: int) -> ColVec {
       while i < a.len;
       va = col_gf(a.fv, i, 0.0);
       vb = col_gf(b.fv, i, 0.0);
-      ok = col_mask_is_valid(a.mask, i) && col_mask_is_valid(b.mask, i) && !(op_code == 3 && vb == 0.0);
-      r = if !ok { 0.0 } else if op_code == 0 { va + vb } else if op_code == 1 { va - vb } else if op_code
-        == 2 { va * vb } else { va / vb };
+      ok = col_mask_is_valid(a.mask, i)
+        && col_mask_is_valid(b.mask, i)
+        && !(op_code == COL_OP[#div] && vb == 0.0);
+      r = if !ok { 0.0 } else if op_code == COL_OP[#add] { va + vb } else if op_code == COL_OP[#sub] {
+        va - vb
+      } else if op_code == COL_OP[#mul] { va * vb } else { va / vb };
       out' = out.push(r);
       fl' = fl.push(if ok { 1 } else { 0 });
     };

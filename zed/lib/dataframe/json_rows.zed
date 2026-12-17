@@ -258,5 +258,3 @@ df_parse_obj_row(
     DfRowOut(status: 0, schema: row.sc, fv: app.ofv, valid: app.ov)
   }
 }
-
-/// Parses a JSON5 array of flat objects into row-major `(fv, valid)`; `status`: `0=ok, -1=syntax, -2=schema`.

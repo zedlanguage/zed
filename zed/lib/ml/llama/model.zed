@@ -401,8 +401,10 @@ llama_model_from_gguf(raw: Bytes) -> LlamaModel | GgufError = match gguf_parse(r
       rope_theta: kv_f64(f, "llama.rope.freq_base", 10000.0),
       rms_eps: kv_f64(f, "llama.attention.layer_norm_rms_epsilon", 1e-5),
     );
-    kv_dim = cfg.n_kv_heads * (cfg.dim div cfg.n_heads);
-    if !kv_cache_dims_ok(cfg.n_layers, cfg.max_seq, kv_dim) { #ggufBadDims } else {
+    head_dim = cfg.dim div cfg.n_heads;
+    kv_dim = cfg.n_kv_heads * head_dim;
+    heads_ok = cfg.dim mod cfg.n_heads == 0 && head_dim >= 2 && cfg.n_kv_heads <= cfg.n_heads;
+    if !heads_ok || !kv_cache_dims_ok(cfg.n_layers, cfg.max_seq, kv_dim) { #ggufBadDims } else {
       lp = loop l {
         initial .ok = true;
         initial .out: [LlamaLayerWeights] = [];

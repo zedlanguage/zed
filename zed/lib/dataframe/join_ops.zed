@@ -1,5 +1,8 @@
 //! Radix key-pair sorting, 6-mode relational merge/join, and schema concat helpers (`PortCaps = []`).
 
+/// Total singleton-key constant map of relational join modes (`0=INNER..5=ANTI`).
+GJ_JOIN = { #inner -> 0, #left -> 1, #right -> 2, #outer -> 3, #semi -> 4, #anti -> 5 };
+
 /// Output of [gj_merge_impl] carrying matched `(left_idx, right_idx)` pairs (`-1` when unmatched).
 struct GjJoinOut { status: int, len: int, left_idx: Vec(int), right_idx: Vec(int) }
 
@@ -157,7 +160,7 @@ local gj_emit_match(
   ri: int,
   re: int,
   mode: int,
-) -> (Vec(int), Vec(int)) = if mode == 5 { (ol, or_) } else if mode == 4 {
+) -> (Vec(int), Vec(int)) = if mode == GJ_JOIN[#anti] { (ol, or_) } else if mode == GJ_JOIN[#semi] {
   em = loop a {
     initial .al = ol;
     initial .ar = or_;

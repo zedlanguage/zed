@@ -15,6 +15,7 @@ import gguf_wire.{
 import model.{LlamaConfig, LlamaLayerWeights, LlamaModel, llama_model_from_gguf, llama_model_to_gguf};
 
 import num.{
+  round_clamp_int,
   f16_bits_to_f64,
   f32_bits_to_f64,
   f64_to_e8m0,
@@ -450,4 +451,20 @@ bench_alloc_gguf_serialize_multi_kv(n: int) -> int {
     | #ggufChecksumMismatch) -> 0,
     bs -> bs.len,
   }
+}
+
+/// Regression test for `round_clamp_int` +/-Inf/NaN clamping and `gqa_attention` non-multiple heads.
+test_audit_round_clamp_inf_and_gqa_bounds() -> bool {
+  pinf = 1.0 / 0.0;
+  ninf = -1.0 / 0.0;
+  nan = 0.0 / 0.0;
+  rc_ok = round_clamp_int(pinf, -127, 127) == 127
+    && round_clamp_int(ninf, -127, 127) == -127
+    && round_clamp_int(nan, -127, 127) == 0
+    && round_clamp_int(nan, 5, 10) == 5;
+  c0 = kv_cache_init(1, 2, 4);
+  c1 = kv_cache_update(c0, 0, 0, [1.0, 0.0, 0.0, 1.0], [2.0, 3.0, 4.0, 5.0]);
+  q = [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+  att = gqa_attention(q, c1, 0, 0, 5, 2, 2);
+  rc_ok && att.len == 10 && get_f64(att, 8, 0.0) == 4.0 && get_f64(att, 9, 0.0) == 5.0
 }

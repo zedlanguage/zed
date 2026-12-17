@@ -13,63 +13,91 @@ import dataframe.json_num.{
 
 import dataframe.json_rows.{DfRowOut, DfSchema, df_find_unquoted, df_parse_obj_row, df_skip_ws};
 
-DF_DTYPE_INT64() -> int = 0;
+/// Total singleton-key constant map of DataFrame column dtype IDs (`0..=5`).
+DF_DTYPE = { #int64 -> 0, #float64 -> 1, #bool -> 2, #str -> 3, #bytes -> 4, #timestamp -> 5 };
 
-DF_DTYPE_FLOAT64() -> int = 1;
+/// Total singleton-key constant map of relational join mode IDs (`0..=5`).
+DF_JOIN = { #inner -> 0, #left -> 1, #right -> 2, #outer -> 3, #semi -> 4, #anti -> 5 };
 
-DF_DTYPE_BOOL() -> int = 2;
+/// Total singleton-key constant map of GroupBy aggregation mode IDs (`0..=10`).
+DF_AGG = {
+  #count -> 0,
+  #sum -> 1,
+  #mean -> 2,
+  #min -> 3,
+  #max -> 4,
+  #var -> 5,
+  #std -> 6,
+  #median -> 7,
+  #first -> 8,
+  #last -> 9,
+  #nunique -> 10,
+};
 
-DF_DTYPE_STR() -> int = 3;
+/// Total singleton-key constant map of DataFrame wire/text format IDs (`0..=5`).
+DF_FMT = { #csv -> 0, #tsv -> 1, #ndjson -> 2, #columnarWire -> 3, #taggedTable -> 4, #json -> 5 };
 
-DF_DTYPE_BYTES() -> int = 4;
+local DF_WIRE = { #z -> 90, #d -> 68, #f -> 70, #one -> 49, #ver -> 1 };
 
-DF_DTYPE_TIMESTAMP() -> int = 5;
+local DF_CH = { #lbrack -> 91, #rbrack -> 93, #lbrace -> 123, #rbrace -> 125, #comma -> 44, #nl -> 10 };
 
-DF_JOIN_INNER() -> int = 0;
+DF_DTYPE_INT64() -> int = DF_DTYPE[#int64];
 
-DF_JOIN_LEFT() -> int = 1;
+DF_DTYPE_FLOAT64() -> int = DF_DTYPE[#float64];
 
-DF_JOIN_RIGHT() -> int = 2;
+DF_DTYPE_BOOL() -> int = DF_DTYPE[#bool];
 
-DF_JOIN_OUTER() -> int = 3;
+DF_DTYPE_STR() -> int = DF_DTYPE[#str];
 
-DF_JOIN_SEMI() -> int = 4;
+DF_DTYPE_BYTES() -> int = DF_DTYPE[#bytes];
 
-DF_JOIN_ANTI() -> int = 5;
+DF_DTYPE_TIMESTAMP() -> int = DF_DTYPE[#timestamp];
 
-DF_AGG_COUNT() -> int = 0;
+DF_JOIN_INNER() -> int = DF_JOIN[#inner];
 
-DF_AGG_SUM() -> int = 1;
+DF_JOIN_LEFT() -> int = DF_JOIN[#left];
 
-DF_AGG_MEAN() -> int = 2;
+DF_JOIN_RIGHT() -> int = DF_JOIN[#right];
 
-DF_AGG_MIN() -> int = 3;
+DF_JOIN_OUTER() -> int = DF_JOIN[#outer];
 
-DF_AGG_MAX() -> int = 4;
+DF_JOIN_SEMI() -> int = DF_JOIN[#semi];
 
-DF_AGG_VAR() -> int = 5;
+DF_JOIN_ANTI() -> int = DF_JOIN[#anti];
 
-DF_AGG_STD() -> int = 6;
+DF_AGG_COUNT() -> int = DF_AGG[#count];
 
-DF_AGG_MEDIAN() -> int = 7;
+DF_AGG_SUM() -> int = DF_AGG[#sum];
 
-DF_AGG_FIRST() -> int = 8;
+DF_AGG_MEAN() -> int = DF_AGG[#mean];
 
-DF_AGG_LAST() -> int = 9;
+DF_AGG_MIN() -> int = DF_AGG[#min];
 
-DF_AGG_NUNIQUE() -> int = 10;
+DF_AGG_MAX() -> int = DF_AGG[#max];
 
-DF_FMT_CSV() -> int = 0;
+DF_AGG_VAR() -> int = DF_AGG[#var];
 
-DF_FMT_TSV() -> int = 1;
+DF_AGG_STD() -> int = DF_AGG[#std];
 
-DF_FMT_NDJSON() -> int = 2;
+DF_AGG_MEDIAN() -> int = DF_AGG[#median];
 
-DF_FMT_COLUMNAR_WIRE() -> int = 3;
+DF_AGG_FIRST() -> int = DF_AGG[#first];
 
-DF_FMT_TAGGED_TABLE() -> int = 4;
+DF_AGG_LAST() -> int = DF_AGG[#last];
 
-DF_FMT_JSON() -> int = 5;
+DF_AGG_NUNIQUE() -> int = DF_AGG[#nunique];
+
+DF_FMT_CSV() -> int = DF_FMT[#csv];
+
+DF_FMT_TSV() -> int = DF_FMT[#tsv];
+
+DF_FMT_NDJSON() -> int = DF_FMT[#ndjson];
+
+DF_FMT_COLUMNAR_WIRE() -> int = DF_FMT[#columnarWire];
+
+DF_FMT_TAGGED_TABLE() -> int = DF_FMT[#taggedTable];
+
+DF_FMT_JSON() -> int = DF_FMT[#json];
 
 struct DfCatalogEntry { dtype_id: int, width_bytes: int, numeric: bool, nullable: bool }
 
@@ -106,7 +134,7 @@ df_fmt_valid(fmt: int) -> bool = fmt is int[0..=5];
 df_dtype_info(dt: int) -> DfCatalogEntry = if dt is int[0..=5] {
   DfCatalogEntry(
     dtype_id: dt,
-    width_bytes: if dt == 2 then 1 else 8,
+    width_bytes: if dt == DF_DTYPE[#bool] then 1 else 8,
     numeric: dt is int[0..=1],
     nullable: true,
   )
@@ -178,11 +206,11 @@ df_validate_pipeline(
 }
 
 df_wire_magic_ok(hdr: Vec(int)) -> bool = hdr.len >= 5
-  && df_gi(hdr, 0, 0) == 90
-  && df_gi(hdr, 1, 0) == 68
-  && df_gi(hdr, 2, 0) == 70
-  && df_gi(hdr, 3, 0) == 49
-  && df_gi(hdr, 4, 0) == 1;
+  && df_gi(hdr, 0, 0) == DF_WIRE[#z]
+  && df_gi(hdr, 1, 0) == DF_WIRE[#d]
+  && df_gi(hdr, 2, 0) == DF_WIRE[#f]
+  && df_gi(hdr, 3, 0) == DF_WIRE[#one]
+  && df_gi(hdr, 4, 0) == DF_WIRE[#ver];
 
 // --- JSON5-Resilient Key-Bound `df_read_json` / `df_read_ndjson` & Canonical RFC 8259 Writers ---
 
@@ -199,7 +227,7 @@ df_read_json(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
       while k <= n - s && p > s && df_is_ws(df_gi(bs, p - 1, 0));
       p' = p - 1;
     }.p;
-    if nm.ok == 0 || s >= e || df_gi(bs, s, 0) != 91 || df_gi(bs, e - 1, 0) != 93 {
+    if nm.ok == 0 || s >= e || df_gi(bs, s, 0) != DF_CH[#lbrack] || df_gi(bs, e - 1, 0) != DF_CH[#rbrack] {
       DfJsonTable(status: -1, n_rows: 0, n_cols: 0, fv: [], valid: [])
     } else {
       ae = e - 1;
@@ -215,18 +243,18 @@ df_read_json(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
         if p0 >= ae {
           st' = 0;
           p' = ae;
-        } else if df_gi(bs, p0, 0) != 123 {
+        } else if df_gi(bs, p0, 0) != DF_CH[#lbrace] {
           st' = -1;
           p' = ae;
         } else {
-          close_p = df_find_unquoted(bs, p0 + 1, ae, 125);
+          close_p = df_find_unquoted(bs, p0 + 1, ae, DF_CH[#rbrace]);
           if close_p >= ae {
             st' = -1;
             p' = ae;
           } else {
             ro = df_parse_obj_row(bs, p0 + 1, close_p, exp_cols, nr == 0, sc, fv, val);
             after = df_skip_ws(bs, close_p + 1, ae);
-            has_com = after < ae && df_gi(bs, after, 0) == 44;
+            has_com = after < ae && df_gi(bs, after, 0) == DF_CH[#comma];
             st' = if ro.status != 0 { ro.status } else if after < ae && !has_com { -1 } else { 0 };
             nr' = nr + 1;
             sc' = ro.schema;
@@ -304,7 +332,7 @@ df_read_ndjson(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
         while step <= n && pos < n && st == 0;
         eol = loop k {
           initial .p = pos;
-          while k <= n - pos && p < n && df_gi(bs, p, 0) != 10;
+          while k <= n - pos && p < n && df_gi(bs, p, 0) != DF_CH[#nl];
           p' = p + 1;
         }.p;
         np = if eol < n { eol + 1 } else { n };
@@ -317,7 +345,7 @@ df_read_ndjson(raw_bytes: Vec(int), exp_cols: int) -> DfJsonTable {
         if ls >= le {
           st' = 0;
           pos' = np;
-        } else if df_gi(bs, ls, 0) != 123 || df_gi(bs, le - 1, 0) != 125 {
+        } else if df_gi(bs, ls, 0) != DF_CH[#lbrace] || df_gi(bs, le - 1, 0) != DF_CH[#rbrace] {
           st' = -1;
           pos' = np;
         } else {

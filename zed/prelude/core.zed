@@ -132,73 +132,68 @@ div_or(a: int, b: int, fallback: int) -> int = a div b else #divByZero -> fallba
 /// Euclidean remainder `a mod b`, returning [fallback] when `b == 0`.
 mod_or(a: int, b: int, fallback: int) -> int = a mod b else #divByZero -> fallback;
 
-/// Bitmask for the unsigned low 32 bits (`0xFFFF_FFFF`).
-local U32_MASK = 4294967295;
-
-/// Unsigned 32-bit modulus (`2^32`).
-local U32_MOD = 4294967296;
-
-/// Signed 32-bit sign threshold (`2^31`).
-local I32_SIGN_BIT = 2147483648;
-
-/// Bit width of a 32-bit half-word.
-local HALF_WORD_BITS = 32;
-
-/// Bit width of a 64-bit word.
-local FULL_WORD_BITS = 64;
-
-/// Bitmask for a single unsigned byte (`0xFF`).
-local BYTE_MASK = 255;
-
-/// Bit shift for byte 1 in a 32-bit word (`8`).
-local BYTE_SHIFT_1 = 8;
-
-/// Bit shift for byte 2 in a 32-bit word (`16`).
-local BYTE_SHIFT_2 = 16;
-
-/// Bit shift for byte 3 in a 32-bit word (`24`).
-local BYTE_SHIFT_3 = 24;
+/// Total singleton-key constant map for 32/64-bit word masks, moduli, and byte shifts.
+local CORE_BIT = {
+  #u32Mask -> 4294967295,
+  #u32Mod -> 4294967296,
+  #i32SignBit -> 2147483648,
+  #halfWordBits -> 32,
+  #fullWordBits -> 64,
+  #byteMask -> 255,
+  #byteShift1 -> 8,
+  #byteShift2 -> 16,
+  #byteShift3 -> 24,
+};
 
 /// Extracts the unsigned low 32 bits of [x].
-local bit_lo32(x: int) -> int = bitAnd(x, U32_MASK);
+local bit_lo32(x: int) -> int = bitAnd(x, CORE_BIT[#u32Mask]);
 
 /// Extracts the unsigned high 32 bits of 64-bit word [x].
-local bit_hi32(x: int) -> int = bitAnd(shr(x, HALF_WORD_BITS), U32_MASK);
+local bit_hi32(x: int) -> int = bitAnd(shr(x, CORE_BIT[#halfWordBits]), CORE_BIT[#u32Mask]);
 
 /// Rejoins unsigned 32-bit halves [hi] and [lo] into a signed 64-bit integer.
-local bit_join64(hi: int, lo: int) -> int = if hi >= I32_SIGN_BIT then shl(hi - U32_MOD, HALF_WORD_BITS)
-  + lo else shl(hi, HALF_WORD_BITS) + lo;
+local bit_join64(hi: int, lo: int) -> int = if hi >= CORE_BIT[#i32SignBit] then shl(
+  hi - CORE_BIT[#u32Mod],
+  CORE_BIT[#halfWordBits],
+)
+  + lo else shl(hi, CORE_BIT[#halfWordBits]) + lo;
 
 /// Counts set bits in 32-bit unsigned word [v] into [acc].
-local bit_pop32(v: int, acc: int[0..=32]) -> int[0..=32] = if v <= 0
-  || acc >= HALF_WORD_BITS then acc else bit_pop32(bitAnd(v, v - 1), acc + 1);
+local bit_pop32(v: int, acc: int[0..=32]) -> int[0..=32] = if v <= 0 || acc >= 32 then acc else bit_pop32(
+  bitAnd(v, v - 1),
+  acc + 1,
+);
 
 /// Returns the population count (number of set bits in the 64-bit two's-complement representation of [x]).
 @intrinsic("bit.popcount")
 popcount(x: int) -> int[0..=64] = bit_pop32(bit_lo32(x), 0) + bit_pop32(bit_hi32(x), 0);
 
 /// Counts leading zero bits in 32-bit unsigned word [v] starting at bit position [n].
-local bit_clz32(v: int, n: int[0..=32]) -> int[0..=32] = if n <= 0 || v == 0 {
-  HALF_WORD_BITS
-} else if bitAnd(v, shl(1, n - 1)) != 0 { HALF_WORD_BITS - n } else { bit_clz32(v, n - 1) };
+local bit_clz32(v: int, n: int[0..=32]) -> int[0..=32] = if n <= 0 || v == 0 { 32 } else if bitAnd(
+  v,
+  shl(1, n - 1),
+)
+  != 0 { 32 - n } else { bit_clz32(v, n - 1) };
 
 /// Returns the number of leading zero bits in 64-bit word [x] (`64` for `0`).
 @intrinsic("bit.clz")
 clz(x: int) -> int[0..=64] {
   hi = bit_hi32(x);
-  if hi != 0 then bit_clz32(hi, HALF_WORD_BITS) else HALF_WORD_BITS + bit_clz32(bit_lo32(x), HALF_WORD_BITS)
+  if hi != 0 then bit_clz32(hi, 32) else 32 + bit_clz32(bit_lo32(x), 32)
 }
 
 /// Counts trailing zero bits in 32-bit unsigned word [v] starting at bit position [n].
-local bit_ctz32(v: int, n: int[0..=32]) -> int[0..=32] = if n >= HALF_WORD_BITS || v == 0 {
-  HALF_WORD_BITS
-} else if bitAnd(shr(v, n), 1) != 0 { n } else { bit_ctz32(v, n + 1) };
+local bit_ctz32(v: int, n: int[0..=32]) -> int[0..=32] = if n >= 32 || v == 0 { 32 } else if bitAnd(
+  shr(v, n),
+  1,
+)
+  != 0 { n } else { bit_ctz32(v, n + 1) };
 
 /// Returns the number of trailing zero bits in 64-bit word [x] (`64` for `0`).
 @intrinsic("bit.ctz")
 ctz(x: int) -> int[0..=64] {
   lo = bit_lo32(x);
-  if lo != 0 then bit_ctz32(lo, 0) else HALF_WORD_BITS + bit_ctz32(bit_hi32(x), 0)
+  if lo != 0 then bit_ctz32(lo, 0) else 32 + bit_ctz32(bit_hi32(x), 0)
 }
 
 /// Guarded left shift of [v] by non-negative [k].
@@ -209,27 +204,33 @@ local bit_shr(v: int, k: int) -> int = if k <= 0 then v else shr(v, k);
 
 /// Rotates `(hi, lo)` left by normalized shift [k] (`0..=63`).
 local bit_rotl_norm(hi: int, lo: int, k: int) -> int = if k <= 0 { bit_join64(hi, lo) } else if k
-  >= HALF_WORD_BITS { bit_rotl_norm(lo, hi, k - HALF_WORD_BITS) } else {
-  nh = bitOr(bitAnd(bit_shl(hi, k), U32_MASK), bit_shr(lo, HALF_WORD_BITS - k));
-  nl = bitOr(bitAnd(bit_shl(lo, k), U32_MASK), bit_shr(hi, HALF_WORD_BITS - k));
+  >= CORE_BIT[#halfWordBits] { bit_rotl_norm(lo, hi, k - CORE_BIT[#halfWordBits]) } else {
+  nh = bitOr(bitAnd(bit_shl(hi, k), CORE_BIT[#u32Mask]), bit_shr(lo, CORE_BIT[#halfWordBits] - k));
+  nl = bitOr(bitAnd(bit_shl(lo, k), CORE_BIT[#u32Mask]), bit_shr(hi, CORE_BIT[#halfWordBits] - k));
   bit_join64(nh, nl)
 };
 
 /// Rotates 64-bit word [x] left by `n mod 64` bits.
 @intrinsic("bit.rotl")
-rotl(x: int, n: int) -> int = bit_rotl_norm(bit_hi32(x), bit_lo32(x), n mod FULL_WORD_BITS);
+rotl(x: int, n: int) -> int = bit_rotl_norm(bit_hi32(x), bit_lo32(x), n mod CORE_BIT[#fullWordBits]);
 
 /// Rotates 64-bit word [x] right by `n mod 64` bits.
 @intrinsic("bit.rotr")
 rotr(x: int, n: int) -> int {
-  k = n mod FULL_WORD_BITS;
-  bit_rotl_norm(bit_hi32(x), bit_lo32(x), if k == 0 then 0 else FULL_WORD_BITS - k)
+  k = n mod CORE_BIT[#fullWordBits];
+  bit_rotl_norm(bit_hi32(x), bit_lo32(x), if k == 0 then 0 else CORE_BIT[#fullWordBits] - k)
 }
 
 /// Reverses byte order within unsigned 32-bit word [v].
 local bit_bswap32(v: int) -> int = bitOr(
-  bitOr(shl(bitAnd(v, BYTE_MASK), BYTE_SHIFT_3), shl(bitAnd(shr(v, BYTE_SHIFT_1), BYTE_MASK), BYTE_SHIFT_2)),
-  bitOr(shl(bitAnd(shr(v, BYTE_SHIFT_2), BYTE_MASK), BYTE_SHIFT_1), bitAnd(shr(v, BYTE_SHIFT_3), BYTE_MASK)),
+  bitOr(
+    shl(bitAnd(v, CORE_BIT[#byteMask]), CORE_BIT[#byteShift3]),
+    shl(bitAnd(shr(v, CORE_BIT[#byteShift1]), CORE_BIT[#byteMask]), CORE_BIT[#byteShift2]),
+  ),
+  bitOr(
+    shl(bitAnd(shr(v, CORE_BIT[#byteShift2]), CORE_BIT[#byteMask]), CORE_BIT[#byteShift1]),
+    bitAnd(shr(v, CORE_BIT[#byteShift3]), CORE_BIT[#byteMask]),
+  ),
 );
 
 /// Reverses the 8 bytes of 64-bit word [x].
@@ -237,7 +238,7 @@ local bit_bswap32(v: int) -> int = bitOr(
 bswap(x: int) -> int = bit_join64(bit_bswap32(bit_lo32(x)), bit_bswap32(bit_hi32(x)));
 
 /// Reverses the low 32 bits of [v] starting at step [i] into [acc].
-local bit_rev32(v: int, i: int, acc: int) -> int = if i >= HALF_WORD_BITS then acc else bit_rev32(
+local bit_rev32(v: int, i: int, acc: int) -> int = if i >= CORE_BIT[#halfWordBits] then acc else bit_rev32(
   shr(v, 1),
   i + 1,
   bitOr(shl(acc, 1), bitAnd(v, 1)),

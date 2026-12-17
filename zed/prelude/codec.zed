@@ -54,20 +54,16 @@ struct CodecLayer {
   steps: [(int, int)] = [],
 }
 
-/// Numeric ranks for [`CodecClass`] and [`InvertibilityTier`] lattices.
-local RANK_CANONICAL = 2;
-
-local RANK_CODEC = 1;
-
-local RANK_LOSSY = 0;
-
-local RANK_BIJECTIVE = 3;
-
-local RANK_INJECTIVE = 2;
-
-local RANK_FINITELY_INVERTIBLE = 1;
-
-local RANK_BACKLINKED = 0;
+/// Total singleton-key map of numeric ranks for [`CodecClass`] and [`InvertibilityTier`] lattices.
+local CODEC_RANK = {
+  #canonical -> 2,
+  #codec -> 1,
+  #lossy -> 0,
+  #bijective -> 3,
+  #injective -> 2,
+  #finitelyInvertible -> 1,
+  #backlinked -> 0,
+};
 
 /// Codec runtime opcode for rebasing inner `#badEncoding` byte offsets.
 local OP_REBASE_OFFSET = 38;
@@ -77,9 +73,9 @@ local codec_rank_min(a: int, b: int) -> int = if a <= b then a else b;
 
 /// Maps codec class [c] to its numeric rank (`2` canonical, `1` lossless, `0` lossy).
 codec_class_rank(c: CodecClass) -> int = match c {
-  #canonicalCodec -> RANK_CANONICAL,
-  #codec -> RANK_CODEC,
-  #lossyCodec -> RANK_LOSSY,
+  #canonicalCodec -> CODEC_RANK[#canonical],
+  #codec -> CODEC_RANK[#codec],
+  #lossyCodec -> CODEC_RANK[#lossy],
 };
 
 /// Lattice meet over [`CodecClass`]: sequential composition of [a] and [b] inherits the weaker class.
@@ -107,10 +103,10 @@ codec_is_canonical(c: CodecClass) -> bool = match c { #canonicalCodec -> true, _
 
 /// Maps invertibility tier [t] to its numeric rank (`3` bijective down to `0` backlinked).
 invertibility_rank(t: InvertibilityTier) -> int = match t {
-  #bijective -> RANK_BIJECTIVE,
-  #injective -> RANK_INJECTIVE,
-  #finitelyInvertible -> RANK_FINITELY_INVERTIBLE,
-  #backlinked -> RANK_BACKLINKED,
+  #bijective -> CODEC_RANK[#bijective],
+  #injective -> CODEC_RANK[#injective],
+  #finitelyInvertible -> CODEC_RANK[#finitelyInvertible],
+  #backlinked -> CODEC_RANK[#backlinked],
 };
 
 /// Lattice meet over [`InvertibilityTier`]: sequential composition of [a] and [b] inherits the weaker tier.
