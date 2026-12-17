@@ -1,0 +1,213 @@
+//! Independent Layer-0/1 iterative Euler-tour RVSDG region index backing `verify.memory_plan_arena_graph` and
+//! `verify.memory_plan_arena_check` (`design/05-compilation-and-runtime/10-unified-memory-plan.md` §3.3,
+//! UMP-3B).
+//!
+//! Mirrors: crates/zed-verify/src/memory_plan_arena_graph.rs
+//!
+//! Strictly TCB-isolated: depends only on `ds.*`, `intern.*`, `span.*`, and `zir.*`.
+
+import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.ir.{FuncDef, Node, Region, ZirModule, zir_else_arms, zir_region_pool_slice};
+
+import zir.ir_ids.{RegionId};
+
+import zir.ir_ops.{ElseArm, IdSpan, OptRegionId};
+
+/// Default fallback [Node] for unreachable out-of-bounds arms.
+arena_def_node() -> Node = Node(
+  region: 0,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Default fallback [Region] for unreachable out-of-bounds arms.
+arena_def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Explicit iterative DFS frame for Euler-tour region indexing.
+struct CheckFrame { rid: RegionId, exiting: bool, depth: int, crypto: bool, par: bool, theta: OptRegionId }
+
+/// Precomputed Euler-tour region hierarchy and isolation flags for O(1) ancestor queries.
+///
+/// ## Fields
+/// - [depth]: Nesting depth per region (`0` for top-level function body).
+/// - [tin]: DFS entry timestamp (`>= 1` for reachable regions).
+/// - [tout]: DFS exit timestamp.
+/// - [in_crypto]: `true` when inside a `@cryptosafe` function.
+/// - [in_par]: `true` when inside `ParBool` / `ParFork` / `DagSchedule`.
+/// - [nearest_theta]: Innermost enclosing `#thetaBody` region, or `#none`.
+struct VerifyRegionIndex {
+  depth: [int],
+  tin: [int],
+  tout: [int],
+  in_crypto: [bool],
+  in_par: [bool],
+  nearest_theta: [OptRegionId],
+}
+
+/// Returns `true` iff [anc] is an ancestor of (or equal to) [child] in [ridx] in O(1).
+verify_region_is_ancestor(ridx: VerifyRegionIndex, anc: RegionId, child: RegionId) -> bool = if anc < 0
+  || child < 0
+  || anc >= ridx.tin.len
+  || child >= ridx.tin.len { false } else {
+  tin_a = ridx.tin[anc] else #outOfBounds -> 0;
+  tout_a = ridx.tout[anc] else #outOfBounds -> 0;
+  tin_d = ridx.tin[child] else #outOfBounds -> 0;
+  tout_d = ridx.tout[child] else #outOfBounds -> 0;
+  tin_a > 0 && tin_a <= tin_d && tout_d <= tout_a
+};
+
+/// Pushes branch regions in reverse order onto [stack] for left-to-right DFS visitation.
+local push_rev_regions(
+  branches: [RegionId],
+  base: CheckFrame,
+  force_par: bool,
+  stack: [CheckFrame],
+) -> [CheckFrame] = loop i {
+  initial .stk = stack;
+  while i < branches.len;
+  br = branches[branches.len - 1 - i] else #outOfBounds -> 0;
+  stk' = stk.push(base with { rid = br, par = base.par || force_par });
+}.stk;
+
+/// Pushes all structural child regions of [base.rid] onto [stack] in reverse order.
+local push_region_children(
+  module: ZirModule,
+  base: CheckFrame,
+  stack: [CheckFrame],
+) -> [CheckFrame] = if base.rid < 0 || base.rid >= module.regions.len { stack } else {
+  reg = module.regions[base.rid] else #outOfBounds -> arena_def_region();
+  loop i {
+    initial .stk = stack;
+    while i < reg.nodes.len;
+    nid = reg.nodes[reg.nodes.len - 1 - i] else #outOfBounds -> -1;
+    stk' = if nid < 0 || nid >= module.nodes.len { stk } else {
+      match (module.nodes[nid] else #outOfBounds -> arena_def_node()).kind {
+        #lambda(body, _, _) -> stk.push(base with { rid = body }),
+        #theta(body) -> stk.push(base with { rid = body }),
+        #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+          #none -> stk,
+          #some(bs) -> push_rev_regions(bs, base, false, stk),
+        },
+        #parBool(_, _, brs) -> match zir_region_pool_slice(module, brs) {
+          #none -> stk,
+          #some(bs) -> push_rev_regions(bs, base, true, stk),
+        },
+        #parFork(_, _, _, brs) -> match zir_region_pool_slice(module, brs) {
+          #none -> stk,
+          #some(bs) -> push_rev_regions(bs, base, true, stk),
+        },
+        #dagSchedule(_, brs, _) -> match zir_region_pool_slice(module, brs) {
+          #none -> stk,
+          #some(bs) -> push_rev_regions(bs, base, true, stk),
+        },
+        #elseHandle(body, arms, def_arm) -> {
+          s1 = match def_arm { #none -> stk, #some(dr) -> stk.push(base with { rid = dr }) };
+          s2 = match zir_else_arms(module, arms) {
+            #none -> s1,
+            #some(al) -> loop ai {
+              initial .as1 = s1;
+              while ai < al.len;
+              arm = al[al.len - 1 - ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: 0);
+              as1' = as1.push(base with { rid = arm.handler });
+            }.as1,
+          };
+          s2.push(base with { rid = body })
+        },
+        _ -> stk,
+      }
+    };
+  }.stk
+};
+
+/// Builds initial DFS stack from top-level functions in [module], tagging `@cryptosafe` roots.
+local build_root_frames(module: ZirModule) -> [CheckFrame] {
+  crypto_funcs = loop i {
+    initial .bs = bitset_with_capacity(module.funcs.len);
+    while i < module.cryptosafe_funcs.len;
+    fid = module.cryptosafe_funcs[i] else #outOfBounds -> -1;
+    bs' = if fid >= 0 && fid < module.funcs.len {
+      (bs1, _) = bitset_insert(bs, fid);
+      bs1
+    } else { bs };
+  }.bs;
+  def_fn = FuncDef(name: sym_id(0), body: 0, exported: false, span: span_synthetic());
+  loop fi {
+    initial .stk: [CheckFrame] = [];
+    while fi < module.funcs.len;
+    fdef = module.funcs[fi] else #outOfBounds -> def_fn;
+    stk' = stk.push(
+      CheckFrame(
+        rid: fdef.body,
+        exiting: false,
+        depth: 0,
+        crypto: bitset_contains(crypto_funcs, fi),
+        par: false,
+        theta: #none,
+      ),
+    );
+  }.stk
+}
+
+/// Builds a [VerifyRegionIndex] over [module] via iterative DFS in `O(R + N)` time.
+verify_region_index_build(module: ZirModule) -> VerifyRegionIndex {
+  nr = module.regions.len;
+  init_stack = build_root_frames(module);
+  empty_frame = CheckFrame(rid: -1, exiting: true, depth: 0, crypto: false, par: false, theta: #none);
+  empty_stk: [CheckFrame] = [];
+  init_t = loop i {
+    initial .d: [int] = [];
+    initial .f: [bool] = [];
+    initial .o: [OptRegionId] = [];
+    while i < nr;
+    d' = d.push(0);
+    f' = f.push(false);
+    o' = o.push(#none);
+  };
+  res = loop {
+    initial .depth = init_t.d;
+    initial .tin = init_t.d;
+    initial .tout = init_t.d;
+    initial .in_crypto = init_t.f;
+    initial .in_par = init_t.f;
+    initial .nearest_theta = init_t.o;
+    initial .timer = 0;
+    initial .stk = init_stack;
+    while stk.len > 0;
+    (rest, f) = stk.pop() else #empty -> (empty_stk, empty_frame);
+    ri = f.rid;
+    if ri < 0 || ri >= nr {
+      stk' = rest;
+    } else if f.exiting {
+      tout' = tout.set(ri, timer) else #outOfBounds -> tout;
+      stk' = rest;
+    } else {
+      t1 = timer + 1;
+      reg = module.regions[ri] else #outOfBounds -> arena_def_region();
+      is_par = f.par
+        || match reg.kind { #parBoolBranch -> true, #parForkBranch -> true, #dagChunk -> true, _ -> false };
+      th = match reg.kind { #thetaBody -> #some(ri), _ -> f.theta };
+      timer' = t1;
+      tin' = tin.set(ri, t1) else #outOfBounds -> tin;
+      depth' = depth.set(ri, f.depth) else #outOfBounds -> depth;
+      in_crypto' = in_crypto.set(ri, f.crypto) else #outOfBounds -> in_crypto;
+      in_par' = in_par.set(ri, is_par) else #outOfBounds -> in_par;
+      nearest_theta' = nearest_theta.set(ri, th) else #outOfBounds -> nearest_theta;
+      s1 = rest.push(f with { exiting = true, par = is_par, theta = th });
+      stk' = push_region_children(module, f with { depth = f.depth + 1, par = is_par, theta = th }, s1);
+    };
+  };
+  VerifyRegionIndex(
+    depth: res.depth,
+    tin: res.tin,
+    tout: res.tout,
+    in_crypto: res.in_crypto,
+    in_par: res.in_par,
+    nearest_theta: res.nearest_theta,
+  )
+}

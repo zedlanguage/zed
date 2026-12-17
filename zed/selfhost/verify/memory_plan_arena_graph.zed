@@ -1,0 +1,372 @@
+//! Independent Layer-0/1 undirected value-flow graph builder backing `verify.memory_plan_arena_check`
+//! (`design/05-compilation-and-runtime/10-unified-memory-plan.md` §3.3).
+//!
+//! Mirrors: crates/zed-verify/src/memory_plan_arena_graph.rs
+//!
+//! Strictly TCB-isolated: depends only on `ds.*`, `intern.*`, `zir.*`, and `verify.memory_plan_arena_tree`.
+//! Computes the undirected value-flow adjacency graph and hard-escape table in `O(V + E)` time.
+
+import intern.interner.{sym_id};
+
+import verify.memory_plan_arena_tree.{VerifyRegionIndex, arena_def_node, arena_def_region};
+
+import zir.ir.{ValueDef, ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind, OptRegionId, PrimOp};
+
+import zir.memory_plan_ops.{escapes_container_elements, is_fresh_alloc_prim, is_linear_cow_mutator};
+
+import zir.rc_model.{ModuleRcPlan, node_rc_ops_empty};
+
+/// Returns `true` iff [op] stores, aliases, or projects heap-valued elements between inputs and outputs.
+prim_links_heap_values(op: PrimOp) -> bool = escapes_container_elements(#prim(op))
+  || match op {
+    #arrayConcat -> true,
+    #bytesConcat -> true,
+    #seqConcat -> true,
+    #setUnion -> true,
+    #setInter -> true,
+    #setDiff -> true,
+    #mapKeys -> true,
+    #mapValues -> true,
+    #mapImage -> true,
+    #arraySlice -> true,
+    #tupleGet(_) -> true,
+    #arrayGet -> true,
+    #recordGet(_) -> true,
+    #mapGet -> true,
+    _ -> false,
+  };
+
+/// Returns `true` iff [vid] originates from a fresh heap allocation node eligible for arena placement.
+is_arena_fresh_alloc(module: ZirModule, vid: ValueId) -> bool = if vid < 0 || vid >= module.values.len {
+  false
+} else {
+  def_vd = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+  match (module.values[vid] else #outOfBounds -> def_vd).origin {
+    #regionParam(_, _) -> false,
+    #nodeOutput(node, out_idx) -> if out_idx != 0 || node < 0 || node >= module.nodes.len { false } else {
+      match (module.nodes[node] else #outOfBounds -> arena_def_node()).kind {
+        #prim(op) -> is_fresh_alloc_prim(op) || is_linear_cow_mutator(op),
+        #lambda(_, _, _) -> true,
+        _ -> false,
+      }
+    },
+  }
+};
+
+/// Undirected value-flow adjacency graph and hard-escape table backing arena placement verification.
+struct VerifyFlowGraph {
+  adj: [[int]],
+  hard_escape: [bool],
+  val_res_regions: [[RegionId]],
+  val_use_regions: [[RegionId]],
+}
+
+/// Returns `true` iff [v] is in bounds of [is_rc] and RC-tracked.
+local is_rc_val(is_rc: [bool], v: int) -> bool = v >= 0
+  && v < is_rc.len
+  && (is_rc[v] else #outOfBounds -> false);
+
+/// Appends [val] to row [idx] of [tbl] with Perceus `RC=1` swap-out to avoid CoW cloning.
+local push_nested_int(tbl: [[int]], idx: int, val: int) -> [[int]] = if idx < 0 || idx >= tbl.len {
+  tbl
+} else {
+  empty_row: [int] = [];
+  row = tbl[idx] else #outOfBounds -> empty_row;
+  tbl1 = tbl.set(idx, empty_row) else #outOfBounds -> tbl;
+  tbl1.set(idx, row.push(val)) else #outOfBounds -> tbl1
+};
+
+/// Adds an undirected edge `(a, b)` to [adj] when `a != b`.
+local add_edge(adj: [[int]], a: int, b: int) -> [[int]] = if a == b { adj } else {
+  push_nested_int(push_nested_int(adj, a, b), b, a)
+};
+
+/// Adds pairwise undirected edges between RC-tracked values in [xs] and [ys].
+local add_pair_edges(adj: [[int]], is_rc: [bool], xs: [ValueId], ys: [ValueId]) -> [[int]] {
+  lim = if xs.len < ys.len then xs.len else ys.len;
+  loop i {
+    initial .a = adj;
+    while i < lim;
+    va = xs[i] else #outOfBounds -> -1;
+    vb = ys[i] else #outOfBounds -> -1;
+    a' = if is_rc_val(is_rc, va) && is_rc_val(is_rc, vb) then add_edge(a, va, vb) else a;
+  }.a
+}
+
+/// Slices [xs] from offset `1` onward (or empty when `xs.len <= 1`).
+local tail_from_one(xs: [ValueId]) -> [ValueId] = if xs.len <= 1 { [] } else {
+  loop i {
+    initial .out: [ValueId] = [];
+    while i + 1 < xs.len;
+    out' = out.push(xs[i + 1] else #outOfBounds -> 0);
+  }.out
+};
+
+/// Connects every RC-tracked value in [vals] to [target] in [adj].
+local add_star_edges(adj: [[int]], is_rc: [bool], vals: [ValueId], target: int) -> [[int]] = loop i {
+  initial .ac = adj;
+  while i < vals.len;
+  v = vals[i] else #outOfBounds -> -1;
+  ac' = if is_rc_val(is_rc, v) then add_edge(ac, v, target) else ac;
+}.ac;
+
+/// Marks every RC-tracked input in [ins] as `hard_escape`.
+local mark_ins_escaped(ins: [ValueId], is_rc: [bool], he: [bool]) -> [bool] = loop i {
+  initial .out = he;
+  while i < ins.len;
+  iv = ins[i] else #outOfBounds -> -1;
+  out' = if is_rc_val(is_rc, iv) then (out.set(iv, true) else #outOfBounds -> out) else out;
+}.out;
+
+/// Marks non-fresh escaping value origins and `@cryptosafe`/`Par*` definitions in [hard_escape].
+local mark_non_fresh_origins(
+  module: ZirModule,
+  ridx: VerifyRegionIndex,
+  is_rc: [bool],
+  hard_escape: [bool],
+) -> [bool] {
+  def_vd = ValueDef(region: 0, origin: #regionParam(0, 0), name: #none);
+  loop vi {
+    initial .he = hard_escape;
+    while vi < module.values.len;
+    he' = if !is_rc_val(is_rc, vi) { he } else {
+      vd = module.values[vi] else #outOfBounds -> def_vd;
+      ri = vd.region;
+      blocked = ri < 0
+        || ri >= ridx.in_crypto.len
+        || (ridx.in_crypto[ri] else #outOfBounds -> true)
+        || (ridx.in_par[ri] else #outOfBounds -> true);
+      if blocked { he.set(vi, true) else #outOfBounds -> he } else if !is_arena_fresh_alloc(module, vi) {
+        esc = match vd.origin {
+          #regionParam(reg_id, _) -> if reg_id < 0 || reg_id >= module.regions.len { true } else {
+            (module.regions[reg_id] else #outOfBounds -> arena_def_region()).kind == #function
+          },
+          #nodeOutput(nid, _) -> if nid < 0 || nid >= module.nodes.len { true } else {
+            match (module.nodes[nid] else #outOfBounds -> arena_def_node()).kind {
+              #constVal(_) -> true,
+              #apply(_) -> true,
+              #portCall(_, _) -> true,
+              #parBool(_, _, _) -> true,
+              #parFork(_, _, _, _) -> true,
+              #dagSchedule(_, _, _) -> true,
+              #returnNode -> true,
+              _ -> false,
+            }
+          },
+        };
+        if esc then (he.set(vi, true) else #outOfBounds -> he) else he
+      } else { he }
+    };
+  }.he
+}
+
+/// Links edges for `#elseHandle(body, arms, def_arm)` nodes.
+local add_else_handle_adj(
+  module: ZirModule,
+  body: RegionId,
+  arms: IdSpan,
+  def_arm: OptRegionId,
+  ins: [ValueId],
+  outs: [ValueId],
+  is_rc: [bool],
+  adj: [[int]],
+) -> [[int]] {
+  a1 = if body < 0 || body >= module.regions.len { adj } else {
+    breg = module.regions[body] else #outOfBounds -> arena_def_region();
+    add_pair_edges(add_pair_edges(adj, is_rc, ins, breg.params), is_rc, breg.results, outs)
+  };
+  a2 = match zir_else_arms(module, arms) {
+    #none -> a1,
+    #some(alist) -> loop ai {
+      initial .ac = a1;
+      while ai < alist.len;
+      arm = alist[ai] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+      ac' = if arm.handler < 0 || arm.handler >= module.regions.len { ac } else {
+        add_pair_edges(
+          ac,
+          is_rc,
+          (module.regions[arm.handler] else #outOfBounds -> arena_def_region()).results,
+          outs,
+        )
+      };
+    }.ac,
+  };
+  match def_arm {
+    #none -> a2,
+    #some(dr) -> if dr < 0 || dr >= module.regions.len { a2 } else {
+      add_pair_edges(a2, is_rc, (module.regions[dr] else #outOfBounds -> arena_def_region()).results, outs)
+    },
+  }
+}
+
+/// Links `ins` and `outs` for a single node according to its [NodeKind].
+local add_node_adj(
+  module: ZirModule,
+  kind: NodeKind,
+  ins: [ValueId],
+  outs: [ValueId],
+  is_rc: [bool],
+  adj: [[int]],
+  he: [bool],
+) -> ([[int]], [bool]) = match kind {
+  #apply(_) -> (adj, mark_ins_escaped(ins, is_rc, he)),
+  #portCall(_, _) -> (adj, mark_ins_escaped(ins, is_rc, he)),
+  #returnNode -> (adj, mark_ins_escaped(ins, is_rc, he)),
+  #parBool(_, _, _) -> (adj, mark_ins_escaped(ins, is_rc, he)),
+  #parFork(_, _, _, _) -> (adj, mark_ins_escaped(ins, is_rc, he)),
+  #dagSchedule(_, _, _) -> (adj, mark_ins_escaped(ins, is_rc, he)),
+  #prim(op) -> if !prim_links_heap_values(op) { (adj, he) } else {
+    (
+      loop oi {
+        initial .a1 = adj;
+        while oi < outs.len;
+        ov = outs[oi] else #outOfBounds -> -1;
+        a1' = if is_rc_val(is_rc, ov) then add_star_edges(a1, is_rc, ins, ov) else a1;
+      }.a1,
+      he,
+    )
+  },
+  #lambda(body, _, _) -> if outs.len == 0 { (adj, he) } else {
+    lo = outs[0] else #outOfBounds -> -1;
+    if !is_rc_val(is_rc, lo) { (adj, he) } else {
+      a1 = add_star_edges(adj, is_rc, ins, lo);
+      a2 = if body < 0 || body >= module.regions.len { a1 } else {
+        add_star_edges(a1, is_rc, (module.regions[body] else #outOfBounds -> arena_def_region()).results, lo)
+      };
+      (a2, he)
+    }
+  },
+  #gamma(brs) -> match zir_region_pool_slice(module, brs) {
+    #none -> (adj, he),
+    #some(bs) -> {
+      fwd = tail_from_one(ins);
+      (
+        loop bi {
+          initial .ac = adj;
+          while bi < bs.len;
+          br = bs[bi] else #outOfBounds -> -1;
+          ac' = if br < 0 || br >= module.regions.len { ac } else {
+            breg = module.regions[br] else #outOfBounds -> arena_def_region();
+            add_pair_edges(add_pair_edges(ac, is_rc, fwd, breg.params), is_rc, breg.results, outs)
+          };
+        }.ac,
+        he,
+      )
+    },
+  },
+  #theta(body) -> if body < 0 || body >= module.regions.len { (adj, he) } else {
+    breg = module.regions[body] else #outOfBounds -> arena_def_region();
+    tail = tail_from_one(breg.results);
+    a1 = add_pair_edges(adj, is_rc, ins, breg.params);
+    (add_pair_edges(add_pair_edges(a1, is_rc, tail, breg.params), is_rc, tail, outs), he)
+  },
+  #elseHandle(body, arms, def_arm) -> (
+    add_else_handle_adj(module, body, arms, def_arm, ins, outs, is_rc, adj),
+    he,
+  ),
+  _ -> (adj, he),
+};
+
+/// Adds undirected edges for `RcOp::#tryReuse` ops attached to [nid] in [rc_plan].
+local add_try_reuse_edges(
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  nid: NodeId,
+  is_rc: [bool],
+  adj: [[int]],
+) -> [[int]] = if !is_rc_val(rc_plan.node_ops_present, nid) { adj } else {
+  nops = rc_plan.node_ops[nid] else #outOfBounds -> node_rc_ops_empty();
+  loop pi {
+    initial .ac = adj;
+    while pi < nops.pre.len;
+    ac' = match nops.pre[pi] else #outOfBounds -> #dup(-1) {
+      #tryReuse(from_v, tgt_node) -> match zir_node_outputs(module, tgt_node) {
+        #none -> ac,
+        #some(touts) -> if touts.len == 0 { ac } else {
+          ov = touts[0] else #outOfBounds -> -1;
+          if is_rc_val(is_rc, from_v) && is_rc_val(is_rc, ov) then add_edge(ac, from_v, ov) else ac
+        },
+      },
+      _ -> ac,
+    };
+  }.ac
+};
+
+/// Builds the complete undirected [VerifyFlowGraph] in `O(V + E)` time.
+verify_flow_graph_build(
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  ridx: VerifyRegionIndex,
+  is_rc: [bool],
+) -> VerifyFlowGraph {
+  nv = module.values.len;
+  init_v = loop i {
+    initial .rows: [[int]] = [];
+    initial .f: [bool] = [];
+    while i < nv;
+    empty_row: [int] = [];
+    rows' = rows.push(empty_row);
+    f' = f.push(false);
+  };
+  he0 = mark_non_fresh_origins(module, ridx, is_rc, init_v.f);
+  empty_ids: [ValueId] = [];
+  res = loop rid {
+    initial .adj = init_v.rows;
+    initial .he = he0;
+    initial .res_regs = init_v.rows;
+    initial .use_regs = init_v.rows;
+    while rid < module.regions.len;
+    reg = module.regions[rid] else #outOfBounds -> arena_def_region();
+    blocked = rid >= ridx.in_crypto.len
+      || (ridx.in_crypto[rid] else #outOfBounds -> true)
+      || (ridx.in_par[rid] else #outOfBounds -> true);
+    r_pass = loop rvi {
+      initial .rr = res_regs;
+      initial .h1 = he;
+      while rvi < reg.results.len;
+      rv = reg.results[rvi] else #outOfBounds -> -1;
+      rv_rc = is_rc_val(is_rc, rv);
+      rr' = if rv_rc then push_nested_int(rr, rv, rid) else rr;
+      h1' = if rv_rc && reg.kind == #function then (h1.set(rv, true) else #outOfBounds -> h1) else h1;
+    };
+    n_pass = loop ni {
+      initial .a1 = adj;
+      initial .h2 = r_pass.h1;
+      initial .ur = use_regs;
+      while ni < reg.nodes.len;
+      nid = reg.nodes[ni] else #outOfBounds -> -1;
+      if nid >= 0 && nid < module.nodes.len {
+        nd = module.nodes[nid] else #outOfBounds -> arena_def_node();
+        ins = match zir_node_inputs(module, nid) { #none -> empty_ids, #some(xs) -> xs };
+        outs = match zir_node_outputs(module, nid) { #none -> empty_ids, #some(xs) -> xs };
+        u_pass = loop ii {
+          initial .u1 = ur;
+          initial .hu = h2;
+          while ii < ins.len;
+          iv = ins[ii] else #outOfBounds -> -1;
+          iv_rc = is_rc_val(is_rc, iv);
+          u1' = if iv_rc then push_nested_int(u1, iv, rid) else u1;
+          hu' = if iv_rc && blocked then (hu.set(iv, true) else #outOfBounds -> hu) else hu;
+        };
+        (a_kind, h_kind) = add_node_adj(module, nd.kind, ins, outs, is_rc, a1, u_pass.hu);
+        a1' = add_try_reuse_edges(module, rc_plan, nid, is_rc, a_kind);
+        h2' = h_kind;
+        ur' = u_pass.u1;
+      };
+    };
+    adj' = n_pass.a1;
+    he' = n_pass.h2;
+    res_regs' = r_pass.rr;
+    use_regs' = n_pass.ur;
+  };
+  VerifyFlowGraph(
+    adj: res.adj,
+    hard_escape: res.he,
+    val_res_regions: res.res_regs,
+    val_use_regions: res.use_regs,
+  )
+}

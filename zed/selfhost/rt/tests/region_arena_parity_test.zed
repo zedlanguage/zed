@@ -1,0 +1,297 @@
+//! Pure-Zed parity and soundness test suite for UMP-3B `RegionArena` runtime and tiny-TCB
+//! `verify.memory_plan_arena_check` verifier.
+//!
+//! Mirrors: crates/zed-rt/src/region_arena.rs crates/zed-verify/src/memory_plan_arena_check.rs
+//!
+//! Exercises nested regions, `O(1)` bulk teardown (`live_bytes == 0`), budget enforcement, `RC_REGION_ARENA`
+//! / `REGION_ARENA_FLAG` poison traps, and `verify_region_arena_placements` valid + forged-escape /
+//! forged-cryptosafe / forged-non-dominating-region rejections.
+
+import intern.interner.{sym_id};
+
+import rt.region_arena.{
+  ArenaMark,
+  is_region_arena_handle,
+  rc_region_arena,
+  region_arena_alloc_flat_i64,
+  region_arena_alloc_tuple,
+  region_arena_chunk_count,
+  region_arena_depth,
+  region_arena_enter,
+  region_arena_enter_token,
+  region_arena_flag,
+  region_arena_guard_dec_rc,
+  region_arena_guard_drop_unique,
+  region_arena_guard_inc_rc,
+  region_arena_leave,
+  region_arena_leave_token,
+  region_arena_live_bytes,
+  region_arena_live_objects,
+  region_arena_new,
+  region_arena_peak_live_bytes,
+  region_arena_poison_trips,
+  region_arena_reset_count,
+  region_arena_with_budget,
+};
+
+import span.types.{span_synthetic};
+
+import verify.memory_plan_arena_check.{verify_region_arena_placements};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+import zir.memory_plan.{StaticMemoryPlan, StaticMemoryPlanStats, StaticPlacement};
+
+import zir.rc_model.{module_rc_plan_empty};
+
+local FLAT_LEN_SMALL = 4;
+
+local FLAT_LEN_MED = 8;
+
+local TUPLE_ARITY = 3;
+
+local SMALL_BUDGET_BYTES = 80;
+
+local LARGE_FLAT_LEN = 32;
+
+local EXPECTED_POISON_TRIPS = 3;
+
+local EXPECTED_PARITY_PASS_COUNT = 7;
+
+/// Builds a minimal [EdgeFact] for a heap-allocated tuple value (`needs_rc == true`).
+local heap_tuple_fact() -> EdgeFact = EdgeFact(
+  ty: #tuple([#int]),
+  domain: #none,
+  alias: #unique,
+  purity: #pure,
+  cost: #unknown,
+  fact_addr: #none,
+);
+
+/// Builds a [StaticMemoryPlan] with a single per-value placement table [placements].
+local plan_with_placements(placements: [StaticPlacement]) -> StaticMemoryPlan = StaticMemoryPlan(
+  value_card: [],
+  value_placement: placements,
+  node_elisions: [],
+  region_elisions: [],
+  func_return_cards: [],
+  func_param_seeds: [],
+  stats: StaticMemoryPlanStats(
+    unique_values: 0,
+    known_shared_values: 0,
+    borrowed_values: 0,
+    stack_local_values: 0,
+    elided_cow_checks: 0,
+    unconditional_reuses: 0,
+    unconditional_dismantles: 0,
+    unique_drops: 0,
+    shared_drops: 0,
+  ),
+);
+
+/// Builds a 1-function [ZirModule] containing a fresh `#tupleMake` value `v0` in region `0`.
+local build_single_alloc_module(return_v0: bool, is_crypto: bool) -> ZirModule {
+  syn = span_synthetic();
+  m0 = zir_module_new();
+  nd = Node(
+    region: 0,
+    kind: #prim(#tupleMake),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  reg = Region(kind: #function, params: [], nodes: [0], results: if return_v0 then [0] else []);
+  fn0 = FuncDef(name: sym_id(0), body: 0, exported: true, span: syn);
+  vd0 = ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none);
+  m0 with {
+    regions = [reg],
+    nodes = [nd],
+    node_spans = [syn],
+    values = [vd0],
+    edge_facts = [heap_tuple_fact()],
+    funcs = [fn0],
+    value_pool = [0],
+    cryptosafe_funcs = if is_crypto then [0] else [],
+  }
+}
+
+/// Builds a 1-function module with a `#gamma` having two sibling branches (regions `1` and `2`), where fresh
+/// `#tupleMake` value `v0` lives inside branch `1`.
+local build_sibling_gamma_module() -> ZirModule {
+  syn = span_synthetic();
+  m0 = zir_module_new();
+  n_gamma = Node(
+    region: 0,
+    kind: #gamma(IdSpan(start: 0, len: 2)),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 0),
+  );
+  n_alloc = Node(
+    region: 1,
+    kind: #prim(#tupleMake),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  r0 = Region(kind: #function, params: [], nodes: [0], results: []);
+  r1 = Region(kind: #gammaBranch, params: [], nodes: [1], results: []);
+  r2 = Region(kind: #gammaBranch, params: [], nodes: [], results: []);
+  fn0 = FuncDef(name: sym_id(0), body: 0, exported: true, span: syn);
+  vd0 = ValueDef(region: 1, origin: #nodeOutput(1, 0), name: #none);
+  m0 with {
+    regions = [r0, r1, r2],
+    nodes = [n_gamma, n_alloc],
+    node_spans = [syn, syn],
+    values = [vd0],
+    edge_facts = [heap_tuple_fact()],
+    funcs = [fn0],
+    value_pool = [0],
+    region_pool = [1, 2],
+  }
+}
+
+/// Tests nested `enter`/`leave`, token LIFO, `O(1)` bulk teardown (`live_bytes == 0`), and chunk reuse.
+@test
+test_region_arena_nested_teardown() -> bool {
+  (a1, m_outer) = region_arena_enter(region_arena_new());
+  match region_arena_alloc_flat_i64(a1, FLAT_LEN_SMALL) {
+    #rtErr(_) -> false,
+    (a2, h_outer) -> {
+      outer_bytes = region_arena_live_bytes(a2);
+      (a3, tok) = region_arena_enter_token(a2);
+      match region_arena_alloc_tuple(a3, TUPLE_ARITY) {
+        #rtErr(_) -> false,
+        (a4, h_inner) -> {
+          peak = region_arena_peak_live_bytes(a4);
+          match region_arena_leave_token(a4, tok) {
+            #rtErr(_) -> false,
+            a5 -> {
+              inner_ok = region_arena_live_bytes(a5) == outer_bytes
+                && region_arena_live_objects(a5) == 1
+                && region_arena_depth(a5) == 1;
+              match region_arena_leave(a5, m_outer) {
+                #rtErr(_) -> false,
+                a6 -> inner_ok
+                  && is_region_arena_handle(h_outer)
+                  && is_region_arena_handle(h_inner)
+                  && h_outer.hdr.refcount == rc_region_arena()
+                  && bitAnd(h_inner.hdr.flags, region_arena_flag()) != 0
+                  && region_arena_live_bytes(a6) == 0
+                  && region_arena_live_objects(a6) == 0
+                  && region_arena_depth(a6) == 0
+                  && region_arena_reset_count(a6) == 2
+                  && region_arena_peak_live_bytes(a6) == peak
+                  && region_arena_chunk_count(a6) == 1,
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+}
+
+/// Tests hard `max_live_bytes` budget enforcement and fail-closed `OutOfMemory` rejection.
+@test
+test_region_arena_budget_enforced() -> bool {
+  (a1, m0) = region_arena_enter(region_arena_with_budget(SMALL_BUDGET_BYTES));
+  ok_small = match region_arena_alloc_flat_i64(a1, FLAT_LEN_SMALL) {
+    #rtErr(_) -> false,
+    (a2, _) -> match region_arena_alloc_flat_i64(a2, LARGE_FLAT_LEN) {
+      #rtErr(e) -> e.kind == 6 && region_arena_live_objects(a2) == 1,
+      (_, _) -> false,
+    },
+  };
+  ok_leave = match region_arena_leave(a1, m0) {
+    #rtErr(_) -> false,
+    a_end -> region_arena_live_bytes(a_end) == 0,
+  };
+  ok_small && ok_leave
+}
+
+/// Tests `RC_REGION_ARENA` poisoned-heap traps and out-of-order `leave_region` rejection.
+@test
+test_region_arena_poison_traps() -> bool {
+  (a1, m0) = region_arena_enter(region_arena_new());
+  match region_arena_alloc_flat_i64(a1, FLAT_LEN_MED) {
+    #rtErr(_) -> false,
+    (a2, h) -> {
+      bad_mark = ArenaMark(chunk_idx: 0, chunk_offset: 0, live_objects: 0, live_bytes: 0, depth: 99);
+      bad_leave_rejected = match region_arena_leave(a2, bad_mark) { #rtErr(_) -> true, _ -> false };
+      match region_arena_guard_inc_rc(a2, h) {
+        #ok(_) -> false,
+        #poisoned(a3, _) -> match region_arena_guard_dec_rc(a3, h) {
+          #ok(_) -> false,
+          #poisoned(a4, _) -> match region_arena_guard_drop_unique(a4, h) {
+            #ok(_) -> false,
+            #poisoned(a5, _) -> bad_leave_rejected
+              && region_arena_poison_trips(a5) == EXPECTED_POISON_TRIPS
+              && match region_arena_leave(a5, m0) {
+                #rtErr(_) -> false,
+                a6 -> region_arena_live_bytes(a6) == 0,
+              },
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Tests that `verify_region_arena_placements` accepts a valid non-escaping `#regionArena(0)` claim.
+@test
+test_verifier_accepts_valid_arena_claim() -> bool {
+  m = build_single_alloc_module(false, false);
+  plan = plan_with_placements([#regionArena(0)]);
+  match verify_region_arena_placements(m, module_rc_plan_empty(), plan) {
+    #ok(rep) -> rep.verified_arena_values == 1 && rep.verified_arena_regions == 1,
+    #err(_) -> false,
+  }
+}
+
+/// Tests that `verify_region_arena_placements` rejects a forged arena claim on an escaping return value.
+@test
+test_verifier_rejects_forged_escape() -> bool {
+  m = build_single_alloc_module(true, false);
+  plan = plan_with_placements([#regionArena(0)]);
+  match verify_region_arena_placements(m, module_rc_plan_empty(), plan) {
+    #err(#unsoundPlacementClaim(vid, #regionArena(enc), #heap)) -> vid == 0 && enc == 0,
+    _ -> false,
+  }
+}
+
+/// Tests that `verify_region_arena_placements` rejects a forged arena claim inside a `@cryptosafe` function.
+@test
+test_verifier_rejects_forged_cryptosafe() -> bool {
+  m = build_single_alloc_module(false, true);
+  plan = plan_with_placements([#regionArena(0)]);
+  match verify_region_arena_placements(m, module_rc_plan_empty(), plan) {
+    #err(#unsoundPlacementClaim(vid, #regionArena(enc), #heap)) -> vid == 0 && enc == 0,
+    _ -> false,
+  }
+}
+
+/// Tests that `verify_region_arena_placements` rejects a forged non-dominating sibling region claim.
+@test
+test_verifier_rejects_non_dominating_region() -> bool {
+  m = build_sibling_gamma_module();
+  plan = plan_with_placements([#regionArena(2)]);
+  match verify_region_arena_placements(m, module_rc_plan_empty(), plan) {
+    #err(#unsoundPlacementClaim(vid, #regionArena(enc), #heap)) -> vid == 0 && enc == 2,
+    _ -> false,
+  }
+}
+
+/// Deterministic 4-way differential parity entry point exercising all 7 runtime & verifier tests.
+main() -> int {
+  c1 = if test_region_arena_nested_teardown() then 1 else 0;
+  c2 = if test_region_arena_budget_enforced() then 1 else 0;
+  c3 = if test_region_arena_poison_traps() then 1 else 0;
+  c4 = if test_verifier_accepts_valid_arena_claim() then 1 else 0;
+  c5 = if test_verifier_rejects_forged_escape() then 1 else 0;
+  c6 = if test_verifier_rejects_forged_cryptosafe() then 1 else 0;
+  c7 = if test_verifier_rejects_non_dominating_region() then 1 else 0;
+  total = c1 + c2 + c3 + c4 + c5 + c6 + c7;
+  if total == EXPECTED_PARITY_PASS_COUNT then total else -1
+}

@@ -1,0 +1,261 @@
+//! Independent tiny-TCB Layer-0/1 verifier for `StaticPlacement::#regionArena` claims
+//! (`design/05-compilation-and-runtime/10-unified-memory-plan.md` §3.3, UMP-3B).
+//!
+//! Mirrors: crates/zed-verify/src/memory_plan_arena_check.rs
+//!
+//! Strictly TCB-isolated: depends only on `ds.*`, `zir.*`, and `verify.memory_plan_*`. Re-verifies in
+//! `O(V + E)` time that every claimed `#regionArena(enclosing_region)` value has a fresh-allocation origin
+//! inside `enclosing_region`, zero `@cryptosafe` or `Par*` violations, zero `ThetaBody` boundary escapes, and
+//! zero escape paths out of `enclosing_region`.
+
+import ds.bitset.{bitset_contains, bitset_insert, bitset_with_capacity};
+
+import ds.id.{u32_max};
+
+import verify.memory_plan_arena_graph.{VerifyFlowGraph, is_arena_fresh_alloc, verify_flow_graph_build};
+
+import verify.memory_plan_arena_tree.{
+  VerifyRegionIndex,
+  verify_region_index_build,
+  verify_region_is_ancestor,
+};
+
+import verify.memory_plan_check.{MemoryPlanCertError};
+
+import zir.facts_repr.{edge_fact_needs_rc};
+
+import zir.ir.{ValueDef, ZirModule, zir_edge_fact};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.memory_plan.{StaticMemoryPlan, StaticPlacement};
+
+import zir.rc_model.{ModuleRcPlan};
+
+/// Summary audit returned by [verify_region_arena_placements].
+struct RegionArenaAuditReport { verified_arena_values: int, verified_arena_regions: int }
+
+/// Claimed `(vid, enclosing_region)` pair extracted from a [StaticMemoryPlan].
+struct ArenaClaim { vid: ValueId, enc: RegionId }
+
+/// Internal connected-component summary computed by [analyze_component_bfs].
+struct CompSummary { escaped: bool, shallowest_reg: RegionId, max_theta_depth: int, min_result_depth: int }
+
+/// Returns an empty zero-initialized [RegionArenaAuditReport].
+region_arena_audit_report_empty() -> RegionArenaAuditReport = RegionArenaAuditReport(
+  verified_arena_values: 0,
+  verified_arena_regions: 0,
+);
+
+/// Constructs the fail-closed `#unsoundPlacementClaim` error for a rejected arena claim.
+local reject_arena(vid: ValueId, claimed: StaticPlacement) -> MemoryPlanCertError = #unsoundPlacementClaim(
+  vid,
+  claimed,
+  #heap,
+);
+
+/// Returns the defining region of [vid] in [module], falling back to [fallback] if out of bounds.
+local value_def_region(module: ZirModule, vid: ValueId, fallback: RegionId) -> RegionId = if vid < 0
+  || vid >= module.values.len { fallback } else {
+  def_vd = ValueDef(region: fallback, origin: #regionParam(0, 0), name: #none);
+  (module.values[vid] else #outOfBounds -> def_vd).region
+};
+
+/// Returns the depth of [rid] in [ridx], or `0` if out of bounds.
+local region_depth_of(ridx: VerifyRegionIndex, rid: RegionId) -> int = if rid < 0 || rid >= ridx.depth.len {
+  0
+} else { ridx.depth[rid] else #outOfBounds -> 0 };
+
+/// Verifies that [shallowest] dominates every member definition and use in [queue].
+local verify_component_dominance(
+  module: ZirModule,
+  ridx: VerifyRegionIndex,
+  flow: VerifyFlowGraph,
+  queue: [int],
+  shallowest: RegionId,
+) -> bool {
+  empty_regs: [RegionId] = [];
+  loop qi {
+    initial .ok = true;
+    while qi < queue.len && ok;
+    cur = queue[qi] else #outOfBounds -> 0;
+    def_reg = value_def_region(module, cur, shallowest);
+    if !verify_region_is_ancestor(ridx, shallowest, def_reg) {
+      ok' = false;
+    } else {
+      uses = flow.val_use_regions[cur] else #outOfBounds -> empty_regs;
+      ok' = loop ui {
+        initial .uok = true;
+        while ui < uses.len && uok;
+        ur = uses[ui] else #outOfBounds -> shallowest;
+        if !verify_region_is_ancestor(ridx, shallowest, ur) {
+          uok' = false;
+        };
+      }.uok;
+    };
+  }.ok
+}
+
+/// Runs BFS over the connected component of [start] in [flow], returning `(updated_comp_of, summary)`.
+local analyze_component_bfs(
+  start: int,
+  comp_id: int,
+  module: ZirModule,
+  ridx: VerifyRegionIndex,
+  flow: VerifyFlowGraph,
+  comp_of: [int],
+) -> ([int], CompSummary) {
+  c0 = comp_of.set(start, comp_id) else #outOfBounds -> comp_of;
+  init_shallow = value_def_region(module, start, 0);
+  empty_ints: [int] = [];
+  bfs = loop {
+    initial .co = c0;
+    initial .q: [int] = [start];
+    initial .head = 0;
+    initial .escaped = false;
+    initial .shallowest = init_shallow;
+    initial .max_theta = 0;
+    initial .min_res = u32_max();
+    while head < q.len;
+    cur = q[head] else #outOfBounds -> start;
+    esc1 = escaped || (flow.hard_escape[cur] else #outOfBounds -> true);
+    def_reg = value_def_region(module, cur, shallowest);
+    sh1 = if region_depth_of(ridx, def_reg) < region_depth_of(ridx, shallowest) then def_reg else shallowest;
+    th_opt = if def_reg >= 0 && def_reg < ridx.nearest_theta.len {
+      ridx.nearest_theta[def_reg] else #outOfBounds -> #none
+    } else { #none };
+    mt1 = match th_opt {
+      #none -> max_theta,
+      #some(t) -> {
+        td = region_depth_of(ridx, t);
+        if td > max_theta then td else max_theta
+      },
+    };
+    rregs = flow.val_res_regions[cur] else #outOfBounds -> empty_ints;
+    mr1 = loop ri {
+      initial .mr = min_res;
+      while ri < rregs.len;
+      rd = region_depth_of(ridx, rregs[ri] else #outOfBounds -> 0);
+      mr' = if rd < mr then rd else mr;
+    }.mr;
+    uregs = flow.val_use_regions[cur] else #outOfBounds -> empty_ints;
+    sh2 = loop ui {
+      initial .sh = sh1;
+      while ui < uregs.len;
+      ur = uregs[ui] else #outOfBounds -> sh;
+      sh' = if region_depth_of(ridx, ur) < region_depth_of(ridx, sh) then ur else sh;
+    }.sh;
+    nbrs = flow.adj[cur] else #outOfBounds -> empty_ints;
+    enq = loop ni {
+      initial .co_n = co;
+      initial .q_n = q;
+      while ni < nbrs.len;
+      nbr = nbrs[ni] else #outOfBounds -> -1;
+      unvisited = nbr >= 0 && nbr < co_n.len && (co_n[nbr] else #outOfBounds -> -1) == 0;
+      co_n' = if unvisited then (co_n.set(nbr, comp_id) else #outOfBounds -> co_n) else co_n;
+      q_n' = if unvisited then q_n.push(nbr) else q_n;
+    };
+    co' = enq.co_n;
+    q' = enq.q_n;
+    head' = head + 1;
+    escaped' = esc1;
+    shallowest' = sh2;
+    max_theta' = mt1;
+    min_res' = mr1;
+  };
+  final_escaped = bfs.escaped || !verify_component_dominance(module, ridx, flow, bfs.q, bfs.shallowest);
+  (
+    bfs.co,
+    CompSummary(
+      escaped: final_escaped,
+      shallowest_reg: bfs.shallowest,
+      max_theta_depth: bfs.max_theta,
+      min_result_depth: bfs.min_res,
+    ),
+  )
+}
+
+/// Collects all `(vid, enclosing_region)` claims with `#regionArena` placement from [plan].
+local collect_arena_claims(nv: int, plan: StaticMemoryPlan) -> [ArenaClaim] = loop idx {
+  initial .out: [ArenaClaim] = [];
+  while idx < nv;
+  pl = if idx < plan.value_placement.len { plan.value_placement[idx] else #outOfBounds -> #heap } else {
+    #heap
+  };
+  out' = match pl { #regionArena(enc) -> out.push(ArenaClaim(vid: idx, enc:)), _ -> out };
+}.out;
+
+/// Independently verifies every `StaticPlacement::#regionArena` claim in [plan] in `O(V + E)` time.
+///
+/// Fails closed with `#err(#unsoundPlacementClaim(vid, #regionArena(enc), #heap))` if ANY claimed arena value
+/// violates fresh-allocation origin, `@cryptosafe`/`Par*` isolation, `ThetaBody` containment, or
+/// region-escape soundness.
+verify_region_arena_placements(module: ZirModule, rc_plan: ModuleRcPlan, plan: StaticMemoryPlan) -> #ok(
+  RegionArenaAuditReport,
+)
+  | #err(MemoryPlanCertError) {
+  nv = module.values.len;
+  claimed = collect_arena_claims(nv, plan);
+  if claimed.len == 0 { #ok(region_arena_audit_report_empty()) } else {
+    ridx = verify_region_index_build(module);
+    init_v = loop i {
+      initial .rc: [bool] = [];
+      initial .co: [int] = [];
+      while i < nv;
+      needs = match zir_edge_fact(module, i) { #none -> false, #some(ef) -> edge_fact_needs_rc(ef) };
+      rc' = rc.push(needs);
+      co' = co.push(0);
+    };
+    flow = verify_flow_graph_build(module, rc_plan, ridx, init_v.rc);
+    def_sum = CompSummary(escaped: true, shallowest_reg: 0, max_theta_depth: 0, min_result_depth: 0);
+    audit = loop ci {
+      initial .co = init_v.co;
+      initial .sums: [CompSummary] = [];
+      initial .seen = bitset_with_capacity(module.regions.len);
+      initial .v_regs = 0;
+      initial .err_out: #none | #some(MemoryPlanCertError) = #none;
+      while ci < claimed.len && match err_out { #none -> true, #some(_) -> false };
+      cl = claimed[ci] else #outOfBounds -> ArenaClaim(vid: 0, enc: 0);
+      vid = cl.vid;
+      enc = cl.enc;
+      pl: StaticPlacement = #regionArena(enc);
+      basic_bad = !(init_v.rc[vid] else #outOfBounds -> false)
+        || !is_arena_fresh_alloc(module, vid)
+        || enc < 0
+        || enc >= module.regions.len
+        || (ridx.in_crypto[enc] else #outOfBounds -> true)
+        || (ridx.in_par[enc] else #outOfBounds -> true);
+      if basic_bad {
+        err_out' = #some(reject_arena(vid, pl));
+      } else {
+        existing_cid = co[vid] else #outOfBounds -> 0;
+        (co1, sums1, cid) = if existing_cid == 0 {
+          next_id = sums.len + 1;
+          (co_n, sum_n) = analyze_component_bfs(vid, next_id, module, ridx, flow, co);
+          (co_n, sums.push(sum_n), next_id)
+        } else { (co, sums, existing_cid) };
+        sum = sums1[cid - 1] else #outOfBounds -> def_sum;
+        enc_depth = region_depth_of(ridx, enc);
+        unsound = sum.escaped
+          || !verify_region_is_ancestor(ridx, enc, sum.shallowest_reg)
+          || sum.max_theta_depth > enc_depth
+          || enc_depth >= sum.min_result_depth;
+        co' = co1;
+        sums' = sums1;
+        if unsound {
+          err_out' = #some(reject_arena(vid, pl));
+        } else if !bitset_contains(seen, enc) {
+          (seen1, _) = bitset_insert(seen, enc);
+          seen' = seen1;
+          v_regs' = v_regs + 1;
+        };
+      };
+    };
+    match audit.err_out {
+      #some(e) -> #err(e),
+      #none -> #ok(
+        RegionArenaAuditReport(verified_arena_values: claimed.len, verified_arena_regions: audit.v_regs),
+      ),
+    }
+  }
+}

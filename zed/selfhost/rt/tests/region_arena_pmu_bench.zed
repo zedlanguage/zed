@@ -1,0 +1,135 @@
+//! Core-0 hardware-PMU `1x -> 8x` scaling benchmarks and fail-closed negative controls for UMP-3B
+//! `RegionArena` runtime (`zed/selfhost/rt/region_arena.zed`).
+//!
+//! Mirrors: crates/zed-rt/src/region_arena.rs
+//!
+//! Executed pinned to Core 0 via:
+//! `ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 zedc bench --require-pmu --dot-assign`
+//!
+//! Proves:
+//! 1. `bench_region_arena_bump_alloc`: Linear `O(n)` bump allocation (`<= 9.0x`, `MustAllocate`).
+//! 2. `bench_o1_region_arena_leave`: Constant `O(1)` leave-watermark + sentinel fast-path (`<= 1.5x`,
+//!    `0 -> 0 B`).
+//! 3. `bench_neg_quadratic`: Fail-closed `O(n^2)` negative control (~64x scaling).
+//! 4. `bench_zero_neg_unexpected_alloc`: Fail-closed `ExpectZero` negative control (unexpected heap alloc).
+
+import rt.region_arena.{
+  arena_align_up,
+  is_region_arena_raw,
+  rc_region_arena,
+  region_arena_alloc_flat_i64,
+  region_arena_enter,
+  region_arena_flag,
+  region_arena_leave,
+  region_arena_leave_can_reset,
+  region_arena_live_bytes,
+  region_arena_new,
+  region_arena_peak_live_bytes,
+};
+
+/// Element count per bump-allocated flat `i64` object (`4` elements = `56` bytes aligned).
+local BUMP_FLAT_LEN = 4;
+
+/// Fixed byte stride per accounted object in the `O(1)` teardown benchmark (`64` bytes).
+local OBJECT_STRIDE_BYTES = 64;
+
+/// Constant repetition count for the `O(1)` zero-allocation fast-path benchmark (`512`).
+local O1_LEAVE_REPS = 512;
+
+/// Small prime modulus for the fail-closed quadratic negative control (`7`).
+local NEG_MOD = 7;
+
+/// Default benchmark input size for `main` smoke check (`64`).
+local DEFAULT_BENCH_N = 64;
+
+/// Linear `O(n)` bump-allocation benchmark (`MustAllocate`, `<= 9.0x` scaling from `n` to `8*n`).
+///
+/// Enters a region, performs [n] bump allocations via [region_arena_alloc_flat_i64], then performs an `O(1)`
+/// bulk [region_arena_leave] reset and returns peak live bytes.
+///
+/// ## Params
+/// - [n]: Number of bump allocations to perform.
+///
+/// ## Returns
+/// Peak live bytes observed before bulk reset (or `-1` on error).
+bench_region_arena_bump_alloc(n: int) -> int {
+  (a0, mark) = region_arena_enter(region_arena_new());
+  filled = loop i {
+    initial .a = a0;
+    initial .ok = true;
+    while i < n && ok;
+    match region_arena_alloc_flat_i64(a, BUMP_FLAT_LEN) {
+      #rtErr(_) -> {
+        ok' = false;
+      },
+      (a_next, _) -> {
+        a' = a_next;
+      },
+    };
+  };
+  if !filled.ok { -1 } else {
+    peak = region_arena_peak_live_bytes(filled.a);
+    match region_arena_leave(filled.a, mark) {
+      #rtErr(_) -> -1,
+      a_end -> if region_arena_live_bytes(a_end) == 0 then peak else -1,
+    }
+  }
+}
+
+/// Constant-time `O(1)` zero-allocation fast-path benchmark (`ExpectZero`, `<= 1.5x`, `0 -> 0 B`).
+///
+/// Exercises [region_arena_leave_can_reset], [arena_align_up], and [is_region_arena_raw] across
+/// [O1_LEAVE_REPS] iterations with [n] logical objects (`n * 64` bytes), proving teardown checks and
+/// poisoned-heap sentinel detection are strictly `O(1)` with zero heap allocations.
+///
+/// ## Params
+/// - [n]: Logical live object count scaled `1x -> 8x`.
+///
+/// ## Returns
+/// Accumulated fast-path validation count.
+bench_o1_region_arena_leave(n: int) -> int {
+  bytes = arena_align_up(n * OBJECT_STRIDE_BYTES);
+  sentinel_rc = rc_region_arena();
+  flag_bit = region_arena_flag();
+  loop i {
+    initial .acc = 0;
+    while i < O1_LEAVE_REPS;
+    ok_leave = if region_arena_leave_can_reset(1, 0, 0, 0, bytes, 0, n, 0) then 1 else 0;
+    ok_sent = if is_region_arena_raw(sentinel_rc, flag_bit) then 1 else 0;
+    acc' = acc + ok_leave + ok_sent;
+  }.acc
+}
+
+/// Fail-closed negative control (`O(n^2)`): intentionally scales `~64x` from `n` to `8*n`.
+///
+/// ## Params
+/// - [n]: Input size.
+///
+/// ## Returns
+/// Accumulated checksum.
+bench_neg_quadratic(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod NEG_MOD;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Fail-closed negative control (`ExpectZero`): intentionally allocates a heap array of size [n].
+///
+/// ## Params
+/// - [n]: Number of elements pushed onto the heap array.
+///
+/// ## Returns
+/// Length of the allocated array (`n`).
+bench_zero_neg_unexpected_alloc(n: int) -> int = loop i {
+  initial .xs: [int] = [];
+  while i < n;
+  xs' = xs.push(i);
+}.xs.len;
+
+/// Smoke entry point exercising the positive `RegionArena` benchmarks.
+main() -> int = bench_region_arena_bump_alloc(DEFAULT_BENCH_N) + bench_o1_region_arena_leave(DEFAULT_BENCH_N);

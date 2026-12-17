@@ -1,0 +1,461 @@
+//! Scoped bump `RegionArena` runtime mirror (`design/05-compilation-and-runtime/10-unified-memory-plan.md`
+//! §3.3, UMP-3B).
+//!
+//! Mirrors: crates/zed-rt/src/region_arena.rs
+//!
+//! Provides a pure `SyntaxMode::DotAssign` executable mirror of Rust `zed_rt::region_arena`: scoped nested
+//! `region_arena_enter` -> [ArenaMark], `O(1)` bulk `region_arena_leave`, LIFO token wrappers, bump object
+//! allocation with 8-byte alignment and budget enforcement, and fail-closed `RC_REGION_ARENA` /
+//! `REGION_ARENA_FLAG` poisoned-heap rejection of rogue RC operations.
+
+import rt.heap_raw.{RcHeader, object_layout};
+
+import rt.heap_tags.{RtError, obj_tag_flat_i64, obj_tag_tuple, rt_err_out_of_memory, rt_err_ref_count};
+
+/// Bit position (`62`) of the RegionArena sentinel high bit in `RcHeader.refcount`.
+local ARENA_RC_BIT_SHIFT = 62;
+
+/// Low 32-bit magic tag (`0xA2E4_A2E4`) identifying a RegionArena sentinel refcount.
+local ARENA_RC_MAGIC = 2732892900;
+
+/// Header `flags` bit (`0x4000`) marking an object as RegionArena-backed.
+local ARENA_FLAG_BIT = 16384;
+
+/// Default backing chunk capacity in bytes (`64 KiB`).
+local ARENA_DEFAULT_CHUNK_BYTES = 65536;
+
+/// Required byte alignment for every bump-allocated object (`8` bytes).
+local ARENA_ALIGN_BYTES = 8;
+
+/// Rounding addend `ARENA_ALIGN_BYTES - 1` (`7`) for 8-byte alignment rounding.
+local ARENA_ALIGN_MASK = 7;
+
+/// Sentinel `RcHeader.refcount` stamped on every RegionArena-backed object (`(1 << 62) | 0xA2E4_A2E4`).
+///
+/// ## Returns
+/// Exact 64-bit RegionArena refcount sentinel.
+rc_region_arena() -> int = bitOr(shl(1, ARENA_RC_BIT_SHIFT), ARENA_RC_MAGIC);
+
+/// Header `flags` bit (`0x4000`) stamped on every RegionArena-backed object.
+///
+/// ## Returns
+/// Exact flag bitmask `16384`.
+region_arena_flag() -> int = ARENA_FLAG_BIT;
+
+/// Default backing chunk size (`65536` bytes / `64 KiB`).
+///
+/// ## Returns
+/// Default chunk byte capacity.
+default_arena_chunk_bytes() -> int = ARENA_DEFAULT_CHUNK_BYTES;
+
+/// Rounds [n] upward to the nearest 8-byte alignment boundary.
+///
+/// ## Params
+/// - [n]: Non-negative byte size.
+///
+/// ## Returns
+/// Smallest multiple of `8` greater than or equal to [n].
+arena_align_up(n: int) -> int = if n <= 0 { 0 } else {
+  (n + ARENA_ALIGN_MASK) div ARENA_ALIGN_BYTES * ARENA_ALIGN_BYTES
+};
+
+/// Backing chunk metadata inside a [RegionArena].
+///
+/// ## Fields
+/// - [cap]: Total byte capacity of this chunk.
+struct ArenaChunk { cap: int }
+
+/// Opaque O(1) rollback watermark captured by [region_arena_enter].
+///
+/// ## Fields
+/// - [chunk_idx]: Active chunk index at region entry (`-1` when no chunk is active).
+/// - [chunk_offset]: Bump cursor offset within [chunk_idx].
+/// - [live_objects]: Live arena object count at region entry.
+/// - [live_bytes]: Live arena byte count at region entry.
+/// - [depth]: Nesting depth before entering the region.
+struct ArenaMark { chunk_idx: int, chunk_offset: int, live_objects: int, live_bytes: int, depth: int }
+
+/// Handle returned by bump allocation inside a [RegionArena].
+///
+/// ## Fields
+/// - [chunk_idx]: Backing chunk index holding this object.
+/// - [offset]: 8-byte-aligned byte offset within [chunk_idx].
+/// - [hdr]: Exact 24-byte C-ABI [RcHeader] stamped with `RC_REGION_ARENA` and `REGION_ARENA_FLAG`.
+/// - [layout_bytes]: Aligned contiguous byte size reserved in the bump chunk.
+struct ArenaHandle { chunk_idx: int, offset: int, hdr: RcHeader, layout_bytes: int }
+
+/// Scoped bump-allocated region arena with O(1) nested bulk teardown and poisoned-heap guards.
+///
+/// ## Fields
+/// - [chunks]: Reusable backing chunk descriptors (retained across resets for O(1) reuse).
+/// - [cur_chunk]: Index of the currently active chunk (`-1` when empty).
+/// - [cur_offset]: Current bump cursor offset within [cur_chunk].
+/// - [live_objects]: Currently live bump-allocated objects.
+/// - [live_bytes]: Currently live bump-allocated bytes.
+/// - [has_budget]: `true` when [max_live_bytes] enforces a hard allocation ceiling.
+/// - [max_live_bytes]: Hard live-byte ceiling when [has_budget] is `true`.
+/// - [peak_live_bytes]: High-water mark of [live_bytes] across the arena's lifetime.
+/// - [reset_count]: Number of completed `region_arena_leave` resets.
+/// - [depth]: Current active region nesting depth.
+/// - [unique_poison_trips]: Count of rogue RC operations rejected by the poisoned-heap guard.
+/// - [marks]: LIFO mark stack backing [region_arena_enter_token] / [region_arena_leave_token].
+struct RegionArena {
+  chunks: [ArenaChunk],
+  cur_chunk: int,
+  cur_offset: int,
+  live_objects: int,
+  live_bytes: int,
+  has_budget: bool,
+  max_live_bytes: int,
+  peak_live_bytes: int,
+  reset_count: int,
+  depth: int,
+  unique_poison_trips: int,
+  marks: [ArenaMark],
+}
+
+/// Creates a fresh unbounded [RegionArena].
+///
+/// ## Returns
+/// Empty unbounded [RegionArena].
+region_arena_new() -> RegionArena = RegionArena(
+  chunks: [],
+  cur_chunk: -1,
+  cur_offset: 0,
+  live_objects: 0,
+  live_bytes: 0,
+  has_budget: false,
+  max_live_bytes: 0,
+  peak_live_bytes: 0,
+  reset_count: 0,
+  depth: 0,
+  unique_poison_trips: 0,
+  marks: [],
+);
+
+/// Creates a [RegionArena] enforcing a deterministic ceiling of [max_live_bytes].
+///
+/// ## Params
+/// - [max_live_bytes]: Maximum live bytes permitted before `#rtErr` (`OutOfMemory`).
+///
+/// ## Returns
+/// Fresh budget-bounded [RegionArena].
+region_arena_with_budget(max_live_bytes: int) -> RegionArena = region_arena_new() with {
+  has_budget = true,
+  max_live_bytes = if max_live_bytes < 0 then 0 else max_live_bytes,
+};
+
+/// Enters a nested arena scope, returning `(updated_arena, mark)` in O(1).
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+///
+/// ## Returns
+/// Pair `(arena_with_incremented_depth, rollback_mark)`.
+region_arena_enter(arena: RegionArena) -> (RegionArena, ArenaMark) {
+  mark = ArenaMark(
+    chunk_idx: arena.cur_chunk,
+    chunk_offset: arena.cur_offset,
+    live_objects: arena.live_objects,
+    live_bytes: arena.live_bytes,
+    depth: arena.depth,
+  );
+  (arena with { depth = arena.depth + 1 }, mark)
+}
+
+/// Leaves a nested arena scope in O(1), bulk-reclaiming all allocations made since [mark].
+///
+/// Fails closed with `#rtErr` (`RefCount`) if [mark] does not match the current LIFO nesting depth or
+/// references a chunk/byte watermark beyond the active cursor.
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [mark]: Rollback watermark captured by [region_arena_enter].
+///
+/// ## Returns
+/// Reset [RegionArena], or [#rtErr] on invalid/out-of-order mark. Scalar `O(1)` validation predicate for
+/// [region_arena_leave] rollback watermarks.
+///
+/// ## Params
+/// - [depth]: Current arena nesting depth.
+/// - [mark_depth]: Captured rollback depth.
+/// - [cur_chunk]: Current active chunk index.
+/// - [mark_chunk]: Captured rollback chunk index.
+/// - [live_bytes]: Current live byte count.
+/// - [mark_bytes]: Captured rollback byte count.
+/// - [live_objects]: Current live object count.
+/// - [mark_objects]: Captured rollback object count.
+///
+/// ## Returns
+/// `true` iff the rollback watermark satisfies LIFO depth and monotonic cursor bounds.
+region_arena_leave_can_reset(
+  depth: int,
+  mark_depth: int,
+  cur_chunk: int,
+  mark_chunk: int,
+  live_bytes: int,
+  mark_bytes: int,
+  live_objects: int,
+  mark_objects: int,
+) -> bool = depth > 0
+  && mark_depth == depth - 1
+  && mark_chunk <= cur_chunk
+  && mark_bytes <= live_bytes
+  && mark_objects <= live_objects;
+
+/// Leaves a nested arena scope in O(1), bulk-reclaiming all allocations made since [mark].
+region_arena_leave(arena: RegionArena, mark: ArenaMark) -> RegionArena
+  | RtError = if !region_arena_leave_can_reset(
+  arena.depth,
+  mark.depth,
+  arena.cur_chunk,
+  mark.chunk_idx,
+  arena.live_bytes,
+  mark.live_bytes,
+  arena.live_objects,
+  mark.live_objects,
+) { rt_err_ref_count("RegionArena::leave_region called with invalid or mismatched rollback mark") } else {
+  arena with {
+    cur_chunk = mark.chunk_idx,
+    cur_offset = mark.chunk_offset,
+    live_objects = mark.live_objects,
+    live_bytes = mark.live_bytes,
+    depth = mark.depth,
+    reset_count = arena.reset_count + 1,
+  }
+};
+
+/// Enters a nested arena scope using the internal LIFO mark stack, returning `(arena, token)`.
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+///
+/// ## Returns
+/// Pair `(updated_arena, token)` where `token == updated_arena.depth`.
+region_arena_enter_token(arena: RegionArena) -> (RegionArena, int) {
+  (a1, mark) = region_arena_enter(arena);
+  a2 = a1 with { marks = a1.marks.push(mark) };
+  (a2, a2.depth)
+}
+
+/// Leaves the innermost token-managed arena scope in O(1), verifying LIFO [token] discipline.
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [token]: Token returned by the matching [region_arena_enter_token].
+///
+/// ## Returns
+/// Reset [RegionArena], or [#rtErr] on empty stack or token mismatch.
+region_arena_leave_token(arena: RegionArena, token: int) -> RegionArena | RtError = if token <= 0
+  || token != arena.depth
+  || arena.marks.len == 0 { rt_err_ref_count("RegionArena::leave_region_token LIFO mismatch") } else {
+  empty_mark = ArenaMark(chunk_idx: -1, chunk_offset: 0, live_objects: 0, live_bytes: 0, depth: 0);
+  (rest, mark) = arena.marks.pop() else #empty -> (arena.marks, empty_mark);
+  region_arena_leave(arena with { marks = rest }, mark)
+};
+
+/// Ensures capacity for [aligned_size] bytes in [arena], reusing retained chunks before growing.
+local arena_reserve_cursor(arena: RegionArena, aligned_size: int) -> (RegionArena, int, int) {
+  ci = arena.cur_chunk;
+  cur_cap = if ci >= 0 && ci < arena.chunks.len {
+    (arena.chunks[ci] else #outOfBounds -> ArenaChunk(cap: 0)).cap
+  } else { 0 };
+  if ci >= 0 && arena.cur_offset + aligned_size <= cur_cap {
+    off = arena.cur_offset;
+    (arena with { cur_offset = off + aligned_size }, ci, off)
+  } else {
+    next_ci = ci + 1;
+    next_cap = if next_ci >= 0 && next_ci < arena.chunks.len {
+      (arena.chunks[next_ci] else #outOfBounds -> ArenaChunk(cap: 0)).cap
+    } else { 0 };
+    if next_ci >= 0 && next_ci < arena.chunks.len && aligned_size <= next_cap {
+      (arena with { cur_chunk = next_ci, cur_offset = aligned_size }, next_ci, 0)
+    } else {
+      cap = if aligned_size > ARENA_DEFAULT_CHUNK_BYTES then aligned_size else ARENA_DEFAULT_CHUNK_BYTES;
+      new_ci = arena.chunks.len;
+      a1 = arena with {
+        chunks = arena.chunks.push(ArenaChunk(cap:)),
+        cur_chunk = new_ci,
+        cur_offset = aligned_size,
+      };
+      (a1, new_ci, 0)
+    }
+  }
+}
+
+/// Bump-allocates an object with layout `(tag, cap)` inside the active [RegionArena] scope.
+///
+/// Stamps `refcount = RC_REGION_ARENA` and sets `REGION_ARENA_FLAG` in `RcHeader.flags`. Fails closed with
+/// `#rtErr` (`OutOfMemory`) if the allocation exceeds [max_live_bytes].
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [tag]: Object tag discriminant (`1..=22`).
+/// - [aux]: Auxiliary 8-bit header metadata.
+/// - [flags]: Caller 16-bit flags (OR'd with `REGION_ARENA_FLAG`).
+/// - [len]: Logical element/byte length.
+/// - [cap]: Allocated element/byte capacity.
+/// - [reserved]: Auxiliary 32-bit header metadata.
+///
+/// ## Returns
+/// Pair `(updated_arena, handle)`, or [#rtErr].
+region_arena_alloc_obj(
+  arena: RegionArena,
+  tag: int,
+  aux: int,
+  flags: int,
+  len: int,
+  cap: int,
+  reserved: int,
+) -> (RegionArena, ArenaHandle) | RtError = match object_layout(tag, cap) {
+  #rtErr(e) -> #rtErr(e),
+  raw_bytes -> {
+    aligned = arena_align_up(raw_bytes);
+    new_live = arena.live_bytes + aligned;
+    if arena.has_budget && new_live > arena.max_live_bytes { rt_err_out_of_memory(aligned) } else {
+      (a1, ci, off) = arena_reserve_cursor(arena, aligned);
+      peak = if new_live > a1.peak_live_bytes then new_live else a1.peak_live_bytes;
+      hdr = RcHeader(
+        refcount: rc_region_arena(),
+        tag:,
+        aux:,
+        flags: bitOr(flags, ARENA_FLAG_BIT),
+        len:,
+        cap:,
+        reserved:,
+      );
+      handle = ArenaHandle(chunk_idx: ci, offset: off, hdr:, layout_bytes: aligned);
+      a2 = a1 with { live_objects = a1.live_objects + 1, live_bytes = new_live, peak_live_bytes = peak };
+      (a2, handle)
+    }
+  },
+};
+
+/// Bump-allocates a flat unboxed `i64` array of [len] elements inside [arena].
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [len]: Non-negative element count.
+///
+/// ## Returns
+/// Pair `(updated_arena, handle)`, or [#rtErr].
+region_arena_alloc_flat_i64(arena: RegionArena, len: int) -> (RegionArena, ArenaHandle) | RtError = if len
+  < 0 { rt_err_out_of_memory(len) } else {
+  region_arena_alloc_obj(arena, obj_tag_flat_i64(), 0, 0, len, len, 0)
+};
+
+/// Bump-allocates an immutable tuple of [arity] words inside [arena].
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [arity]: Non-negative tuple arity.
+///
+/// ## Returns
+/// Pair `(updated_arena, handle)`, or [#rtErr].
+region_arena_alloc_tuple(arena: RegionArena, arity: int) -> (RegionArena, ArenaHandle) | RtError = if arity
+  < 0 { rt_err_out_of_memory(arity) } else {
+  region_arena_alloc_obj(arena, obj_tag_tuple(), 0, 0, arity, arity, 0)
+};
+
+/// Returns `true` iff [hdr] carries the RegionArena sentinel refcount or flag bit.
+///
+/// ## Params
+/// - [hdr]: Object [RcHeader] to inspect.
+///
+/// ## Returns
+/// `true` iff arena-backed. Scalar `O(1)` zero-allocation check testing raw `(refcount, flags)` for
+/// RegionArena sentinels.
+///
+/// ## Params
+/// - [refcount]: Raw 64-bit header refcount word.
+/// - [flags]: Raw 16-bit header flags word.
+///
+/// ## Returns
+/// `true` iff either `RC_REGION_ARENA` or `REGION_ARENA_FLAG` is set.
+is_region_arena_raw(refcount: int, flags: int) -> bool = refcount == rc_region_arena()
+  || bitAnd(flags, ARENA_FLAG_BIT) != 0;
+
+/// Returns `true` iff [hdr] carries the RegionArena sentinel refcount or flag bit.
+is_region_arena_header(hdr: RcHeader) -> bool = is_region_arena_raw(hdr.refcount, hdr.flags);
+
+/// Returns `true` iff [h] is backed by a [RegionArena].
+///
+/// ## Params
+/// - [h]: Allocation handle to inspect.
+///
+/// ## Returns
+/// `true` iff arena-backed.
+is_region_arena_handle(h: ArenaHandle) -> bool = is_region_arena_header(h.hdr);
+
+/// Internal poisoned-heap guard rejecting rogue RC operations on arena-backed handles.
+local guard_arena_rc_op(arena: RegionArena, h: ArenaHandle, msg: Utf8String) -> #ok(RegionArena)
+  | #poisoned(RegionArena, RtError) = if is_region_arena_handle(h) {
+  a1 = arena with { unique_poison_trips = arena.unique_poison_trips + 1 };
+  #poisoned(a1, rt_err_ref_count(msg))
+} else { #ok(arena) };
+
+/// Fail-closed poisoned-heap guard for rogue `inc_rc` on a RegionArena-backed handle.
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [h]: Target [ArenaHandle].
+///
+/// ## Returns
+/// `#poisoned(updated_arena, RtError)` when [h] is arena-backed, else `#ok(arena)`.
+region_arena_guard_inc_rc(arena: RegionArena, h: ArenaHandle) -> #ok(RegionArena)
+  | #poisoned(RegionArena, RtError) = guard_arena_rc_op(
+  arena,
+  h,
+  "poisoned-heap guard: inc_rc called on RegionArena object",
+);
+
+/// Fail-closed poisoned-heap guard for rogue `dec_rc` on a RegionArena-backed handle.
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [h]: Target [ArenaHandle].
+///
+/// ## Returns
+/// `#poisoned(updated_arena, RtError)` when [h] is arena-backed, else `#ok(arena)`.
+region_arena_guard_dec_rc(arena: RegionArena, h: ArenaHandle) -> #ok(RegionArena)
+  | #poisoned(RegionArena, RtError) = guard_arena_rc_op(
+  arena,
+  h,
+  "poisoned-heap guard: dec_rc called on RegionArena object",
+);
+
+/// Fail-closed poisoned-heap guard for rogue `drop_unique` on a RegionArena-backed handle.
+///
+/// ## Params
+/// - [arena]: Owned [RegionArena].
+/// - [h]: Target [ArenaHandle].
+///
+/// ## Returns
+/// `#poisoned(updated_arena, RtError)` when [h] is arena-backed, else `#ok(arena)`.
+region_arena_guard_drop_unique(arena: RegionArena, h: ArenaHandle) -> #ok(RegionArena)
+  | #poisoned(RegionArena, RtError) = guard_arena_rc_op(
+  arena,
+  h,
+  "poisoned-heap guard: drop_unique called on RegionArena object",
+);
+
+/// Returns currently live bytes accounted to [arena].
+region_arena_live_bytes(arena: RegionArena) -> int = arena.live_bytes;
+
+/// Returns currently live objects accounted to [arena].
+region_arena_live_objects(arena: RegionArena) -> int = arena.live_objects;
+
+/// Returns peak live bytes observed across [arena]'s lifetime.
+region_arena_peak_live_bytes(arena: RegionArena) -> int = arena.peak_live_bytes;
+
+/// Returns the number of completed `region_arena_leave` resets on [arena].
+region_arena_reset_count(arena: RegionArena) -> int = arena.reset_count;
+
+/// Returns the active region nesting depth of [arena].
+region_arena_depth(arena: RegionArena) -> int = arena.depth;
+
+/// Returns the total number of backing chunks allocated by [arena].
+region_arena_chunk_count(arena: RegionArena) -> int = arena.chunks.len;
+
+/// Returns the number of rogue RC operations rejected by [arena]'s poisoned-heap guard.
+region_arena_poison_trips(arena: RegionArena) -> int = arena.unique_poison_trips;
