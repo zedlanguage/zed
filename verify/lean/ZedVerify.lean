@@ -18180,3 +18180,1094 @@ info: 'ZedVerify.PackedInt.packed_int_codec_witness' does not depend on any axio
 #print axioms ZedVerify.PackedInt.packed_int_codec_witness
 
 end ZedVerify.PackedInt
+
+/-
+  ZedVerify.UnboxedF64Conv — Machine-checked Lean 4 soundness proofs for
+  unboxed `F64` conversion, truncation fusion, NaN canonicalization deferral,
+  and union type-tag specialization (`crates/zed-codegen/src/ssa_f64_conv.rs`):
+  * Exact IEEE-754 binary64 integer bounds `MAX_LOSSLESS_I64_IN_F64 = 2^53`
+    and `MAX_EXACT_I64_IN_F64 = 2^63 - 1024`,
+  * Lossless `CastToInt(CastToF64(n)) = n` for `|n| ≤ 2^53` plus non-injective
+    negative control witness above `2^53`,
+  * `CastToInt(trunc(x)) = CastToInt(x)` fusion equivalence and closed-interval
+    elision of saturated range checks,
+  * Deferral of NaN canonicalization across unboxed `F64` arithmetic chains to
+    the boxing boundary plus uncanonicalized escape negative control,
+  * Soundness of `zir_type_is_f64_only` over `f64 | #notDifferentiable` unions
+    (preventing `Int` / `F32` / `Rat` confusion).
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.UnboxedF64Conv
+
+/-- Exact IEEE-754 binary64 contiguous lossless integer ceiling `2^53`. -/
+def MAX_LOSSLESS_I64_IN_F64 : Int := 2 ^ 53
+
+/-- Largest signed `i64` exactly representable in binary64: `2^63 - 1024`. -/
+def MAX_EXACT_I64_IN_F64 : Int := 2 ^ 63 - 1024
+
+/-- Signed 64-bit minimum `-2^63` (exact in binary64). -/
+def MIN_I64 : Int := -(2 ^ 63)
+
+/-- Signed 64-bit maximum `2^63 - 1`. -/
+def MAX_I64 : Int := 2 ^ 63 - 1
+
+/-- Binary64 ULP spacing at magnitude `m` for key integer regimes. -/
+def binary64IntUlp (m : Nat) : Nat :=
+  if m ≤ 2 ^ 53 then 1
+  else if m ≤ 2 ^ 54 then 2
+  else 1024
+
+/-- Round-to-nearest-even to a multiple of `step` (`step ∈ {1, 2, 1024}`). -/
+def roundNearestEvenNat (m step : Nat) : Nat :=
+  if step ≤ 1 then m
+  else
+    let q := m / step
+    let r := m % step
+    let half := step / 2
+    if r < half then q * step
+    else if r > half then (q + 1) * step
+    else if q % 2 == 0 then q * step
+    else (q + 1) * step
+
+/-- Model of `CastToF64` (IEEE-754 binary64 value of a signed `i64`). -/
+def castToF64 (n : Int) : Int :=
+  let m := n.natAbs
+  let r := roundNearestEvenNat m (binary64IntUlp m)
+  if n < 0 then -(r : Int) else (r : Int)
+
+/-- Saturating `CastToInt` clamping finite integral doubles to `[MIN_I64, MAX_I64]`. -/
+def satCastToInt (x : Int) : Int :=
+  if x < MIN_I64 then MIN_I64
+  else if x > MAX_I64 then MAX_I64
+  else x
+
+/-- Raw unguarded `CastToInt` (valid when range is already proven in bounds). -/
+def rawCastToInt (x : Int) : Int := x
+
+/-- Exact value of `MAX_LOSSLESS_I64_IN_F64 = 9007199254740992`. -/
+theorem max_lossless_i64_in_f64_val :
+    MAX_LOSSLESS_I64_IN_F64 = 9007199254740992 := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.max_lossless_i64_in_f64_val' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.max_lossless_i64_in_f64_val
+
+/-- `MAX_EXACT_I64_IN_F64` equals `9223372036854774784` and is strictly below `MAX_I64`. -/
+theorem max_exact_i64_in_f64_bounds :
+    MAX_EXACT_I64_IN_F64 = 9223372036854774784 ∧
+    MIN_I64 < MAX_EXACT_I64_IN_F64 ∧
+    MAX_EXACT_I64_IN_F64 < MAX_I64 := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.max_exact_i64_in_f64_bounds' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.max_exact_i64_in_f64_bounds
+
+/-- `MAX_EXACT_I64_IN_F64` is an exact multiple of the `2^62..2^63` binary64 ULP (`1024`). -/
+theorem max_exact_i64_in_f64_exact_ulp :
+    castToF64 MAX_EXACT_I64_IN_F64 = MAX_EXACT_I64_IN_F64 ∧
+    castToF64 MIN_I64 = MIN_I64 := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.max_exact_i64_in_f64_exact_ulp' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.max_exact_i64_in_f64_exact_ulp
+
+/-- Lossless `CastToInt(CastToF64(n)) = n` for all `|n| ≤ 2^53`. -/
+theorem cast_i64_f64_lossless_roundtrip (n : Int)
+    (hlo : -MAX_LOSSLESS_I64_IN_F64 ≤ n) (hhi : n ≤ MAX_LOSSLESS_I64_IN_F64) :
+    satCastToInt (castToF64 n) = n := by
+  have hle : n.natAbs ≤ 2 ^ 53 := by
+    unfold MAX_LOSSLESS_I64_IN_F64 at hlo hhi
+    omega
+  have hulp : binary64IntUlp n.natAbs = 1 := by
+    unfold binary64IntUlp
+    simp [hle]
+  have hcast : castToF64 n = n := by
+    unfold castToF64
+    dsimp only
+    rw [hulp]
+    unfold roundNearestEvenNat
+    simp only [Nat.le_refl, ↓reduceIte]
+    split <;> omega
+  rw [hcast]
+  unfold satCastToInt MIN_I64 MAX_I64 MAX_LOSSLESS_I64_IN_F64 at *
+  omega
+/--
+info: 'ZedVerify.UnboxedF64Conv.cast_i64_f64_lossless_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.cast_i64_f64_lossless_roundtrip
+
+/-- Negative control: `CastToF64` is non-injective immediately above `2^53`. -/
+theorem cast_i64_f64_non_injective_above_2p53 :
+    let a := MAX_LOSSLESS_I64_IN_F64
+    let b := MAX_LOSSLESS_I64_IN_F64 + 1
+    a ≠ b ∧ castToF64 a = castToF64 b ∧ satCastToInt (castToF64 b) ≠ b := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.cast_i64_f64_non_injective_above_2p53' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.cast_i64_f64_non_injective_above_2p53
+
+/-- Negative control: `MAX_EXACT_I64_IN_F64 + 1023 = MAX_I64` rounds to `2^63 > MAX_I64`. -/
+theorem cast_i64_f64_overflow_above_max_exact :
+    castToF64 MAX_I64 = (2 ^ 63 : Int) ∧ castToF64 MAX_I64 > MAX_I64 := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.cast_i64_f64_overflow_above_max_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.cast_i64_f64_overflow_above_max_exact
+
+/-- Rational/dyadic finite `F64` value represented as `num / den` (`den > 0`). -/
+structure FiniteF64 where
+  num : Int
+  den : Nat
+  den_pos : 0 < den
+
+/-- Truncate toward zero (`trunc(x)` in IEEE-754) using `Int.tdiv`. -/
+def truncF64 (x : FiniteF64) : FiniteF64 :=
+  ⟨Int.tdiv x.num (x.den : Int) * (x.den : Int), x.den, x.den_pos⟩
+
+/-- `CastToInt` on a finite `F64`: truncate toward zero and saturate to `i64`. -/
+def castFiniteToInt (x : FiniteF64) : Int :=
+  satCastToInt (Int.tdiv x.num (x.den : Int))
+
+/-- Fusion equivalence: `CastToInt(trunc(x)) = CastToInt(x)` for every finite `F64`. -/
+theorem cast_trunc_fusion (x : FiniteF64) :
+    castFiniteToInt (truncF64 x) = castFiniteToInt x := by
+  unfold castFiniteToInt truncF64
+  have hne : (x.den : Int) ≠ 0 := by
+    have := x.den_pos
+    omega
+  rw [Int.mul_tdiv_cancel _ hne]
+/--
+info: 'ZedVerify.UnboxedF64Conv.cast_trunc_fusion' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.cast_trunc_fusion
+
+/-- Closed-interval elision of saturated range checks when `[lo, hi] ⊆ [MIN_I64, MAX_EXACT]`. -/
+theorem saturated_range_check_elision (lo hi x : Int)
+    (hlo : MIN_I64 ≤ lo) (hhi : hi ≤ MAX_EXACT_I64_IN_F64)
+    (hxlo : lo ≤ x) (hxhi : x ≤ hi) :
+    satCastToInt x = rawCastToInt x := by
+  unfold satCastToInt rawCastToInt MIN_I64 MAX_I64 MAX_EXACT_I64_IN_F64 at *
+  omega
+/--
+info: 'ZedVerify.UnboxedF64Conv.saturated_range_check_elision' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.saturated_range_check_elision
+
+/-- Canonical quiet NaN payload used at the NaN-boxed `ZedValue` boundary. -/
+def CANON_NAN_PAYLOAD : Nat := 0x7ff8000000000000
+
+/-- Unboxed `F64` register state: either a finite number or a NaN with arbitrary payload. -/
+inductive F64Reg where
+  | finite (v : Int)
+  | nan (payload : Nat)
+  deriving DecidableEq
+
+/-- Canonicalize any NaN payload to `CANON_NAN_PAYLOAD`, leaving finite values unchanged. -/
+def canonNaN : F64Reg → F64Reg
+  | .finite v => .finite v
+  | .nan _ => .nan CANON_NAN_PAYLOAD
+
+/-- Boxing boundary converts an unboxed `F64` register to a canonical NaN-boxed value. -/
+def boxF64 (x : F64Reg) : F64Reg := canonNaN x
+
+/-- Unboxed `F64` addition propagating NaN payload (non-canonicalized). -/
+def f64Add : F64Reg → F64Reg → F64Reg
+  | .finite a, .finite b => .finite (a + b)
+  | .nan p, _ => .nan p
+  | .finite _, .nan p => .nan p
+
+/-- Unboxed `F64` multiplication propagating NaN payload (non-canonicalized). -/
+def f64Mul : F64Reg → F64Reg → F64Reg
+  | .finite a, .finite b => .finite (a * b)
+  | .nan p, _ => .nan p
+  | .finite _, .nan p => .nan p
+
+/-- Unboxed arithmetic chain AST for proving NaN canonicalization deferral. -/
+inductive F64Chain where
+  | leaf (x : F64Reg)
+  | add (l r : F64Chain)
+  | mul (l r : F64Chain)
+
+/-- Evaluate an unboxed chain without intermediate NaN canonicalization. -/
+def evalUnboxed : F64Chain → F64Reg
+  | .leaf x => x
+  | .add l r => f64Add (evalUnboxed l) (evalUnboxed r)
+  | .mul l r => f64Mul (evalUnboxed l) (evalUnboxed r)
+
+/-- Evaluate a chain canonicalizing after every single operation (eager baseline). -/
+def evalEagerCanon : F64Chain → F64Reg
+  | .leaf x => canonNaN x
+  | .add l r => canonNaN (f64Add (evalEagerCanon l) (evalEagerCanon r))
+  | .mul l r => canonNaN (f64Mul (evalEagerCanon l) (evalEagerCanon r))
+
+/-- `canonNaN` is idempotent. -/
+theorem nan_canon_idempotent (x : F64Reg) :
+    canonNaN (canonNaN x) = canonNaN x := by
+  cases x <;> rfl
+/--
+info: 'ZedVerify.UnboxedF64Conv.nan_canon_idempotent' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.nan_canon_idempotent
+
+/-- Deferring NaN canonicalization past `f64Add` to `boxF64` preserves exact boxed bits. -/
+theorem nan_canon_defer_add (a b : F64Reg) :
+    boxF64 (f64Add (canonNaN a) (canonNaN b)) = boxF64 (f64Add a b) := by
+  cases a <;> cases b <;> rfl
+/--
+info: 'ZedVerify.UnboxedF64Conv.nan_canon_defer_add' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.nan_canon_defer_add
+
+/-- Deferring NaN canonicalization past `f64Mul` to `boxF64` preserves exact boxed bits. -/
+theorem nan_canon_defer_mul (a b : F64Reg) :
+    boxF64 (f64Mul (canonNaN a) (canonNaN b)) = boxF64 (f64Mul a b) := by
+  cases a <;> cases b <;> rfl
+/--
+info: 'ZedVerify.UnboxedF64Conv.nan_canon_defer_mul' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.nan_canon_defer_mul
+
+/-- Full chain deferral: boxing once at exit equals eager per-op canonicalization. -/
+theorem nan_canon_defer_chain (e : F64Chain) :
+    boxF64 (evalUnboxed e) = evalEagerCanon e := by
+  induction e with
+  | leaf x => rfl
+  | add l r ihl ihr =>
+    unfold evalUnboxed evalEagerCanon
+    rw [← ihl, ← ihr]
+    unfold boxF64
+    cases evalUnboxed l <;> cases evalUnboxed r <;> rfl
+  | mul l r ihl ihr =>
+    unfold evalUnboxed evalEagerCanon
+    rw [← ihl, ← ihr]
+    unfold boxF64
+    cases evalUnboxed l <;> cases evalUnboxed r <;> rfl
+/--
+info: 'ZedVerify.UnboxedF64Conv.nan_canon_defer_chain' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.nan_canon_defer_chain
+
+/-- Negative control: omitting `boxF64` at an escape boundary leaks a non-canonical NaN. -/
+theorem nan_uncanonicalized_escape_negative_control :
+    let badNaN := F64Reg.nan 0x7ff8000000000001
+    let escaped := f64Add badNaN (F64Reg.finite 42)
+    escaped ≠ F64Reg.nan CANON_NAN_PAYLOAD ∧ boxF64 escaped = F64Reg.nan CANON_NAN_PAYLOAD := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.nan_uncanonicalized_escape_negative_control' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.nan_uncanonicalized_escape_negative_control
+
+/-- ZIR static type lattice subset relevant to `zir_type_is_f64_only`. -/
+inductive ZirTy where
+  | f64
+  | f32
+  | int
+  | rat
+  | bool
+  | sym (tag : Nat)
+  | union (a b : ZirTy)
+  deriving DecidableEq
+
+/-- Runtime value tag inhabiting a `ZirTy`. -/
+inductive ValTag where
+  | f64
+  | f32
+  | int
+  | rat
+  | bool
+  | sym (tag : Nat)
+  deriving DecidableEq
+
+/-- Typing relation `v ∈ t`. -/
+def inhabits (v : ValTag) : ZirTy → Prop
+  | .f64 => v = .f64
+  | .f32 => v = .f32
+  | .int => v = .int
+  | .rat => v = .rat
+  | .bool => v = .bool
+  | .sym k' => v = .sym k'
+  | .union a b => inhabits v a ∨ inhabits v b
+
+/-- Predicate `zir_type_is_f64_only`: true iff every numeric member is `f64` (atoms allowed). -/
+def zirTypeIsF64Only : ZirTy → Bool
+  | .f64 => true
+  | .sym _ => true
+  | .union a b => zirTypeIsF64Only a && zirTypeIsF64Only b
+  | .f32 | .int | .rat | .bool => false
+
+/-- Strict pure-`f64` predicate (no atom/symbol sentinels). -/
+def zirTypeIsStrictF64 : ZirTy → Bool
+  | .f64 => true
+  | .union a b => zirTypeIsStrictF64 a && zirTypeIsStrictF64 b
+  | _ => false
+
+/-- Soundness of `zir_type_is_f64_only`: never admits `Int`, `F32`, `Rat`, or `Bool`. -/
+theorem zir_type_is_f64_only_sound (t : ZirTy) (v : ValTag)
+    (ht : zirTypeIsF64Only t = true) (hv : inhabits v t) :
+    v = .f64 ∨ ∃ k, v = .sym k := by
+  induction t with
+  | f64 => exact Or.inl hv
+  | sym k => exact Or.inr ⟨k, hv⟩
+  | f32 => simp [zirTypeIsF64Only] at ht
+  | int => simp [zirTypeIsF64Only] at ht
+  | rat => simp [zirTypeIsF64Only] at ht
+  | bool => simp [zirTypeIsF64Only] at ht
+  | union a b iha ihb =>
+    simp only [zirTypeIsF64Only, Bool.and_eq_true] at ht
+    rcases hv with hva | hvb
+    · exact iha ht.1 hva
+    · exact ihb ht.2 hvb
+/--
+info: 'ZedVerify.UnboxedF64Conv.zir_type_is_f64_only_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.zir_type_is_f64_only_sound
+
+/-- `f64 | #notDifferentiable` passes `zirTypeIsF64Only` while mixed numeric unions are rejected. -/
+theorem zir_type_f64_union_sym_no_confusion :
+    let notDiff := ZirTy.union .f64 (.sym 1)
+    zirTypeIsF64Only notDiff = true ∧
+    zirTypeIsStrictF64 notDiff = false ∧
+    zirTypeIsF64Only (.union .f64 .int) = false ∧
+    zirTypeIsF64Only (.union .f64 .f32) = false ∧
+    zirTypeIsF64Only (.union .f64 .rat) = false := by
+  decide
+/--
+info: 'ZedVerify.UnboxedF64Conv.zir_type_f64_union_sym_no_confusion' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.UnboxedF64Conv.zir_type_f64_union_sym_no_confusion
+
+end ZedVerify.UnboxedF64Conv
+
+/-
+  ZedVerify.BuffaCodecLaws — Machine-checked Lean 4 soundness proofs for
+  Protobuf / Buffa wire-format codec invariants:
+  * Unsigned LEB128/varint encoding termination (`≤ 10` bytes for `u64`, exact
+    `varintLen`),
+  * Exact `decodeVarint (encodeVarint v ++ rest) = some (v, rest)` round-trip
+    bijection and injectivity,
+  * Fail-closed rejection of truncated and `> 10`-byte malformed varints,
+  * Hoisted-terminator bulk packed varint soundness (`payload[end - 1] < 0x80`
+    guarantees termination `≤ end` without per-byte bounds checks + negative
+    control when `≥ 0x80`),
+  * Reverse-buffer (`RevBytesWriter`) length-prefix emission invariance vs.
+    forward two-pass size-prefixed encoding,
+  * Complement-span unknown-field preservation and `S0` dead-field projection
+    equivalence.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.BuffaCodecLaws
+
+/-- Unsigned LEB128 varint encoder (terminating by strict division by `128`). -/
+def encodeVarint (v : Nat) : List Nat :=
+  if h : v < 128 then
+    [v]
+  else
+    have : v / 128 < v := Nat.div_lt_self (by omega) (by decide)
+    (v % 128 + 128) :: encodeVarint (v / 128)
+termination_by v
+
+/-- Exact LEB128 byte length of a natural number. -/
+def varintLen (v : Nat) : Nat :=
+  if h : v < 128 then
+    1
+  else
+    have : v / 128 < v := Nat.div_lt_self (by omega) (by decide)
+    1 + varintLen (v / 128)
+termination_by v
+
+/-- Fuel-bounded LEB128 decoder enforcing the `10`-byte `u64` limit and byte bounds. -/
+def decodeVarintAux (bytes : List Nat) (shift acc count : Nat) : Option (Nat × List Nat) :=
+  match bytes with
+  | [] => none
+  | b :: bs =>
+    if count ≥ 10 then none
+    else if b ≥ 256 then none
+    else if count = 9 ∧ b > 1 then none
+    else
+      let acc' := acc + (b % 128) * 2 ^ shift
+      if b < 128 then
+        some (acc', bs)
+      else
+        decodeVarintAux bs (shift + 7) acc' (count + 1)
+
+/-- Top-level `u64` LEB128 varint decoder. -/
+def decodeVarint (bytes : List Nat) : Option (Nat × List Nat) :=
+  decodeVarintAux bytes 0 0 0
+
+/-- `encodeVarint` always produces exactly `varintLen v` bytes. -/
+theorem encodeVarint_length_eq_varintLen (v : Nat) :
+    (encodeVarint v).length = varintLen v := by
+  induction v using Nat.strongRecOn with
+  | ind n ih =>
+    unfold encodeVarint varintLen
+    split
+    · rfl
+    · rename_i hge
+      have hlt : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
+      simp only [List.length_cons, ih (n / 128) hlt]
+      omega
+/--
+info: 'ZedVerify.BuffaCodecLaws.encodeVarint_length_eq_varintLen' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.encodeVarint_length_eq_varintLen
+
+/-- Helper: `varintLen v ≤ k` whenever `v < 2 ^ (7 * k)` (`k ≥ 1`). -/
+theorem varintLen_le_pow (k v : Nat) (hk : 1 ≤ k) (hv : v < 2 ^ (7 * k)) :
+    varintLen v ≤ k := by
+  induction k generalizing v with
+  | zero => omega
+  | succ k' ih =>
+    unfold varintLen
+    split
+    · omega
+    · rename_i hge
+      dsimp only
+      cases k' with
+      | zero =>
+        simp at hv
+        omega
+      | succ k'' =>
+        have hpow : 2 ^ (7 * (k'' + 2)) = 128 * 2 ^ (7 * (k'' + 1)) := by
+          have : 7 * (k'' + 2) = 7 + 7 * (k'' + 1) := by omega
+          rw [this, Nat.pow_add]
+        have hdiv : v / 128 < 2 ^ (7 * (k'' + 1)) := by
+          rw [hpow] at hv
+          exact Nat.div_lt_of_lt_mul hv
+        have hrec := ih (v / 128) (by omega) hdiv
+        omega
+/--
+info: 'ZedVerify.BuffaCodecLaws.varintLen_le_pow' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.varintLen_le_pow
+
+/-- Every `u64` (`v < 2^64`) encodes in at most `10` LEB128 bytes. -/
+theorem encodeVarint_le10 (v : Nat) (hv : v < 2 ^ 64) :
+    (encodeVarint v).length ≤ 10 := by
+  rw [encodeVarint_length_eq_varintLen]
+  have hv70 : v < 2 ^ (7 * 10) := by
+    have : (2 ^ 64 : Nat) ≤ 2 ^ (7 * 10) := Nat.pow_le_pow_right (by decide) (by decide)
+    omega
+  exact varintLen_le_pow 10 v (by decide) hv70
+/--
+info: 'ZedVerify.BuffaCodecLaws.encodeVarint_le10' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.encodeVarint_le10
+
+/-- Every encoded varint is non-empty and its final byte is `< 0x80`. -/
+theorem encodeVarint_last_lt_128 (v : Nat) :
+    ∃ hne : encodeVarint v ≠ [], (encodeVarint v).getLast hne < 128 := by
+  induction v using Nat.strongRecOn with
+  | ind n ih =>
+    unfold encodeVarint
+    split
+    · rename_i hlt
+      exact ⟨by simp, by simpa using hlt⟩
+    · rename_i hge
+      have hlt : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
+      rcases ih (n / 128) hlt with ⟨hne', hlast'⟩
+      refine ⟨by simp, ?_⟩
+      simpa [List.getLast_cons hne'] using hlast'
+/--
+info: 'ZedVerify.BuffaCodecLaws.encodeVarint_last_lt_128' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.encodeVarint_last_lt_128
+
+/-- Generalized round-trip helper for `decodeVarintAux`. -/
+theorem decodeAux_encode (v count shift acc : Nat) (rest : List Nat)
+    (hcnt : count ≤ 9) (hv : v < 2 ^ (64 - 7 * count)) (hsh : shift = 7 * count) :
+    decodeVarintAux (encodeVarint v ++ rest) shift acc count =
+      some (acc + v * 2 ^ shift, rest) := by
+  induction v using Nat.strongRecOn generalizing count shift acc with
+  | ind n ih =>
+    unfold encodeVarint
+    split
+    · rename_i hlt
+      simp only [List.cons_append, List.nil_append, decodeVarintAux]
+      have hnotge10 : ¬ (count ≥ 10) := by omega
+      have hnotge256 : ¬ (n ≥ 256) := by omega
+      have hnot9gt1 : ¬ (count = 9 ∧ n > 1) := by
+        intro ⟨hc9, hgt1⟩
+        subst hc9
+        simp at hv
+        omega
+      simp only [hnotge10, hnotge256, hnot9gt1, ↓reduceIte, hlt]
+      have hmod : n % 128 = n := Nat.mod_eq_of_lt hlt
+      rw [hmod]
+    · rename_i hge
+      dsimp only
+      have hltdiv : n / 128 < n := Nat.div_lt_self (by omega) (by decide)
+      have hc_lt9 : count < 9 := by
+        cases Nat.lt_or_ge count 9 with
+        | inl h => exact h
+        | inr h =>
+          have hc9 : count = 9 := by omega
+          subst hc9
+          simp at hv
+          omega
+      simp only [List.cons_append, decodeVarintAux]
+      have hnotge10 : ¬ (count ≥ 10) := by omega
+      have hnotge256 : ¬ (n % 128 + 128 ≥ 256) := by omega
+      have hnot9gt1 : ¬ (count = 9 ∧ n % 128 + 128 > 1) := by omega
+      have hnotlt128 : ¬ (n % 128 + 128 < 128) := by omega
+      simp only [hnotge10, hnotge256, hnot9gt1, hnotlt128, ↓reduceIte]
+      have hpow : 2 ^ (64 - 7 * count) = 128 * 2 ^ (64 - 7 * (count + 1)) := by
+        have : 64 - 7 * count = 7 + (64 - 7 * (count + 1)) := by omega
+        rw [this, Nat.pow_add]
+      have hdiv_bound : n / 128 < 2 ^ (64 - 7 * (count + 1)) := by
+        rw [hpow] at hv
+        exact Nat.div_lt_of_lt_mul hv
+      have hmod128 : (n % 128 + 128) % 128 = n % 128 := by omega
+      rw [hmod128]
+      rw [ih (n / 128) hltdiv (count + 1) (shift + 7)
+            (acc + n % 128 * 2 ^ shift) (by omega) hdiv_bound (by omega)]
+      congr 1
+      have hpow_sh : 2 ^ (shift + 7) = 128 * 2 ^ shift := by
+        rw [Nat.pow_add, Nat.mul_comm]
+      have hdm : 128 * (n / 128) + n % 128 = n := Nat.div_add_mod n 128
+      have hring :
+          acc + n % 128 * 2 ^ shift + n / 128 * 2 ^ (shift + 7) =
+          acc + n * 2 ^ shift := by
+        rw [hpow_sh]
+        have h1 : n / 128 * (128 * 2 ^ shift) = (128 * (n / 128)) * 2 ^ shift := by
+          rw [Nat.mul_comm (n / 128) (128 * 2 ^ shift), Nat.mul_assoc,
+              Nat.mul_comm (2 ^ shift) (n / 128), ← Nat.mul_assoc]
+        rw [h1, Nat.add_assoc, ← Nat.add_mul, Nat.add_comm (n % 128), hdm]
+      rw [hring]
+/--
+info: 'ZedVerify.BuffaCodecLaws.decodeAux_encode' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.decodeAux_encode
+
+/-- Exact round-trip bijection: `decodeVarint (encodeVarint v ++ rest) = some (v, rest)`. -/
+theorem decodeVarint_encodeVarint_roundtrip (v : Nat) (rest : List Nat) (hv : v < 2 ^ 64) :
+    decodeVarint (encodeVarint v ++ rest) = some (v, rest) := by
+  unfold decodeVarint
+  have h := decodeAux_encode v 0 0 0 rest (by decide) (by simpa using hv) rfl
+  simpa using h
+/--
+info: 'ZedVerify.BuffaCodecLaws.decodeVarint_encodeVarint_roundtrip' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.decodeVarint_encodeVarint_roundtrip
+
+/-- Injectivity of `encodeVarint` on `u64` values. -/
+theorem varint_injective (v1 v2 : Nat) (h1 : v1 < 2 ^ 64) (h2 : v2 < 2 ^ 64)
+    (heq : encodeVarint v1 = encodeVarint v2) : v1 = v2 := by
+  have hd1 := decodeVarint_encodeVarint_roundtrip v1 [] h1
+  have hd2 := decodeVarint_encodeVarint_roundtrip v2 [] h2
+  rw [List.append_nil] at hd1 hd2
+  rw [heq] at hd1
+  rw [hd1] at hd2
+  injection hd2 with hp
+  injection hp
+/--
+info: 'ZedVerify.BuffaCodecLaws.varint_injective' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.varint_injective
+
+/-- Fail-closed: empty input is rejected. -/
+theorem decodeVarint_empty_none : decodeVarint [] = none := by
+  rfl
+/--
+info: 'ZedVerify.BuffaCodecLaws.decodeVarint_empty_none' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.decodeVarint_empty_none
+
+/-- Fail-closed: truncated varints (all continuation bytes `≥ 0x80`) return `none`. -/
+theorem decodeVarint_truncated_none (bs : List Nat)
+    (hall : ∀ b ∈ bs, 128 ≤ b) : decodeVarint bs = none := by
+  suffices ∀ shift acc count, decodeVarintAux bs shift acc count = none from this 0 0 0
+  induction bs with
+  | nil => intro _ _ _; rfl
+  | cons b rest ih =>
+    intro shift acc count
+    have hb : 128 ≤ b := hall b (by simp)
+    have hrest : ∀ x ∈ rest, 128 ≤ x := fun x hx => hall x (by simp [hx])
+    unfold decodeVarintAux
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · have hnotlt : ¬ (b < 128) := by omega
+          simp only [hnotlt, ↓reduceIte]
+          exact ih hrest (shift + 7) (acc + b % 128 * 2 ^ shift) (count + 1)
+/--
+info: 'ZedVerify.BuffaCodecLaws.decodeVarint_truncated_none' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.decodeVarint_truncated_none
+
+/-- Fail-closed: any `> 10`-byte sequence starting with `10` continuation bytes returns `none`. -/
+theorem decodeVarint_overlong_none (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 : Nat) (tail : List Nat)
+    (h0 : 128 ≤ b0) (h1 : 128 ≤ b1) (h2 : 128 ≤ b2) (h3 : 128 ≤ b3) (h4 : 128 ≤ b4)
+    (h5 : 128 ≤ b5) (h6 : 128 ≤ b6) (h7 : 128 ≤ b7) (h8 : 128 ≤ b8) (h9 : 128 ≤ b9) :
+    decodeVarint (b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: b8 :: b9 :: tail) = none := by
+  have step : ∀ (b : Nat) (xs : List Nat) (sh ac c : Nat),
+      128 ≤ b →
+      (decodeVarintAux xs (sh + 7) (ac + b % 128 * 2 ^ sh) (c + 1) = none) →
+      decodeVarintAux (b :: xs) sh ac c = none := by
+    intro b xs sh ac c hb hnext
+    unfold decodeVarintAux
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · have hnotlt : ¬ (b < 128) := by omega
+          simp only [hnotlt, ↓reduceIte]
+          exact hnext
+  unfold decodeVarint
+  apply step b0 _ 0 0 0 h0
+  apply step b1 _ _ _ 1 h1
+  apply step b2 _ _ _ 2 h2
+  apply step b3 _ _ _ 3 h3
+  apply step b4 _ _ _ 4 h4
+  apply step b5 _ _ _ 5 h5
+  apply step b6 _ _ _ 6 h6
+  apply step b7 _ _ _ 7 h7
+  apply step b8 _ _ _ 8 h8
+  unfold decodeVarintAux
+  split
+  · rfl
+  · split
+    · rfl
+    · have h9gt : (9 : Nat) = 9 ∧ b9 > 1 := ⟨rfl, by omega⟩
+      simp [h9gt]
+/--
+info: 'ZedVerify.BuffaCodecLaws.decodeVarint_overlong_none' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.decodeVarint_overlong_none
+
+/-- Unchecked varint terminator scanner returning steps consumed (`1`-based end offset). -/
+def scanTerminator : List Nat → Option Nat
+  | [] => none
+  | b :: bs =>
+    if b < 128 then some 1
+    else (scanTerminator bs).map (· + 1)
+
+/-- Hoisted-terminator soundness: `last < 0x80` guarantees termination within `bs.length`. -/
+theorem hoisted_terminator_bounded (bs : List Nat) (hne : bs ≠ [])
+    (hlast : bs.getLast hne < 128) :
+    ∃ k, scanTerminator bs = some k ∧ 1 ≤ k ∧ k ≤ bs.length := by
+  induction bs with
+  | nil => contradiction
+  | cons b rest ih =>
+    unfold scanTerminator
+    split
+    · exact ⟨1, rfl, by decide, by simp⟩
+    · rename_i hge
+      cases rest with
+      | nil =>
+        simp at hlast
+        omega
+      | cons b2 rest2 =>
+        have hne' : b2 :: rest2 ≠ [] := by simp
+        have hlast' : (b2 :: rest2).getLast hne' < 128 := by
+          simpa [List.getLast_cons hne'] using hlast
+        rcases ih hne' hlast' with ⟨k, hscan, hge1, hle⟩
+        refine ⟨k + 1, by simp [hscan], by omega, ?_⟩
+        simp only [List.length_cons] at *
+        omega
+/--
+info: 'ZedVerify.BuffaCodecLaws.hoisted_terminator_bounded' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.hoisted_terminator_bounded
+
+/-- Negative control: if `last ≥ 0x80` (all continuation bytes), unchecked scan overflows. -/
+theorem hoisted_terminator_negative_control :
+    let bad := [0x81, 0x82, 0x83]
+    bad.getLast (by decide) ≥ 128 ∧ scanTerminator bad = none := by
+  decide
+/--
+info: 'ZedVerify.BuffaCodecLaws.hoisted_terminator_negative_control' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.hoisted_terminator_negative_control
+
+/-- Forward two-pass length-prefixed encoding: compute length, emit varint, then payload. -/
+def encodeLenPrefixedFwd (payload : List Nat) : List Nat :=
+  encodeVarint payload.length ++ payload
+
+/-- Reverse-buffer writer (`RevBytesWriter`) storing written suffix in reverse order. -/
+structure RevBytesWriter where
+  revBuf : List Nat
+  deriving DecidableEq
+
+/-- Prepend a forward byte slice before existing suffix by appending reversed bytes. -/
+def RevBytesWriter.pushSlice (w : RevBytesWriter) (bytes : List Nat) : RevBytesWriter :=
+  ⟨w.revBuf ++ bytes.reverse⟩
+
+/-- Materialize `RevBytesWriter` into a forward byte slice. -/
+def RevBytesWriter.finish (w : RevBytesWriter) : List Nat :=
+  w.revBuf.reverse
+
+/-- Single-pass reverse emission: write payload first, then prepend its length varint. -/
+def revEmitLenPrefixed (w : RevBytesWriter) (payload : List Nat) : RevBytesWriter :=
+  let w1 := w.pushSlice payload
+  w1.pushSlice (encodeVarint payload.length)
+
+/-- Reverse-buffer length-prefix emission equals forward two-pass encoding verbatim. -/
+theorem rev_bytes_writer_eq_fwd_two_pass (payload : List Nat) :
+    (revEmitLenPrefixed ⟨[]⟩ payload).finish = encodeLenPrefixedFwd payload := by
+  unfold revEmitLenPrefixed RevBytesWriter.pushSlice RevBytesWriter.finish encodeLenPrefixedFwd
+  simp [List.reverse_append]
+/--
+info: 'ZedVerify.BuffaCodecLaws.rev_bytes_writer_eq_fwd_two_pass' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.rev_bytes_writer_eq_fwd_two_pass
+
+/-- Nested reverse emission commutes with forward concatenation into an existing suffix. -/
+theorem rev_bytes_writer_nested_invariant (w : RevBytesWriter) (payload : List Nat) :
+    (revEmitLenPrefixed w payload).finish = encodeLenPrefixedFwd payload ++ w.finish := by
+  unfold revEmitLenPrefixed RevBytesWriter.pushSlice RevBytesWriter.finish encodeLenPrefixedFwd
+  simp [List.reverse_append, List.append_assoc]
+/--
+info: 'ZedVerify.BuffaCodecLaws.rev_bytes_writer_nested_invariant' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.rev_bytes_writer_nested_invariant
+
+/-- Wire-level protobuf field record `(fieldNumber, rawBytes)`. -/
+structure FieldRec where
+  fieldNum : Nat
+  raw : List Nat
+  deriving DecidableEq
+
+/-- Complement-span extractor retaining all unknown fields in wire order. -/
+def extractUnknown (isKnown : Nat → Bool) (fs : List FieldRec) : List FieldRec :=
+  fs.filter (fun f => !(isKnown f.fieldNum))
+
+/-- Complement-span unknown-field preservation across re-encoding with known fields. -/
+theorem complement_span_preserves_unknown_fields
+    (isKnown : Nat → Bool) (known unknown : List FieldRec)
+    (hk : ∀ f ∈ known, isKnown f.fieldNum = true)
+    (hu : ∀ f ∈ unknown, isKnown f.fieldNum = false) :
+    extractUnknown isKnown (known ++ unknown) = unknown := by
+  unfold extractUnknown
+  rw [List.filter_append]
+  have hkf : known.filter (fun f => !(isKnown f.fieldNum)) = [] := by
+    induction known with
+    | nil => rfl
+    | cons x xs ih =>
+      have hx : isKnown x.fieldNum = true := hk x (by simp)
+      have hxs : ∀ f ∈ xs, isKnown f.fieldNum = true := fun f hf => hk f (by simp [hf])
+      simp [hx, ih hxs]
+  have huf : unknown.filter (fun f => !(isKnown f.fieldNum)) = unknown := by
+    induction unknown with
+    | nil => rfl
+    | cons x xs ih =>
+      have hx : isKnown x.fieldNum = false := hu x (by simp)
+      have hxs : ∀ f ∈ xs, isKnown f.fieldNum = false := fun f hf => hu f (by simp [hf])
+      simp [hx, ih hxs]
+  rw [hkf, huf, List.nil_append]
+/--
+info: 'ZedVerify.BuffaCodecLaws.complement_span_preserves_unknown_fields' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.complement_span_preserves_unknown_fields
+
+/-- `S0` dead-field projection keeping only fields observed by the consumer. -/
+def projectLive (isLive : Nat → Bool) (fs : List FieldRec) : List FieldRec :=
+  fs.filter (fun f => isLive f.fieldNum)
+
+/-- First-match field lookup on a wire stream. -/
+def findField (tag : Nat) (fs : List FieldRec) : Option (List Nat) :=
+  (fs.find? (fun f => f.fieldNum == tag)).map (·.raw)
+
+/-- `S0` dead-field projection preserves `findField` for every live tag. -/
+theorem s0_dead_field_proj (isLive : Nat → Bool) (fs : List FieldRec)
+    (tag : Nat) (hlive : isLive tag = true) :
+    findField tag (projectLive isLive fs) = findField tag fs := by
+  unfold findField projectLive
+  congr 1
+  induction fs with
+  | nil => rfl
+  | cons f rest ih =>
+    by_cases htag : f.fieldNum = tag
+    · subst htag
+      simp [hlive]
+    · have hne : (f.fieldNum == tag) = false := beq_false_of_ne htag
+      cases hfl : isLive f.fieldNum <;> simp [hfl, hne, ih]
+/--
+info: 'ZedVerify.BuffaCodecLaws.s0_dead_field_proj' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.BuffaCodecLaws.s0_dead_field_proj
+
+end ZedVerify.BuffaCodecLaws
+
+/-
+  ZedVerify.SymBceBounds — Machine-checked Lean 4 soundness proofs for
+  symbolic bounds-check elimination (`crates/zed-codegen/src/proof_opts_bce.rs`):
+  * Monotone induction variable `i` starting at `0` with guard `i + stride ≤ len`
+    guaranteeing `0 ≤ i + k < len` for all lanes `0 ≤ k < stride`,
+  * Reverse cursor loop (`cur` decrementing from `len` while `cur ≥ width`)
+    guaranteeing `[cur - width, cur) ⊆ [0, len)` and strict termination,
+  * Soundness of executable forward and reverse symbolic BCE guards,
+  * Fail-closed negative controls rejecting signed 64-bit wrap-around
+    (`lo + stride` overflow), negative index lower bounds, unguarded tail
+    accesses beyond `len - stride`, and reverse cursor underflow.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.SymBceBounds
+
+/-- Signed 64-bit integer bounds. -/
+def I64_MIN : Int := -(2 ^ 63)
+def I64_MAX : Int := 2 ^ 63 - 1
+def I64_MOD : Int := 2 ^ 64
+
+/-- Two's-complement 64-bit wrapping signed addition. -/
+def i64AddWrap (a b : Int) : Int :=
+  let s := (a + b) % I64_MOD
+  if s ≥ 2 ^ 63 then s - I64_MOD else s
+
+/-- Non-overflow predicate for signed 64-bit addition `a + b`. -/
+def noSignedOverflow (a b : Int) : Prop :=
+  I64_MIN ≤ a + b ∧ a + b ≤ I64_MAX
+
+/-- Forward stride lane bounds: `0 ≤ i ∧ i + stride ≤ len ∧ 0 ≤ k < stride → 0 ≤ i + k < len`. -/
+theorem fwd_stride_bounds (i stride len k : Int)
+    (hi : 0 ≤ i) (hguard : i + stride ≤ len) (hk0 : 0 ≤ k) (hk : k < stride) :
+    0 ≤ i + k ∧ i + k < len := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.fwd_stride_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.fwd_stride_bounds
+
+/-- Monotone induction step starting from `0` by non-negative `stride` preserves `0 ≤ i`. -/
+theorem fwd_iv_step_preserves_nonneg (i stride : Int)
+    (hi : 0 ≤ i) (hstride : 0 ≤ stride) :
+    0 ≤ i + stride := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.fwd_iv_step_preserves_nonneg' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.fwd_iv_step_preserves_nonneg
+
+/-- After `iter` forward steps of `stride`, every lane `k < stride` stays in `[0, len)`. -/
+theorem fwd_iv_kth_iter_in_bounds (iter stride len k : Nat)
+    (hguard : iter * stride + stride ≤ len) (hk : k < stride) :
+    iter * stride + k < len := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.fwd_iv_kth_iter_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.fwd_iv_kth_iter_in_bounds
+
+/-- Forward subinterval containment: `[i, i + stride) ⊆ [0, len)`. -/
+theorem fwd_slice_bounds (i stride len idx : Int)
+    (hi : 0 ≤ i) (hguard : i + stride ≤ len)
+    (hlo : i ≤ idx) (hhi : idx < i + stride) :
+    0 ≤ idx ∧ idx < len := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.fwd_slice_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.fwd_slice_bounds
+
+/-- 2D / nested stride flattening: `i < rows ∧ k < stride → i * stride + k < rows * stride`. -/
+theorem nested_stride_index_in_bounds (i rows k stride : Nat)
+    (hi : i < rows) (hk : k < stride) :
+    i * stride + k < rows * stride := by
+  have hmul : (i + 1) * stride ≤ rows * stride := Nat.mul_le_mul_right stride hi
+  rw [Nat.add_mul, Nat.one_mul] at hmul
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.nested_stride_index_in_bounds' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.nested_stride_index_in_bounds
+
+/-- Reverse cursor loop: `cur ≤ len ∧ width ≤ cur → [cur - width, cur) ⊆ [0, len)`. -/
+theorem rev_cursor_bounds (cur width len idx : Int)
+    (hcur : cur ≤ len) (hguard : width ≤ cur)
+    (hlo : cur - width ≤ idx) (hhi : idx < cur) :
+    0 ≤ idx ∧ idx < len := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.rev_cursor_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.rev_cursor_bounds
+
+/-- Reverse cursor decrement preserves `0 ≤ cur' ≤ len` and strictly decreases `cur' < cur`. -/
+theorem rev_cursor_step_inv (cur width len : Int)
+    (hcur : cur ≤ len) (hguard : width ≤ cur) (hw : 0 < width) :
+    0 ≤ cur - width ∧ cur - width ≤ len ∧ cur - width < cur := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.rev_cursor_step_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.rev_cursor_step_inv
+
+/-- Reverse cursor descending lane `cur - 1 - k` for `0 ≤ k < width` is in `[0, len)`. -/
+theorem rev_cursor_desc_lane (cur width len k : Int)
+    (hcur : cur ≤ len) (hguard : width ≤ cur) (hk0 : 0 ≤ k) (hk : k < width) :
+    0 ≤ cur - 1 - k ∧ cur - 1 - k < len := by
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.rev_cursor_desc_lane' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.rev_cursor_desc_lane
+
+/-- Executable forward symbolic BCE guard matching `proof_opts_bce.rs`. -/
+def symBceForwardCheck (i stride len k : Int) : Bool :=
+  decide (0 ≤ i ∧ 0 < stride ∧ i ≤ I64_MAX - stride ∧ i + stride ≤ len ∧ 0 ≤ k ∧ k < stride)
+
+/-- Executable reverse cursor symbolic BCE guard. -/
+def symBceReverseCheck (cur width len k : Int) : Bool :=
+  decide (0 < width ∧ width ≤ cur ∧ cur ≤ len ∧ 0 ≤ k ∧ k < width)
+
+/-- Soundness of `symBceForwardCheck`: no signed wrap-around and exact `[0, len)` bounds. -/
+theorem bce_safe_guard_sound (i stride len k : Int)
+    (hcheck : symBceForwardCheck i stride len k = true) :
+    noSignedOverflow i stride ∧
+    i64AddWrap i stride = i + stride ∧
+    0 ≤ i + k ∧ i + k < len := by
+  unfold symBceForwardCheck at hcheck
+  simp only [decide_eq_true_eq] at hcheck
+  rcases hcheck with ⟨hi, hst, hnowrap, hle, hk0, hk⟩
+  refine ⟨?_, ?_, by omega, by omega⟩
+  · unfold noSignedOverflow I64_MIN I64_MAX at *
+    omega
+  · unfold i64AddWrap I64_MOD I64_MAX at *
+    dsimp only
+    have hlo : 0 ≤ i + stride := by omega
+    have hmod : (i + stride) % (2 ^ 64 : Int) = i + stride :=
+      Int.emod_eq_of_lt hlo (by omega)
+    rw [hmod]
+    split <;> omega
+/--
+info: 'ZedVerify.SymBceBounds.bce_safe_guard_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.bce_safe_guard_sound
+
+/-- Soundness of `symBceReverseCheck`: `cur - width + k ∈ [0, len)` without underflow. -/
+theorem bce_rev_guard_sound (cur width len k : Int)
+    (hcheck : symBceReverseCheck cur width len k = true) :
+    0 ≤ cur - width + k ∧ cur - width + k < len := by
+  unfold symBceReverseCheck at hcheck
+  simp only [decide_eq_true_eq] at hcheck
+  omega
+/--
+info: 'ZedVerify.SymBceBounds.bce_rev_guard_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.bce_rev_guard_sound
+
+/-- Negative control: signed 64-bit `lo + stride` wrap-around passes naive `wrap ≤ len`
+    while `lo` is out of bounds; `symBceForwardCheck` rejects it fail-closed. -/
+theorem neg_ctrl_signed_wrap_overflow :
+    let lo : Int := I64_MAX - 1
+    let stride : Int := 4
+    let len : Int := 16
+    i64AddWrap lo stride ≤ len ∧
+    ¬ (lo < len) ∧
+    symBceForwardCheck lo stride len 0 = false := by
+  decide
+/--
+info: 'ZedVerify.SymBceBounds.neg_ctrl_signed_wrap_overflow' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.neg_ctrl_signed_wrap_overflow
+
+/-- Negative control: negative lower bound `i = -1` satisfies `i + stride ≤ len`
+    yet `i + 0 < 0`; `symBceForwardCheck` rejects it fail-closed. -/
+theorem neg_ctrl_negative_lower_bound :
+    let i : Int := -1
+    let stride : Int := 4
+    let len : Int := 10
+    i + stride ≤ len ∧
+    ¬ (0 ≤ i + 0) ∧
+    symBceForwardCheck i stride len 0 = false := by
+  decide
+/--
+info: 'ZedVerify.SymBceBounds.neg_ctrl_negative_lower_bound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.neg_ctrl_negative_lower_bound
+
+/-- Negative control: unguarded tail access at `i = len - stride + 1` reaches `len` OOB;
+    `symBceForwardCheck` rejects it fail-closed. -/
+theorem neg_ctrl_unguarded_tail_oob :
+    let stride : Int := 4
+    let len : Int := 10
+    let i : Int := len - stride + 1
+    let k : Int := stride - 1
+    i < len ∧
+    ¬ (i + k < len) ∧
+    symBceForwardCheck i stride len k = false := by
+  decide
+/--
+info: 'ZedVerify.SymBceBounds.neg_ctrl_unguarded_tail_oob' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.neg_ctrl_unguarded_tail_oob
+
+/-- Negative control: reverse cursor with `cur < width` underflows below `0`;
+    `symBceReverseCheck` rejects it fail-closed. -/
+theorem neg_ctrl_rev_cursor_underflow :
+    let cur : Int := 3
+    let width : Int := 4
+    let len : Int := 16
+    cur ≤ len ∧
+    ¬ (0 ≤ cur - width) ∧
+    symBceReverseCheck cur width len 0 = false := by
+  decide
+/--
+info: 'ZedVerify.SymBceBounds.neg_ctrl_rev_cursor_underflow' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SymBceBounds.neg_ctrl_rev_cursor_underflow
+
+end ZedVerify.SymBceBounds
