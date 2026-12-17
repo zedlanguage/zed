@@ -1,0 +1,286 @@
+//! `O(V + E)` forward static ownership-cardinality, Perceus elision, and inductive parameter-seed verifier
+//! backing `opt.rc_specialize`.
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan.rs
+
+import ds.id.{fill_bools};
+
+import opt.rc_specialize.mem_plan_eval.{eval_region, repeat_card};
+
+import opt.rc_specialize.mem_plan_state.{LiveState, MemAnalyzer, ls_scalar, set_bool_rc1, set_cards_row_rc1};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticCard,
+  StaticMemoryPlan,
+  StaticMemoryPlanStats,
+  StaticPlacement,
+  clamp_param_seed,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+  static_card_is_unique,
+  static_card_tag,
+};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{ModuleRcPlan, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Maximum fixed-point refinement passes (`3`).
+local MAX_REFINEMENT_PASSES = 3;
+
+/// Initializes a [MemAnalyzer] with optional explicit per-function [seeds].
+local init_analyzer(m: ZirModule, rc: ModuleRcPlan, seeds: [[StaticCard]]) -> MemAnalyzer {
+  nf = m.funcs.len;
+  ext = loop fi {
+    initial .mask = fill_bools(nf, false);
+    while fi < nf;
+    is_exp = match m.funcs[fi] { #outOfBounds -> false, f -> f.exported };
+    is_ent = match m.entry { #some(ef) -> ef == fi, #none -> false };
+    mask' = if is_exp || is_ent then set_bool_rc1(mask, fi, true) else mask;
+  }.mask;
+  memo = loop i {
+    initial .mask = fill_bools(nf, false);
+    while i < m.memoized_funcs.len;
+    mask' = set_bool_rc1(mask, get_int(m.memoized_funcs, i, -1), true);
+  }.mask;
+  crypto = loop i {
+    initial .mask = fill_bools(nf, false);
+    while i < m.cryptosafe_funcs.len;
+    mask' = set_bool_rc1(mask, get_int(m.cryptosafe_funcs, i, -1), true);
+  }.mask;
+  empty_c: [StaticCard] = [];
+  fseeds = loop fi {
+    initial .rows: [[StaticCard]] = [];
+    while fi < nf;
+    body = match m.funcs[fi] { #outOfBounds -> 0, f -> f.body };
+    params = match m.regions[body] { #outOfBounds -> [], r -> r.params };
+    empty_m: [OwnershipMode] = [];
+    pmodes = match rc_plan_region(rc, body) { #some(rp) -> rp.param_modes, #none -> empty_m };
+    req = seeds[fi] else #outOfBounds -> empty_c;
+    is_ext = ext[fi] else #outOfBounds -> true;
+    row = loop pi {
+      initial .r: [StaticCard] = [];
+      while pi < params.len;
+      pv = get_int(params, pi, -1);
+      s_opt: #none | #some(StaticCard) = if !is_ext && pi < req.len {
+        #some(req[pi] else #outOfBounds -> #dynamic)
+      } else { #none };
+      r' = r.push(clamp_param_seed(value_needs_rc(m, pv), pmodes[pi] else #outOfBounds -> #owned, s_opt));
+    }.r;
+    rows' = rows.push(row);
+  }.rows;
+  frets = loop fi {
+    initial .rows: [[StaticCard]] = [];
+    while fi < nf;
+    body = match m.funcs[fi] { #outOfBounds -> 0, f -> f.body };
+    rlen = match m.regions[body] { #outOfBounds -> 0, r -> r.results.len };
+    rows' = rows.push(repeat_card(rlen, #dynamic));
+  }.rows;
+  MemAnalyzer(
+    live: [],
+    undo: [],
+    value_card: [],
+    node_elisions: [],
+    region_elisions: [],
+    func_return_cards: frets,
+    func_param_seeds: fseeds,
+    observed_has: fill_bools(nf, false),
+    observed_cards: [],
+    external_root: ext,
+    memoized: memo,
+    cryptosafe: crypto,
+  )
+}
+
+/// Runs one full module-wide forward pass over all functions.
+local run_single_pass(a0: MemAnalyzer, m: ZirModule, rc: ModuleRcPlan) -> MemAnalyzer {
+  nv = m.values.len;
+  nn = m.nodes.len;
+  nr = m.regions.len;
+  nf = m.funcs.len;
+  empty_c: [StaticCard] = [];
+  a_reset = a0 with {
+    live = loop i {
+      initial .xs: [LiveState] = [];
+      while i < nv;
+      xs' = xs.push(ls_scalar());
+    }.xs,
+    undo = [],
+    value_card = repeat_card(nv, #scalar),
+    node_elisions = loop i {
+      initial .xs: [NodeElisionPlan] = [];
+      while i < nn;
+      xs' = xs.push(node_elision_plan_empty());
+    }.xs,
+    region_elisions = loop i {
+      initial .xs: [RegionElisionPlan] = [];
+      while i < nr;
+      xs' = xs.push(region_elision_plan_empty());
+    }.xs,
+    observed_has = fill_bools(nf, false),
+    observed_cards = loop i {
+      initial .xs: [[StaticCard]] = [];
+      while i < nf;
+      xs' = xs.push(empty_c);
+    }.xs,
+  };
+  loop fi {
+    initial .a = a_reset;
+    while fi < nf;
+    a' = match m.funcs[fi] {
+      #outOfBounds -> a,
+      fdef -> {
+        in_c = a.cryptosafe[fi] else #outOfBounds -> false;
+        is_m = a.memoized[fi] else #outOfBounds -> false;
+        fseeds = a.func_param_seeds[fi] else #outOfBounds -> empty_c;
+        (a1, rcards) = eval_region(a, m, rc, fdef.body, fseeds, false, in_c, false);
+        final_r = if is_m {
+          loop i {
+            initial .out: [StaticCard] = [];
+            while i < rcards.len;
+            c = rcards[i] else #outOfBounds -> #dynamic;
+            out' = out.push(if static_card_is_unique(c) then #knownShared else c);
+          }.out
+        } else { rcards };
+        a1 with { func_return_cards = set_cards_row_rc1(a1.func_return_cards, fi, final_r) }
+      },
+    };
+  }.a
+}
+
+/// Refines `func_param_seeds` from observed direct calls, returning `(updated_analyzer, changed)`.
+local refine_seeds(a0: MemAnalyzer, allow_promote: bool) -> (MemAnalyzer, bool) {
+  empty_c: [StaticCard] = [];
+  r = loop fi {
+    initial .seeds = a0.func_param_seeds;
+    initial .changed = false;
+    while fi < seeds.len;
+    is_ext = a0.external_root[fi] else #outOfBounds -> true;
+    has_obs = a0.observed_has[fi] else #outOfBounds -> false;
+    obs = a0.observed_cards[fi] else #outOfBounds -> empty_c;
+    row = seeds[fi] else #outOfBounds -> empty_c;
+    rr = loop pi {
+      initial .nrow: [StaticCard] = [];
+      initial .rch = false;
+      while pi < row.len;
+      cur = row[pi] else #outOfBounds -> #dynamic;
+      ct = static_card_tag(cur);
+      next: StaticCard = if ct == static_card_tag(#scalar) || ct == static_card_tag(#borrowed) { cur } else {
+        if is_ext || !has_obs { #dynamic } else {
+          oc = obs[pi] else #outOfBounds -> #dynamic;
+          ot = static_card_tag(oc);
+          if allow_promote && (ot == static_card_tag(#unique) || ot == static_card_tag(#knownShared)) {
+            oc
+          } else { if ct == ot then cur else #dynamic }
+        }
+      };
+      nrow' = nrow.push(next);
+      rch' = rch || static_card_tag(next) != ct;
+    };
+    if rr.rch {
+      seeds' = set_cards_row_rc1(seeds, fi, rr.nrow);
+      changed' = true;
+    };
+  };
+  (a0 with { func_param_seeds = r.seeds }, r.changed)
+}
+
+/// Finalizes a [MemAnalyzer] into a [StaticMemoryPlan].
+local finalize_plan(a: MemAnalyzer) -> StaticMemoryPlan {
+  pls = loop i {
+    initial .xs: [StaticPlacement] = [];
+    while i < a.value_card.len;
+    c = a.value_card[i] else #outOfBounds -> #dynamic;
+    xs' = xs.push(if static_card_tag(c) == static_card_tag(#scalar) then #register else #heap);
+  }.xs;
+  cow_cnt = loop i {
+    initial .c = 0;
+    while i < a.node_elisions.len;
+    ne = a.node_elisions[i] else #outOfBounds -> node_elision_plan_empty();
+    c' = c + (if ne.elide_cow_check then 1 else 0);
+  }.c;
+  StaticMemoryPlan(
+    value_card: a.value_card,
+    value_placement: pls,
+    node_elisions: a.node_elisions,
+    region_elisions: a.region_elisions,
+    func_return_cards: a.func_return_cards,
+    func_param_seeds: a.func_param_seeds,
+    stats: StaticMemoryPlanStats(
+      unique_values: 0,
+      known_shared_values: 0,
+      borrowed_values: 0,
+      stack_local_values: 0,
+      elided_cow_checks: cow_cnt,
+      unconditional_reuses: 0,
+      unconditional_dismantles: 0,
+      unique_drops: 0,
+      shared_drops: 0,
+    ),
+  )
+}
+
+/// Computes the `O(V + E)` [StaticMemoryPlan] with optional per-function entry parameter [seeds].
+plan_static_memory_with_seeds(m: ZirModule, rc: ModuleRcPlan, seeds: [[StaticCard]]) -> StaticMemoryPlan {
+  has_explicit = loop i {
+    initial .any = false;
+    while i < seeds.len && !any;
+    any' = (seeds[i] else #outOfBounds -> []).len > 0;
+  }.any;
+  a0 = init_analyzer(m, rc, seeds);
+  a_loop = loop pass {
+    initial .a = a0;
+    initial .done = false;
+    while pass < MAX_REFINEMENT_PASSES && !done;
+    a1 = run_single_pass(a, m, rc);
+    (a2, ch) = refine_seeds(a1, pass == 0 && !has_explicit);
+    a' = a2;
+    done' = pass > 0 && !ch;
+  }.a;
+  (a_fin, ch_fin) = refine_seeds(a_loop, false);
+  finalize_plan(if ch_fin then run_single_pass(a_fin, m, rc) else a_fin)
+}
+
+/// Computes the `O(V + E)` [StaticMemoryPlan] with no explicit entry parameter seeds.
+plan_static_memory(m: ZirModule, rc: ModuleRcPlan) -> StaticMemoryPlan {
+  empty_seeds: [[StaticCard]] = [];
+  plan_static_memory_with_seeds(m, rc, empty_seeds)
+}
+
+/// Independently verifies that every claimed `#unique` seed in [seeds] is inductively sound across all direct
+/// call sites and external entry boundaries.
+verify_param_seeds_inductive(m: ZirModule, rc: ModuleRcPlan, seeds: [[StaticCard]]) -> bool {
+  a0 = init_analyzer(m, rc, seeds);
+  a1 = run_single_pass(a0, m, rc);
+  a2 = run_single_pass(a1, m, rc);
+  empty_c: [StaticCard] = [];
+  loop fi {
+    initial .ok = true;
+    while ok && fi < seeds.len;
+    req = seeds[fi] else #outOfBounds -> empty_c;
+    is_ext = a2.external_root[fi] else #outOfBounds -> true;
+    has_obs = a2.observed_has[fi] else #outOfBounds -> false;
+    obs = a2.observed_cards[fi] else #outOfBounds -> empty_c;
+    ok' = loop pi {
+      initial .pok = true;
+      while pok && pi < req.len;
+      claimed = req[pi] else #outOfBounds -> #dynamic;
+      if static_card_is_unique(claimed) {
+        if is_ext || !has_obs {
+          pok' = false;
+        } else {
+          oc = obs[pi] else #outOfBounds -> #dynamic;
+          pok' = static_card_is_unique(oc);
+        };
+      };
+    }.pok;
+  }.ok
+}

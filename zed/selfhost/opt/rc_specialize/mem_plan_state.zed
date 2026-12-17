@@ -1,0 +1,374 @@
+//! Internal live-state lattice, undo-log rollback, and Perceus `RcOp` state transitions backing
+//! `opt.rc_specialize.mem_plan`.
+//!
+//! Mirrors: crates/zed-zir/src/memory_plan_ops.rs
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticCard,
+  node_elision_plan_empty,
+  static_card_join,
+  static_card_tag,
+};
+
+import zir.rc_borrow.{value_needs_rc};
+
+import zir.rc_model.{RcOp};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Maximum drop bitmask bit index (`64`).
+local MAX_DROP_MASK_BITS = 64;
+
+/// Internal live per-value refcount abstraction along a region schedule.
+struct LiveState { local_handles: int, exact_rc: int, escaped: bool, card: StaticCard }
+
+/// Undo-log entry `(value_idx, prev_state)`.
+struct LiveUndo { idx: int, prev: LiveState }
+
+/// Mutable analyzer state threaded through `O(V + E)` forward passes.
+struct MemAnalyzer {
+  live: [LiveState],
+  undo: [LiveUndo],
+  value_card: [StaticCard],
+  node_elisions: [NodeElisionPlan],
+  region_elisions: [RegionElisionPlan],
+  func_return_cards: [[StaticCard]],
+  func_param_seeds: [[StaticCard]],
+  observed_has: [bool],
+  observed_cards: [[StaticCard]],
+  external_root: [bool],
+  memoized: [bool],
+  cryptosafe: [bool],
+}
+
+/// Bounds-guarded Perceus `RC=1` [LiveState] setter.
+set_live_rc1(xs: [LiveState], idx: int, val: LiveState) -> [LiveState] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-guarded Perceus `RC=1` [StaticCard] setter.
+set_card_rc1(xs: [StaticCard], idx: int, val: StaticCard) -> [StaticCard] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-guarded Perceus `RC=1` [NodeElisionPlan] setter.
+set_ne_rc1(xs: [NodeElisionPlan], idx: int, val: NodeElisionPlan) -> [NodeElisionPlan] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Bounds-guarded Perceus `RC=1` [RegionElisionPlan] setter.
+set_re_rc1(xs: [RegionElisionPlan], idx: int, val: RegionElisionPlan) -> [RegionElisionPlan] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Bounds-guarded Perceus `RC=1` `[[StaticCard]]` setter.
+set_cards_row_rc1(xs: [[StaticCard]], idx: int, val: [StaticCard]) -> [[StaticCard]] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Bounds-guarded Perceus `RC=1` `[bool]` setter.
+set_bool_rc1(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Scalar [LiveState] constructor.
+ls_scalar() -> LiveState = LiveState(local_handles: 0, exact_rc: 0, escaped: false, card: #scalar);
+
+/// Borrowed [LiveState] constructor.
+ls_borrowed() -> LiveState = LiveState(local_handles: 0, exact_rc: 0, escaped: true, card: #borrowed);
+
+/// Unique (`rc == 1`) [LiveState] constructor.
+ls_unique() -> LiveState = LiveState(local_handles: 1, exact_rc: 1, escaped: false, card: #unique);
+
+/// Dynamic [LiveState] constructor.
+ls_dynamic() -> LiveState = LiveState(local_handles: 1, exact_rc: 0, escaped: true, card: #dynamic);
+
+/// Known-shared [LiveState] constructor.
+ls_known_shared() -> LiveState = LiveState(local_handles: 1, exact_rc: 0, escaped: true, card: #knownShared);
+
+/// Returns `true` iff [st] is provably unique (`!escaped && exact_rc == 1 && local_handles == 1`).
+ls_is_unique(st: LiveState) -> bool = !st.escaped && st.exact_rc == 1 && st.local_handles == 1;
+
+/// Returns `true` iff [st] is provably non-immortal shared (`!escaped && exact_rc >= 2`).
+ls_is_non_immortal_shared(st: LiveState) -> bool = !st.escaped && st.exact_rc >= 2;
+
+/// Constructs a [LiveState] from a parameter or output [StaticCard].
+ls_from_card(card: StaticCard, in_par: bool) -> LiveState = match card {
+  #scalar -> ls_scalar(),
+  #borrowed -> ls_borrowed(),
+  #unique -> if in_par then ls_dynamic() else ls_unique(),
+  #knownShared -> ls_known_shared(),
+  #dynamic -> ls_dynamic(),
+};
+
+/// Returns `true` iff [op] always allocates a fresh heap aggregate (`rc == 1`).
+is_fresh_alloc_prim(op: PrimOp) -> bool = match op {
+  #tupleMake -> true,
+  #arrayMake -> true,
+  #recordMake -> true,
+  #mapMake -> true,
+  #setMake -> true,
+  #bytesMake -> true,
+  #seqMake -> true,
+  #arrayConcat -> true,
+  #bytesConcat -> true,
+  #seqConcat -> true,
+  #setUnion -> true,
+  #setInter -> true,
+  #setDiff -> true,
+  #mapKeys -> true,
+  #mapValues -> true,
+  #mapImage -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [op] mutates slot 0 in place when `rc == 1` and returns a fresh container.
+is_linear_cow_mutator(op: PrimOp) -> bool = match op {
+  #arrayPush -> true,
+  #arraySet -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #recordWith(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff [vid] is defined outside [rid] while evaluating inside a `Theta` loop.
+is_outer_in_theta(m: ZirModule, vid: ValueId, rid: RegionId, in_theta: bool) -> bool = in_theta
+  && match m.values[vid] { #outOfBounds -> false, vd -> vd.region != rid };
+
+/// Writes [st] to `a.live[vid]` with an undo-log record.
+write_live(a: MemAnalyzer, vid: ValueId, st: LiveState) -> MemAnalyzer = if vid >= 0 && vid < a.live.len {
+  old = a.live[vid] else #outOfBounds -> ls_dynamic();
+  u = a.undo.push(LiveUndo(idx: vid, prev: old));
+  lv = set_live_rc1(a.live, vid, st);
+  a with { live = lv, undo = u }
+} else { a };
+
+/// Defines [vid] with [st] and updates `a.value_card[vid]`.
+define_val(a: MemAnalyzer, vid: ValueId, st: LiveState) -> MemAnalyzer {
+  a1 = write_live(a, vid, st);
+  vc = set_card_rc1(a1.value_card, vid, st.card);
+  a1 with { value_card = vc }
+}
+
+/// Rolls back `a.undo` to [mark], returning `(restored_analyzer, touched_outer_indices)`.
+rollback_undo(a: MemAnalyzer, m: ZirModule, mark: int, cur_rid: RegionId) -> (MemAnalyzer, [int]) {
+  empty_u: [LiveUndo] = [];
+  def_u = LiveUndo(idx: -1, prev: ls_scalar());
+  r = loop {
+    initial .lv = a.live;
+    initial .u = a.undo;
+    initial .touched: [int] = [];
+    while u.len > mark;
+    (u_rest, entry) = u.pop() else #empty -> (empty_u, def_u);
+    u' = u_rest;
+    if entry.idx >= 0 && entry.idx < lv.len {
+      lv' = set_live_rc1(lv, entry.idx, entry.prev);
+      is_outer = match m.values[entry.idx] { #outOfBounds -> false, vd -> vd.region != cur_rid };
+      if is_outer {
+        touched' = touched.push(entry.idx);
+      };
+    };
+  };
+  (a with { live = r.lv, undo = r.u }, r.touched)
+}
+
+/// Marks outer values touched inside a rolled-back child region as `#dynamic`.
+taint_touched(a0: MemAnalyzer, touched: [int]) -> MemAnalyzer = loop i {
+  initial .a = a0;
+  while i < touched.len;
+  vi = get_int(touched, i, -1);
+  if vi >= 0 && vi < a.live.len {
+    st = a.live[vi] else #outOfBounds -> ls_dynamic();
+    a' = write_live(a, vi, st with { escaped = true, exact_rc = 0, card = #dynamic });
+  };
+}.a;
+
+/// Pointwise lattice join of two [StaticCard] vectors.
+join_card_vecs(xs: [StaticCard], ys: [StaticCard]) -> [StaticCard] = loop i {
+  initial .out: [StaticCard] = [];
+  while i < xs.len && i < ys.len;
+  x = xs[i] else #outOfBounds -> #dynamic;
+  y = ys[i] else #outOfBounds -> #dynamic;
+  out' = out.push(static_card_join(x, y));
+}.out;
+
+/// Applies a single `#drop` op transition, returning `(analyzer, uniq_mask, shared_mask)`.
+local apply_drop_op(
+  a: MemAnalyzer,
+  m: ZirModule,
+  rid: RegionId,
+  v: ValueId,
+  idx: int,
+  um: int,
+  sm: int,
+  in_par: bool,
+  in_theta: bool,
+) -> (MemAnalyzer, int, int) {
+  st = a.live[v] else #outOfBounds -> ls_dynamic();
+  outer = is_outer_in_theta(m, v, rid, in_theta);
+  if idx >= 0 && idx < MAX_DROP_MASK_BITS && !in_par && !outer && ls_is_unique(st) {
+    (write_live(a, v, st with { local_handles = 0, exact_rc = 0 }), bitOr(um, shl(1, idx)), sm)
+  } else {
+    if idx >= 0 && idx < MAX_DROP_MASK_BITS && !in_par && !outer && ls_is_non_immortal_shared(st) {
+      nh = if st.local_handles > 0 then st.local_handles - 1 else 0;
+      nrc = st.exact_rc - 1;
+      ncard: StaticCard = if nrc == 1 then #unique else #knownShared;
+      (
+        write_live(a, v, st with { local_handles = nh, exact_rc = nrc, card = ncard }),
+        um,
+        bitOr(sm, shl(1, idx)),
+      )
+    } else {
+      nh = if st.local_handles > 0 then st.local_handles - 1 else 0;
+      (
+        write_live(a, v, st with { local_handles = nh, exact_rc = 0, escaped = true, card = #dynamic }),
+        um,
+        sm,
+      )
+    }
+  }
+}
+
+/// Applies a sequence of [RcOp] transitions, returning `(updated_analyzer, uniq_mask, shared_mask)`.
+apply_rc_ops(
+  a0: MemAnalyzer,
+  m: ZirModule,
+  rid: RegionId,
+  ops: [RcOp],
+  um0: int,
+  sm0: int,
+  in_par: bool,
+  in_theta: bool,
+) -> (MemAnalyzer, int, int) {
+  r = loop idx {
+    initial .a = a0;
+    initial .um = um0;
+    initial .sm = sm0;
+    while idx < ops.len;
+    (a', um', sm') = match ops[idx] {
+      #outOfBounds -> (a, um, sm),
+      #dup(v) -> {
+        st = a.live[v] else #outOfBounds -> ls_dynamic();
+        st2 = if !st.escaped && st.exact_rc >= 1 {
+          st with { local_handles = st.local_handles + 1, exact_rc = st.exact_rc + 1, card = #knownShared }
+        } else {
+          st with { local_handles = st.local_handles + 1, exact_rc = 0, escaped = true, card = #knownShared }
+        };
+        (write_live(a, v, st2), um, sm)
+      },
+      #drop(v) -> apply_drop_op(a, m, rid, v, idx, um, sm, in_par, in_theta),
+      #tryReuse(from, _) -> {
+        st = a.live[from] else #outOfBounds -> ls_dynamic();
+        (write_live(a, from, st with { local_handles = 0, exact_rc = 0 }), um, sm)
+      },
+      #dropResidual(from, _) -> {
+        st = a.live[from] else #outOfBounds -> ls_dynamic();
+        (write_live(a, from, st with { local_handles = 0, exact_rc = 0 }), um, sm)
+      },
+      #dismantleTake(_, _, _, dst) -> if value_needs_rc(m, dst) {
+        (define_val(a, dst, ls_dynamic()), um, sm)
+      } else { (a, um, sm) },
+      #restitute(v, _, _) -> {
+        st = a.live[v] else #outOfBounds -> ls_dynamic();
+        (write_live(a, v, st with { escaped = true, exact_rc = 0, card = #dynamic }), um, sm)
+      },
+    };
+  };
+  (r.a, r.um, r.sm)
+}
+
+/// Checks pre-node `TryReuse` / `DismantleTake` unconditional elision eligibility.
+check_pre_reuse(
+  m: ZirModule,
+  live: [LiveState],
+  rid: RegionId,
+  pre: [RcOp],
+  in_par: bool,
+  in_theta: bool,
+) -> NodeElisionPlan {
+  r = loop i {
+    initial .ru = false;
+    initial .dm = false;
+    while i < pre.len;
+    (ru', dm') = match pre[i] {
+      #tryReuse(from, _) -> {
+        st = live[from] else #outOfBounds -> ls_dynamic();
+        if !in_par && !is_outer_in_theta(m, from, rid, in_theta) && ls_is_unique(st) { (true, dm) } else {
+          (ru, dm)
+        }
+      },
+      #dismantleTake(agg, _, _, _) -> {
+        st = live[agg] else #outOfBounds -> ls_dynamic();
+        if !in_par && !is_outer_in_theta(m, agg, rid, in_theta) && ls_is_unique(st) { (ru, true) } else {
+          (ru, dm)
+        }
+      },
+      _ -> (ru, dm),
+    };
+  };
+  node_elision_plan_empty() with { unconditional_reuse = r.ru, unconditional_dismantle = r.dm }
+}
+
+/// Snapshots input argument cardinalities for a direct call or branch entry.
+snapshot_inputs(
+  a: MemAnalyzer,
+  m: ZirModule,
+  rid: RegionId,
+  ins: [ValueId],
+  modes: [OwnershipMode],
+  in_par: bool,
+  in_theta: bool,
+) -> [StaticCard] = loop i {
+  initial .out: [StaticCard] = [];
+  while i < ins.len;
+  v = get_int(ins, i, -1);
+  mode = modes[i] else #outOfBounds -> #owned;
+  c: StaticCard = if !value_needs_rc(m, v) { #scalar } else {
+    match mode {
+      #borrowed -> #borrowed,
+      #owned -> {
+        st = a.live[v] else #outOfBounds -> ls_dynamic();
+        dup_slot = loop j {
+          initial .dup = false;
+          while j < ins.len && !dup;
+          dup' = j != i && get_int(ins, j, -1) == v;
+        }.dup;
+        if !in_par && !dup_slot && !is_outer_in_theta(m, v, rid, in_theta) && ls_is_unique(st) {
+          #unique
+        } else {
+          if st.exact_rc >= 2 || static_card_tag(st.card) == static_card_tag(#knownShared) {
+            #knownShared
+          } else { #dynamic }
+        }
+      },
+    }
+  };
+  out' = out.push(c);
+}.out;
+
+/// Merges observed direct-call argument cards for [callee] into [a].
+record_observed_call(a: MemAnalyzer, callee: FuncId, args: [StaticCard]) -> MemAnalyzer = if callee < 0
+  || callee >= a.observed_has.len { a } else {
+  had = a.observed_has[callee] else #outOfBounds -> false;
+  if !had {
+    oh = set_bool_rc1(a.observed_has, callee, true);
+    oc = set_cards_row_rc1(a.observed_cards, callee, args);
+    a with { observed_has = oh, observed_cards = oc }
+  } else {
+    empty_c: [StaticCard] = [];
+    prev = a.observed_cards[callee] else #outOfBounds -> empty_c;
+    merged = join_card_vecs(prev, args);
+    oc = set_cards_row_rc1(a.observed_cards, callee, merged);
+    a with { observed_cards = oc }
+  }
+};

@@ -1,0 +1,405 @@
+//! Pure-Zed unit & certification suite for `opt.rc_specialize` + `verify.rc_spec_check` +
+//! `verify.rc_spec_iso` (`UMP-2`).
+//!
+//! Verifies mixed `Unique`+`Dynamic` specialization, self-recursive inductive specialization,
+//! `@cryptosafe`/`@memoized`/`Par*` isolation, `K_spec_rc = 4` budget capping, and fail-closed
+//! forged-certificate rejection.
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{StringInterner, interner_intern, interner_new};
+
+import opt.rc_specialize.pass.{rc_spec_config_disabled, rc_spec_config_release, specialize_rc_ownership};
+
+import span.types.{span_synthetic};
+
+import verify.rc_spec_check.{build_rc_spec_cert, verify_rc_spec_cert_commitments};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_create_region,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{
+  builder_emit_apply,
+  builder_emit_const,
+  builder_emit_gamma,
+  builder_emit_par_bool,
+  builder_emit_prim,
+};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+import zir.memory_plan.{StaticCard};
+
+/// Default `int` edge fact.
+local i64_fact() -> EdgeFact = edge_fact_typed(#int);
+
+/// Default `bool` edge fact.
+local bool_fact() -> EdgeFact = edge_fact_typed(#bool);
+
+/// Default `[int]` heap-array edge fact.
+local arr_fact() -> EdgeFact = edge_fact_typed(#array(#int));
+
+/// Unwraps a builder step `(ModuleBuilder, ValueId)` or returns a dummy pair on error.
+local unwrap_val(res: (ModuleBuilder, int, ValueId) | #err(ZirError)) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (builder_new(), 0), (b, _, v) -> (b, v) };
+
+/// Unwraps a multi-output builder step `(ModuleBuilder, NodeId, [ValueId])`.
+local unwrap_vals(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError)) -> (
+  ModuleBuilder,
+  [ValueId],
+) = match res { #err(_) -> (builder_new(), []), (b, _, vs) -> (b, vs) };
+
+/// Unwraps `builder_begin_function` into `(ModuleBuilder, FuncId, RegionId, [ValueId])`.
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError)) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (builder_new(), 0, 0, []), ok -> ok };
+
+/// Unwraps `builder_create_region` into `(ModuleBuilder, RegionId, [ValueId])`.
+local unwrap_reg(res: (ModuleBuilder, RegionId, [ValueId]) | #err(ZirError)) -> (
+  ModuleBuilder,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (builder_new(), 0, []), ok -> ok };
+
+/// Unwraps `builder_set_region_results`.
+local unwrap_b(res: ModuleBuilder | #err(ZirError)) -> ModuleBuilder = match res {
+  #err(_) -> builder_new(),
+  b -> b,
+};
+
+/// Builds the canonical mixed `Unique`+`Dynamic` caller module matching Rust `build_mixed_caller_module`.
+local build_mixed_caller_module() -> (ZirModule, StringInterner, FuncId) {
+  (it1, f_push) = interner_intern(interner_new(), "push_helper");
+  (it2, f_main) = interner_intern(it1, "main");
+  sp = span_synthetic();
+  (b1, h_fid, r_h, hps) = unwrap_fn(
+    builder_begin_function(
+      builder_new(),
+      f_push,
+      [param_spec_new(arr_fact()), param_spec_new(i64_fact())],
+      false,
+      sp,
+    ),
+  );
+  (b2, h_out) = unwrap_val(
+    builder_emit_prim(b1, r_h, #arrayPush, [get_int(hps, 0, 0), get_int(hps, 1, 0)], arr_fact(), sp),
+  );
+  b3 = unwrap_b(builder_set_region_results(b2, r_h, [h_out]));
+  (b4, m_fid, r_m, mps) = unwrap_fn(
+    builder_begin_function(b3, f_main, [param_spec_new(arr_fact())], true, sp),
+  );
+  b5 = builder_set_entry(b4, m_fid);
+  (b6, c1) = unwrap_val(builder_emit_const(b5, r_m, #int(1), i64_fact(), sp));
+  (b7, c2) = unwrap_val(builder_emit_const(b6, r_m, #int(2), i64_fact(), sp));
+  (b8, fresh) = unwrap_val(builder_emit_prim(b7, r_m, #arrayMake, [c1], arr_fact(), sp));
+  (b9, r_u) = unwrap_vals(builder_emit_apply(b8, r_m, #direct(h_fid), [fresh, c1], [arr_fact()], sp));
+  (b10, r_d) = unwrap_vals(
+    builder_emit_apply(b9, r_m, #direct(h_fid), [get_int(mps, 0, 0), c2], [arr_fact()], sp),
+  );
+  (b11, l1) = unwrap_val(builder_emit_prim(b10, r_m, #arrayLen, [get_int(r_u, 0, 0)], i64_fact(), sp));
+  (b12, l2) = unwrap_val(builder_emit_prim(b11, r_m, #arrayLen, [get_int(r_d, 0, 0)], i64_fact(), sp));
+  (b13, sum) = unwrap_val(builder_emit_prim(b12, r_m, #add, [l1, l2], i64_fact(), sp));
+  b14 = unwrap_b(builder_set_region_results(b13, r_m, [sum]));
+  (builder_finish(b14), it2, h_fid)
+}
+
+/// Builds a self-recursive `Unique` builder module (`rec_build(arr, n)`).
+local build_self_recursive_module() -> (ZirModule, StringInterner) {
+  (it1, f_rec) = interner_intern(interner_new(), "rec_build");
+  (it2, f_main) = interner_intern(it1, "main");
+  sp = span_synthetic();
+  (b1, rfid, rr, rps) = unwrap_fn(
+    builder_begin_function(
+      builder_new(),
+      f_rec,
+      [param_spec_new(arr_fact()), param_spec_new(i64_fact())],
+      false,
+      sp,
+    ),
+  );
+  (b2, z) = unwrap_val(builder_emit_const(b1, rr, #int(0), i64_fact(), sp));
+  (b3, one) = unwrap_val(builder_emit_const(b2, rr, #int(1), i64_fact(), sp));
+  (b4, is_z) = unwrap_val(builder_emit_prim(b3, rr, #eq, [get_int(rps, 1, 0), z], bool_fact(), sp));
+  (b5, br0, _) = unwrap_reg(builder_create_region(b4, #gammaBranch, []));
+  b6 = unwrap_b(builder_set_region_results(b5, br0, [get_int(rps, 0, 0)]));
+  (b7, br1, _) = unwrap_reg(builder_create_region(b6, #gammaBranch, []));
+  (b8, pushed) = unwrap_val(
+    builder_emit_prim(b7, br1, #arrayPush, [get_int(rps, 0, 0), get_int(rps, 1, 0)], arr_fact(), sp),
+  );
+  (b9, dec) = unwrap_val(builder_emit_prim(b8, br1, #sub, [get_int(rps, 1, 0), one], i64_fact(), sp));
+  (b10, rcall) = unwrap_vals(builder_emit_apply(b9, br1, #direct(rfid), [pushed, dec], [arr_fact()], sp));
+  b11 = unwrap_b(builder_set_region_results(b10, br1, [get_int(rcall, 0, 0)]));
+  (b12, gout) = unwrap_vals(builder_emit_gamma(b11, rr, is_z, [], [br0, br1], [arr_fact()], sp));
+  b13 = unwrap_b(builder_set_region_results(b12, rr, [get_int(gout, 0, 0)]));
+  (b14, mfid, rm, mps) = unwrap_fn(
+    builder_begin_function(b13, f_main, [param_spec_new(arr_fact())], true, sp),
+  );
+  b15 = builder_set_entry(b14, mfid);
+  (b16, n5) = unwrap_val(builder_emit_const(b15, rm, #int(5), i64_fact(), sp));
+  (b17, fresh) = unwrap_val(builder_emit_prim(b16, rm, #arrayMake, [n5], arr_fact(), sp));
+  (b18, ru) = unwrap_vals(builder_emit_apply(b17, rm, #direct(rfid), [fresh, n5], [arr_fact()], sp));
+  (b19, rd) = unwrap_vals(
+    builder_emit_apply(b18, rm, #direct(rfid), [get_int(mps, 0, 0), n5], [arr_fact()], sp),
+  );
+  (b20, l1) = unwrap_val(builder_emit_prim(b19, rm, #arrayLen, [get_int(ru, 0, 0)], i64_fact(), sp));
+  (b21, l2) = unwrap_val(builder_emit_prim(b20, rm, #arrayLen, [get_int(rd, 0, 0)], i64_fact(), sp));
+  (b22, sum) = unwrap_val(builder_emit_prim(b21, rm, #add, [l1, l2], i64_fact(), sp));
+  b23 = unwrap_b(builder_set_region_results(b22, rm, [sum]));
+  (builder_finish(b23), it2)
+}
+
+/// Builds a 3-array-param callee called with 5 distinct `Unique` bitmasks to test `K_spec_rc = 4`.
+local build_budget_cap_module() -> (ZirModule, StringInterner) {
+  (it1, f_h) = interner_intern(interner_new(), "multi_push");
+  (it2, f_m) = interner_intern(it1, "main");
+  sp = span_synthetic();
+  (b1, hfid, rh, hps) = unwrap_fn(
+    builder_begin_function(
+      builder_new(),
+      f_h,
+      [param_spec_new(arr_fact()), param_spec_new(arr_fact()), param_spec_new(arr_fact())],
+      false,
+      sp,
+    ),
+  );
+  (b2, c1) = unwrap_val(builder_emit_const(b1, rh, #int(1), i64_fact(), sp));
+  (b3, p0) = unwrap_val(builder_emit_prim(b2, rh, #arrayPush, [get_int(hps, 0, 0), c1], arr_fact(), sp));
+  (b4, p1) = unwrap_val(builder_emit_prim(b3, rh, #arrayPush, [get_int(hps, 1, 0), c1], arr_fact(), sp));
+  (b5, p2) = unwrap_val(builder_emit_prim(b4, rh, #arrayPush, [get_int(hps, 2, 0), c1], arr_fact(), sp));
+  (b6, l0) = unwrap_val(builder_emit_prim(b5, rh, #arrayLen, [p0], i64_fact(), sp));
+  (b7, l1) = unwrap_val(builder_emit_prim(b6, rh, #arrayLen, [p1], i64_fact(), sp));
+  (b8, l2) = unwrap_val(builder_emit_prim(b7, rh, #arrayLen, [p2], i64_fact(), sp));
+  (b9, s0) = unwrap_val(builder_emit_prim(b8, rh, #add, [l0, l1], i64_fact(), sp));
+  (b10, s1) = unwrap_val(builder_emit_prim(b9, rh, #add, [s0, l2], i64_fact(), sp));
+  b11 = unwrap_b(builder_set_region_results(b10, rh, [s1]));
+  (b12, mfid, rm, mps) = unwrap_fn(builder_begin_function(b11, f_m, [param_spec_new(arr_fact())], true, sp));
+  b13 = builder_set_entry(b12, mfid);
+  (b14, k1) = unwrap_val(builder_emit_const(b13, rm, #int(1), i64_fact(), sp));
+  dyn = get_int(mps, 0, 0);
+  // Emit 5 distinct masks (001, 010, 011, 100, 101) + all-Dynamic (000).
+  masks = [1, 2, 3, 4, 5, 0];
+  fin = loop i {
+    initial .b = b14;
+    initial .acc = k1;
+    while i < masks.len;
+    mk = get_int(masks, i, 0);
+    (b_a, a0) = if bitAnd(mk, 1) != 0 {
+      unwrap_val(builder_emit_prim(b, rm, #arrayMake, [k1], arr_fact(), sp))
+    } else { (b, dyn) };
+    (b_b, a1) = if bitAnd(mk, 2) != 0 {
+      unwrap_val(builder_emit_prim(b_a, rm, #arrayMake, [k1], arr_fact(), sp))
+    } else { (b_a, dyn) };
+    (b_c, a2) = if bitAnd(mk, 4) != 0 {
+      unwrap_val(builder_emit_prim(b_b, rm, #arrayMake, [k1], arr_fact(), sp))
+    } else { (b_b, dyn) };
+    (b_d, r_call) = unwrap_vals(builder_emit_apply(b_c, rm, #direct(hfid), [a0, a1, a2], [i64_fact()], sp));
+    (b_e, nacc) = unwrap_val(builder_emit_prim(b_d, rm, #add, [acc, get_int(r_call, 0, 0)], i64_fact(), sp));
+    b' = b_e;
+    acc' = nacc;
+  };
+  b_fin = unwrap_b(builder_set_region_results(fin.b, rm, [fin.acc]));
+  (builder_finish(b_fin), it2)
+}
+
+/// Returns `"before_hex:after_hex:cert_hex"` for the canonical mixed `Unique`+`Dynamic` module, enabling
+/// bit-for-bit Rust vs. pure-Zed `RcSpecCert` BLAKE3 digest parity and 4-way ELF verification.
+ump2_mixed_digests_hex() -> Utf8String {
+  (m, it, _) = build_mixed_caller_module();
+  match specialize_rc_ownership(m, it, rc_spec_config_release()) {
+    #err(_) -> "ERR_SPEC",
+    #ok(res) -> match verify_rc_spec_cert_commitments(
+      m,
+      res.module,
+      it,
+      res.cert,
+      res.memory_plan.func_param_seeds,
+    ) {
+      #err(_) -> "ERR_VERIFY",
+      #ok -> res.cert.before_digest.to_hex
+        ++ ":"
+        ++ res.cert.after_digest.to_hex
+        ++ ":"
+        ++ res.cert.cert_digest.to_hex,
+    },
+  }
+}
+
+/// Compact integer smoke entry point for 4-way differential parity (`returns 3`).
+ump2_selfhost_smoke() -> int {
+  b0 = if test_mixed_unique_dynamic_spec() then 1 else 0;
+  b1 = if test_forged_certificate_rejected() then 2 else 0;
+  b0 + b1
+}
+
+/// Verifies mixed `Unique`+`Dynamic` specialization, CoW elision gain, disabled mode, and certification.
+test_mixed_unique_dynamic_spec() -> bool {
+  (m, it, h_fid) = build_mixed_caller_module();
+  dis_ok = match specialize_rc_ownership(m, it, rc_spec_config_disabled()) {
+    #err(_) -> false,
+    #ok(d) -> d.stats.functions_specialized == 0 && d.cert.clones.len == 0,
+  };
+  en_ok = match specialize_rc_ownership(m, it, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(res) -> {
+      cert_ok = match verify_rc_spec_cert_commitments(
+        m,
+        res.module,
+        it,
+        res.cert,
+        res.memory_plan.func_param_seeds,
+      ) {
+        #ok -> true,
+        #err(_) -> false,
+      };
+      c0_base = match res.cert.clones[0] { #outOfBounds -> -1, c -> c.base_func };
+      res.stats.functions_specialized == 1
+        && res.stats.call_sites_rewritten == 1
+        && res.stats.elisions_gained >= 1
+        && res.memory_plan.stats.elided_cow_checks >= 1
+        && res.cert.clones.len == 1
+        && c0_base == h_fid
+        && cert_ok
+    },
+  };
+  dis_ok && en_ok
+}
+
+/// Verifies self-recursive inductive specialization (`rec_build`) and certification.
+test_self_recursive_inductive_spec() -> bool {
+  (m, it) = build_self_recursive_module();
+  match specialize_rc_ownership(m, it, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(res) -> {
+      cert_ok = match verify_rc_spec_cert_commitments(
+        m,
+        res.module,
+        it,
+        res.cert,
+        res.memory_plan.func_param_seeds,
+      ) {
+        #ok -> true,
+        #err(_) -> false,
+      };
+      remapped = match res.cert.clones[0] { #outOfBounds -> false, c -> c.self_recursive_remapped };
+      res.stats.functions_specialized == 1 && res.stats.self_recursive_rewritten >= 1 && remapped && cert_ok
+    },
+  }
+}
+
+/// Verifies `@cryptosafe`, `@memoized`, and `ParBool` isolation boundaries.
+test_cryptosafe_memoized_par_isolation() -> bool {
+  (m, it, h_fid) = build_mixed_caller_module();
+  m_crypto = m with { cryptosafe_funcs = [h_fid] };
+  c_ok = match specialize_rc_ownership(m_crypto, it, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.functions_specialized == 0 && r.stats.skipped_cryptosafe >= 1,
+  };
+  m_memo = m with { memoized_funcs = [h_fid] };
+  m_ok = match specialize_rc_ownership(m_memo, it, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.functions_specialized == 0 && r.stats.skipped_memoized >= 1,
+  };
+  // Verify a call inside `ParBool` is never specialized.
+  (it1, fh) = interner_intern(interner_new(), "par_helper");
+  (it2, fm) = interner_intern(it1, "main");
+  sp = span_synthetic();
+  (b1, pfid, pr, pps) = unwrap_fn(
+    builder_begin_function(builder_new(), fh, [param_spec_new(arr_fact())], false, sp),
+  );
+  (b2, c1) = unwrap_val(builder_emit_const(b1, pr, #int(1), i64_fact(), sp));
+  (b3, pushed) = unwrap_val(builder_emit_prim(b2, pr, #arrayPush, [get_int(pps, 0, 0), c1], arr_fact(), sp));
+  (b4, plen) = unwrap_val(builder_emit_prim(b3, pr, #arrayLen, [pushed], i64_fact(), sp));
+  (b5, pos) = unwrap_val(builder_emit_prim(b4, pr, #gt, [plen, c1], bool_fact(), sp));
+  b6 = unwrap_b(builder_set_region_results(b5, pr, [pos]));
+  (b7, mfid, rm, _) = unwrap_fn(builder_begin_function(b6, fm, [], true, sp));
+  b8 = builder_set_entry(b7, mfid);
+  (b9, pb0, _) = unwrap_reg(builder_create_region(b8, #parBoolBranch, []));
+  (b10, k0) = unwrap_val(builder_emit_const(b9, pb0, #int(1), i64_fact(), sp));
+  (b11, fr0) = unwrap_val(builder_emit_prim(b10, pb0, #arrayMake, [k0], arr_fact(), sp));
+  (b12, rc0) = unwrap_vals(builder_emit_apply(b11, pb0, #direct(pfid), [fr0], [bool_fact()], sp));
+  b13 = unwrap_b(builder_set_region_results(b12, pb0, [get_int(rc0, 0, 0)]));
+  (b14, pb1, _) = unwrap_reg(builder_create_region(b13, #parBoolBranch, []));
+  (b15, t_val) = unwrap_val(builder_emit_const(b14, pb1, #bool(true), bool_fact(), sp));
+  b16 = unwrap_b(builder_set_region_results(b15, pb1, [t_val]));
+  (b17, pout) = unwrap_val(builder_emit_par_bool(b16, rm, #and, false, [], [pb0, pb1], bool_fact(), sp));
+  b18 = unwrap_b(builder_set_region_results(b17, rm, [pout]));
+  p_ok = match specialize_rc_ownership(builder_finish(b18), it2, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(r) -> r.stats.functions_specialized == 0,
+  };
+  c_ok && m_ok && p_ok
+}
+
+/// Verifies the per-function `K_spec_rc = 4` specialization budget cap.
+test_k_spec_rc_budget_cap() -> bool {
+  (m, it) = build_budget_cap_module();
+  match specialize_rc_ownership(m, it, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(res) -> res.stats.functions_specialized == 4 && res.stats.skipped_budget >= 1,
+  }
+}
+
+/// Verifies fail-closed rejection of forged digests, unproved `#unique` seeds, and body mismatches.
+test_forged_certificate_rejected() -> bool {
+  (m, it, _) = build_mixed_caller_module();
+  match specialize_rc_ownership(m, it, rc_spec_config_release()) {
+    #err(_) -> false,
+    #ok(res) -> {
+      // 1. Forged cert_digest must fail with #certMismatch.
+      bad_digest = res.cert with { cert_digest = digest_zero() };
+      rej_digest = match verify_rc_spec_cert_commitments(
+        m,
+        res.module,
+        it,
+        bad_digest,
+        res.memory_plan.func_param_seeds,
+      ) {
+        #err(#certMismatch(_)) -> true,
+        _ -> false,
+      };
+      // 2. Unproved Unique seed (all-Dynamic truth) must fail with #unprovedUniqueParam.
+      empty_seeds: [[StaticCard]] = [];
+      rej_seed = match verify_rc_spec_cert_commitments(m, res.module, it, res.cert, empty_seeds) {
+        #err(#unprovedUniqueParam(_, _, _)) -> true,
+        _ -> false,
+      };
+      // 3. Forged @cryptosafe tag on base_func must fail with #isolationViolation.
+      m_crypto = m with { cryptosafe_funcs = [0] };
+      bad_crypto = match build_rc_spec_cert(m_crypto, res.module, it, res.cert.clones) {
+        #err(_) -> false,
+        #ok(fc) -> match verify_rc_spec_cert_commitments(
+          m_crypto,
+          res.module,
+          it,
+          fc,
+          res.memory_plan.func_param_seeds,
+        ) {
+          #err(#isolationViolation(_, _)) -> true,
+          _ -> false,
+        },
+      };
+      rej_digest && rej_seed && bad_crypto
+    },
+  }
+}

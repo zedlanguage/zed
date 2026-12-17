@@ -1,0 +1,417 @@
+//! Detached `O(V + E)` RVSDG function-body cloner and direct call-site rewriter for `opt.rc_specialize`.
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/clone.rs
+
+import intern.interner.{SymId};
+
+import opt.vectorize.loop_plan_core.{push_child_regions};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{get_int};
+
+import zir.facts.{EdgeFact};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ValueOrigin,
+  ZirModule,
+  zir_edge_fact,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_node_span,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, IdSpan, NodeKind};
+
+/// Internal return record for recursive region cloning.
+struct CloneRegOut { module: ZirModule, vmap: Map(int, int), rid: RegionId }
+
+/// Internal return record for recursive node cloning.
+struct CloneNodeOut { module: ZirModule, vmap: Map(int, int), nid: NodeId }
+
+/// Result of [remap_self_recursive_calls] or [rewrite_call_sites].
+struct RewriteCallsOut { module: ZirModule, count: int }
+
+/// Bounds-guarded Perceus `RC=1` [Region] setter.
+local set_region_rc1(xs: [Region], idx: int, val: Region) -> [Region] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-guarded Perceus `RC=1` [Node] setter.
+local set_node_rc1(xs: [Node], idx: int, val: Node) -> [Node] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Sanitizes [EdgeFact] for a cloned value by downgrading `#region(_)` / `#unique` aliases to `#unknown`.
+local sanitize_fact(fact_opt: #none | #some(EdgeFact)) -> EdgeFact {
+  def_ef = EdgeFact(
+    ty: #unknown,
+    domain: #none,
+    alias: #unknown,
+    purity: #pure,
+    cost: #unknown,
+    fact_addr: #none,
+  );
+  f = match fact_opt { #some(ef) -> ef, #none -> def_ef };
+  next_alias = match f.alias { #region(_) -> #unknown, #unique -> #unknown, other -> other };
+  f with { alias = next_alias }
+}
+
+/// Appends [vals] onto `module.value_pool`, returning `(updated_module, span)`.
+local push_vals(module: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+  start = module.value_pool.len;
+  vp = loop i {
+    initial .acc = module.value_pool;
+    while i < vals.len;
+    acc' = acc.push(get_int(vals, i, 0));
+  }.acc;
+  (module with { value_pool = vp }, IdSpan(start:, len: vals.len))
+}
+
+/// Appends [regs] onto `module.region_pool`, returning `(updated_module, span)`.
+local push_regs(module: ZirModule, regs: [RegionId]) -> (ZirModule, IdSpan) {
+  start = module.region_pool.len;
+  rp = loop i {
+    initial .acc = module.region_pool;
+    while i < regs.len;
+    acc' = acc.push(get_int(regs, i, 0));
+  }.acc;
+  (module with { region_pool = rp }, IdSpan(start:, len: regs.len))
+}
+
+/// Appends a fresh SSA value and parallel [EdgeFact] onto [module].
+local alloc_value(
+  module: ZirModule,
+  region: RegionId,
+  origin: ValueOrigin,
+  name: #none | #some(SymId),
+  fact: EdgeFact,
+) -> (ZirModule, ValueId) {
+  vid = module.values.len;
+  vs = module.values.push(ValueDef(region:, origin:, name:));
+  efs = module.edge_facts.push(fact);
+  (module with { values = vs, edge_facts = efs }, vid)
+}
+
+/// Returns `true` iff [root] contains a `ParBool`, `ParFork`, or `DagSchedule` node.
+local contains_parallel_plan_node(module: ZirModule, root: RegionId) -> bool {
+  empty_st: [RegionId] = [];
+  loop {
+    initial .stack: [RegionId] = [root];
+    initial .found = false;
+    while stack.len > 0 && !found;
+    (rest, rid) = stack.pop() else #empty -> (empty_st, -1);
+    match module.regions[rid] {
+      #outOfBounds -> {
+        stack' = rest;
+      },
+      reg -> {
+        step = loop ni {
+          initial .st = rest;
+          initial .hit = false;
+          while ni < reg.nodes.len && !hit;
+          nid = get_int(reg.nodes, ni, -1);
+          kind = match module.nodes[nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+          is_par = match kind {
+            #parBool(_, _, _) -> true,
+            #parFork(_, _, _, _) -> true,
+            #dagSchedule(_, _, _) -> true,
+            _ -> false,
+          };
+          if is_par {
+            hit' = true;
+          } else {
+            st' = push_child_regions(module, kind, st);
+          };
+        };
+        stack' = step.st;
+        found' = step.hit;
+      },
+    };
+  }.found
+}
+
+/// Maps [xs] through [vmap], leaving unmapped values unchanged.
+local map_vals(xs: [ValueId], vmap: Map(int, int)) -> [ValueId] = loop i {
+  initial .acc: [ValueId] = [];
+  while i < xs.len;
+  v = get_int(xs, i, 0);
+  mv = match vmap.get(v) { #notFound -> v, mapped -> mapped };
+  acc' = acc.push(mv);
+}.acc;
+
+/// Clones a node's structural child regions (if any) and returns `(module, vmap, new_kind)`.
+local clone_node_kind(module: ZirModule, src_kind: NodeKind, vmap0: Map(int, int)) -> (
+  ZirModule,
+  Map(int, int),
+  NodeKind,
+) = match src_kind {
+  #theta(body) -> {
+    cr = clone_region_rec(module, body, vmap0);
+    (cr.module, cr.vmap, #theta(cr.rid))
+  },
+  #lambda(body, pc, rc) -> {
+    cr = clone_region_rec(module, body, vmap0);
+    (cr.module, cr.vmap, #lambda(cr.rid, pc, rc))
+  },
+  #gamma(branches) -> {
+    empty_r: [RegionId] = [];
+    brs = match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> empty_r };
+    r = loop i {
+      initial .m = module;
+      initial .vm = vmap0;
+      initial .cloned: [RegionId] = [];
+      while i < brs.len;
+      cr = clone_region_rec(m, get_int(brs, i, 0), vm);
+      m' = cr.module;
+      vm' = cr.vmap;
+      cloned' = cloned.push(cr.rid);
+    };
+    (m2, sp) = push_regs(r.m, r.cloned);
+    (m2, r.vm, #gamma(sp))
+  },
+  #elseHandle(body, arms, def_arm) -> {
+    cb = clone_region_rec(module, body, vmap0);
+    empty_a: [ElseArm] = [];
+    src_arms = match zir_else_arms(cb.module, arms) { #some(xs) -> xs, #none -> empty_a };
+    ar = loop i {
+      initial .m = cb.module;
+      initial .vm = cb.vmap;
+      initial .new_arms: [ElseArm] = [];
+      while i < src_arms.len;
+      (m', vm', new_arms') = match src_arms[i] {
+        #outOfBounds -> (m, vm, new_arms),
+        arm -> {
+          ch = clone_region_rec(m, arm.handler, vm);
+          (ch.module, ch.vmap, new_arms.push(ElseArm(atom: arm.atom, handler: ch.rid)))
+        },
+      };
+    };
+    start = ar.m.else_arm_pool.len;
+    ep = loop i {
+      initial .acc = ar.m.else_arm_pool;
+      while i < ar.new_arms.len;
+      acc' = match ar.new_arms[i] { #outOfBounds -> acc, a -> acc.push(a) };
+    }.acc;
+    m_arms = ar.m with { else_arm_pool = ep };
+    match def_arm {
+      #none -> (m_arms, ar.vm, #elseHandle(cb.rid, IdSpan(start:, len: ar.new_arms.len), #none)),
+      #some(dr) -> {
+        cd = clone_region_rec(m_arms, dr, ar.vm);
+        (cd.module, cd.vmap, #elseHandle(cb.rid, IdSpan(start:, len: ar.new_arms.len), #some(cd.rid)))
+      },
+    }
+  },
+  other -> (module, vmap0, other),
+};
+
+/// Deep-clones a single node [src_nid] into [dst_rid].
+local clone_node_rec(
+  module: ZirModule,
+  src_nid: NodeId,
+  dst_rid: RegionId,
+  vmap0: Map(int, int),
+) -> CloneNodeOut {
+  src_kind = match module.nodes[src_nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+  sp = match zir_node_span(module, src_nid) { #some(s) -> s, #none -> span_synthetic() };
+  empty_v: [ValueId] = [];
+  src_ins = match zir_node_inputs(module, src_nid) { #some(xs) -> xs, #none -> empty_v };
+  src_outs = match zir_node_outputs(module, src_nid) { #some(xs) -> xs, #none -> empty_v };
+  (m1, vm1, new_kind) = clone_node_kind(module, src_kind, vmap0);
+  mapped_ins = map_vals(src_ins, vm1);
+  (m2, in_span) = push_vals(m1, mapped_ins);
+  dst_nid = m2.nodes.len;
+  empty_span = IdSpan(start: 0, len: 0);
+  nds = m2.nodes.push(Node(region: dst_rid, kind: new_kind, inputs: in_span, outputs: empty_span));
+  nsp = m2.node_spans.push(sp);
+  m3 = m2 with { nodes = nds, node_spans = nsp };
+  out_r = loop idx {
+    initial .m = m3;
+    initial .vm = vm1;
+    initial .mouts: [ValueId] = [];
+    while idx < src_outs.len;
+    so = get_int(src_outs, idx, 0);
+    fact = sanitize_fact(zir_edge_fact(m, so));
+    nm = match m.values[so] { #outOfBounds -> #none, vd -> vd.name };
+    (mn, nv) = alloc_value(m, dst_rid, #nodeOutput(dst_nid, idx), nm, fact);
+    m' = mn;
+    vm' = vm.set(so, nv);
+    mouts' = mouts.push(nv);
+  };
+  (m4, out_span) = push_vals(out_r.m, out_r.mouts);
+  nds4 = match m4.nodes[dst_nid] {
+    #outOfBounds -> m4.nodes,
+    nd -> set_node_rc1(m4.nodes, dst_nid, nd with { outputs = out_span }),
+  };
+  CloneNodeOut(module: m4 with { nodes = nds4 }, vmap: out_r.vm, nid: dst_nid)
+}
+
+/// Deep-clones [src_rid] and all nested regions inside [module].
+local clone_region_rec(module: ZirModule, src_rid: RegionId, vmap0: Map(int, int)) -> CloneRegOut {
+  empty_v: [ValueId] = [];
+  empty_n: [NodeId] = [];
+  (rkind, src_params, src_nodes, src_results) = match module.regions[src_rid] {
+    #outOfBounds -> (#function, empty_v, empty_n, empty_v),
+    r -> (r.kind, r.params, r.nodes, r.results),
+  };
+  dst_rid = module.regions.len;
+  regs0 = module.regions.push(Region(kind: rkind, params: [], nodes: [], results: []));
+  m0 = module with { regions = regs0 };
+  pr = loop idx {
+    initial .m = m0;
+    initial .vm = vmap0;
+    initial .dparams: [ValueId] = [];
+    while idx < src_params.len;
+    sp = get_int(src_params, idx, 0);
+    fact = sanitize_fact(zir_edge_fact(m, sp));
+    nm = match m.values[sp] { #outOfBounds -> #none, vd -> vd.name };
+    (mn, nv) = alloc_value(m, dst_rid, #regionParam(dst_rid, idx), nm, fact);
+    m' = mn;
+    vm' = vm.set(sp, nv);
+    dparams' = dparams.push(nv);
+  };
+  regs1 = set_region_rc1(
+    pr.m.regions,
+    dst_rid,
+    Region(kind: rkind, params: pr.dparams, nodes: [], results: []),
+  );
+  m1 = pr.m with { regions = regs1 };
+  nr = loop ni {
+    initial .m = m1;
+    initial .vm = pr.vm;
+    initial .dnodes: [NodeId] = [];
+    while ni < src_nodes.len;
+    cn = clone_node_rec(m, get_int(src_nodes, ni, 0), dst_rid, vm);
+    m' = cn.module;
+    vm' = cn.vmap;
+    dnodes' = dnodes.push(cn.nid);
+  };
+  dresults = map_vals(src_results, nr.vm);
+  regs2 = set_region_rc1(
+    nr.m.regions,
+    dst_rid,
+    Region(kind: rkind, params: pr.dparams, nodes: nr.dnodes, results: dresults),
+  );
+  CloneRegOut(module: nr.m with { regions = regs2 }, vmap: nr.vm, rid: dst_rid)
+}
+
+/// Deep-clones [base_func] into a new private (`exported: false`) `FuncId` inside [module], returning `#none`
+/// if [base_func] does not exist or contains parallel plan nodes.
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [base_func]: Base function identifier.
+///
+/// ## Returns
+/// `#some((updated_module, new_fid, new_body))` or `#none`.
+clone_function_private(module: ZirModule, base_func: FuncId) -> #none
+  | #some((ZirModule, FuncId, RegionId)) = match module.funcs[base_func] {
+  #outOfBounds -> #none,
+  base_def -> if contains_parallel_plan_node(module, base_def.body) { #none } else {
+    empty_vm: Map(int, int) = Map();
+    cr = clone_region_rec(module, base_def.body, empty_vm);
+    new_fid = cr.module.funcs.len;
+    fs = cr.module.funcs.push(
+      FuncDef(name: base_def.name, body: cr.rid, exported: false, span: base_def.span),
+    );
+    #some((cr.module with { funcs = fs }, new_fid, cr.rid))
+  },
+};
+
+/// Rewrites every `#apply(#direct(base_func))` inside [spec_body]'s region tree to
+/// `#apply(#direct(spec_func))`, returning `(updated_module, remapped_count)`.
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [spec_body]: Cloned function body [RegionId].
+/// - [base_func]: Original callee [FuncId].
+/// - [spec_func]: Specialized callee [FuncId].
+///
+/// ## Returns
+/// [RewriteCallsOut] with updated module and remapped call count.
+remap_self_recursive_calls(
+  module: ZirModule,
+  spec_body: RegionId,
+  base_func: FuncId,
+  spec_func: FuncId,
+) -> RewriteCallsOut {
+  empty_st: [RegionId] = [];
+  r = loop {
+    initial .m = module;
+    initial .stack: [RegionId] = [spec_body];
+    initial .remapped = 0;
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (empty_st, -1);
+    match m.regions[rid] {
+      #outOfBounds -> {
+        stack' = rest;
+      },
+      reg -> {
+        step = loop ni {
+          initial .mc = m;
+          initial .st = rest;
+          initial .cnt = remapped;
+          while ni < reg.nodes.len;
+          nid = get_int(reg.nodes, ni, -1);
+          (mc', st', cnt') = match mc.nodes[nid] {
+            #outOfBounds -> (mc, st, cnt),
+            nd -> match nd.kind {
+              #apply(#direct(t)) -> if t == base_func {
+                nds = set_node_rc1(mc.nodes, nid, nd with { kind = #apply(#direct(spec_func)) });
+                (mc with { nodes = nds }, st, cnt + 1)
+              } else { (mc, st, cnt) },
+              other -> (mc, push_child_regions(mc, other, st), cnt),
+            },
+          };
+        };
+        m' = step.mc;
+        stack' = step.st;
+        remapped' = step.cnt;
+      },
+    };
+  };
+  RewriteCallsOut(module: r.m, count: r.remapped)
+}
+
+/// Rewrites direct call sites in [call_sites] from [base_func] to [spec_func].
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [call_sites]: List of `Apply` [NodeId]s to rewrite.
+/// - [base_func]: Expected current direct callee [FuncId].
+/// - [spec_func]: Replacement direct callee [FuncId].
+///
+/// ## Returns
+/// [RewriteCallsOut] with updated module and rewritten call count.
+rewrite_call_sites(
+  module: ZirModule,
+  call_sites: [NodeId],
+  base_func: FuncId,
+  spec_func: FuncId,
+) -> RewriteCallsOut {
+  r = loop i {
+    initial .m = module;
+    initial .rewritten = 0;
+    while i < call_sites.len;
+    nid = get_int(call_sites, i, -1);
+    (m', rewritten') = match m.nodes[nid] {
+      #outOfBounds -> (m, rewritten),
+      nd -> match nd.kind {
+        #apply(#direct(t)) -> if t == base_func {
+          nds = set_node_rc1(m.nodes, nid, nd with { kind = #apply(#direct(spec_func)) });
+          (m with { nodes = nds }, rewritten + 1)
+        } else { (m, rewritten) },
+        _ -> (m, rewritten),
+      },
+    };
+  };
+  RewriteCallsOut(module: r.m, count: r.rewritten)
+}

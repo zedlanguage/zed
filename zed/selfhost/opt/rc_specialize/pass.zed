@@ -1,0 +1,418 @@
+//! Polyvariant Perceus Ownership Specialization pass (`UMP-2`,
+//! `design/05-compilation-and-runtime/10-unified-memory-plan.md` §4.2).
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/mod.rs
+//!
+//! Clones mixed `Unique`+`Dynamic` callees into bounded (`K_spec_rc = 4`) private specialized variants,
+//! rewrites matching `Unique` call sites (and inductive self-recursive calls when sound), checks
+//! profitability in `O(V + E)` batch passes with zero-bloat rollback, and emits an independently verifiable
+//! `RcSpecCert` checked by `verify.rc_spec_check`.
+
+import ds.id.{fill_bools};
+
+import intern.interner.{StringInterner};
+
+import opt.rc_specialize.analyze.{SpecCandidate, discover_spec_candidates};
+
+import opt.rc_specialize.clone.{clone_function_private, remap_self_recursive_calls, rewrite_call_sites};
+
+import opt.rc_specialize.mem_plan.{
+  plan_static_memory,
+  plan_static_memory_with_seeds,
+  verify_param_seeds_inductive,
+};
+
+import opt.rc_specialize.profit.{count_func_elisions};
+
+import verify.rc_spec_check.{RcSpecCert, RcSpecCertError, RcSpecCloneEntry, build_rc_spec_cert};
+
+import zir.error.{ZirError};
+
+import zir.ir.{ZirModule};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan, static_card_is_unique};
+
+import zir.rc_insert.{plan_module_rc};
+
+import zir.rc_model.{ModuleRcPlan, RcPlanError};
+
+import zir.validate.{validate_module};
+
+/// Default per-function polyvariant specialization cap (`K_spec_rc = 4`).
+local DEFAULT_MAX_CLONES_PER_FUNC = 4;
+
+/// Default maximum RVSDG node count for a specialized callee function.
+local DEFAULT_MAX_CALLEE_NODES = 128;
+
+/// Minimum default module node growth budget (`512`).
+local MIN_MODULE_GROWTH_BUDGET = 512;
+
+/// Structured error taxonomy returned by [specialize_rc_ownership].
+///
+/// ## Variants
+/// - [#invalidZir]: Input or output ZIR failed structural validation.
+/// - [#invalidRcPlan]: Perceus RC planning or balance verification failed.
+/// - [#cert]: Building the [RcSpecCert] failed.
+type RcSpecError = #invalidZir(ZirError) | #invalidRcPlan(RcPlanError) | #cert(RcSpecCertError);
+
+/// Deterministic configuration for [specialize_rc_ownership].
+///
+/// ## Fields
+/// - [enabled]: Master enable flag (`false` leaves `module` untouched).
+/// - [max_clones_per_func]: Maximum specialized clones per base function (`K_spec_rc`).
+/// - [max_callee_nodes]: Maximum RVSDG node count for any cloned callee.
+/// - [max_module_growth]: Optional module-wide node growth cap (`#none` => `max(512, 2 * |V|)`).
+struct RcSpecConfig {
+  enabled: bool,
+  max_clones_per_func: int,
+  max_callee_nodes: int,
+  max_module_growth: #none | #some(int),
+}
+
+/// Summary counters emitted by [specialize_rc_ownership].
+struct RcSpecStats {
+  functions_specialized: int,
+  call_sites_rewritten: int,
+  self_recursive_rewritten: int,
+  elisions_gained: int,
+  rollbacks: int,
+  skipped_cryptosafe: int,
+  skipped_memoized: int,
+  skipped_budget: int,
+  skipped_unprofitable: int,
+}
+
+/// Complete output of [specialize_rc_ownership].
+struct RcSpecResult {
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  memory_plan: StaticMemoryPlan,
+  cert: RcSpecCert,
+  stats: RcSpecStats,
+}
+
+/// Applied clone record inside a batch trial.
+struct AppliedClone { cand_idx: int, entry: RcSpecCloneEntry, rewritten: int, self_rec: int }
+
+/// Result of a speculative batch trial pass.
+struct BatchTrial {
+  module: ZirModule,
+  rc_plan: ModuleRcPlan,
+  memory_plan: StaticMemoryPlan,
+  seeds: [[StaticCard]],
+  applied: [AppliedClone],
+  failed_clones: int,
+}
+
+/// Returns the standard `Release` [RcSpecConfig] (`K_spec_rc = 4`).
+rc_spec_config_release() -> RcSpecConfig = RcSpecConfig(
+  enabled: true,
+  max_clones_per_func: DEFAULT_MAX_CLONES_PER_FUNC,
+  max_callee_nodes: DEFAULT_MAX_CALLEE_NODES,
+  max_module_growth: #none,
+);
+
+/// Returns a disabled [RcSpecConfig].
+rc_spec_config_disabled() -> RcSpecConfig = rc_spec_config_release() with { enabled = false };
+
+/// Returns zero-initialized [RcSpecStats].
+rc_spec_stats_default() -> RcSpecStats = RcSpecStats(
+  functions_specialized: 0,
+  call_sites_rewritten: 0,
+  self_recursive_rewritten: 0,
+  elisions_gained: 0,
+  rollbacks: 0,
+  skipped_cryptosafe: 0,
+  skipped_memoized: 0,
+  skipped_budget: 0,
+  skipped_unprofitable: 0,
+);
+
+/// Computes the effective module-wide node growth budget for [cfg].
+local effective_module_budget(cfg: RcSpecConfig, node_count: int) -> int = match cfg.max_module_growth {
+  #some(cap) -> cap,
+  #none -> {
+    doubled = node_count * 2;
+    if doubled > MIN_MODULE_GROWTH_BUDGET then doubled else MIN_MODULE_GROWTH_BUDGET
+  },
+};
+
+/// Bounds-guarded Perceus `RC=1` `[bool]` setter.
+local set_bool_rc1(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Pads [seeds] to cover [fid] and assigns [sig] at index [fid].
+local set_seed_row(seeds0: [[StaticCard]], fid: int, sig: [StaticCard]) -> [[StaticCard]] {
+  empty_c: [StaticCard] = [];
+  padded = loop {
+    initial .s = seeds0;
+    while s.len <= fid;
+    s' = s.push(empty_c);
+  }.s;
+  if fid >= 0 && fid < padded.len { padded.set(fid, sig) else #outOfBounds -> [] } else { padded }
+}
+
+/// Runs one speculative `O(V + E)` batch clone + rewrite + RC + memory-plan trial.
+local run_batch_trial(base_module: ZirModule, candidates: [SpecCandidate], allow_self_rec: [bool]) -> #none
+  | #some(BatchTrial) {
+  def_c = SpecCandidate(base_func: 0, param_sig: [], call_sites: []);
+  r = loop idx {
+    initial .trial = base_module;
+    initial .seeds: [[StaticCard]] = [];
+    initial .applied: [AppliedClone] = [];
+    initial .failed = 0;
+    while idx < candidates.len;
+    cand = candidates[idx] else #outOfBounds -> def_c;
+    match clone_function_private(trial, cand.base_func) {
+      #none -> {
+        failed' = failed + 1;
+      },
+      #some((m1, spec_fid, spec_body)) -> {
+        rw = rewrite_call_sites(m1, cand.call_sites, cand.base_func, spec_fid);
+        allow_sr = allow_self_rec[idx] else #outOfBounds -> false;
+        (m3, srec) = if allow_sr {
+          sr = remap_self_recursive_calls(rw.module, spec_body, cand.base_func, spec_fid);
+          (sr.module, sr.count)
+        } else { (rw.module, 0) };
+        entry = RcSpecCloneEntry(
+          base_func: cand.base_func,
+          spec_func: spec_fid,
+          param_sig: cand.param_sig,
+          self_recursive_remapped: srec > 0,
+        );
+        trial' = m3;
+        seeds' = set_seed_row(seeds, spec_fid, cand.param_sig);
+        applied' = applied.push(AppliedClone(cand_idx: idx, entry:, rewritten: rw.count, self_rec: srec));
+      },
+    };
+  };
+  if r.applied.len == 0 { #none } else {
+    match validate_module(r.trial) {
+      #err(_) -> #none,
+      #ok -> match plan_module_rc(r.trial) {
+        #err(_) -> #none,
+        #ok(rc_plan) -> {
+          mem_plan = plan_static_memory_with_seeds(r.trial, rc_plan, r.seeds);
+          #some(
+            BatchTrial(
+              module: r.trial,
+              rc_plan:,
+              memory_plan: mem_plan,
+              seeds: r.seeds,
+              applied: r.applied,
+              failed_clones: r.failed,
+            ),
+          )
+        },
+      },
+    }
+  }
+}
+
+/// Returns `true` iff every claimed `#unique` parameter in [entry] survived in [plan].
+local seed_preserved(plan: StaticMemoryPlan, entry: RcSpecCloneEntry) -> bool {
+  empty_c: [StaticCard] = [];
+  proved = plan.func_param_seeds[entry.spec_func] else #outOfBounds -> empty_c;
+  loop pi {
+    initial .ok = true;
+    while ok && pi < entry.param_sig.len;
+    claimed = entry.param_sig[pi] else #outOfBounds -> #dynamic;
+    got = proved[pi] else #outOfBounds -> #dynamic;
+    ok' = !static_card_is_unique(claimed) || static_card_is_unique(got);
+  }.ok
+}
+
+/// Returns net Perceus elisions gained by [entry] over `base_module`.
+local clone_elision_gain(
+  base_module: ZirModule,
+  base_plan: StaticMemoryPlan,
+  trial: BatchTrial,
+  entry: RcSpecCloneEntry,
+) -> int {
+  base_el = match base_module.funcs[entry.base_func] {
+    #outOfBounds -> 0,
+    f -> count_func_elisions(base_module, base_plan, f.body),
+  };
+  spec_el = match trial.module.funcs[entry.spec_func] {
+    #outOfBounds -> 0,
+    f -> count_func_elisions(trial.module, trial.memory_plan, f.body),
+  };
+  if spec_el > base_el then spec_el - base_el else 0
+}
+
+/// Constructs an unchanged [RcSpecResult] with an empty-clone certificate.
+local build_unchanged_result(
+  module: ZirModule,
+  base_rc: ModuleRcPlan,
+  base_plan: StaticMemoryPlan,
+  interner: StringInterner,
+  stats: RcSpecStats,
+) -> #ok(RcSpecResult) | #err(RcSpecError) {
+  empty_clones: [RcSpecCloneEntry] = [];
+  match build_rc_spec_cert(module, module, interner, empty_clones) {
+    #err(e) -> #err(#cert(e)),
+    #ok(cert) -> #ok(RcSpecResult(module:, rc_plan: base_rc, memory_plan: base_plan, cert:, stats:)),
+  }
+}
+
+/// Finalizes a verified [BatchTrial] into a certified [RcSpecResult].
+local finalize_specialized_result(
+  module: ZirModule,
+  base_plan: StaticMemoryPlan,
+  interner: StringInterner,
+  final_trial: BatchTrial,
+  stats0: RcSpecStats,
+) -> #ok(RcSpecResult) | #err(RcSpecError) {
+  def_ac = AppliedClone(
+    cand_idx: 0,
+    entry: RcSpecCloneEntry(base_func: 0, spec_func: 0, param_sig: [], self_recursive_remapped: false),
+    rewritten: 0,
+    self_rec: 0,
+  );
+  acc = loop i {
+    initial .clones: [RcSpecCloneEntry] = [];
+    initial .fs = stats0.functions_specialized;
+    initial .rw = stats0.call_sites_rewritten;
+    initial .sr = stats0.self_recursive_rewritten;
+    initial .eg = stats0.elisions_gained;
+    while i < final_trial.applied.len;
+    ac = final_trial.applied[i] else #outOfBounds -> def_ac;
+    fs' = fs + 1;
+    rw' = rw + ac.rewritten;
+    sr' = sr + ac.self_rec;
+    eg' = eg + clone_elision_gain(module, base_plan, final_trial, ac.entry);
+    clones' = clones.push(ac.entry);
+  };
+  stats = stats0 with {
+    functions_specialized = acc.fs,
+    call_sites_rewritten = acc.rw,
+    self_recursive_rewritten = acc.sr,
+    elisions_gained = acc.eg,
+  };
+  match build_rc_spec_cert(module, final_trial.module, interner, acc.clones) {
+    #err(e) -> #err(#cert(e)),
+    #ok(cert) -> #ok(
+      RcSpecResult(
+        module: final_trial.module,
+        rc_plan: final_trial.rc_plan,
+        memory_plan: final_trial.memory_plan,
+        cert:,
+        stats:,
+      ),
+    ),
+  }
+}
+
+/// Runs Passes 1..3 over [candidates] and emits the certified [RcSpecResult].
+local run_specialization_passes(
+  module: ZirModule,
+  base_rc: ModuleRcPlan,
+  base_plan: StaticMemoryPlan,
+  interner: StringInterner,
+  candidates: [SpecCandidate],
+  stats0: RcSpecStats,
+) -> #ok(RcSpecResult) | #err(RcSpecError) {
+  allow0 = fill_bools(candidates.len, true);
+  match run_batch_trial(module, candidates, allow0) {
+    #none -> build_unchanged_result(
+      module,
+      base_rc,
+      base_plan,
+      interner,
+      stats0 with { rollbacks = stats0.rollbacks + candidates.len },
+    ),
+    #some(trial1) -> {
+      def_ac = AppliedClone(
+        cand_idx: 0,
+        entry: RcSpecCloneEntry(base_func: 0, spec_func: 0, param_sig: [], self_recursive_remapped: false),
+        rewritten: 0,
+        self_rec: 0,
+      );
+      sr_chk = loop i {
+        initial .allow = allow0;
+        initial .need = false;
+        while i < trial1.applied.len;
+        ac = trial1.applied[i] else #outOfBounds -> def_ac;
+        if ac.self_rec > 0 && !seed_preserved(trial1.memory_plan, ac.entry) {
+          allow' = set_bool_rc1(allow, ac.cand_idx, false);
+          need' = true;
+        };
+      };
+      trial2 = if sr_chk.need {
+        match run_batch_trial(module, candidates, sr_chk.allow) { #some(retried) -> retried, #none -> trial1 }
+      } else { trial1 };
+      def_c = SpecCandidate(base_func: 0, param_sig: [], call_sites: []);
+      pruned = loop i {
+        initial .kc: [SpecCandidate] = [];
+        initial .ks: [bool] = [];
+        initial .all_kept = trial2.failed_clones == 0;
+        while i < trial2.applied.len;
+        ac = trial2.applied[i] else #outOfBounds -> def_ac;
+        ok = seed_preserved(trial2.memory_plan, ac.entry)
+          && clone_elision_gain(module, base_plan, trial2, ac.entry) > 0;
+        if ok {
+          kc' = kc.push(candidates[ac.cand_idx] else #outOfBounds -> def_c);
+          ks' = ks.push(sr_chk.allow[ac.cand_idx] else #outOfBounds -> false);
+        } else {
+          all_kept' = false;
+        };
+      };
+      dropped = if candidates.len > pruned.kc.len then candidates.len - pruned.kc.len else 0;
+      stats1 = stats0 with { rollbacks = stats0.rollbacks + dropped };
+      final_opt = if pruned.kc.len == 0 { #none } else {
+        if pruned.all_kept { #some(trial2) } else { run_batch_trial(module, pruned.kc, pruned.ks) }
+      };
+      match final_opt {
+        #none -> build_unchanged_result(module, base_rc, base_plan, interner, stats1),
+        #some(ft) -> if verify_param_seeds_inductive(ft.module, ft.rc_plan, ft.seeds) {
+          finalize_specialized_result(module, base_plan, interner, ft, stats1)
+        } else { build_unchanged_result(module, base_rc, base_plan, interner, stats1) },
+      }
+    },
+  }
+}
+
+/// Performs bounded (`K_spec_rc = 4`) polyvariant Perceus ownership specialization over [module] in
+/// `O(V + E)` batch passes, rolling back atomically whenever a candidate fails inductive uniqueness or
+/// profitability checks, and emitting a framed [RcSpecCert].
+///
+/// ## Params
+/// - [module]: Input [ZirModule].
+/// - [interner]: Symbol [StringInterner].
+/// - [cfg]: Deterministic [RcSpecConfig].
+///
+/// ## Returns
+/// `#ok(RcSpecResult)` or `#err(RcSpecError)`.
+specialize_rc_ownership(module: ZirModule, interner: StringInterner, cfg: RcSpecConfig) -> #ok(RcSpecResult)
+  | #err(RcSpecError) = match validate_module(module) {
+  #err(e) -> #err(#invalidZir(e)),
+  #ok -> match plan_module_rc(module) {
+    #err(e) -> #err(#invalidRcPlan(e)),
+    #ok(base_rc) -> {
+      base_plan = plan_static_memory(module, base_rc);
+      if !cfg.enabled || cfg.max_clones_per_func == 0 || cfg.max_callee_nodes == 0 {
+        build_unchanged_result(module, base_rc, base_plan, interner, rc_spec_stats_default())
+      } else {
+        budget = effective_module_budget(cfg, module.nodes.len);
+        disc = discover_spec_candidates(
+          module,
+          base_rc,
+          base_plan,
+          cfg.max_clones_per_func,
+          cfg.max_callee_nodes,
+          budget,
+        );
+        stats0 = rc_spec_stats_default() with {
+          skipped_cryptosafe = disc.stats.skipped_cryptosafe,
+          skipped_memoized = disc.stats.skipped_memoized,
+          skipped_budget = disc.stats.skipped_budget,
+          skipped_unprofitable = disc.stats.skipped_unprofitable,
+        };
+        if disc.candidates.len == 0 {
+          build_unchanged_result(module, base_rc, base_plan, interner, stats0)
+        } else { run_specialization_passes(module, base_rc, base_plan, interner, disc.candidates, stats0) }
+      }
+    },
+  },
+};

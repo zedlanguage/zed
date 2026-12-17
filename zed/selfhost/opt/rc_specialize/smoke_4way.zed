@@ -1,0 +1,95 @@
+//! Compact 4-way differential parity and `< 1 MB` stripped AOT ELF smoke driver exercising
+//! `opt.rc_specialize.clone`, `opt.rc_specialize.profit`, and `verify.rc_spec_iso`.
+
+import intern.interner.{interner_intern, interner_new};
+
+import opt.rc_specialize.clone.{clone_function_private, rewrite_call_sites};
+
+import opt.rc_specialize.profit.{build_forbidden_mask, count_func_nodes};
+
+import span.types.{span_synthetic};
+
+import verify.rc_spec_iso.{check_region_iso};
+
+import zir.arr.{get_int};
+
+import zir.builder.{
+  ModuleBuilder,
+  builder_begin_function,
+  builder_finish,
+  builder_new,
+  builder_set_entry,
+  builder_set_region_results,
+  param_spec_new,
+};
+
+import zir.builder_emit.{builder_emit_apply, builder_emit_const, builder_emit_prim};
+
+import zir.error.{ZirError};
+
+import zir.facts.{EdgeFact, edge_fact_typed};
+
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+
+local unwrap_val(res: (ModuleBuilder, int, ValueId) | #err(ZirError)) -> (
+  ModuleBuilder,
+  ValueId,
+) = match res { #err(_) -> (builder_new(), 0), (b, _, v) -> (b, v) };
+
+local unwrap_vals(res: (ModuleBuilder, int, [ValueId]) | #err(ZirError)) -> (
+  ModuleBuilder,
+  int,
+  [ValueId],
+) = match res { #err(_) -> (builder_new(), 0, []), ok -> ok };
+
+local unwrap_fn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(ZirError)) -> (
+  ModuleBuilder,
+  FuncId,
+  RegionId,
+  [ValueId],
+) = match res { #err(_) -> (builder_new(), 0, 0, []), ok -> ok };
+
+local unwrap_b(res: ModuleBuilder | #err(ZirError)) -> ModuleBuilder = match res {
+  #err(_) -> builder_new(),
+  b -> b,
+};
+
+/// Exercises detached cloning, call-site rewriting, node counting, isolation masks, and structural
+/// isomorphism verification (`#clone` + `#original`), returning `15` on full success.
+ump2_iso_clone_4way_smoke() -> int {
+  (it1, f_push) = interner_intern(interner_new(), "push_helper");
+  (_, f_main) = interner_intern(it1, "main");
+  sp = span_synthetic();
+  af: EdgeFact = edge_fact_typed(#array(#int));
+  inf: EdgeFact = edge_fact_typed(#int);
+  (b1, h_fid, r_h, hps) = unwrap_fn(
+    builder_begin_function(builder_new(), f_push, [param_spec_new(af), param_spec_new(inf)], false, sp),
+  );
+  (b2, h_out) = unwrap_val(
+    builder_emit_prim(b1, r_h, #arrayPush, [get_int(hps, 0, 0), get_int(hps, 1, 0)], af, sp),
+  );
+  b3 = unwrap_b(builder_set_region_results(b2, r_h, [h_out]));
+  (b4, m_fid, r_m, _) = unwrap_fn(builder_begin_function(b3, f_main, [], true, sp));
+  b5 = builder_set_entry(b4, m_fid);
+  (b6, c1) = unwrap_val(builder_emit_const(b5, r_m, #int(1), inf, sp));
+  (b7, fresh) = unwrap_val(builder_emit_prim(b6, r_m, #arrayMake, [c1], af, sp));
+  (b8, call_nid, r_u) = unwrap_vals(builder_emit_apply(b7, r_m, #direct(h_fid), [fresh, c1], [af], sp));
+  (b9, l1) = unwrap_val(builder_emit_prim(b8, r_m, #arrayLen, [get_int(r_u, 0, 0)], inf, sp));
+  b10 = unwrap_b(builder_set_region_results(b9, r_m, [l1]));
+  before = builder_finish(b10);
+  nc = count_func_nodes(before, r_h);
+  masks = build_forbidden_mask(before);
+  b0 = if nc == 1 && !(masks.crypto[h_fid] else #outOfBounds -> true) then 1 else 0;
+  match clone_function_private(before, h_fid) {
+    #none -> b0,
+    #some((m1, spec_fid, spec_body)) -> {
+      rw = rewrite_call_sites(m1, [call_nid], h_fid, spec_fid);
+      b1 = if rw.count == 1 then 2 else 0;
+      iso_clone = check_region_iso(before, rw.module, r_h, spec_body, #clone(h_fid, spec_fid, false), false);
+      b2 = match iso_clone { #ok -> 4, #err(_, _, _) -> 0 };
+      iso_orig = check_region_iso(before, rw.module, r_m, r_m, #original(m_fid, [(h_fid, spec_fid)]), false);
+      b3 = match iso_orig { #ok -> 8, #err(_, _, _) -> 0 };
+      b0 + b1 + b2 + b3
+    },
+  }
+}

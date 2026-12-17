@@ -1,0 +1,380 @@
+//! Structural RVSDG body-isomorphism verifier backing `verify.rc_spec_check`.
+//!
+//! Mirrors: crates/zed-verify/src/rc_spec_iso.rs
+//!
+//! Verifies both specialized clone bodies (`spec_func` vs. `before.funcs[base_func]`, permitting only
+//! optional self-recursive `#direct(base_func) -> #direct(spec_func)` remapping) and whole-module
+//! preservation of all original functions `0..before.funcs.len()` (permitting only certified
+//! `(base_func -> spec_func)` direct call rewires outside parallel regions).
+
+import intern.interner.{sym_id_eq};
+
+import verify.fuse_check.zir_eq.{apply_target_eq, port_op_eq, region_kind_eq};
+
+import verify.fuse_check.zir_prim_eq.{zir_prim_eq};
+
+import zir.arr.{get_int};
+
+import zir.ir.{
+  ZirModule,
+  zir_const_val,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ApplyTarget, ElseArm, ForkMode, IdSpan, JoinMode, NodeKind, OptRegionId, ParBoolOp};
+
+import zir.keypath_ops.{const_val_eq};
+
+/// Allowed direct-call rewrite policy during [check_region_iso].
+///
+/// ## Variants
+/// - [#clone]: Comparing `before.funcs[base_func]` against newly materialized `after.funcs[spec_func]`.
+/// - [#original]: Comparing original `before.funcs[func]` against `after.funcs[func]` with allowed rewires.
+type IsoMode = #clone(FuncId, FuncId, bool) | #original(FuncId, [(FuncId, FuncId)]);
+
+/// Result of a structural isomorphism check carrying `(base_func, spec_func, reason)` on mismatch.
+///
+/// ## Variants
+/// - [#ok]: Regions are structurally isomorphic under the active [IsoMode].
+/// - [#err]: Mismatch `(base_func, spec_func, reason)`.
+type IsoCheckResult = #ok | #err(FuncId, FuncId, Utf8String);
+
+/// Internal state threaded through recursive isomorphism verification.
+struct IsoOut { res: IsoCheckResult, vmap: Map(int, int) }
+
+/// Returns the `(base_func, spec_func)` pair associated with [mode].
+local mode_pair(mode: IsoMode) -> (FuncId, FuncId) = match mode {
+  #clone(bf, sf, _) -> (bf, sf),
+  #original(f, _) -> (f, f),
+};
+
+/// Constructs a mismatch [IsoCheckResult] tagged with [mode]'s function pair.
+local mode_err(mode: IsoMode, reason: Utf8String) -> IsoCheckResult {
+  (bf, sf) = mode_pair(mode);
+  #err(bf, sf, reason)
+}
+
+/// Checks whether `(b, a)` appears in [allowed_rewires].
+local rewires_contain(allowed_rewires: [(FuncId, FuncId)], b: FuncId, a: FuncId) -> bool = loop i {
+  initial .found = false;
+  while i < allowed_rewires.len && !found;
+  (rb, ra) = allowed_rewires[i] else #outOfBounds -> (-1, -1);
+  found' = rb == b && ra == a;
+}.found;
+
+/// Returns `true` iff [mode] permits rewriting [tb] to [ta] under parallel context [in_par].
+local mode_allows_apply(
+  mode: IsoMode,
+  tb: ApplyTarget,
+  ta: ApplyTarget,
+  in_par: bool,
+) -> bool = if apply_target_eq(tb, ta) { true } else {
+  if in_par { false } else {
+    match (mode, tb, ta) {
+      (#clone(bf, sf, true), #direct(b), #direct(a)) -> b == bf && a == sf,
+      (#original(_, allowed), #direct(b), #direct(a)) -> rewires_contain(allowed, b, a),
+      _ -> false,
+    }
+  }
+};
+
+/// Returns `true` iff two [ParBoolOp] discriminants match.
+local par_bool_op_eq(a: ParBoolOp, b: ParBoolOp) -> bool = match (a, b) {
+  (#and, #and) -> true,
+  (#or, #or) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff two [JoinMode] discriminants match.
+local join_mode_eq(a: JoinMode, b: JoinMode) -> bool = match (a, b) {
+  (#all, #all) -> true,
+  (#cancelOnFalse, #cancelOnFalse) -> true,
+  (#cancelOnTrue, #cancelOnTrue) -> true,
+  (#speculativeSelect, #speculativeSelect) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff two [ForkMode] discriminants match.
+local fork_mode_eq(a: ForkMode, b: ForkMode) -> bool = match (a, b) {
+  (#always, #always) -> true,
+  (#guarded, #guarded) -> true,
+  (#inline, #inline) -> true,
+  _ -> false,
+};
+
+/// Verifies that every `(xb, xa)` pair in `(bs, as_arr)` maps `vmap[xb] == xa`.
+local check_val_wiring(bs: [ValueId], as_arr: [ValueId], vmap: Map(int, int)) -> bool = bs.len == as_arr.len
+  && loop i {
+    initial .ok = true;
+    while ok && i < bs.len;
+    xb = get_int(bs, i, -1);
+    xa = get_int(as_arr, i, -1);
+    ok' = match vmap.get(xb) { #notFound -> false, mv -> mv == xa };
+  }.ok;
+
+/// Inserts every `(bs[i] -> as_arr[i])` pair into [vmap0].
+local insert_val_pairs(bs: [ValueId], as_arr: [ValueId], vmap0: Map(int, int)) -> Map(int, int) = loop i {
+  initial .vm = vmap0;
+  while i < bs.len;
+  vm' = vm.set(get_int(bs, i, -1), get_int(as_arr, i, -1));
+}.vm;
+
+/// Verifies paired branch region slices `(bb, ba)` under [mode] and [in_par].
+local check_branch_slice_iso(
+  before: ZirModule,
+  after: ZirModule,
+  bb: IdSpan,
+  ba: IdSpan,
+  mode: IsoMode,
+  in_par: bool,
+  vmap0: Map(int, int),
+) -> IsoOut {
+  empty_r: [RegionId] = [];
+  br_b = match zir_region_pool_slice(before, bb) { #some(xs) -> xs, #none -> empty_r };
+  br_a = match zir_region_pool_slice(after, ba) { #some(xs) -> xs, #none -> empty_r };
+  if br_b.len != br_a.len { IsoOut(res: mode_err(mode, "branch count mismatch"), vmap: vmap0) } else {
+    r = loop i {
+      initial .res: IsoCheckResult = #ok;
+      initial .vm = vmap0;
+      while i < br_b.len && match res { #ok -> true, #err(_, _, _) -> false };
+      rb = get_int(br_b, i, -1);
+      ra = get_int(br_a, i, -1);
+      step = check_region_iso_rec(before, after, rb, ra, mode, in_par, vm);
+      res' = step.res;
+      vm' = step.vmap;
+    };
+    IsoOut(res: r.res, vmap: r.vm)
+  }
+}
+
+/// Verifies an `#elseHandle` body, arm atoms/handlers, and optional default arm.
+local check_else_iso(
+  before: ZirModule,
+  after: ZirModule,
+  bb: RegionId,
+  ba: RegionId,
+  ab: IdSpan,
+  aa: IdSpan,
+  db: OptRegionId,
+  da: OptRegionId,
+  mode: IsoMode,
+  in_par: bool,
+  vmap0: Map(int, int),
+) -> IsoOut {
+  b_out = check_region_iso_rec(before, after, bb, ba, mode, in_par, vmap0);
+  match b_out.res {
+    #err(_, _, _) -> b_out,
+    #ok -> {
+      empty_a: [ElseArm] = [];
+      arms_b = match zir_else_arms(before, ab) { #some(xs) -> xs, #none -> empty_a };
+      arms_a = match zir_else_arms(after, aa) { #some(xs) -> xs, #none -> empty_a };
+      if arms_b.len != arms_a.len {
+        IsoOut(res: mode_err(mode, "ElseHandle arm count mismatch"), vmap: b_out.vmap)
+      } else {
+        a_res = loop i {
+          initial .res: IsoCheckResult = #ok;
+          initial .vm = b_out.vmap;
+          while i < arms_b.len && match res { #ok -> true, #err(_, _, _) -> false };
+          match arms_b[i] {
+            #outOfBounds -> {
+              res' = mode_err(mode, "ElseHandle arm out of bounds");
+            },
+            x -> match arms_a[i] {
+              #outOfBounds -> {
+                res' = mode_err(mode, "ElseHandle arm out of bounds");
+              },
+              y -> if !sym_id_eq(x.atom, y.atom) {
+                res' = mode_err(mode, "ElseHandle arm atom mismatch");
+              } else {
+                step = check_region_iso_rec(before, after, x.handler, y.handler, mode, in_par, vm);
+                res' = step.res;
+                vm' = step.vmap;
+              },
+            },
+          };
+        };
+        match a_res.res {
+          #err(_, _, _) -> IsoOut(res: a_res.res, vmap: a_res.vm),
+          #ok -> match (db, da) {
+            (#some(x), #some(y)) -> check_region_iso_rec(before, after, x, y, mode, in_par, a_res.vm),
+            (#none, #none) -> IsoOut(res: #ok, vmap: a_res.vm),
+            _ -> IsoOut(res: mode_err(mode, "ElseHandle default arm presence mismatch"), vmap: a_res.vm),
+          },
+        }
+      }
+    },
+  }
+}
+
+/// Verifies structural equality of paired [NodeKind] values `(kb, ka)` under [mode] and [in_par].
+local check_kind_iso(
+  before: ZirModule,
+  after: ZirModule,
+  kb: NodeKind,
+  ka: NodeKind,
+  mode: IsoMode,
+  in_par: bool,
+  vmap0: Map(int, int),
+) -> IsoOut = match (kb, ka) {
+  (#constVal(cb), #constVal(ca)) -> match (zir_const_val(before, cb), zir_const_val(after, ca)) {
+    (#some(vb), #some(va)) -> if const_val_eq(vb, va) { IsoOut(res: #ok, vmap: vmap0) } else {
+      IsoOut(res: mode_err(mode, "const payload mismatch"), vmap: vmap0)
+    },
+    _ -> IsoOut(res: mode_err(mode, "missing const handle during isomorphism check"), vmap: vmap0),
+  },
+  (#prim(pb), #prim(pa)) -> if zir_prim_eq(pb, pa) { IsoOut(res: #ok, vmap: vmap0) } else {
+    IsoOut(res: mode_err(mode, "PrimOp mismatch during isomorphism check"), vmap: vmap0)
+  },
+  (#loadParam(ib), #loadParam(ia)) -> if ib == ia { IsoOut(res: #ok, vmap: vmap0) } else {
+    IsoOut(res: mode_err(mode, "LoadParam index mismatch"), vmap: vmap0)
+  },
+  (#returnNode, #returnNode) -> IsoOut(res: #ok, vmap: vmap0),
+  (#portCall(pb, ob), #portCall(pa, oa)) -> if sym_id_eq(pb, pa) && port_op_eq(ob, oa) {
+    IsoOut(res: #ok, vmap: vmap0)
+  } else { IsoOut(res: mode_err(mode, "PortCall mismatch"), vmap: vmap0) },
+  (#apply(tb), #apply(ta)) -> if mode_allows_apply(mode, tb, ta, in_par) {
+    IsoOut(res: #ok, vmap: vmap0)
+  } else {
+    IsoOut(res: mode_err(mode, "Apply target changed outside certified specialization set"), vmap: vmap0)
+  },
+  (#theta(bb), #theta(ba)) -> check_region_iso_rec(before, after, bb, ba, mode, in_par, vmap0),
+  (#lambda(bb, pb, rb), #lambda(ba, pa, ra)) -> if pb == pa && rb == ra {
+    check_region_iso_rec(before, after, bb, ba, mode, in_par, vmap0)
+  } else { IsoOut(res: mode_err(mode, "Lambda arity mismatch"), vmap: vmap0) },
+  (#gamma(bb), #gamma(ba)) -> check_branch_slice_iso(before, after, bb, ba, mode, in_par, vmap0),
+  (#parBool(ob, fb, bb), #parBool(oa, fa, ba)) -> if par_bool_op_eq(ob, oa) && fb == fa {
+    check_branch_slice_iso(before, after, bb, ba, mode, true, vmap0)
+  } else { IsoOut(res: mode_err(mode, "ParBool metadata mismatch"), vmap: vmap0) },
+  (#parFork(jb, fb, sb, bb), #parFork(ja, fa, sa, ba)) -> if join_mode_eq(jb, ja)
+    && fork_mode_eq(fb, fa)
+    && sb == sa { check_branch_slice_iso(before, after, bb, ba, mode, true, vmap0) } else {
+    IsoOut(res: mode_err(mode, "ParFork metadata mismatch"), vmap: vmap0)
+  },
+  (#dagSchedule(fb, bb, sb), #dagSchedule(fa, ba, sa)) -> if fork_mode_eq(fb, fa) && sb == sa {
+    check_branch_slice_iso(before, after, bb, ba, mode, true, vmap0)
+  } else { IsoOut(res: mode_err(mode, "DagSchedule metadata mismatch"), vmap: vmap0) },
+  (#elseHandle(bb, ab, db), #elseHandle(ba, aa, da)) -> check_else_iso(
+    before,
+    after,
+    bb,
+    ba,
+    ab,
+    aa,
+    db,
+    da,
+    mode,
+    in_par,
+    vmap0,
+  ),
+  _ -> IsoOut(
+    res: mode_err(mode, "unsupported or mismatched NodeKind during isomorphism check"),
+    vmap: vmap0,
+  ),
+};
+
+/// Verifies structural isomorphism of paired nodes `(nb, na)` and records output value bindings.
+local check_node_iso(
+  before: ZirModule,
+  after: ZirModule,
+  nb: NodeId,
+  na: NodeId,
+  mode: IsoMode,
+  in_par: bool,
+  vmap0: Map(int, int),
+) -> IsoOut = match before.nodes[nb] {
+  #outOfBounds -> IsoOut(res: mode_err(mode, "missing node handle during isomorphism check"), vmap: vmap0),
+  node_b -> match after.nodes[na] {
+    #outOfBounds -> IsoOut(res: mode_err(mode, "missing node handle during isomorphism check"), vmap: vmap0),
+    node_a -> {
+      empty_v: [ValueId] = [];
+      ins_b = match zir_node_inputs(before, nb) { #some(xs) -> xs, #none -> empty_v };
+      ins_a = match zir_node_inputs(after, na) { #some(xs) -> xs, #none -> empty_v };
+      if !check_val_wiring(ins_b, ins_a, vmap0) {
+        IsoOut(res: mode_err(mode, "node input edge wiring mismatch"), vmap: vmap0)
+      } else {
+        k_out = check_kind_iso(before, after, node_b.kind, node_a.kind, mode, in_par, vmap0);
+        match k_out.res {
+          #err(_, _, _) -> k_out,
+          #ok -> {
+            outs_b = match zir_node_outputs(before, nb) { #some(xs) -> xs, #none -> empty_v };
+            outs_a = match zir_node_outputs(after, na) { #some(xs) -> xs, #none -> empty_v };
+            if outs_b.len != outs_a.len {
+              IsoOut(res: mode_err(mode, "node output arity mismatch"), vmap: k_out.vmap)
+            } else { IsoOut(res: #ok, vmap: insert_val_pairs(outs_b, outs_a, k_out.vmap)) }
+          },
+        }
+      }
+    },
+  },
+};
+
+/// Recursive region isomorphism helper threading SSA value map [vmap0].
+local check_region_iso_rec(
+  before: ZirModule,
+  after: ZirModule,
+  r_b: RegionId,
+  r_a: RegionId,
+  mode: IsoMode,
+  in_par: bool,
+  vmap0: Map(int, int),
+) -> IsoOut = match before.regions[r_b] {
+  #outOfBounds -> IsoOut(res: mode_err(mode, "missing region handle during isomorphism check"), vmap: vmap0),
+  rb -> match after.regions[r_a] {
+    #outOfBounds -> IsoOut(
+      res: mode_err(mode, "missing region handle during isomorphism check"),
+      vmap: vmap0,
+    ),
+    ra -> if !region_kind_eq(rb.kind, ra.kind)
+      || rb.params.len != ra.params.len
+      || rb.nodes.len != ra.nodes.len {
+      IsoOut(res: mode_err(mode, "region kind, param count, or node count mismatch"), vmap: vmap0)
+    } else {
+      vm1 = insert_val_pairs(rb.params, ra.params, vmap0);
+      n_res = loop i {
+        initial .res: IsoCheckResult = #ok;
+        initial .vm = vm1;
+        while i < rb.nodes.len && match res { #ok -> true, #err(_, _, _) -> false };
+        nb = get_int(rb.nodes, i, -1);
+        na = get_int(ra.nodes, i, -1);
+        step = check_node_iso(before, after, nb, na, mode, in_par, vm);
+        res' = step.res;
+        vm' = step.vmap;
+      };
+      match n_res.res {
+        #err(_, _, _) -> IsoOut(res: n_res.res, vmap: n_res.vm),
+        #ok -> if !check_val_wiring(rb.results, ra.results, n_res.vm) {
+          IsoOut(res: mode_err(mode, "region result wiring mismatch"), vmap: n_res.vm)
+        } else { IsoOut(res: #ok, vmap: n_res.vm) },
+      }
+    },
+  },
+};
+
+/// Verifies structural RVSDG body isomorphism between [r_b] in [before] and [r_a] in [after] under [mode].
+///
+/// ## Params
+/// - [before]: Pre-specialization [ZirModule].
+/// - [after]: Post-specialization [ZirModule].
+/// - [r_b]: Region handle in [before].
+/// - [r_a]: Region handle in [after].
+/// - [mode]: Direct-call rewrite policy ([IsoMode]).
+/// - [in_par]: `true` when already inside a parallel region (`ParBool`/`ParFork`/`DagSchedule`).
+///
+/// ## Returns
+/// `#ok` when structurally isomorphic, or `#err(base_func, spec_func, reason)`.
+check_region_iso(
+  before: ZirModule,
+  after: ZirModule,
+  r_b: RegionId,
+  r_a: RegionId,
+  mode: IsoMode,
+  in_par: bool,
+) -> IsoCheckResult {
+  empty_vm: Map(int, int) = Map();
+  check_region_iso_rec(before, after, r_b, r_a, mode, in_par, empty_vm).res
+}

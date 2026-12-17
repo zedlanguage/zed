@@ -1,0 +1,344 @@
+//! Callee profitability screening, per-function elision counting, and isolation masks backing
+//! `opt.rc_specialize.analyze` and `opt.rc_specialize.mod`.
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/profit.rs
+
+import ds.id.{fill_bools};
+
+import opt.vectorize.loop_plan_core.{push_child_regions};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+import zir.memory_plan.{
+  NodeElisionPlan,
+  RegionElisionPlan,
+  StaticMemoryPlan,
+  node_elision_plan_empty,
+  region_elision_plan_empty,
+};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_node, rc_plan_region};
+
+/// Isolation boolean masks for a module's functions.
+///
+/// ## Fields
+/// - [crypto]: `@cryptosafe` functions.
+/// - [memo]: `@memoized` functions.
+/// - [special]: `tier_variants` and `intrinsics` functions.
+struct ForbiddenMasks { crypto: [bool], memo: [bool], special: [bool] }
+
+/// Bounds-guarded Perceus `RC=1` boolean array setter.
+local set_bool_rc1(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Counts set bits in a 64-bit integer bitmask.
+local popcount_u64(mask: int) -> int = loop {
+  initial .m = mask;
+  initial .cnt = 0;
+  while m != 0;
+  cnt' = cnt + bitAnd(m, 1);
+  m' = shr(m, 1);
+}.cnt;
+
+/// Counts total RVSDG nodes reachable inside [body]'s region tree in `O(|body|)`.
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [body]: Root function body [RegionId].
+///
+/// ## Returns
+/// Total node count across [body] and all nested regions.
+count_func_nodes(module: ZirModule, body: RegionId) -> int {
+  empty_st: [RegionId] = [];
+  loop {
+    initial .stack: [RegionId] = [body];
+    initial .count = 0;
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (empty_st, -1);
+    match module.regions[rid] {
+      #outOfBounds -> {
+        stack' = rest;
+      },
+      reg -> {
+        count' = count + reg.nodes.len;
+        stack' = loop ni {
+          initial .st = rest;
+          while ni < reg.nodes.len;
+          nid = get_int(reg.nodes, ni, -1);
+          kind = match module.nodes[nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+          st' = push_child_regions(module, kind, st);
+        }.st;
+      },
+    };
+  }.count
+}
+
+/// Counts certified static Perceus elisions inside [body]'s region tree in `O(|body|)`.
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [plan]: Authoritative [StaticMemoryPlan].
+/// - [body]: Function body [RegionId].
+///
+/// ## Returns
+/// Total certified elision count inside [body].
+count_func_elisions(module: ZirModule, plan: StaticMemoryPlan, body: RegionId) -> int {
+  empty_st: [RegionId] = [];
+  def_re = region_elision_plan_empty();
+  def_ne = node_elision_plan_empty();
+  loop {
+    initial .stack: [RegionId] = [body];
+    initial .total = 0;
+    while stack.len > 0;
+    (rest, rid) = stack.pop() else #empty -> (empty_st, -1);
+    re = plan.region_elisions[rid] else #outOfBounds -> def_re;
+    reg_el = popcount_u64(re.unique_entry_drop_mask)
+      + popcount_u64(re.shared_entry_drop_mask)
+      + popcount_u64(re.unique_exit_drop_mask)
+      + popcount_u64(re.shared_exit_drop_mask);
+    match module.regions[rid] {
+      #outOfBounds -> {
+        total' = total + reg_el;
+        stack' = rest;
+      },
+      reg -> {
+        step = loop ni {
+          initial .acc = total + reg_el;
+          initial .st = rest;
+          while ni < reg.nodes.len;
+          nid = get_int(reg.nodes, ni, -1);
+          ne = plan.node_elisions[nid] else #outOfBounds -> def_ne;
+          c_cow = if ne.elide_cow_check then 1 else 0;
+          c_reuse = if ne.unconditional_reuse then 1 else 0;
+          c_dism = if ne.unconditional_dismantle then 1 else 0;
+          n_el = c_cow
+            + c_reuse
+            + c_dism
+            + popcount_u64(ne.unique_pre_drop_mask)
+            + popcount_u64(ne.unique_post_drop_mask)
+            + popcount_u64(ne.shared_pre_drop_mask)
+            + popcount_u64(ne.shared_post_drop_mask);
+          acc' = acc + n_el;
+          kind = match module.nodes[nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+          st' = push_child_regions(module, kind, st);
+        };
+        total' = step.acc;
+        stack' = step.st;
+      },
+    };
+  }.total
+}
+
+/// Returns `true` iff [op] is a slot-0 CoW mutator that benefits from `#unique`.
+is_cow_mutator(op: PrimOp) -> bool = match op {
+  #arrayPush -> true,
+  #arraySet -> true,
+  #mapSet -> true,
+  #mapRemove -> true,
+  #setInsert -> true,
+  #setRemove -> true,
+  #recordWith(_) -> true,
+  _ -> false,
+};
+
+/// Returns `true` iff any op in [ops] drops a value present in [tracked].
+local ops_drop_tracked(ops: [RcOp], tracked: Map(int, bool)) -> bool = loop i {
+  initial .hit = false;
+  while i < ops.len && !hit;
+  hit' = match ops[i] {
+    #outOfBounds -> false,
+    #drop(v) -> match tracked.get(v) { #notFound -> false, b -> b },
+    _ -> false,
+  };
+}.hit;
+
+/// Returns `true` iff any op in [ops] drops, reuses, or dismantles a value in [tracked].
+local node_ops_hit_tracked(ops: [RcOp], tracked: Map(int, bool)) -> bool = loop i {
+  initial .hit = false;
+  while i < ops.len && !hit;
+  hit' = match ops[i] {
+    #outOfBounds -> false,
+    #drop(v) -> match tracked.get(v) { #notFound -> false, b -> b },
+    #tryReuse(from, _) -> match tracked.get(from) { #notFound -> false, b -> b },
+    #dismantleTake(from, _, _, _) -> match tracked.get(from) { #notFound -> false, b -> b },
+    _ -> false,
+  };
+}.hit;
+
+/// Propagates [tracked] across `LoadParam`, `Theta`, and `Gamma` region parameter bindings.
+local propagate_tracked(
+  module: ZirModule,
+  reg_params: [ValueId],
+  kind: NodeKind,
+  pvid: ValueId,
+  ins: [ValueId],
+  outs: [ValueId],
+  tracked0: Map(int, bool),
+) -> Map(int, bool) = match kind {
+  #loadParam(index) -> if get_int(reg_params, index, -1) == pvid {
+    loop i {
+      initial .t = tracked0;
+      while i < outs.len;
+      t' = t.set(get_int(outs, i, -1), true);
+    }.t
+  } else { tracked0 },
+  #theta(body) -> match module.regions[body] {
+    #outOfBounds -> tracked0,
+    breg -> loop i {
+      initial .t = tracked0;
+      while i < ins.len && i < breg.params.len;
+      iv = get_int(ins, i, -1);
+      t' = match t.get(iv) { #notFound -> t, b -> if b then t.set(get_int(breg.params, i, -1), true) else t };
+    }.t,
+  },
+  #gamma(branches) -> {
+    empty_r: [RegionId] = [];
+    brs = match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> empty_r };
+    loop bi {
+      initial .t = tracked0;
+      while bi < brs.len;
+      br = get_int(brs, bi, -1);
+      t' = match module.regions[br] {
+        #outOfBounds -> t,
+        breg -> loop i {
+          initial .ti = t;
+          while i + 1 < ins.len && i < breg.params.len;
+          iv = get_int(ins, i + 1, -1);
+          ti' = match ti.get(iv) {
+            #notFound -> ti,
+            b -> if b then ti.set(get_int(breg.params, i, -1), true) else ti,
+          };
+        }.ti,
+      };
+    }.t
+  },
+  _ -> tracked0,
+};
+
+/// Returns `true` iff any value in [xs] is present in [tracked].
+local any_tracked(xs: [ValueId], tracked: Map(int, bool)) -> bool = loop i {
+  initial .hit = false;
+  while i < xs.len && !hit;
+  v = get_int(xs, i, -1);
+  hit' = match tracked.get(v) { #notFound -> false, b -> b };
+}.hit;
+
+/// Checks whether parameter [param_idx] of [fid] participates in a Perceus CoW, reuse, dismantle, drop, or
+/// transitive direct call inside [fid]'s body (`O(|callee|)`).
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+/// - [fid]: Callee [FuncId].
+/// - [param_idx]: Zero-based parameter slot.
+///
+/// ## Returns
+/// `true` iff specializing [param_idx] to `#unique` can unlock a Perceus elision.
+callee_benefits_from_unique_param(module: ZirModule, rc: ModuleRcPlan, fid: FuncId, param_idx: int) -> bool {
+  body_rid = match module.funcs[fid] { #outOfBounds -> 0, f -> f.body };
+  pvid = match module.regions[body_rid] { #outOfBounds -> 0, r -> get_int(r.params, param_idx, 0) };
+  t0: Map(int, bool) = Map();
+  t1 = t0.set(pvid, true);
+  empty_st: [RegionId] = [];
+  empty_v: [ValueId] = [];
+  loop {
+    initial .stack: [RegionId] = [body_rid];
+    initial .tracked = t1;
+    initial .hit = false;
+    while stack.len > 0 && !hit;
+    (rest, rid) = stack.pop() else #empty -> (empty_st, -1);
+    reg_drop = match rc_plan_region(rc, rid) {
+      #none -> false,
+      #some(rp) -> ops_drop_tracked(rp.entry_ops, tracked) || ops_drop_tracked(rp.exit_ops, tracked),
+    };
+    if reg_drop {
+      hit' = true;
+      stack' = rest;
+    } else {
+      match module.regions[rid] {
+        #outOfBounds -> {
+          stack' = rest;
+        },
+        reg -> {
+          step = loop ni {
+            initial .tr = tracked;
+            initial .st = rest;
+            initial .found = false;
+            while ni < reg.nodes.len && !found;
+            nid = get_int(reg.nodes, ni, -1);
+            kind = match module.nodes[nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+            ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> empty_v };
+            outs = match zir_node_outputs(module, nid) { #some(xs) -> xs, #none -> empty_v };
+            cow_hit = match kind {
+              #prim(op) -> is_cow_mutator(op)
+                && ins.len > 0
+                && match tr.get(get_int(ins, 0, -1)) { #notFound -> false, b -> b },
+              _ -> false,
+            };
+            rc_hit = match rc_plan_node(rc, nid) {
+              #none -> false,
+              #some(nops) -> node_ops_hit_tracked(nops.pre, tr) || node_ops_hit_tracked(nops.post, tr),
+            };
+            if cow_hit || rc_hit {
+              found' = true;
+            } else {
+              tr2 = propagate_tracked(module, reg.params, kind, pvid, ins, outs, tr);
+              call_hit = match kind { #apply(#direct(_)) -> any_tracked(ins, tr2), _ -> false };
+              tr' = tr2;
+              if call_hit {
+                found' = true;
+              } else {
+                st' = push_child_regions(module, kind, st);
+              };
+            };
+          };
+          tracked' = step.tr;
+          stack' = step.st;
+          hit' = step.found;
+        },
+      };
+    };
+  }.hit
+}
+
+/// Builds dense per-function isolation masks (`@cryptosafe`, `@memoized`, `tier_variants`/`intrinsics`).
+///
+/// ## Params
+/// - [module]: Target [ZirModule].
+///
+/// ## Returns
+/// [ForbiddenMasks] indexed by `FuncId`.
+build_forbidden_mask(module: ZirModule) -> ForbiddenMasks {
+  nf = module.funcs.len;
+  crypto = loop i {
+    initial .m = fill_bools(nf, false);
+    while i < module.cryptosafe_funcs.len;
+    m' = set_bool_rc1(m, get_int(module.cryptosafe_funcs, i, -1), true);
+  }.m;
+  memo = loop i {
+    initial .m = fill_bools(nf, false);
+    while i < module.memoized_funcs.len;
+    m' = set_bool_rc1(m, get_int(module.memoized_funcs, i, -1), true);
+  }.m;
+  sp1 = loop i {
+    initial .m = fill_bools(nf, false);
+    while i < module.tier_variants.len;
+    m' = match module.tier_variants[i] {
+      #outOfBounds -> m,
+      tv -> set_bool_rc1(set_bool_rc1(m, tv.base_func, true), tv.variant_func, true),
+    };
+  }.m;
+  special = loop i {
+    initial .m = sp1;
+    while i < module.intrinsics.len;
+    m' = match module.intrinsics[i] { #outOfBounds -> m, t -> set_bool_rc1(m, t.func, true) };
+  }.m;
+  ForbiddenMasks(crypto:, memo:, special:)
+}

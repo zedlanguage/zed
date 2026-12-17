@@ -1,0 +1,418 @@
+//! `O(V + E)` call-site ownership signature analysis and candidate grouping for `opt.rc_specialize`.
+//!
+//! Mirrors: crates/zed-opt/src/rc_specialize/analyze.rs
+//!
+//! Uses a single shared `tainted: [bool]` mask with an `O(touched)` undo log so nested regions never clone
+//! the module-wide bitset.
+
+import ds.id.{fill_bools, fill_ints};
+
+import opt.rc_specialize.profit.{build_forbidden_mask, callee_benefits_from_unique_param, count_func_nodes};
+
+import zir.arr.{get_int};
+
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+import num.error.{int_dec_str};
+
+import zir.ir_ops.{ElseArm, IdSpan};
+
+import zir.memory_plan.{StaticCard, StaticMemoryPlan, static_card_is_unique, static_card_tag};
+
+import zir.rc_model.{ModuleRcPlan, RcOp, rc_plan_func_params, rc_plan_node, rc_plan_region};
+
+import zir.rc_plan.{OwnershipMode};
+
+/// Candidate specialization target `(base_func, param_sig)` and its matching call sites.
+///
+/// ## Fields
+/// - [base_func]: Target callee function identifier.
+/// - [param_sig]: Live call-site parameter cardinality signature.
+/// - [call_sites]: Matching direct `Apply` [NodeId]s.
+struct SpecCandidate { base_func: FuncId, param_sig: [StaticCard], call_sites: [NodeId] }
+
+/// Grouping entry `(callee, key_tags, param_sig, call_sites)`.
+struct CallGroup { callee: FuncId, key_tags: [int], param_sig: [StaticCard], call_sites: [NodeId] }
+
+/// Summary counters updated during candidate discovery.
+struct DiscoverStats {
+  skipped_cryptosafe: int,
+  skipped_memoized: int,
+  skipped_budget: int,
+  skipped_unprofitable: int,
+}
+
+/// Output of [discover_spec_candidates].
+struct DiscoverOut { candidates: [SpecCandidate], stats: DiscoverStats }
+
+/// Mutable scan context threaded through `O(V + E)` call-site traversal.
+struct ScanCtx {
+  enclosing_fid: FuncId,
+  tainted: [bool],
+  taint_undo: [int],
+  groups: [CallGroup],
+  group_index: Map(Utf8String, int),
+}
+
+/// Bounds-guarded Perceus `RC=1` `[bool]` setter.
+local set_bool_rc1(xs: [bool], idx: int, val: bool) -> [bool] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-guarded Perceus `RC=1` `[int]` setter.
+local set_int_rc1(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Bounds-guarded Perceus `RC=1` `[CallGroup]` setter.
+local set_group_rc1(xs: [CallGroup], idx: int, val: CallGroup) -> [CallGroup] = if idx >= 0 && idx < xs.len {
+  xs.set(idx, val) else #outOfBounds -> []
+} else { xs };
+
+/// Marks [vid] tainted in [ctx] if not already tainted, recording an undo entry.
+local taint_val(ctx: ScanCtx, vid: ValueId) -> ScanCtx = if vid >= 0 && vid < ctx.tainted.len {
+  already = ctx.tainted[vid] else #outOfBounds -> true;
+  if already { ctx } else {
+    t = set_bool_rc1(ctx.tainted, vid, true);
+    u = ctx.taint_undo.push(vid);
+    ctx with { tainted = t, taint_undo = u }
+  }
+} else { ctx };
+
+/// Taints every value touched by `#dup` or `#restitute` in [ops].
+local taint_ops(ctx0: ScanCtx, ops: [RcOp]) -> ScanCtx = loop i {
+  initial .ctx = ctx0;
+  while i < ops.len;
+  ctx' = match ops[i] { #dup(v) -> taint_val(ctx, v), #restitute(v, _, _) -> taint_val(ctx, v), _ -> ctx };
+}.ctx;
+
+/// Rolls back `ctx.taint_undo` to [mark] in `O(touched)`.
+local rollback_taint(ctx: ScanCtx, mark: int) -> ScanCtx {
+  empty_i: [int] = [];
+  r = loop {
+    initial .t = ctx.tainted;
+    initial .u = ctx.taint_undo;
+    while u.len > mark;
+    (u_rest, idx) = u.pop() else #empty -> (empty_i, -1);
+    u' = u_rest;
+    t' = set_bool_rc1(t, idx, false);
+  };
+  ctx with { tainted = r.t, taint_undo = r.u }
+}
+
+/// Computes the live call-site ownership signature for a direct call [nid] to [callee].
+local call_site_live_sig(
+  ctx: ScanCtx,
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  plan: StaticMemoryPlan,
+  caller_rid: RegionId,
+  nid: NodeId,
+  callee: FuncId,
+  in_theta: bool,
+) -> [StaticCard] {
+  empty_v: [ValueId] = [];
+  ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> empty_v };
+  pmodes = rc_plan_func_params(rc, callee);
+  empty_m: [OwnershipMode] = [];
+  nmodes = match rc_plan_node(rc, nid) { #some(n) -> n.input_modes, #none -> empty_m };
+  loop idx {
+    initial .sig: [StaticCard] = [];
+    while idx < ins.len;
+    arg = get_int(ins, idx, -1);
+    pmode = pmodes[idx] else #outOfBounds -> #owned;
+    nmode = nmodes[idx] else #outOfBounds -> #owned;
+    base_c = plan.value_card[arg] else #outOfBounds -> #dynamic;
+    c: StaticCard = if static_card_tag(base_c) == static_card_tag(#scalar) { #scalar } else {
+      is_b = match (pmode, nmode) { (#borrowed, _) -> true, (_, #borrowed) -> true, _ -> false };
+      if is_b { #borrowed } else {
+        outer_in_theta = in_theta
+          && match module.values[arg] { #outOfBounds -> false, vd -> vd.region != caller_rid };
+        dup_slot = loop j {
+          initial .dup = false;
+          while j < ins.len && !dup;
+          dup' = j != idx && get_int(ins, j, -1) == arg;
+        }.dup;
+        is_tainted = ctx.tainted[arg] else #outOfBounds -> false;
+        if static_card_is_unique(base_c) && !outer_in_theta && !dup_slot && !is_tainted { #unique } else {
+          #dynamic
+        }
+      }
+    };
+    sig' = sig.push(c);
+  }.sig
+}
+
+/// Encodes `(callee, sig_tags)` into a deterministic lookup key string.
+local group_key_str(callee: FuncId, tags: [int]) -> Utf8String {
+  base = int_dec_str(callee) ++ ":";
+  loop i {
+    initial .s = base;
+    while i < tags.len;
+    s' = s ++ int_dec_str(get_int(tags, i, 0)) ++ ",";
+  }.s
+}
+
+/// Records direct call site [nid] into `ctx.groups` keyed by `(callee, sig)`.
+local record_call_site(ctx: ScanCtx, callee: FuncId, sig: [StaticCard], nid: NodeId) -> ScanCtx {
+  tags = loop i {
+    initial .ts: [int] = [];
+    while i < sig.len;
+    ts' = ts.push(static_card_tag(sig[i] else #outOfBounds -> #dynamic));
+  }.ts;
+  k = group_key_str(callee, tags);
+  match ctx.group_index.get(k) {
+    #notFound -> {
+      gi = ctx.groups.len;
+      g = CallGroup(callee:, key_tags: tags, param_sig: sig, call_sites: [nid]);
+      ctx with { groups = ctx.groups.push(g), group_index = ctx.group_index.set(k, gi) }
+    },
+    gi -> match ctx.groups[gi] {
+      #outOfBounds -> ctx,
+      g -> {
+        g2 = g with { call_sites = g.call_sites.push(nid) };
+        ctx with { groups = set_group_rc1(ctx.groups, gi, g2) }
+      },
+    },
+  }
+}
+
+/// Recursively scans [rid] collecting non-self, non-parallel direct call sites in `O(V + E)`.
+local scan_region_calls(
+  ctx0: ScanCtx,
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  plan: StaticMemoryPlan,
+  rid: RegionId,
+  in_par: bool,
+  in_theta: bool,
+) -> ScanCtx = match rc_plan_region(rc, rid) {
+  #none -> ctx0,
+  #some(rplan) -> {
+    mark = ctx0.taint_undo.len;
+    ctx1 = taint_ops(ctx0, rplan.entry_ops);
+    empty_v: [ValueId] = [];
+    empty_r: [RegionId] = [];
+    empty_a: [ElseArm] = [];
+    ctx2 = loop ni {
+      initial .c = ctx1;
+      while ni < rplan.node_order.len;
+      nid = get_int(rplan.node_order, ni, -1);
+      c1 = match rc_plan_node(rc, nid) { #some(nops) -> taint_ops(c, nops.pre), #none -> c };
+      kind = match module.nodes[nid] { #outOfBounds -> #returnNode, nd -> nd.kind };
+      c2 = match kind {
+        #apply(#direct(callee)) -> if !in_par && callee != c1.enclosing_fid {
+          sig = call_site_live_sig(c1, module, rc, plan, rid, nid, callee, in_theta);
+          record_call_site(c1, callee, sig, nid)
+        } else { c1 },
+        #gamma(branches) -> {
+          brs = match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> empty_r };
+          loop bi {
+            initial .cb = c1;
+            while bi < brs.len;
+            cb' = scan_region_calls(cb, module, rc, plan, get_int(brs, bi, -1), in_par, in_theta);
+          }.cb
+        },
+        #theta(body) -> scan_region_calls(c1, module, rc, plan, body, in_par, true),
+        #elseHandle(body, arms, def_arm) -> {
+          cb0 = scan_region_calls(c1, module, rc, plan, body, in_par, in_theta);
+          arm_list = match zir_else_arms(module, arms) { #some(xs) -> xs, #none -> empty_a };
+          cb1 = loop ai {
+            initial .ca = cb0;
+            while ai < arm_list.len;
+            ca' = match arm_list[ai] {
+              #outOfBounds -> ca,
+              arm -> scan_region_calls(ca, module, rc, plan, arm.handler, in_par, in_theta),
+            };
+          }.ca;
+          match def_arm {
+            #none -> cb1,
+            #some(dr) -> scan_region_calls(cb1, module, rc, plan, dr, in_par, in_theta),
+          }
+        },
+        #lambda(body, _, _) -> scan_region_calls(c1, module, rc, plan, body, in_par, false),
+        #parBool(_, _, branches) -> scan_par_branches(c1, module, rc, plan, branches),
+        #parFork(_, _, _, branches) -> scan_par_branches(c1, module, rc, plan, branches),
+        #dagSchedule(_, branches, _) -> scan_par_branches(c1, module, rc, plan, branches),
+        _ -> c1,
+      };
+      c3 = match rc_plan_node(rc, nid) { #some(nops) -> taint_ops(c2, nops.post), #none -> c2 };
+      ins = match zir_node_inputs(module, nid) { #some(xs) -> xs, #none -> empty_v };
+      empty_m: [OwnershipMode] = [];
+      nmodes = match rc_plan_node(rc, nid) { #some(nops) -> nops.input_modes, #none -> empty_m };
+      c' = loop ii {
+        initial .ci = c3;
+        while ii < ins.len;
+        imode = nmodes[ii] else #outOfBounds -> #owned;
+        ci' = match imode { #owned -> taint_val(ci, get_int(ins, ii, -1)), #borrowed -> ci };
+      }.ci;
+    }.c;
+    rollback_taint(ctx2, mark)
+  },
+};
+
+/// Scans parallel branch slices with `in_par = true, in_theta = false`.
+local scan_par_branches(
+  ctx0: ScanCtx,
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  plan: StaticMemoryPlan,
+  branches: IdSpan,
+) -> ScanCtx {
+  empty_r: [RegionId] = [];
+  brs = match zir_region_pool_slice(module, branches) { #some(xs) -> xs, #none -> empty_r };
+  loop bi {
+    initial .cb = ctx0;
+    while bi < brs.len;
+    cb' = scan_region_calls(cb, module, rc, plan, get_int(brs, bi, -1), true, false);
+  }.cb
+}
+
+/// Lexicographic comparator on `(callee, key_tags)` matching Rust `BTreeMap<(u32, Vec<u8>), ...>`.
+local group_lt(a: CallGroup, b: CallGroup) -> bool = if a.callee != b.callee { a.callee < b.callee } else {
+  r = loop i {
+    initial .decided = false;
+    initial .lt = false;
+    while !decided && i < a.key_tags.len && i < b.key_tags.len;
+    ta = get_int(a.key_tags, i, 0);
+    tb = get_int(b.key_tags, i, 0);
+    if ta != tb {
+      decided' = true;
+      lt' = ta < tb;
+    };
+  };
+  if r.decided then r.lt else a.key_tags.len < b.key_tags.len
+};
+
+/// Deterministic insertion sort on `groups` by `(callee, key_tags)`.
+local sort_groups(xs0: [CallGroup]) -> [CallGroup] {
+  empty_sig: [StaticCard] = [];
+  def_g = CallGroup(callee: 0, key_tags: [], param_sig: empty_sig, call_sites: []);
+  loop i {
+    initial .xs = xs0;
+    while i < xs.len;
+    cur = xs[i] else #outOfBounds -> def_g;
+    ins = loop {
+      initial .j = i;
+      initial .arr = xs;
+      while j > 0 && group_lt(cur, arr[j - 1] else #outOfBounds -> def_g);
+      prev = arr[j - 1] else #outOfBounds -> def_g;
+      arr' = set_group_rc1(arr, j, prev);
+      j' = j - 1;
+    };
+    xs' = set_group_rc1(ins.arr, ins.j, cur);
+  }.xs
+}
+
+/// Discovers profitable polyvariant specialization candidates respecting `K_spec_rc`, node-growth budgets,
+/// and `@cryptosafe` / `@memoized` isolation boundaries.
+///
+/// ## Params
+/// - [module]: Input [ZirModule].
+/// - [rc]: Perceus [ModuleRcPlan].
+/// - [plan]: Baseline [StaticMemoryPlan].
+/// - [max_clones_per_func]: Per-function clone cap (`K_spec_rc`).
+/// - [max_callee_nodes]: Per-callee RVSDG node cap.
+/// - [module_budget]: Module-wide node growth budget.
+///
+/// ## Returns
+/// [DiscoverOut] containing deterministically ordered [SpecCandidate]s and skip counters.
+discover_spec_candidates(
+  module: ZirModule,
+  rc: ModuleRcPlan,
+  plan: StaticMemoryPlan,
+  max_clones_per_func: int,
+  max_callee_nodes: int,
+  module_budget: int,
+) -> DiscoverOut {
+  masks = build_forbidden_mask(module);
+  empty_gi: Map(Utf8String, int) = Map();
+  ctx0 = ScanCtx(
+    enclosing_fid: 0,
+    tainted: fill_bools(module.values.len, false),
+    taint_undo: [],
+    groups: [],
+    group_index: empty_gi,
+  );
+  ctx_scanned = loop fi {
+    initial .c = ctx0;
+    while fi < module.funcs.len;
+    c' = match module.funcs[fi] {
+      #outOfBounds -> c,
+      fdef -> scan_region_calls(c with { enclosing_fid = fi }, module, rc, plan, fdef.body, false, false),
+    };
+  }.c;
+  sorted = sort_groups(ctx_scanned.groups);
+  empty_sig: [StaticCard] = [];
+  def_g = CallGroup(callee: 0, key_tags: [], param_sig: empty_sig, call_sites: []);
+  empty_c: [StaticCard] = [];
+  r = loop gi {
+    initial .per_func = fill_ints(module.funcs.len, 0);
+    initial .total_growth = 0;
+    initial .out: [SpecCandidate] = [];
+    initial .sk_crypto = 0;
+    initial .sk_memo = 0;
+    initial .sk_budget = 0;
+    initial .sk_unprof = 0;
+    while gi < sorted.len;
+    g = sorted[gi] else #outOfBounds -> def_g;
+    callee = g.callee;
+    base_seeds = plan.func_param_seeds[callee] else #outOfBounds -> empty_c;
+    new_unique = loop pi {
+      initial .slots: [int] = [];
+      while pi < g.param_sig.len;
+      c = g.param_sig[pi] else #outOfBounds -> #dynamic;
+      b = base_seeds[pi] else #outOfBounds -> #dynamic;
+      if static_card_is_unique(c) && !static_card_is_unique(b) {
+        slots' = slots.push(pi);
+      };
+    }.slots;
+    if new_unique.len > 0 {
+      if masks.crypto[callee] else #outOfBounds -> false {
+        sk_crypto' = sk_crypto + 1;
+      } else {
+        is_m = (masks.memo[callee] else #outOfBounds -> false)
+          || (masks.special[callee] else #outOfBounds -> false);
+        if is_m {
+          sk_memo' = sk_memo + 1;
+        } else {
+          body_rid = match module.funcs[callee] { #outOfBounds -> 0, f -> f.body };
+          ncount = count_func_nodes(module, body_rid);
+          cur_clones = get_int(per_func, callee, 0);
+          if ncount == 0
+            || ncount > max_callee_nodes
+            || cur_clones >= max_clones_per_func
+            || total_growth + ncount > module_budget {
+            sk_budget' = sk_budget + 1;
+          } else {
+            benefits = loop si {
+              initial .any = false;
+              while si < new_unique.len && !any;
+              any' = callee_benefits_from_unique_param(module, rc, callee, get_int(new_unique, si, 0));
+            }.any;
+            if !benefits {
+              sk_unprof' = sk_unprof + 1;
+            } else {
+              per_func' = set_int_rc1(per_func, callee, cur_clones + 1);
+              total_growth' = total_growth + ncount;
+              out' = out.push(
+                SpecCandidate(base_func: callee, param_sig: g.param_sig, call_sites: g.call_sites),
+              );
+            };
+          };
+        };
+      };
+    };
+  };
+  DiscoverOut(
+    candidates: r.out,
+    stats: DiscoverStats(
+      skipped_cryptosafe: r.sk_crypto,
+      skipped_memoized: r.sk_memo,
+      skipped_budget: r.sk_budget,
+      skipped_unprofitable: r.sk_unprof,
+    ),
+  )
+}
