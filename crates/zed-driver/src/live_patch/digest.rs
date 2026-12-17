@@ -227,3 +227,41 @@ fn hash_range_or_interval_set(
         })
     }
 }
+
+#[cfg(test)]
+mod digest_cov_tests {
+    use super::*;
+
+    #[test]
+    fn compute_word_digest_covers_bytes_interval_set_and_pmap() {
+        let mut heap = RtHeap::new();
+        let bytes = heap.alloc_bytes_owned(b"hello-zed").expect("bytes");
+        let d_bytes = compute_word_digest(&heap, &bytes).expect("hash bytes");
+        assert_eq!(
+            d_bytes,
+            compute_word_digest(&heap, &bytes).expect("det bytes")
+        );
+
+        let ivs = heap
+            .alloc_interval_set_owned(&[(0, 5), (10, 20)])
+            .expect("ivs");
+        assert!(compute_word_digest(&heap, &ivs).is_ok());
+
+        let k = OwnedWord::int(7);
+        let v = OwnedWord::int(99);
+        let pmap = heap.alloc_pmap_owned(&[(&k, &v)]).expect("pmap");
+        assert!(compute_word_digest(&heap, &pmap).is_ok());
+
+        let mut h = Hasher::with_domain("zed.test.digest.v1");
+        let mut st = Vec::new();
+        let wref = bytes.as_ref(&heap).expect("ref");
+        assert!(hash_heap_children(&heap, wref, ObjTag::PVecNode, &mut h, &mut st).is_err());
+
+        let _ = heap.release(bytes);
+        let _ = heap.release(ivs);
+        let _ = heap.release(pmap);
+        let _ = heap.release(k);
+        let _ = heap.release(v);
+        assert_eq!(heap.live_objects(), 0);
+    }
+}

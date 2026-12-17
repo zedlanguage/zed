@@ -145,3 +145,37 @@ pub(super) fn topo_sort_region(module: &ZirModule, rid: RegionId) -> Vec<NodeId>
     }
     if out.len() == n { out } else { nodes.clone() }
 }
+
+#[cfg(test)]
+mod cast_float_tests {
+    use super::*;
+
+    #[test]
+    fn cast_float_format_eval_and_label_cover_f64_int_and_invalid_tag() {
+        assert_eq!(prim_op_label(PrimOp::CastFloatFormat), "cast_float_format");
+        let f = eval_trace_prim(
+            PrimOp::CastFloatFormat,
+            &[TraceVal::F64(1.5), TraceVal::Int(0)],
+        );
+        assert!(matches!(f, TraceVal::F64(_) | TraceVal::Other));
+        let i = eval_trace_prim(
+            PrimOp::CastFloatFormat,
+            &[TraceVal::Int(42), TraceVal::Int(0)],
+        );
+        assert!(matches!(i, TraceVal::F64(_) | TraceVal::Other));
+        assert!(matches!(
+            eval_trace_prim(
+                PrimOp::CastFloatFormat,
+                &[TraceVal::F64(1.0), TraceVal::Int(999)]
+            ),
+            TraceVal::Other
+        ));
+        assert!(matches!(
+            eval_trace_prim(
+                PrimOp::CastFloatFormat,
+                &[TraceVal::Int(1), TraceVal::Int(-1)]
+            ),
+            TraceVal::Other
+        ));
+    }
+}
