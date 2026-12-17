@@ -30,7 +30,11 @@ mod plan_dag;
 mod plan_dag_validate;
 
 #[cfg(test)]
+mod audit_ext_tests;
+#[cfg(test)]
 mod audit_tests;
+#[cfg(test)]
+mod cov_ext_tests;
 #[cfg(test)]
 mod cov_tests;
 #[cfg(test)]
@@ -39,6 +43,8 @@ mod gfm_highlight_tests;
 mod hygiene_prose_tests;
 #[cfg(test)]
 mod lean_gate_tests;
+#[cfg(test)]
+mod main_ext_tests;
 #[cfg(test)]
 mod main_tests;
 #[cfg(test)]

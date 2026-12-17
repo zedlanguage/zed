@@ -3,8 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::error::Error;
-
 use zed_benchkit::{
     BenchError, BytesExpectation, CountingAllocator, WorkExpectation, black_box, check_scaling,
     check_scaling_allocating, check_scaling_three_point,
@@ -13,12 +11,18 @@ use zed_benchkit::{
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
-type Res = Result<(), Box<dyn Error>>;
+#[inline(always)]
+fn must_ok<T, E: std::fmt::Debug>(res: Result<T, E>) -> T {
+    match res {
+        Ok(val) => val,
+        Err(err) => unreachable!("unexpected error: {err:?}"),
+    }
+}
 
 #[test]
-fn pmu_scaling_linear_sublinear_three_point_and_negative_controls() -> Res {
+fn pmu_scaling_linear_sublinear_three_point_and_negative_controls() {
     // 1. O(n) zero-allocation workload: linear work ratio + ExpectZero bytes.
-    let rep_lin = check_scaling(
+    let rep_lin = must_ok(check_scaling(
         "benchkit_audit_linear_zero_alloc",
         4_096,
         3,
@@ -34,12 +38,12 @@ fn pmu_scaling_linear_sublinear_three_point_and_negative_controls() -> Res {
             }
             black_box(acc)
         },
-    )?;
-    rep_lin.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
-    rep_lin.assert_bytes(BytesExpectation::ExpectZero)?;
+    ));
+    must_ok(rep_lin.assert_work(WorkExpectation::Linear { min_ratio: 5.0 }));
+    must_ok(rep_lin.assert_bytes(BytesExpectation::ExpectZero));
 
     // 2. O(n) allocating workload via `check_scaling_allocating` (MustAllocate).
-    let rep_alloc = check_scaling_allocating(
+    let rep_alloc = must_ok(check_scaling_allocating(
         "benchkit_audit_linear_allocating",
         2_048,
         3,
@@ -51,12 +55,12 @@ fn pmu_scaling_linear_sublinear_three_point_and_negative_controls() -> Res {
             }
             black_box(out)
         },
-    )?;
-    rep_alloc.assert_work(WorkExpectation::Linear { min_ratio: 5.0 })?;
-    rep_alloc.assert_bytes(BytesExpectation::MustAllocate)?;
+    ));
+    must_ok(rep_alloc.assert_work(WorkExpectation::Linear { min_ratio: 5.0 }));
+    must_ok(rep_alloc.assert_bytes(BytesExpectation::MustAllocate));
 
     // 3. O(log n) binary-search workload: Sublinear (<= 2.0x) + ExpectZero.
-    let rep_log = check_scaling(
+    let rep_log = must_ok(check_scaling(
         "benchkit_audit_log_n_binary_search",
         1_024,
         3,
@@ -71,19 +75,19 @@ fn pmu_scaling_linear_sublinear_three_point_and_negative_controls() -> Res {
             }
             black_box(hits)
         },
-    )?;
-    rep_log.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 })?;
-    rep_log.assert_bytes(BytesExpectation::ExpectZero)?;
+    ));
+    must_ok(rep_log.assert_work(WorkExpectation::Sublinear { max_ratio: 2.0 }));
+    must_ok(rep_log.assert_bytes(BytesExpectation::ExpectZero));
 
     // 4. 3-point (n, 8n, 64n) linear non-accelerating check.
-    let tp = check_scaling_three_point(
+    let tp = must_ok(check_scaling_three_point(
         "benchkit_audit_three_point_linear",
         256,
         3,
         0.25,
         |n| (0..n).map(|i| i as u64).collect::<Vec<u64>>(),
         |xs| black_box(xs.iter().copied().fold(0u64, u64::wrapping_add)),
-    )?;
+    ));
     assert!(tp.acceleration <= tp.max_acceleration);
 
     // 5. Negative control A: O(n^2) workload MUST fail closed with WorkLimitExceeded.
@@ -135,6 +139,4 @@ fn pmu_scaling_linear_sublinear_three_point_and_negative_controls() -> Res {
         },
     );
     assert!(nested.is_ok() || matches!(nested, Err(BenchError::WorkLimitExceeded { .. })));
-
-    Ok(())
 }
