@@ -20,7 +20,7 @@ const TYPES = new Set([
   'f8e4m3fnuz', 'f8e5m2fnuz', 'f8e4m3fn', 'f8e4m3', 'f8e5m2', 'f8e8m0', 'e8m0',
   'f6e2m3', 'f6e3m2', 'f4e2m1', 'f128', 'tf32', 'bf16', 'f16', 'f32', 'f64', 'bf8',
   // Built-in standard library & carrier types.
-  'Never', 'never', 'Utf8String', 'Bytes', 'Vec', 'Set', 'Seq', 'Stream', 'Map',
+  'Never', 'never', 'Utf8String', 'Bytes', 'Vec', 'Set', 'Seq', 'Stream', 'Map', 'BiMap',
   'Range', 'Facet', 'IntervalSet', 'Fixed', 'Quant', 'Ptr', 'Proof', 'MainArgs',
   'TargetSpec', 'Instant', 'Duration', 'Process', 'Signal', 'IoReason', 'Codec',
   'CanonicalCodec', 'UnitDef', 'Edit', 'Json', 'Csv', 'Picture', 'Semigroup',
@@ -57,7 +57,7 @@ const TOKEN_RE = new RegExp(
     '(?<str>"""[\\s\\S]*?"""|"(?:\\\\.|[^"\\\\])*")',
     '(?<ann>@[A-Za-z_][A-Za-z0-9_]*)',
     '(?<atom>#[A-Za-z_][A-Za-z0-9_]*)',
-    '(?<dotfield>(?<![A-Za-z0-9_])\\.[A-Za-z_][A-Za-z0-9_]*\'?)',
+    '(?<dotfield>(?<![A-Za-z0-9_)])\\.[A-Za-z_][A-Za-z0-9_]*\'?(?!\\())',
     `(?<num>\\b0[xX][0-9A-Fa-f](?:_?[0-9A-Fa-f])*${INT_SUFFIX}?\\b|\\b0[oO][0-7](?:_?[0-7])*${INT_SUFFIX}?\\b|\\b0[bB][01](?:_?[01])*${INT_SUFFIX}?\\b|\\b\\d(?:_?\\d)*(?:\\.\\d(?:_?\\d)*)?(?:[eE][+-]?\\d(?:_?\\d)*)?r\\b|\\b\\d(?:_?\\d)*(?:\\.\\d(?:_?\\d)*(?:[eE][+-]?\\d(?:_?\\d)*)?|[eE][+-]?\\d(?:_?\\d)*)${FLOAT_SUFFIX}?\\b|\\b\\d(?:_?\\d)*(?:${FLOAT_SUFFIX}|${INT_SUFFIX})?\\b)`,
     '(?<infix>~[A-Za-z_][A-Za-z0-9_]*~)',
     '(?<ident>[A-Za-z_][A-Za-z0-9_]*\'?)',

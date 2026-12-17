@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Zed Benchmarks — Cross-Language Performance &amp; Hardware PMU Charts</title>
-  <meta name="description" content="Auto-updated pure-Zed libzed.charting SVG performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware counters), peak memory (RSS), and binary size.">
+  <meta name="description" content="Auto-updated pure-Zed Okabe-Ito libzed.charting SVG performance charts comparing Zed against C, C++, Rust, Go, Java, JavaScript, and Python on wall time, retired CPU instructions (hardware counters), peak memory (RSS), and binary size.">
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -43,23 +43,104 @@
   <main class="landing-view" role="main">
     <div class="landing-shell bench-shell">
       <section class="bench-hero">
-        <div class="hero-eyebrow">Hardware Counter Verified &bull; Pure-Zed libzed.charting SVG Charts</div>
+        <div class="hero-eyebrow">Core-0 Hardware PMU Verified (<code>ZED_BENCH_REQUIRE_PMU=1</code>) &bull; Pure-Zed Okabe-Ito <code>libzed.charting</code> SVGs</div>
         <h1 class="hero-title">
           Cross-Language Benchmarks.<br>
           <span class="hero-gradient">Every optimization, measured transparently.</span>
         </h1>
         <p class="hero-subtitle">
-          Every chart below is generated automatically in pure Zed with <code>libzed.charting</code> v2 (fail-closed audited SVG) from pinned Linux
+          Every chart below is generated automatically in pure Zed with <code>libzed.charting</code> v2
+          (Okabe-Ito colorblind-safe, fail-closed audited SVGs with zero Python/Seaborn) from pinned Core-0 Linux
           <code>perf_event_open</code> runs in
           <a href="https://github.com/ZedPL/zed-benchmarks" target="_blank" rel="noopener noreferrer">ZedPL/zed-benchmarks</a>,
           comparing Zed against C (GCC <code>-O3</code>), C++, Rust, Go, Java, JavaScript (Node),
           and Python across wall time, retired CPU instructions, peak memory (RSS), and standalone binary size.
-          Charts refresh automatically after each compiler optimization pass.
         </p>
         <div class="hero-cta">
           <a class="btn-primary" href="https://github.com/ZedPL/zed-benchmarks/blob/main/BENCHMARK_REPORT.md" target="_blank" rel="noopener noreferrer">Full Markdown Report &rarr;</a>
           <a class="btn-secondary" href="https://github.com/ZedPL/zed-benchmarks" target="_blank" rel="noopener noreferrer">Benchmark Suite Repo</a>
           <a class="btn-secondary" href="index.html#showcase-overview">Try Zed in Browser</a>
+        </div>
+        <div class="metrics-strip" aria-label="Core-0 Hardware-PMU shootout highlights">
+          <div class="metric-item">
+            <strong>8/8 &le; 1.00&times; C</strong>
+            <span>Core C-parity sweep at or faster than GCC <code>-O3</code></span>
+          </div>
+          <div class="metric-item">
+            <strong>0.3269&times; wall / 0.1589&times; cyc</strong>
+            <span>10/11 core &amp; <code>bddicken_*</code> wins (geomean vs. GCC <code>-O3</code>)</span>
+          </div>
+          <div class="metric-item">
+            <strong>0.41&times; wall / 0.45&times; RSS</strong>
+            <span><code>binary_trees</code> (<code>N=18</code>), 0.66&times; retired instructions</span>
+          </div>
+          <div class="metric-item">
+            <strong>3.64&times; vs. Jolt</strong>
+            <span><code>physika</code> Round 2 at 931 KB stripped ELF vs. 4.5 MB Jolt</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="bench-section" aria-labelledby="scorecard-heading">
+        <div class="section-head">
+          <div>
+            <span class="topic-kicker">Verified Core-0 Hardware-PMU Shootouts</span>
+            <h2 id="scorecard-heading">Pre-v0.0.1 Highlight Scorecard (vs. GCC <code>-O3</code> C / Jolt C++)</h2>
+          </div>
+          <a class="section-link" href="https://github.com/ZedPL/zed-benchmarks/blob/main/BENCHMARK_REPORT.md" target="_blank" rel="noopener noreferrer">Raw PMU tables &rarr;</a>
+        </div>
+        <div class="bench-scorecard-wrap">
+          <table class="bench-scorecard-table">
+            <thead>
+              <tr>
+                <th>Benchmark / Suite</th>
+                <th>Zed vs. Baseline</th>
+                <th>Key Hardware-PMU &amp; Footprint Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Core C-Parity Sweep</strong></td>
+                <td class="bench-win">8/8 &le; 1.00&times;</td>
+                <td>All 8 core benchmarks match or beat GCC <code>-O3</code> C on Core-0 PMU.</td>
+              </tr>
+              <tr>
+                <td><strong>Core + <code>bddicken_*</code> Geomean</strong></td>
+                <td class="bench-win">0.3269&times; wall / 0.1589&times; cyc</td>
+                <td>10/11 wins across core &amp; <code>bddicken_*</code> workloads with hardware counter verification.</td>
+              </tr>
+              <tr>
+                <td><code>binary_trees</code> (<code>N=18</code>)</td>
+                <td class="bench-win">0.41&times; wall</td>
+                <td>0.66&times; retired instructions and 0.45&times; peak RSS via Perceus in-place reuse &amp; stack arenas.</td>
+              </tr>
+              <tr>
+                <td><code>fusion_horizontal_fanout</code></td>
+                <td class="bench-win">0.21&times; wall</td>
+                <td>UMP-8 multi-carrier fusion eliminates intermediate heap buffers across fanout stages.</td>
+              </tr>
+              <tr>
+                <td><code>http_arena</code></td>
+                <td class="bench-win">0.30&times; wall</td>
+                <td>Zero-copy arena routing and guarded scalar parsing with zero GC pauses.</td>
+              </tr>
+              <tr>
+                <td><code>json_escape_scan</code></td>
+                <td class="bench-win">0.795&times; wall</td>
+                <td>Guarded <code>FusedElse</code> byte-load lowering &amp; SWAR/SIMD escape scanning.</td>
+              </tr>
+              <tr>
+                <td><code>bddicken_levenshtein</code></td>
+                <td class="bench-win">0.896&times; wall</td>
+                <td>Edit-distance DP compiled with unboxed scalar inner loops &amp; zero bounds overhead.</td>
+              </tr>
+              <tr>
+                <td><code>physika</code> Round 2 (Rigid-Body Physics)</td>
+                <td class="bench-win">3.64&times; speedup</td>
+                <td>931 KB stripped standalone ELF vs. 4.5 MB Jolt Physics C++ binary.</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </section>
 
@@ -78,9 +159,9 @@
               <span class="bench-tag">Wall Time &bull; Retired Instructions &bull; Peak RSS</span>
             </div>
             <div class="bench-img-frame">
-              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/overview_vs_c.svg" alt="Pure-Zed SVG overview chart comparing Zed against C, C++, Rust, Go, Java, JS, and Python relative to C" loading="eager">
+              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/overview_vs_c.svg" alt="Pure-Zed Okabe-Ito SVG overview chart comparing Zed against C, C++, Rust, Go, Java, JS, and Python relative to C" loading="eager">
             </div>
-            <figcaption>Lower is faster/smaller. Values above 1.0&times; show remaining optimization headroom relative to GCC <code>-O3</code> C.</figcaption>
+            <figcaption>Lower is faster/smaller. Rendered purely in Zed via <code>libzed.charting</code> v2 with Okabe-Ito palettes and zero Python/Seaborn.</figcaption>
           </figure>
           <figure class="bench-card">
             <div class="bench-card-head">
@@ -88,9 +169,9 @@
               <span class="bench-tag">Stripped Native Binaries</span>
             </div>
             <div class="bench-img-frame">
-              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/binary_size.svg" alt="Pure-Zed SVG chart of standalone binary sizes across compiled languages" loading="eager">
+              <img src="https://raw.githubusercontent.com/ZedPL/zed-benchmarks/main/charts/binary_size.svg" alt="Pure-Zed Okabe-Ito SVG chart of standalone binary sizes across compiled languages" loading="eager">
             </div>
-            <figcaption>Zed compiles to standalone native binaries under 1 MB with no external runtime or garbage collector.</figcaption>
+            <figcaption>Zed compiles to standalone native binaries under 1 MB (down to 536 B static-syscall ELFs) with no external runtime or garbage collector.</figcaption>
           </figure>
         </div>
       </section>
@@ -151,11 +232,11 @@
         { id: 'nbody', title: 'N-Body Simulation', cat: 'numeric', desc: 'Double-precision pairwise gravitational integration.' },
         { id: 'spectral_norm', title: 'Spectral Norm', cat: 'numeric', desc: 'Dense floating-point matrix-vector eigenvalue power iteration.' },
         { id: 'mandelbrot', title: 'Mandelbrot Set', cat: 'numeric', desc: 'Data-parallel complex-plane escape-time bitmap generation.' },
-        { id: 'binary_trees', title: 'Binary Trees', cat: 'memory', desc: 'High-churn recursive tree allocation, traversal, and deterministic in-place memory reuse.' },
+        { id: 'binary_trees', title: 'Binary Trees (N=18)', cat: 'memory', desc: 'High-churn recursive tree allocation, traversal, and deterministic Perceus in-place reuse (0.41x wall, 0.66x insns, 0.45x RSS).' },
         { id: 'graph_dijkstra', title: 'Graph Dijkstra', cat: 'memory', desc: 'Priority-queue shortest paths over weighted sparse graphs.' },
         { id: 'word_freq_hash', title: 'Word Frequency Hash', cat: 'strings', desc: 'Streaming tokenization and hash-map frequency aggregation.' },
-        { id: 'json_escape_scan', title: 'JSON Escape Scan', cat: 'strings', desc: 'Byte-level string scanning and escaped-output construction.' },
-        { id: 'levenshtein_dp', title: 'Levenshtein Wavefront DP', cat: 'strings', desc: '2D dynamic-programming table compiled to tiled parallel diagonals.', optional: true },
+        { id: 'json_escape_scan', title: 'JSON Escape Scan', cat: 'strings', desc: 'Byte-level string scanning and escaped-output construction (0.795x vs. GCC -O3).' },
+        { id: 'levenshtein_dp', title: 'Levenshtein Wavefront DP', cat: 'strings', desc: '2D dynamic-programming table compiled to tiled parallel diagonals (0.896x on bddicken_levenshtein).', optional: true },
       ];
 
       const root = document.documentElement;

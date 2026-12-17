@@ -84,7 +84,7 @@ function renderTree(filterText = '') {
     const isOpen = query.length > 0 || state.expandedTiers.has(tier.id);
     html += `<section class="toc-tier" data-tier="${escapeHtml(tier.id)}">`;
     html += `<button class="tier-toggle" type="button" data-toggle-tier="${escapeHtml(tier.id)}" aria-expanded="${isOpen}">`;
-    html += `<span>${isOpen ? '&#9662;' : '&#9656;'} ${escapeHtml(tier.title)}</span>`;
+    html += `<span>${isOpen ? '&#9662;' : '&#9699;'} ${escapeHtml(tier.title)}</span>`;
     html += `<span class="tier-badge">${escapeHtml(tier.badge)}</span>`;
     html += `</button>`;
     html += `<ul class="tier-list" role="group"${isOpen ? '' : ' hidden'}>`;

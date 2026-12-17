@@ -1924,3 +1924,43 @@ html[data-theme="light"] .zed-hover-tooltip {
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
   gap: 0.55rem;
 }
+
+/* Core-0 PMU Benchmark Scorecard */
+.bench-scorecard-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.bench-scorecard-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.bench-scorecard-table th,
+.bench-scorecard-table td {
+  padding: 0.72rem 0.95rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.bench-scorecard-table th {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--surface-alt);
+}
+
+.bench-scorecard-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.bench-scorecard-table .bench-win {
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}

@@ -5,10 +5,10 @@
   "bfsLevel": 2,
   "anchor": "#morphisms-maps",
   "title": "Lists & Maps with Readable Pipelines",
-  "summary": "Filter, transform, scan, and reduce collections with short left-to-right pipelines (`.where(...)`, `.map(...)`, `.scan(...)`, and algebraic `><`), and look values up in maps with every possible miss handled explicitly.",
+  "summary": "Filter, transform, scan, and reduce collections with short left-to-right pipelines (`.where(...)`, `.whereMap(...)`, `for ... where match`, `.map(...)`, `.scan(...)`, parallel `.any`/`.all`/`.none`/`.find`, and algebraic `><`), and use partial maps (`K ->? V`) or bijective maps (`K <-> V`, `K <->? V`, `O(1)` `.inv`) with every miss handled explicitly.",
   "highlights": [
-    "A list `[10, 20, 30]` is simply a mapping from positions `0, 1, 2` to values, so lists and maps share one algebraic morphism model.",
-    "Algebraic morphisms like prefix `.scan(0, (+))` and balanced-tree reduction `>< (+)` combine in deterministic parallel trees.",
+    "Lists `[10, 20, 30]`, partial maps `K ->? V`, and bijective maps `K <-> V` / `K <->? V` (with `O(1)` inverse `.inv`) share one algebraic morphism model.",
+    "`.where(...)`, `.whereMap(...)`, `for ... where match`, parallel `.any`/`.all`/`.none`/`.find`, `.scan(0, (+))`, and `>< (+)` compose into zero-RAM register loops.",
     "Looking up a missing key returns `#notFound` — never a crash or a silent `null`."
   ],
   "prerequisites": [
