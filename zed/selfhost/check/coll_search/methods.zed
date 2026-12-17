@@ -1,0 +1,488 @@
+//! Method type-checkers for Wave Q2 witness searches, extrema, `topK`/`bottomK`, `.foldr`, and `.reduce`
+//! (`design/03-03` section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/coll_search/methods.rs
+
+import check.atom_bubble.{merge_operand_atoms};
+
+import check.coll_corpus.facets_peek.{corpus_wrap_atoms};
+
+import check.coll_search.{
+  CollSearchOp,
+  CollKeyKind,
+  SearchKind,
+  check_search_key_type,
+  coll_non_empty_and_singleton,
+  coll_search_op_new,
+  extract_search_coll_shape,
+};
+
+import check.coll_seq.{expect_arity, require_finite, require_int, split_arg};
+
+import check.shared_s1.typed_ctx.{CollShape};
+
+import check.diag.{E_ARITY_MISMATCH, invalid_op_diag};
+
+import check.env.{type_env_push_diag};
+
+import check.s5a_core.arr.{s5a_int_to_str};
+
+import check.s5a_core.env_ops.{peel_mu_head};
+
+import check.s5a_core.types.{ResolvedCallArg, TypeEnv};
+
+import check.s5a_core.types_ops.{span_key};
+
+import diag.model.{diag_error};
+
+import intern.interner.{StringInterner};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_ctors.{arena_array, arena_tuple};
+
+import types.arena_node.{TypeArena, TypeId, arena_get, type_id_eq};
+
+import types.arena_ops.{ty_union};
+
+import types.atoms.{extract_atoms, without_atoms};
+
+import types.subtype.{arena_is_subtype};
+
+/// Returns `rest[idx]` or a synthetic `never` sentinel when out of bounds.
+local arg_at(rest: [ResolvedCallArg], idx: int, never_ty: TypeId) -> ResolvedCallArg = rest[idx]
+  else #outOfBounds -> ResolvedCallArg(label: #none, ty: never_ty, span: span_synthetic());
+
+/// Extracts `(params, ret)` from a function type after peeling any recursive `mu` wrapper.
+local extract_fn_sig(arena: TypeArena, ty: TypeId) -> ([TypeId], TypeId) | #none {
+  head = peel_mu_head(arena, ty);
+  match arena_get(arena, head) { #fnTy(params, ret) -> (params, ret), _ -> #none }
+}
+
+/// Pushes an invalid-operation diagnostic onto [env0] unless [cond] already holds.
+local check_or_diag(
+  env0: TypeEnv,
+  interner: StringInterner,
+  cond: bool,
+  span: Span,
+  op_name: Utf8String,
+  tys: [TypeId],
+  msg: Utf8String,
+) -> TypeEnv = if cond { env0 } else {
+  type_env_push_diag(env0, invalid_op_diag(env0.arena, interner, span, op_name, tys, msg))
+};
+
+/// Peels receiver atoms, extracts the collection shape, and enforces finiteness for a Wave Q2 call.
+local split_recv_shape(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  recv_ty: TypeId,
+  span: Span,
+) -> (TypeEnv, TypeId, TypeId, (CollShape, CollKeyKind) | #none) {
+  atoms_r = extract_atoms(env0.arena, recv_ty);
+  pure_r = without_atoms(atoms_r.arena, recv_ty);
+  (ar1, sh_opt) = extract_search_coll_shape(pure_r.arena, pure_r.id);
+  env1 = env0 with { arena = ar1 };
+  env2 = match sh_opt { #none -> env1, _ -> require_finite(env1, interner, op_name, pure_r.id, span) };
+  (env2, atoms_r.id, pure_r.id, sh_opt)
+}
+
+/// Validates a 1-arg `(val)` or 2-arg `(key, val)` search/extrema callback against [shape].
+local check_search_cb(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  fn_arg: ResolvedCallArg,
+  shape: CollShape,
+) -> (TypeEnv, bool, TypeId, TypeId) {
+  fa = extract_atoms(env0.arena, fn_arg.ty);
+  pa = without_atoms(fa.arena, fn_arg.ty);
+  env1 = env0 with { arena = pa.arena };
+  if type_id_eq(pa.id, env1.arena.never) { (env1, false, fa.id, env1.arena.never) } else {
+    match extract_fn_sig(env1.arena, pa.id) {
+      #none -> {
+        msg = "`" ++ op_name ++ "` expects a 1- or 2-argument callback function";
+        e2 = check_or_diag(env1, interner, false, fn_arg.span, op_name, [fn_arg.ty], msg);
+        (e2, false, fa.id, e2.arena.any)
+      },
+      (params, ret) -> if params.len == 1 {
+        p0 = params[0] else #outOfBounds -> env1.arena.any;
+        ok0 = arena_is_subtype(env1.arena, shape.val_ty.raw, p0.raw);
+        e2 = check_or_diag(
+          env1,
+          interner,
+          ok0,
+          fn_arg.span,
+          op_name,
+          [shape.val_ty, p0],
+          "callback parameter mismatch",
+        );
+        (e2, false, fa.id, ret)
+      } else if params.len == 2 {
+        p0 = params[0] else #outOfBounds -> env1.arena.any;
+        p1 = params[1] else #outOfBounds -> env1.arena.any;
+        ok0 = arena_is_subtype(env1.arena, shape.key_ty.raw, p0.raw);
+        e2 = check_or_diag(
+          env1,
+          interner,
+          ok0,
+          fn_arg.span,
+          op_name,
+          [shape.key_ty, p0],
+          "callback key mismatch",
+        );
+        ok1 = arena_is_subtype(e2.arena, shape.val_ty.raw, p1.raw);
+        e3 = check_or_diag(
+          e2,
+          interner,
+          ok1,
+          fn_arg.span,
+          op_name,
+          [shape.val_ty, p1],
+          "callback value mismatch",
+        );
+        (e3, true, fa.id, ret)
+      } else {
+        msg = "`" ++ op_name ++ "` callback expects 1 or 2 parameters, found " ++ s5a_int_to_str(params.len);
+        (type_env_push_diag(env1, diag_error(E_ARITY_MISMATCH, fn_arg.span, msg)), false, fa.id, ret)
+      },
+    }
+  }
+}
+
+/// Records the resolved span, bubbles non-`never` operand atoms onto [core], and returns `(env, (op, ty))`.
+local finish_search_op(env0: TypeEnv, op: CollSearchOp, core: TypeId, raw_atoms: [TypeId], span: Span) -> (
+  TypeEnv,
+  (CollSearchOp, TypeId),
+) {
+  atoms = loop i {
+    initial .out: [TypeId] = [];
+    while i < raw_atoms.len;
+    a = raw_atoms[i] else #outOfBounds -> env0.arena.never;
+    if !type_id_eq(a, env0.arena.never) {
+      out' = out.push(a);
+    };
+  }.out;
+  (ar1, bubbled) = merge_operand_atoms(env0.arena, env0.errs_sym, atoms);
+  (ar2, wrapped) = corpus_wrap_atoms(ar1, core, bubbled);
+  env1 = env0 with {
+    arena = ar2,
+    resolved_builtin_spans = env0.resolved_builtin_spans.insert(span_key(span)),
+  };
+  (env1, (op, wrapped))
+}
+
+/// Resolves the `(SearchKind, core_ty)` pair for predicate witness search [mname].
+local pred_search_result(
+  env0: TypeEnv,
+  mname: Utf8String,
+  shape: CollShape,
+  none_ty: TypeId,
+  multiple_ty: TypeId,
+) -> (TypeEnv, SearchKind, TypeId) = if mname == "find" || mname == "findLast" || mname == "findAny" {
+  u = ty_union(env0.arena, [shape.val_ty, none_ty]);
+  k: SearchKind = if mname == "find" then #find else if mname == "findLast" then #findLast else #findAny;
+  (env0 with { arena = u.arena }, k, u.id)
+} else if mname == "findKey" {
+  u = ty_union(env0.arena, [shape.key_ty, none_ty]);
+  (env0 with { arena = u.arena }, #findKey, u.id)
+} else if mname == "findEntry" {
+  pair = arena_tuple(env0.arena, [shape.key_ty, shape.val_ty]);
+  u = ty_union(pair.arena, [pair.id, none_ty]);
+  (env0 with { arena = u.arena }, #findEntry, u.id)
+} else {
+  u = ty_union(env0.arena, [shape.val_ty, none_ty, multiple_ty]);
+  (env0 with { arena = u.arena }, #onlyPred, u.id)
+};
+
+/// Type-checks predicate witness searches (`find`, `findLast`, `findAny`, `findKey`, `findEntry`, `only(p)`).
+check_pred_search(
+  env0: TypeEnv,
+  interner: StringInterner,
+  none_ty: TypeId,
+  multiple_ty: TypeId,
+  mname: Utf8String,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CollSearchOp, TypeId) | #none) {
+  (env2, atoms_r, _, sh_opt) = split_recv_shape(env0, interner, mname, recv_ty, span);
+  match sh_opt {
+    #none -> (env2, #none),
+    (shape, key_kind) -> {
+      (env3, ok) = expect_arity(env2, mname, 1, rest.len, span);
+      if !ok {
+        u = ty_union(env3.arena, [shape.val_ty, none_ty]);
+        (env3 with { arena = u.arena }, (coll_search_op_new(#find, false, key_kind, false), u.id))
+      } else {
+        arg0 = arg_at(rest, 0, env3.arena.never);
+        (env4, two_arg, fn_atoms, ret_ty) = check_search_cb(env3, interner, mname, arg0, shape);
+        ra = extract_atoms(env4.arena, ret_ty);
+        rp = without_atoms(ra.arena, ret_ty);
+        env5 = env4 with { arena = rp.arena };
+        ok_b = type_id_eq(rp.id, env5.arena.never)
+          || arena_is_subtype(env5.arena, rp.id.raw, env5.arena.bool_ty.raw);
+        env6 = check_or_diag(
+          env5,
+          interner,
+          ok_b,
+          arg0.span,
+          mname,
+          [ret_ty],
+          "search predicate must return `bool`",
+        );
+        (env7, kind, core) = pred_search_result(env6, mname, shape, none_ty, multiple_ty);
+        cop = coll_search_op_new(kind, two_arg, key_kind, false);
+        finish_search_op(env7, cop, core, [atoms_r, fn_atoms, ra.id], span)
+      }
+    },
+  }
+}
+
+/// Type-checks `.findMap(f)` returning `R | #none` with receiver/callback atom bubbling.
+check_find_map(
+  env0: TypeEnv,
+  interner: StringInterner,
+  none_ty: TypeId,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CollSearchOp, TypeId) | #none) {
+  (env2, atoms_r, _, sh_opt) = split_recv_shape(env0, interner, "findMap", recv_ty, span);
+  match sh_opt {
+    #none -> (env2, #none),
+    (shape, key_kind) -> {
+      (env3, ok) = expect_arity(env2, "findMap", 1, rest.len, span);
+      if !ok {
+        u = ty_union(env3.arena, [env3.arena.any, none_ty]);
+        (env3 with { arena = u.arena }, (coll_search_op_new(#findMap, false, key_kind, false), u.id))
+      } else {
+        arg0 = arg_at(rest, 0, env3.arena.never);
+        (env4, two_arg, fn_atoms, ret_ty) = check_search_cb(env3, interner, "findMap", arg0, shape);
+        u = ty_union(env4.arena, [ret_ty, none_ty]);
+        cop = coll_search_op_new(#findMap, two_arg, key_kind, false);
+        finish_search_op(env4 with { arena = u.arena }, cop, u.id, [atoms_r, fn_atoms], span)
+      }
+    },
+  }
+}
+
+/// Type-checks keyed extrema methods (`.minBy`, `.maxBy`, `.argMin`, `.argMax`).
+check_extrema_by(
+  env0: TypeEnv,
+  interner: StringInterner,
+  mname: Utf8String,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CollSearchOp, TypeId) | #none) {
+  (env2, atoms_r, pure_r, sh_opt) = split_recv_shape(env0, interner, mname, recv_ty, span);
+  match sh_opt {
+    #none -> (env2, #none),
+    (shape, key_kind) -> {
+      (non_empty, _) = coll_non_empty_and_singleton(env2.arena, pure_r);
+      (env3, ok) = expect_arity(env2, mname, 1, rest.len, span);
+      if !ok {
+        u = ty_union(env3.arena, [shape.val_ty, env3.empty_ty]);
+        (env3 with { arena = u.arena }, (coll_search_op_new(#minBy, false, key_kind, false), u.id))
+      } else {
+        arg0 = arg_at(rest, 0, env3.arena.never);
+        (env4, two_arg, fn_atoms, ret_ty) = check_search_cb(env3, interner, mname, arg0, shape);
+        ra = extract_atoms(env4.arena, ret_ty);
+        rp = without_atoms(ra.arena, ret_ty);
+        env5 = check_search_key_type(env4 with { arena = rp.arena }, interner, mname, rp.id, arg0.span);
+        (kind, base) = if mname == "minBy" { (#minBy, shape.val_ty) } else if mname == "maxBy" {
+          (#maxBy, shape.val_ty)
+        } else if mname == "argMin" { (#argMin, shape.key_ty) } else { (#argMax, shape.key_ty) };
+        (env6, core) = if non_empty { (env5, base) } else {
+          u = ty_union(env5.arena, [base, env5.empty_ty]);
+          (env5 with { arena = u.arena }, u.id)
+        };
+        cop = coll_search_op_new(kind, two_arg, key_kind, false);
+        finish_search_op(env6, cop, core, [atoms_r, fn_atoms, ra.id], span)
+      }
+    },
+  }
+}
+
+/// Type-checks `.topK(k)` / `.topK(k, by)` and `.bottomK(k)` / `.bottomK(k, by)`.
+check_top_bottom_k(
+  env0: TypeEnv,
+  interner: StringInterner,
+  mname: Utf8String,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CollSearchOp, TypeId) | #none) {
+  (env2, atoms_r, _, sh_opt) = split_recv_shape(env0, interner, mname, recv_ty, span);
+  match sh_opt {
+    #none -> (env2, #none),
+    (shape, key_kind) -> {
+      kind: SearchKind = if mname == "topK" then #topK else #bottomK;
+      if rest.len == 0 || rest.len > 2 {
+        (e3, _) = expect_arity(env2, mname, 2, rest.len, span);
+        ar = arena_array(e3.arena, shape.val_ty);
+        (e3 with { arena = ar.arena }, (coll_search_op_new(kind, false, key_kind, false), ar.id))
+      } else {
+        arg0 = arg_at(rest, 0, env2.arena.never);
+        (env3, atoms0, k_pure) = split_arg(env2, arg0.ty);
+        env4 = require_int(env3, interner, mname, k_pure, arg0.span);
+        (env5, atoms1, two_arg, has_by) = if rest.len == 2 {
+          arg1 = arg_at(rest, 1, env4.arena.never);
+          (e_cb, two, fn_at, ret_ty) = check_search_cb(env4, interner, mname, arg1, shape);
+          ra = extract_atoms(e_cb.arena, ret_ty);
+          rp = without_atoms(ra.arena, ret_ty);
+          e_k = check_search_key_type(e_cb with { arena = rp.arena }, interner, mname, rp.id, arg1.span);
+          (e_k, atoms0.push(fn_at).push(ra.id), two, true)
+        } else {
+          vp = without_atoms(env4.arena, shape.val_ty);
+          e_k = check_search_key_type(env4 with { arena = vp.arena }, interner, mname, vp.id, span);
+          (e_k, atoms0, false, false)
+        };
+        atoms2 = atoms1.push(atoms_r);
+        arr = arena_array(env5.arena, shape.val_ty);
+        cop = coll_search_op_new(kind, two_arg, key_kind, has_by);
+        finish_search_op(env5 with { arena = arr.arena }, cop, arr.id, atoms2, span)
+      }
+    },
+  }
+}
+
+/// Validates a 2-argument combiner `(a, b) -> next` for `.foldr` or `.reduce`, checking `ret <: acc_param`.
+local check_binary_step(
+  env0: TypeEnv,
+  interner: StringInterner,
+  op_name: Utf8String,
+  fn_pure: TypeId,
+  fn_arg: ResolvedCallArg,
+  ty0: TypeId,
+  ty1: TypeId,
+  fallback_ty: TypeId,
+  acc_first: bool,
+) -> (TypeEnv, TypeId) = match extract_fn_sig(env0.arena, fn_pure) {
+  (params, ret) -> if params.len == 2 {
+    p0 = params[0] else #outOfBounds -> env0.arena.any;
+    p1 = params[1] else #outOfBounds -> env0.arena.any;
+    ok0 = arena_is_subtype(env0.arena, ty0.raw, p0.raw);
+    e1 = check_or_diag(env0, interner, ok0, fn_arg.span, op_name, [ty0, p0], "combiner param 0 mismatch");
+    ok1 = arena_is_subtype(e1.arena, ty1.raw, p1.raw);
+    e2 = check_or_diag(e1, interner, ok1, fn_arg.span, op_name, [ty1, p1], "combiner param 1 mismatch");
+    acc_p = if acc_first then p0 else p1;
+    ok_r = type_id_eq(ret, e2.arena.never) || arena_is_subtype(e2.arena, ret.raw, acc_p.raw);
+    e3 = check_or_diag(e2, interner, ok_r, fn_arg.span, op_name, [ret, acc_p], "combiner return mismatch");
+    u = ty_union(e3.arena, [fallback_ty, ret]);
+    (e3 with { arena = u.arena }, u.id)
+  } else {
+    (
+      check_or_diag(env0, interner, false, fn_arg.span, op_name, [fn_arg.ty], "expected 2-argument combiner"),
+      fallback_ty,
+    )
+  },
+  #none -> (
+    check_or_diag(env0, interner, false, fn_arg.span, op_name, [fn_arg.ty], "expected 2-argument combiner"),
+    fallback_ty,
+  ),
+};
+
+/// Type-checks `.foldr(init, step)` requiring a 2-argument `(elem, acc) -> next` step function.
+check_foldr_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CollSearchOp, TypeId) | #none) {
+  (env2, atoms_r, _, sh_opt) = split_recv_shape(env0, interner, "foldr", recv_ty, span);
+  match sh_opt {
+    #none -> (env2, #none),
+    (shape, key_kind) -> {
+      (env3, ok) = expect_arity(env2, "foldr", 2, rest.len, span);
+      if !ok { (env3, (coll_search_op_new(#foldr, false, key_kind, false), env3.arena.any)) } else {
+        arg0 = arg_at(rest, 0, env3.arena.never);
+        arg1 = arg_at(rest, 1, env3.arena.never);
+        (env4, atoms0, fn_pure) = split_arg(env3, arg1.ty);
+        (env5, ret_ty) = check_binary_step(
+          env4,
+          interner,
+          "foldr",
+          fn_pure,
+          arg1,
+          shape.val_ty,
+          arg0.ty,
+          arg0.ty,
+          false,
+        );
+        finish_search_op(
+          env5,
+          coll_search_op_new(#foldr, false, key_kind, false),
+          ret_ty,
+          atoms0.push(atoms_r),
+          span,
+        )
+      }
+    },
+  }
+}
+
+/// Type-checks `.reduce(op)` and `.reduce(op, init)` collection methods.
+check_reduce_method(
+  env0: TypeEnv,
+  interner: StringInterner,
+  recv_ty: TypeId,
+  rest: [ResolvedCallArg],
+  span: Span,
+) -> (TypeEnv, (CollSearchOp, TypeId) | #none) {
+  (env2, atoms_r, pure_r, sh_opt) = split_recv_shape(env0, interner, "reduce", recv_ty, span);
+  match sh_opt {
+    #none -> (env2, #none),
+    (shape, key_kind) -> {
+      (non_empty, _) = coll_non_empty_and_singleton(env2.arena, pure_r);
+      if rest.len == 0 || rest.len > 2 {
+        (env3, _) = expect_arity(env2, "reduce", 2, rest.len, span);
+        (env3, (coll_search_op_new(#reduce2, false, key_kind, false), env3.arena.any))
+      } else {
+        arg0 = arg_at(rest, 0, env2.arena.never);
+        (env3, atoms0, fn_pure) = split_arg(env2, arg0.ty);
+        (env4, kind, core) = if rest.len == 2 {
+          arg1 = arg_at(rest, 1, env3.arena.never);
+          (e_r, r_ty) = check_binary_step(
+            env3,
+            interner,
+            "reduce",
+            fn_pure,
+            arg0,
+            arg1.ty,
+            shape.val_ty,
+            arg1.ty,
+            true,
+          );
+          (e_r, #reduce2, r_ty)
+        } else {
+          (e_r, base) = check_binary_step(
+            env3,
+            interner,
+            "reduce",
+            fn_pure,
+            arg0,
+            shape.val_ty,
+            shape.val_ty,
+            shape.val_ty,
+            true,
+          );
+          if non_empty { (e_r, #reduce1, base) } else {
+            u = ty_union(e_r.arena, [base, e_r.empty_ty]);
+            (e_r with { arena = u.arena }, #reduce1, u.id)
+          }
+        };
+        finish_search_op(
+          env4,
+          coll_search_op_new(kind, false, key_kind, false),
+          core,
+          atoms0.push(atoms_r),
+          span,
+        )
+      }
+    },
+  }
+}

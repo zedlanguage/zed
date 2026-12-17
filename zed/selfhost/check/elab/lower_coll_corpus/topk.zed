@@ -1,0 +1,354 @@
+//! `O(n log k)` bounded binary-heap ZIR lowering for `.topK(k, by: f)` and `.bottomK(k, by: f)` with
+//! deterministic stable source-key tie-breaking (`design/03-03` section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_corpus/topk.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.coll_search.{CollSearchOp};
+
+import check.elab.lower_coll_corpus.{
+  bool_f,
+  call_cb,
+  emit_counted_theta,
+  emit_int,
+  extract_kv,
+  guard_non_atom,
+  int_f,
+};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+/// Returns `true` iff tuple `a = (score, idx, val)` is strictly worse than `b` (closer to heap root).
+local emit_is_worse(c: ZirLowerer, reg: RegionId, a: ValueId, b: ValueId, is_top: bool, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  unk = edge_fact_unknown();
+  (c1, a_sc) = zir_emit_prim(c, reg, #tupleGet(0), [a], unk, span);
+  (c2, b_sc) = zir_emit_prim(c1, reg, #tupleGet(0), [b], unk, span);
+  (c3, a_ix) = zir_emit_prim(c2, reg, #tupleGet(1), [a], int_f(), span);
+  (c4, b_ix) = zir_emit_prim(c3, reg, #tupleGet(1), [b], int_f(), span);
+  cmp_op: PrimOp = if is_top then #lt else #gt;
+  (c5, sc_worse) = zir_emit_prim(c4, reg, cmp_op, [a_sc, b_sc], bool_f(), span);
+  (c6, sc_eq) = zir_emit_prim(c5, reg, #eq, [a_sc, b_sc], bool_f(), span);
+  (c7, ix_later) = zir_emit_prim(c6, reg, #gt, [a_ix, b_ix], bool_f(), span);
+  (c8, tie_worse) = zir_emit_prim(c7, reg, #and, [sc_eq, ix_later], bool_f(), span);
+  zir_emit_prim(c8, reg, #or, [sc_worse, tie_worse], bool_f(), span)
+}
+
+/// Swaps slots [i] and [j] of bounded heap array [heap].
+local emit_swap(c: ZirLowerer, reg: RegionId, heap: ValueId, i: ValueId, j: ValueId, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  unk = edge_fact_unknown();
+  (c1, vi) = zir_emit_prim(c, reg, #arrayGet, [heap, i], unk, span);
+  (c2, vj) = zir_emit_prim(c1, reg, #arrayGet, [heap, j], unk, span);
+  (c3, h1) = zir_emit_prim(c2, reg, #arraySet, [heap, i, vj], unk, span);
+  zir_emit_prim(c3, reg, #arraySet, [h1, j, vi], unk, span)
+}
+
+/// Restores the bounded-heap invariant by sifting upward from [start_pos].
+local emit_sift_up(
+  c: ZirLowerer,
+  reg: RegionId,
+  heap: ValueId,
+  start_pos: ValueId,
+  is_top: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c1, zero) = emit_int(c, reg, 0, span);
+  (c2, can_up) = zir_emit_prim(c1, reg, #gt, [start_pos, zero], bool_f(), span);
+  (c3, br_done, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, br_done, [heap]);
+  (c5, br_run, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, th, tp) = zir_create_region(c5, #thetaBody, [param_spec_new(int_f()), param_spec_new(unk)]);
+  pos = tp[0] else #outOfBounds -> 0;
+  cur_h = tp[1] else #outOfBounds -> 0;
+  (c7, one) = emit_int(c6, th, 1, span);
+  (c8, two) = emit_int(c7, th, 2, span);
+  (c9, pm1) = zir_emit_prim(c8, th, #sub, [pos, one], int_f(), span);
+  (c10, par) = zir_emit_prim(c9, th, #div, [pm1, two], int_f(), span);
+  (c11, cur_el) = zir_emit_prim(c10, th, #arrayGet, [cur_h, pos], unk, span);
+  (c12, par_el) = zir_emit_prim(c11, th, #arrayGet, [cur_h, par], unk, span);
+  (c13, need_swap) = emit_is_worse(c12, th, cur_el, par_el, is_top, span);
+  (c14, br_no, _) = zir_create_region(c13, #gammaBranch, []);
+  c15 = zir_set_region_results(c14, br_no, [cur_h]);
+  (c16, br_yes, _) = zir_create_region(c15, #gammaBranch, []);
+  (c17, swapped) = emit_swap(c16, br_yes, cur_h, pos, par, span);
+  c18 = zir_set_region_results(c17, br_yes, [swapped]);
+  (c19, next_h) = zir_emit_gamma(c18, th, need_swap, [], [br_no, br_yes], unk, span);
+  (c20, zt) = emit_int(c19, th, 0, span);
+  (c21, par_pos) = zir_emit_prim(c20, th, #gt, [par, zt], bool_f(), span);
+  (c22, cont) = zir_emit_prim(c21, th, #and, [need_swap, par_pos], bool_f(), span);
+  c23 = zir_set_region_results(c22, th, [cont, par, next_h]);
+  (c24, outs) = zir_emit_theta(c23, br_run, th, [start_pos, heap], [int_f(), unk], span);
+  c25 = zir_set_region_results(c24, br_run, [outs[1] else #outOfBounds -> heap]);
+  zir_emit_gamma(c25, reg, can_up, [], [br_done, br_run], unk, span)
+}
+
+/// Emits one sift-down comparison/swap step at [pos] within [bound].
+local emit_sift_down_step(
+  c: ZirLowerer,
+  th: RegionId,
+  cur_h: ValueId,
+  pos: ValueId,
+  bound: ValueId,
+  is_top: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId, ValueId) {
+  unk = edge_fact_unknown();
+  (c1, two) = emit_int(c, th, 2, span);
+  (c2, one) = emit_int(c1, th, 1, span);
+  (c3, mul) = zir_emit_prim(c2, th, #mul, [pos, two], int_f(), span);
+  (c4, left) = zir_emit_prim(c3, th, #add, [mul, one], int_f(), span);
+  (c5, right) = zir_emit_prim(c4, th, #add, [left, one], int_f(), span);
+  (c6, cur_el) = zir_emit_prim(c5, th, #arrayGet, [cur_h, pos], unk, span);
+  (c7, l_el) = zir_emit_prim(c6, th, #arrayGet, [cur_h, left], unk, span);
+  (c8, l_worse) = emit_is_worse(c7, th, l_el, cur_el, is_top, span);
+  (c9, bl_no, _) = zir_create_region(c8, #gammaBranch, []);
+  c10 = zir_set_region_results(c9, bl_no, [pos]);
+  (c11, bl_yes, _) = zir_create_region(c10, #gammaBranch, []);
+  c12 = zir_set_region_results(c11, bl_yes, [left]);
+  (c13, w1) = zir_emit_gamma(c12, th, l_worse, [], [bl_no, bl_yes], int_f(), span);
+  (c14, has_r) = zir_emit_prim(c13, th, #lt, [right, bound], bool_f(), span);
+  (c15, br_no_r, _) = zir_create_region(c14, #gammaBranch, []);
+  c16 = zir_set_region_results(c15, br_no_r, [w1]);
+  (c17, br_has_r, _) = zir_create_region(c16, #gammaBranch, []);
+  (c18, w1_el) = zir_emit_prim(c17, br_has_r, #arrayGet, [cur_h, w1], unk, span);
+  (c19, r_el) = zir_emit_prim(c18, br_has_r, #arrayGet, [cur_h, right], unk, span);
+  (c20, r_worse) = emit_is_worse(c19, br_has_r, r_el, w1_el, is_top, span);
+  (c21, br_rn, _) = zir_create_region(c20, #gammaBranch, []);
+  c22 = zir_set_region_results(c21, br_rn, [w1]);
+  (c23, br_ry, _) = zir_create_region(c22, #gammaBranch, []);
+  c24 = zir_set_region_results(c23, br_ry, [right]);
+  (c25, w2_r) = zir_emit_gamma(c24, br_has_r, r_worse, [], [br_rn, br_ry], int_f(), span);
+  c26 = zir_set_region_results(c25, br_has_r, [w2_r]);
+  (c27, worst) = zir_emit_gamma(c26, th, has_r, [], [br_no_r, br_has_r], int_f(), span);
+  (c28, did_swap) = zir_emit_prim(c27, th, #ne, [worst, pos], bool_f(), span);
+  (c29, bs_no, _) = zir_create_region(c28, #gammaBranch, []);
+  c30 = zir_set_region_results(c29, bs_no, [cur_h]);
+  (c31, bs_yes, _) = zir_create_region(c30, #gammaBranch, []);
+  (c32, sw) = emit_swap(c31, bs_yes, cur_h, pos, worst, span);
+  c33 = zir_set_region_results(c32, bs_yes, [sw]);
+  (c34, next_h) = zir_emit_gamma(c33, th, did_swap, [], [bs_no, bs_yes], unk, span);
+  (c34, worst, did_swap, next_h)
+}
+
+/// Restores the bounded-heap invariant by sifting downward from root `0` within [bound].
+local emit_sift_down(
+  c: ZirLowerer,
+  reg: RegionId,
+  heap: ValueId,
+  bound: ValueId,
+  is_top: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c1, one) = emit_int(c, reg, 1, span);
+  (c2, has_child) = zir_emit_prim(c1, reg, #lt, [one, bound], bool_f(), span);
+  (c3, br_done, _) = zir_create_region(c2, #gammaBranch, []);
+  c4 = zir_set_region_results(c3, br_done, [heap]);
+  (c5, br_run, _) = zir_create_region(c4, #gammaBranch, []);
+  (c6, zero) = emit_int(c5, br_run, 0, span);
+  (c7, th, tp) = zir_create_region(c6, #thetaBody, [param_spec_new(int_f()), param_spec_new(unk)]);
+  pos = tp[0] else #outOfBounds -> 0;
+  cur_h = tp[1] else #outOfBounds -> 0;
+  (c8, worst, did_swap, next_h) = emit_sift_down_step(c7, th, cur_h, pos, bound, is_top, span);
+  (c9, two_t) = emit_int(c8, th, 2, span);
+  (c10, one_t) = emit_int(c9, th, 1, span);
+  (c11, m) = zir_emit_prim(c10, th, #mul, [worst, two_t], int_f(), span);
+  (c12, next_left) = zir_emit_prim(c11, th, #add, [m, one_t], int_f(), span);
+  (c13, more) = zir_emit_prim(c12, th, #lt, [next_left, bound], bool_f(), span);
+  (c14, cont) = zir_emit_prim(c13, th, #and, [did_swap, more], bool_f(), span);
+  c15 = zir_set_region_results(c14, th, [cont, worst, next_h]);
+  (c16, outs) = zir_emit_theta(c15, br_run, th, [zero, heap], [int_f(), unk], span);
+  c17 = zir_set_region_results(c16, br_run, [outs[1] else #outOfBounds -> heap]);
+  zir_emit_gamma(c17, reg, has_child, [], [br_done, br_run], unk, span)
+}
+
+/// Builds the size-bounded binary heap of at most [k_val] best `(score, idx, val)` entries.
+local emit_build_bounded_heap(
+  c: ZirLowerer,
+  reg: RegionId,
+  op: CollSearchOp,
+  is_top: bool,
+  keys: ValueId | #none,
+  vals: ValueId,
+  len: ValueId,
+  k_val: ValueId,
+  by_fn: ValueId | #none,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c1, zero) = emit_int(c, reg, 0, span);
+  (c2, init_h) = zir_emit_prim(c1, reg, #arrayMake, [], unk, span);
+  (c3, th, tp) = zir_create_region(c2, #thetaBody, [param_spec_new(int_f()), param_spec_new(unk)]);
+  idx = tp[0] else #outOfBounds -> 0;
+  cur_h = tp[1] else #outOfBounds -> 0;
+  (c4, elem) = zir_emit_prim(c3, th, #arrayGet, [vals, idx], unk, span);
+  (c5, score) = match by_fn {
+    #none -> (c4, elem),
+    cb -> call_cb(c4, th, cb, op.two_arg, keys, elem, idx, op.key_kind, unk, span),
+  };
+  (c6, entry) = zir_emit_prim(c5, th, #tupleMake, [score, idx, elem], unk, span);
+  (c7, hlen) = zir_emit_prim(c6, th, #arrayLen, [cur_h], int_f(), span);
+  (c8, has_room) = zir_emit_prim(c7, th, #lt, [hlen, k_val], bool_f(), span);
+  (c9, br_full, _) = zir_create_region(c8, #gammaBranch, []);
+  (c10, zf) = emit_int(c9, br_full, 0, span);
+  (c11, root) = zir_emit_prim(c10, br_full, #arrayGet, [cur_h, zf], unk, span);
+  (c12, beats_root) = emit_is_worse(c11, br_full, root, entry, is_top, span);
+  (c13, bf_no, _) = zir_create_region(c12, #gammaBranch, []);
+  c14 = zir_set_region_results(c13, bf_no, [cur_h]);
+  (c15, bf_yes, _) = zir_create_region(c14, #gammaBranch, []);
+  (c16, replaced) = zir_emit_prim(c15, bf_yes, #arraySet, [cur_h, zf, entry], unk, span);
+  (c17, sifted) = emit_sift_down(c16, bf_yes, replaced, hlen, is_top, span);
+  c18 = zir_set_region_results(c17, bf_yes, [sifted]);
+  (c19, full_h) = zir_emit_gamma(c18, br_full, beats_root, [], [bf_no, bf_yes], unk, span);
+  c20 = zir_set_region_results(c19, br_full, [full_h]);
+  (c21, br_push, _) = zir_create_region(c20, #gammaBranch, []);
+  (c22, pushed) = zir_emit_prim(c21, br_push, #arrayPush, [cur_h, entry], unk, span);
+  (c23, up) = emit_sift_up(c22, br_push, pushed, hlen, is_top, span);
+  c24 = zir_set_region_results(c23, br_push, [up]);
+  (c25, next_h) = zir_emit_gamma(c24, th, has_room, [], [br_full, br_push], unk, span);
+  (c26, one_t) = emit_int(c25, th, 1, span);
+  (c27, ni) = zir_emit_prim(c26, th, #add, [idx, one_t], int_f(), span);
+  (c28, cont) = zir_emit_prim(c27, th, #lt, [ni, len], bool_f(), span);
+  c29 = zir_set_region_results(c28, th, [cont, ni, next_h]);
+  (c30, outs) = zir_emit_theta(c29, reg, th, [zero, init_h], [int_f(), unk], span);
+  (c30, outs[1] else #outOfBounds -> init_h)
+}
+
+/// Extracts bounded heap [heap] in final sorted order via in-place heapsort.
+local emit_heapsort_extract(c: ZirLowerer, reg: RegionId, heap: ValueId, is_top: bool, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  unk = edge_fact_unknown();
+  (c1, m) = zir_emit_prim(c, reg, #arrayLen, [heap], int_f(), span);
+  (c2, one) = emit_int(c1, reg, 1, span);
+  (c3, need) = zir_emit_prim(c2, reg, #lt, [one, m], bool_f(), span);
+  (c4, br_skip, _) = zir_create_region(c3, #gammaBranch, []);
+  c5 = zir_set_region_results(c4, br_skip, [heap]);
+  (c6, br_run, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, last0) = zir_emit_prim(c6, br_run, #sub, [m, one], int_f(), span);
+  (c8, th, tp) = zir_create_region(c7, #thetaBody, [param_spec_new(int_f()), param_spec_new(unk)]);
+  end_idx = tp[0] else #outOfBounds -> 0;
+  cur_h = tp[1] else #outOfBounds -> 0;
+  (c9, zt) = emit_int(c8, th, 0, span);
+  (c10, sw) = emit_swap(c9, th, cur_h, zt, end_idx, span);
+  (c11, next_h) = emit_sift_down(c10, th, sw, end_idx, is_top, span);
+  (c12, one_t) = emit_int(c11, th, 1, span);
+  (c13, next_end) = zir_emit_prim(c12, th, #sub, [end_idx, one_t], int_f(), span);
+  (c14, cont) = zir_emit_prim(c13, th, #gt, [next_end, zt], bool_f(), span);
+  c15 = zir_set_region_results(c14, th, [cont, next_end, next_h]);
+  (c16, outs) = zir_emit_theta(c15, br_run, th, [last0, heap], [int_f(), unk], span);
+  c17 = zir_set_region_results(c16, br_run, [outs[1] else #outOfBounds -> heap]);
+  zir_emit_gamma(c17, reg, need, [], [br_skip, br_run], unk, span)
+}
+
+/// Projects payload element slot `2` from each sorted `(score, idx, val)` tuple.
+local emit_project_vals(c: ZirLowerer, reg: RegionId, sorted: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  (c1, m) = zir_emit_prim(c, reg, #arrayLen, [sorted], int_f(), span);
+  (c2, init_out) = zir_emit_prim(c1, reg, #arrayMake, [], fact, span);
+  emit_counted_theta(
+    c2,
+    reg,
+    m,
+    init_out,
+    fact,
+    span,
+    (ca, th, i, acc) -> {
+      (ca1, tup) = zir_emit_prim(ca, th, #arrayGet, [sorted, i], edge_fact_unknown(), span);
+      (ca2, v) = zir_emit_prim(ca1, th, #tupleGet(2), [tup], edge_fact_unknown(), span);
+      zir_emit_prim(ca2, th, #arrayPush, [acc, v], fact, span)
+    },
+  )
+}
+
+/// Emits the body of `.topK`/`.bottomK` after atom guards.
+local emit_topk_body(
+  c: ZirLowerer,
+  br: RegionId,
+  op: CollSearchOp,
+  is_top: bool,
+  coll: ValueId,
+  k_val: ValueId,
+  by_fn: ValueId | #none,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, keys, vals, len) = extract_kv(c, br, coll, op.key_kind, span);
+  (c2, zero) = emit_int(c1, br, 0, span);
+  (c3, k_pos) = zir_emit_prim(c2, br, #lt, [zero, k_val], bool_f(), span);
+  (c4, len_pos) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
+  (c5, do_work) = zir_emit_prim(c4, br, #and, [k_pos, len_pos], bool_f(), span);
+  (c6, br_empty, _) = zir_create_region(c5, #gammaBranch, []);
+  (c7, emp) = zir_emit_prim(c6, br_empty, #arrayMake, [], fact, span);
+  c8 = zir_set_region_results(c7, br_empty, [emp]);
+  (c9, br_run, _) = zir_create_region(c8, #gammaBranch, []);
+  (c10, heap) = emit_build_bounded_heap(c9, br_run, op, is_top, keys, vals, len, k_val, by_fn, span);
+  (c11, sorted) = emit_heapsort_extract(c10, br_run, heap, is_top, span);
+  (c12, out) = emit_project_vals(c11, br_run, sorted, fact, span);
+  c13 = zir_set_region_results(c12, br_run, [out]);
+  zir_emit_gamma(c13, br, do_work, [], [br_empty, br_run], fact, span)
+}
+
+/// Emits an `O(n log k)` bounded binary-heap ZIR lowering for `.topK` / `.bottomK`.
+emit_zir_top_bottom_k(
+  ctx: ZirLowerer,
+  op: CollSearchOp,
+  coll: ValueId,
+  k_val: ValueId,
+  by_fn: ValueId | #none,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  is_top = op.kind == #topK;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      k_val,
+      fact,
+      span,
+      (c1, br1) -> match by_fn {
+        #none -> emit_topk_body(c1, br1, op, is_top, coll, k_val, #none, fact, span),
+        cb -> guard_non_atom(
+          c1,
+          br1,
+          cb,
+          fact,
+          span,
+          (c2, br) -> emit_topk_body(c2, br, op, is_top, coll, k_val, cb, fact, span),
+        ),
+      },
+    ),
+  )
+}

@@ -1,0 +1,132 @@
+//! Pure-Zed parity and regression tests for Wave Q2 search, extrema, `topK`/`bottomK`, `.foldr`, and
+//! `.reduce` typechecking mirrors (`coll_search` and `coll_search/methods`).
+//!
+//! Mirrors: crates/zed-check/src/coll_search.rs
+
+import check.coll_search.{
+  check_search_key_type,
+  coll_guaranteed_non_empty,
+  coll_guaranteed_singleton,
+  coll_search_op_new,
+  is_nan_capable_float,
+  try_check_search_field,
+};
+
+import check.coll_search.methods.{
+  check_extrema_by,
+  check_find_map,
+  check_foldr_method,
+  check_pred_search,
+  check_reduce_method,
+  check_top_bottom_k,
+};
+
+import check.s5a_core.env_ops.{type_env_new};
+
+import check.s5a_core.types.{ResolvedCallArg};
+
+import check.s5a_core.types_ops.{resolved_view_empty};
+
+import intern.interner.{interner_intern, interner_new};
+
+import span.types.{Span, span_synthetic};
+
+import types.arena_ctors.{arena_array, arena_array_exact_len, arena_atom, arena_func};
+
+import types.arena_node.{TypeId};
+
+/// Builds a single unlabeled [ResolvedCallArg] carrying [ty] at [span].
+local mk_arg(ty: TypeId, span: Span) -> ResolvedCallArg = ResolvedCallArg(label: #none, ty:, span:);
+
+/// Verifies field properties (`.min`, `.max`, `.minMax`, `.only`, `.toArray`), non-empty/singleton refinement
+/// predicates, and NaN-capable float detection.
+test_search_fields_and_props() -> int {
+  sp = span_synthetic();
+  (it0, sym_mult) = interner_intern(interner_new(), "multiple");
+  (it1, sym_min) = interner_intern(it0, "min");
+  (it2, sym_max) = interner_intern(it1, "max");
+  (it3, sym_mm) = interner_intern(it2, "minMax");
+  (it4, sym_only) = interner_intern(it3, "only");
+  (it5, sym_arr) = interner_intern(it4, "toArray");
+  (env0, it6) = type_env_new(resolved_view_empty(), it5);
+  r_mult = arena_atom(env0.arena, sym_mult.raw);
+  r_arr = arena_array(r_mult.arena, r_mult.arena.int_ty);
+  r_tup = arena_array_exact_len(r_arr.arena, r_arr.arena.int_ty, 1);
+  env1 = env0 with { arena = r_tup.arena };
+  ok_ne = coll_guaranteed_non_empty(env1.arena, r_tup.id)
+    && coll_guaranteed_singleton(env1.arena, r_tup.id)
+    && !coll_guaranteed_non_empty(env1.arena, r_arr.id)
+    && is_nan_capable_float(env1.arena, env1.arena.f64_ty)
+    && !is_nan_capable_float(env1.arena, env1.arena.int_ty);
+  env_k = check_search_key_type(env1, it6, "minBy", env1.arena.int_ty, sp);
+  (e1, r1) = try_check_search_field(env_k, it6, env_k.empty_ty, r_mult.id, sym_min, r_arr.id, sp);
+  (e2, r2) = try_check_search_field(e1, it6, e1.empty_ty, r_mult.id, sym_max, r_arr.id, sp);
+  (e3, r3) = try_check_search_field(e2, it6, e2.empty_ty, r_mult.id, sym_mm, r_tup.id, sp);
+  (e4, r4) = try_check_search_field(e3, it6, e3.empty_ty, r_mult.id, sym_only, r_tup.id, sp);
+  (e5, r5) = try_check_search_field(e4, it6, e4.empty_ty, r_mult.id, sym_arr, r_arr.id, sp);
+  op_chk = coll_search_op_new(#find, false, #index, false);
+  if !ok_ne { 1 } else if r1 is #none || r2 is #none || r3 is #none || r4 is #none || r5 is #none {
+    2
+  } else if !(op_chk.kind is #find) || e5.diags.len != 0 { 3 } else { 0 }
+}
+
+/// Verifies `coll_search.methods` typecheckers across witness search, keyed extrema, `topK`/`bottomK`,
+/// `.foldr`, and 1-arg / 2-arg `.reduce`.
+test_coll_search_methods() -> int {
+  sp = span_synthetic();
+  (it0, sym_none) = interner_intern(interner_new(), "none");
+  (it1, sym_mult) = interner_intern(it0, "multiple");
+  (env0, it2) = type_env_new(resolved_view_empty(), it1);
+  r_none = arena_atom(env0.arena, sym_none.raw);
+  r_mult = arena_atom(r_none.arena, sym_mult.raw);
+  r_arr = arena_array(r_mult.arena, r_mult.arena.int_ty);
+  r_pred = arena_func(r_arr.arena, [r_arr.arena.int_ty], r_arr.arena.bool_ty);
+  r_key = arena_func(r_pred.arena, [r_pred.arena.int_ty], r_pred.arena.int_ty);
+  r_bin = arena_func(r_key.arena, [r_key.arena.int_ty, r_key.arena.int_ty], r_key.arena.int_ty);
+  env1 = env0 with { arena = r_bin.arena };
+  (e1, p1) = check_pred_search(
+    env1,
+    it2,
+    r_none.id,
+    r_mult.id,
+    "find",
+    r_arr.id,
+    [mk_arg(r_pred.id, sp)],
+    sp,
+  );
+  (e2, p2) = check_pred_search(
+    e1,
+    it2,
+    r_none.id,
+    r_mult.id,
+    "findEntry",
+    r_arr.id,
+    [mk_arg(r_pred.id, sp)],
+    sp,
+  );
+  (e3, p3) = check_pred_search(e2, it2, r_none.id, r_mult.id, "only", r_arr.id, [mk_arg(r_pred.id, sp)], sp);
+  (e4, fm) = check_find_map(e3, it2, r_none.id, r_arr.id, [mk_arg(r_key.id, sp)], sp);
+  (e5, ex) = check_extrema_by(e4, it2, "argMax", r_arr.id, [mk_arg(r_key.id, sp)], sp);
+  (e6, tk) = check_top_bottom_k(
+    e5,
+    it2,
+    "topK",
+    r_arr.id,
+    [mk_arg(e5.arena.int_ty, sp), mk_arg(r_key.id, sp)],
+    sp,
+  );
+  (e7, bk) = check_top_bottom_k(e6, it2, "bottomK", r_arr.id, [mk_arg(e6.arena.int_ty, sp)], sp);
+  (e8, fr) = check_foldr_method(e7, it2, r_arr.id, [mk_arg(e7.arena.int_ty, sp), mk_arg(r_bin.id, sp)], sp);
+  (e9, r1) = check_reduce_method(e8, it2, r_arr.id, [mk_arg(r_bin.id, sp)], sp);
+  (e10, r2) = check_reduce_method(e9, it2, r_arr.id, [mk_arg(r_bin.id, sp), mk_arg(e9.arena.int_ty, sp)], sp);
+  if p1 is #none || p2 is #none || p3 is #none || fm is #none { 11 } else if ex is #none
+    || tk is #none
+    || bk is #none { 12 } else if fr is #none || r1 is #none || r2 is #none { 13 } else if e10.diags.len
+    != 0 { 14 } else { 0 }
+}
+
+/// Entrypoint running all Wave Q2 selfhost parity tests; returns `0` on full pass.
+main() -> int {
+  c1 = test_search_fields_and_props();
+  if c1 != 0 { c1 } else { test_coll_search_methods() }
+}

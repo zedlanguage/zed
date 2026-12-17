@@ -1,0 +1,296 @@
+//! ZIR lowering for Wave Q2 extrema operations (`.min`, `.max`, `.minMax`, `.minBy`, `.maxBy`, `.argMin`,
+//! `.argMax`, `design/03-03` section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_corpus/extrema.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import zir.ir_ops.{PrimOp};
+
+import check.coll_search.{CollSearchOp};
+
+import check.elab.lower_coll_corpus.{
+  bool_f,
+  call_cb,
+  emit_atom,
+  emit_int,
+  extract_kv,
+  guard_non_atom,
+  int_f,
+  key_at,
+};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+/// Emits the `Theta` loop scanning `vals[1..len]` for `.min` or `.max`.
+local emit_minmax_theta(
+  c: ZirLowerer,
+  br_loop: RegionId,
+  vals: ValueId,
+  len: ValueId,
+  one: ValueId,
+  first: ValueId,
+  cmp_op: PrimOp,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, th, tp) = zir_create_region(c, #thetaBody, [param_spec_new(int_f()), param_spec_new(fact)]);
+  idx = tp[0] else #outOfBounds -> 0;
+  best = tp[1] else #outOfBounds -> 0;
+  (c2, cand) = zir_emit_prim(c1, th, #arrayGet, [vals, idx], fact, span);
+  (c3, better) = zir_emit_prim(c2, th, cmp_op, [cand, best], bool_f(), span);
+  (c4, bk, _) = zir_create_region(c3, #gammaBranch, []);
+  c5 = zir_set_region_results(c4, bk, [best]);
+  (c6, bt, _) = zir_create_region(c5, #gammaBranch, []);
+  c7 = zir_set_region_results(c6, bt, [cand]);
+  (c8, next_best) = zir_emit_gamma(c7, th, better, [], [bk, bt], fact, span);
+  (c9, one_t) = emit_int(c8, th, 1, span);
+  (c10, next_idx) = zir_emit_prim(c9, th, #add, [idx, one_t], int_f(), span);
+  (c11, cont) = zir_emit_prim(c10, th, #lt, [next_idx, len], bool_f(), span);
+  c12 = zir_set_region_results(c11, th, [cont, next_idx, next_best]);
+  (c13, outs) = zir_emit_theta(c12, br_loop, th, [one, first], [int_f(), fact], span);
+  (c13, outs[1] else #outOfBounds -> first)
+}
+
+/// Emits ZIR lowering for `.min` (`is_min == true`) or `.max`.
+emit_zir_minmax_elem(ctx: ZirLowerer, is_min: bool, coll: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  reg = ctx.cur_region;
+  cmp_op: PrimOp = if is_min then #lt else #gt;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br) -> {
+      (c1, vals) = zir_emit_prim(c, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+      (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], int_f(), span);
+      (c3, zero) = emit_int(c2, br, 0, span);
+      (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
+      (c5, br_emp, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, emp) = emit_atom(c5, br_emp, "empty", span);
+      c7 = zir_set_region_results(c6, br_emp, [emp]);
+      (c8, br_run, _) = zir_create_region(c7, #gammaBranch, []);
+      (c9, first) = zir_emit_prim(c8, br_run, #arrayGet, [vals, zero], fact, span);
+      (c10, one) = emit_int(c9, br_run, 1, span);
+      (c11, has_more) = zir_emit_prim(c10, br_run, #lt, [one, len], bool_f(), span);
+      (c12, br_one, _) = zir_create_region(c11, #gammaBranch, []);
+      c13 = zir_set_region_results(c12, br_one, [first]);
+      (c14, br_loop, _) = zir_create_region(c13, #gammaBranch, []);
+      (c15, loop_v) = emit_minmax_theta(c14, br_loop, vals, len, one, first, cmp_op, fact, span);
+      c16 = zir_set_region_results(c15, br_loop, [loop_v]);
+      (c17, run_v) = zir_emit_gamma(c16, br_run, has_more, [], [br_one, br_loop], fact, span);
+      c18 = zir_set_region_results(c17, br_run, [run_v]);
+      zir_emit_gamma(c18, br, has_any, [], [br_emp, br_run], fact, span)
+    },
+  )
+}
+
+/// Emits the `Theta` loop scanning `vals[1..len]` for `.minMax`.
+local emit_min_max_pair_theta(
+  c: ZirLowerer,
+  br_loop: RegionId,
+  vals: ValueId,
+  len: ValueId,
+  one: ValueId,
+  first: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c1, th, tp) = zir_create_region(
+    c,
+    #thetaBody,
+    [param_spec_new(int_f()), param_spec_new(unk), param_spec_new(unk)],
+  );
+  idx = tp[0] else #outOfBounds -> 0;
+  cmin = tp[1] else #outOfBounds -> 0;
+  cmax = tp[2] else #outOfBounds -> 0;
+  (c2, cand) = zir_emit_prim(c1, th, #arrayGet, [vals, idx], unk, span);
+  (c3, is_lt) = zir_emit_prim(c2, th, #lt, [cand, cmin], bool_f(), span);
+  (c4, b1, _) = zir_create_region(c3, #gammaBranch, []);
+  c5 = zir_set_region_results(c4, b1, [cmin]);
+  (c6, b2, _) = zir_create_region(c5, #gammaBranch, []);
+  c7 = zir_set_region_results(c6, b2, [cand]);
+  (c8, nmin) = zir_emit_gamma(c7, th, is_lt, [], [b1, b2], unk, span);
+  (c9, is_gt) = zir_emit_prim(c8, th, #gt, [cand, cmax], bool_f(), span);
+  (c10, b3, _) = zir_create_region(c9, #gammaBranch, []);
+  c11 = zir_set_region_results(c10, b3, [cmax]);
+  (c12, b4, _) = zir_create_region(c11, #gammaBranch, []);
+  c13 = zir_set_region_results(c12, b4, [cand]);
+  (c14, nmax) = zir_emit_gamma(c13, th, is_gt, [], [b3, b4], unk, span);
+  (c15, one_t) = emit_int(c14, th, 1, span);
+  (c16, ni) = zir_emit_prim(c15, th, #add, [idx, one_t], int_f(), span);
+  (c17, cont) = zir_emit_prim(c16, th, #lt, [ni, len], bool_f(), span);
+  c18 = zir_set_region_results(c17, th, [cont, ni, nmin, nmax]);
+  (c19, outs) = zir_emit_theta(c18, br_loop, th, [one, first, first], [int_f(), unk, unk], span);
+  fmin = outs[1] else #outOfBounds -> first;
+  fmax = outs[2] else #outOfBounds -> first;
+  zir_emit_prim(c19, br_loop, #tupleMake, [fmin, fmax], fact, span)
+}
+
+/// Emits ZIR lowering for `.minMax` returning `(min, max) | #empty`.
+emit_zir_min_max_pair(ctx: ZirLowerer, coll: ValueId, fact: EdgeFact, span: Span) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  unk = edge_fact_unknown();
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br) -> {
+      (c1, vals) = zir_emit_prim(c, br, #seqOrderedValues, [coll], unk, span);
+      (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], int_f(), span);
+      (c3, zero) = emit_int(c2, br, 0, span);
+      (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
+      (c5, br_emp, _) = zir_create_region(c4, #gammaBranch, []);
+      (c6, emp) = emit_atom(c5, br_emp, "empty", span);
+      c7 = zir_set_region_results(c6, br_emp, [emp]);
+      (c8, br_run, _) = zir_create_region(c7, #gammaBranch, []);
+      (c9, first) = zir_emit_prim(c8, br_run, #arrayGet, [vals, zero], unk, span);
+      (c10, one) = emit_int(c9, br_run, 1, span);
+      (c11, has_more) = zir_emit_prim(c10, br_run, #lt, [one, len], bool_f(), span);
+      (c12, br_one, _) = zir_create_region(c11, #gammaBranch, []);
+      (c13, p0) = zir_emit_prim(c12, br_one, #tupleMake, [first, first], fact, span);
+      c14 = zir_set_region_results(c13, br_one, [p0]);
+      (c15, br_loop, _) = zir_create_region(c14, #gammaBranch, []);
+      (c16, pair) = emit_min_max_pair_theta(c15, br_loop, vals, len, one, first, fact, span);
+      c17 = zir_set_region_results(c16, br_loop, [pair]);
+      (c18, run_v) = zir_emit_gamma(c17, br_run, has_more, [], [br_one, br_loop], fact, span);
+      c19 = zir_set_region_results(c18, br_run, [run_v]);
+      zir_emit_gamma(c19, br, has_any, [], [br_emp, br_run], fact, span)
+    },
+  )
+}
+
+/// Emits the `Theta` loop scanning `vals[1..len]` for `.minBy`/`.maxBy`/`.argMin`/`.argMax`.
+local emit_extrema_by_theta(
+  c: ZirLowerer,
+  br_loop: RegionId,
+  op: CollSearchOp,
+  cmp_op: PrimOp,
+  ret_key: bool,
+  cb: ValueId,
+  keys: ValueId | #none,
+  vals: ValueId,
+  len: ValueId,
+  one: ValueId,
+  s0: ValueId,
+  b0: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  unk = edge_fact_unknown();
+  (c1, th, tp) = zir_create_region(
+    c,
+    #thetaBody,
+    [param_spec_new(int_f()), param_spec_new(unk), param_spec_new(fact)],
+  );
+  idx = tp[0] else #outOfBounds -> 0;
+  bscore = tp[1] else #outOfBounds -> 0;
+  bout = tp[2] else #outOfBounds -> 0;
+  (c2, el) = zir_emit_prim(c1, th, #arrayGet, [vals, idx], unk, span);
+  (c3, sc) = call_cb(c2, th, cb, op.two_arg, keys, el, idx, op.key_kind, unk, span);
+  (c4, cand_out) = if ret_key { key_at(c3, th, keys, el, idx, op.key_kind, span) } else { (c3, el) };
+  (c5, better) = zir_emit_prim(c4, th, cmp_op, [sc, bscore], bool_f(), span);
+  (c6, bs_k, _) = zir_create_region(c5, #gammaBranch, []);
+  c7 = zir_set_region_results(c6, bs_k, [bscore]);
+  (c8, bs_t, _) = zir_create_region(c7, #gammaBranch, []);
+  c9 = zir_set_region_results(c8, bs_t, [sc]);
+  (c10, nscore) = zir_emit_gamma(c9, th, better, [], [bs_k, bs_t], unk, span);
+  (c11, bo_k, _) = zir_create_region(c10, #gammaBranch, []);
+  c12 = zir_set_region_results(c11, bo_k, [bout]);
+  (c13, bo_t, _) = zir_create_region(c12, #gammaBranch, []);
+  c14 = zir_set_region_results(c13, bo_t, [cand_out]);
+  (c15, nout) = zir_emit_gamma(c14, th, better, [], [bo_k, bo_t], fact, span);
+  (c16, one_t) = emit_int(c15, th, 1, span);
+  (c17, ni) = zir_emit_prim(c16, th, #add, [idx, one_t], int_f(), span);
+  (c18, cont) = zir_emit_prim(c17, th, #lt, [ni, len], bool_f(), span);
+  c19 = zir_set_region_results(c18, th, [cont, ni, nscore, nout]);
+  (c20, outs) = zir_emit_theta(c19, br_loop, th, [one, s0, b0], [int_f(), unk, fact], span);
+  (c20, outs[2] else #outOfBounds -> b0)
+}
+
+/// Emits ZIR lowering for `.minBy`, `.maxBy`, `.argMin`, and `.argMax`.
+emit_zir_extrema_by(
+  ctx: ZirLowerer,
+  op: CollSearchOp,
+  coll: ValueId,
+  cb: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  unk = edge_fact_unknown();
+  cmp_op: PrimOp = match op.kind { #minBy -> #lt, #argMin -> #lt, _ -> #gt };
+  ret_key = match op.kind { #argMin -> true, #argMax -> true, _ -> false };
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      cb,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, keys, vals, len) = extract_kv(c1, br, coll, op.key_kind, span);
+        (c3, zero) = emit_int(c2, br, 0, span);
+        (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
+        (c5, br_emp, _) = zir_create_region(c4, #gammaBranch, []);
+        (c6, emp) = emit_atom(c5, br_emp, "empty", span);
+        c7 = zir_set_region_results(c6, br_emp, [emp]);
+        (c8, br_run, _) = zir_create_region(c7, #gammaBranch, []);
+        (c9, e0) = zir_emit_prim(c8, br_run, #arrayGet, [vals, zero], unk, span);
+        (c10, s0) = call_cb(c9, br_run, cb, op.two_arg, keys, e0, zero, op.key_kind, unk, span);
+        out_f = if ret_key && op.key_kind == #index then int_f() else unk;
+        (c11, b0) = if ret_key { key_at(c10, br_run, keys, e0, zero, op.key_kind, span) } else { (c10, e0) };
+        (c12, one) = emit_int(c11, br_run, 1, span);
+        (c13, has_more) = zir_emit_prim(c12, br_run, #lt, [one, len], bool_f(), span);
+        (c14, br_one, _) = zir_create_region(c13, #gammaBranch, []);
+        c15 = zir_set_region_results(c14, br_one, [b0]);
+        (c16, br_loop, _) = zir_create_region(c15, #gammaBranch, []);
+        (c17, best) = emit_extrema_by_theta(
+          c16,
+          br_loop,
+          op,
+          cmp_op,
+          ret_key,
+          cb,
+          keys,
+          vals,
+          len,
+          one,
+          s0,
+          b0,
+          out_f,
+          span,
+        );
+        c18 = zir_set_region_results(c17, br_loop, [best]);
+        (c19, run_v) = zir_emit_gamma(c18, br_run, has_more, [], [br_one, br_loop], out_f, span);
+        c20 = zir_set_region_results(c19, br_run, [run_v]);
+        zir_emit_gamma(c20, br, has_any, [], [br_emp, br_run], fact, span)
+      },
+    ),
+  )
+}

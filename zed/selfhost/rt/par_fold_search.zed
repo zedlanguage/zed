@@ -1,0 +1,306 @@
+//! Parallel witness search with deterministic ordered prefix/suffix cancellation (`find`, `findLast`), full
+//! cancellation (`findAny`), immediate second-match cancellation (`only(p)`), plus right-fold and parallel
+//! reduce mirrors over `CancelGroup` (`design/03-03` section 3.4.1).
+//!
+//! Mirrors: crates/zed-rt/src/par_fold/par_search.rs
+
+import rt.cancel_group.{CancelGroup, cancel_group_cancel, cancel_group_new};
+
+/// Default chunk count upper bound when splitting search work across worker lanes.
+DEFAULT_PAR_SEARCH_CHUNKS = 8;
+
+/// Minimum chunk size per worker lane to avoid tiny-task overhead.
+MIN_PAR_SEARCH_CHUNK = 64;
+
+/// Default element-count threshold above which parallel chunked search activates.
+PAR_SEARCH_THRESHOLD = 512;
+
+/// Witness search cancellation mode (`design/03-03` section 3.4.1).
+type ParSearchMode = #first | #last | #any | #only;
+
+/// Outcome of a witness search across `0..len`.
+type ParSearchOutcome = #found(int, int) | #none | #multiple;
+
+/// Execution report returned by [par_search_exec].
+struct ParSearchExecReport { outcome: ParSearchOutcome, visits: int, ran_parallel: bool, chunks_used: int }
+
+/// Computes the half-open `[start, end)` bounds for [chunk_idx] out of [num_chunks] over [len].
+chunk_bounds(len: int, num_chunks: int, chunk_idx: int) -> (int, int) {
+  base = len div num_chunks else #divByZero -> 0;
+  rem = len mod num_chunks else #divByZero -> 0;
+  start = chunk_idx * base + (if chunk_idx < rem then chunk_idx else rem);
+  extra = if chunk_idx < rem then 1 else 0;
+  (start, start + base + extra)
+}
+
+/// Returns `true` iff a search of [len] items across [workers] should run in parallel chunks.
+par_search_should_parallelize(len: int, workers: int) -> bool = len >= PAR_SEARCH_THRESHOLD
+  && workers > 1
+  && len div MIN_PAR_SEARCH_CHUNK > 1;
+
+/// Cancels lanes `[from_lane..to_lane)` in [g] using functional record update.
+local cancel_lane_range(g: CancelGroup, from_lane: int, to_lane: int) -> CancelGroup {
+  if from_lane >= to_lane { g } else {
+    next_lanes = loop i {
+      initial .out: [bool] = [];
+      while i < g.lane_cancelled.len;
+      cur = g.lane_cancelled[i] else #outOfBounds -> false;
+      out' = out.push(cur || i >= from_lane && i < to_lane);
+    }.out;
+    g with { lane_cancelled = next_lanes }
+  }
+}
+
+/// Returns `true` iff lane [lane] is cancelled in [g].
+local lane_is_cancelled(g: CancelGroup, lane: int) -> bool = g.root_cancelled
+  || (g.lane_cancelled[lane] else #outOfBounds -> true);
+
+/// Scans `[start..end)` forward until the first matching witness.
+local scan_chunk_fwd(start: int, end: int, eval: int -> int | #none) -> (ParSearchOutcome, int) {
+  st = loop {
+    initial idx = start;
+    initial .out: ParSearchOutcome = #none;
+    initial .visits = 0;
+    while idx < end && out is #none;
+    visits' = visits + 1;
+    out' = match eval(idx) { #none -> out, v -> #found(idx, v) };
+    idx' = idx + 1;
+  };
+  (st.out, st.visits)
+}
+
+/// Scans `[start..end)` in reverse until the last matching witness.
+local scan_chunk_rev(start: int, end: int, eval: int -> int | #none) -> (ParSearchOutcome, int) {
+  st = loop {
+    initial idx = end;
+    initial .out: ParSearchOutcome = #none;
+    initial .visits = 0;
+    while idx > start && out is #none;
+    pos = idx - 1;
+    idx' = pos;
+    visits' = visits + 1;
+    out' = match eval(pos) { #none -> out, v -> #found(pos, v) };
+  };
+  (st.out, st.visits)
+}
+
+/// Scans `[start..end)` forward for a unique match, stopping early on `#multiple`.
+local scan_chunk_only(start: int, end: int, eval: int -> int | #none) -> (ParSearchOutcome, int) {
+  st = loop {
+    initial idx = start;
+    initial .out: ParSearchOutcome = #none;
+    initial .visits = 0;
+    while idx < end && !(out is #multiple);
+    visits' = visits + 1;
+    out' = match eval(idx) {
+      #none -> out,
+      v -> match out { #none -> #found(idx, v), #found(_, _) -> #multiple, #multiple -> #multiple },
+    };
+    idx' = idx + 1;
+  };
+  (st.out, st.visits)
+}
+
+/// Evaluates one chunk `[start..end)` under [mode], updating [g] cancellation lanes on match.
+local eval_chunk_lane(
+  g: CancelGroup,
+  lane: int,
+  num_chunks: int,
+  start: int,
+  end: int,
+  mode: ParSearchMode,
+  eval: int -> int | #none,
+) -> (CancelGroup, ParSearchOutcome, int) {
+  if lane_is_cancelled(g, lane) { (g, #none, 0) } else {
+    match mode {
+      #first -> {
+        (out, visits) = scan_chunk_fwd(start, end, eval);
+        g1 = if out is #found(_, _) then cancel_lane_range(g, lane + 1, num_chunks) else g;
+        (g1, out, visits)
+      },
+      #last -> {
+        (out, visits) = scan_chunk_rev(start, end, eval);
+        g1 = if out is #found(_, _) then cancel_lane_range(g, 0, lane) else g;
+        (g1, out, visits)
+      },
+      #any -> {
+        (out, visits) = scan_chunk_fwd(start, end, eval);
+        g1 = if out is #found(_, _) then cancel_group_cancel(g) else g;
+        (g1, out, visits)
+      },
+      #only -> {
+        (out, visits) = scan_chunk_only(start, end, eval);
+        g1 = if out is #multiple then cancel_group_cancel(g) else g;
+        (g1, out, visits)
+      },
+    }
+  }
+}
+
+/// Merges per-chunk outcomes in canonical order matching Rust `merge_parallel_results`.
+merge_chunk_results(mode: ParSearchMode, raw: [ParSearchOutcome]) -> ParSearchOutcome = match mode {
+  #last -> loop {
+    initial idx = raw.len;
+    initial .out: ParSearchOutcome = #none;
+    while idx > 0 && out is #none;
+    pos = idx - 1;
+    idx' = pos;
+    cur = raw[pos] else #outOfBounds -> #none;
+    if cur is #found(_, _) {
+      out' = cur;
+    };
+  }.out,
+  #only -> loop i {
+    initial .out: ParSearchOutcome = #none;
+    while i < raw.len && !(out is #multiple);
+    cur = raw[i] else #outOfBounds -> #none;
+    out' = match cur {
+      #none -> out,
+      #multiple -> #multiple,
+      #found(k, v) -> match out { #none -> #found(k, v), #found(_, _) -> #multiple, #multiple -> #multiple },
+    };
+  }.out,
+  #first -> loop i {
+    initial .out: ParSearchOutcome = #none;
+    while i < raw.len && out is #none;
+    cur = raw[i] else #outOfBounds -> #none;
+    if cur is #found(_, _) {
+      out' = cur;
+    };
+  }.out,
+  #any -> loop i {
+    initial .out: ParSearchOutcome = #none;
+    while i < raw.len && out is #none;
+    cur = raw[i] else #outOfBounds -> #none;
+    if cur is #found(_, _) {
+      out' = cur;
+    };
+  }.out,
+};
+
+/// Executes a witness search over `0..len` using inline serial scan below [PAR_SEARCH_THRESHOLD] and
+/// `CancelGroup`-coordinated chunk lanes above threshold.
+par_search_exec(
+  len: int,
+  workers: int,
+  mode: ParSearchMode,
+  eval: int -> int | #none,
+) -> ParSearchExecReport {
+  if len <= 0 {
+    ParSearchExecReport(outcome: #none, visits: 0, ran_parallel: false, chunks_used: 0)
+  } else if !par_search_should_parallelize(len, workers) {
+    (out, visits) = match mode {
+      #first -> scan_chunk_fwd(0, len, eval),
+      #any -> scan_chunk_fwd(0, len, eval),
+      #last -> scan_chunk_rev(0, len, eval),
+      #only -> scan_chunk_only(0, len, eval),
+    };
+    ParSearchExecReport(outcome: out, visits:, ran_parallel: false, chunks_used: 1)
+  } else {
+    max_by_min = len div MIN_PAR_SEARCH_CHUNK;
+    cap = if max_by_min < DEFAULT_PAR_SEARCH_CHUNKS then max_by_min else DEFAULT_PAR_SEARCH_CHUNKS;
+    num_chunks = if cap < 2 then 2 else cap;
+    g0 = cancel_group_new(num_chunks);
+    st = if mode is #last {
+      loop {
+        initial idx = num_chunks;
+        initial .g = g0;
+        initial .outs: [ParSearchOutcome] = [];
+        initial .visits = 0;
+        while idx > 0;
+        lane = idx - 1;
+        idx' = lane;
+        (s, e) = chunk_bounds(len, num_chunks, lane);
+        (g1, o1, v1) = eval_chunk_lane(g, lane, num_chunks, s, e, mode, eval);
+        g' = g1;
+        outs' = outs.push(o1);
+        visits' = visits + v1;
+      }
+    } else {
+      loop lane {
+        initial .g = g0;
+        initial .outs: [ParSearchOutcome] = [];
+        initial .visits = 0;
+        while lane < num_chunks;
+        (s, e) = chunk_bounds(len, num_chunks, lane);
+        (g1, o1, v1) = eval_chunk_lane(g, lane, num_chunks, s, e, mode, eval);
+        g' = g1;
+        outs' = outs.push(o1);
+        visits' = visits + v1;
+      }
+    };
+    ordered = if mode is #last {
+      loop {
+        initial idx = st.outs.len;
+        initial .rev: [ParSearchOutcome] = [];
+        while idx > 0;
+        pos = idx - 1;
+        idx' = pos;
+        cur = st.outs[pos] else #outOfBounds -> #none;
+        rev' = rev.push(cur);
+      }.rev
+    } else { st.outs };
+    ParSearchExecReport(
+      outcome: merge_chunk_results(mode, ordered),
+      visits: st.visits,
+      ran_parallel: true,
+      chunks_used: num_chunks,
+    )
+  }
+}
+
+/// Evaluates right-to-left fold `.foldr(init, step)` over [xs] in strict reverse index order.
+par_foldr_exec(xs: [int], init: int, step: (int, int) -> int) -> int = loop {
+  initial idx = xs.len;
+  initial .acc = init;
+  while idx > 0;
+  pos = idx - 1;
+  idx' = pos;
+  elem = xs[pos] else #outOfBounds -> 0;
+  acc' = step(elem, acc);
+}.acc;
+
+/// Evaluates associative reduction `.reduce(op)` over [xs], returning `#empty` on empty input.
+par_reduce_exec(xs: [int], workers: int, op: (int, int) -> int) -> int | #empty {
+  if xs.len == 0 { #empty } else if xs.len == 1 {
+    xs[0] else #outOfBounds -> #empty
+  } else if !par_search_should_parallelize(xs.len, workers) {
+    seed = xs[0] else #outOfBounds -> 0;
+    loop {
+      initial idx = 1;
+      initial .acc = seed;
+      while idx < xs.len;
+      cur = xs[idx] else #outOfBounds -> 0;
+      acc' = op(acc, cur);
+      idx' = idx + 1;
+    }.acc
+  } else {
+    max_by_min = xs.len div MIN_PAR_SEARCH_CHUNK;
+    cap = if max_by_min < DEFAULT_PAR_SEARCH_CHUNKS then max_by_min else DEFAULT_PAR_SEARCH_CHUNKS;
+    num_chunks = if cap < 2 then 2 else cap;
+    partials = loop lane {
+      initial .out: [int] = [];
+      while lane < num_chunks;
+      (s, e) = chunk_bounds(xs.len, num_chunks, lane);
+      first_v = xs[s] else #outOfBounds -> 0;
+      chunk_acc = loop {
+        initial idx = s + 1;
+        initial .acc = first_v;
+        while idx < e;
+        cur = xs[idx] else #outOfBounds -> 0;
+        acc' = op(acc, cur);
+        idx' = idx + 1;
+      }.acc;
+      out' = out.push(chunk_acc);
+    }.out;
+    seed = partials[0] else #outOfBounds -> 0;
+    loop {
+      initial idx = 1;
+      initial .acc = seed;
+      while idx < partials.len;
+      cur = partials[idx] else #outOfBounds -> 0;
+      acc' = op(acc, cur);
+      idx' = idx + 1;
+    }.acc
+  }
+}

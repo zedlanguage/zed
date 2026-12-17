@@ -1,0 +1,259 @@
+//! `zed-kernel` reference oracle lowering for Wave Q2 extrema operations (`.min`, `.max`, `.minMax`,
+//! `.minBy`, `.maxBy`, `.argMin`, `.argMax`).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus/extrema.rs
+
+import check.coll_search.{CollSearchOp, SearchKind};
+
+import check.elab.kernel_bridge_coll.patch.{emit_kcounted_gen};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
+
+import check.elab.kernel_coll_corpus.{
+  katom,
+  kcall_cb,
+  kguard_non_atom,
+  kif,
+  kkey_at,
+  klet,
+  klit_int,
+  kprim,
+  ktget,
+  ktup,
+  kvar,
+  with_kv_bindings,
+};
+
+import intern.interner.{SymId};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+/// Emits one counted-loop step for `.min` / `.max` element comparison.
+local emit_kminmax_step(c: KernelLowerer, cmp: Prim, vs: SymId, idx: TermId, best: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, b_s) = kfresh_sym(c);
+  (c2, e_s) = kfresh_sym(c1);
+  (c3, o2) = klit_int(c2, 1, span);
+  (c4, pos) = kprim(c3, #add, [idx, o2], span);
+  (c5, vv) = kvar(c4, vs, span);
+  (c6, el) = kprim(c5, #tupleGet, [vv, pos], span);
+  (c7, ev1) = kvar(c6, e_s, span);
+  (c8, bv1) = kvar(c7, b_s, span);
+  (c9, better) = kprim(c8, cmp, [ev1, bv1], span);
+  (c10, ev2) = kvar(c9, e_s, span);
+  (c11, bv2) = kvar(c10, b_s, span);
+  (c12, sel) = kif(c11, better, ev2, bv2, span);
+  (c13, w_e) = klet(c12, e_s, el, sel, span);
+  klet(c13, b_s, best, w_e, span)
+}
+
+/// Emits kernel lowering for `.min` ([is_min] = `true`) or `.max` ([is_min] = `false`).
+emit_kminmax_elem(ctx: KernelLowerer, is_min: bool, coll: TermId, span: Span) -> (KernelLowerer, TermId) {
+  cmp: Prim = if is_min then #lt else #gt;
+  kguard_non_atom(
+    ctx,
+    coll,
+    span,
+    (c, cs) -> with_kv_bindings(
+      c,
+      cs,
+      #index,
+      span,
+      (c1, _ks, vs, ls) -> {
+        (c2, z0) = klit_int(c1, 0, span);
+        (c3, lv0) = kvar(c2, ls, span);
+        (c4, has_any) = kprim(c3, #lt, [z0, lv0], span);
+        (c5, vv0) = kvar(c4, vs, span);
+        (c6, z1) = klit_int(c5, 0, span);
+        (c7, first) = kprim(c6, #tupleGet, [vv0, z1], span);
+        (c8, lv1) = kvar(c7, ls, span);
+        (c9, one) = klit_int(c8, 1, span);
+        (c10, rem) = kprim(c9, #sub, [lv1, one], span);
+        (c11, lp) = emit_kcounted_gen(
+          c10,
+          rem,
+          first,
+          span,
+          (ca, i, best) -> emit_kminmax_step(ca, cmp, vs, i, best, span),
+        );
+        (c12, emp) = katom(c11, "empty", span);
+        kif(c12, has_any, lp, emp, span)
+      },
+    ),
+  )
+}
+
+/// Emits one counted-loop step for `.minMax` maintaining `(min, max)`.
+local emit_kminmax_pair_step(c: KernelLowerer, vs: SymId, idx: TermId, st: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, s_s) = kfresh_sym(c);
+  (c2, e_s) = kfresh_sym(c1);
+  (c3, o2) = klit_int(c2, 1, span);
+  (c4, pos) = kprim(c3, #add, [idx, o2], span);
+  (c5, vv) = kvar(c4, vs, span);
+  (c6, el) = kprim(c5, #tupleGet, [vv, pos], span);
+  (c7, sv0) = kvar(c6, s_s, span);
+  (c8, cmin) = ktget(c7, sv0, 0, span);
+  (c9, sv1) = kvar(c8, s_s, span);
+  (c10, cmax) = ktget(c9, sv1, 1, span);
+  (c11, ev0) = kvar(c10, e_s, span);
+  (c12, lt) = kprim(c11, #lt, [ev0, cmin], span);
+  (c13, ev1) = kvar(c12, e_s, span);
+  (c14, sv2) = kvar(c13, s_s, span);
+  (c15, cmin2) = ktget(c14, sv2, 0, span);
+  (c16, nmin) = kif(c15, lt, ev1, cmin2, span);
+  (c17, ev2) = kvar(c16, e_s, span);
+  (c18, gt) = kprim(c17, #gt, [ev2, cmax], span);
+  (c19, ev3) = kvar(c18, e_s, span);
+  (c20, sv3) = kvar(c19, s_s, span);
+  (c21, cmax2) = ktget(c20, sv3, 1, span);
+  (c22, nmax) = kif(c21, gt, ev3, cmax2, span);
+  (c23, nxt) = ktup(c22, [nmin, nmax], span);
+  (c24, w_e) = klet(c23, e_s, el, nxt, span);
+  klet(c24, s_s, st, w_e, span)
+}
+
+/// Emits kernel lowering for `.minMax` returning `(min, max) | #empty`.
+emit_kmin_max_pair(ctx: KernelLowerer, coll: TermId, span: Span) -> (KernelLowerer, TermId) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, cs) -> with_kv_bindings(
+    c,
+    cs,
+    #index,
+    span,
+    (c1, _ks, vs, ls) -> {
+      (c2, z0) = klit_int(c1, 0, span);
+      (c3, lv0) = kvar(c2, ls, span);
+      (c4, has_any) = kprim(c3, #lt, [z0, lv0], span);
+      (c5, f_s) = kfresh_sym(c4);
+      (c6, vv0) = kvar(c5, vs, span);
+      (c7, z1) = klit_int(c6, 0, span);
+      (c8, first) = kprim(c7, #tupleGet, [vv0, z1], span);
+      (c9, fv1) = kvar(c8, f_s, span);
+      (c10, fv2) = kvar(c9, f_s, span);
+      (c11, init) = ktup(c10, [fv1, fv2], span);
+      (c12, lv1) = kvar(c11, ls, span);
+      (c13, one) = klit_int(c12, 1, span);
+      (c14, rem) = kprim(c13, #sub, [lv1, one], span);
+      (c15, lp) = emit_kcounted_gen(
+        c14,
+        rem,
+        init,
+        span,
+        (ca, i, st) -> emit_kminmax_pair_step(ca, vs, i, st, span),
+      );
+      (c16, run) = klet(c15, f_s, first, lp, span);
+      (c17, emp) = katom(c16, "empty", span);
+      kif(c17, has_any, run, emp, span)
+    },
+  ),
+);
+
+/// Emits one counted-loop step for keyed extrema (`.minBy`, `.maxBy`, `.argMin`, `.argMax`).
+local emit_kextrema_by_step(
+  c: KernelLowerer,
+  op: CollSearchOp,
+  cmp: Prim,
+  ret_key: bool,
+  fs: SymId,
+  ks: SymId | #none,
+  vs: SymId,
+  idx: TermId,
+  st: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, st_s) = kfresh_sym(c);
+  (c2, pos_s) = kfresh_sym(c1);
+  (c3, el_s) = kfresh_sym(c2);
+  (c4, sc_s) = kfresh_sym(c3);
+  (c5, o2) = klit_int(c4, 1, span);
+  (c6, pos) = kprim(c5, #add, [idx, o2], span);
+  (c7, vv) = kvar(c6, vs, span);
+  (c8, pv) = kvar(c7, pos_s, span);
+  (c9, el) = kprim(c8, #tupleGet, [vv, pv], span);
+  (c10, sc) = kcall_cb(c9, fs, op.two_arg, ks, el_s, pos_s, op.key_kind, span);
+  (c11, sv0) = kvar(c10, st_s, span);
+  (c12, bsc) = ktget(c11, sv0, 0, span);
+  (c13, scv0) = kvar(c12, sc_s, span);
+  (c14, better) = kprim(c13, cmp, [scv0, bsc], span);
+  (c15, cand_out) = if ret_key { kkey_at(c14, ks, el_s, pos_s, op.key_kind, span) } else {
+    kvar(c14, el_s, span)
+  };
+  (c16, scv1) = kvar(c15, sc_s, span);
+  (c17, take) = ktup(c16, [scv1, cand_out], span);
+  (c18, sv1) = kvar(c17, st_s, span);
+  (c19, sel) = kif(c18, better, take, sv1, span);
+  (c20, w_sc) = klet(c19, sc_s, sc, sel, span);
+  (c21, w_el) = klet(c20, el_s, el, w_sc, span);
+  (c22, w_pos) = klet(c21, pos_s, pos, w_el, span);
+  klet(c22, st_s, st, w_pos, span)
+}
+
+/// Emits kernel lowering for keyed extrema (`.minBy`, `.maxBy`, `.argMin`, `.argMax`).
+emit_kextrema_by(ctx: KernelLowerer, op: CollSearchOp, coll: TermId, cb: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  cmp: Prim = if op.kind is #minBy || op.kind is #argMin then #lt else #gt;
+  ret_key = op.kind is #argMin || op.kind is #argMax;
+  kguard_non_atom(
+    ctx,
+    coll,
+    span,
+    (c, cs) -> kguard_non_atom(
+      c,
+      cb,
+      span,
+      (c1, fs) -> with_kv_bindings(
+        c1,
+        cs,
+        op.key_kind,
+        span,
+        (c2, ks, vs, ls) -> {
+          (c3, z0) = klit_int(c2, 0, span);
+          (c4, lv0) = kvar(c3, ls, span);
+          (c5, has_any) = kprim(c4, #lt, [z0, lv0], span);
+          (c6, p0_s) = kfresh_sym(c5);
+          (c7, e0_s) = kfresh_sym(c6);
+          (c8, res_s) = kfresh_sym(c7);
+          (c9, vv0) = kvar(c8, vs, span);
+          (c10, p0v) = kvar(c9, p0_s, span);
+          (c11, e0) = kprim(c10, #tupleGet, [vv0, p0v], span);
+          (c12, s0) = kcall_cb(c11, fs, op.two_arg, ks, e0_s, p0_s, op.key_kind, span);
+          (c13, b0) = if ret_key { kkey_at(c12, ks, e0_s, p0_s, op.key_kind, span) } else {
+            kvar(c12, e0_s, span)
+          };
+          (c14, init) = ktup(c13, [s0, b0], span);
+          (c15, lv1) = kvar(c14, ls, span);
+          (c16, one) = klit_int(c15, 1, span);
+          (c17, rem) = kprim(c16, #sub, [lv1, one], span);
+          (c18, lp) = emit_kcounted_gen(
+            c17,
+            rem,
+            init,
+            span,
+            (ca, i, st) -> emit_kextrema_by_step(ca, op, cmp, ret_key, fs, ks, vs, i, st, span),
+          );
+          (c19, rv) = kvar(c18, res_s, span);
+          (c20, out) = ktget(c19, rv, 1, span);
+          (c21, w_res) = klet(c20, res_s, lp, out, span);
+          (c22, w_e0) = klet(c21, e0_s, e0, w_res, span);
+          (c23, z1) = klit_int(c22, 0, span);
+          (c24, run) = klet(c23, p0_s, z1, w_e0, span);
+          (c25, emp) = katom(c24, "empty", span);
+          kif(c25, has_any, run, emp, span)
+        },
+      ),
+    ),
+  )
+}

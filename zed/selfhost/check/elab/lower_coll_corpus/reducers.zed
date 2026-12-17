@@ -1,0 +1,166 @@
+//! ZIR lowering for Wave Q2 collection reducers (`.foldr`, `.reduce(op, init)`, `.reduce(op)`).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_corpus/reducers.rs
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{ValueId};
+
+import check.elab.lower_coll_corpus.{bool_f, emit_atom, emit_counted_theta, emit_int, guard_non_atom, int_f};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_apply,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+/// Emits right-to-left ZIR `Theta` lowering for `.foldr(init, step_fn)`.
+emit_zir_foldr(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  init: ValueId,
+  step_fn: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      step_fn,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, vals) = zir_emit_prim(c1, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+        (c3, len) = zir_emit_prim(c2, br, #arrayLen, [vals], int_f(), span);
+        (c4, zero) = emit_int(c3, br, 0, span);
+        (c5, has_any) = zir_emit_prim(c4, br, #lt, [zero, len], bool_f(), span);
+        (c6, br_skip, _) = zir_create_region(c5, #gammaBranch, []);
+        c7 = zir_set_region_results(c6, br_skip, [init]);
+        (c8, br_run, _) = zir_create_region(c7, #gammaBranch, []);
+        (c9, one) = emit_int(c8, br_run, 1, span);
+        (c10, start) = zir_emit_prim(c9, br_run, #sub, [len, one], int_f(), span);
+        (c11, th, tp) = zir_create_region(c10, #thetaBody, [param_spec_new(int_f()), param_spec_new(fact)]);
+        idx = tp[0] else #outOfBounds -> 0;
+        acc = tp[1] else #outOfBounds -> 0;
+        (c12, elem) = zir_emit_prim(c11, th, #arrayGet, [vals, idx], edge_fact_unknown(), span);
+        (c13, next_acc) = zir_emit_apply(c12, th, #indirect, [step_fn, elem, acc], fact, span);
+        (c14, one_t) = emit_int(c13, th, 1, span);
+        (c15, next_idx) = zir_emit_prim(c14, th, #sub, [idx, one_t], int_f(), span);
+        (c16, zt) = emit_int(c15, th, 0, span);
+        (c17, cont) = zir_emit_prim(c16, th, #ge, [next_idx, zt], bool_f(), span);
+        c18 = zir_set_region_results(c17, th, [cont, next_idx, next_acc]);
+        (c19, outs) = zir_emit_theta(c18, br_run, th, [start, init], [int_f(), fact], span);
+        c20 = zir_set_region_results(c19, br_run, [outs[1] else #outOfBounds -> init]);
+        zir_emit_gamma(c20, br, has_any, [], [br_skip, br_run], fact, span)
+      },
+    ),
+  )
+}
+
+/// Emits ZIR lowering for `.reduce(op_fn, init)`.
+emit_zir_reduce2(
+  ctx: ZirLowerer,
+  coll: ValueId,
+  op_fn: ValueId,
+  init: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      op_fn,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, vals) = zir_emit_prim(c1, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+        (c3, len) = zir_emit_prim(c2, br, #arrayLen, [vals], int_f(), span);
+        emit_counted_theta(
+          c3,
+          br,
+          len,
+          init,
+          fact,
+          span,
+          (ca, th, idx, acc) -> {
+            (ca1, elem) = zir_emit_prim(ca, th, #arrayGet, [vals, idx], edge_fact_unknown(), span);
+            zir_emit_apply(ca1, th, #indirect, [op_fn, acc, elem], fact, span)
+          },
+        )
+      },
+    ),
+  )
+}
+
+/// Emits ZIR lowering for `.reduce(op_fn)`, returning `#empty` on empty collections.
+emit_zir_reduce1(ctx: ZirLowerer, coll: ValueId, op_fn: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  reg = ctx.cur_region;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      op_fn,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, vals) = zir_emit_prim(c1, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+        (c3, len) = zir_emit_prim(c2, br, #arrayLen, [vals], int_f(), span);
+        (c4, zero) = emit_int(c3, br, 0, span);
+        (c5, has_any) = zir_emit_prim(c4, br, #lt, [zero, len], bool_f(), span);
+        (c6, br_emp, _) = zir_create_region(c5, #gammaBranch, []);
+        (c7, emp) = emit_atom(c6, br_emp, "empty", span);
+        c8 = zir_set_region_results(c7, br_emp, [emp]);
+        (c9, br_run, _) = zir_create_region(c8, #gammaBranch, []);
+        (c10, first) = zir_emit_prim(c9, br_run, #arrayGet, [vals, zero], fact, span);
+        (c11, one) = emit_int(c10, br_run, 1, span);
+        (c12, rem) = zir_emit_prim(c11, br_run, #sub, [len, one], int_f(), span);
+        (c13, out) = emit_counted_theta(
+          c12,
+          br_run,
+          rem,
+          first,
+          fact,
+          span,
+          (ca, th, i, acc) -> {
+            (ca1, one_t) = emit_int(ca, th, 1, span);
+            (ca2, pos) = zir_emit_prim(ca1, th, #add, [i, one_t], int_f(), span);
+            (ca3, el) = zir_emit_prim(ca2, th, #arrayGet, [vals, pos], edge_fact_unknown(), span);
+            zir_emit_apply(ca3, th, #indirect, [op_fn, acc, el], fact, span)
+          },
+        );
+        c14 = zir_set_region_results(c13, br_run, [out]);
+        zir_emit_gamma(c14, br, has_any, [], [br_emp, br_run], fact, span)
+      },
+    ),
+  )
+}

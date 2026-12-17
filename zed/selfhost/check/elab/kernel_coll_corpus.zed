@@ -1,21 +1,24 @@
 //! Exhaustive `zed-kernel` collection primitive planning and lowering for corpus-driven ops (`.sum`,
-//! `.first`, `.last`, `.concat(sep)`, `.foldl`, `.flatMap`, `::domain`, `sliceCodePoints`).
+//! `.first`, `.last`, `.concat(sep)`, `.foldl`, `.flatMap`, `::domain`, `sliceCodePoints`) plus shared Wave
+//! Q2 kernel builder helpers.
 //!
 //! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus.rs
 
 import intern.interner.{SymId, interner_get};
 
-import kernel.term.{term_alloc_spanned};
+import kernel.term.{MatchArm, pat_alloc, term_alloc_spanned};
 
 import kernel.term_prim.{Prim};
 
-import kernel.value_types.{TermId, val_int, val_unit};
+import kernel.value_types.{TermId, val_bool, val_int, val_unit};
 
 import num.int.{int_from_zed};
 
 import span.types.{Span};
 
-import check.elab.kernel_bridge_step.{KernelLowerer};
+import check.coll_search.{CollKeyKind};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
 
 import check.elab.lower_coll_corpus.{CorpusCollOp};
 
@@ -105,16 +108,157 @@ plan_kcoll_prim(op: CollectionOp) -> KCollPrimPlan = match op {
 };
 
 /// Allocates a kernel integer literal term on [ctx].
-local klit_i(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
+klit_int(ctx: KernelLowerer, n: int, span: Span) -> (KernelLowerer, TermId) {
   (va1, iv) = val_int(ctx.va, int_from_zed(n));
   (ar1, t) = term_alloc_spanned(ctx.arena, #lit(iv), span);
   (ctx with { va = va1, arena = ar1 }, t)
 }
 
 /// Allocates a kernel primitive term on [ctx].
-local kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) {
+kprim(ctx: KernelLowerer, prim: Prim, args: [TermId], span: Span) -> (KernelLowerer, TermId) {
   (ar1, t) = term_alloc_spanned(ctx.arena, #prim(prim, args), span);
   (ctx with { arena = ar1 }, t)
+}
+
+/// Allocates a kernel variable reference term on [ctx].
+kvar(ctx: KernelLowerer, sym: SymId, span: Span) -> (KernelLowerer, TermId) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #var(sym), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Allocates a kernel `let name = value in body` term on [ctx].
+klet(ctx: KernelLowerer, name: SymId, value: TermId, body: TermId, span: Span) -> (KernelLowerer, TermId) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #letBind(name, value, body), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Allocates a zero-payload kernel atom term `#name` on [ctx].
+katom(ctx: KernelLowerer, name: Utf8String, span: Span) -> (KernelLowerer, TermId) {
+  sym = match interner_get(ctx.interner, name) { #none -> SymId(raw: 0), s -> s };
+  (ar1, t) = term_alloc_spanned(ctx.arena, #atom(sym, []), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Allocates a kernel boolean literal term on [ctx].
+kbool(ctx: KernelLowerer, b: bool, span: Span) -> (KernelLowerer, TermId) {
+  (va1, bv) = val_bool(ctx.va, b);
+  (ar1, t) = term_alloc_spanned(ctx.arena, #lit(bv), span);
+  (ctx with { va = va1, arena = ar1 }, t)
+}
+
+/// Allocates a kernel `if cond then then_br else else_br` term on [ctx].
+kif(ctx: KernelLowerer, cond: TermId, then_br: TermId, else_br: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #ifExpr(cond, then_br, else_br), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Allocates a kernel tuple literal term on [ctx].
+ktup(ctx: KernelLowerer, items: [TermId], span: Span) -> (KernelLowerer, TermId) {
+  (ar1, t) = term_alloc_spanned(ctx.arena, #tuple(items), span);
+  (ctx with { arena = ar1 }, t)
+}
+
+/// Allocates a kernel `TupleGet(tup, idx)` projection term on [ctx].
+ktget(ctx: KernelLowerer, tup: TermId, idx: int, span: Span) -> (KernelLowerer, TermId) {
+  (c1, iv) = klit_int(ctx, idx, span);
+  kprim(c1, #tupleGet, [tup, iv], span)
+}
+
+/// Propagates any failure atom in [val] untouched before running [build_ok] on its bound symbol.
+kguard_non_atom(
+  ctx: KernelLowerer,
+  val: TermId,
+  span: Span,
+  build_ok: (KernelLowerer, SymId) -> (KernelLowerer, TermId),
+) -> (KernelLowerer, TermId) {
+  (c1, s) = kfresh_sym(ctx);
+  (c2, v_scrut) = kvar(c1, s, span);
+  (c3, v_atom) = kvar(c2, s, span);
+  (c4, ok_body) = build_ok(c3, s);
+  (ar1, p_atom) = pat_alloc(c4.arena, #anyAtom(#none));
+  (ar2, p_wild) = pat_alloc(ar1, #wildcard);
+  arms = [MatchArm(pattern: p_atom, body: v_atom), MatchArm(pattern: p_wild, body: ok_body)];
+  (ar3, matched) = term_alloc_spanned(ar2, #matchExpr(v_scrut, arms), span);
+  klet(c4 with { arena = ar3 }, s, val, matched, span)
+}
+
+/// Extracts the canonical key term at `(keys_s, elem_s, pos_s)` for [key_kind].
+kkey_at(
+  ctx: KernelLowerer,
+  keys_s: SymId | #none,
+  elem_s: SymId,
+  pos_s: SymId,
+  key_kind: CollKeyKind,
+  span: Span,
+) -> (KernelLowerer, TermId) = match key_kind {
+  #index -> kvar(ctx, pos_s, span),
+  #selfVal -> kvar(ctx, elem_s, span),
+  #mapKeys -> match keys_s {
+    #none -> kvar(ctx, pos_s, span),
+    ks -> {
+      (c1, kv) = kvar(ctx, ks, span);
+      (c2, pv) = kvar(c1, pos_s, span);
+      kprim(c2, #tupleGet, [kv, pv], span)
+    },
+  },
+};
+
+/// Invokes a 1-arg `(elem)` or 2-arg `(key, elem)` callback [fn_s] in `zed-kernel`.
+kcall_cb(
+  ctx: KernelLowerer,
+  fn_s: SymId,
+  two_arg: bool,
+  keys_s: SymId | #none,
+  elem_s: SymId,
+  pos_s: SymId,
+  key_kind: CollKeyKind,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, callee) = kvar(ctx, fn_s, span);
+  (c2, ev) = kvar(c1, elem_s, span);
+  (c3, args) = if two_arg {
+    (ca, kv) = kkey_at(c2, keys_s, elem_s, pos_s, key_kind, span);
+    (ca, [kv, ev])
+  } else { (c2, [ev]) };
+  (ar1, app_t) = term_alloc_spanned(c3.arena, #app(callee, args), span);
+  (c3 with { arena = ar1 }, app_t)
+}
+
+/// Binds canonical `(keys_s, vals_s, len_s)` around [build] for collection symbol [coll_s].
+with_kv_bindings(
+  ctx: KernelLowerer,
+  coll_s: SymId,
+  key_kind: CollKeyKind,
+  span: Span,
+  build: (KernelLowerer, SymId | #none, SymId, SymId) -> (KernelLowerer, TermId),
+) -> (KernelLowerer, TermId) {
+  (c1, vals_s) = kfresh_sym(ctx);
+  (c2, len_s) = kfresh_sym(c1);
+  (c3, keys_s): (KernelLowerer, SymId | #none) = match key_kind {
+    #mapKeys -> {
+      (ca, ks) = kfresh_sym(c2);
+      (ca, ks)
+    },
+    _ -> (c2, #none),
+  };
+  (c4, body) = build(c3, keys_s, vals_s, len_s);
+  (c5, v1) = kvar(c4, vals_s, span);
+  (c6, len) = kprim(c5, #arrayLen, [v1], span);
+  (c7, with_len) = klet(c6, len_s, len, body, span);
+  (c8, with_keys) = match keys_s {
+    #none -> (c7, with_len),
+    ks -> {
+      (ca, cv) = kvar(c7, coll_s, span);
+      (cb, mk) = kprim(ca, #mapKeys, [cv], span);
+      klet(cb, ks, mk, with_len, span)
+    },
+  };
+  (c9, cv2) = kvar(c8, coll_s, span);
+  (c10, sv) = kprim(c9, #seqOrderedValues, [cv2], span);
+  klet(c10, vals_s, sv, with_keys, span)
 }
 
 /// Emits `zed-kernel` oracle terms for corpus-driven `CorpusCollOp` primitives.
@@ -129,31 +273,27 @@ emit_corpus_kcoll_prim(ctx: KernelLowerer, op: CorpusCollOp, args: [TermId], spa
   a2 = args[2] else #outOfBounds -> TermId(raw: 0);
   match op {
     #collSum(_) -> {
-      (c1, z0) = klit_i(ctx, 0, span);
+      (c1, z0) = klit_int(ctx, 0, span);
       (ar1, t) = term_alloc_spanned(c1.arena, #fold(a0, #prim(#add), z0, 0, #canonicalTree), span);
       (c1 with { arena = ar1 }, t)
     },
     #collFirst -> {
       (c1, len_t) = kprim(ctx, #arrayLen, [a0], span);
-      (c2, z0) = klit_i(c1, 0, span);
+      (c2, z0) = klit_int(c1, 0, span);
       (c3, eq_t) = kprim(c2, #eq, [len_t, z0], span);
       (c4, get_t) = kprim(c3, #tupleGet, [a0, z0], span);
-      none_sym = match interner_get(c4.interner, "none") { #none -> SymId(raw: 0), s -> s };
-      (ar1, nt) = term_alloc_spanned(c4.arena, #atom(none_sym, []), span);
-      (ar2, it) = term_alloc_spanned(ar1, #ifExpr(eq_t, nt, get_t), span);
-      (c4 with { arena = ar2 }, it)
+      (c5, nt) = katom(c4, "none", span);
+      kif(c5, eq_t, nt, get_t, span)
     },
     #collLast -> {
       (c1, len_t) = kprim(ctx, #arrayLen, [a0], span);
-      (c2, z0) = klit_i(c1, 0, span);
+      (c2, z0) = klit_int(c1, 0, span);
       (c3, eq_t) = kprim(c2, #eq, [len_t, z0], span);
-      (c4, one_t) = klit_i(c3, 1, span);
+      (c4, one_t) = klit_int(c3, 1, span);
       (c5, last_i) = kprim(c4, #sub, [len_t, one_t], span);
       (c6, get_t) = kprim(c5, #tupleGet, [a0, last_i], span);
-      none_sym = match interner_get(c6.interner, "none") { #none -> SymId(raw: 0), s -> s };
-      (ar1, nt) = term_alloc_spanned(c6.arena, #atom(none_sym, []), span);
-      (ar2, it) = term_alloc_spanned(ar1, #ifExpr(eq_t, nt, get_t), span);
-      (c6 with { arena = ar2 }, it)
+      (c7, nt) = katom(c6, "none", span);
+      kif(c7, eq_t, nt, get_t, span)
     },
     #strJoin -> kprim(ctx, #arrayConcat, [a0, a1], span),
     #collFoldl -> {
@@ -163,7 +303,7 @@ emit_corpus_kcoll_prim(ctx: KernelLowerer, op: CorpusCollOp, args: [TermId], spa
     #collFlatMap -> kprim(ctx, #arrayConcat, [a0, a1], span),
     #collDomain(is_m, is_s) -> if is_m { kprim(ctx, #mapKeys, [a0], span) } else if is_s { (ctx, a0) } else {
       (c1, len_t) = kprim(ctx, #arrayLen, [a0], span);
-      (c2, z0) = klit_i(c1, 0, span);
+      (c2, z0) = klit_int(c1, 0, span);
       (ar1, rt) = term_alloc_spanned(c2.arena, #range(z0, len_t, false), span);
       (c2 with { arena = ar1 }, rt)
     },

@@ -1,0 +1,444 @@
+//! `zed-kernel` reference oracle lowering for Wave Q2 witness searches, uniqueness, `.foldr`, `.reduce`, and
+//! `.toArray` (`design/03-03` section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus/search.rs
+
+import check.coll_search.{CollSearchOp, SearchKind};
+
+import check.elab.kernel_bridge_coll.patch.{emit_kcounted_gen};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
+
+import check.elab.kernel_coll_corpus.{
+  katom,
+  kbool,
+  kcall_cb,
+  kguard_non_atom,
+  kif,
+  kkey_at,
+  klet,
+  klit_int,
+  kprim,
+  ktget,
+  ktup,
+  kvar,
+  with_kv_bindings,
+};
+
+import check.elab.kernel_coll_corpus.extrema.{emit_kextrema_by, emit_kmin_max_pair, emit_kminmax_elem};
+
+import check.elab.kernel_coll_corpus.topk.{emit_ktop_bottom_k};
+
+import intern.interner.{SymId};
+
+import kernel.term.{term_alloc_spanned};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+/// Emits one counted-loop step for witness search (`find`, `findLast`, `findAny`, `findKey`, `findEntry`,
+/// `findMap`).
+local emit_kwitness_step(
+  c: KernelLowerer,
+  op: CollSearchOp,
+  rev: bool,
+  fs: SymId,
+  ks: SymId | #none,
+  vs: SymId,
+  ls: SymId,
+  idx: TermId,
+  st: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, st_s) = kfresh_sym(c);
+  (c2, pos_s) = kfresh_sym(c1);
+  (c3, el_s) = kfresh_sym(c2);
+  (c4, st_v0) = kvar(c3, st_s, span);
+  (c5, st_found) = ktget(c4, st_v0, 0, span);
+  (c6, pos_val) = if rev {
+    (ca, lv) = kvar(c5, ls, span);
+    (cb, one) = klit_int(ca, 1, span);
+    (cc, lm1) = kprim(cb, #sub, [lv, one], span);
+    kprim(cc, #sub, [lm1, idx], span)
+  } else { (c5, idx) };
+  (c7, vv) = kvar(c6, vs, span);
+  (c8, pv) = kvar(c7, pos_s, span);
+  (c9, elem) = kprim(c8, #tupleGet, [vv, pv], span);
+  (c10, check_body) = if op.kind is #findMap {
+    (ca, m_s) = kfresh_sym(c9);
+    (cb, mapped) = kcall_cb(ca, fs, op.two_arg, ks, el_s, pos_s, op.key_kind, span);
+    (cc, mv1) = kvar(cb, m_s, span);
+    (cd, nv) = katom(cc, "none", span);
+    (ce, is_none) = kprim(cd, #eq, [mv1, nv], span);
+    (cf, tb) = kbool(ce, true, span);
+    (cg, mv2) = kvar(cf, m_s, span);
+    (ch, take) = ktup(cg, [tb, mv2], span);
+    (ci, sv1) = kvar(ch, st_s, span);
+    (cj, br) = kif(ci, is_none, sv1, take, span);
+    klet(cj, m_s, mapped, br, span)
+  } else {
+    (ca, pred) = kcall_cb(c9, fs, op.two_arg, ks, el_s, pos_s, op.key_kind, span);
+    (cb, cand) = match op.kind {
+      #findKey -> kkey_at(ca, ks, el_s, pos_s, op.key_kind, span),
+      #findEntry -> {
+        (cx, kv) = kkey_at(ca, ks, el_s, pos_s, op.key_kind, span);
+        (cy, ev) = kvar(cx, el_s, span);
+        ktup(cy, [kv, ev], span)
+      },
+      _ -> kvar(ca, el_s, span),
+    };
+    (cc, tb) = kbool(cb, true, span);
+    (cd, take) = ktup(cc, [tb, cand], span);
+    (ce, sv1) = kvar(cd, st_s, span);
+    kif(ce, pred, take, sv1, span)
+  };
+  (c11, with_el) = klet(c10, el_s, elem, check_body, span);
+  (c12, with_pos) = klet(c11, pos_s, pos_val, with_el, span);
+  (c13, sv2) = kvar(c12, st_s, span);
+  (c14, br) = kif(c13, st_found, sv2, with_pos, span);
+  klet(c14, st_s, st, br, span)
+}
+
+/// Emits kernel lowering for predicate and map witness searches.
+local emit_kwitness_search(ctx: KernelLowerer, op: CollSearchOp, coll: TermId, cb: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  rev = op.kind is #findLast;
+  kguard_non_atom(
+    ctx,
+    coll,
+    span,
+    (c, cs) -> kguard_non_atom(
+      c,
+      cb,
+      span,
+      (c1, fs) -> with_kv_bindings(
+        c1,
+        cs,
+        op.key_kind,
+        span,
+        (c2, ks, vs, ls) -> {
+          (c3, init_f) = kbool(c2, false, span);
+          (c4, init_o) = katom(c3, "none", span);
+          (c5, init) = ktup(c4, [init_f, init_o], span);
+          (c6, lv) = kvar(c5, ls, span);
+          (c7, res_s) = kfresh_sym(c6);
+          (c8, lp) = emit_kcounted_gen(
+            c7,
+            lv,
+            init,
+            span,
+            (ca, idx, st) -> emit_kwitness_step(ca, op, rev, fs, ks, vs, ls, idx, st, span),
+          );
+          (c9, rv) = kvar(c8, res_s, span);
+          (c10, out) = ktget(c9, rv, 1, span);
+          klet(c10, res_s, lp, out, span)
+        },
+      ),
+    ),
+  )
+}
+
+/// Emits kernel lowering for zero-arg `.only` (`#empty` / sole element / `#multiple`).
+local emit_konly_zero(ctx: KernelLowerer, coll: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, cs) -> with_kv_bindings(
+    c,
+    cs,
+    #index,
+    span,
+    (c1, _ks, vs, ls) -> {
+      (c2, l0) = kvar(c1, ls, span);
+      (c3, z0) = klit_int(c2, 0, span);
+      (c4, is_emp) = kprim(c3, #eq, [l0, z0], span);
+      (c5, l1) = kvar(c4, ls, span);
+      (c6, o1) = klit_int(c5, 1, span);
+      (c7, is_one) = kprim(c6, #eq, [l1, o1], span);
+      (c8, vv) = kvar(c7, vs, span);
+      (c9, z1) = klit_int(c8, 0, span);
+      (c10, sole) = kprim(c9, #tupleGet, [vv, z1], span);
+      (c11, mult) = katom(c10, "multiple", span);
+      (c12, non_emp) = kif(c11, is_one, sole, mult, span);
+      (c13, emp) = katom(c12, "empty", span);
+      kif(c13, is_emp, emp, non_emp, span)
+    },
+  ),
+);
+
+/// Emits one counted-loop step for `.only(p)`.
+local emit_konly_pred_step(
+  c: KernelLowerer,
+  op: CollSearchOp,
+  fs: SymId,
+  ks: SymId | #none,
+  vs: SymId,
+  idx: TermId,
+  st: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, st_s) = kfresh_sym(c);
+  (c2, pos_s) = kfresh_sym(c1);
+  (c3, el_s) = kfresh_sym(c2);
+  (c4, sv0) = kvar(c3, st_s, span);
+  (c5, cnt) = ktget(c4, sv0, 0, span);
+  (c6, two) = klit_int(c5, 2, span);
+  (c7, done) = kprim(c6, #ge, [cnt, two], span);
+  (c8, vv) = kvar(c7, vs, span);
+  (c9, pv) = kvar(c8, pos_s, span);
+  (c10, elem) = kprim(c9, #tupleGet, [vv, pv], span);
+  (c11, pred) = kcall_cb(c10, fs, op.two_arg, ks, el_s, pos_s, op.key_kind, span);
+  (c12, sv1) = kvar(c11, st_s, span);
+  (c13, c0) = ktget(c12, sv1, 0, span);
+  (c14, one) = klit_int(c13, 1, span);
+  (c15, c1v) = kprim(c14, #add, [c0, one], span);
+  (c16, sv2) = kvar(c15, st_s, span);
+  (c17, c0b) = ktget(c16, sv2, 0, span);
+  (c18, z0) = klit_int(c17, 0, span);
+  (c19, is_first) = kprim(c18, #eq, [c0b, z0], span);
+  (c20, ev) = kvar(c19, el_s, span);
+  (c21, mult) = katom(c20, "multiple", span);
+  (c22, out_v) = kif(c21, is_first, ev, mult, span);
+  (c23, upd) = ktup(c22, [c1v, out_v], span);
+  (c24, sv3) = kvar(c23, st_s, span);
+  (c25, body) = kif(c24, pred, upd, sv3, span);
+  (c26, w_el) = klet(c25, el_s, elem, body, span);
+  (c27, w_pos) = klet(c26, pos_s, idx, w_el, span);
+  (c28, sv4) = kvar(c27, st_s, span);
+  (c29, br) = kif(c28, done, sv4, w_pos, span);
+  klet(c29, st_s, st, br, span)
+}
+
+/// Emits kernel lowering for predicate `.only(p)` returning `V | #none | #multiple`.
+local emit_konly_pred(ctx: KernelLowerer, op: CollSearchOp, coll: TermId, cb: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, cs) -> kguard_non_atom(
+    c,
+    cb,
+    span,
+    (c1, fs) -> with_kv_bindings(
+      c1,
+      cs,
+      op.key_kind,
+      span,
+      (c2, ks, vs, ls) -> {
+        (c3, z0) = klit_int(c2, 0, span);
+        (c4, nv) = katom(c3, "none", span);
+        (c5, init) = ktup(c4, [z0, nv], span);
+        (c6, lv) = kvar(c5, ls, span);
+        (c7, res_s) = kfresh_sym(c6);
+        (c8, lp) = emit_kcounted_gen(
+          c7,
+          lv,
+          init,
+          span,
+          (ca, idx, st) -> emit_konly_pred_step(ca, op, fs, ks, vs, idx, st, span),
+        );
+        (c9, rv) = kvar(c8, res_s, span);
+        (c10, out) = ktget(c9, rv, 1, span);
+        klet(c10, res_s, lp, out, span)
+      },
+    ),
+  ),
+);
+
+/// Emits a kernel application `callee(arg0, arg1)` at [span].
+local kapp2(ctx: KernelLowerer, fn_s: SymId, arg0: TermId, arg1: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, callee) = kvar(ctx, fn_s, span);
+  (a1, tid) = term_alloc_spanned(c1.arena, #app(callee, [arg0, arg1]), span);
+  (c1 with { arena = a1 }, tid)
+}
+
+/// Emits kernel lowering for `.foldr(init, step)`.
+local emit_kfoldr(ctx: KernelLowerer, coll: TermId, init: TermId, step_fn: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, cs) -> kguard_non_atom(
+    c,
+    step_fn,
+    span,
+    (c1, fs) -> with_kv_bindings(
+      c1,
+      cs,
+      #index,
+      span,
+      (c2, _ks, vs, ls) -> {
+        (c3, init_s) = kfresh_sym(c2);
+        (c4, lv) = kvar(c3, ls, span);
+        (c5, iv) = kvar(c4, init_s, span);
+        (c6, lp) = emit_kcounted_gen(
+          c5,
+          lv,
+          iv,
+          span,
+          (ca, i, acc) -> {
+            (cb, lv2) = kvar(ca, ls, span);
+            (cc, one) = klit_int(cb, 1, span);
+            (cd, lm1) = kprim(cc, #sub, [lv2, one], span);
+            (ce, pos) = kprim(cd, #sub, [lm1, i], span);
+            (cf, vv) = kvar(ce, vs, span);
+            (cg, el) = kprim(cf, #tupleGet, [vv, pos], span);
+            kapp2(cg, fs, el, acc, span)
+          },
+        );
+        klet(c6, init_s, init, lp, span)
+      },
+    ),
+  ),
+);
+
+/// Emits kernel lowering for `.reduce(op, init)`.
+local emit_kreduce2(ctx: KernelLowerer, coll: TermId, op_fn: TermId, init: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, cs) -> kguard_non_atom(
+    c,
+    op_fn,
+    span,
+    (c1, fs) -> with_kv_bindings(
+      c1,
+      cs,
+      #index,
+      span,
+      (c2, _ks, vs, ls) -> {
+        (c3, init_s) = kfresh_sym(c2);
+        (c4, lv) = kvar(c3, ls, span);
+        (c5, iv) = kvar(c4, init_s, span);
+        (c6, lp) = emit_kcounted_gen(
+          c5,
+          lv,
+          iv,
+          span,
+          (ca, i, acc) -> {
+            (cb, vv) = kvar(ca, vs, span);
+            (cc, el) = kprim(cb, #tupleGet, [vv, i], span);
+            kapp2(cc, fs, acc, el, span)
+          },
+        );
+        klet(c6, init_s, init, lp, span)
+      },
+    ),
+  ),
+);
+
+/// Emits kernel lowering for 1-arg `.reduce(op)` returning `V | #empty`.
+local emit_kreduce1(ctx: KernelLowerer, coll: TermId, op_fn: TermId, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) = kguard_non_atom(
+  ctx,
+  coll,
+  span,
+  (c, cs) -> kguard_non_atom(
+    c,
+    op_fn,
+    span,
+    (c1, fs) -> with_kv_bindings(
+      c1,
+      cs,
+      #index,
+      span,
+      (c2, _ks, vs, ls) -> {
+        (c3, z0) = klit_int(c2, 0, span);
+        (c4, lv0) = kvar(c3, ls, span);
+        (c5, has_any) = kprim(c4, #lt, [z0, lv0], span);
+        (c6, vv0) = kvar(c5, vs, span);
+        (c7, z1) = klit_int(c6, 0, span);
+        (c8, first) = kprim(c7, #tupleGet, [vv0, z1], span);
+        (c9, lv1) = kvar(c8, ls, span);
+        (c10, one) = klit_int(c9, 1, span);
+        (c11, rem) = kprim(c10, #sub, [lv1, one], span);
+        (c12, lp) = emit_kcounted_gen(
+          c11,
+          rem,
+          first,
+          span,
+          (ca, i, acc) -> {
+            (cb, o2) = klit_int(ca, 1, span);
+            (cc, pos) = kprim(cb, #add, [i, o2], span);
+            (cd, vv) = kvar(cc, vs, span);
+            (ce, el) = kprim(cd, #tupleGet, [vv, pos], span);
+            kapp2(ce, fs, acc, el, span)
+          },
+        );
+        (c13, emp) = katom(c12, "empty", span);
+        kif(c13, has_any, lp, emp, span)
+      },
+    ),
+  ),
+);
+
+/// Extracts `args[idx]` or `#none` when out of bounds.
+local arg_at(args: [TermId], idx: int) -> TermId | #none = args[idx] else #outOfBounds -> #none;
+
+/// Dispatches 2-argument Wave Q2 kernel operations (`find*`, `onlyPred`, keyed extrema, `topK`/`bottomK`,
+/// `reduce1`).
+local emit_kernel_search_bin(
+  ctx: KernelLowerer,
+  op: CollSearchOp,
+  t0: TermId,
+  t1: TermId,
+  args: [TermId],
+  span: Span,
+) -> (KernelLowerer, TermId | #none) = match op.kind {
+  #onlyPred -> emit_konly_pred(ctx, op, t0, t1, span),
+  #minBy -> emit_kextrema_by(ctx, op, t0, t1, span),
+  #maxBy -> emit_kextrema_by(ctx, op, t0, t1, span),
+  #argMin -> emit_kextrema_by(ctx, op, t0, t1, span),
+  #argMax -> emit_kextrema_by(ctx, op, t0, t1, span),
+  #topK -> emit_ktop_bottom_k(ctx, op, t0, t1, if op.has_by then arg_at(args, 2) else #none, span),
+  #bottomK -> emit_ktop_bottom_k(ctx, op, t0, t1, if op.has_by then arg_at(args, 2) else #none, span),
+  #reduce1 -> emit_kreduce1(ctx, t0, t1, span),
+  #foldr -> match arg_at(args, 2) { #none -> (ctx, #none), t2 -> emit_kfoldr(ctx, t0, t1, t2, span) },
+  #reduce2 -> match arg_at(args, 2) { #none -> (ctx, #none), t2 -> emit_kreduce2(ctx, t0, t1, t2, span) },
+  _ -> emit_kwitness_search(ctx, op, t0, t1, span),
+};
+
+/// Emits `zed-kernel` oracle terms for every Wave Q2 [CollSearchOp].
+emit_kernel_search_op(ctx: KernelLowerer, op: CollSearchOp, args: [TermId], span: Span) -> (
+  KernelLowerer,
+  TermId | #none,
+) = match arg_at(args, 0) {
+  #none -> (ctx, #none),
+  t0 -> match op.kind {
+    #only -> emit_konly_zero(ctx, t0, span),
+    #min -> emit_kminmax_elem(ctx, true, t0, span),
+    #max -> emit_kminmax_elem(ctx, false, t0, span),
+    #minMax -> emit_kmin_max_pair(ctx, t0, span),
+    #toArray -> kguard_non_atom(
+      ctx,
+      t0,
+      span,
+      (c, cs) -> {
+        (c1, cv) = kvar(c, cs, span);
+        kprim(c1, #seqOrderedValues, [cv], span)
+      },
+    ),
+    _ -> match arg_at(args, 1) {
+      #none -> (ctx, #none),
+      t1 -> emit_kernel_search_bin(ctx, op, t0, t1, args, span),
+    },
+  },
+};

@@ -1,0 +1,377 @@
+//! ZIR lowering for Wave Q2 witness searches, uniqueness, `.foldr`, `.reduce`, and `.toArray` (`design/03-03`
+//! section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_coll_corpus/search.rs
+
+import intern.interner.{SymId, interner_get};
+
+import span.types.{Span};
+
+import zir.builder.{param_spec_new};
+
+import zir.facts.{EdgeFact, edge_fact_unknown};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+import check.coll_search.{CollSearchOp};
+
+import check.elab.lower_coll_corpus.{
+  bool_f,
+  call_cb,
+  emit_atom,
+  emit_int,
+  extract_kv,
+  guard_non_atom,
+  int_f,
+  key_at,
+};
+
+import check.elab.lower_coll_corpus.extrema.{
+  emit_zir_extrema_by,
+  emit_zir_min_max_pair,
+  emit_zir_minmax_elem,
+};
+
+import check.elab.lower_coll_corpus.reducers.{emit_zir_foldr, emit_zir_reduce1, emit_zir_reduce2};
+
+import check.elab.lower_coll_corpus.topk.{emit_zir_top_bottom_k};
+
+import check.elab.lower_expr_step.{
+  ZirLowerer,
+  zir_create_region,
+  zir_emit_const,
+  zir_emit_gamma,
+  zir_emit_prim,
+  zir_emit_theta,
+  zir_set_region_results,
+};
+
+/// Evaluates the predicate/mapper callback and constructs `(matched, candidate_value)`.
+local eval_witness_cand(
+  c: ZirLowerer,
+  th: RegionId,
+  op: CollSearchOp,
+  cb: ValueId,
+  keys: ValueId | #none,
+  elem: ValueId,
+  idx: ValueId,
+  span: Span,
+) -> (ZirLowerer, ValueId, ValueId) {
+  if op.kind == #findMap {
+    (c1, mapped) = call_cb(c, th, cb, op.two_arg, keys, elem, idx, op.key_kind, edge_fact_unknown(), span);
+    none_sym = match interner_get(c1.interner, "none") { #none -> SymId(raw: 0), s -> s };
+    (c2, is_none) = zir_emit_prim(c1, th, #atomIs(none_sym), [mapped], bool_f(), span);
+    (c3, is_some) = zir_emit_prim(c2, th, #not, [is_none], bool_f(), span);
+    (c3, is_some, mapped)
+  } else {
+    (c1, pred) = call_cb(c, th, cb, op.two_arg, keys, elem, idx, op.key_kind, bool_f(), span);
+    (c2, cand) = match op.kind {
+      #findKey -> key_at(c1, th, keys, elem, idx, op.key_kind, span),
+      #findEntry -> {
+        (ca, k) = key_at(c1, th, keys, elem, idx, op.key_kind, span);
+        zir_emit_prim(ca, th, #tupleMake, [k, elem], edge_fact_unknown(), span)
+      },
+      _ -> (c1, elem),
+    };
+    (c2, pred, cand)
+  }
+}
+
+/// Emits the witness-search `Theta` loop (with constant-time full scan when [ct] is `true`).
+local emit_witness_theta(
+  c: ZirLowerer,
+  br_run: RegionId,
+  op: CollSearchOp,
+  ct: bool,
+  reverse: bool,
+  cb: ValueId,
+  keys: ValueId | #none,
+  vals: ValueId,
+  len: ValueId,
+  init_idx: ValueId,
+  none_v: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  overwrite_on_match = op.kind == #findLast && ct;
+  (c1, init_found) = zir_emit_const(c, br_run, #bool(false), bool_f(), span);
+  (c2, th, tp) = zir_create_region(
+    c1,
+    #thetaBody,
+    [param_spec_new(int_f()), param_spec_new(bool_f()), param_spec_new(fact)],
+  );
+  idx = tp[0] else #outOfBounds -> 0;
+  found = tp[1] else #outOfBounds -> 0;
+  cur_out = tp[2] else #outOfBounds -> 0;
+  (c3, elem) = zir_emit_prim(c2, th, #arrayGet, [vals, idx], edge_fact_unknown(), span);
+  (c4, matched, cand_val) = eval_witness_cand(c3, th, op, cb, keys, elem, idx, span);
+  (c5, take_cand) = if overwrite_on_match { (c4, matched) } else {
+    (ca, not_found) = zir_emit_prim(c4, th, #not, [found], bool_f(), span);
+    zir_emit_prim(ca, th, #and, [not_found, matched], bool_f(), span)
+  };
+  (c6, br_keep, _) = zir_create_region(c5, #gammaBranch, []);
+  c7 = zir_set_region_results(c6, br_keep, [cur_out]);
+  (c8, br_take, _) = zir_create_region(c7, #gammaBranch, []);
+  c9 = zir_set_region_results(c8, br_take, [cand_val]);
+  (c10, next_out) = zir_emit_gamma(c9, th, take_cand, [], [br_keep, br_take], fact, span);
+  (c11, next_found) = zir_emit_prim(c10, th, #or, [found, matched], bool_f(), span);
+  (c12, one_t) = emit_int(c11, th, 1, span);
+  (c13, next_idx, in_bounds) = if reverse {
+    (ca, ni) = zir_emit_prim(c12, th, #sub, [idx, one_t], int_f(), span);
+    (cb1, zt) = emit_int(ca, th, 0, span);
+    (cc, ib) = zir_emit_prim(cb1, th, #ge, [ni, zt], bool_f(), span);
+    (cc, ni, ib)
+  } else {
+    (ca, ni) = zir_emit_prim(c12, th, #add, [idx, one_t], int_f(), span);
+    (cb1, ib) = zir_emit_prim(ca, th, #lt, [ni, len], bool_f(), span);
+    (cb1, ni, ib)
+  };
+  (c14, cont) = if ct { (c13, in_bounds) } else {
+    (ca, not_nf) = zir_emit_prim(c13, th, #not, [next_found], bool_f(), span);
+    zir_emit_prim(ca, th, #and, [not_nf, in_bounds], bool_f(), span)
+  };
+  c15 = zir_set_region_results(c14, th, [cont, next_idx, next_found, next_out]);
+  (c16, outs) = zir_emit_theta(
+    c15,
+    br_run,
+    th,
+    [init_idx, init_found, none_v],
+    [int_f(), bool_f(), fact],
+    span,
+  );
+  (c16, outs[2] else #outOfBounds -> none_v)
+}
+
+/// Emits witness search ZIR lowering for `find`, `findLast`, `findAny`, `findKey`, `findEntry`, `findMap`.
+local emit_zir_witness_search(
+  ctx: ZirLowerer,
+  op: CollSearchOp,
+  coll: ValueId,
+  cb: ValueId,
+  fact: EdgeFact,
+  ct: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  reverse = op.kind == #findLast && !ct;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      cb,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, keys, vals, len) = extract_kv(c1, br, coll, op.key_kind, span);
+        (c3, zero) = emit_int(c2, br, 0, span);
+        (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
+        (c5, none_v) = emit_atom(c4, br, "none", span);
+        (c6, br_empty, _) = zir_create_region(c5, #gammaBranch, []);
+        c7 = zir_set_region_results(c6, br_empty, [none_v]);
+        (c8, br_run, _) = zir_create_region(c7, #gammaBranch, []);
+        (c9, init_idx) = if reverse {
+          (ca, one) = emit_int(c8, br_run, 1, span);
+          zir_emit_prim(ca, br_run, #sub, [len, one], int_f(), span)
+        } else { (c8, zero) };
+        (c10, res_v) = emit_witness_theta(
+          c9,
+          br_run,
+          op,
+          ct,
+          reverse,
+          cb,
+          keys,
+          vals,
+          len,
+          init_idx,
+          none_v,
+          fact,
+          span,
+        );
+        c11 = zir_set_region_results(c10, br_run, [res_v]);
+        zir_emit_gamma(c11, br, has_any, [], [br_empty, br_run], fact, span)
+      },
+    ),
+  )
+}
+
+/// Emits zero-argument `.only` ZIR lowering returning `elem | #empty | #multiple`.
+local emit_zir_only_zero(ctx: ZirLowerer, coll: ValueId, fact: EdgeFact, span: Span) -> (
+  ZirLowerer,
+  ValueId,
+) {
+  reg = ctx.cur_region;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br) -> {
+      (c1, vals) = zir_emit_prim(c, br, #seqOrderedValues, [coll], edge_fact_unknown(), span);
+      (c2, len) = zir_emit_prim(c1, br, #arrayLen, [vals], int_f(), span);
+      (c3, zero) = emit_int(c2, br, 0, span);
+      (c4, one) = emit_int(c3, br, 1, span);
+      (c5, is_empty) = zir_emit_prim(c4, br, #eq, [len, zero], bool_f(), span);
+      (c6, br_non, _) = zir_create_region(c5, #gammaBranch, []);
+      (c7, is_one) = zir_emit_prim(c6, br_non, #eq, [len, one], bool_f(), span);
+      (c8, br_mult, _) = zir_create_region(c7, #gammaBranch, []);
+      (c9, mult_v) = emit_atom(c8, br_mult, "multiple", span);
+      c10 = zir_set_region_results(c9, br_mult, [mult_v]);
+      (c11, br_one, _) = zir_create_region(c10, #gammaBranch, []);
+      (c12, sole) = zir_emit_prim(c11, br_one, #arrayGet, [vals, zero], fact, span);
+      c13 = zir_set_region_results(c12, br_one, [sole]);
+      (c14, non_res) = zir_emit_gamma(c13, br_non, is_one, [], [br_mult, br_one], fact, span);
+      c15 = zir_set_region_results(c14, br_non, [non_res]);
+      (c16, br_emp, _) = zir_create_region(c15, #gammaBranch, []);
+      (c17, emp_v) = emit_atom(c16, br_emp, "empty", span);
+      c18 = zir_set_region_results(c17, br_emp, [emp_v]);
+      zir_emit_gamma(c18, br, is_empty, [], [br_non, br_emp], fact, span)
+    },
+  )
+}
+
+/// Emits the `.only(pred)` `Theta` loop stopping at 2 matches unless [ct] is `true`.
+local emit_only_pred_theta(
+  c: ZirLowerer,
+  br_run: RegionId,
+  op: CollSearchOp,
+  ct: bool,
+  cb: ValueId,
+  keys: ValueId | #none,
+  vals: ValueId,
+  len: ValueId,
+  zero: ValueId,
+  none_v: ValueId,
+  fact: EdgeFact,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  (c1, th, tp) = zir_create_region(
+    c,
+    #thetaBody,
+    [param_spec_new(int_f()), param_spec_new(int_f()), param_spec_new(fact)],
+  );
+  idx = tp[0] else #outOfBounds -> 0;
+  cnt = tp[1] else #outOfBounds -> 0;
+  cur_out = tp[2] else #outOfBounds -> 0;
+  (c2, elem) = zir_emit_prim(c1, th, #arrayGet, [vals, idx], edge_fact_unknown(), span);
+  (c3, pred) = call_cb(c2, th, cb, op.two_arg, keys, elem, idx, op.key_kind, bool_f(), span);
+  (c4, one_t) = emit_int(c3, th, 1, span);
+  (c5, zero_t) = emit_int(c4, th, 0, span);
+  (c6, two_t) = emit_int(c5, th, 2, span);
+  (c7, br_no, _) = zir_create_region(c6, #gammaBranch, []);
+  c8 = zir_set_region_results(c7, br_no, [cnt]);
+  (c9, br_yes, _) = zir_create_region(c8, #gammaBranch, []);
+  (c10, inc) = zir_emit_prim(c9, br_yes, #add, [cnt, one_t], int_f(), span);
+  c11 = zir_set_region_results(c10, br_yes, [inc]);
+  (c12, next_cnt) = zir_emit_gamma(c11, th, pred, [], [br_no, br_yes], int_f(), span);
+  (c13, br_keep, _) = zir_create_region(c12, #gammaBranch, []);
+  c14 = zir_set_region_results(c13, br_keep, [cur_out]);
+  (c15, br_upd, _) = zir_create_region(c14, #gammaBranch, []);
+  (c16, is_first) = zir_emit_prim(c15, br_upd, #eq, [cnt, zero_t], bool_f(), span);
+  (c17, br_mult, _) = zir_create_region(c16, #gammaBranch, []);
+  (c18, mv) = emit_atom(c17, br_mult, "multiple", span);
+  c19 = zir_set_region_results(c18, br_mult, [mv]);
+  (c20, br_fst, _) = zir_create_region(c19, #gammaBranch, []);
+  c21 = zir_set_region_results(c20, br_fst, [elem]);
+  (c22, upd_v) = zir_emit_gamma(c21, br_upd, is_first, [], [br_mult, br_fst], fact, span);
+  c23 = zir_set_region_results(c22, br_upd, [upd_v]);
+  (c24, next_out) = zir_emit_gamma(c23, th, pred, [], [br_keep, br_upd], fact, span);
+  (c25, next_idx) = zir_emit_prim(c24, th, #add, [idx, one_t], int_f(), span);
+  (c26, in_b) = zir_emit_prim(c25, th, #lt, [next_idx, len], bool_f(), span);
+  (c27, cont) = if ct { (c26, in_b) } else {
+    (ca, lt2) = zir_emit_prim(c26, th, #lt, [next_cnt, two_t], bool_f(), span);
+    zir_emit_prim(ca, th, #and, [lt2, in_b], bool_f(), span)
+  };
+  c28 = zir_set_region_results(c27, th, [cont, next_idx, next_cnt, next_out]);
+  (c29, outs) = zir_emit_theta(c28, br_run, th, [zero, zero, none_v], [int_f(), int_f(), fact], span);
+  (c29, outs[2] else #outOfBounds -> none_v)
+}
+
+/// Emits `.only(pred)` ZIR lowering returning `elem | #none | #multiple`.
+local emit_zir_only_pred(
+  ctx: ZirLowerer,
+  op: CollSearchOp,
+  coll: ValueId,
+  cb: ValueId,
+  fact: EdgeFact,
+  ct: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  reg = ctx.cur_region;
+  guard_non_atom(
+    ctx,
+    reg,
+    coll,
+    fact,
+    span,
+    (c, br0) -> guard_non_atom(
+      c,
+      br0,
+      cb,
+      fact,
+      span,
+      (c1, br) -> {
+        (c2, keys, vals, len) = extract_kv(c1, br, coll, op.key_kind, span);
+        (c3, zero) = emit_int(c2, br, 0, span);
+        (c4, has_any) = zir_emit_prim(c3, br, #lt, [zero, len], bool_f(), span);
+        (c5, none_v) = emit_atom(c4, br, "none", span);
+        (c6, br_empty, _) = zir_create_region(c5, #gammaBranch, []);
+        c7 = zir_set_region_results(c6, br_empty, [none_v]);
+        (c8, br_run, _) = zir_create_region(c7, #gammaBranch, []);
+        (c9, res_v) = emit_only_pred_theta(c8, br_run, op, ct, cb, keys, vals, len, zero, none_v, fact, span);
+        c10 = zir_set_region_results(c9, br_run, [res_v]);
+        zir_emit_gamma(c10, br, has_any, [], [br_empty, br_run], fact, span)
+      },
+    ),
+  )
+}
+
+/// Emits canonical RVSDG ZIR for every Wave Q2 [CollSearchOp].
+emit_zir_search_op(
+  ctx: ZirLowerer,
+  op: CollSearchOp,
+  args: [ValueId],
+  fact: EdgeFact,
+  ct: bool,
+  span: Span,
+) -> (ZirLowerer, ValueId) {
+  a0 = args[0] else #outOfBounds -> 0;
+  a1 = args[1] else #outOfBounds -> 0;
+  a2 = args[2] else #outOfBounds -> 0;
+  match op.kind {
+    #find -> emit_zir_witness_search(ctx, op, a0, a1, fact, ct, span),
+    #findLast -> emit_zir_witness_search(ctx, op, a0, a1, fact, ct, span),
+    #findAny -> emit_zir_witness_search(ctx, op, a0, a1, fact, ct, span),
+    #findKey -> emit_zir_witness_search(ctx, op, a0, a1, fact, ct, span),
+    #findEntry -> emit_zir_witness_search(ctx, op, a0, a1, fact, ct, span),
+    #findMap -> emit_zir_witness_search(ctx, op, a0, a1, fact, ct, span),
+    #only -> emit_zir_only_zero(ctx, a0, fact, span),
+    #onlyPred -> emit_zir_only_pred(ctx, op, a0, a1, fact, ct, span),
+    #min -> emit_zir_minmax_elem(ctx, true, a0, fact, span),
+    #max -> emit_zir_minmax_elem(ctx, false, a0, fact, span),
+    #minMax -> emit_zir_min_max_pair(ctx, a0, fact, span),
+    #minBy -> emit_zir_extrema_by(ctx, op, a0, a1, fact, span),
+    #maxBy -> emit_zir_extrema_by(ctx, op, a0, a1, fact, span),
+    #argMin -> emit_zir_extrema_by(ctx, op, a0, a1, fact, span),
+    #argMax -> emit_zir_extrema_by(ctx, op, a0, a1, fact, span),
+    #topK -> emit_zir_top_bottom_k(ctx, op, a0, a1, if op.has_by then a2 else #none, fact, span),
+    #bottomK -> emit_zir_top_bottom_k(ctx, op, a0, a1, if op.has_by then a2 else #none, fact, span),
+    #foldr -> emit_zir_foldr(ctx, a0, a1, a2, fact, span),
+    #reduce2 -> emit_zir_reduce2(ctx, a0, a1, a2, fact, span),
+    #reduce1 -> emit_zir_reduce1(ctx, a0, a1, fact, span),
+    #toArray -> guard_non_atom(
+      ctx,
+      ctx.cur_region,
+      a0,
+      fact,
+      span,
+      (c, br) -> zir_emit_prim(c, br, #seqOrderedValues, [a0], fact, span),
+    ),
+  }
+}

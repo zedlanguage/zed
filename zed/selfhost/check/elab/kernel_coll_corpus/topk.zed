@@ -1,0 +1,272 @@
+//! `zed-kernel` reference oracle lowering for `.topK(k, by: f)` and `.bottomK(k, by: f)` with deterministic
+//! stable source-key tie-breaking (`design/03-03` section 3.4.1).
+//!
+//! Mirrors: crates/zed-check/src/elab/kernel_coll_corpus/topk.rs
+
+import intern.interner.{SymId};
+
+import kernel.term_prim.{Prim};
+
+import kernel.value_types.{TermId};
+
+import span.types.{Span};
+
+import check.coll_search.{CollSearchOp};
+
+import check.elab.kernel_bridge_coll.patch.{emit_kcounted_gen};
+
+import check.elab.kernel_bridge_step.{KernelLowerer, kfresh_sym};
+
+import check.elab.kernel_coll_corpus.{
+  kbool,
+  kcall_cb,
+  kguard_non_atom,
+  kif,
+  klet,
+  klit_int,
+  kprim,
+  ktget,
+  ktup,
+  kvar,
+  with_kv_bindings,
+};
+
+/// Returns `true` iff entry `a = (score, idx, val)` ranks strictly better than `b`.
+local emit_kbetter(c: KernelLowerer, a_s: SymId, b_s: SymId, is_top: bool, span: Span) -> (
+  KernelLowerer,
+  TermId,
+) {
+  (c1, av0) = kvar(c, a_s, span);
+  (c2, a_sc) = ktget(c1, av0, 0, span);
+  (c3, bv0) = kvar(c2, b_s, span);
+  (c4, b_sc) = ktget(c3, bv0, 0, span);
+  (c5, av1) = kvar(c4, a_s, span);
+  (c6, a_ix) = ktget(c5, av1, 1, span);
+  (c7, bv1) = kvar(c6, b_s, span);
+  (c8, b_ix) = ktget(c7, bv1, 1, span);
+  cmp: Prim = if is_top then #gt else #lt;
+  (c9, sc_better) = kprim(c8, cmp, [a_sc, b_sc], span);
+  (c10, av2) = kvar(c9, a_s, span);
+  (c11, a_sc2) = ktget(c10, av2, 0, span);
+  (c12, bv2) = kvar(c11, b_s, span);
+  (c13, b_sc2) = ktget(c12, bv2, 0, span);
+  (c14, sc_eq) = kprim(c13, #eq, [a_sc2, b_sc2], span);
+  (c15, ix_earlier) = kprim(c14, #lt, [a_ix, b_ix], span);
+  (c16, tie_better) = kprim(c15, #and, [sc_eq, ix_earlier], span);
+  kprim(c16, #or, [sc_better, tie_better], span)
+}
+
+/// Emits one inner insertion scan step maintaining sorted bounded prefix of length `<= k`.
+local emit_kinsert_step(
+  c: KernelLowerer,
+  is_top: bool,
+  acc_s: SymId,
+  ent_s: SymId,
+  k_s: SymId,
+  j: TermId,
+  st: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, st_s) = kfresh_sym(c);
+  (c2, cur_s) = kfresh_sym(c1);
+  (c3, out_s) = kfresh_sym(c2);
+  (c4, ins_s) = kfresh_sym(c3);
+  (c5, av) = kvar(c4, acc_s, span);
+  (c6, cur) = kprim(c5, #tupleGet, [av, j], span);
+  (c7, sv0) = kvar(c6, st_s, span);
+  (c8, out) = ktget(c7, sv0, 0, span);
+  (c9, sv1) = kvar(c8, st_s, span);
+  (c10, ins) = ktget(c9, sv1, 1, span);
+  (c11, beats) = emit_kbetter(c10, ent_s, cur_s, is_top, span);
+  (c12, o1_s) = kfresh_sym(c11);
+  (c13, ov0) = kvar(c12, out_s, span);
+  (c14, entv) = kvar(c13, ent_s, span);
+  (c15, o1) = kprim(c14, #arrayPush, [ov0, entv], span);
+  (c16, o1v0) = kvar(c15, o1_s, span);
+  (c17, o1_len) = kprim(c16, #arrayLen, [o1v0], span);
+  (c18, kv0) = kvar(c17, k_s, span);
+  (c19, room_after) = kprim(c18, #lt, [o1_len, kv0], span);
+  (c20, o1v1) = kvar(c19, o1_s, span);
+  (c21, cur_v0) = kvar(c20, cur_s, span);
+  (c22, o2) = kprim(c21, #arrayPush, [o1v1, cur_v0], span);
+  (c23, o1v2) = kvar(c22, o1_s, span);
+  (c24, ins_arr) = kif(c23, room_after, o2, o1v2, span);
+  (c25, t_val) = kbool(c24, true, span);
+  (c26, yes_pair) = ktup(c25, [ins_arr, t_val], span);
+  (c27, yes_st) = klet(c26, o1_s, o1, yes_pair, span);
+  (c28, ov1) = kvar(c27, out_s, span);
+  (c29, out_len) = kprim(c28, #arrayLen, [ov1], span);
+  (c30, kv1) = kvar(c29, k_s, span);
+  (c31, has_room) = kprim(c30, #lt, [out_len, kv1], span);
+  (c32, ov2) = kvar(c31, out_s, span);
+  (c33, cur_v1) = kvar(c32, cur_s, span);
+  (c34, pushed_cur) = kprim(c33, #arrayPush, [ov2, cur_v1], span);
+  (c35, ov3) = kvar(c34, out_s, span);
+  (c36, keep_arr) = kif(c35, has_room, pushed_cur, ov3, span);
+  (c37, iv0) = kvar(c36, ins_s, span);
+  (c38, no_st) = ktup(c37, [keep_arr, iv0], span);
+  (c39, iv1) = kvar(c38, ins_s, span);
+  (c40, not_ins) = kprim(c39, #not, [iv1], span);
+  (c41, do_ins) = kprim(c40, #and, [not_ins, beats], span);
+  (c42, body) = kif(c41, do_ins, yes_st, no_st, span);
+  (c43, w_ins) = klet(c42, ins_s, ins, body, span);
+  (c44, w_out) = klet(c43, out_s, out, w_ins, span);
+  (c45, w_cur) = klet(c44, cur_s, cur, w_out, span);
+  klet(c45, st_s, st, w_cur, span)
+}
+
+/// Inserts candidate element at [idx] into bounded sorted accumulator [acc].
+local emit_kinsert_bounded(
+  c: KernelLowerer,
+  op: CollSearchOp,
+  is_top: bool,
+  keys_s: SymId | #none,
+  vals_s: SymId,
+  k_s: SymId,
+  fn_s: SymId | #none,
+  idx: TermId,
+  acc: TermId,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  (c1, acc_s) = kfresh_sym(c);
+  (c2, pos_s) = kfresh_sym(c1);
+  (c3, el_s) = kfresh_sym(c2);
+  (c4, ent_s) = kfresh_sym(c3);
+  (c5, alen_s) = kfresh_sym(c4);
+  (c6, vv) = kvar(c5, vals_s, span);
+  (c7, pv) = kvar(c6, pos_s, span);
+  (c8, el) = kprim(c7, #tupleGet, [vv, pv], span);
+  (c9, sc) = match fn_s {
+    #none -> kvar(c8, el_s, span),
+    fs -> kcall_cb(c8, fs, op.two_arg, keys_s, el_s, pos_s, op.key_kind, span),
+  };
+  (c10, pv2) = kvar(c9, pos_s, span);
+  (c11, ev2) = kvar(c10, el_s, span);
+  (c12, ent) = ktup(c11, [sc, pv2, ev2], span);
+  (c13, av0) = kvar(c12, acc_s, span);
+  (c14, alen) = kprim(c13, #arrayLen, [av0], span);
+  (c15, emp) = ktup(c14, [], span);
+  (c16, f_val) = kbool(c15, false, span);
+  (c17, init_st) = ktup(c16, [emp, f_val], span);
+  (c18, st_res_s) = kfresh_sym(c17);
+  (c19, alv) = kvar(c18, alen_s, span);
+  (c20, scan) = emit_kcounted_gen(
+    c19,
+    alv,
+    init_st,
+    span,
+    (ca, j, st) -> emit_kinsert_step(ca, is_top, acc_s, ent_s, k_s, j, st, span),
+  );
+  (c21, srv0) = kvar(c20, st_res_s, span);
+  (c22, out_arr) = ktget(c21, srv0, 0, span);
+  (c23, srv1) = kvar(c22, st_res_s, span);
+  (c24, inserted) = ktget(c23, srv1, 1, span);
+  (c25, out_s) = kfresh_sym(c24);
+  (c26, ov0) = kvar(c25, out_s, span);
+  (c27, out_len) = kprim(c26, #arrayLen, [ov0], span);
+  (c28, kv0) = kvar(c27, k_s, span);
+  (c29, can_append) = kprim(c28, #lt, [out_len, kv0], span);
+  (c30, ov1) = kvar(c29, out_s, span);
+  (c31, entv) = kvar(c30, ent_s, span);
+  (c32, pushed) = kprim(c31, #arrayPush, [ov1, entv], span);
+  (c33, ov2) = kvar(c32, out_s, span);
+  (c34, maybe_tail) = kif(c33, can_append, pushed, ov2, span);
+  (c35, ov3) = kvar(c34, out_s, span);
+  (c36, final_arr) = kif(c35, inserted, ov3, maybe_tail, span);
+  (c37, w_out) = klet(c36, out_s, out_arr, final_arr, span);
+  (c38, w_st) = klet(c37, st_res_s, scan, w_out, span);
+  (c39, w_al) = klet(c38, alen_s, alen, w_st, span);
+  (c40, w_ent) = klet(c39, ent_s, ent, w_al, span);
+  (c41, w_el) = klet(c40, el_s, el, w_ent, span);
+  (c42, w_pos) = klet(c41, pos_s, idx, w_el, span);
+  klet(c42, acc_s, acc, w_pos, span)
+}
+
+/// Projects payload element slot `2` from each `(score, idx, val)` entry in [sorted_s].
+local emit_kproject_vals(c: KernelLowerer, sorted_s: SymId, span: Span) -> (KernelLowerer, TermId) {
+  (c1, sv0) = kvar(c, sorted_s, span);
+  (c2, m) = kprim(c1, #arrayLen, [sv0], span);
+  (c3, init) = ktup(c2, [], span);
+  emit_kcounted_gen(
+    c3,
+    m,
+    init,
+    span,
+    (ca, i, acc) -> {
+      (ca1, sv1) = kvar(ca, sorted_s, span);
+      (ca2, tup) = kprim(ca1, #tupleGet, [sv1, i], span);
+      (ca3, val) = ktget(ca2, tup, 2, span);
+      kprim(ca3, #arrayPush, [acc, val], span)
+    },
+  )
+}
+
+/// Emits the body of `.topK`/`.bottomK` after atom guards have bound `(coll_s, k_s, fn_s)`.
+local emit_ktopk_body(
+  c: KernelLowerer,
+  op: CollSearchOp,
+  is_top: bool,
+  coll_s: SymId,
+  k_s: SymId,
+  fn_s: SymId | #none,
+  span: Span,
+) -> (KernelLowerer, TermId) = with_kv_bindings(
+  c,
+  coll_s,
+  op.key_kind,
+  span,
+  (c1, keys_s, vals_s, len_s) -> {
+    (c2, z0) = klit_int(c1, 0, span);
+    (c3, kv0) = kvar(c2, k_s, span);
+    (c4, k_pos) = kprim(c3, #lt, [z0, kv0], span);
+    (c5, z1) = klit_int(c4, 0, span);
+    (c6, lv0) = kvar(c5, len_s, span);
+    (c7, l_pos) = kprim(c6, #lt, [z1, lv0], span);
+    (c8, do_work) = kprim(c7, #and, [k_pos, l_pos], span);
+    (c9, empty) = ktup(c8, [], span);
+    (c10, init_best) = ktup(c9, [], span);
+    (c11, sorted_s) = kfresh_sym(c10);
+    (c12, lv1) = kvar(c11, len_s, span);
+    (c13, build) = emit_kcounted_gen(
+      c12,
+      lv1,
+      init_best,
+      span,
+      (ca, i, acc) -> emit_kinsert_bounded(ca, op, is_top, keys_s, vals_s, k_s, fn_s, i, acc, span),
+    );
+    (c14, proj) = emit_kproject_vals(c13, sorted_s, span);
+    (c15, run) = klet(c14, sorted_s, build, proj, span);
+    kif(c15, do_work, run, empty, span)
+  },
+);
+
+/// Emits the `zed-kernel` reference oracle for `.topK` and `.bottomK`.
+emit_ktop_bottom_k(
+  ctx: KernelLowerer,
+  op: CollSearchOp,
+  coll: TermId,
+  k_val: TermId,
+  by_fn: TermId | #none,
+  span: Span,
+) -> (KernelLowerer, TermId) {
+  is_top = op.kind == #topK;
+  kguard_non_atom(
+    ctx,
+    coll,
+    span,
+    (c, cs) -> kguard_non_atom(
+      c,
+      k_val,
+      span,
+      (c1, ks_val) -> match by_fn {
+        #none -> emit_ktopk_body(c1, op, is_top, cs, ks_val, #none, span),
+        cb -> kguard_non_atom(
+          c1,
+          cb,
+          span,
+          (c2, fs) -> emit_ktopk_body(c2, op, is_top, cs, ks_val, fs, span),
+        ),
+      },
+    ),
+  )
+}
