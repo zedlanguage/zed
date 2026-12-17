@@ -2,7 +2,6 @@
 //! Values remain in native Cranelift SSA registers across uses.
 pub mod abi_dual;
 pub mod abi_map;
-/// Vectorized Remez minimax, PWL LUT, Newton-Raphson `@approx` math, and bilinear kernels.
 pub mod approx_math;
 mod atom_table;
 pub mod c_abi;
@@ -39,7 +38,6 @@ mod loop_gen_exec;
 mod loop_gen_exec_par;
 mod loop_gen_ir;
 mod loop_gen_ref;
-/// Universal PE (`TargetSpec`) hardware lowering & bit-exact software fallback for full GPU/CPU FP and sub-byte int types.
 pub mod low_float_emit;
 pub mod match_gen;
 mod match_plan;
@@ -55,7 +53,6 @@ mod proof_niche_pair;
 pub mod proof_opts;
 mod proof_opts_bce;
 mod proof_taint;
-/// Native Cranelift CPU SIMD lowering for `i1` XNOR-popcnt, `t1_58`/`i2`/`i4` dynamic shuffle LUTs, `i8` VNNI/SDOT, and `Fixed(m, n)`.
 pub mod quant_simd;
 #[cfg(test)]
 mod r10_sweep_cov_tests;
@@ -128,9 +125,10 @@ pub mod rt_symbols;
 mod rt_symbols_slim;
 pub(crate) mod rt_type_test;
 mod rt_type_test_ops;
+pub mod rt_ump_fast;
+mod rt_ump_fast_shims;
 #[cfg(test)]
 mod rt_unit_tests;
-/// Multi-value unboxed Cranelift return scalarization for 2-tuples and 2-field structs (`Wave O12`).
 pub mod scalar_ret;
 pub(crate) mod scalar_ret_lower;
 /// Native Cranelift SIMD, EVL/masked-tail, 3-region stencil, `FastDiv`, and bounds lowering (`R7-02b/simd-vec`).

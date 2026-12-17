@@ -1,0 +1,56 @@
+//! Pure-Zed selfhost mirror of `UMP-1B-SHIMS` unconditional statically-unique (`rc == 1`) Perceus C-ABI
+//! runtime symbols and `UmpRtSymbols` declaration table.
+//!
+//! Mirrors: crates/zed-codegen/src/rt_ump_fast.rs
+//!
+//! Mirrors: crates/zed-codegen/src/rt_ump_fast_shims.rs
+
+import codegen.s1_core.clif_ir.{ClifSignature, clif_sig_sysv};
+
+/// Named C-ABI runtime symbol descriptor for `libzed_aot_rt.a` and Cranelift JIT registration.
+struct UmpRtSymbolSpec { name: Utf8String, sig: ClifSignature }
+
+/// Returns the 8 `UMP-1B` statically-unique (`rc == 1`) Perceus C-ABI symbol specifications.
+///
+/// ## Returns
+/// Ordered list matching `UmpRtSymbols` in `crates/zed-codegen/src/rt_ump_fast.rs`.
+ump_rt_symbol_specs() -> [UmpRtSymbolSpec] {
+  word = [#i64, #i64];
+  i64_4 = [#i64, #i64, #i64, #i64];
+  i64_5 = [#i64, #i64, #i64, #i64, #i64];
+  i64_6 = [#i64, #i64, #i64, #i64, #i64, #i64];
+  [
+    UmpRtSymbolSpec(name: "zed_rt_drop_unique", sig: clif_sig_sysv([#i64, #i64, #i64], [])),
+    UmpRtSymbolSpec(name: "zed_rt_assert_unique", sig: clif_sig_sysv([#i64, #i64, #i64], [#i8])),
+    UmpRtSymbolSpec(name: "zed_jit_tuple_reuse_unique_owned", sig: clif_sig_sysv(i64_6, word)),
+    UmpRtSymbolSpec(name: "zed_jit_record_make_reuse_unique_owned", sig: clif_sig_sysv(i64_6, word)),
+    UmpRtSymbolSpec(
+      name: "zed_jit_atom_wrap_reuse_unique_owned",
+      sig: clif_sig_sysv([#i64, #i64, #i64, #i64, #i32, #i64, #i64], word),
+    ),
+    UmpRtSymbolSpec(name: "zed_jit_tuple_take_unique_owned", sig: clif_sig_sysv(i64_5, word)),
+    UmpRtSymbolSpec(
+      name: "zed_jit_record_take_unique_owned",
+      sig: clif_sig_sysv([#i64, #i64, #i64, #i64, #i32], word),
+    ),
+    UmpRtSymbolSpec(name: "zed_jit_drop_residual_unique_owned", sig: clif_sig_sysv(i64_4, [])),
+  ]
+}
+
+/// Returns the canonical count of `UMP-1B` statically-unique runtime symbols.
+///
+/// ## Returns
+/// `8` (`2` `zed-rt` unique drop/assert entrypoints + `6` `zed-codegen` unique Perceus shims).
+ump_rt_symbol_count() -> int = 8;
+
+/// Returns `true` iff [slot_idx] is marked remaining in [remaining_mask] for `DropResidual`.
+///
+/// ## Params
+/// - [remaining_mask]: 64-bit bitmask of fields not yet dismantled from a unique shell.
+/// - [slot_idx]: Zero-based field or element index.
+///
+/// ## Returns
+/// `true` when [slot_idx] must be dropped during `DropResidual` (`slot_idx >= 64` always drops).
+ump_residual_should_drop(remaining_mask: int, slot_idx: int) -> bool = if slot_idx < 0 {
+  false
+} else if slot_idx >= 64 { true } else { bitAnd(shr(remaining_mask, slot_idx), 1) != 0 };

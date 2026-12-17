@@ -13,9 +13,7 @@ use crate::CodegenError;
 use crate::abi_map::make_sig;
 use crate::coll_ops::{CollRtSymbols, declare_coll_rt_symbols, register_coll_rt_symbols};
 use crate::join_ops::{JoinRtSymbols, declare_join_rt_symbols, register_join_rt_symbols};
-use crate::keypath_ops::{
-    KeypathRtSymbols, declare_keypath_rt_symbols, register_keypath_rt_symbols,
-};
+use crate::keypath_ops as kp;
 use crate::linalg::rt_syms::{
     LinalgRtSymbols, declare_linalg_rt_symbols, register_linalg_rt_symbols,
 };
@@ -23,7 +21,6 @@ use crate::math_fast::{
     MathFastRtSymbols, declare_math_fast_rt_symbols, register_math_fast_rt_symbols,
 };
 use crate::pmu_ops::{PmuRtSymbols, declare_pmu_rt_symbols, register_pmu_rt_symbols};
-use crate::rt_pair_shims::{PairRtSymbols, declare_pair_rt_symbols, register_pair_rt_symbols};
 use crate::ssa_dbsp::{DbspRtSymbols, declare_dbsp_rt_symbols, register_dbsp_rt_symbols};
 use crate::ssa_gen::{GenRtSymbols, declare_gen_rt_symbols, register_gen_rt_symbols};
 use crate::ssa_memo::{MemoRtSymbols, declare_memo_rt_symbols, register_memo_rt_symbols};
@@ -41,7 +38,9 @@ use crate::ssa_rpc_split::{
 };
 use crate::ssa_rt_compile::{R7RtSymbols, declare_r7_rt_symbols, register_r7_rt_symbols};
 use crate::str_ops::{StrRtSymbols, declare_str_rt_symbols, register_str_rt_symbols};
-use crate::{rt_arith, rt_atoms, rt_atoms_hole, rt_coll_seq, rt_restitute, rt_shims};
+use crate::{
+    rt_arith, rt_atoms, rt_atoms_hole, rt_coll_seq, rt_pair_shims as ps, rt_restitute, rt_shims,
+};
 
 /// Declared Cranelift `FuncId` handles for `zed_rt_*` and `zed_jit_*` runtime calls.
 #[derive(Clone, Copy, Debug)]
@@ -178,12 +177,12 @@ pub struct RtSymbols {
     pub dag_schedule_run: ClifFuncId,
     /// `zed_rt_cpu_features_mask() -> u64`
     pub cpu_features_mask: ClifFuncId,
-    /// `R3-01` persistent collection, `Bytes`, and `Range` runtime symbols.
+    /// `R3-01` collection symbols.
     pub coll: CollRtSymbols,
     /// `R3-02b2` ordered `PamSeq`, prefix-scan, and join runtime symbols.
     pub join: JoinRtSymbols,
     /// `R3-02a` keypath provenance, origin, shard, and entries runtime symbols.
-    pub keypath: KeypathRtSymbols,
+    pub keypath: kp::KeypathRtSymbols,
     /// `R9-04` `Utf8String` scalar/codepoint/byte/slice runtime symbols.
     pub str_ops: StrRtSymbols,
     /// Direct unboxed `f64 -> f64` fast-math C-ABI symbols (`exp`/`sin`/`cos`/`ln`).
@@ -211,7 +210,9 @@ pub struct RtSymbols {
     /// `R6-02a` native Cranelift linear-algebra marshaler symbols.
     pub linalg: LinalgRtSymbols,
     /// Compact pair-node & 2-tuple slab shims.
-    pub pair: PairRtSymbols,
+    pub pair: ps::PairRtSymbols,
+    /// Unconditional statically-unique (`rc == 1`) Perceus shims (`UMP-1B-SHIMS`).
+    pub ump: crate::rt_ump_fast::UmpRtSymbols,
 }
 
 const I64: Type = types::I64;
@@ -335,7 +336,7 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_jit_helper_symbols(builder);
     register_coll_rt_symbols(builder);
     register_join_rt_symbols(builder);
-    register_keypath_rt_symbols(builder);
+    kp::register_keypath_rt_symbols(builder);
     register_str_rt_symbols(builder);
     register_par_fold_rt_symbols(builder);
     register_pmu_rt_symbols(builder);
@@ -348,7 +349,8 @@ pub fn register_rt_symbols(builder: &mut JITBuilder) {
     register_r7_rt_symbols(builder);
     register_linalg_rt_symbols(builder);
     register_math_fast_rt_symbols(builder);
-    register_pair_rt_symbols(builder);
+    ps::register_pair_rt_symbols(builder);
+    crate::rt_ump_fast::register_ump_rt_symbols(builder);
 }
 macro_rules! reg_syms {
     ($builder:expr, $mod_path:ident => [$($sym:ident),* $(,)?]) => {
@@ -465,7 +467,7 @@ macro_rules! build_rt_symbols {
             cpu_features_mask: $ids[57],
             coll: declare_coll_rt_symbols($module)?,
             join: declare_join_rt_symbols($module)?,
-            keypath: declare_keypath_rt_symbols($module)?,
+            keypath: kp::declare_keypath_rt_symbols($module)?,
             str_ops: declare_str_rt_symbols($module)?,
             par_fold: declare_par_fold_rt_symbols($module)?,
             ports: $ports,
@@ -479,8 +481,9 @@ macro_rules! build_rt_symbols {
             r7: declare_r7_rt_symbols($module)?,
             linalg: declare_linalg_rt_symbols($module)?,
             math_fast: declare_math_fast_rt_symbols($module)?,
-            pair: declare_pair_rt_symbols($module)?,
+            pair: ps::declare_pair_rt_symbols($module)?,
             slim_prim: crate::rt_symbols_slim::declare_slim_prim_rt_symbols($module)?,
+            ump: crate::rt_ump_fast::declare_ump_rt_symbols($module)?,
         }
     };
 }

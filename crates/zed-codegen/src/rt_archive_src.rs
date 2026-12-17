@@ -26,6 +26,7 @@ pub const ARCHIVE_RT_MODULES: &[&str] = &[
     "rt_coll_part_win_seq",
     "rt_discard",
     "rt_restitute",
+    "rt_ump_fast_shims",
     "rt_join_seq",
     "rt_join_seq_ops",
     "rt_join_seq_slice",
@@ -193,6 +194,12 @@ export_shim!(zed_jit_record_refill_owned => rt_restitute::zed_jit_record_refill_
 export_shim!(zed_jit_tuple_refill_owned => rt_restitute::zed_jit_tuple_refill_owned : (c: *mut RtContext, tt: u64, tp: u64, i: usize, vt: u64, vp: u64) -> ());
 export_shim!(zed_jit_pvec_set_restitute => rt_restitute::zed_jit_pvec_set_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64, it: u64, ip: u64, vt: u64, vp: u64) -> Word);
 export_shim!(zed_jit_pvec_pop_restitute => rt_restitute::zed_jit_pvec_pop_restitute : (c: *mut RtContext, a: *const AtomTable, m: u64, at: u64, ap: u64) -> Word);
+export_shim!(zed_jit_tuple_reuse_unique_owned => rt_ump_fast_shims::zed_jit_tuple_reuse_unique_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_record_make_reuse_unique_owned => rt_ump_fast_shims::zed_jit_record_make_reuse_unique_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_atom_wrap_reuse_unique_owned => rt_ump_fast_shims::zed_jit_atom_wrap_reuse_unique_owned : (c: *mut RtContext, a: *const AtomTable, ot: u64, op: u64, id: u32, p: *const Word, l: usize) -> Word);
+export_shim!(zed_jit_tuple_take_unique_owned => rt_ump_fast_shims::zed_jit_tuple_take_unique_owned : (c: *mut RtContext, a: *const AtomTable, tt: u64, tp: u64, i: usize) -> Word);
+export_shim!(zed_jit_record_take_unique_owned => rt_ump_fast_shims::zed_jit_record_take_unique_owned : (c: *mut RtContext, a: *const AtomTable, rt: u64, rp: u64, f: u32) -> Word);
+export_shim!(zed_jit_drop_residual_unique_owned => rt_ump_fast_shims::zed_jit_drop_residual_unique_owned : (c: *mut RtContext, at: u64, ap: u64, m: u64) -> ());
 export_shim!(zed_jit_seq_make_owned => rt_join_seq::zed_jit_seq_make_owned : (c: *mut RtContext, a: *const AtomTable, p: *const Word, l: usize) -> Word);
 export_shim!(zed_jit_seq_concat_owned => rt_join_seq::zed_jit_seq_concat_owned : (c: *mut RtContext, a: *const AtomTable, lt: u64, lp: u64, rt: u64, rp: u64) -> Word);
 export_shim!(zed_jit_seq_slice_owned => rt_join_seq::zed_jit_seq_slice_owned : (c: *mut RtContext, a: *const AtomTable, st: u64, sp: u64, a1t: u64, a1p: u64, a2t: u64, a2p: u64) -> Word);
