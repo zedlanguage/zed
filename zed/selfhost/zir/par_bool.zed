@@ -168,12 +168,8 @@ write_par_bool_text(m: ZirModule, op: ParBoolOp, full_scan: bool, branches: IdSp
     ),
     #some(slice) -> {
       mode = if full_scan then "full-scan" else "cancel";
-      body = loop i {
-        initial .s = "(par-bool " ++ par_bool_as_str(op) ++ " " ++ mode;
-        while i < slice.len;
-        s' = s ++ " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0);
-      }.s;
-      body ++ ")"
+      parts = for i in 0..<slice.len { " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0) };
+      "(par-bool " ++ par_bool_as_str(op) ++ " " ++ mode ++ parts.concat("") ++ ")"
     },
   }
 }

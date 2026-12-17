@@ -57,9 +57,9 @@ format_int_text(val: int) -> Utf8String {
 /// - [text]: Raw UTF-8 string.
 format_escaped_str(text: Utf8String) -> Utf8String {
   lex0 = TextLexer(bytes: str_to_byte_list(text), pos: 0, line: 1, col: 1);
-  body = loop {
+  parts = loop {
     initial cur = lex0;
-    initial .out = "\"";
+    initial .acc: [Utf8String] = ["\""];
     while cur.pos < cur.bytes.len;
     match text_lexer_next_char(cur) {
       #err(_) -> {
@@ -73,11 +73,11 @@ format_escaped_str(text: Utf8String) -> Utf8String {
           "\\u{" ++ int_to_hex_mag(cp) ++ "}"
         };
         cur' = nxt;
-        out' = out ++ piece;
+        acc' = acc.push(piece);
       },
     };
-  }.out;
-  body ++ "\""
+  }.acc;
+  parts.concat("") ++ "\""
 }
 
 /// Formats raw byte sequence [bs] as lowercase hexadecimal digits without prefix.
@@ -87,9 +87,7 @@ format_escaped_str(text: Utf8String) -> Utf8String {
 /// ## Params
 /// - [bs]: Raw unsigned byte list (`0..=255`).
 format_hex_bytes(bs: [int]) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < bs.len;
+  parts = for i in 0..<bs.len {
     b = bitAnd(bs[i] else #outOfBounds -> 0, K[#ctl_byte_mask]);
     hi = shr(b, K[#ctl_nibble_shift]);
     lo = bitAnd(b, K[#ctl_nibble_mask]);
@@ -99,8 +97,9 @@ format_hex_bytes(bs: [int]) -> Utf8String {
     c2 = from_codepoint(
       if lo < K[#ctl_dec_radix] then K[#ctl_ascii_zero] + lo else K[#ctl_hex_lower_off] + lo,
     );
-    out' = out ++ c1 ++ c2;
-  }.out
+    c1 ++ c2
+  };
+  parts.concat("")
 }
 
 /// Formats a source `Span` as `"(span synthetic)"` or `"(span file start end)"`.

@@ -69,13 +69,8 @@ key_step_write_diag(out: Utf8String, step: KeyStep, interner: StringInterner) ->
       #gen(g) -> "gen:" ++ int_dec_str(g),
       #wave(epoch, coords) -> {
         // Join comma-separated wave axis coordinates inside brackets.
-        body = loop i {
-          initial .acc = "";
-          while i < coords.len;
-          sep = if i > 0 then "," else "";
-          acc' = acc ++ sep ++ int_dec_str(coords[i] else #outOfBounds -> 0);
-        }.acc;
-        "wave:" ++ int_dec_str(epoch) ++ "[" ++ body ++ "]"
+        parts = for i in 0..<coords.len { int_dec_str(coords[i] else #outOfBounds -> 0) };
+        "wave:" ++ int_dec_str(epoch) ++ "[" ++ parts.concat(",") ++ "]"
       },
       #field(sym) -> "." ++ interner_resolve_or_empty(interner, sym),
       #siteRank(r) -> "site:" ++ int_dec_str(r),

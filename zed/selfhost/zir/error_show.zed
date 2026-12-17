@@ -31,13 +31,8 @@ local dbg_id(name: Utf8String, idx: int) -> Utf8String {
 /// ## Returns
 /// Bracketed, `", "`-separated element renderings.
 local dbg_id_list(name: Utf8String, ids: [int]) -> Utf8String {
-  body = loop i {
-    initial .acc = "";
-    while i < ids.len;
-    sep = if i == 0 then "" else ", ";
-    acc' = acc ++ sep ++ dbg_id(name, ids[i] else #outOfBounds -> 0);
-  }.acc;
-  "[" ++ body ++ "]"
+  parts = for i in 0..<ids.len { dbg_id(name, ids[i] else #outOfBounds -> 0) };
+  "[" ++ parts.concat(", ") ++ "]"
 }
 
 /// Renders a [RegionKind] exactly as Rust's derived `Debug` does.

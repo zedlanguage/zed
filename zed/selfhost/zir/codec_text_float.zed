@@ -44,11 +44,8 @@ local struct Dragon4State { r: int, s: int, mp: int, mm: int, k: int, even: bool
 /// ## Params
 /// - [count]: Number of zeros to emit.
 local repeat_zeros(count: int) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < count;
-    out' = out ++ "0";
-  }.out
+  n = if count < 0 then 0 else count;
+  for _ in 0..<n { "0" }.concat("")
 }
 
 /// Converts a single decimal digit `0..=9` to its ASCII character string.

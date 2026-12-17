@@ -70,12 +70,8 @@ write_gamma_text(m: ZirModule, branches: IdSpan) -> Utf8String | #err(CodecError
     ),
     #some(slice) -> {
       // Append each branch region handle after the `(gamma` keyword.
-      body = loop i {
-        initial .s = "(gamma";
-        while i < slice.len;
-        s' = s ++ " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0);
-      }.s;
-      body ++ ")"
+      parts = for i in 0..<slice.len { " r" ++ int_dec_str(slice[i] else #outOfBounds -> 0) };
+      "(gamma" ++ parts.concat("") ++ ")"
     },
   }
 }

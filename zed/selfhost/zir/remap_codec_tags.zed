@@ -36,18 +36,11 @@ import zir.arr.{get_int};
 /// Formatted S-expression fragment starting with `"bit-swizzle "`.
 write_bit_swizzle_text(bs: BitSwizzleDetail) -> Utf8String {
   s0 = "bit-swizzle " ++ int_dec_str(bs.width_bits) ++ " (basis";
-  s1 = loop i {
-    initial acc = s0;
-    while i < bs.basis_masks.len;
-    acc' = acc ++ " " ++ int_dec_str(get_int(bs.basis_masks, i, 0));
-    acc'
-  };
-  s2 = loop i {
-    initial acc = s1 ++ ") (inv";
-    while i < bs.inverse_masks.len;
-    acc' = acc ++ " " ++ int_dec_str(get_int(bs.inverse_masks, i, 0));
-    acc'
-  };
+  basis_s = for i in 0..<bs.basis_masks.len { " " ++ int_dec_str(get_int(bs.basis_masks, i, 0)) }.concat("");
+  inv_s = for i in 0..<bs.inverse_masks.len { " " ++ int_dec_str(get_int(bs.inverse_masks, i, 0)) }.concat(
+    "",
+  );
+  s2 = s0 ++ basis_s ++ ") (inv" ++ inv_s;
   match bs.outer_affine {
     #none -> s2 ++ ") (outer none)",
     #some(stride, offset) -> s2 ++ ") (outer " ++ int_dec_str(stride) ++ " " ++ int_dec_str(offset) ++ ")",

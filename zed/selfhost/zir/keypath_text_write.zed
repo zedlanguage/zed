@@ -36,12 +36,8 @@ write_transform_text(transform: LineageTransform) -> Utf8String {
     #preserve -> "preserve",
     #widen -> "widen",
     #repack(perm) -> {
-      inner = loop i {
-        initial .s = "(repack";
-        while i < perm.len;
-        s' = s ++ " " ++ int_dec_str(perm[i] else #outOfBounds -> 0);
-      }.s;
-      inner ++ ")"
+      parts = for i in 0..<perm.len { " " ++ int_dec_str(perm[i] else #outOfBounds -> 0) };
+      "(repack" ++ parts.concat("") ++ ")"
     },
     #truncate(kept_levels) -> "(truncate " ++ int_dec_str(kept_levels) ++ ")",
     #genStep -> "gen-step",
@@ -57,12 +53,8 @@ local write_step_text(step: KeyStep, interner: StringInterner) -> Utf8String {
     #rank(rank) -> "(rank " ++ int_dec_str(rank) ++ ")",
     #gen(step_idx) -> "(gen " ++ int_dec_str(step_idx) ++ ")",
     #wave(epoch, coords) -> {
-      inner = loop i {
-        initial .s = "(wave " ++ int_dec_str(epoch);
-        while i < coords.len;
-        s' = s ++ " " ++ int_dec_str(coords[i] else #outOfBounds -> 0);
-      }.s;
-      inner ++ ")"
+      parts = for i in 0..<coords.len { " " ++ int_dec_str(coords[i] else #outOfBounds -> 0) };
+      "(wave " ++ int_dec_str(epoch) ++ parts.concat("") ++ ")"
     },
     #field(sym) -> "(field " ++ format_escaped_str(interner_resolve_or_empty(interner, sym)) ++ ")",
     #siteRank(rank) -> "(site " ++ int_dec_str(rank) ++ ")",
@@ -81,36 +73,32 @@ local write_step_text(step: KeyStep, interner: StringInterner) -> Utf8String {
 write_keypaths_section(m: ZirModule, interner: StringInterner) -> Utf8String {
   if m.keypaths.len == 0 { "" } else {
     def_kp: ValueKeyPath = default_value_keypath();
-    body = loop i {
-      initial .out = "  (keypaths";
-      while i < m.keypaths.len;
+    entries = for i in 0..<m.keypaths.len {
       kp = m.keypaths[i] else #outOfBounds -> def_kp;
       src_s = match kp.source {
         #some(src) -> "(source v" ++ int_dec_str(src) ++ ") ",
         #none -> "(source none) ",
       };
-      steps_s = loop j {
-        initial .s = " (steps";
-        while j < kp.keypath.steps.len;
+      step_parts = for j in 0..<kp.keypath.steps.len {
         st: KeyStep = kp.keypath.steps[j] else #outOfBounds -> #rank(0);
-        s' = s ++ " " ++ write_step_text(st, interner);
-      }.s;
+        " " ++ write_step_text(st, interner)
+      };
       lbl_s = match kp.origin.label {
         #some(sym) -> "(label " ++ format_escaped_str(interner_resolve_or_empty(interner, sym)) ++ ") ",
         #none -> "(label none) ",
       };
-      entry = "\n    (kp v"
+      "\n    (kp v"
         ++ int_dec_str(kp.value)
         ++ " "
         ++ src_s
         ++ write_transform_text(kp.transform)
-        ++ steps_s
+        ++ " (steps"
+        ++ step_parts.concat("")
         ++ ") (origin "
         ++ lbl_s
         ++ format_span(kp.origin.span)
-        ++ "))";
-      out' = out ++ entry;
-    }.out;
-    body ++ ")\n"
+        ++ "))"
+    };
+    "  (keypaths" ++ entries.concat("") ++ ")\n"
   }
 }

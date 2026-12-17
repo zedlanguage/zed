@@ -113,16 +113,37 @@ le_bytes_to_sint(bs: [int], off: int, width: int) -> int {
 /// - [bs]: Byte array (`0..=255`).
 ///
 /// ## Returns
-/// Decoded `Utf8String`, or `#badEncoding` on invalid UTF-8.
+/// Decoded `Utf8String`, or `#badEncoding` on invalid UTF-8. Pairwise tree-merges [chunks] into a single
+/// `Bytes` buffer without `O(n^2)` left-fold copying.
+local join_bytes(chunks: [Bytes]) -> Bytes {
+  if chunks.len == 0 { Bytes() } else {
+    lp = loop {
+      initial .cur = chunks;
+      while cur.len > 1;
+      n = cur.len;
+      cur' = for i in 0..<(n + 1) div 2 {
+        lo = cur[i * 2] else #outOfBounds -> Bytes();
+        if i * 2 + 1 < n { lo ++ (cur[i * 2 + 1] else #outOfBounds -> Bytes()) } else { lo }
+      };
+    };
+    lp.cur[0] else #outOfBounds -> Bytes()
+  }
+}
+
 byte_list_to_str(bs: [int]) -> Utf8String | #badEncoding {
-  // Construct `Bytes` via concatenation and validate strictly with `str_from_bytes`.
-  raw = loop i {
-    initial .acc = Bytes();
-    while i < bs.len;
-    b = bitAnd(bs[i] else #outOfBounds -> 0, K[#bytes_byte_mask]);
-    acc' = acc ++ Bytes(b);
-  }.acc;
-  str_from_bytes(raw)
+  // Construct `Bytes` via 8-byte leaf chunks + pairwise tree-merge and validate with `str_from_bytes`.
+  n = bs.len;
+  chunks = for g in 0..<(n + 7) div 8 {
+    base = g * 8;
+    end = if base + 8 < n then base + 8 else n;
+    loop k {
+      initial .blk = Bytes();
+      while base + k < end;
+      b = bitAnd(bs[base + k] else #outOfBounds -> 0, K[#bytes_byte_mask]);
+      blk' = blk ++ Bytes(b);
+    }.blk
+  };
+  str_from_bytes(join_bytes(chunks))
 }
 
 /// Encodes arbitrary-precision [n] as signed two's-complement big-endian minimal bytes matching

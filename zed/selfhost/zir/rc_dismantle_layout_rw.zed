@@ -269,13 +269,12 @@ rw_index_build(
 /// Encodes [layout]'s field names, indices, and masks injectively into a map key string.
 local layout_intern_key(layout: AggregateOwnershipLayout) -> Utf8String {
   def_f = field_slot_info_empty();
-  loop i {
-    initial .s = "";
-    while i < layout.fields.len;
+  parts = for i in 0..<layout.fields.len {
     f = layout.fields[i] else #outOfBounds -> def_f;
     nm = match f.field_name { #some(sym) -> "s" ++ int_dec_str(sym.raw), #none -> "n" };
-    s' = s ++ nm ++ ":" ++ int_dec_str(f.field_index) ++ ":" ++ int_dec_str(f.mask) ++ ";";
-  }.s
+    nm ++ ":" ++ int_dec_str(f.field_index) ++ ":" ++ int_dec_str(f.mask) ++ ";"
+  };
+  parts.concat("")
 }
 
 /// Interns [layout] in [idx], returning `(updated_idx, layout_id)`.

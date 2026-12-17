@@ -99,11 +99,8 @@ local pow10(exp: int) -> int {
 
 /// Repeats ASCII `'0'` [count] times.
 local repeat_zero_chars(count: int) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < count;
-    out' = out ++ "0";
-  }.out
+  n = if count < 0 then 0 else count;
+  for _ in 0..<n { "0" }.concat("")
 }
 
 /// Formats a single hex nibble (`0..=15`) as a lowercase ASCII hex digit.
@@ -129,11 +126,7 @@ local uint_to_hex(n: int) -> Utf8String {
       cur' = shr(cur, K[#nibble_bits]);
     }.out;
     len = nibs.len;
-    loop i {
-      initial .acc = "";
-      while i < len;
-      acc' = acc ++ hex_nibble(nibs[len - 1 - i] else #outOfBounds -> 0);
-    }.acc
+    for i in 0..<len { hex_nibble(nibs[len - 1 - i] else #outOfBounds -> 0) }.concat("")
   }
 }
 
@@ -282,9 +275,9 @@ local next_utf8_cp(bs: [int], pos: int) -> (int, int) {
 /// Formats [text] with Rust `{text:?}` double-quoted debug escaping.
 local format_str_debug(text: Utf8String) -> Utf8String {
   bs = str_to_byte_list(text);
-  body = loop {
+  parts = loop {
     initial pos = 0;
-    initial .out = "\"";
+    initial .acc: [Utf8String] = ["\""];
     while pos < bs.len;
     (nxt, cp) = next_utf8_cp(bs, pos);
     piece = if cp == K[#ascii_bslash] { "\\\\" } else if cp == K[#ascii_quote] { "\\\"" } else if cp
@@ -296,19 +289,18 @@ local format_str_debug(text: Utf8String) -> Utf8String {
       && cp <= 0xD7FF
       || cp >= 0xE000 && cp <= 0x10FFFF { from_codepoint(cp) } else { "\\u{" ++ uint_to_hex(cp) ++ "}" };
     pos' = nxt;
-    out' = out ++ piece;
-  }.out;
-  body ++ "\""
+    acc' = acc.push(piece);
+  }.acc;
+  parts.concat("") ++ "\""
 }
 
 /// Formats raw bytes [bs] as `"#x"` followed by lowercase 2-digit hex per byte.
 local format_bytes_diag(bs: [int]) -> Utf8String {
-  loop i {
-    initial .out = "#x";
-    while i < bs.len;
+  parts = for i in 0..<bs.len {
     b = bitAnd(bs[i] else #outOfBounds -> 0, K[#byte_mask]);
-    out' = out ++ hex_nibble(shr(b, K[#nibble_bits])) ++ hex_nibble(bitAnd(b, K[#nibble_mask]));
-  }.out
+    hex_nibble(shr(b, K[#nibble_bits])) ++ hex_nibble(bitAnd(b, K[#nibble_mask]))
+  };
+  "#x" ++ parts.concat("")
 }
 
 /// Formats a [ConstVal] for human-readable keypath diagnostic display.

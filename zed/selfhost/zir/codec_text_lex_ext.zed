@@ -188,7 +188,7 @@ text_lexer_next_string(lex: TextLexer) -> (TextLexer, Utf8String) | #err(CodecEr
     l2 = TextLexer(bytes: l1.bytes, pos: l1.pos + 1, line: l1.line, col: l1.col + 1);
     res = loop {
       initial .cur = l2;
-      initial .out = "";
+      initial .parts: [Utf8String] = [];
       initial .done = false;
       initial .has_err = false;
       initial .err_v: CodecError = #invalidMagic;
@@ -209,19 +209,19 @@ text_lexer_next_string(lex: TextLexer) -> (TextLexer, Utf8String) | #err(CodecEr
             },
             (l_esc, ch) -> {
               cur' = l_esc;
-              out' = out ++ ch;
+              parts' = parts.push(ch);
             },
           };
         } else {
           ch = cp_to_str(cp) else #invalid -> "";
           cur' = l_nxt;
-          out' = out ++ ch;
+          parts' = parts.push(ch);
         },
       };
     };
     if res.has_err { #err(res.err_v) } else if !res.done {
       #err(text_lexer_err(res.cur, "unterminated string literal"))
-    } else { (res.cur, res.out) }
+    } else { (res.cur, res.parts.concat("")) }
   }
 }
 

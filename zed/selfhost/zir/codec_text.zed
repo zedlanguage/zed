@@ -95,15 +95,13 @@ encode_text(m: ZirModule, interner: StringInterner) -> Utf8String | #err(CodecEr
 /// ## Returns
 /// Section text with trailing newline.
 local write_consts_section(m: ZirModule, it: StringInterner) -> Utf8String {
-  body = loop i {
-    initial .out = "  (consts";
-    while i < m.consts.len;
-    out' = match m.consts[i] {
-      #outOfBounds -> out,
-      val -> out ++ "\n    (c" ++ int_dec_str(i) ++ " " ++ format_const_val(val, it) ++ ")",
-    };
-  }.out;
-  body ++ ")\n"
+  parts = for i in 0..<m.consts.len {
+    match m.consts[i] {
+      #outOfBounds -> "",
+      val -> "\n    (c" ++ int_dec_str(i) ++ " " ++ format_const_val(val, it) ++ ")",
+    }
+  };
+  "  (consts" ++ parts.concat("") ++ ")\n"
 }
 
 /// Renders the `(values ...)` section, one `(vN <def> <fact>)` entry per value.
@@ -115,19 +113,17 @@ local write_consts_section(m: ZirModule, it: StringInterner) -> Utf8String {
 /// ## Returns
 /// Section text with trailing newline.
 local write_values_section(m: ZirModule, it: StringInterner) -> Utf8String {
-  body = loop i {
-    initial .out = "  (values";
-    while i < m.values.len;
-    out' = match m.values[i] {
-      #outOfBounds -> out,
+  parts = for i in 0..<m.values.len {
+    match m.values[i] {
+      #outOfBounds -> "",
       def -> {
         // A value without a fact leaves an empty slot after the separating space.
         fact = match zir_edge_fact(m, i) { #some(f) -> write_edge_fact(f, it), #none -> "" };
-        out ++ "\n    (v" ++ int_dec_str(i) ++ " " ++ write_value_def(def, it) ++ " " ++ fact ++ ")"
+        "\n    (v" ++ int_dec_str(i) ++ " " ++ write_value_def(def, it) ++ " " ++ fact ++ ")"
       },
-    };
-  }.out;
-  body ++ ")\n"
+    }
+  };
+  "  (values" ++ parts.concat("") ++ ")\n"
 }
 
 /// Renders the region, origin, and name clauses of a [ValueDef].
@@ -246,12 +242,10 @@ local write_domain(dom: DomainSummary) -> Utf8String {
     #none -> "",
     #some(items) -> {
       // Each member is preceded by one space.
-      members = loop i {
-        initial .out = "";
-        while i < items.len;
-        out' = match items[i] { #outOfBounds -> out, item -> out ++ " " ++ format_int_text(item) };
-      }.out;
-      " (set" ++ members ++ ")"
+      parts = for i in 0..<items.len {
+        match items[i] { #outOfBounds -> "", item -> " " ++ format_int_text(item) }
+      };
+      " (set" ++ parts.concat("") ++ ")"
     },
   };
   "(domain" ++ bottom ++ interval ++ congruence ++ set ++ ")"
@@ -266,11 +260,10 @@ local write_domain(dom: DomainSummary) -> Utf8String {
 /// ## Returns
 /// For example ` v1 v2`, or `""` for an empty list.
 local id_list(prefix: Utf8String, ids: [int]) -> Utf8String {
-  loop i {
-    initial .out = "";
-    while i < ids.len;
-    out' = match ids[i] { #outOfBounds -> out, id -> out ++ " " ++ prefix ++ int_dec_str(id) };
-  }.out
+  parts = for i in 0..<ids.len {
+    match ids[i] { #outOfBounds -> "", id -> " " ++ prefix ++ int_dec_str(id) }
+  };
+  parts.concat("")
 }
 
 /// Renders one `(nN (region rR) (span ...) (inputs ...) (outputs ...) <kind>)` node entry.
@@ -339,7 +332,7 @@ local write_node_entry(m: ZirModule, nid: int, it: StringInterner) -> Utf8String
 /// The first node entry error.
 local write_nodes_section(m: ZirModule, it: StringInterner) -> Utf8String | #err(CodecError) {
   res = loop i {
-    initial .out = "  (nodes";
+    initial .parts: [Utf8String] = ["  (nodes"];
     initial .ok = true;
     initial .err_v: CodecError = #invalidMagic;
     while i < m.nodes.len && ok;
@@ -349,11 +342,11 @@ local write_nodes_section(m: ZirModule, it: StringInterner) -> Utf8String | #err
         err_v' = e;
       },
       entry -> {
-        out' = out ++ entry;
+        parts' = parts.push(entry);
       },
     };
   };
-  if res.ok { res.out ++ ")\n" } else { #err(res.err_v) }
+  if res.ok { res.parts.concat("") ++ ")\n" } else { #err(res.err_v) }
 }
 
 /// Renders the `(regions ...)` section.

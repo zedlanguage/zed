@@ -38,26 +38,37 @@ local K = {
 /// Four-byte binary magic prefix (`ZIR\0` = `[90, 73, 82, 0]`).
 BINARY_MAGIC = [90, 73, 82, 0];
 
+/// Total singleton-key header table for ZIR binary format version and section flag bits.
+BINARY_HEADER = {
+  #version -> 1,
+  #flagsFull -> 0,
+  #flagsKeypaths -> 2,
+  #flagsRemaps -> 4,
+  #flagsDdgRanks -> 32,
+  #flagsPlans -> 64,
+  #flagsParFork -> 128,
+};
+
 /// Current versioned ZIR binary format version (`1`).
-BINARY_VERSION = 1;
+BINARY_VERSION = BINARY_HEADER[#version];
 
 /// Flags value indicating full ZIR with all edge facts and spans preserved (`0`).
-BINARY_FLAGS_FULL = 0;
+BINARY_FLAGS_FULL = BINARY_HEADER[#flagsFull];
 
 /// Flags bit indicating an appended keypath provenance section (`0x0002`).
-BINARY_FLAGS_KEYPATHS = 2;
+BINARY_FLAGS_KEYPATHS = BINARY_HEADER[#flagsKeypaths];
 
 /// Flags bit indicating an appended remap and injectivity certificate section (`0x0004`).
-BINARY_FLAGS_REMAPS = 4;
+BINARY_FLAGS_REMAPS = BINARY_HEADER[#flagsRemaps];
 
 /// Flags bit indicating an appended DDG rank metadata section (`0x0020`).
-BINARY_FLAGS_DDG_RANKS = 32;
+BINARY_FLAGS_DDG_RANKS = BINARY_HEADER[#flagsDdgRanks];
 
 /// Flags bit indicating an appended specialized ZIR plans section (`0x0040`).
-BINARY_FLAGS_PLANS = 64;
+BINARY_FLAGS_PLANS = BINARY_HEADER[#flagsPlans];
 
 /// Flags bit indicating an appended `ParFork` / `DagSchedule` plans section (`0x0080`).
-BINARY_FLAGS_PAR_FORK = 128;
+BINARY_FLAGS_PAR_FORK = BINARY_HEADER[#flagsParFork];
 
 /// Checks that [val] fits within `0..=u32::MAX`, returning `#err(#validation(#capacityOverflow))` otherwise.
 ///

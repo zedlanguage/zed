@@ -89,13 +89,11 @@ int_to_hex_mag(n: int) -> Utf8String {
       cur' = shr(cur, K[#nibble_bits]);
     }.out;
     len = nibs.len;
-    loop i {
-      initial .acc = "";
-      while i < len;
+    parts = for i in 0..<len {
       d = bitAnd(nibs[len - 1 - i] else #outOfBounds -> 0, K[#nibble_mask]);
-      ch = from_codepoint(if d < K[#dec_base] then K[#ascii_zero] + d else K[#ascii_hex_alpha_base] + d);
-      acc' = acc ++ ch;
-    }.acc
+      from_codepoint(if d < K[#dec_base] then K[#ascii_zero] + d else K[#ascii_hex_alpha_base] + d)
+    };
+    parts.concat("")
   }
 }
 
@@ -124,15 +122,13 @@ pow_int(base: int, exp: int) -> int {
 /// - [s]: Input token string.
 local str_ascii_lower(s: Utf8String) -> Utf8String {
   n = s.byte_len;
-  loop i {
-    initial .out = "";
-    while i < n;
+  parts = for i in 0..<n {
     b = bitAnd(s.byte_at(i) else #outOfBounds -> 0, K[#byte_mask]);
     lb = if b >= K[#ascii_upper_a] && b <= K[#ascii_upper_z] then b + K[#ascii_case_diff] else b;
     // Non-ASCII bytes map to NUL so they can never complete a special-value word.
-    ch = if lb >= 0 && lb <= K[#ascii_max] then from_codepoint(lb) else from_codepoint(0);
-    out' = out ++ ch;
-  }.out
+    if lb >= 0 && lb <= K[#ascii_max] then from_codepoint(lb) else from_codepoint(0)
+  };
+  parts.concat("")
 }
 
 /// Parsed decimal floating-point components `(-1)^neg * sig * 10^exp10`.
