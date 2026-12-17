@@ -137,6 +137,7 @@ pub mod slp_vec;
 /// Executable LLVM & GCC middle-end/codegen pass survey catalog and fail-closed phase-ordering validator (`R7-00/survey-llvm-gcc`).
 pub mod strategy;
 /// `O(V + E)` DBSP push-pull stream fusion, shared indexed `Arrangement` CSE, and parity evaluator (`R5-02a/stream-fuse`).
+pub mod stream_bridge;
 pub mod stream_fuse;
 /// Canonical symbolic expression algebra, graded-lex polynomial normalization, differentiation, and Boolean normal forms (`R6-02b/sym-expr`).
 pub mod symbolic;
