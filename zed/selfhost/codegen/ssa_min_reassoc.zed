@@ -1,23 +1,275 @@
-//! Critical-path `min` reassociation for loop-carried `UnboxedI64` `Gamma` chains.
+//! Min-plus critical-path reassociation planner for `Theta` loop recurrences.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_min_reassoc.rs
 
-/// Descriptor for a 3-way `min(min(a, b), c)` critical-path reassociation site (`MinReassocPlan`).
+import codegen.ssa_fast_loop_2d_match.{const_i64_pub, zir_get_node, zir_get_region, zir_get_value};
+
+import zir.ir.{Region, ZirModule, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Minimum number of terms required to benefit from min-plus critical-path reassociation.
+local MIN_REASSOC_TERM_FLOOR = 3;
+
+/// Maximum flattened `min(...)` terms supported without inflating code size.
+MAX_MIN_TERMS = 6;
+
+/// Maximum recursive flattening depth for nested `min(...)` trees.
+MAX_MIN_DEPTH = 6;
+
+/// Safe signed 64-bit upper half bound (`2^62 - 1`) for overflow-free addition checks.
+local I64_MAX_HALF = 4611686018427387903;
+
+/// Safe signed 64-bit lower half bound (`-2^62`) for overflow-free addition checks.
+local I64_MIN_HALF = -4611686018427387904;
+
+/// Number of arms required in a canonical `min(a, b)` `#gamma` node.
+local MIN_GAMMA_ARMS = 2;
+
+/// Summary of a min-plus recurrence chain for reassociation eligibility.
 ///
 /// ## Fields
-/// - [lhs_is_loop_carried]: `true` when the inner `min` operand is the loop-carried recurrence.
-/// - [rhs_operands_invariant]: `true` when the two non-carried operands are independent of the recurrence.
-/// - [is_f64]: `true` when operating on `f64` (requires NaN canonicalization before flat seed stores).
+/// - [lhs_is_loop_carried]: `true` when the left operand depends on a loop-carried slot.
+/// - [rhs_operands_invariant]: `true` when the right operands are loop-independent and overflow-safe.
+/// - [is_f64]: `true` when the values are IEEE-754 floats (disallowing algebraic reassociation).
 struct MinReassocPlan { lhs_is_loop_carried: bool, rhs_operands_invariant: bool, is_f64: bool }
 
-/// Returns `true` when [p] can reassociate `min(min(acc, x), y)` into `min(acc, min(x, y))` to shorten the
-/// loop-carried dependency chain.
-///
-/// ## Params
-/// - [p]: Candidate [MinReassocPlan].
-///
-/// ## Returns
-/// `true` iff reassociation is semantically exact (`UnboxedI64`, non-NaN-sensitive).
+/// Returns `true` when [p] has a loop-carried LHS, invariant integer RHS operands, and non-f64 semantics.
 can_reassociate_min_chain(p: MinReassocPlan) -> bool = p.lhs_is_loop_carried
   && p.rhs_operands_invariant
   && !p.is_f64;
+
+/// One flattened leaf term `base_val + const_offset` in a min-plus recurrence.
+///
+/// ## Fields
+/// - [base_val]: Underlying ZIR SSA `ValueId`.
+/// - [const_offset]: Accumulated constant additive offset pushed through `min`.
+/// - [is_carried]: `true` when [base_val] originates from a `Theta` body region parameter.
+struct MinTerm { base_val: ValueId, const_offset: int, is_carried: bool }
+
+/// Complete reassociation schedule partitioning loop-independent vs loop-carried `min` terms.
+///
+/// ## Fields
+/// - [indep_terms]: Loop-independent terms folded before combining with carried terms.
+/// - [carried_terms]: Loop-carried terms evaluated last to shorten the recurrence critical path.
+/// - [plan]: Eligibility summary [MinReassocPlan].
+struct MinReassocResult { indep_terms: [MinTerm], carried_terms: [MinTerm], plan: MinReassocPlan }
+
+/// Returns proven closed `[lo, hi]` signed integer bounds for [vid] from constants or `EdgeFact` intervals.
+value_i64_bounds(zir: ZirModule, vid: ValueId) -> #none | #some((int, int)) {
+  match const_i64_pub(zir, vid) {
+    #some(c) -> #some((c, c)),
+    #none -> match zir_edge_fact(zir, vid) {
+      #none -> #none,
+      #some(ef) -> match ef.domain {
+        #none -> #none,
+        dom -> match dom.interval {
+          #none -> #none,
+          iv -> match (iv.lo, iv.hi) { (#some(lo), #some(hi)) -> #some((lo, hi)), _ -> #none },
+        },
+      },
+    },
+  }
+}
+
+/// Returns `true` when adding any `a in [lo_a, hi_a]` and `b in [lo_b, hi_b]` stays safely within signed
+/// 64-bit half-range bounds (`[I64_MIN_HALF, I64_MAX_HALF]`).
+no_i64_add_overflow(lo_a: int, hi_a: int, lo_b: int, hi_b: int) -> bool = lo_a >= I64_MIN_HALF
+  && hi_a <= I64_MAX_HALF
+  && lo_b >= I64_MIN_HALF
+  && hi_b <= I64_MAX_HALF
+  && lo_a + lo_b >= I64_MIN_HALF
+  && hi_a + hi_b <= I64_MAX_HALF;
+
+/// Resolves a pure 0-node gamma branch region returning one of the gamma's captured inputs.
+local pure_param_result(zir: ZirModule, arm_rid: RegionId, gamma_ins: [ValueId]) -> #none | #some(ValueId) {
+  match zir_get_region(zir, arm_rid) {
+    #none -> #none,
+    #some(arm) -> if arm.nodes.len != 0 || arm.results.len != 1 { #none } else {
+      rvid = arm.results[0] else #outOfBounds -> -1;
+      match zir_get_value(zir, rvid) {
+        #some(vdef) -> match vdef.origin {
+          #regionParam(rid, idx) -> if rid == arm_rid && idx + 1 < gamma_ins.len {
+            #some(gamma_ins[idx + 1] else #outOfBounds -> -1)
+          } else { #none },
+          #nodeOutput(_, _) -> #none,
+        },
+        #none -> #none,
+      }
+    },
+  }
+}
+
+/// Matches a canonical 2-arm `#gamma` computing `min(a, b)` where the predicate is `a < b` or `a <= b` (or
+/// symmetric `a > b` / `a >= b`), returning `#some((a, b))`.
+match_min_gamma_parts(zir: ZirModule, vid: ValueId) -> #none | #some((ValueId, ValueId)) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #regionParam(_, _) -> #none,
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #none -> #none,
+        #some(nd) -> match nd.kind {
+          #gamma(span) -> match (zir_node_inputs(zir, nid), zir_region_pool_slice(zir, span)) {
+            (#some(gins), #some(arms)) -> if gins.len < 3 || arms.len != MIN_GAMMA_ARMS { #none } else {
+              cond_v = gins[0] else #outOfBounds -> -1;
+              arm0_v = pure_param_result(zir, arms[0] else #outOfBounds -> -1, gins);
+              arm1_v = pure_param_result(zir, arms[1] else #outOfBounds -> -1, gins);
+              match (arm0_v, arm1_v) {
+                (#some(v_false), #some(v_true)) -> match_min_cmp(zir, cond_v, v_true, v_false),
+                _ -> #none,
+              }
+            },
+            _ -> #none,
+          },
+          _ -> #none,
+        },
+      },
+    },
+  }
+}
+
+/// Verifies [cond_v] is a comparison choosing the minimum between [v_true] (when true) and [v_false] (when
+/// false).
+local match_min_cmp(zir: ZirModule, cond_v: ValueId, v_true: ValueId, v_false: ValueId) -> #none
+  | #some((ValueId, ValueId)) {
+  match zir_get_value(zir, cond_v) {
+    #none -> #none,
+    #some(cdef) -> match cdef.origin {
+      #nodeOutput(cnid, _) -> match zir_get_node(zir, cnid) {
+        #some(cnd) -> match (cnd.kind, zir_node_inputs(zir, cnid)) {
+          (#prim(op), #some(cins)) -> if cins.len != 2 { #none } else {
+            lhs = cins[0] else #outOfBounds -> -1;
+            rhs = cins[1] else #outOfBounds -> -1;
+            is_lt = match op { #lt -> true, #le -> true, _ -> false };
+            is_gt = match op { #gt -> true, #ge -> true, _ -> false };
+            if is_lt && lhs == v_true && rhs == v_false { #some((v_true, v_false)) } else if is_gt
+              && lhs == v_false
+              && rhs == v_true { #some((v_true, v_false)) } else { #none }
+          },
+          _ -> #none,
+        },
+        #none -> #none,
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Returns `true` when [vid] directly references a loop-carried parameter of [theta_body].
+is_theta_carried_term(zir: ZirModule, theta_body: RegionId, vid: ValueId) -> bool {
+  match zir_get_value(zir, vid) {
+    #none -> false,
+    #some(vdef) -> match vdef.origin {
+      #regionParam(rid, _) -> rid == theta_body,
+      #nodeOutput(_, _) -> false,
+    },
+  }
+}
+
+/// Unwraps `#prim(#add)` with a constant offset `(inner_vid, const_k)` when safe, or returns `#none`.
+local match_add_const(zir: ZirModule, vid: ValueId) -> #none | #some((ValueId, int)) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #some(nd) -> match (nd.kind, zir_node_inputs(zir, nid)) {
+          (#prim(#add), #some(ins)) -> if ins.len != 2 { #none } else {
+            a = ins[0] else #outOfBounds -> -1;
+            b = ins[1] else #outOfBounds -> -1;
+            match const_i64_pub(zir, b) {
+              #some(k) -> #some((a, k)),
+              #none -> match const_i64_pub(zir, a) { #some(k) -> #some((b, k)), #none -> #none },
+            }
+          },
+          _ -> #none,
+        },
+        #none -> #none,
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Recursively flattens `min(a, b)` and `min(a, b) + k` into leaf [MinTerm]s, tracking overflow safety.
+local collect_min_terms(
+  zir: ZirModule,
+  theta_body: RegionId,
+  vid: ValueId,
+  acc_offset: int,
+  depth: int,
+  out: [MinTerm],
+  safe: bool,
+) -> ([MinTerm], bool) {
+  if depth <= 0 || out.len >= MAX_MIN_TERMS {
+    (
+      out.push(
+        MinTerm(
+          base_val: vid,
+          const_offset: acc_offset,
+          is_carried: is_theta_carried_term(zir, theta_body, vid),
+        ),
+      ),
+      safe,
+    )
+  } else {
+    match match_min_gamma_parts(zir, vid) {
+      #some((a, b)) -> {
+        (o1, s1) = collect_min_terms(zir, theta_body, a, acc_offset, depth - 1, out, safe);
+        collect_min_terms(zir, theta_body, b, acc_offset, depth - 1, o1, s1)
+      },
+      #none -> match match_add_const(zir, vid) {
+        #some((inner, k)) -> {
+          add_safe = match value_i64_bounds(zir, inner) {
+            #some((lo, hi)) -> no_i64_add_overflow(lo, hi, acc_offset + k, acc_offset + k),
+            #none -> false,
+          };
+          collect_min_terms(zir, theta_body, inner, acc_offset + k, depth - 1, out, safe && add_safe)
+        },
+        #none -> {
+          leaf_safe = if acc_offset == 0 { safe } else {
+            match value_i64_bounds(zir, vid) {
+              #some((lo, hi)) -> safe && no_i64_add_overflow(lo, hi, acc_offset, acc_offset),
+              #none -> false,
+            }
+          };
+          term = MinTerm(
+            base_val: vid,
+            const_offset: acc_offset,
+            is_carried: is_theta_carried_term(zir, theta_body, vid),
+          );
+          (out.push(term), leaf_safe)
+        },
+      },
+    }
+  }
+}
+
+/// Analyzes [root_vid] inside `Theta` body [theta_body] and builds a critical-path-shortening
+/// [MinReassocResult].
+plan_reassoc_min_gamma(zir: ZirModule, theta_body: RegionId, root_vid: ValueId) -> #none
+  | #some(MinReassocResult) {
+  empty_t: [MinTerm] = [];
+  (terms, no_ovf) = collect_min_terms(zir, theta_body, root_vid, 0, MAX_MIN_DEPTH, empty_t, true);
+  part = loop i {
+    initial .indep: [MinTerm] = [];
+    initial .carried: [MinTerm] = [];
+    while i < terms.len;
+    t = terms[i] else #outOfBounds -> MinTerm(base_val: -1, const_offset: 0, is_carried: false);
+    if t.is_carried {
+      carried' = carried.push(t);
+    } else {
+      indep' = indep.push(t);
+    };
+  };
+  plan = MinReassocPlan(
+    lhs_is_loop_carried: part.carried.len > 0,
+    rhs_operands_invariant: part.indep.len >= 2 && no_ovf,
+    is_f64: false,
+  );
+  if can_reassociate_min_chain(plan) && terms.len >= MIN_REASSOC_TERM_FLOOR && terms.len <= MAX_MIN_TERMS {
+    #some(MinReassocResult(indep_terms: part.indep, carried_terms: part.carried, plan:))
+  } else { #none }
+}

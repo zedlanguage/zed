@@ -1,30 +1,163 @@
-//! Native Cranelift SIMD (`I64X2`/`I32X4`) and multi-core `Heartbeat` parallel loop lowering.
+//! Counted-loop SIMD vectorization & parallelism planner and reference evaluators.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_loop_vec_par.rs
 
-/// Minimum trip count required before dispatching a counted loop to multi-core `Heartbeat` chunks.
+/// Minimum trip count required before parallelizing a counted pure loop across workers.
 PAR_LOOP_MIN_TRIPS = 4096;
 
-/// Supported native Cranelift 128-bit SIMD lane widths (`SimdVecKind`).
+/// SIMD lane count for `i64x2` / `f64x2` 128-bit vectors.
+local LANES_128_64 = 2;
+
+/// SIMD lane count for `i32x4` 128-bit vectors.
+local LANES_128_32 = 4;
+
+/// Maximum worker threads considered for loop partitioning.
+local MAX_LOOP_WORKERS = 64;
+
+/// 128-bit SIMD vector lane configuration for counted-loop lowering.
+///
+/// ## Variants
+/// - [#i64x2]: Two 64-bit integer lanes.
+/// - [#i32x4]: Four 32-bit integer lanes.
+/// - [#f64x2]: Two 64-bit IEEE-754 float lanes.
 type SimdVecKind = #i64x2 | #i32x4 | #f64x2;
 
-/// Returns the lane count for [k].
+/// Integer element width for native vectorized loop kernels.
 ///
-/// ## Params
-/// - [k]: [SimdVecKind].
-///
-/// ## Returns
-/// `2` for 64-bit lanes (`#i64x2`, `#f64x2`) or `4` for 32-bit lanes (`#i32x4`).
-simd_vec_lanes(k: SimdVecKind) -> int = match k { #i64x2 -> 2, #f64x2 -> 2, #i32x4 -> 4 };
+/// ## Variants
+/// - [#i64]: 64-bit signed integer elements (`i64x2`).
+/// - [#i32]: 32-bit signed integer elements (`i32x4`).
+type LoopIntElem = #i64 | #i32;
 
-/// Returns `true` when a counted loop of [trip_count] iterations with [is_pure] body qualifies for multi-core
-/// parallel dispatch.
+/// Native vectorized/parallel loop kernel operation kind.
 ///
-/// ## Params
-/// - [trip_count]: Known or runtime iteration count.
-/// - [is_pure]: `true` when the loop body is side-effect free and non-`@cryptosafe`.
-///
-/// ## Returns
-/// `true` iff parallel dispatch is profitable and sound.
+/// ## Variants
+/// - [#wrapModSum]: Wrapping modular accumulation `sum_{i=0..n-1} ((i * mul_k) mod mod_d)`.
+/// - [#arrayMulAddMap]: Elementwise affine map `out[i] = xs[i] * scale + bias`.
+/// - [#arrayAddScalar]: Elementwise scalar addition `out[i] = xs[i] + delta`.
+/// - [#dotProductReduce]: Parallel dot-product reduction `sum_i a[i] * b[i]`.
+type LoopVecParOp = #wrapModSum | #arrayMulAddMap | #arrayAddScalar | #dotProductReduce;
+
+/// Error returned by modular loop evaluators when the divisor is zero.
+type LoopDivByZero = #divByZero;
+
+/// Returns the SIMD lane width for [k].
+simd_vec_lanes(k: SimdVecKind) -> int = match k {
+  #i64x2 -> LANES_128_64,
+  #i32x4 -> LANES_128_32,
+  #f64x2 -> LANES_128_64,
+};
+
+/// Maps [elem] to its matching 128-bit [SimdVecKind].
+loop_elem_simd_kind(elem: LoopIntElem) -> SimdVecKind = match elem { #i64 -> #i64x2, #i32 -> #i32x4 };
+
+/// Returns `true` when a counted loop of [trip_count] iterations and purity [is_pure] should parallelize.
 should_parallelize_counted_loop(trip_count: int, is_pure: bool) -> bool = is_pure
   && trip_count >= PAR_LOOP_MIN_TRIPS;
+
+/// Complete SIMD + parallel chunking plan for a counted loop.
+///
+/// ## Fields
+/// - [total_iters]: Total loop trip count.
+/// - [worker_count]: Effective worker count (`1` when serial).
+/// - [chunk_size]: Iterations assigned per parallel chunk.
+/// - [simd_kind]: Selected 128-bit [SimdVecKind].
+/// - [lanes]: SIMD lane count (`2` or `4`).
+/// - [use_parallel]: `true` when parallel worker dispatch is enabled.
+struct LoopParChunkPlan {
+  total_iters: int,
+  worker_count: int,
+  chunk_size: int,
+  simd_kind: SimdVecKind,
+  lanes: int,
+  use_parallel: bool,
+}
+
+/// Computes a deterministic SIMD + parallel chunking plan for a counted loop.
+plan_loop_vec_par(
+  total_iters: int,
+  max_workers: int,
+  is_pure: bool,
+  simd_kind: SimdVecKind,
+) -> LoopParChunkPlan {
+  lanes = simd_vec_lanes(simd_kind);
+  capped_w = if max_workers < 1 { 1 } else if max_workers > MAX_LOOP_WORKERS { MAX_LOOP_WORKERS } else {
+    max_workers
+  };
+  par = should_parallelize_counted_loop(total_iters, is_pure) && capped_w > 1;
+  workers = if par then capped_w else 1;
+  raw_chunk = if total_iters <= 0 { 0 } else { (total_iters + workers - 1) div workers };
+  // Align chunk size up to SIMD lane multiple for clean vector boundaries.
+  aligned_chunk = if raw_chunk <= 0 { 0 } else {
+    ((raw_chunk + lanes - 1) div lanes else #divByZero -> 0) * lanes
+  };
+  LoopParChunkPlan(
+    total_iters:,
+    worker_count: workers,
+    chunk_size: aligned_chunk,
+    simd_kind:,
+    lanes:,
+    use_parallel: par,
+  )
+}
+
+/// Evaluates `sum_{i=0..n-1} ((i * mul_k) mod mod_d)`, returning `#err(#divByZero)` when `mod_d == 0`.
+eval_wrap_mod_sum(n: int, mod_d: int, mul_k: int) -> #ok(int) | #err(LoopDivByZero) {
+  if mod_d == 0 { #err(#divByZero) } else if n <= 0 { #ok(0) } else {
+    acc = loop i {
+      initial .s = 0;
+      while i < n;
+      rem = i * mul_k mod mod_d else #divByZero -> 0;
+      s' = s + rem;
+    }.s;
+    #ok(acc)
+  }
+}
+
+/// Evaluates the dependent nested modular loop
+/// `sum_{i=0..outer_n-1} sum_{j=0..inner_n-1} (((i + j) * mul_k) mod mod_d)`.
+eval_dependent_nested_mod_loop_i64(outer_n: int, inner_n: int, mod_d: int, mul_k: int) -> #ok(int)
+  | #err(LoopDivByZero) {
+  if mod_d == 0 { #err(#divByZero) } else if outer_n <= 0 || inner_n <= 0 { #ok(0) } else {
+    total = loop i {
+      initial .acc = 0;
+      while i < outer_n;
+      row_sum = loop j {
+        initial .rs = 0;
+        while j < inner_n;
+        term = (i + j) * mul_k mod mod_d else #divByZero -> 0;
+        rs' = rs + term;
+      }.rs;
+      acc' = acc + row_sum;
+    }.acc;
+    #ok(total)
+  }
+}
+
+/// Pure-Zed data-parallel affine map `out[i] = xs[i] * scale + bias`.
+eval_data_parallel_mul_add_i64(xs: [int], scale: int, bias: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  x = xs[i] else #outOfBounds -> 0;
+  out' = out.push(x * scale + bias);
+}.out;
+
+/// Pure-Zed elementwise scalar addition `out[i] = xs[i] + delta`.
+eval_array_add_scalar_i64(xs: [int], delta: int) -> [int] = loop i {
+  initial .out: [int] = [];
+  while i < xs.len;
+  x = xs[i] else #outOfBounds -> 0;
+  out' = out.push(x + delta);
+}.out;
+
+/// Pure-Zed dot-product reduction over `min(a.len, b.len)` elements.
+eval_dot_product_i64(a: [int], b: [int]) -> int {
+  n = if a.len < b.len then a.len else b.len;
+  loop i {
+    initial .acc = 0;
+    while i < n;
+    ai = a[i] else #outOfBounds -> 0;
+    bi = b[i] else #outOfBounds -> 0;
+    acc' = acc + ai * bi;
+  }.acc
+}

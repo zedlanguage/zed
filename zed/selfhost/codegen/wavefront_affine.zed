@@ -1,29 +1,217 @@
-//! Automatic `d`-D tiled integer-affine hyperplane wavefront dispatch and tiling planner.
+//! Affine wavefront dispatch policy, SIMD strip specification, and reference grid evaluator.
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_affine.rs
 
-/// Default tile side length for `d`-D affine wavefront hyperplane tiling.
-DEFAULT_AFFINE_WAVE_TILE = 32;
+/// Default tile size for 2D/nD affine wavefront tiling.
+DEFAULT_AFFINE_WAVE_TILE = 64;
 
-/// Descriptor for a `d`-D integer-affine wavefront recurrence (`AffineWavefrontSpec`).
+/// Minimum grid extent along each axis required for affine wavefront dispatch.
+local MIN_AFFINE_AXIS = 2;
+
+/// Minimum tile edge length allowed by the affine wavefront dispatcher.
+local MIN_AFFINE_TILE = 2;
+
+/// Default minimum grid cells required before spawning parallel wavefront workers.
+DEFAULT_AFFINE_MIN_PAR_CELLS = 16384;
+
+/// Maximum parallel worker count for affine wavefront dispatch.
+local MAX_AFFINE_WORKERS = 64;
+
+/// Affine wavefront kernel dispatch specification.
 ///
 /// ## Fields
-/// - [dims]: Spatial dimensionality (`1`, `2`, or `3`).
-/// - [tile_size]: Positive tile side length along each spatial axis.
-/// - [is_unimodular]: `true` when the skew transform determinant is `+-1`.
-/// - [is_cryptosafe]: `true` when `@cryptosafe` forbids tiled wavefront dispatch.
+/// - [dims]: Number of spatial dimensions (`>= 2`).
+/// - [tile_size]: Tile edge length (`>= 2`).
+/// - [is_unimodular]: `true` when the affine skew transform is unimodular (`|det(U)| == 1`).
+/// - [is_cryptosafe]: `true` when `@cryptosafe` forbids speculative/parallel wavefront dispatch.
 struct AffineWavefrontSpec { dims: int, tile_size: int, is_unimodular: bool, is_cryptosafe: bool }
 
-/// Returns `true` when [s] qualifies for tiled integer-affine hyperplane wavefront dispatch.
-///
-/// ## Params
-/// - [s]: Candidate [AffineWavefrontSpec].
-///
-/// ## Returns
-/// `true` iff dimensionality is `2..=3`, tile size is positive, transform is unimodular, and not
-/// `@cryptosafe`.
+/// Returns `true` when [s] satisfies affine wavefront tiling and unimodularity dispatch invariants.
 can_dispatch_affine_wavefront(s: AffineWavefrontSpec) -> bool = !s.is_cryptosafe
-  && s.is_unimodular
-  && s.dims >= 2
-  && s.dims <= 3
-  && s.tile_size >= 4;
+  && s.dims >= MIN_AFFINE_AXIS
+  && s.tile_size >= MIN_AFFINE_TILE
+  && s.is_unimodular;
+
+/// Associative cell-combine operator for an affine SIMD wavefront strip kernel.
+///
+/// ## Variants
+/// - [#minPlus]: Tropical min-plus recurrence `min_k (dep_k + weight_k)`.
+/// - [#sumWrap]: Additive recurrence `sum_k (dep_k + weight_k)`.
+type AffineStripCombine = #minPlus | #sumWrap;
+
+/// 128-bit SIMD element configuration for an affine wavefront strip kernel.
+///
+/// ## Variants
+/// - [#i64x2]: Two 64-bit integer lanes per SIMD step.
+/// - [#i32x4]: Four 32-bit integer lanes per SIMD step.
+type AffineStripElem = #i64x2 | #i32x4;
+
+/// Reason the affine wavefront dispatcher selected serial execution instead of parallel workers.
+///
+/// ## Variants
+/// - [#singleWorker]: Worker budget is `<= 1`.
+/// - [#belowWorkFloor]: Grid volume `rows * cols` is below `min_parallel_cells`.
+/// - [#ineligibleSpec]: Spec failed geometry or anti-diagonal dependence validation.
+type AffineSerialReason = #singleWorker | #belowWorkFloor | #ineligibleSpec;
+
+/// Policy governing parallel vs serial dispatch for affine wavefront execution.
+///
+/// ## Fields
+/// - [min_parallel_cells]: Minimum `rows * cols` required to dispatch parallel workers.
+/// - [max_workers]: Maximum worker threads available.
+/// - [tile_size]: Preferred tile size when positive.
+struct AffineWavefrontDispatchPolicy { min_parallel_cells: int, max_workers: int, tile_size: int }
+
+/// Default affine wavefront dispatch policy.
+affine_dispatch_policy_default(
+  max_workers: int,
+) -> AffineWavefrontDispatchPolicy = AffineWavefrontDispatchPolicy(
+  min_parallel_cells: DEFAULT_AFFINE_MIN_PAR_CELLS,
+  max_workers:,
+  tile_size: DEFAULT_AFFINE_WAVE_TILE,
+);
+
+/// Selected dispatch plan produced by [decide_affine_wavefront_dispatch].
+///
+/// ## Fields
+/// - [parallel]: `true` when multi-worker execution is selected.
+/// - [workers]: Effective worker count (`1` when serial).
+/// - [tile_size]: Selected tile edge length.
+/// - [strip_elem]: Selected SIMD strip element configuration.
+/// - [serial_reason]: Reason for serial fallback, or `#none` when parallel.
+struct AffineWavefrontDispatchPlan {
+  parallel: bool,
+  workers: int,
+  tile_size: int,
+  strip_elem: AffineStripElem,
+  serial_reason: #none | #some(AffineSerialReason),
+}
+
+/// Decides serial vs parallel dispatch and effective worker/tile settings for [s] under [policy].
+decide_affine_wavefront_dispatch(
+  s: AffineWavefrontSpec,
+  rows: int,
+  cols: int,
+  policy: AffineWavefrontDispatchPolicy,
+  strip_elem: AffineStripElem,
+) -> AffineWavefrontDispatchPlan {
+  eff_tile = if policy.tile_size >= MIN_AFFINE_TILE then policy.tile_size else s.tile_size;
+  if !can_dispatch_affine_wavefront(s) {
+    AffineWavefrontDispatchPlan(
+      parallel: false,
+      workers: 1,
+      tile_size: eff_tile,
+      strip_elem:,
+      serial_reason: #some(#ineligibleSpec),
+    )
+  } else if policy.max_workers <= 1 {
+    AffineWavefrontDispatchPlan(
+      parallel: false,
+      workers: 1,
+      tile_size: eff_tile,
+      strip_elem:,
+      serial_reason: #some(#singleWorker),
+    )
+  } else if rows * cols < policy.min_parallel_cells {
+    AffineWavefrontDispatchPlan(
+      parallel: false,
+      workers: 1,
+      tile_size: eff_tile,
+      strip_elem:,
+      serial_reason: #some(#belowWorkFloor),
+    )
+  } else {
+    w = if policy.max_workers > MAX_AFFINE_WORKERS then MAX_AFFINE_WORKERS else policy.max_workers;
+    AffineWavefrontDispatchPlan(
+      parallel: true,
+      workers: w,
+      tile_size: eff_tile,
+      strip_elem:,
+      serial_reason: #none,
+    )
+  }
+}
+
+/// Specification of a 2D affine SIMD wavefront strip kernel with constant dependence offsets and weights.
+///
+/// ## Fields
+/// - [combine]: Cell combine operator (`#minPlus` or `#sumWrap`).
+/// - [elem]: SIMD element width (`#i64x2` or `#i32x4`).
+/// - [dep_dr]: Row dependence offsets (`>= 0`, parallel to [dep_dc]).
+/// - [dep_dc]: Column dependence offsets (`>= 0`, parallel to [dep_dr]).
+/// - [dep_weights]: Additive constant weight per dependence.
+struct AffineSimdStripKernelSpec {
+  combine: AffineStripCombine,
+  elem: AffineStripElem,
+  dep_dr: [int],
+  dep_dc: [int],
+  dep_weights: [int],
+}
+
+/// Canonical 3-dependence Levenshtein / min-plus wavefront kernel (`up+1`, `left+1`, `diag+0`).
+levenshtein_spec(elem: AffineStripElem) -> AffineSimdStripKernelSpec = AffineSimdStripKernelSpec(
+  combine: #minPlus,
+  elem:,
+  dep_dr: [1, 0, 1],
+  dep_dc: [0, 1, 1],
+  dep_weights: [1, 1, 0],
+);
+
+/// Evaluates one wavefront cell under [combine] from parallel dependence values [dep_vals] and [dep_weights].
+eval_affine_cell_ref(combine: AffineStripCombine, dep_vals: [int], dep_weights: [int]) -> int {
+  if dep_vals.len == 0 { 0 } else {
+    first = (dep_vals[0] else #outOfBounds -> 0) + (dep_weights[0] else #outOfBounds -> 0);
+    loop k {
+      initial .acc = first;
+      while k + 1 < dep_vals.len;
+      idx = k + 1;
+      term = (dep_vals[idx] else #outOfBounds -> 0) + (dep_weights[idx] else #outOfBounds -> 0);
+      acc' = match combine { #minPlus -> if term < acc then term else acc, #sumWrap -> acc + term };
+    }.acc
+  }
+}
+
+/// Reads cell `(r, c)` from a row-major flat grid of width [cols].
+local grid_get(grid: [int], cols: int, r: int, c: int) -> int = grid[r * cols + c] else #outOfBounds -> 0;
+
+/// Pure-Zed flat row-major reference evaluator for a 2D affine wavefront kernel over [rows] x [cols].
+eval_affine_grid_reference(
+  rows: int,
+  cols: int,
+  spec: AffineSimdStripKernelSpec,
+  init_row: [int],
+  init_col: [int],
+) -> [int] {
+  if rows <= 0 || cols <= 0 { [] } else {
+    loop idx {
+      initial .grid: [int] = [];
+      while idx < rows * cols;
+      r = idx div cols;
+      c = idx mod cols;
+      val = if r == 0 { init_row[c] else #outOfBounds -> c } else if c == 0 {
+        init_col[r] else #outOfBounds -> r
+      } else {
+        dvals = loop k {
+          initial .vs: [int] = [];
+          while k < spec.dep_dr.len;
+          dr = spec.dep_dr[k] else #outOfBounds -> 0;
+          dc = spec.dep_dc[k] else #outOfBounds -> 0;
+          pr = if r - dr >= 0 then r - dr else 0;
+          pc = if c - dc >= 0 then c - dc else 0;
+          vs' = vs.push(grid_get(grid, cols, pr, pc));
+        }.vs;
+        eval_affine_cell_ref(spec.combine, dvals, spec.dep_weights)
+      };
+      grid' = grid.push(val);
+    }.grid
+  }
+}
+
+/// Decodes an affine wavefront runtime status code (`0` = ok, non-zero = descriptive error).
+decode_affine_run_rc(rc: int) -> #ok | #err(Utf8String) = if rc == 0 { #ok } else if rc == 1 {
+  #err("invalid affine wavefront normal or extent")
+} else if rc == 2 { #err("empty affine dependence list") } else if rc == 3 {
+  #err("dimension mismatch in affine wavefront spec")
+} else if rc == 4 { #err("non-positive dependence step along wavefront normal") } else {
+  #err("affine wavefront runtime error")
+};

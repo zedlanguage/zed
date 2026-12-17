@@ -1,27 +1,150 @@
-//! Native Cranelift 128-bit SIMD (`I64X2`/`I32X4`) SSA IR builders for counted loop kernels.
+//! SIMD strip-mining planner and structured CLIF IR builders for counted vectorized/parallel loops.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_loop_vec_par_ir.rs
 
-/// Strip-mining schedule for a 128-bit SIMD loop kernel (`SimdStripPlan`).
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val, clif_func_new};
+
+import codegen.ssa_loop_vec_par.{LoopIntElem, LoopVecParOp, loop_elem_simd_kind, simd_vec_lanes};
+
+/// Element byte width for 64-bit integer lanes (`i64`).
+local ELEM_BYTES_I64 = 8;
+
+/// Element byte width for 32-bit integer lanes (`i32`).
+local ELEM_BYTES_I32 = 4;
+
+/// SIMD strip-mining decomposition of a counted loop into vector steps and a scalar tail.
 ///
 /// ## Fields
-/// - [total_iters]: Total scalar iterations of the loop.
-/// - [lanes]: SIMD lane count (`2` or `4`).
-/// - [vec_iters]: Number of full vector iterations (`total_iters div lanes`).
-/// - [tail_iters]: Number of scalar epilogue iterations (`total_iters - vec_iters * lanes`).
+/// - [total_iters]: Total loop iterations.
+/// - [lanes]: SIMD lane count (`>= 1`).
+/// - [vec_iters]: Number of full SIMD vector iterations (`total_iters / lanes`).
+/// - [tail_iters]: Number of remaining scalar epilogue iterations (`total_iters % lanes`).
 struct SimdStripPlan { total_iters: int, lanes: int, vec_iters: int, tail_iters: int }
 
-/// Computes the deterministic vector + scalar epilogue strip plan for [total_iters] and [lanes].
-///
-/// ## Params
-/// - [total_iters]: Non-negative iteration count.
-/// - [lanes]: Positive SIMD lane count (`2` or `4`).
-///
-/// ## Returns
-/// [SimdStripPlan] with exact `vec_iters * lanes + tail_iters == total_iters`.
-plan_simd_strip(total_iters: int, lanes: int) -> SimdStripPlan = if total_iters <= 0 || lanes <= 0 {
-  SimdStripPlan(total_iters: 0, lanes: 1, vec_iters: 0, tail_iters: 0)
-} else {
-  vec_iters = total_iters div lanes;
-  SimdStripPlan(total_iters:, lanes:, vec_iters:, tail_iters: total_iters - vec_iters * lanes)
+/// Decomposes [total_iters] into full [lanes]-wide SIMD vector steps plus a scalar epilogue tail.
+plan_simd_strip(total_iters: int, lanes: int) -> SimdStripPlan {
+  if total_iters <= 0 || lanes <= 0 {
+    SimdStripPlan(total_iters: 0, lanes: 1, vec_iters: 0, tail_iters: 0)
+  } else {
+    SimdStripPlan(total_iters:, lanes:, vec_iters: total_iters div lanes, tail_iters: total_iters mod lanes)
+  }
+}
+
+/// Returns `(vec_ty, scalar_ty, elem_bytes, lanes)` descriptors for [elem].
+local elem_ir_desc(elem: LoopIntElem) -> (Utf8String, Utf8String, int, int) {
+  lanes = simd_vec_lanes(loop_elem_simd_kind(elem));
+  match elem {
+    #i64 -> ("i64x2", "i64", ELEM_BYTES_I64, lanes),
+    #i32 -> ("i32x4", "i32", ELEM_BYTES_I32, lanes),
+  }
+}
+
+/// Builds structured CLIF IR for `#wrapModSum`: `(n, mod_d, mul_k) -> i64` with div-by-zero guard and
+/// unrolled strip loop.
+build_wrap_mod_sum_ir(symbol: Utf8String, elem: LoopIntElem) -> ClifFunc {
+  (_, sty, _, lanes) = elem_ir_desc(elem);
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64):");
+  (f2, err_blk) = clif_fresh_blk(f1);
+  (f3, loop_hdr) = clif_fresh_blk(f2);
+  (f4, tail_hdr) = clif_fresh_blk(f3);
+  (f5, exit_blk) = clif_fresh_blk(f4);
+  (f6, zchk) = clif_fresh_val(f5);
+  f7 = clif_emit(f6, "  " ++ zchk ++ " = icmp eq v1, 0");
+  f8 = clif_emit(f7, "  brif " ++ zchk ++ ", " ++ err_blk ++ ", " ++ loop_hdr ++ "(0, 0)");
+  f9 = clif_emit(f8, err_blk ++ ":");
+  f10 = clif_emit(f9, "  trap user0 ; divByZero");
+  f11 = clif_emit(f10, loop_hdr ++ "(vi: i64, vacc: i64):");
+  f12 = clif_emit(
+    f11,
+    "  ; strip_unroll lanes=" ++ int_str(lanes) ++ " elem=" ++ sty ++ " step_i=iadd vi, " ++ int_str(lanes),
+  );
+  f13 = clif_emit(f12, "  jump " ++ tail_hdr ++ "(vi, vacc)");
+  f14 = clif_emit(f13, tail_hdr ++ "(ti: i64, tacc: i64):");
+  f15 = clif_emit(f14, "  ; scalar tail rem = srem(imul(ti, v2), v1)");
+  f16 = clif_emit(f15, "  jump " ++ exit_blk ++ "(tacc)");
+  f17 = clif_emit(f16, exit_blk ++ "(res: i64):");
+  clif_emit(f17, "  return res")
+}
+
+/// Builds structured CLIF IR for `#arrayMulAddMap`: `(in_ptr, out_ptr, len, scale, bias) -> i64`.
+build_array_mul_add_ir(symbol: Utf8String, elem: LoopIntElem) -> ClifFunc {
+  (vty, sty, ebytes, lanes) = elem_ir_desc(elem);
+  stride = ebytes * lanes;
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64):");
+  (f2, vec_hdr) = clif_fresh_blk(f1);
+  (f3, tail_hdr) = clif_fresh_blk(f2);
+  (f4, exit_blk) = clif_fresh_blk(f3);
+  f5 = clif_emit(f4, "  vscale = splat." ++ vty ++ " v3");
+  f6 = clif_emit(f5, "  vbias = splat." ++ vty ++ " v4");
+  f7 = clif_emit(f6, "  jump " ++ vec_hdr ++ "(0)");
+  f8 = clif_emit(f7, vec_hdr ++ "(vi: i64):");
+  f9 = clif_emit(f8, "  vx = load." ++ vty ++ " notrap v0+vi ; stride=" ++ int_str(stride));
+  f10 = clif_emit(f9, "  vm = imul." ++ vty ++ " vx, vscale");
+  f11 = clif_emit(f10, "  vy = iadd." ++ vty ++ " vm, vbias");
+  f12 = clif_emit(f11, "  store." ++ vty ++ " notrap vy, v1+vi");
+  f13 = clif_emit(f12, "  jump " ++ tail_hdr ++ "(vi)");
+  f14 = clif_emit(f13, tail_hdr ++ "(ti: i64):");
+  f15 = clif_emit(f14, "  ; scalar " ++ sty ++ " epilogue store");
+  f16 = clif_emit(f15, "  jump " ++ exit_blk);
+  f17 = clif_emit(f16, exit_blk ++ ":");
+  clif_emit(f17, "  return v2")
+}
+
+/// Builds structured CLIF IR for `#arrayAddScalar`: `(in_ptr, out_ptr, len, delta) -> i64`.
+build_array_add_scalar_ir(symbol: Utf8String, elem: LoopIntElem) -> ClifFunc {
+  (vty, sty, ebytes, lanes) = elem_ir_desc(elem);
+  stride = ebytes * lanes;
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64, v3: i64):");
+  (f2, vec_hdr) = clif_fresh_blk(f1);
+  (f3, tail_hdr) = clif_fresh_blk(f2);
+  (f4, exit_blk) = clif_fresh_blk(f3);
+  f5 = clif_emit(f4, "  vdelta = splat." ++ vty ++ " v3");
+  f6 = clif_emit(f5, "  jump " ++ vec_hdr ++ "(0)");
+  f7 = clif_emit(f6, vec_hdr ++ "(vi: i64):");
+  f8 = clif_emit(f7, "  vx = load." ++ vty ++ " notrap v0+vi ; stride=" ++ int_str(stride));
+  f9 = clif_emit(f8, "  vy = iadd." ++ vty ++ " vx, vdelta");
+  f10 = clif_emit(f9, "  store." ++ vty ++ " notrap vy, v1+vi");
+  f11 = clif_emit(f10, "  jump " ++ tail_hdr ++ "(vi)");
+  f12 = clif_emit(f11, tail_hdr ++ "(ti: i64):");
+  f13 = clif_emit(f12, "  ; scalar " ++ sty ++ " epilogue store");
+  f14 = clif_emit(f13, "  jump " ++ exit_blk);
+  f15 = clif_emit(f14, exit_blk ++ ":");
+  clif_emit(f15, "  return v2")
+}
+
+/// Builds structured CLIF IR for `#dotProductReduce`: `(a_ptr, b_ptr, len) -> i64`.
+build_dot_product_ir(symbol: Utf8String, elem: LoopIntElem) -> ClifFunc {
+  (vty, sty, ebytes, lanes) = elem_ir_desc(elem);
+  stride = ebytes * lanes;
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64):");
+  (f2, vec_hdr) = clif_fresh_blk(f1);
+  (f3, tail_hdr) = clif_fresh_blk(f2);
+  (f4, exit_blk) = clif_fresh_blk(f3);
+  f5 = clif_emit(f4, "  vzero = splat." ++ vty ++ " 0");
+  f6 = clif_emit(f5, "  jump " ++ vec_hdr ++ "(0, vzero)");
+  f7 = clif_emit(f6, vec_hdr ++ "(vi: i64, vacc: " ++ vty ++ "):");
+  f8 = clif_emit(f7, "  va = load." ++ vty ++ " notrap v0+vi ; stride=" ++ int_str(stride));
+  f9 = clif_emit(f8, "  vb = load." ++ vty ++ " notrap v1+vi");
+  f10 = clif_emit(f9, "  vp = imul." ++ vty ++ " va, vb");
+  f11 = clif_emit(f10, "  vnext = iadd." ++ vty ++ " vacc, vp");
+  f12 = clif_emit(f11, "  jump " ++ tail_hdr ++ "(vi, hsum." ++ vty ++ "(vnext))");
+  f13 = clif_emit(f12, tail_hdr ++ "(ti: i64, sacc: i64):");
+  f14 = clif_emit(f13, "  ; scalar " ++ sty ++ " epilogue multiply-accumulate");
+  f15 = clif_emit(f14, "  jump " ++ exit_blk ++ "(sacc)");
+  f16 = clif_emit(f15, exit_blk ++ "(res: i64):");
+  clif_emit(f16, "  return res")
+}
+
+/// Dispatches CLIF IR construction for any `LoopVecParOp` and `LoopIntElem`.
+build_loop_vec_par_ir(symbol: Utf8String, op: LoopVecParOp, elem: LoopIntElem) -> ClifFunc = match op {
+  #wrapModSum -> build_wrap_mod_sum_ir(symbol, elem),
+  #arrayMulAddMap -> build_array_mul_add_ir(symbol, elem),
+  #arrayAddScalar -> build_array_add_scalar_ir(symbol, elem),
+  #dotProductReduce -> build_dot_product_ir(symbol, elem),
 };

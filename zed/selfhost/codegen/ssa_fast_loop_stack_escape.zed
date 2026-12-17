@@ -1,14 +1,358 @@
-//! Escape analysis and origin tracing for stack-allocated non-escaping arrays.
+//! Non-escaping local array stack-allocation eligibility and ZIR escape analysis.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_stack_escape.rs
 
-/// Returns `true` when an array value with [returned_from_fn] and [passed_to_call] flags does not escape.
-///
-/// ## Params
-/// - [returned_from_fn]: Whether the array or a transitive projection reaches a function result.
-/// - [passed_to_call]: Whether the array is passed to an `Apply` or `PortCall` node.
-///
-/// ## Returns
-/// `true` when neither escape condition holds.
+import codegen.ssa_fast_loop_2d_match.{zir_get_node, zir_get_region, zir_get_value};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.arr.{contains_int};
+
+import zir.ir.{
+  FuncDef,
+  Node,
+  Region,
+  ValueDef,
+  ZirModule,
+  zir_else_arms,
+  zir_node_inputs,
+  zir_node_outputs,
+  zir_region_pool_slice,
+};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ElseArm, NodeKind, PrimOp};
+
+/// Maximum recursion/trace depth when proving an array value originates from a unique stack buffer.
+MAX_STACK_UNIQ_DEPTH = 8;
+
+/// Maximum worklist iterations for region/value traversal to guarantee termination on malformed ZIR.
+local MAX_ESCAPE_WORKLIST_STEPS = 4096;
+
+/// Returns `true` when a local array neither returns from its enclosing function nor escapes into a call.
 is_local_non_escaping_array(returned_from_fn: bool, passed_to_call: bool) -> bool = !returned_from_fn
   && !passed_to_call;
+
+/// Collects direct child regions of [nd] that do NOT cross a closure boundary (`#lambda` is excluded).
+local non_closure_child_regions(zir: ZirModule, nd: Node) -> [RegionId] {
+  empty: [RegionId] = [];
+  match nd.kind {
+    #theta(body) -> [body],
+    #gamma(span) -> match zir_region_pool_slice(zir, span) { #some(rs) -> rs, #none -> empty },
+    #parBool(_, _, span) -> match zir_region_pool_slice(zir, span) { #some(rs) -> rs, #none -> empty },
+    #parFork(_, _, _, span) -> match zir_region_pool_slice(zir, span) { #some(rs) -> rs, #none -> empty },
+    #dagSchedule(_, span, _) -> match zir_region_pool_slice(zir, span) { #some(rs) -> rs, #none -> empty },
+    #elseHandle(body, arms_span, def_arm) -> {
+      base0: [RegionId] = [body];
+      base1 = match def_arm { #some(dr) -> base0.push(dr), #none -> base0 };
+      match zir_else_arms(zir, arms_span) {
+        #none -> base1,
+        #some(arms) -> loop i {
+          initial .acc = base1;
+          while i < arms.len;
+          arm = arms[i] else #outOfBounds -> ElseArm(atom: sym_id(0), handler: -1);
+          acc' = if arm.handler >= 0 then acc.push(arm.handler) else acc;
+        }.acc,
+      }
+    },
+    _ -> empty,
+  }
+}
+
+/// Collects [root_rid] and all descendant non-closure regions reachable from it via worklist traversal.
+collect_descendant_regions(zir: ZirModule, root_rid: RegionId) -> [RegionId] {
+  empty_r: [RegionId] = [];
+  loop step {
+    initial .visited: [RegionId] = [root_rid];
+    initial work: [RegionId] = [root_rid];
+    while work.len > 0 && step < MAX_ESCAPE_WORKLIST_STEPS;
+    (rest, cur) = work.pop() else #empty -> (empty_r, -1);
+    (nv, nw) = match zir_get_region(zir, cur) {
+      #none -> (visited, rest),
+      #some(reg) -> {
+        st_r = loop i {
+          initial .v = visited;
+          initial .w = rest;
+          while i < reg.nodes.len;
+          nid = reg.nodes[i] else #outOfBounds -> -1;
+          (v2, w2) = match zir_get_node(zir, nid) {
+            #none -> (v, w),
+            #some(nd) -> {
+              kids = non_closure_child_regions(zir, nd);
+              st_k = loop j {
+                initial .va = v;
+                initial .wa = w;
+                while j < kids.len;
+                kr = kids[j] else #outOfBounds -> -1;
+                if kr >= 0 && !contains_int(va, kr) {
+                  va' = va.push(kr);
+                  wa' = wa.push(kr);
+                };
+              };
+              (st_k.va, st_k.wa)
+            },
+          };
+          v' = v2;
+          w' = w2;
+        };
+        (st_r.v, st_r.w)
+      },
+    };
+    visited' = nv;
+    work' = nw;
+  }.visited
+}
+
+/// Finds the enclosing top-level function body `RegionId` containing [target_rid], or `#none`.
+find_enclosing_fn_region(zir: ZirModule, target_rid: RegionId) -> #none | #some(RegionId) {
+  found = loop i {
+    initial .hit = -1;
+    while i < zir.funcs.len && hit < 0;
+    def_fn = FuncDef(name: sym_id(0), body: -1, exported: false, span: span_synthetic());
+    fn_rid = (zir.funcs[i] else #outOfBounds -> def_fn).body;
+    if fn_rid >= 0 {
+      sub_regs = collect_descendant_regions(zir, fn_rid);
+      if contains_int(sub_regs, target_rid) {
+        hit' = fn_rid;
+      };
+    };
+  }.hit;
+  if found >= 0 then #some(found) else #none
+}
+
+/// Returns `true` when [vid] originates from an empty `#arrayMake` node (`inputs.len == 0`).
+is_empty_array_origin(zir: ZirModule, vid: ValueId) -> bool {
+  match zir_get_value(zir, vid) {
+    #none -> false,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #some(nd) -> match nd.kind {
+          #prim(#arrayMake) -> match zir_node_inputs(zir, nid) { #some(ins) -> ins.len == 0, #none -> false },
+          _ -> false,
+        },
+        #none -> false,
+      },
+      #regionParam(_, _) -> false,
+    },
+  }
+}
+
+/// Returns `true` when [vid] is provably produced by a unique local array source within [depth] hops
+/// (`#arrayMake`, `#arrayPush`, or `#gamma`/`#elseHandle` whose arms all yield unique sources).
+local is_stack_uniq_source_rec(zir: ZirModule, vid: ValueId, depth: int) -> bool {
+  if depth <= 0 { false } else {
+    match zir_get_value(zir, vid) {
+      #none -> false,
+      #some(vdef) -> match vdef.origin {
+        #regionParam(_, _) -> false,
+        #nodeOutput(nid, out_idx) -> match zir_get_node(zir, nid) {
+          #none -> false,
+          #some(nd) -> match nd.kind {
+            #prim(#arrayMake) -> true,
+            #prim(#arrayPush) -> match zir_node_inputs(zir, nid) {
+              #some(ins) -> ins.len == 2
+                && is_stack_uniq_source_rec(zir, ins[0] else #outOfBounds -> -1, depth - 1),
+              #none -> false,
+            },
+            #gamma(span) -> match zir_region_pool_slice(zir, span) {
+              #none -> false,
+              #some(arms) -> arms.len > 0
+                && loop i {
+                  initial .all_ok = true;
+                  while i < arms.len && all_ok;
+                  arid = arms[i] else #outOfBounds -> -1;
+                  all_ok' = match zir_get_region(zir, arid) {
+                    #none -> false,
+                    #some(arm) -> if out_idx < 0 || out_idx >= arm.results.len { false } else {
+                      is_stack_uniq_source_rec(zir, arm.results[out_idx] else #outOfBounds -> -1, depth - 1)
+                    },
+                  };
+                }.all_ok,
+            },
+            #elseHandle(body_rid, _, _) -> match zir_get_region(zir, body_rid) {
+              #none -> false,
+              #some(breg) -> out_idx >= 0
+                && out_idx < breg.results.len
+                && is_stack_uniq_source_rec(zir, breg.results[out_idx] else #outOfBounds -> -1, depth - 1),
+            },
+            _ -> false,
+          },
+        },
+      },
+    }
+  }
+}
+
+/// Checks whether [vid] originates from a unique stack-allocatable array source (bounded by
+/// `MAX_STACK_UNIQ_DEPTH`).
+is_stack_uniq_source(zir: ZirModule, vid: ValueId) -> bool = is_stack_uniq_source_rec(
+  zir,
+  vid,
+  MAX_STACK_UNIQ_DEPTH,
+);
+
+/// Checks one node [nid] using a tracked array value [cur_vid], returning `#some(new_tracked_vids)` if safe
+/// or `#none` if the value escapes.
+local check_node_use(zir: ZirModule, nid: NodeId, nd: Node, cur_vid: ValueId) -> #none | #some([ValueId]) {
+  empty_v: [ValueId] = [];
+  match nd.kind {
+    #prim(#arrayGet) -> match zir_node_inputs(zir, nid) {
+      #some(ins) -> if ins.len == 2 && (ins[0] else #outOfBounds -> -1) == cur_vid then #some(
+        empty_v,
+      ) else #none,
+      #none -> #none,
+    },
+    #prim(#arrayLen) -> #some(empty_v),
+    #prim(#arrayPush) -> match zir_node_inputs(zir, nid) {
+      #some(ins) -> if ins.len == 2 && (ins[0] else #outOfBounds -> -1) == cur_vid {
+        match zir_node_outputs(zir, nid) { #some(outs) -> #some(outs), #none -> #none }
+      } else { #none },
+      #none -> #none,
+    },
+    #theta(body_rid) -> match (
+      zir_node_inputs(zir, nid),
+      zir_node_outputs(zir, nid),
+      zir_get_region(zir, body_rid),
+    ) {
+      (#some(ins), #some(outs), #some(breg)) -> {
+        derived = loop i {
+          initial .acc: [ValueId] = [];
+          while i < ins.len;
+          if (ins[i] else #outOfBounds -> -1) == cur_vid {
+            p = breg.params[i] else #outOfBounds -> -1;
+            o = outs[i] else #outOfBounds -> -1;
+            a1 = if p >= 0 then acc.push(p) else acc;
+            acc' = if o >= 0 then a1.push(o) else a1;
+          };
+        }.acc;
+        #some(derived)
+      },
+      _ -> #none,
+    },
+    #gamma(span) -> match (zir_node_inputs(zir, nid), zir_region_pool_slice(zir, span)) {
+      (#some(ins), #some(arms)) -> if ins.len > 0 && (ins[0] else #outOfBounds -> -1) == cur_vid {
+        #none
+      } else {
+        derived = loop i {
+          initial .acc: [ValueId] = [];
+          while i + 1 < ins.len;
+          if (ins[i + 1] else #outOfBounds -> -1) == cur_vid {
+            acc' = loop j {
+              initial .a = acc;
+              while j < arms.len;
+              arid = arms[j] else #outOfBounds -> -1;
+              a' = match zir_get_region(zir, arid) {
+                #some(arm) -> {
+                  p = arm.params[i] else #outOfBounds -> -1;
+                  if p >= 0 then a.push(p) else a
+                },
+                #none -> a,
+              };
+            }.a;
+          };
+        }.acc;
+        #some(derived)
+      },
+      _ -> #none,
+    },
+    _ -> #none,
+  }
+}
+
+/// Scans all nodes across [regions] for uses of [cur_vid]; returns `#some(derived)` when every use is
+/// non-escaping.
+local scan_uses_in_regions(zir: ZirModule, regions: [RegionId], fn_rid: RegionId, cur_vid: ValueId) -> #none
+  | #some([ValueId]) {
+  returned = match zir_get_region(zir, fn_rid) {
+    #some(freg) -> contains_int(freg.results, cur_vid),
+    #none -> true,
+  };
+  if returned { #none } else {
+    scan = loop r {
+      initial .ok = true;
+      initial .derived: [ValueId] = [];
+      while r < regions.len && ok;
+      rid = regions[r] else #outOfBounds -> -1;
+      (ok2, d2) = match zir_get_region(zir, rid) {
+        #none -> (ok, derived),
+        #some(reg) -> {
+          st_u = loop i {
+            initial .rok = ok;
+            initial .rd = derived;
+            while i < reg.nodes.len && rok;
+            nid = reg.nodes[i] else #outOfBounds -> -1;
+            (nok, nd_out) = match zir_get_node(zir, nid) {
+              #none -> (rok, rd),
+              #some(nd) -> match zir_node_inputs(zir, nid) {
+                #none -> (rok, rd),
+                #some(ins) -> if !contains_int(ins, cur_vid) { (rok, rd) } else {
+                  match check_node_use(zir, nid, nd, cur_vid) {
+                    #none -> (false, rd),
+                    #some(more) -> {
+                      merged = loop k {
+                        initial .acc = rd;
+                        while k < more.len;
+                        mv = more[k] else #outOfBounds -> -1;
+                        acc' = if mv >= 0 && !contains_int(acc, mv) then acc.push(mv) else acc;
+                      }.acc;
+                      (true, merged)
+                    },
+                  }
+                },
+              },
+            };
+            rok' = nok;
+            rd' = nd_out;
+          };
+          (st_u.rok, st_u.rd)
+        },
+      };
+      ok' = ok2;
+      derived' = d2;
+    };
+    if scan.ok then #some(scan.derived) else #none
+  }
+}
+
+/// Full target-independent worklist escape analysis: returns `true` iff [root_vid] defined in [start_region]
+/// never escapes its enclosing function (safe for stack/arena allocation).
+is_non_escaping_array(zir: ZirModule, start_region: RegionId, root_vid: ValueId) -> bool {
+  empty_v: [ValueId] = [];
+  match find_enclosing_fn_region(zir, start_region) {
+    #none -> false,
+    #some(fn_rid) -> {
+      regions = collect_descendant_regions(zir, fn_rid);
+      st = loop step {
+        initial .ok = true;
+        initial .seen: [ValueId] = [root_vid];
+        initial .work: [ValueId] = [root_vid];
+        while work.len > 0 && ok && step < MAX_ESCAPE_WORKLIST_STEPS;
+        (rest, cur) = work.pop() else #empty -> (empty_v, -1);
+        match scan_uses_in_regions(zir, regions, fn_rid, cur) {
+          #none -> {
+            ok' = false;
+            work' = rest;
+          },
+          #some(more) -> {
+            upd = loop i {
+              initial .s = seen;
+              initial .w = rest;
+              while i < more.len;
+              mv = more[i] else #outOfBounds -> -1;
+              if mv >= 0 && !contains_int(s, mv) {
+                s' = s.push(mv);
+                w' = w.push(mv);
+              };
+            };
+            seen' = upd.s;
+            work' = upd.w;
+          },
+        };
+      };
+      st.ok && st.work.len == 0
+    },
+  }
+}

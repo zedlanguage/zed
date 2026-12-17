@@ -1,25 +1,491 @@
-//! Plan types and loop-nest analysis for 2D row-swapping `Theta` versioning.
+//! 2D fast-loop planner for nested row-building ZIR `Theta` loops.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_plan.rs
 
-/// Maximum outer node budget for 2D row-swapping `Theta` versioning.
-MAX_2D_OUTER_NODE_BUDGET = 32;
+import codegen.ssa_fast_loop_2d_match.{
+  is_valid_2d_seed_len,
+  match_single_push_elem,
+  match_small_array_make,
+  zir_get_node,
+  zir_get_region,
+  zir_get_value,
+  const_i64_pub,
+};
 
-/// Maximum inner loop node budget for 2D row-swapping `Theta` versioning.
+import zir.ir.{Node, Region, ZirModule, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Maximum node budget in an outer 2D fast-loop region.
+MAX_2D_OUTER_NODE_BUDGET = 64;
+
+/// Maximum node budget in an inner 2D fast-loop region.
 MAX_2D_INNER_NODE_BUDGET = 64;
 
-/// Summary of a candidate 2D row-swapping `Theta` loop nest.
+/// Minimum required results in a `Theta` body region (`[continue_flag, slot0, ...]`).
+local MIN_THETA_RESULTS = 2;
+
+/// Number of branches expected in a guarded-inner `#gamma` node.
+local GUARDED_GAMMA_ARMS = 2;
+
+/// Summary of an analyzed 2D fast-loop plan for eligibility gating.
+///
+/// ## Fields
+/// - [outer_nodes]: Number of nodes in the outer loop body.
+/// - [inner_nodes]: Number of nodes in the inner loop body.
+/// - [seed_len]: Number of seed elements in the row initializer array.
+/// - [is_cryptosafe]: `true` when the enclosing function is `@cryptosafe`.
 struct Fast2dPlanSummary { outer_nodes: int, inner_nodes: int, seed_len: int, is_cryptosafe: bool }
 
-/// Returns `true` when [summary] satisfies the structural and `@cryptosafe` budgets for 2D versioning.
-///
-/// ## Params
-/// - [summary]: Candidate [Fast2dPlanSummary].
-///
-/// ## Returns
-/// `true` when budgets hold and `@cryptosafe` is not active.
+/// Returns `true` when [summary] satisfies all 2D fast-loop budget and structure gates.
 fast_2d_plan_eligible(summary: Fast2dPlanSummary) -> bool = !summary.is_cryptosafe
+  && summary.outer_nodes > 0
   && summary.outer_nodes <= MAX_2D_OUTER_NODE_BUDGET
+  && summary.inner_nodes > 0
   && summary.inner_nodes <= MAX_2D_INNER_NODE_BUDGET
-  && summary.seed_len >= 1
-  && summary.seed_len <= 4;
+  && is_valid_2d_seed_len(summary.seed_len);
+
+/// Loop bound representation (either a constant integer or a region parameter slot).
+///
+/// ## Variants
+/// - [#constInt]: Compile-time constant upper bound.
+/// - [#paramSlot]: Upper bound supplied by an enclosing region parameter slot.
+type BoundVal = #constInt(int) | #paramSlot(int);
+
+/// Structural placement of the inner 2D row-building `Theta` inside the outer `Theta` body.
+///
+/// ## Variants
+/// - [#direct]: Inner `Theta` appears directly in the outer loop body.
+/// - [#guardedGamma]: Inner `Theta` is wrapped inside arm 1 of a 2-arm guard `#gamma`.
+type Fast2dInnerShape = #direct(NodeId) | #guardedGamma(NodeId, NodeId);
+
+/// Complete target-independent 2D fast-loop plan extracted from an outer ZIR `Theta`.
+///
+/// ## Fields
+/// - [outer_theta]: Outer `Theta` node ID.
+/// - [outer_body]: Outer `Theta` body region ID.
+/// - [outer_iv_slot]: Outer induction variable slot index (`i = 0; i' = i + 1`).
+/// - [outer_mut_slot]: Single mutable row-accumulator slot index in the outer loop.
+/// - [outer_bound]: Outer loop exclusive upper bound.
+/// - [inner_shape]: Direct or guarded-gamma inner `Theta` placement.
+/// - [inner_body]: Inner `Theta` body region ID.
+/// - [inner_iv_slot]: Inner induction variable slot index (`j = 0; j' = j + 1`).
+/// - [inner_mut_slot]: Single mutable push-accumulator slot index in the inner loop.
+/// - [inner_bound]: Inner loop exclusive upper bound.
+/// - [seed_elems]: Seed element `ValueId`s initializing each row before the inner loop.
+/// - [inner_push_elem]: Element `ValueId` pushed on each inner iteration.
+/// - [inner_row_max_off]: Maximum constant lookback offset read from the current row.
+/// - [inner_ext_read_count]: Number of read-only external array reads inside the inner body.
+/// - [post_inner_nodes]: Number of pure post-inner nodes in the outer body.
+struct Fast2dPlan {
+  outer_theta: NodeId,
+  outer_body: RegionId,
+  outer_iv_slot: int,
+  outer_mut_slot: int,
+  outer_bound: BoundVal,
+  inner_shape: Fast2dInnerShape,
+  inner_body: RegionId,
+  inner_iv_slot: int,
+  inner_mut_slot: int,
+  inner_bound: BoundVal,
+  seed_elems: [ValueId],
+  inner_push_elem: ValueId,
+  inner_row_max_off: int,
+  inner_ext_read_count: int,
+  post_inner_nodes: int,
+}
+
+/// Returns `true` when [op] is a pure scalar/index op allowed after the inner loop in the outer body.
+is_allowed_post_inner_op(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #shl -> true,
+  #shr -> true,
+  #arrayLen -> true,
+  #arrayGet -> true,
+  #recordMake -> true,
+  #recordGet(_) -> true,
+  #tupleMake -> true,
+  #tupleGet(_) -> true,
+  _ -> false,
+};
+
+/// Resolves [vid] to a [BoundVal] relative to [region_id].
+local resolve_bound_val(zir: ZirModule, region_id: RegionId, vid: ValueId) -> #none | #some(BoundVal) {
+  match const_i64_pub(zir, vid) {
+    #some(n) -> #some(#constInt(n)),
+    #none -> match zir_get_value(zir, vid) {
+      #some(vdef) -> match vdef.origin {
+        #regionParam(rid, idx) -> if rid == region_id then #some(#paramSlot(idx)) else #none,
+        #nodeOutput(_, _) -> #none,
+      },
+      #none -> #none,
+    },
+  }
+}
+
+/// Returns `true` when [next_vid] computes `iv_vid + 1` in [zir].
+local is_unit_increment(zir: ZirModule, iv_vid: ValueId, next_vid: ValueId) -> bool {
+  match zir_get_value(zir, next_vid) {
+    #none -> false,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #some(nd) -> match nd.kind {
+          #prim(#add) -> match zir_node_inputs(zir, nid) {
+            #some(ins) -> if ins.len != 2 { false } else {
+              a = ins[0] else #outOfBounds -> -1;
+              b = ins[1] else #outOfBounds -> -1;
+              a_ok = a == iv_vid && const_i64_pub(zir, b) == #some(1);
+              b_ok = b == iv_vid && const_i64_pub(zir, a) == #some(1);
+              a_ok || b_ok
+            },
+            #none -> false,
+          },
+          _ -> false,
+        },
+        #none -> false,
+      },
+      #regionParam(_, _) -> false,
+    },
+  }
+}
+
+/// Finds a canonical induction slot `(iv_slot, bound)` in `Theta` body [body_rid] whose continue condition is
+/// `iv_next < bound` or `iv < bound` and whose update is `iv' = iv + 1`.
+local find_unit_induction(zir: ZirModule, body_rid: RegionId, body: Region) -> #none
+  | #some((int, BoundVal)) {
+  if body.results.len < MIN_THETA_RESULTS { #none } else {
+    cond_vid = body.results[0] else #outOfBounds -> -1;
+    match zir_get_value(zir, cond_vid) {
+      #none -> #none,
+      #some(cdef) -> match cdef.origin {
+        #nodeOutput(cnid, _) -> match zir_get_node(zir, cnid) {
+          #some(cnd) -> match cnd.kind {
+            #prim(#lt) -> match zir_node_inputs(zir, cnid) {
+              #some(cins) -> if cins.len != 2 { #none } else {
+                lhs = cins[0] else #outOfBounds -> -1;
+                rhs = cins[1] else #outOfBounds -> -1;
+                match resolve_bound_val(zir, body_rid, rhs) {
+                  #none -> #none,
+                  #some(bnd) -> {
+                    found = loop s {
+                      initial .hit = -1;
+                      while s < body.params.len && s + 1 < body.results.len && hit < 0;
+                      pvid = body.params[s] else #outOfBounds -> -1;
+                      rvid = body.results[s + 1] else #outOfBounds -> -1;
+                      if (lhs == pvid || lhs == rvid) && is_unit_increment(zir, pvid, rvid) {
+                        hit' = s;
+                      };
+                    }.hit;
+                    if found >= 0 then #some((found, bnd)) else #none
+                  },
+                }
+              },
+              #none -> #none,
+            },
+            _ -> #none,
+          },
+          #none -> #none,
+        },
+        #regionParam(_, _) -> #none,
+      },
+    }
+  }
+}
+
+/// Matches a guarded inner `Theta` inside [nid]: a 2-arm `#gamma` whose arm 0 is empty and whose arm 1 holds
+/// a single `#theta` node.
+match_guarded_inner_theta(zir: ZirModule, nid: NodeId) -> #none | #some((NodeId, RegionId)) {
+  match zir_get_node(zir, nid) {
+    #none -> #none,
+    #some(nd) -> match nd.kind {
+      #gamma(span) -> match zir_region_pool_slice(zir, span) {
+        #some(arms) -> if arms.len != GUARDED_GAMMA_ARMS { #none } else {
+          r0 = arms[0] else #outOfBounds -> -1;
+          r1 = arms[1] else #outOfBounds -> -1;
+          match (zir_get_region(zir, r0), zir_get_region(zir, r1)) {
+            (#some(arm0), #some(arm1)) -> if arm0.nodes.len != 0 || arm1.nodes.len != 1 { #none } else {
+              inner_nid = arm1.nodes[0] else #outOfBounds -> -1;
+              match zir_get_node(zir, inner_nid) {
+                #some(ind) -> match ind.kind {
+                  #theta(inner_body) -> #some((inner_nid, inner_body)),
+                  _ -> #none,
+                },
+                #none -> #none,
+              }
+            },
+            _ -> #none,
+          }
+        },
+        #none -> #none,
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Counts mutable non-induction slots in [body] (slots where `results[s + 1] != params[s]`), returning
+/// `#some(slot)` iff there is strictly one such slot.
+local find_single_mut_slot(body: Region, iv_slot: int) -> #none | #some(int) {
+  scan = loop s {
+    initial .cnt = 0;
+    initial .slot = -1;
+    while s < body.params.len && s + 1 < body.results.len;
+    pvid = body.params[s] else #outOfBounds -> -1;
+    rvid = body.results[s + 1] else #outOfBounds -> -1;
+    if s != iv_slot && rvid != pvid {
+      cnt' = cnt + 1;
+      slot' = s;
+    };
+  };
+  if scan.cnt == 1 then #some(scan.slot) else #none
+}
+
+/// Inspects inner body [inner_body] for `#arrayGet` reads on [mut_pvid] vs external arrays, returning
+/// `(row_max_off, ext_read_count)`.
+local scan_inner_array_reads(zir: ZirModule, inner_body: Region, iv_pvid: ValueId, mut_pvid: ValueId) -> (
+  int,
+  int,
+) {
+  st = loop i {
+    initial .max_off = 0;
+    initial .ext_reads = 0;
+    while i < inner_body.nodes.len;
+    nid = inner_body.nodes[i] else #outOfBounds -> -1;
+    (nm, ne) = match zir_get_node(zir, nid) {
+      #some(nd) -> match nd.kind {
+        #prim(#arrayGet) -> match zir_node_inputs(zir, nid) {
+          #some(ins) -> if ins.len == 2 {
+            arr_v = ins[0] else #outOfBounds -> -1;
+            idx_v = ins[1] else #outOfBounds -> -1;
+            if arr_v == mut_pvid {
+              off = match_sub_const(zir, iv_pvid, idx_v);
+              (if off > max_off then off else max_off, ext_reads)
+            } else { (max_off, ext_reads + 1) }
+          } else { (max_off, ext_reads) },
+          #none -> (max_off, ext_reads),
+        },
+        _ -> (max_off, ext_reads),
+      },
+      #none -> (max_off, ext_reads),
+    };
+    max_off' = nm;
+    ext_reads' = ne;
+  };
+  (st.max_off, st.ext_reads)
+}
+
+/// Extracts constant offset `k >= 0` when [idx_v] is `iv_pvid - k` (or `0` if [idx_v] equals [iv_pvid]).
+local match_sub_const(zir: ZirModule, iv_pvid: ValueId, idx_v: ValueId) -> int {
+  if idx_v == iv_pvid { 0 } else {
+    match zir_get_value(zir, idx_v) {
+      #some(vdef) -> match vdef.origin {
+        #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+          #some(nd) -> match nd.kind {
+            #prim(#sub) -> match zir_node_inputs(zir, nid) {
+              #some(ins) -> if ins.len == 2 && (ins[0] else #outOfBounds -> -1) == iv_pvid {
+                match const_i64_pub(zir, ins[1] else #outOfBounds -> -1) {
+                  #some(k) -> if k >= 0 then k else 0,
+                  #none -> 0,
+                }
+              } else { 0 },
+              #none -> 0,
+            },
+            _ -> 0,
+          },
+          #none -> 0,
+        },
+        #regionParam(_, _) -> 0,
+      },
+      #none -> 0,
+    }
+  }
+}
+
+/// Verifies every node after index [after_idx] in [outer_body] is a pure constant or whitelisted `PrimOp`,
+/// returning `#some(count)` when valid.
+local verify_post_inner_nodes(zir: ZirModule, outer_body: Region, after_idx: int) -> #none | #some(int) {
+  scan = loop i {
+    initial .ok = true;
+    initial .cnt = 0;
+    while after_idx + 1 + i < outer_body.nodes.len && ok;
+    nid = outer_body.nodes[after_idx + 1 + i] else #outOfBounds -> -1;
+    valid = match zir_get_node(zir, nid) {
+      #some(nd) -> match nd.kind {
+        #constVal(_) -> true,
+        #prim(op) -> is_allowed_post_inner_op(op),
+        #loadParam(_) -> true,
+        _ -> false,
+      },
+      #none -> false,
+    };
+    if valid {
+      cnt' = cnt + 1;
+    } else {
+      ok' = false;
+    };
+  };
+  if scan.ok then #some(scan.cnt) else #none
+}
+
+/// Finds the inner row-building `Theta` (direct or guarded `#gamma`) in [outer_body].
+local find_inner_theta(zir: ZirModule, outer_body: Region) -> #none
+  | #some((int, Fast2dInnerShape, NodeId, RegionId)) {
+  loop i {
+    initial .res: #none | #some((int, Fast2dInnerShape, NodeId, RegionId)) = #none;
+    while i < outer_body.nodes.len && res == #none;
+    nid = outer_body.nodes[i] else #outOfBounds -> -1;
+    res' = match zir_get_node(zir, nid) {
+      #some(nd) -> match nd.kind {
+        #theta(inner_rid) -> #some((i, #direct(nid), nid, inner_rid)),
+        #gamma(_) -> match match_guarded_inner_theta(zir, nid) {
+          #some((inid, inner_rid)) -> #some((i, #guardedGamma(nid, inid), inid, inner_rid)),
+          #none -> res,
+        },
+        _ -> res,
+      },
+      #none -> res,
+    };
+  }.res
+}
+
+/// Analyzes an outer ZIR `Theta` node [outer_theta_nid] for 2D row-building fast-loop lowering.
+analyze_fast_2d_theta(zir: ZirModule, outer_theta_nid: NodeId) -> #none | #some(Fast2dPlan) {
+  match zir_get_node(zir, outer_theta_nid) {
+    #none -> #none,
+    #some(ond) -> match ond.kind {
+      #theta(outer_rid) -> match zir_get_region(zir, outer_rid) {
+        #none -> #none,
+        #some(obody) -> if obody.nodes.len == 0 || obody.nodes.len > MAX_2D_OUTER_NODE_BUDGET { #none } else {
+          analyze_outer_body(zir, outer_theta_nid, outer_rid, obody)
+        },
+      },
+      _ -> #none,
+    },
+  }
+}
+
+/// Completes 2D fast-loop analysis on a budget-checked outer `Theta` body.
+local analyze_outer_body(zir: ZirModule, outer_theta_nid: NodeId, outer_rid: RegionId, obody: Region) -> #none
+  | #some(Fast2dPlan) {
+  match find_unit_induction(zir, outer_rid, obody) {
+    #none -> #none,
+    #some((oiv, obnd)) -> match find_single_mut_slot(obody, oiv) {
+      #none -> #none,
+      #some(omut) -> match find_inner_theta(zir, obody) {
+        #none -> #none,
+        #some((inner_pos, shape, inner_nid, inner_rid)) -> match verify_post_inner_nodes(
+          zir,
+          obody,
+          inner_pos,
+        ) {
+          #none -> #none,
+          #some(post_cnt) -> analyze_inner_body(
+            zir,
+            outer_theta_nid,
+            outer_rid,
+            oiv,
+            omut,
+            obnd,
+            shape,
+            inner_nid,
+            inner_rid,
+            post_cnt,
+          ),
+        },
+      },
+    },
+  }
+}
+
+/// Validates the inner `Theta` induction, single-push accumulator, and row seed array.
+local analyze_inner_body(
+  zir: ZirModule,
+  outer_theta: NodeId,
+  outer_body: RegionId,
+  outer_iv_slot: int,
+  outer_mut_slot: int,
+  outer_bound: BoundVal,
+  inner_shape: Fast2dInnerShape,
+  inner_nid: NodeId,
+  inner_body_id: RegionId,
+  post_inner_nodes: int,
+) -> #none | #some(Fast2dPlan) {
+  match zir_get_region(zir, inner_body_id) {
+    #none -> #none,
+    #some(ibody) -> if ibody.nodes.len == 0 || ibody.nodes.len > MAX_2D_INNER_NODE_BUDGET { #none } else {
+      match find_unit_induction(zir, inner_body_id, ibody) {
+        #none -> #none,
+        #some((iiv, ibnd)) -> match find_single_mut_slot(ibody, iiv) {
+          #none -> #none,
+          #some(imut) -> {
+            iv_pvid = ibody.params[iiv] else #outOfBounds -> -1;
+            mut_pvid = ibody.params[imut] else #outOfBounds -> -1;
+            mut_rvid = ibody.results[imut + 1] else #outOfBounds -> -1;
+            match match_single_push_elem(zir, mut_pvid, mut_rvid) {
+              #none -> #none,
+              #some(push_elem) -> match zir_node_inputs(zir, inner_nid) {
+                #none -> #none,
+                #some(iins) -> {
+                  seed_v = iins[imut] else #outOfBounds -> -1;
+                  match match_small_array_make(zir, outer_body, seed_v) {
+                    #none -> #none,
+                    #some(seeds) -> {
+                      (max_off, ext_cnt) = scan_inner_array_reads(zir, ibody, iv_pvid, mut_pvid);
+                      #some(
+                        Fast2dPlan(
+                          outer_theta:,
+                          outer_body:,
+                          outer_iv_slot:,
+                          outer_mut_slot:,
+                          outer_bound:,
+                          inner_shape:,
+                          inner_body: inner_body_id,
+                          inner_iv_slot: iiv,
+                          inner_mut_slot: imut,
+                          inner_bound: ibnd,
+                          seed_elems: seeds,
+                          inner_push_elem: push_elem,
+                          inner_row_max_off: max_off,
+                          inner_ext_read_count: ext_cnt,
+                          post_inner_nodes:,
+                        ),
+                      )
+                    },
+                  }
+                },
+              },
+            }
+          },
+        },
+      }
+    },
+  }
+}
+
+/// Builds a [Fast2dPlanSummary] from a validated [Fast2dPlan] and its outer/inner node counts.
+summarize_fast_2d_plan(
+  plan: Fast2dPlan,
+  outer_nodes: int,
+  inner_nodes: int,
+) -> Fast2dPlanSummary = Fast2dPlanSummary(
+  outer_nodes:,
+  inner_nodes:,
+  seed_len: plan.seed_elems.len,
+  is_cryptosafe: false,
+);

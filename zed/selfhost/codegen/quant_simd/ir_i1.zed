@@ -1,28 +1,120 @@
-//! Native 128-bit SIMD CLIF IR builder for `#i1` bit-packed binary XNOR + POPCNT dot product.
+//! 1-bit packed `#i1` XNOR + `popcnt` SIMD dot-product CLIF IR builder and reference evaluator.
 //!
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_i1.rs
 
 import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
 
-import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+import codegen.s2_core.bits.{int_str};
 
-/// Emits native 128-bit SIMD `#i1` XNOR + POPCNT dot product (`2 * popcnt(xnor(a, b)) - n_bits`).
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
+
+/// Number of packed bytes processed per 128-bit `i8x16` SIMD step.
+I1_SIMD_CHUNK_BYTES = 16;
+
+/// Number of packed 1-bit elements per byte.
+local I1_BITS_PER_BYTE = 8;
+
+/// Bitmask for one full unsigned byte (`0xFF`).
+local I1_BYTE_MASK = 255;
+
+/// Emits one 16-byte (`128`-bit) XNOR + `popcnt.i8x16` + widening pairwise reduction step into [acc].
+emit_i1_simd_step(f: ClifFunc, a_ptr: Utf8String, b_ptr: Utf8String, off: Utf8String, acc: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, va) = clif_fresh_val(f);
+  (f2, vb) = clif_fresh_val(f1);
+  (f3, xnor_v) = clif_fresh_val(f2);
+  (f4, pc8) = clif_fresh_val(f3);
+  (f5, w16) = clif_fresh_val(f4);
+  (f6, w32) = clif_fresh_val(f5);
+  (f7, w64) = clif_fresh_val(f6);
+  (f8, next_acc) = clif_fresh_val(f7);
+  c1 = clif_emit(f8, "  " ++ va ++ " = load.i8x16 notrap " ++ a_ptr ++ "+" ++ off);
+  c2 = clif_emit(c1, "  " ++ vb ++ " = load.i8x16 notrap " ++ b_ptr ++ "+" ++ off);
+  c3 = clif_emit(c2, "  " ++ xnor_v ++ " = bnot.i8x16 (bxor.i8x16 " ++ va ++ ", " ++ vb ++ ")");
+  c4 = clif_emit(c3, "  " ++ pc8 ++ " = popcnt.i8x16 " ++ xnor_v);
+  c5 = clif_emit(c4, "  " ++ w16 ++ " = iadd.i16x8 uwiden_low(" ++ pc8 ++ "), uwiden_high(" ++ pc8 ++ ")");
+  c6 = clif_emit(c5, "  " ++ w32 ++ " = iadd.i32x4 uwiden_low(" ++ w16 ++ "), uwiden_high(" ++ w16 ++ ")");
+  c7 = clif_emit(c6, "  " ++ w64 ++ " = iadd.i64x2 uwiden_low(" ++ w32 ++ "), uwiden_high(" ++ w32 ++ ")");
+  c8 = clif_emit(c7, "  " ++ next_acc ++ " = iadd.i64 " ++ acc ++ ", hsum.i64x2(" ++ w64 ++ ")");
+  (c8, next_acc)
+}
+
+/// Emits the byte-by-byte scalar tail loop for remaining full bytes `< 16`.
+emit_i1_scalar_tail(f: ClifFunc, tail_blk: Utf8String, rem_blk: Utf8String) -> ClifFunc {
+  f1 = clif_emit(f, tail_blk ++ "(it: i64, tacc: i64):");
+  f2 = clif_emit(f1, "  ba = uload8.i64 notrap v0+it");
+  f3 = clif_emit(f2, "  bb = uload8.i64 notrap v1+it");
+  f4 = clif_emit(f3, "  xnor_b = band.i64 (bnot.i64 (bxor.i64 ba, bb)), " ++ int_str(I1_BYTE_MASK));
+  f5 = clif_emit(f4, "  tacc1 = iadd.i64 tacc, popcnt.i64(xnor_b)");
+  clif_emit(f5, "  jump " ++ rem_blk ++ "(it, tacc1)")
+}
+
+/// Emits the partial-trailing-byte masked XNOR-POPCNT epilogue (`rem_bits = bit_len & 7`).
+emit_i1_rem_byte(f: ClifFunc, rem_blk: Utf8String, exit_blk: Utf8String) -> ClifFunc {
+  f1 = clif_emit(f, rem_blk ++ "(ir: i64, racc: i64):");
+  f2 = clif_emit(f1, "  rem_bits = band.i64 v4, 7");
+  f3 = clif_emit(f2, "  mask = isub.i64 (ishl.i64 1, rem_bits), 1");
+  f4 = clif_emit(f3, "  ra = uload8.i64 notrap v0+ir");
+  f5 = clif_emit(f4, "  rb = uload8.i64 notrap v1+ir");
+  f6 = clif_emit(f5, "  rxnor = band.i64 (bnot.i64 (bxor.i64 ra, rb)), mask");
+  f7 = clif_emit(f6, "  matches = iadd.i64 racc, popcnt.i64(rxnor)");
+  f8 = clif_emit(f7, "  dot = isub.i64 (ishl.i64 matches, 1), v4");
+  clif_emit(f8, "  jump " ++ exit_blk ++ "(dot)")
+}
+
+/// Builds the complete native 128-bit SIMD `#i1` XNOR + `popcnt` dot-product CLIF IR function.
 build_i1_xnor_dot_ir(symbol: Utf8String) -> ClifFunc {
   f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
-  (f1, vhdr) = clif_fresh_blk(f0);
-  (f2, thdr) = clif_fresh_blk(f1);
-  f3 = clif_emit(f2, "  full_bytes = ushr_imm v4, 3");
-  f4 = clif_emit(f3, "  rem_bits = band_imm v4, 7");
-  f5 = clif_emit(f4, "  jump " ++ vhdr ++ "(0, splat.i64x2 0)");
-  f6 = clif_emit(f5, vhdr ++ "(iv: i64, acc_v: i64x2):");
-  f7 = clif_emit(f6, "  va = load.i8x16 notrap v0+iv");
-  f8 = clif_emit(f7, "  vb = load.i8x16 notrap v1+iv");
-  f9 = clif_emit(f8, "  xnor = bnot (bxor va, vb)");
-  f10 = clif_emit(f9, "  pc8 = popcnt.i8x16 xnor");
-  f11 = clif_emit(f10, "  acc_next = iadd.i64x2 acc_v, (uwiden_sum_to_i64x2 pc8)");
-  f12 = clif_emit(f11, "  jump " ++ thdr ++ "(iv, hsum(acc_next))");
-  f13 = clif_emit(f12, thdr ++ "(it: i64, matches: i64):");
-  f14 = clif_emit(f13, "  ; scalar tail + rem_bits bitmask popcnt");
-  f15 = clif_emit(f14, "  dot = isub (ishl_imm matches, 1), v4");
-  clif_emit(f15, "  return dot")
+  (f1, simd_hdr) = clif_fresh_blk(f0);
+  (f2, tail_blk) = clif_fresh_blk(f1);
+  (f3, rem_blk) = clif_fresh_blk(f2);
+  (f4, exit_blk) = clif_fresh_blk(f3);
+  f5 = clif_emit(f4, "  ; i1_xnor_dot chunk_bytes=" ++ int_str(I1_SIMD_CHUNK_BYTES));
+  f6 = clif_emit(f5, "  jump " ++ simd_hdr ++ "(0, 0)");
+  f7 = clif_emit(f6, simd_hdr ++ "(iv: i64, acc: i64):");
+  (f8, acc_next) = emit_i1_simd_step(f7, "v0", "v1", "iv", "acc");
+  f9 = clif_emit(f8, "  jump " ++ tail_blk ++ "(iv, " ++ acc_next ++ ")");
+  f10 = emit_i1_scalar_tail(f9, tail_blk, rem_blk);
+  f11 = emit_i1_rem_byte(f10, rem_blk, exit_blk);
+  f12 = clif_emit(f11, exit_blk ++ "(res: i64):");
+  clif_emit(f12, "  return res")
+}
+
+/// Counts set bits in the low 8 bits of [byte_val].
+local popcnt_u8(byte_val: int) -> int {
+  masked = bitAnd(byte_val, I1_BYTE_MASK);
+  loop b {
+    initial .cnt = 0;
+    while b < I1_BITS_PER_BYTE;
+    bit = bitAnd(shr(masked, b), 1);
+    cnt' = cnt + bit;
+  }.cnt
+}
+
+/// Bit-exact pure-Zed reference evaluator for 1-bit packed XNOR-POPCNT dot product over [bit_len] bits
+/// (`dot = 2 * matches - bit_len` where `0 -> -1`, `1 -> +1`).
+eval_i1_xnor_dot(a_bytes: [int], b_bytes: [int], bit_len: int) -> int {
+  if bit_len <= 0 { 0 } else {
+    full_bytes = bit_len div I1_BITS_PER_BYTE;
+    rem_bits = bit_len mod I1_BITS_PER_BYTE;
+    full_matches = loop i {
+      initial .m = 0;
+      while i < full_bytes;
+      ab = bitAnd(a_bytes[i] else #outOfBounds -> 0, I1_BYTE_MASK);
+      bb = bitAnd(b_bytes[i] else #outOfBounds -> 0, I1_BYTE_MASK);
+      xnor = bitXor(bitXor(ab, bb), I1_BYTE_MASK);
+      m' = m + popcnt_u8(xnor);
+    }.m;
+    rem_matches = if rem_bits == 0 { 0 } else {
+      mask = shl(1, rem_bits) - 1;
+      ab = bitAnd(a_bytes[full_bytes] else #outOfBounds -> 0, I1_BYTE_MASK);
+      bb = bitAnd(b_bytes[full_bytes] else #outOfBounds -> 0, I1_BYTE_MASK);
+      xnor = bitAnd(bitXor(bitXor(ab, bb), I1_BYTE_MASK), mask);
+      popcnt_u8(xnor)
+    };
+    total_matches = full_matches + rem_matches;
+    2 * total_matches - bit_len
+  }
 }

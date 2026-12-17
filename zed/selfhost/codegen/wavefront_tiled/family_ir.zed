@@ -1,28 +1,249 @@
-//! Pure safe Cranelift SSA IR builders for declarative 2D tiled wavefront kernels.
+//! Tiled 2D wavefront family ring layout and structured 4x-unrolled CLIF IR builder.
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/family_ir.rs
 
-/// Tile-buffer layout descriptor for a 2D `Ring2` wavefront family kernel (`WaveFamilyIrLayout`).
+import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram};
+
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_func_new};
+
+import codegen.wavefront_tiled.family_opt.{
+  MinMaxKind,
+  body_uses_param,
+  dedup_body_insts,
+  mark_live_and_fused,
+  match_minmax_select,
+};
+
+import codegen.wavefront_tiled.unswitch.{
+  SeqElemKind,
+  WavefrontTileInputSpec,
+  unswitch_wavefront_2d_interior_body,
+};
+
+/// Column unroll factor for inner tiled wavefront loops.
+local WAVE_FAMILY_UNROLL_COLS = 4;
+
+/// Element byte stride for `u8` sequence inputs.
+local STRIDE_U8 = 1;
+
+/// Element byte stride for `i64` sequence inputs.
+local STRIDE_I64 = 8;
+
+/// Layout geometry for a 2D tiled wavefront family ring buffer.
 ///
 /// ## Fields
-/// - [row_stride]: Number of `i64` elements per row buffer.
-/// - [ring_slots]: Number of rolling row buffers (`2` for `Ring2`).
-/// - [elem_bytes]: Byte width of each scalar cell (`8` for `i64`/`f64`).
+/// - [row_stride]: Elements per ring-buffer row.
+/// - [ring_slots]: Number of live ring rows (`>= 2`).
+/// - [elem_bytes]: Element width in bytes (`4` or `8`).
 struct WaveFamilyIrLayout { row_stride: int, ring_slots: int, elem_bytes: int }
 
-/// Computes total scratch bytes required for the rolling row ring in [l].
-///
-/// ## Params
-/// - [l]: [WaveFamilyIrLayout].
-///
-/// ## Returns
-/// Non-negative scratch buffer byte size.
+/// Computes the ring-buffer byte footprint `row_stride * ring_slots * elem_bytes` for [l].
 wave_family_ring_bytes(l: WaveFamilyIrLayout) -> int = if l.row_stride <= 0
   || l.ring_slots <= 0
   || l.elem_bytes <= 0 { 0 } else { l.row_stride * l.ring_slots * l.elem_bytes };
 
-/// Returns the pointer-stepped column-sweep unroll factor (`4`) for guard-free 2D family bodies.
+/// Returns the inner column unroll factor (`4`) for tiled 2D wavefront callbacks.
+wave_family_unroll_cols() -> int = WAVE_FAMILY_UNROLL_COLS;
+
+/// Returns the element byte stride (`0`, `1`, or `8`) for sequence input kind [kind].
+seq_stride(kind: SeqElemKind) -> int = match kind { #none -> 0, #u8 -> STRIDE_U8, #i64 -> STRIDE_I64 };
+
+/// Complete compiled callback bundle for a 2D tiled wavefront family.
 ///
-/// ## Returns
-/// Constant `4`.
-wave_family_unroll_cols() -> int = 4;
+/// ## Fields
+/// - [border_fn]: General tile callback handling border and interior tiles.
+/// - [interior_fn]: Optional boundary-unswitched interior-tile callback (`r >= 2 && c >= 2`).
+/// - [col0_fn]: Specialized column-0 boundary callback.
+/// - [unswitched_selects]: Count of boundary selects eliminated in [interior_fn].
+struct WavefrontTileIrBundle {
+  border_fn: ClifFunc,
+  interior_fn: #none | #some(ClifFunc),
+  col0_fn: ClifFunc,
+  unswitched_selects: int,
+}
+
+/// Maps a `BodyBinOp` to its CLIF mnemonic string.
+local body_bin_op_clif(op: BodyBinOp) -> Utf8String = match op {
+  #add -> "iadd",
+  #sub -> "isub",
+  #mul -> "imul",
+  #div -> "sdiv",
+  #mod -> "srem",
+  #eq -> "icmp eq",
+  #ne -> "icmp ne",
+  #lt -> "icmp slt",
+  #le -> "icmp sle",
+  #gt -> "icmp sgt",
+  #ge -> "icmp sge",
+  #and -> "band",
+  #or -> "bor",
+  #xor -> "bxor",
+  #bitAnd -> "band",
+  #bitOr -> "bor",
+  #bitXor -> "bxor",
+  #shl -> "ishl",
+  #shr -> "sshr",
+};
+
+/// Formats an SSA operand reference `<lane_pfx>_<idx>`.
+local lane_ref(lane_pfx: Utf8String, idx: int) -> Utf8String = lane_pfx ++ "_" ++ int_str(idx);
+
+/// Emits one `BodyInst` line into [f] using `smin`/`smax` fusion when matched by `match_minmax_select`.
+local emit_body_inst_clif(
+  f: ClifFunc,
+  body: LoopBodyProgram,
+  idx: int,
+  fused: [bool],
+  lane_pfx: Utf8String,
+) -> ClifFunc {
+  if fused[idx] else #outOfBounds -> false { f } else {
+    dst = lane_ref(lane_pfx, idx);
+    inst = body.insts[idx] else #outOfBounds -> #constInt(0);
+    match match_minmax_select(body.insts, idx) {
+      #some((mm, a, b)) -> {
+        op_s = match mm { #min -> "smin.i64", #max -> "smax.i64" };
+        clif_emit(
+          f,
+          "  " ++ dst ++ " = " ++ op_s ++ " " ++ lane_ref(lane_pfx, a) ++ ", " ++ lane_ref(lane_pfx, b),
+        )
+      },
+      #none -> match inst {
+        #param(p) -> clif_emit(f, "  " ++ dst ++ " = copy param_" ++ int_str(p)),
+        #constInt(k) -> clif_emit(f, "  " ++ dst ++ " = iconst.i64 " ++ int_str(k)),
+        #constBool(b) -> clif_emit(f, "  " ++ dst ++ " = iconst.i8 " ++ (if b then "1" else "0")),
+        #un(op, a) -> {
+          os = match op { #neg -> "ineg", #abs -> "iabs", #not -> "bnot", #bitNot -> "bnot" };
+          clif_emit(f, "  " ++ dst ++ " = " ++ os ++ " " ++ lane_ref(lane_pfx, a))
+        },
+        #bin(op, a, b) -> clif_emit(
+          f,
+          "  "
+            ++ dst
+            ++ " = "
+            ++ body_bin_op_clif(op)
+            ++ " "
+            ++ lane_ref(lane_pfx, a)
+            ++ ", "
+            ++ lane_ref(lane_pfx, b),
+        ),
+        #select(c, t, e) -> clif_emit(
+          f,
+          "  "
+            ++ dst
+            ++ " = select "
+            ++ lane_ref(lane_pfx, c)
+            ++ ", "
+            ++ lane_ref(lane_pfx, t)
+            ++ ", "
+            ++ lane_ref(lane_pfx, e),
+        ),
+        #guardFail(c, _, atom_id) -> clif_emit(
+          f,
+          "  ; guard_fail " ++ lane_ref(lane_pfx, c) ++ " atom=" ++ int_str(atom_id),
+        ),
+      },
+    }
+  }
+}
+
+/// Emits all live instructions of [body] into [f] under SSA prefix [lane_pfx].
+local emit_body_program_clif(f: ClifFunc, body: LoopBodyProgram, lane_pfx: Utf8String) -> ClifFunc {
+  (live, fused) = mark_live_and_fused(body);
+  loop i {
+    initial .cur = f;
+    while i < body.insts.len;
+    is_live = live[i] else #outOfBounds -> false;
+    cur' = if is_live then emit_body_inst_clif(cur, body, i, fused, lane_pfx) else cur;
+  }.cur
+}
+
+/// Builds the column-0 boundary callback CLIF IR for [body] and [input_spec].
+build_wavefront_col0_cb_ir(
+  symbol: Utf8String,
+  body: LoopBodyProgram,
+  input_spec: WavefrontTileInputSpec,
+) -> ClifFunc {
+  opt_body = dedup_body_insts(body);
+  sa = seq_stride(input_spec.a_kind);
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64, v3: i64):");
+  (f2, row_hdr) = clif_fresh_blk(f1);
+  (f3, exit_blk) = clif_fresh_blk(f2);
+  f4 = clif_emit(f3, "  ; col0_cb a_stride=" ++ int_str(sa) ++ " extras=" ++ int_str(input_spec.extra_count));
+  f5 = clif_emit(f4, "  jump " ++ row_hdr ++ "(0)");
+  f6 = clif_emit(f5, row_hdr ++ "(vr: i64):");
+  f7 = emit_body_program_clif(f6, opt_body, "c0");
+  f8 = clif_emit(f7, "  store.i64 notrap c0_" ++ int_str(opt_body.result_slot) ++ ", v0+vr*8");
+  f9 = clif_emit(f8, "  jump " ++ exit_blk);
+  f10 = clif_emit(f9, exit_blk ++ ":");
+  clif_emit(f10, "  return 0")
+}
+
+/// Builds the 4x-column-unrolled 2D tiled wavefront tile callback CLIF IR for [body] and [input_spec].
+build_wavefront_tile_2d_family_cb_ir(
+  symbol: Utf8String,
+  body: LoopBodyProgram,
+  input_spec: WavefrontTileInputSpec,
+) -> ClifFunc {
+  opt_body = dedup_body_insts(body);
+  sa = seq_stride(input_spec.a_kind);
+  sb = seq_stride(input_spec.b_kind);
+  uses_r = body_uses_param(opt_body, 5);
+  uses_c = body_uses_param(opt_body, 6);
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
+  (f2, row_hdr) = clif_fresh_blk(f1);
+  (f3, col4_hdr) = clif_fresh_blk(f2);
+  (f4, tail_hdr) = clif_fresh_blk(f3);
+  (f5, exit_blk) = clif_fresh_blk(f4);
+  f6 = clif_emit(
+    f5,
+    "  ; tile_2d_cb unroll="
+      ++ int_str(WAVE_FAMILY_UNROLL_COLS)
+      ++ " a_stride="
+      ++ int_str(sa)
+      ++ " b_stride="
+      ++ int_str(sb)
+      ++ " uses_rc="
+      ++ (if uses_r then "1" else "0")
+      ++ (if uses_c then "1" else "0"),
+  );
+  f7 = clif_emit(f6, "  jump " ++ row_hdr ++ "(v2)");
+  f8 = clif_emit(f7, row_hdr ++ "(vr: i64):");
+  f9 = clif_emit(f8, "  jump " ++ col4_hdr ++ "(v3)");
+  f10 = clif_emit(f9, col4_hdr ++ "(vc: i64):");
+  f11 = loop u {
+    initial .cur = f10;
+    while u < WAVE_FAMILY_UNROLL_COLS;
+    cur' = emit_body_program_clif(cur, opt_body, "u" ++ int_str(u));
+  }.cur;
+  f12 = clif_emit(f11, "  jump " ++ tail_hdr ++ "(vc)");
+  f13 = clif_emit(f12, tail_hdr ++ "(tc: i64):");
+  f14 = emit_body_program_clif(f13, opt_body, "tl");
+  f15 = clif_emit(f14, "  jump " ++ exit_blk);
+  f16 = clif_emit(f15, exit_blk ++ ":");
+  clif_emit(f16, "  return 0")
+}
+
+/// Runs interior boundary unswitching and builds the complete [WavefrontTileIrBundle] for [body].
+plan_and_build_wavefront_tile_family(
+  base_symbol: Utf8String,
+  body: LoopBodyProgram,
+  input_spec: WavefrontTileInputSpec,
+) -> WavefrontTileIrBundle {
+  border_fn = build_wavefront_tile_2d_family_cb_ir(base_symbol ++ "_border", body, input_spec);
+  col0_fn = build_wavefront_col0_cb_ir(base_symbol ++ "_col0", body, input_spec);
+  unsw = unswitch_wavefront_2d_interior_body(body);
+  int_fn = match unsw.interior_body {
+    #none -> #none,
+    #some(ib) -> #some(build_wavefront_tile_2d_family_cb_ir(base_symbol ++ "_interior", ib, input_spec)),
+  };
+  WavefrontTileIrBundle(
+    border_fn:,
+    interior_fn: int_fn,
+    col0_fn:,
+    unswitched_selects: unsw.eliminated_selects,
+  )
+}

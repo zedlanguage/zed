@@ -1,15 +1,229 @@
-//! Pattern-matching helpers for 2D row-swapping `Theta` loop analysis.
+//! ZIR pattern-matching helpers for 2D fast-loop detection.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_match.rs
 
-/// Maximum number of seed elements in a small `ArrayMake` feeding a 2D inner row builder.
+import intern.interner.{SymId};
+
+import zir.ir.{Node, Region, ValueDef, ValueOrigin, ZirModule, zir_const_val, zir_node_inputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, IdSpan, NodeKind, PrimOp};
+
+/// Maximum number of seed elements accepted in a small 2D row seed array (`1..=4`).
 MAX_2D_MATCH_SEED_ELEMS = 4;
 
-/// Returns `true` when a seed `ArrayMake` arity [seed_len] qualifies for 2D ping-pong matching.
-///
-/// ## Params
-/// - [seed_len]: Number of seed elements.
-///
-/// ## Returns
-/// `true` when `1 <= seed_len <= MAX_2D_MATCH_SEED_ELEMS`.
-is_valid_2d_seed_len(seed_len: int) -> bool = seed_len >= 1 && seed_len <= MAX_2D_MATCH_SEED_ELEMS;
+/// Minimum number of seed elements accepted in a small 2D row seed array.
+local MIN_2D_MATCH_SEED_ELEMS = 1;
+
+/// Record-make pair stride `(key_const, value)` in ZIR `#recordMake` inputs.
+local RECORD_PAIR_STRIDE = 2;
+
+/// Expected input count for `#arrayPush(arr, elem)`.
+local ARRAY_PUSH_ARITY = 2;
+
+/// Returns `true` when [seed_len] lies in the accepted 2D seed length range `1..=4`.
+is_valid_2d_seed_len(seed_len: int) -> bool = seed_len >= MIN_2D_MATCH_SEED_ELEMS
+  && seed_len <= MAX_2D_MATCH_SEED_ELEMS;
+
+/// Default sentinel `Node` for unreachable out-of-bounds arms.
+local def_node() -> Node = Node(
+  region: -1,
+  kind: #returnNode,
+  inputs: IdSpan(start: 0, len: 0),
+  outputs: IdSpan(start: 0, len: 0),
+);
+
+/// Default sentinel `ValueDef` for unreachable out-of-bounds arms.
+local def_val() -> ValueDef = ValueDef(region: -1, origin: #regionParam(-1, -1), name: #none);
+
+/// Default sentinel `Region` for unreachable out-of-bounds arms.
+local def_region() -> Region = Region(kind: #function, params: [], nodes: [], results: []);
+
+/// Looks up a `Node` by [nid], or returns `#none` if out of bounds.
+zir_get_node(zir: ZirModule, nid: NodeId) -> #none | #some(Node) {
+  if nid < 0 || nid >= zir.nodes.len { #none } else { #some(zir.nodes[nid] else #outOfBounds -> def_node()) }
+}
+
+/// Looks up a `ValueDef` by [vid], or returns `#none` if out of bounds.
+zir_get_value(zir: ZirModule, vid: ValueId) -> #none | #some(ValueDef) {
+  if vid < 0 || vid >= zir.values.len { #none } else { #some(zir.values[vid] else #outOfBounds -> def_val()) }
+}
+
+/// Looks up a `Region` by [rid], or returns `#none` if out of bounds.
+zir_get_region(zir: ZirModule, rid: RegionId) -> #none | #some(Region) {
+  if rid < 0 || rid >= zir.regions.len { #none } else {
+    #some(zir.regions[rid] else #outOfBounds -> def_region())
+  }
+}
+
+/// Extracts an integer constant value from [vid] when produced by `#constVal(#int(n))`.
+const_i64_pub(zir: ZirModule, vid: ValueId) -> #none | #some(int) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #none -> #none,
+        #some(nd) -> match nd.kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) { #some(#int(n)) -> #some(n), _ -> #none },
+          _ -> #none,
+        },
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Extracts an atom symbol constant from [vid] when produced by `#constVal(#atom(sym))`.
+local const_atom_sym(zir: ZirModule, vid: ValueId) -> #none | #some(SymId) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #none -> #none,
+        #some(nd) -> match nd.kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) { #some(#atom(sym)) -> #some(sym), _ -> #none },
+          _ -> #none,
+        },
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Resolves a direct `#regionParam(body_rid, idx)` value to its slot index when listed in [carried_slots].
+local match_carried_param_slot(
+  zir: ZirModule,
+  body_rid: RegionId,
+  carried_slots: [int],
+  vid: ValueId,
+) -> #none | #some(int) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #regionParam(rid, idx) -> if rid != body_rid { #none } else {
+        hit = loop i {
+          initial .found = -1;
+          while i < carried_slots.len && found < 0;
+          s = carried_slots[i] else #outOfBounds -> -1;
+          if s == idx {
+            found' = idx;
+          };
+        }.found;
+        if hit >= 0 then #some(hit) else #none
+      },
+      #nodeOutput(_, _) -> #none,
+    },
+  }
+}
+
+/// Searches `#recordMake` `(key, val)` input pairs for [field] and returns the paired `ValueId`.
+local find_record_make_field(zir: ZirModule, rec_nid: NodeId, field: SymId) -> #none | #some(ValueId) {
+  match zir_node_inputs(zir, rec_nid) {
+    #none -> #none,
+    #some(ins) -> {
+      found = loop step {
+        initial .res = -1;
+        while step * RECORD_PAIR_STRIDE + 1 < ins.len && res < 0;
+        idx = step * RECORD_PAIR_STRIDE;
+        k_vid = ins[idx] else #outOfBounds -> -1;
+        v_vid = ins[idx + 1] else #outOfBounds -> -1;
+        res' = match const_atom_sym(zir, k_vid) {
+          #some(sym) -> if sym.raw == field.raw then v_vid else res,
+          #none -> res,
+        };
+      }.res;
+      if found >= 0 then #some(found) else #none
+    },
+  }
+}
+
+/// Matches a row-next value [vid] to a carried slot in [body_rid], either directly as a `#regionParam` or
+/// projected through `#recordGet(field)` of a `#recordMake` node.
+match_row_next_slot(zir: ZirModule, body_rid: RegionId, carried_slots: [int], vid: ValueId) -> #none
+  | #some(int) {
+  match match_carried_param_slot(zir, body_rid, carried_slots, vid) {
+    #some(slot) -> #some(slot),
+    #none -> match zir_get_value(zir, vid) {
+      #none -> #none,
+      #some(vdef) -> match vdef.origin {
+        #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+          #none -> #none,
+          #some(nd) -> match nd.kind {
+            #prim(#recordGet(field)) -> match zir_node_inputs(zir, nid) {
+              #some(ins) -> if ins.len != 1 { #none } else {
+                rec_vid = ins[0] else #outOfBounds -> -1;
+                match zir_get_value(zir, rec_vid) {
+                  #some(rv) -> match rv.origin {
+                    #nodeOutput(rnid, _) -> match zir_get_node(zir, rnid) {
+                      #some(rnd) -> match rnd.kind {
+                        #prim(#recordMake) -> match find_record_make_field(zir, rnid, field) {
+                          #some(fvid) -> match_carried_param_slot(zir, body_rid, carried_slots, fvid),
+                          #none -> #none,
+                        },
+                        _ -> #none,
+                      },
+                      #none -> #none,
+                    },
+                    #regionParam(_, _) -> #none,
+                  },
+                  #none -> #none,
+                }
+              },
+              #none -> #none,
+            },
+            _ -> #none,
+          },
+        },
+        #regionParam(_, _) -> #none,
+      },
+    },
+  }
+}
+
+/// Matches a small `#arrayMake` node inside [region_id] with `1..=4` elements, returning its element
+/// `ValueId`s.
+match_small_array_make(zir: ZirModule, region_id: RegionId, vid: ValueId) -> #none | #some([ValueId]) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #none -> #none,
+        #some(nd) -> if nd.region != region_id { #none } else {
+          match nd.kind {
+            #prim(#arrayMake) -> match zir_node_inputs(zir, nid) {
+              #some(ins) -> if is_valid_2d_seed_len(ins.len) then #some(ins) else #none,
+              #none -> #none,
+            },
+            _ -> #none,
+          }
+        },
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Matches `#prim(#arrayPush)` whose first input equals [push_pvid], returning the pushed element `ValueId`.
+match_single_push_elem(zir: ZirModule, push_pvid: ValueId, vid: ValueId) -> #none | #some(ValueId) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #none -> #none,
+        #some(nd) -> match nd.kind {
+          #prim(#arrayPush) -> match zir_node_inputs(zir, nid) {
+            #some(ins) -> if ins.len != ARRAY_PUSH_ARITY { #none } else {
+              arr_in = ins[0] else #outOfBounds -> -1;
+              elem_in = ins[1] else #outOfBounds -> -1;
+              if arr_in == push_pvid then #some(elem_in) else #none
+            },
+            #none -> #none,
+          },
+          _ -> #none,
+        },
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}

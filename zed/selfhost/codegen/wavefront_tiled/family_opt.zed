@@ -1,21 +1,299 @@
-//! General-purpose `LoopBodyProgram` local CSE, `left` critical-path `smin`/`smax` reassociation, and
-//! peephole SSA emission for 2D wavefront tile kernels.
+//! Wavefront 2D `LoopBodyProgram` LVN/CSE deduplication, min/max fusion, and fast-emit optimizer.
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_tiled/family_opt.rs
 
-/// Peephole and critical-path optimization summary for a wavefront cell body (`WaveBodyOptPlan`).
+import codegen.loop_gen_body.{BodyBinOp, BodyInst, BodyUnOp, LoopBodyProgram, compute_loop_body_digest};
+
+import codegen.s2_core.bits.{int_str};
+
+/// Maximum instruction count eligible for direct unrolled fast-emit lowering.
+local MAX_FAST_EMIT_INSTS = 256;
+
+/// Optimization summary for a `Wavefront2D` `LoopBodyProgram`.
 ///
 /// ## Fields
-/// - [has_guard_fail]: `true` when the cell body contains a `GuardFail` or trapping `Div`/`Mod`.
-/// - [dedup_insts]: `true` when local value numbering (CSE) deduplicated pure body slots.
-/// - [reassociated_left]: `true` when `Param(3)` (`left`) was moved to the outermost `smin`/`smax`.
+/// - [has_guard_fail]: `true` when the body contains a `#guardFail` instruction.
+/// - [dedup_insts]: `true` when LVN/CSE deduplication was applied.
+/// - [reassociated_left]: `true` when left-carried recurrences were reassociated.
 struct WaveBodyOptPlan { has_guard_fail: bool, dedup_insts: bool, reassociated_left: bool }
 
-/// Returns `true` when [p] is eligible for guard-free 4x unrolled column-sweep emission.
-///
-/// ## Params
-/// - [p]: [WaveBodyOptPlan] for the extracted cell recurrence.
-///
-/// ## Returns
-/// `true` iff `!p.has_guard_fail`.
+/// Returns `true` when [p] can be lowered through the fast register-only wavefront emitter.
 wave_body_can_fast_emit(p: WaveBodyOptPlan) -> bool = !p.has_guard_fail;
+
+/// Fused signed minimum or maximum operation matched from a compare-and-select pair.
+///
+/// ## Variants
+/// - [#min]: Signed minimum (`smin`).
+/// - [#max]: Signed maximum (`smax`).
+type MinMaxKind = #min | #max;
+
+/// Returns `true` when [op] is `#div` or `#mod`.
+local is_div_or_mod(op: BodyBinOp) -> bool = match op { #div -> true, #mod -> true, _ -> false };
+
+/// Summarizes [body] into a [WaveBodyOptPlan] for fast-emit eligibility gating.
+summarize_wave_body(body: LoopBodyProgram) -> WaveBodyOptPlan = WaveBodyOptPlan(
+  has_guard_fail: body.has_guard_fail,
+  dedup_insts: true,
+  reassociated_left: false,
+);
+
+/// Returns `true` when [body] can be emitted through the fast unrolled wavefront emitter.
+body_can_fast_emit(body: LoopBodyProgram) -> bool {
+  has_dm = loop i {
+    initial .hit = false;
+    while i < body.insts.len && !hit;
+    inst = body.insts[i] else #outOfBounds -> #constInt(0);
+    hit' = match inst { #bin(op, _, _) -> is_div_or_mod(op), _ -> false };
+  }.hit;
+  !body.has_guard_fail && !has_dm && body.insts.len > 0 && body.insts.len <= MAX_FAST_EMIT_INSTS
+}
+
+/// Returns `true` iff [body] references parameter slot [slot].
+body_uses_param(body: LoopBodyProgram, slot: int) -> bool = loop i {
+  initial .used = false;
+  while i < body.insts.len && !used;
+  inst = body.insts[i] else #outOfBounds -> #constInt(0);
+  used' = match inst { #param(p) -> p == slot, _ -> false };
+}.used;
+
+/// Canonical string key for local value numbering (LVN/CSE) of one remapped `BodyInst`.
+local body_inst_key(inst: BodyInst) -> Utf8String = match inst {
+  #param(p) -> "P:" ++ int_str(p),
+  #constInt(v) -> "I:" ++ int_str(v),
+  #constBool(b) -> if b then "B:1" else "B:0",
+  #un(op, a) -> "U:" ++ un_key(op) ++ ":" ++ int_str(a),
+  #bin(op, a, b) -> {
+    (lo, hi) = if is_comm_bin(op) && b < a then (b, a) else (a, b);
+    "N:" ++ bin_key(op) ++ ":" ++ int_str(lo) ++ ":" ++ int_str(hi)
+  },
+  #select(c, t, e) -> "S:" ++ int_str(c) ++ ":" ++ int_str(t) ++ ":" ++ int_str(e),
+  #guardFail(c, f, a) -> "G:" ++ int_str(c) ++ ":" ++ (if f then "1" else "0") ++ ":" ++ int_str(a),
+};
+
+/// Returns `true` when binary opcode [op] is commutative (`a op b == b op a`).
+local is_comm_bin(op: BodyBinOp) -> bool = match op {
+  #add -> true,
+  #mul -> true,
+  #eq -> true,
+  #ne -> true,
+  #and -> true,
+  #or -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  _ -> false,
+};
+
+/// Short key tag for `BodyUnOp`.
+local un_key(op: BodyUnOp) -> Utf8String = match op {
+  #neg -> "neg",
+  #abs -> "abs",
+  #not -> "not",
+  #bitNot -> "bnot",
+};
+
+/// Short key tag for `BodyBinOp`.
+local bin_key(op: BodyBinOp) -> Utf8String = match op {
+  #add -> "add",
+  #sub -> "sub",
+  #mul -> "mul",
+  #div -> "div",
+  #mod -> "mod",
+  #eq -> "eq",
+  #ne -> "ne",
+  #lt -> "lt",
+  #le -> "le",
+  #gt -> "gt",
+  #ge -> "ge",
+  #and -> "and",
+  #or -> "or",
+  #xor -> "xor",
+  #bitAnd -> "band",
+  #bitOr -> "bor",
+  #bitXor -> "bxor",
+  #shl -> "shl",
+  #shr -> "shr",
+};
+
+/// Remaps operand slots of [inst] through [remap].
+local remap_body_inst(inst: BodyInst, remap: [int]) -> BodyInst {
+  get_r = (s: int) -> remap[s] else #outOfBounds -> s;
+  match inst {
+    #un(op, a) -> #un(op, get_r(a)),
+    #bin(op, a, b) -> #bin(op, get_r(a), get_r(b)),
+    #select(c, t, e) -> #select(get_r(c), get_r(t), get_r(e)),
+    #guardFail(c, f, a) -> #guardFail(get_r(c), f, a),
+    other -> other,
+  }
+}
+
+/// Deduplicates identical pure instructions in [body] via O(n) Map-backed local value numbering (LVN/CSE),
+/// recomputing the canonical BLAKE3 digest.
+dedup_body_insts(body: LoopBodyProgram) -> LoopBodyProgram {
+  st = loop i {
+    initial .seen: Utf8String ->? int = Map();
+    initial .remap: [int] = [];
+    initial .out: [BodyInst] = [];
+    while i < body.insts.len;
+    raw = body.insts[i] else #outOfBounds -> #constInt(0);
+    rw = remap_body_inst(raw, remap);
+    k = body_inst_key(rw);
+    can_cse = match rw { #guardFail(_, _, _) -> false, _ -> true };
+    existing = if can_cse then seen.get(k) else #notFound;
+    match existing {
+      #notFound -> {
+        new_id = out.len;
+        seen' = if can_cse then seen.set(k, new_id) else seen;
+        remap' = remap.push(new_id);
+        out' = out.push(rw);
+      },
+      prev_id -> {
+        remap' = remap.push(prev_id);
+      },
+    };
+  };
+  new_res = st.remap[body.result_slot] else #outOfBounds -> 0;
+  new_dig = compute_loop_body_digest(
+    body.kind,
+    body.param_count,
+    st.out,
+    new_res,
+    body.has_guard_fail,
+    body.module_alpha_digest,
+  );
+  body with { insts = st.out, result_slot = new_res, digest = new_dig }
+}
+
+/// Matches `#select(cond, t, e)` at [idx] in [insts] as a fused signed `#min` or `#max` when `cond` is a
+/// comparison between `t` and `e`, returning `#some((kind, t, e))`.
+match_minmax_select(insts: [BodyInst], idx: int) -> #none | #some((MinMaxKind, int, int)) {
+  if idx < 0 || idx >= insts.len { #none } else {
+    match insts[idx] else #outOfBounds -> #constInt(0) {
+      #select(c, t, e) -> if c < 0 || c >= idx { #none } else {
+        match insts[c] else #outOfBounds -> #constInt(0) {
+          #bin(op, a, b) -> {
+            is_lt = match op { #lt -> true, #le -> true, _ -> false };
+            is_gt = match op { #gt -> true, #ge -> true, _ -> false };
+            if is_lt && a == t && b == e { #some((#min, t, e)) } else if is_gt && a == e && b == t {
+              #some((#min, t, e))
+            } else if is_gt && a == t && b == e { #some((#max, t, e)) } else if is_lt && a == e && b == t {
+              #some((#max, t, e))
+            } else { #none }
+          },
+          _ -> #none,
+        }
+      },
+      _ -> #none,
+    }
+  }
+}
+
+/// Computes `(live_mask, fused_cmp_mask)` for [body]: `live[i]` marks slots reachable from `result_slot`, and
+/// `fused[i]` marks comparison slots consumed exclusively by a fused `smin`/`smax` select.
+mark_live_and_fused(body: LoopBodyProgram) -> ([bool], [bool]) {
+  n = body.insts.len;
+  init_b = loop i {
+    initial .a: [bool] = [];
+    while i < n;
+    a' = a.push(false);
+  }.a;
+  // Count uses of each instruction slot and track fused comparisons.
+  init_u = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(0);
+  }.a;
+  counts = loop i {
+    initial .uses = init_u;
+    initial .cand_fused = init_b;
+    while i < n;
+    inst = body.insts[i] else #outOfBounds -> #constInt(0);
+    inc = (u: [int], s: int) -> if s >= 0 && s < n {
+      u.set(s, (u[s] else #outOfBounds -> 0) + 1) else #outOfBounds -> u
+    } else { u };
+    (nu, nf) = match inst {
+      #un(_, a) -> (inc(uses, a), cand_fused),
+      #bin(_, a, b) -> (inc(inc(uses, a), b), cand_fused),
+      #select(c, t, e) -> {
+        u1 = inc(inc(inc(uses, c), t), e);
+        cf1 = if match_minmax_select(body.insts, i) != #none && c >= 0 && c < n {
+          cand_fused.set(c, true) else #outOfBounds -> cand_fused
+        } else { cand_fused };
+        (u1, cf1)
+      },
+      #guardFail(c, _, _) -> (inc(uses, c), cand_fused),
+      _ -> (uses, cand_fused),
+    };
+    uses' = nu;
+    cand_fused' = nf;
+  };
+  fused = loop i {
+    initial .f = init_b;
+    while i < n;
+    cf = counts.cand_fused[i] else #outOfBounds -> false;
+    uc = counts.uses[i] else #outOfBounds -> 0;
+    f' = if cf && uc == 1 then (f.set(i, true) else #outOfBounds -> f) else f;
+  }.f;
+  live = loop i {
+    initial .l = init_b;
+    while i < n;
+    uc = counts.uses[i] else #outOfBounds -> 0;
+    is_live = i == body.result_slot || uc > 0;
+    l' = if is_live then (l.set(i, true) else #outOfBounds -> l) else l;
+  }.l;
+  (live, fused)
+}
+
+/// Evaluates one scalar `BodyBinOp` on integer operands `(a, b)` (booleans encoded as `0`/`1`).
+local eval_bin_scalar(op: BodyBinOp, a: int, b: int) -> int = match op {
+  #add -> a + b,
+  #sub -> a - b,
+  #mul -> a * b,
+  #div -> a div b else #divByZero -> 0,
+  #mod -> a mod b else #divByZero -> 0,
+  #eq -> if a == b then 1 else 0,
+  #ne -> if a != b then 1 else 0,
+  #lt -> if a < b then 1 else 0,
+  #le -> if a <= b then 1 else 0,
+  #gt -> if a > b then 1 else 0,
+  #ge -> if a >= b then 1 else 0,
+  #and -> if a != 0 && b != 0 then 1 else 0,
+  #or -> if a != 0 || b != 0 then 1 else 0,
+  #xor -> if (a != 0) != (b != 0) then 1 else 0,
+  #bitAnd -> bitAnd(a, b),
+  #bitOr -> bitOr(a, b),
+  #bitXor -> bitXor(a, b),
+  #shl -> shl(a, b mod 64),
+  #shr -> shr(a, b mod 64),
+};
+
+/// Pure-Zed reference evaluator for a validated `LoopBodyProgram` given integer [params].
+eval_wavefront_body(body: LoopBodyProgram, params: [int]) -> int {
+  vals = loop i {
+    initial .vs: [int] = [];
+    while i < body.insts.len;
+    inst = body.insts[i] else #outOfBounds -> #constInt(0);
+    v = match inst {
+      #param(p) -> params[p] else #outOfBounds -> 0,
+      #constInt(k) -> k,
+      #constBool(b) -> if b then 1 else 0,
+      #un(op, a) -> {
+        av = vs[a] else #outOfBounds -> 0;
+        match op {
+          #neg -> -av,
+          #abs -> if av < 0 then -av else av,
+          #not -> if av == 0 then 1 else 0,
+          #bitNot -> -av - 1,
+        }
+      },
+      #bin(op, a, b) -> eval_bin_scalar(op, vs[a] else #outOfBounds -> 0, vs[b] else #outOfBounds -> 0),
+      #select(c, t, e) -> if (vs[c] else #outOfBounds -> 0) != 0 { vs[t] else #outOfBounds -> 0 } else {
+        vs[e] else #outOfBounds -> 0
+      },
+      #guardFail(_, _, _) -> 0,
+    };
+    vs' = vs.push(v);
+  }.vs;
+  vals[body.result_slot] else #outOfBounds -> 0
+}

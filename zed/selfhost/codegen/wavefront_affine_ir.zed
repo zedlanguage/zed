@@ -1,21 +1,140 @@
-//! Native Cranelift SIMD (`I64X2`/`I32X4`) wavefront strip kernel IR planner.
+//! Affine wavefront anti-diagonal SIMD strip geometry validator and structured CLIF IR builder.
 //!
 //! Mirrors: crates/zed-codegen/src/wavefront_affine_ir.rs
 
-/// Strip geometry for one anti-diagonal SIMD wavefront pass (`WavefrontStripGeom`).
+import codegen.s2_core.bits.{int_str};
+
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_func_new};
+
+import codegen.wavefront_affine.{AffineStripCombine, AffineStripElem};
+
+/// Lane count for 128-bit `i64x2` strips.
+local STRIP_LANES_I64X2 = 2;
+
+/// Lane count for 128-bit `i32x4` strips.
+local STRIP_LANES_I32X4 = 4;
+
+/// Element byte width for `i64`.
+local STRIP_BYTES_I64 = 8;
+
+/// Element byte width for `i32`.
+local STRIP_BYTES_I32 = 4;
+
+/// Maximum dependence inputs supported in one affine strip kernel.
+local MAX_AFFINE_STRIP_DEPS = 8;
+
+/// Geometry of one anti-diagonal SIMD strip along an affine wavefront.
 ///
 /// ## Fields
-/// - [diag_len]: Number of independent cells along the current anti-diagonal.
-/// - [lanes]: SIMD lane count (`2` for `I64X2`, `4` for `I32X4`).
+/// - [diag_len]: Number of cells along the current anti-diagonal strip.
+/// - [lanes]: SIMD lane count (`2` for `i64x2`, `4` for `i32x4`).
 struct WavefrontStripGeom { diag_len: int, lanes: int }
 
-/// Returns the number of full SIMD vector steps executed along the anti-diagonal in [g].
-///
-/// ## Params
-/// - [g]: [WavefrontStripGeom].
-///
-/// ## Returns
-/// Non-negative count of full vector steps (`diag_len div lanes`).
+/// Returns the number of full SIMD vector steps along an anti-diagonal strip [g].
 wavefront_strip_vec_steps(g: WavefrontStripGeom) -> int = if g.diag_len <= 0 || g.lanes <= 0 { 0 } else {
   g.diag_len div g.lanes else #divByZero -> 0
 };
+
+/// Validated strip schedule combining SIMD vector steps, scalar epilogue, and byte footprint.
+///
+/// ## Fields
+/// - [vec_steps]: Full SIMD vector steps along the anti-diagonal.
+/// - [scalar_tail]: Scalar epilogue cells after the vector loop.
+/// - [lanes]: Verified SIMD lane count matching the element width.
+/// - [elem_bytes]: Byte width of one scalar cell (`4` or `8`).
+/// - [total_bytes]: Total byte footprint `diag_len * elem_bytes`.
+struct WavefrontStripSchedule {
+  vec_steps: int,
+  scalar_tail: int,
+  lanes: int,
+  elem_bytes: int,
+  total_bytes: int,
+}
+
+/// Validates [g] against [elem] and computes its exact [WavefrontStripSchedule].
+validate_wavefront_strip_geom(g: WavefrontStripGeom, elem: AffineStripElem) -> #ok(WavefrontStripSchedule)
+  | #err(Utf8String) {
+  (exp_lanes, ebytes) = match elem {
+    #i64x2 -> (STRIP_LANES_I64X2, STRIP_BYTES_I64),
+    #i32x4 -> (STRIP_LANES_I32X4, STRIP_BYTES_I32),
+  };
+  if g.diag_len < 0 { #err("negative anti-diagonal strip length") } else if g.lanes != exp_lanes {
+    #err("strip lane count does not match SIMD element width")
+  } else {
+    vs = wavefront_strip_vec_steps(g);
+    tail = g.diag_len mod exp_lanes;
+    #ok(
+      WavefrontStripSchedule(
+        vec_steps: vs,
+        scalar_tail: tail,
+        lanes: exp_lanes,
+        elem_bytes: ebytes,
+        total_bytes: g.diag_len * ebytes,
+      ),
+    )
+  }
+}
+
+/// Emits the per-dependence load + add + combine sequence inside the vector strip body.
+local emit_dep_combine_chain(
+  f: ClifFunc,
+  vty: Utf8String,
+  combine: AffineStripCombine,
+  dep_count: int,
+) -> ClifFunc {
+  clamped = if dep_count < 1 { 1 } else if dep_count > MAX_AFFINE_STRIP_DEPS { MAX_AFFINE_STRIP_DEPS } else {
+    dep_count
+  };
+  comb_op = match combine { #minPlus -> "smin." ++ vty, #sumWrap -> "iadd." ++ vty };
+  f1 = clif_emit(f, "  vd0 = load." ++ vty ++ " notrap v1+vi");
+  f2 = clif_emit(f1, "  vw0 = splat." ++ vty ++ " load.i64(v2+0)");
+  f3 = clif_emit(f2, "  vacc0 = iadd." ++ vty ++ " vd0, vw0");
+  loop k {
+    initial .cur = f3;
+    while k + 1 < clamped;
+    idx = k + 1;
+    si = int_str(idx);
+    sp = int_str(k);
+    c1 = clif_emit(cur, "  vd" ++ si ++ " = load." ++ vty ++ " notrap dep_ptr_" ++ si ++ "+vi");
+    c2 = clif_emit(
+      c1,
+      "  vw" ++ si ++ " = splat." ++ vty ++ " load.i64(v2+" ++ int_str(idx * STRIP_BYTES_I64) ++ ")",
+    );
+    c3 = clif_emit(c2, "  vt" ++ si ++ " = iadd." ++ vty ++ " vd" ++ si ++ ", vw" ++ si);
+    cur' = clif_emit(c3, "  vacc" ++ si ++ " = " ++ comb_op ++ " vacc" ++ sp ++ ", vt" ++ si);
+  }.cur
+}
+
+/// Builds structured CLIF IR for an affine anti-diagonal SIMD strip kernel
+/// `(out_ptr, dep_ptrs, weights_ptr, len) -> i64`.
+build_affine_strip_ir(
+  symbol: Utf8String,
+  combine: AffineStripCombine,
+  elem: AffineStripElem,
+  dep_count: int,
+) -> ClifFunc {
+  (vty, sty, lanes, ebytes) = match elem {
+    #i64x2 -> ("i64x2", "i64", STRIP_LANES_I64X2, STRIP_BYTES_I64),
+    #i32x4 -> ("i32x4", "i32", STRIP_LANES_I32X4, STRIP_BYTES_I32),
+  };
+  stride = lanes * ebytes;
+  last_idx = if dep_count < 1 { 0 } else if dep_count > MAX_AFFINE_STRIP_DEPS {
+    MAX_AFFINE_STRIP_DEPS - 1
+  } else { dep_count - 1 };
+  f0 = clif_func_new(symbol, ["i64", "i64", "i64", "i64"], ["i64"]);
+  f1 = clif_emit(f0, "block0(v0: i64, v1: i64, v2: i64, v3: i64):");
+  (f2, vec_hdr) = clif_fresh_blk(f1);
+  (f3, tail_hdr) = clif_fresh_blk(f2);
+  (f4, exit_blk) = clif_fresh_blk(f3);
+  f5 = clif_emit(f4, "  ; affine_strip elem=" ++ vty ++ " stride=" ++ int_str(stride));
+  f6 = clif_emit(f5, "  jump " ++ vec_hdr ++ "(0)");
+  f7 = clif_emit(f6, vec_hdr ++ "(vi: i64):");
+  f8 = emit_dep_combine_chain(f7, vty, combine, dep_count);
+  f9 = clif_emit(f8, "  store." ++ vty ++ " notrap vacc" ++ int_str(last_idx) ++ ", v0+vi");
+  f10 = clif_emit(f9, "  jump " ++ tail_hdr ++ "(vi)");
+  f11 = clif_emit(f10, tail_hdr ++ "(ti: i64):");
+  f12 = clif_emit(f11, "  ; scalar " ++ sty ++ " epilogue for remaining cells");
+  f13 = clif_emit(f12, "  jump " ++ exit_blk);
+  f14 = clif_emit(f13, exit_blk ++ ":");
+  clif_emit(f14, "  return v3")
+}

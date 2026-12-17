@@ -1,14 +1,165 @@
-//! Outer-row setup, context construction, and single-step inner lowering for skewed 2x unroll-and-jam.
+//! Skewed 2x unroll-and-jam step-body coalescing planner and reference evaluator for 2D fast loops.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_skew_step.rs
 
-/// Returns `true` when a single carried inner-loop scalar can be coalesced with `mid1` in `skew_hdr`.
-///
-/// ## Params
-/// - [carried_count]: Number of non-IV, non-array loop-carried slots.
-/// - [equals_push_elem]: Whether the carried slot's next value equals the pushed element.
-///
-/// ## Returns
-/// `true` when `carried_count == 1` and [equals_push_elem] is `true`.
-can_coalesce_skew_carried(carried_count: int, equals_push_elem: bool) -> bool = carried_count == 1
+import codegen.ssa_fast_loop_2d_match.{zir_get_region};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{RegionId, ValueId};
+
+/// Maximum number of carried scalar slots eligible for shift-register coalescing.
+local COALESCABLE_CARRIED_SLOTS = 1;
+
+/// Returns `true` when the single carried scalar slot can be coalesced with the pushed element register.
+can_coalesce_skew_carried(carried_count: int, equals_push_elem: bool) -> bool = carried_count
+  == COALESCABLE_CARRIED_SLOTS
   && equals_push_elem;
+
+/// Checks whether the next-iteration result of [carried_slot] in [inner_body_id] equals [push_elem].
+inner_carried_equals_push_elem(
+  zir: ZirModule,
+  inner_body_id: RegionId,
+  carried_slot: int,
+  push_elem: ValueId,
+) -> bool {
+  match zir_get_region(zir, inner_body_id) {
+    #none -> false,
+    #some(ibody) -> {
+      res_idx = carried_slot + 1;
+      if carried_slot < 0 || res_idx >= ibody.results.len { false } else {
+        (ibody.results[res_idx] else #outOfBounds -> -1) == push_elem
+      }
+    },
+  }
+}
+
+/// Register-allocation plan for one steady-state skewed 2x unroll-and-jam step.
+///
+/// ## Fields
+/// - [coalesced_carried]: `true` when the carried scalar aliases the pushed element register.
+/// - [shift_reg_count]: Total scalar shift registers live across the paired step (`2` coalesced, `4`
+///   uncoalesced).
+/// - [row0_ext_shift]: External array read offset for row `i` at column `j`.
+/// - [row1_ext_shift]: External array read offset for row `i + 1` at column `j - 1`.
+/// - [ext_read_offsets]: Deduplicated external read offsets hoisted into shift registers.
+struct SkewStepSlotMap {
+  coalesced_carried: bool,
+  shift_reg_count: int,
+  row0_ext_shift: int,
+  row1_ext_shift: int,
+  ext_read_offsets: [int],
+}
+
+/// Plans register coalescing and external read shift-register slots for a skewed 2x step.
+plan_skew_step_slots(carried_count: int, equals_push_elem: bool, ext_read_offsets: [int]) -> SkewStepSlotMap {
+  coalesced = can_coalesce_skew_carried(carried_count, equals_push_elem);
+  regs = if coalesced then 2 else 2 + carried_count * 2;
+  base_off = ext_read_offsets[0] else #outOfBounds -> 0;
+  SkewStepSlotMap(
+    coalesced_carried: coalesced,
+    shift_reg_count: regs,
+    row0_ext_shift: base_off,
+    row1_ext_shift: base_off - 1,
+    ext_read_offsets:,
+  )
+}
+
+/// Computes one 2D wavefront cell transition `min(up + 1, left + 1, diag + cost)` for reference parity.
+local dp_cell(up: int, left: int, diag: int, cost: int) -> int {
+  a = up + 1;
+  b = left + 1;
+  c = diag + cost;
+  ab = if a < b then a else b;
+  if ab < c then ab else c
+}
+
+/// Executes a single row sequentially given [prev_row] and [row_idx], returning the new row.
+local eval_scalar_row(prev_row: [int], cols: int, row_idx: int, step_bias: int) -> [int] {
+  seed = prev_row[0] else #outOfBounds -> 0;
+  loop j {
+    initial .row: [int] = [seed + 1];
+    while j < cols;
+    up = prev_row[j + 1] else #outOfBounds -> 0;
+    diag = prev_row[j] else #outOfBounds -> 0;
+    left = row[j] else #outOfBounds -> 0;
+    cost = (row_idx + j + step_bias) mod 2;
+    row' = row.push(dp_cell(up, left, diag, cost));
+  }.row
+}
+
+/// Pure-Zed scalar reference evaluator for a 2D row-building DP over [rows] x [cols].
+eval_scalar_2d_dp_reference(rows: int, cols: int, init_seed: int, step_bias: int) -> [int] {
+  row0 = loop j {
+    initial .r: [int] = [];
+    while j <= cols;
+    r' = r.push(init_seed + j);
+  }.r;
+  loop i {
+    initial .cur = row0;
+    while i < rows;
+    cur' = eval_scalar_row(cur, cols, i, step_bias);
+  }.cur
+}
+
+/// Executes a skewed 2x unroll-and-jam pair `(row i, row i + 1)` in lockstep using coalesced shift registers.
+local eval_skew_2x_pair(prev_row: [int], cols: int, row_idx: int, step_bias: int) -> [int] {
+  if cols < 1 {
+    r1 = eval_scalar_row(prev_row, cols, row_idx, step_bias);
+    eval_scalar_row(r1, cols, row_idx + 1, step_bias)
+  } else {
+    seed0 = (prev_row[0] else #outOfBounds -> 0) + 1;
+    seed1 = seed0 + 1;
+    // Prologue: column 0 of row `i`.
+    up0 = prev_row[1] else #outOfBounds -> 0;
+    diag0 = prev_row[0] else #outOfBounds -> 0;
+    c0 = (row_idx + step_bias) mod 2;
+    r0_c1 = dp_cell(up0, seed0, diag0, c0);
+    // Steady-state paired loop: column `j` of row `i` alongside column `j - 1` of row `i + 1`.
+    st = loop k {
+      initial .r0_prev = seed0;
+      initial .r0_cur = r0_c1;
+      initial .r1_cur = seed1;
+      initial .row1: [int] = [seed1];
+      while k + 1 < cols;
+      j = k + 1;
+      cost1 = (row_idx + 1 + k + step_bias) mod 2;
+      r1_next = dp_cell(r0_cur, r1_cur, r0_prev, cost1);
+      up_j = prev_row[j + 1] else #outOfBounds -> 0;
+      diag_j = prev_row[j] else #outOfBounds -> 0;
+      cost0 = (row_idx + j + step_bias) mod 2;
+      r0_next = dp_cell(up_j, r0_cur, diag_j, cost0);
+      r0_prev' = r0_cur;
+      r0_cur' = r0_next;
+      r1_cur' = r1_next;
+      row1' = row1.push(r1_next);
+    };
+    // Epilogue: final column `cols - 1` of row `i + 1`.
+    last_cost = (row_idx + 1 + (cols - 1) + step_bias) mod 2;
+    r1_last = dp_cell(st.r0_cur, st.r1_cur, st.r0_prev, last_cost);
+    st.row1.push(r1_last)
+  }
+}
+
+/// Pure-Zed skewed 2x unroll-and-jam evaluator matching [eval_scalar_2d_dp_reference] bit-for-bit.
+eval_skew_2x_dp_reference(rows: int, cols: int, init_seed: int, step_bias: int) -> [int] {
+  row0 = loop j {
+    initial .r: [int] = [];
+    while j <= cols;
+    r' = r.push(init_seed + j);
+  }.r;
+  paired = loop step {
+    initial .cur = row0;
+    initial .i = 0;
+    while i + 1 < rows && cols >= 2;
+    cur' = eval_skew_2x_pair(cur, cols, i, step_bias);
+    i' = i + 2;
+  };
+  loop rem {
+    initial .cur = paired.cur;
+    initial .i = paired.i;
+    while i < rows;
+    cur' = eval_scalar_row(cur, cols, i, step_bias);
+    i' = i + 1;
+  }.cur
+}

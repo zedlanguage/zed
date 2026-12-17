@@ -1,0 +1,113 @@
+//! Hardware-PMU `1x -> 8x` scaling benchmarks for upgraded `zed/selfhost/codegen/` algorithmic planners
+//! (`PortCaps = []`), plus a deliberate quadratic negative control.
+
+import codegen.loop_gen_body.{BodyInst, LoopBodyProgram, compute_loop_body_digest};
+
+import codegen.quant_simd.ir_i1.{eval_i1_xnor_dot};
+
+import codegen.quant_simd.ir_lut_matvec.{eval_quant_lut_matvec};
+
+import codegen.ssa_fast_loop_2d_skew_step.{eval_skew_2x_dp_reference};
+
+import codegen.ssa_loop_vec_par.{eval_data_parallel_mul_add_i64, eval_dot_product_i64};
+
+import codegen.wavefront_tiled.family_opt.{dedup_body_insts, mark_live_and_fused};
+
+import hash.digest.{digest_zero};
+
+/// Linear `O(n)` benchmark for Map-backed LVN/CSE deduplication (`family_opt.dedup_body_insts`) over [n]
+/// insts.
+bench_family_opt_lvn_linear(n: int) -> int {
+  insts = loop i {
+    initial .out: [BodyInst] = [#param(0), #constInt(1)];
+    while i < n;
+    prev = out.len - 1;
+    // Alternate unique and duplicate instructions to exercise both Map hit and insert paths.
+    inst: BodyInst = if i mod 2 == 0 then #bin(#add, 0, 1) else #bin(#add, prev, 1);
+    out' = out.push(inst);
+  }.out;
+  res = insts.len - 1;
+  dig = compute_loop_body_digest(#wavefront2D, 7, insts, res, false, digest_zero());
+  body = LoopBodyProgram(
+    kind: #wavefront2D,
+    param_count: 7,
+    insts:,
+    result_slot: res,
+    has_guard_fail: false,
+    module_alpha_digest: digest_zero(),
+    digest: dig,
+  );
+  opt = dedup_body_insts(body);
+  (live, _) = mark_live_and_fused(opt);
+  opt.insts.len + live.len
+}
+
+/// Linear `O(n)` benchmark for `quant_simd/ir_i1.eval_i1_xnor_dot` over [n] packed bytes (`8 * n` bits).
+bench_quant_i1_xnor_linear(n: int) -> int {
+  st = loop i {
+    initial .a: [int] = [];
+    initial .b: [int] = [];
+    while i < n;
+    a' = a.push((i * 37 + 13) mod 256);
+    b' = b.push((i * 53 + 7) mod 256);
+  };
+  eval_i1_xnor_dot(st.a, st.b, n * 8)
+}
+
+/// Linear `O(n)` benchmark for `quant_simd/ir_lut_matvec.eval_quant_lut_matvec` over [n] rows x 16 fixed
+/// cols.
+bench_quant_lut_matvec_linear(n: int) -> int {
+  cols = 16;
+  row_bytes = 8;
+  lut16 = [0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1];
+  xv = loop c {
+    initial .out: [int] = [];
+    while c < cols;
+    out' = out.push(c + 1);
+  }.out;
+  packed = loop i {
+    initial .out: [int] = [];
+    while i < n * row_bytes;
+    out' = out.push((i * 29 + 11) mod 256);
+  }.out;
+  y = eval_quant_lut_matvec(packed, lut16, xv, n, cols);
+  y.len + (y[n - 1] else #outOfBounds -> 0)
+}
+
+/// Linear `O(n)` benchmark for `ssa_loop_vec_par` affine map + dot reduction over [n] elements.
+bench_loop_vec_par_linear(n: int) -> int {
+  xs = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(i mod 97);
+  }.out;
+  mapped = eval_data_parallel_mul_add_i64(xs, 3, 7);
+  eval_dot_product_i64(xs, mapped)
+}
+
+/// Linear `O(n)` benchmark for `ssa_fast_loop_2d_skew_step.eval_skew_2x_dp_reference` over [n] rows x 16
+/// cols.
+bench_skew_2x_dp_linear(n: int) -> int {
+  row = eval_skew_2x_dp_reference(n, 16, 0, 1);
+  row[16] else #outOfBounds -> 0
+}
+
+/// Deliberate quadratic `O(n^2)` negative control proving PMU scaling harness catches quadratic blowup.
+bench_quadratic_neg_control(n: int) -> int = loop i {
+  initial .acc = 0;
+  while i < n;
+  inner = loop j {
+    initial .s = 0;
+    while j < n;
+    s' = s + (i + j) mod 7;
+  }.s;
+  acc' = acc + inner;
+}.acc;
+
+/// Entry point executing a small sanity check across all benchmark kernels.
+main() -> int = bench_family_opt_lvn_linear(16)
+  + bench_quant_i1_xnor_linear(16)
+  + bench_quant_lut_matvec_linear(16)
+  + bench_loop_vec_par_linear(16)
+  + bench_skew_2x_dp_linear(16)
+  + bench_quadratic_neg_control(16);

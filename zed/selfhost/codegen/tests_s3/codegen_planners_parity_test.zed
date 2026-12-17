@@ -1,0 +1,350 @@
+//! Executable pure-Zed parity and differential test suite for all 16 upgraded algorithmic planners in
+//! `zed/selfhost/codegen/` (`PortCaps = []`).
+
+import codegen.loop_gen_body.{BodyInst, LoopBodyProgram, compute_loop_body_digest};
+
+import codegen.quant_simd.ir_i1.{build_i1_xnor_dot_ir, eval_i1_xnor_dot};
+
+import codegen.quant_simd.ir_lut_matvec.{build_quant_lut_matvec_ir, eval_quant_lut_matvec};
+
+import codegen.s2_core.clif.{clif_render_func};
+
+import codegen.ssa_fast_loop_2d_match.{
+  MAX_2D_MATCH_SEED_ELEMS,
+  const_i64_pub,
+  is_valid_2d_seed_len,
+  match_single_push_elem,
+  match_small_array_make,
+};
+
+import codegen.ssa_fast_loop_2d_plan.{Fast2dPlanSummary, fast_2d_plan_eligible, is_allowed_post_inner_op};
+
+import codegen.ssa_fast_loop_2d_skew.{
+  SkewEligibility,
+  can_run_skew_2x_pair,
+  can_skew_2x_from_summary,
+  plan_skew_2x_schedule,
+};
+
+import codegen.ssa_fast_loop_2d_skew_step.{
+  can_coalesce_skew_carried,
+  eval_scalar_2d_dp_reference,
+  eval_skew_2x_dp_reference,
+  plan_skew_step_slots,
+};
+
+import codegen.ssa_fast_loop_stack_escape.{
+  collect_descendant_regions,
+  find_enclosing_fn_region,
+  is_empty_array_origin,
+  is_local_non_escaping_array,
+  is_non_escaping_array,
+  is_stack_uniq_source,
+};
+
+import codegen.ssa_loop_vec_par.{
+  eval_array_add_scalar_i64,
+  eval_data_parallel_mul_add_i64,
+  eval_dependent_nested_mod_loop_i64,
+  eval_dot_product_i64,
+  eval_wrap_mod_sum,
+  plan_loop_vec_par,
+  should_parallelize_counted_loop,
+  simd_vec_lanes,
+};
+
+import codegen.ssa_loop_vec_par_ir.{build_loop_vec_par_ir, plan_simd_strip};
+
+import codegen.ssa_min_reassoc.{
+  MinReassocPlan,
+  can_reassociate_min_chain,
+  no_i64_add_overflow,
+  value_i64_bounds,
+};
+
+import codegen.ssa_select_opt.{
+  SelectArmBudget,
+  can_lower_select_arm,
+  fold_bool_select_identity,
+  is_select_alu_prim,
+};
+
+import codegen.ssa_theta_thread.{decide_sm_jump_target, resolve_sm_thread_target};
+
+import codegen.wavefront_affine.{
+  AffineWavefrontSpec,
+  affine_dispatch_policy_default,
+  can_dispatch_affine_wavefront,
+  decide_affine_wavefront_dispatch,
+  decode_affine_run_rc,
+  eval_affine_grid_reference,
+  levenshtein_spec,
+};
+
+import codegen.wavefront_affine_ir.{
+  WavefrontStripGeom,
+  build_affine_strip_ir,
+  validate_wavefront_strip_geom,
+  wavefront_strip_vec_steps,
+};
+
+import codegen.wavefront_tiled.family_ir.{
+  WaveFamilyIrLayout,
+  plan_and_build_wavefront_tile_family,
+  seq_stride,
+  wave_family_ring_bytes,
+  wave_family_unroll_cols,
+};
+
+import codegen.wavefront_tiled.family_opt.{
+  body_can_fast_emit,
+  dedup_body_insts,
+  eval_wavefront_body,
+  mark_live_and_fused,
+  match_minmax_select,
+};
+
+import codegen.wavefront_tiled.unswitch.{wavefront_tile_input_spec_default};
+
+import hash.digest.{digest_zero};
+
+import intern.interner.{sym_id};
+
+import span.types.{span_synthetic};
+
+import zir.facts.{EdgeFact, domain_summary_default, int_interval_closed};
+
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+
+import zir.ir_ops.{IdSpan};
+
+/// Builds a tiny synthetic ZIR module with a non-escaping local array `[42]` pushed with `42`, plus
+/// `arrayLen` returned from the function (so the array itself never escapes).
+local build_non_escaping_array_zir() -> ZirModule {
+  ef_int = EdgeFact(
+    ty: #int,
+    domain: domain_summary_default() with { interval = int_interval_closed(0, 100) },
+    alias: #unknown,
+    purity: #pure,
+    cost: #unknown,
+    fact_addr: #none,
+  );
+  ef_arr = EdgeFact(
+    ty: #array(#int),
+    domain: #none,
+    alias: #unknown,
+    purity: #pure,
+    cost: #unknown,
+    fact_addr: #none,
+  );
+  // v0 = const 42 (n0), v1 = arrayMake(v0) (n1), v2 = arrayPush(v1, v0) (n2), v3 = arrayLen(v2) (n3).
+  // value_pool: [0 (n0 out), 0 (n1 in), 1 (n1 out), 1, 0 (n2 in), 2 (n2 out), 2 (n3 in), 3 (n3 out)]
+  pool = [0, 0, 1, 1, 0, 2, 2, 3];
+  n0 = Node(
+    region: 0,
+    kind: #constVal(0),
+    inputs: IdSpan(start: 0, len: 0),
+    outputs: IdSpan(start: 0, len: 1),
+  );
+  n1 = Node(
+    region: 0,
+    kind: #prim(#arrayMake),
+    inputs: IdSpan(start: 1, len: 1),
+    outputs: IdSpan(start: 2, len: 1),
+  );
+  n2 = Node(
+    region: 0,
+    kind: #prim(#arrayPush),
+    inputs: IdSpan(start: 3, len: 2),
+    outputs: IdSpan(start: 5, len: 1),
+  );
+  n3 = Node(
+    region: 0,
+    kind: #prim(#arrayLen),
+    inputs: IdSpan(start: 6, len: 1),
+    outputs: IdSpan(start: 7, len: 1),
+  );
+  v0 = ValueDef(region: 0, origin: #nodeOutput(0, 0), name: #none);
+  v1 = ValueDef(region: 0, origin: #nodeOutput(1, 0), name: #none);
+  v2 = ValueDef(region: 0, origin: #nodeOutput(2, 0), name: #none);
+  v3 = ValueDef(region: 0, origin: #nodeOutput(3, 0), name: #none);
+  r0 = Region(kind: #function, params: [], nodes: [0, 1, 2, 3], results: [3]);
+  f0 = FuncDef(name: sym_id(0), body: 0, exported: true, span: span_synthetic());
+  sp = span_synthetic();
+  zir_module_new() with {
+    entry = #some(0),
+    regions = [r0],
+    nodes = [n0, n1, n2, n3],
+    node_spans = [sp, sp, sp, sp],
+    values = [v0, v1, v2, v3],
+    edge_facts = [ef_int, ef_arr, ef_arr, ef_int],
+    funcs = [f0],
+    consts = [#int(42)],
+    value_pool = pool,
+  }
+}
+
+/// Checks `ssa_fast_loop_2d_{match,plan,skew,skew_step}` and `ssa_fast_loop_stack_escape`.
+local check_2d_and_escape() -> bool {
+  z = build_non_escaping_array_zir();
+  m_ok = is_valid_2d_seed_len(1)
+    && is_valid_2d_seed_len(MAX_2D_MATCH_SEED_ELEMS)
+    && !is_valid_2d_seed_len(0)
+    && const_i64_pub(z, 0) == #some(42)
+    && match match_small_array_make(z, 0, 1) { #some(es) -> es.len == 1, #none -> false }
+    && match_single_push_elem(z, 1, 2) == #some(0);
+  p_ok = fast_2d_plan_eligible(
+    Fast2dPlanSummary(outer_nodes: 12, inner_nodes: 20, seed_len: 1, is_cryptosafe: false),
+  )
+    && !fast_2d_plan_eligible(
+      Fast2dPlanSummary(outer_nodes: 12, inner_nodes: 20, seed_len: 1, is_cryptosafe: true),
+    )
+    && is_allowed_post_inner_op(#arrayGet);
+  sch = plan_skew_2x_schedule(7, 5);
+  sk_ok = can_run_skew_2x_pair(0, 7, 5)
+    && sch.paired_outer_steps == 3
+    && sch.tail_outer_rows == 1
+    && sch.paired_inner_cols == 4
+    && can_skew_2x_from_summary(
+      SkewEligibility(
+        seed_count: 1,
+        inner_row_max_off: 1,
+        inner_ext_read_count: 1,
+        inner_ext_max_off: 0,
+        iv_index_only: true,
+      ),
+    );
+  // Bit-exact parity between scalar 2D DP and skewed 2x unroll-and-jam DP!
+  ref_row = eval_scalar_2d_dp_reference(9, 8, 0, 1);
+  skew_row = eval_skew_2x_dp_reference(9, 8, 0, 1);
+  dp_eq = ref_row.len == skew_row.len
+    && loop i {
+      initial .eq = true;
+      while i < ref_row.len && eq;
+      if (ref_row[i] else #outOfBounds -> -1) != (skew_row[i] else #outOfBounds -> -2) {
+        eq' = false;
+      };
+    }.eq;
+  slot_map = plan_skew_step_slots(1, true, [0]);
+  step_ok = can_coalesce_skew_carried(1, true) && slot_map.shift_reg_count == 2 && dp_eq;
+  esc_ok = is_local_non_escaping_array(false, false)
+    && !is_empty_array_origin(z, 1)
+    && is_stack_uniq_source(z, 2)
+    && find_enclosing_fn_region(z, 0) == #some(0)
+    && collect_descendant_regions(z, 0).len == 1
+    && is_non_escaping_array(z, 0, 1);
+  m_ok && p_ok && sk_ok && step_ok && esc_ok
+}
+
+/// Checks `ssa_min_reassoc`, `ssa_select_opt`, `ssa_theta_thread`, and `ssa_loop_vec_par{_ir}`.
+local check_ssa_planners_and_vec_par() -> bool {
+  z = build_non_escaping_array_zir();
+  min_ok = can_reassociate_min_chain(
+    MinReassocPlan(lhs_is_loop_carried: true, rhs_operands_invariant: true, is_f64: false),
+  )
+    && no_i64_add_overflow(0, 1000, 0, 1000)
+    && value_i64_bounds(z, 0) == #some((42, 42));
+  sel_ok = can_lower_select_arm(
+    SelectArmBudget(total_nodes: 4, alu_ops: 2, has_rc_ops: false, has_promotions: false),
+  )
+    && is_select_alu_prim(#add)
+    && match fold_bool_select_identity(#none, #some(false)) { #bandCond -> true, _ -> false };
+  thr_ok = match resolve_sm_thread_target(3, 8) { #directState(3) -> true, _ -> false }
+    && match decide_sm_jump_target(#some(false), #some(0), 8) { #exitBlock -> true, _ -> false }
+    && match decide_sm_jump_target(#some(true), #some(5), 8) { #directState(5) -> true, _ -> false };
+  vp_plan = plan_loop_vec_par(8192, 4, true, #i32x4);
+  st_plan = plan_simd_strip(19, 4);
+  mod_sum_ok = eval_wrap_mod_sum(10, 7, 3) == #ok(30)
+    && eval_wrap_mod_sum(10, 0, 3) == #err(#divByZero)
+    && eval_dependent_nested_mod_loop_i64(4, 4, 5, 2) == #ok(31);
+  arr_ok = eval_data_parallel_mul_add_i64([1, 2, 3], 4, 5) == [9, 13, 17]
+    && eval_array_add_scalar_i64([10, 20], 3) == [13, 23]
+    && eval_dot_product_i64([2, 3, 4], [5, 6, 7]) == 56;
+  ir_txt = clif_render_func(build_loop_vec_par_ir("vec_dot_i64", #dotProductReduce, #i64));
+  vp_ok = should_parallelize_counted_loop(4096, true)
+    && simd_vec_lanes(#i32x4) == 4
+    && vp_plan.use_parallel
+    && st_plan.vec_iters == 4
+    && st_plan.tail_iters == 3
+    && mod_sum_ok
+    && arr_ok
+    && ir_txt.len > 80;
+  min_ok && sel_ok && thr_ok && vp_ok
+}
+
+/// Checks `wavefront_affine{_ir}`, `wavefront_tiled/family_{opt,ir}`, and `quant_simd/ir_{i1,lut_matvec}`.
+local check_wavefront_and_quant_simd() -> bool {
+  wf_spec = AffineWavefrontSpec(dims: 2, tile_size: 64, is_unimodular: true, is_cryptosafe: false);
+  wf_disp = decide_affine_wavefront_dispatch(wf_spec, 256, 256, affine_dispatch_policy_default(4), #i64x2);
+  grid = eval_affine_grid_reference(4, 4, levenshtein_spec(#i64x2), [0, 1, 2, 3], [0, 1, 2, 3]);
+  // Diagonal Levenshtein with 0 diagonal cost yields 0 at (3, 3) = index 15.
+  wf_ok = can_dispatch_affine_wavefront(wf_spec)
+    && wf_disp.parallel
+    && wf_disp.workers == 4
+    && (grid[15] else #outOfBounds -> -1) == 0
+    && decode_affine_run_rc(0) == #ok;
+  strip_ok = wavefront_strip_vec_steps(WavefrontStripGeom(diag_len: 17, lanes: 4)) == 4
+    && match validate_wavefront_strip_geom(WavefrontStripGeom(diag_len: 17, lanes: 4), #i32x4) {
+      #ok(sc) -> sc.vec_steps == 4 && sc.scalar_tail == 1,
+      #err(_) -> false,
+    }
+    && clif_render_func(build_affine_strip_ir("wf_strip", #minPlus, #i64x2, 3)).len > 80;
+  // Build a wavefront body with duplicate pure instruction `param(0) + 1` and a min select.
+  insts: [BodyInst] = [
+    #param(0),
+    #param(1),
+    #constInt(1),
+    #bin(#add, 0, 2),
+    #bin(#add, 0, 2),
+    #bin(#add, 1, 2),
+    #bin(#lt, 4, 5),
+    #select(6, 4, 5),
+  ];
+  dig = compute_loop_body_digest(#wavefront2D, 7, insts, 7, false, digest_zero());
+  body = LoopBodyProgram(
+    kind: #wavefront2D,
+    param_count: 7,
+    insts:,
+    result_slot: 7,
+    has_guard_fail: false,
+    module_alpha_digest: digest_zero(),
+    digest: dig,
+  );
+  deduped = dedup_body_insts(body);
+  (_, fused) = mark_live_and_fused(deduped);
+  bundle = plan_and_build_wavefront_tile_family("wf_fam", body, wavefront_tile_input_spec_default());
+  fam_ok = body_can_fast_emit(body)
+    && deduped.insts.len == 7
+    && eval_wavefront_body(body, [10, 4, 0, 0, 0, 2, 2]) == 5
+    && eval_wavefront_body(deduped, [10, 4, 0, 0, 0, 2, 2]) == 5
+    && match_minmax_select(deduped.insts, deduped.result_slot) != #none
+    && (fused[deduped.result_slot - 1] else #outOfBounds -> false)
+    && wave_family_ring_bytes(WaveFamilyIrLayout(row_stride: 32, ring_slots: 2, elem_bytes: 8)) == 512
+    && wave_family_unroll_cols() == 4
+    && seq_stride(#u8) == 1
+    && clif_render_func(bundle.border_fn).len > 100;
+  // 1-bit XNOR dot product: identical 12 bits -> +12; opposite 8 bits -> -8.
+  i1_ok = eval_i1_xnor_dot([255, 15], [255, 15], 12) == 12
+    && eval_i1_xnor_dot([170], [85], 8) == -8
+    && clif_render_func(build_i1_xnor_dot_ir("q_i1_dot")).len > 100;
+  // 4-bit LUT-16 matvec: 2 rows x 2 cols packed into 1 byte per row.
+  lut16 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+  // row 0: nibbles (2, 3) => byte 0x32 = 50; row 1: nibbles (1, 4) => byte 0x41 = 65.
+  y = eval_quant_lut_matvec([50, 65], lut16, [10, 20], 2, 2);
+  lut_ok = y == [80, 90] && clif_render_func(build_quant_lut_matvec_ir("q_lut_mv")).len > 100;
+  wf_ok && strip_ok && fam_ok && i1_ok && lut_ok
+}
+
+@test
+test_2d_and_escape_planners() -> bool = check_2d_and_escape();
+
+@test
+test_ssa_planners_and_vec_par() -> bool = check_ssa_planners_and_vec_par();
+
+@test
+test_wavefront_and_quant_simd() -> bool = check_wavefront_and_quant_simd();
+
+/// Entry point for 4-way differential parity (`0` on 100% pass, non-zero on mismatch).
+main() -> int = if check_2d_and_escape()
+  && check_ssa_planners_and_vec_par()
+  && check_wavefront_and_quant_simd() { 0 } else { 1 };

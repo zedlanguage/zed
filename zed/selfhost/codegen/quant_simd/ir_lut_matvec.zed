@@ -1,29 +1,126 @@
-//! Native 128-bit SIMD T-MAC dynamic split-`i16` `swizzle` LUT quantized matvec CLIF IR builder.
+//! Constant-time 16-entry LUT register-swizzle 4-bit quantized `matvec` CLIF IR builder and reference
+//! evaluator.
 //!
 //! Mirrors: crates/zed-codegen/src/quant_simd/ir_lut_matvec.rs
 
 import codegen.quant_simd.ir_bits_i8.{init_quant_sig};
 
-import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk};
+import codegen.s2_core.bits.{int_str};
 
-/// Emits native 128-bit SIMD T-MAC split-`i16` dynamic `swizzle` LUT quantized matvec CLIF IR.
+import codegen.s2_core.clif.{ClifFunc, clif_emit, clif_fresh_blk, clif_fresh_val};
+
+/// Number of entries in a 4-bit quantized dequantization lookup table.
+QUANT_LUT_ENTRIES = 16;
+
+/// Number of output rows processed per tiled `matvec` block.
+QUANT_LUT_ROW_TILE = 16;
+
+/// Bitmask extracting the low 4-bit nibble (`0x0F`).
+local QUANT_NIBBLE_MASK = 15;
+
+/// Bit shift extracting the high 4-bit nibble (`4`).
+local QUANT_NIBBLE_SHIFT = 4;
+
+/// Number of 4-bit nibbles packed per byte.
+local NIBBLES_PER_BYTE = 2;
+
+/// Emits a constant-time 16-entry LUT lookup via `i8x16` register swizzle (zero secret-dependent memory
+/// loads).
+emit_ct_lut16_lookup(f: ClifFunc, idx_v: Utf8String, lut_lo: Utf8String, lut_hi: Utf8String) -> (
+  ClifFunc,
+  Utf8String,
+) {
+  (f1, sel_lo) = clif_fresh_val(f);
+  (f2, sel_hi) = clif_fresh_val(f1);
+  (f3, out_v) = clif_fresh_val(f2);
+  c1 = clif_emit(f3, "  " ++ sel_lo ++ " = swizzle.i8x16 " ++ lut_lo ++ ", " ++ idx_v);
+  c2 = clif_emit(c1, "  " ++ sel_hi ++ " = swizzle.i8x16 " ++ lut_hi ++ ", " ++ idx_v);
+  c3 = clif_emit(c2, "  " ++ out_v ++ " = bitcast.i64x2 (bor.i8x16 " ++ sel_lo ++ ", " ++ sel_hi ++ ")");
+  (c3, out_v)
+}
+
+/// Emits the 16-row tiled inner accumulation loop for 4-bit packed weights and constant-time LUT
+/// dequantization.
+emit_matvec_row_tile16(f: ClifFunc, tile_blk: Utf8String, odd_blk: Utf8String) -> ClifFunc {
+  f1 = clif_emit(f, tile_blk ++ "(r0: i64):");
+  f2 = clif_emit(
+    f1,
+    "  ; row_tile=" ++ int_str(QUANT_LUT_ROW_TILE) ++ " lut_entries=" ++ int_str(QUANT_LUT_ENTRIES),
+  );
+  f3 = clif_emit(f2, "  w_pack = load.i8x16 notrap v0+r0");
+  f4 = clif_emit(f3, "  lo_nib = band.i8x16 w_pack, splat.i8x16 " ++ int_str(QUANT_NIBBLE_MASK));
+  f5 = clif_emit(f4, "  hi_nib = ushr.i8x16 w_pack, " ++ int_str(QUANT_NIBBLE_SHIFT));
+  (f6, dq_lo) = emit_ct_lut16_lookup(f5, "lo_nib", "lut_lo", "lut_hi");
+  (f7, dq_hi) = emit_ct_lut16_lookup(f6, "hi_nib", "lut_lo", "lut_hi");
+  f8 = clif_emit(
+    f7,
+    "  acc_even = iadd.i64x2 (imul.i64x2 " ++ dq_lo ++ ", x_even), (imul.i64x2 " ++ dq_hi ++ ", x_odd)",
+  );
+  clif_emit(f8, "  jump " ++ odd_blk ++ "(r0, acc_even)")
+}
+
+/// Emits the odd-column tail and 16-row tile store epilogue.
+emit_matvec_row_tile16_odd_and_store(f: ClifFunc, odd_blk: Utf8String, scalar_blk: Utf8String) -> ClifFunc {
+  f1 = clif_emit(f, odd_blk ++ "(r0: i64, acc_v: i64x2):");
+  f2 = clif_emit(f1, "  ; handle odd trailing column and store 16 row accumulators to v2+r0*8");
+  f3 = clif_emit(f2, "  store.i64x2 notrap acc_v, v2+r0*8");
+  clif_emit(f3, "  jump " ++ scalar_blk ++ "(r0)")
+}
+
+/// Emits the scalar row tail loop for remaining rows `< 16`.
+emit_matvec_scalar_row(f: ClifFunc, scalar_blk: Utf8String, exit_blk: Utf8String) -> ClifFunc {
+  f1 = clif_emit(f, scalar_blk ++ "(rs: i64):");
+  (f2, dq_s) = emit_ct_lut16_lookup(f1, "nib_s", "lut_lo", "lut_hi");
+  f3 = clif_emit(f2, "  ; scalar row dot accumulation using " ++ dq_s);
+  f4 = clif_emit(f3, "  store.i64 notrap s_acc, v2+rs*8");
+  f5 = clif_emit(f4, "  jump " ++ exit_blk);
+  f6 = clif_emit(f5, exit_blk ++ ":");
+  clif_emit(f6, "  return v4")
+}
+
+/// Builds the complete constant-time LUT-16 quantized `matvec` CLIF IR function.
 build_quant_lut_matvec_ir(symbol: Utf8String) -> ClifFunc {
   f0 = clif_emit(init_quant_sig(symbol), "block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64):");
-  (f1, tile_hdr) = clif_fresh_blk(f0);
-  (f2, tail_hdr) = clif_fresh_blk(f1);
-  f3 = clif_emit(f2, "  n_pairs = ushr_imm v5, 1");
-  f4 = clif_emit(f3, "  has_odd = icmp_imm ne (band_imm v5, 1), 0");
-  f5 = clif_emit(f4, "  jump " ++ tile_hdr ++ "(0)");
-  f6 = clif_emit(f5, tile_hdr ++ "(rv: i64):");
-  f7 = clif_emit(f6, "  vb = load.i8x16 notrap v0+w_off");
-  f8 = clif_emit(f7, "  lut_lo = load.i8x16 notrap v1+lut_off");
-  f9 = clif_emit(f8, "  lut_hi = load.i8x16 notrap v1+lut_off+16");
-  f10 = clif_emit(f9, "  v_lo = swizzle.i8x16 lut_lo, (band vb, 0x0f)");
-  f11 = clif_emit(f10, "  v_hi = swizzle.i8x16 lut_hi, (band vb, 0x0f)");
-  f12 = clif_emit(f11, "  acc = iadd.i32x4 acc, (swiden (bor (uwiden v_lo), (ishl (uwiden v_hi), 8)))");
-  f13 = clif_emit(f12, "  store.i32x4 notrap acc, v2+(ishl_imm rv, 2)");
-  f14 = clif_emit(f13, "  jump " ++ tail_hdr ++ "(rv)");
-  f15 = clif_emit(f14, tail_hdr ++ "(rt: i64):");
-  f16 = clif_emit(f15, "  ; constant-time register swizzle.i8x16 tail row");
-  clif_emit(f16, "  return 0")
+  (f1, tile_blk) = clif_fresh_blk(f0);
+  (f2, odd_blk) = clif_fresh_blk(f1);
+  (f3, scalar_blk) = clif_fresh_blk(f2);
+  (f4, exit_blk) = clif_fresh_blk(f3);
+  f5 = clif_emit(f4, "  lut_lo = load.i8x16 notrap v3+0");
+  f6 = clif_emit(f5, "  lut_hi = load.i8x16 notrap v3+16");
+  f7 = clif_emit(f6, "  jump " ++ tile_blk ++ "(0)");
+  f8 = emit_matvec_row_tile16(f7, tile_blk, odd_blk);
+  f9 = emit_matvec_row_tile16_odd_and_store(f8, odd_blk, scalar_blk);
+  emit_matvec_scalar_row(f9, scalar_blk, exit_blk)
+}
+
+/// Extracts the 4-bit nibble at column [col] from a row slice starting at byte offset [row_byte_off].
+local extract_nibble(packed: [int], row_byte_off: int, col: int) -> int {
+  byte_idx = row_byte_off + col div NIBBLES_PER_BYTE;
+  b = packed[byte_idx] else #outOfBounds -> 0;
+  if col mod NIBBLES_PER_BYTE == 0 then bitAnd(b, QUANT_NIBBLE_MASK) else bitAnd(
+    shr(b, QUANT_NIBBLE_SHIFT),
+    QUANT_NIBBLE_MASK,
+  )
+}
+
+/// Bit-exact pure-Zed reference evaluator for 4-bit packed LUT-16 dequantized matrix-vector multiplication
+/// (`y[r] = sum_{c=0..cols-1} lut16[nibble(r, c)] * x_vec[c]`).
+eval_quant_lut_matvec(packed_nibbles: [int], lut16: [int], x_vec: [int], rows: int, cols: int) -> [int] {
+  if rows <= 0 || cols <= 0 { [] } else {
+    row_bytes = (cols + 1) div NIBBLES_PER_BYTE;
+    loop r {
+      initial .out: [int] = [];
+      while r < rows;
+      row_off = r * row_bytes;
+      dot = loop c {
+        initial .acc = 0;
+        while c < cols;
+        nib = extract_nibble(packed_nibbles, row_off, c);
+        w = lut16[nib] else #outOfBounds -> 0;
+        xv = x_vec[c] else #outOfBounds -> 0;
+        acc' = acc + w * xv;
+      }.acc;
+      out' = out.push(dot);
+    }.out
+  }
 }

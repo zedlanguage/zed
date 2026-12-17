@@ -1,16 +1,211 @@
-//! General 1-step skewed 2x outer-loop unroll-and-jam for 2D row-swapping `Theta` nests.
+//! Skewed 2x unroll-and-jam eligibility and schedule planner for 2D fast loops.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_fast_loop_2d_skew.rs
 
-/// Returns `true` when an outer trip range `[i_cur, outer_excl)` has at least two rows for skewed 2x
-/// unrolling.
+import codegen.ssa_fast_loop_2d_match.{const_i64_pub, zir_get_node, zir_get_region};
+
+import codegen.ssa_fast_loop_2d_plan.{Fast2dPlan};
+
+import zir.arr.{contains_int};
+
+import zir.ir.{Region, ZirModule, zir_node_inputs, zir_node_outputs};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{NodeKind, PrimOp};
+
+/// Minimum inner trip count required to emit a skewed 2x paired outer iteration.
+local MIN_SKEW_INNER_EXCL = 2;
+
+/// Outer step stride for 2x unroll-and-jam pairing.
+local SKEW_PAIR_STRIDE = 2;
+
+/// Maximum seed elements eligible for 2x skewed unroll-and-jam.
+local SKEW_REQUIRED_SEED_COUNT = 1;
+
+/// Maximum current-row lookback offset eligible for 2x skewed unroll-and-jam.
+local SKEW_REQUIRED_ROW_MAX_OFF = 1;
+
+/// Maximum external read-only array reads allowed inside a skewed 2x inner body.
+local SKEW_MAX_EXT_READS = 1;
+
+/// Returns `true` when outer row [i_cur] and row `i_cur + 1` can execute as a skewed 2x unroll-and-jam pair
+/// within `[0, outer_excl)` and `[0, inner_excl)`.
+can_run_skew_2x_pair(i_cur: int, outer_excl: int, inner_excl: int) -> bool = i_cur >= 0
+  && i_cur + 1 < outer_excl
+  && inner_excl >= MIN_SKEW_INNER_EXCL;
+
+/// Summary of structural eligibility invariants for 2x skewed unroll-and-jam.
 ///
-/// ## Params
-/// - [i_cur]: Current outer induction variable value.
-/// - [outer_excl]: Exclusive outer loop upper bound.
-/// - [inner_excl]: Exclusive inner loop upper bound.
+/// ## Fields
+/// - [seed_count]: Number of row seed elements (`== 1` required).
+/// - [inner_row_max_off]: Maximum lookback offset on the current row (`== 1` required).
+/// - [inner_ext_read_count]: Number of external array reads (`<= 1` required).
+/// - [inner_ext_max_off]: Maximum lookback offset on external reads (`== 0` required).
+/// - [iv_index_only]: `true` when the inner IV is used exclusively for indexing, stepping, or bounds.
+struct SkewEligibility {
+  seed_count: int,
+  inner_row_max_off: int,
+  inner_ext_read_count: int,
+  inner_ext_max_off: int,
+  iv_index_only: bool,
+}
+
+/// Evaluates whether [e] satisfies all target-independent 2x skew unroll-and-jam gates.
+can_skew_2x_from_summary(e: SkewEligibility) -> bool = e.seed_count == SKEW_REQUIRED_SEED_COUNT
+  && e.inner_row_max_off == SKEW_REQUIRED_ROW_MAX_OFF
+  && e.inner_ext_read_count <= SKEW_MAX_EXT_READS
+  && e.inner_ext_max_off == 0
+  && e.iv_index_only;
+
+/// Schedule decomposition for 2x skewed unroll-and-jam over `[0, outer_excl) x [0, inner_excl)`.
 ///
-/// ## Returns
-/// `true` when `i_cur + 1 < outer_excl` and `inner_excl >= 2`.
-can_run_skew_2x_pair(i_cur: int, outer_excl: int, inner_excl: int) -> bool = i_cur + 1 < outer_excl
-  && inner_excl >= 2;
+/// ## Fields
+/// - [paired_outer_steps]: Number of paired `(row i, row i+1)` steps executed in lockstep.
+/// - [tail_outer_rows]: Remaining unpaired outer rows (`0` or `1`).
+/// - [prologue_cols]: Number of leading columns executed on row `i` before row `i+1` starts (`1` when
+///   paired).
+/// - [paired_inner_cols]: Number of steady-state columns where both rows advance together.
+/// - [epilogue_cols]: Number of trailing columns executed on row `i+1` after row `i` finishes (`1` when
+///   paired).
+struct SkewUnrollSchedule {
+  paired_outer_steps: int,
+  tail_outer_rows: int,
+  prologue_cols: int,
+  paired_inner_cols: int,
+  epilogue_cols: int,
+}
+
+/// Computes the exact 2x skewed unroll-and-jam schedule for `[0, outer_excl) x [0, inner_excl)`.
+plan_skew_2x_schedule(outer_excl: int, inner_excl: int) -> SkewUnrollSchedule {
+  if outer_excl <= 0 || inner_excl <= 0 {
+    SkewUnrollSchedule(
+      paired_outer_steps: 0,
+      tail_outer_rows: 0,
+      prologue_cols: 0,
+      paired_inner_cols: 0,
+      epilogue_cols: 0,
+    )
+  } else if inner_excl < MIN_SKEW_INNER_EXCL {
+    SkewUnrollSchedule(
+      paired_outer_steps: 0,
+      tail_outer_rows: outer_excl,
+      prologue_cols: 0,
+      paired_inner_cols: 0,
+      epilogue_cols: 0,
+    )
+  } else {
+    pairs = outer_excl div SKEW_PAIR_STRIDE;
+    tail = outer_excl mod SKEW_PAIR_STRIDE;
+    SkewUnrollSchedule(
+      paired_outer_steps: pairs,
+      tail_outer_rows: tail,
+      prologue_cols: if pairs > 0 then 1 else 0,
+      paired_inner_cols: if pairs > 0 then inner_excl - 1 else 0,
+      epilogue_cols: if pairs > 0 then 1 else 0,
+    )
+  }
+}
+
+/// Returns `true` when [op] is a comparison allowed to consume an IV or IV-offset alias.
+local is_cond_cmp_op(op: PrimOp) -> bool = match op {
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #eq -> true,
+  #ne -> true,
+  _ -> false,
+};
+
+/// Collects all direct IV-offset aliases `iv +/- const` inside [body] in topological order.
+propagate_iv_aliases(zir: ZirModule, body: Region, iv_vid: ValueId) -> [ValueId] {
+  loop i {
+    initial .aliases: [ValueId] = [iv_vid];
+    while i < body.nodes.len;
+    nid = body.nodes[i] else #outOfBounds -> -1;
+    aliases' = match zir_get_node(zir, nid) {
+      #some(nd) -> match nd.kind {
+        #prim(op) -> if match op { #add -> true, #sub -> true, _ -> false } {
+          match (zir_node_inputs(zir, nid), zir_node_outputs(zir, nid)) {
+            (#some(ins), #some(outs)) -> if ins.len == 2 && outs.len == 1 {
+              a = ins[0] else #outOfBounds -> -1;
+              b = ins[1] else #outOfBounds -> -1;
+              out_v = outs[0] else #outOfBounds -> -1;
+              lhs_alias = contains_int(aliases, a) && const_i64_pub(zir, b) != #none;
+              rhs_alias = match op { #add -> true, _ -> false }
+                && contains_int(aliases, b)
+                && const_i64_pub(zir, a) != #none;
+              if (lhs_alias || rhs_alias) && !contains_int(aliases, out_v) { aliases.push(out_v) } else {
+                aliases
+              }
+            } else { aliases },
+            _ -> aliases,
+          }
+        } else { aliases },
+        _ -> aliases,
+      },
+      #none -> aliases,
+    };
+  }.aliases
+}
+
+/// Checks whether every use of [iv_vid] and its constant-offset aliases in [region_id] is restricted to
+/// `#arrayGet` index slots, IV-offset arithmetic, or loop-bound comparisons.
+used_only_by_index_or_cond(zir: ZirModule, region_id: RegionId, iv_vid: ValueId) -> bool {
+  match zir_get_region(zir, region_id) {
+    #none -> false,
+    #some(body) -> {
+      aliases = propagate_iv_aliases(zir, body, iv_vid);
+      loop i {
+        initial .ok = true;
+        while i < body.nodes.len && ok;
+        nid = body.nodes[i] else #outOfBounds -> -1;
+        ok' = match zir_get_node(zir, nid) {
+          #some(nd) -> match zir_node_inputs(zir, nid) {
+            #some(ins) -> {
+              uses_iv = loop j {
+                initial .hit = false;
+                while j < ins.len && !hit;
+                if contains_int(aliases, ins[j] else #outOfBounds -> -1) {
+                  hit' = true;
+                };
+              }.hit;
+              if !uses_iv { ok } else {
+                match nd.kind {
+                  #prim(#arrayGet) -> ins.len == 2 && !contains_int(aliases, ins[0] else #outOfBounds -> -1),
+                  #prim(#add) -> true,
+                  #prim(#sub) -> true,
+                  #prim(op) -> is_cond_cmp_op(op),
+                  _ -> false,
+                }
+              }
+            },
+            #none -> ok,
+          },
+          #none -> ok,
+        };
+      }.ok
+    },
+  }
+}
+
+/// Evaluates full 2x skewed unroll-and-jam eligibility for a planned 2D fast loop [plan].
+can_skew_2x(zir: ZirModule, plan: Fast2dPlan) -> bool {
+  match zir_get_region(zir, plan.inner_body) {
+    #none -> false,
+    #some(ibody) -> {
+      iv_vid = ibody.params[plan.inner_iv_slot] else #outOfBounds -> -1;
+      iv_ok = iv_vid >= 0 && used_only_by_index_or_cond(zir, plan.inner_body, iv_vid);
+      can_skew_2x_from_summary(
+        SkewEligibility(
+          seed_count: plan.seed_elems.len,
+          inner_row_max_off: plan.inner_row_max_off,
+          inner_ext_read_count: plan.inner_ext_read_count,
+          inner_ext_max_off: 0,
+          iv_index_only: iv_ok,
+        ),
+      )
+    },
+  }
+}

@@ -1,18 +1,320 @@
-//! Branchless nested `select`/`cmov`/`csel` lowering budget predicates.
+//! Branchless `select` lowering and range-check `Gamma` optimization planner.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_select_opt.rs
 
-/// Maximum non-constant ALU ops per arm of a branchless `select` `Gamma`.
+import codegen.ssa_fast_loop_2d_match.{const_i64_pub, zir_get_node, zir_get_region, zir_get_value};
+
+import zir.ir.{ZirModule, zir_const_val, zir_edge_fact, zir_node_inputs, zir_region_pool_slice};
+
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+
+import zir.ir_ops.{ConstVal, NodeKind, PrimOp};
+
+/// Maximum pure ALU ops allowed in each arm of a branchless `select`-lowered `Gamma`.
 SELECT_MAX_ARM_ALU_OPS = 3;
 
-/// Maximum total ZIR nodes (including zero-cost `Const` literals) per arm.
+/// Maximum total ZIR nodes allowed in each arm of a branchless `select`-lowered `Gamma`.
 SELECT_MAX_ARM_NODES = 6;
 
-/// Candidate pure scalar `Gamma` arm tested for speculative branchless `select`.
+/// Maximum nesting depth for recursive branchless nested-`Gamma` select lowering.
+MAX_SELECT_GAMMA_DEPTH = 2;
+
+/// Number of arms in a binary boolean `#gamma` node.
+local BINARY_GAMMA_ARMS = 2;
+
+/// Cost budget summary for one branch arm of a candidate `select`-lowered `Gamma`.
+///
+/// ## Fields
+/// - [total_nodes]: Total ZIR node count in the arm.
+/// - [alu_ops]: Count of pure scalar ALU ops in the arm.
+/// - [has_rc_ops]: `true` when the arm contains RC/impure operations.
+/// - [has_promotions]: `true` when the arm contains heap/atomic promotions.
 struct SelectArmBudget { total_nodes: int, alu_ops: int, has_rc_ops: bool, has_promotions: bool }
 
-/// Returns `true` when [arm] fits within the branchless `select` ALU and total-node budget.
+/// Returns `true` when [arm] fits within the branchless `select` lowering budget.
 can_lower_select_arm(arm: SelectArmBudget) -> bool = !arm.has_rc_ops
   && !arm.has_promotions
-  && arm.total_nodes <= SELECT_MAX_ARM_NODES
-  && arm.alu_ops <= SELECT_MAX_ARM_ALU_OPS;
+  && arm.alu_ops <= SELECT_MAX_ARM_ALU_OPS
+  && arm.total_nodes <= SELECT_MAX_ARM_NODES;
+
+/// Classification of the branchless folding strategy selected for a binary `#gamma`.
+///
+/// ## Variants
+/// - [#select]: Standard branchless conditional `select(cond, t, f)`.
+/// - [#bandCond]: Folded `cond ? rt : false` into `band(cond, rt)`.
+/// - [#borCond]: Folded `cond ? true : rf` into `bor(cond, rf)`.
+/// - [#constFold]: Both arms yield the same boolean constant.
+/// - [#rangeCheck]: Single unsigned range-check `(x - lo) <=u (hi - lo)`.
+type SelectFoldKind = #select | #bandCond | #borCond | #constFold(bool) | #rangeCheck(int, int);
+
+/// Complete branchless `select` lowering plan for a binary `#gamma` node.
+///
+/// ## Fields
+/// - [gamma_nid]: Candidate `#gamma` node ID.
+/// - [fold_kind]: Selected branchless lowering / boolean-identity folding kind.
+/// - [false_arm]: Analyzed cost budget of arm 0 (`false` branch).
+/// - [true_arm]: Analyzed cost budget of arm 1 (`true` branch).
+/// - [nested_depth]: Nesting depth of nested selects inside the arms (`0..=2`).
+/// - [eligible]: `true` iff the `#gamma` can be lowered branchlessly.
+struct SelectGammaPlan {
+  gamma_nid: NodeId,
+  fold_kind: SelectFoldKind,
+  false_arm: SelectArmBudget,
+  true_arm: SelectArmBudget,
+  nested_depth: int,
+  eligible: bool,
+}
+
+/// Returns `true` when [vid] has an unboxed scalar type (`#int`, `#bool`, `#f64`, `#f32`, `#unit`).
+is_select_scalar_repr(zir: ZirModule, vid: ValueId) -> bool {
+  match zir_edge_fact(zir, vid) {
+    #none -> false,
+    #some(ef) -> match ef.ty {
+      #int -> true,
+      #bool -> true,
+      #f64 -> true,
+      #f32 -> true,
+      #unit -> true,
+      _ -> false,
+    },
+  }
+}
+
+/// Returns `true` when [op] is a pure, non-trapping scalar ALU primitive eligible for speculative `select`.
+is_select_alu_prim(op: PrimOp) -> bool = match op {
+  #add -> true,
+  #sub -> true,
+  #mul -> true,
+  #neg -> true,
+  #abs -> true,
+  #eq -> true,
+  #ne -> true,
+  #lt -> true,
+  #le -> true,
+  #gt -> true,
+  #ge -> true,
+  #and -> true,
+  #or -> true,
+  #not -> true,
+  #xor -> true,
+  #bitAnd -> true,
+  #bitOr -> true,
+  #bitXor -> true,
+  #bitNot -> true,
+  #shl -> true,
+  #shr -> true,
+  _ -> false,
+};
+
+/// Extracts a boolean constant from [vid] when produced by `#constVal(#bool(b))`.
+local const_bool_val(zir: ZirModule, vid: ValueId) -> #none | #some(bool) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #some(nd) -> match nd.kind {
+          #constVal(cid) -> match zir_const_val(zir, cid) { #some(#bool(b)) -> #some(b), _ -> #none },
+          _ -> #none,
+        },
+        #none -> #none,
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Analyzes the node count, ALU op count, and purity of one `#gamma` branch arm [arm_rid].
+analyze_select_arm_budget(zir: ZirModule, arm_rid: RegionId, depth: int) -> SelectArmBudget {
+  match zir_get_region(zir, arm_rid) {
+    #none -> SelectArmBudget(total_nodes: 0, alu_ops: 0, has_rc_ops: true, has_promotions: false),
+    #some(reg) -> {
+      st = loop i {
+        initial .alu = 0;
+        initial .pure = true;
+        while i < reg.nodes.len && pure;
+        nid = reg.nodes[i] else #outOfBounds -> -1;
+        (na, np) = match zir_get_node(zir, nid) {
+          #none -> (alu, false),
+          #some(nd) -> match nd.kind {
+            #constVal(_) -> (alu, true),
+            #loadParam(_) -> (alu, true),
+            #prim(op) -> if is_select_alu_prim(op) then (alu + 1, true) else (alu, false),
+            #gamma(_) -> if depth < MAX_SELECT_GAMMA_DEPTH {
+              match plan_nested_select_gamma(zir, nid, depth + 1) {
+                #some(sub) -> if sub.eligible then (alu + 1, true) else (alu, false),
+                #none -> (alu, false),
+              }
+            } else { (alu, false) },
+            _ -> (alu, false),
+          },
+        };
+        alu' = na;
+        pure' = np;
+      };
+      SelectArmBudget(
+        total_nodes: reg.nodes.len,
+        alu_ops: st.alu,
+        has_rc_ops: !st.pure,
+        has_promotions: false,
+      )
+    },
+  }
+}
+
+/// Folds boolean `select` identities (`cond ? rt : false -> band`, `cond ? true : rf -> bor`, constant arms).
+fold_bool_select_identity(
+  true_const: #none | #some(bool),
+  false_const: #none | #some(bool),
+) -> SelectFoldKind = match (true_const, false_const) {
+  (#some(t), #some(f)) -> if t == f then #constFold(t) else #select,
+  (#none, #some(false)) -> #bandCond,
+  (#some(true), #none) -> #borCond,
+  _ -> #select,
+};
+
+/// Inspects an arm's sole result value for a constant boolean literal.
+local arm_result_const_bool(zir: ZirModule, arm_rid: RegionId) -> #none | #some(bool) {
+  match zir_get_region(zir, arm_rid) {
+    #none -> #none,
+    #some(reg) -> if reg.results.len != 1 { #none } else {
+      const_bool_val(zir, reg.results[0] else #outOfBounds -> -1)
+    },
+  }
+}
+
+/// Plans branchless `select` lowering for a binary `#gamma` node [gamma_nid] at nesting [depth].
+plan_nested_select_gamma(zir: ZirModule, gamma_nid: NodeId, depth: int) -> #none | #some(SelectGammaPlan) {
+  if depth > MAX_SELECT_GAMMA_DEPTH { #none } else {
+    match zir_get_node(zir, gamma_nid) {
+      #none -> #none,
+      #some(nd) -> match nd.kind {
+        #gamma(span) -> match zir_region_pool_slice(zir, span) {
+          #some(arms) -> if arms.len != BINARY_GAMMA_ARMS { #none } else {
+            r0 = arms[0] else #outOfBounds -> -1;
+            r1 = arms[1] else #outOfBounds -> -1;
+            b0 = analyze_select_arm_budget(zir, r0, depth);
+            b1 = analyze_select_arm_budget(zir, r1, depth);
+            fold_k = fold_bool_select_identity(
+              arm_result_const_bool(zir, r1),
+              arm_result_const_bool(zir, r0),
+            );
+            elig = can_lower_select_arm(b0) && can_lower_select_arm(b1);
+            #some(
+              SelectGammaPlan(
+                gamma_nid:,
+                fold_kind: fold_k,
+                false_arm: b0,
+                true_arm: b1,
+                nested_depth: depth,
+                eligible: elig,
+              ),
+            )
+          },
+          #none -> #none,
+        },
+        _ -> #none,
+      },
+    }
+  }
+}
+
+/// Extracts a lower-bound comparison `x >= lo` (or `x > lo - 1`) returning `#some((x, lo))`.
+local match_ge_bound(zir: ZirModule, vid: ValueId) -> #none | #some((ValueId, int)) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #some(nd) -> match (nd.kind, zir_node_inputs(zir, nid)) {
+          (#prim(#ge), #some(ins)) -> if ins.len == 2 {
+            match const_i64_pub(zir, ins[1] else #outOfBounds -> -1) {
+              #some(lo) -> #some((ins[0] else #outOfBounds -> -1, lo)),
+              #none -> #none,
+            }
+          } else { #none },
+          (#prim(#gt), #some(ins)) -> if ins.len == 2 {
+            match const_i64_pub(zir, ins[1] else #outOfBounds -> -1) {
+              #some(lo) -> #some((ins[0] else #outOfBounds -> -1, lo + 1)),
+              #none -> #none,
+            }
+          } else { #none },
+          _ -> #none,
+        },
+        #none -> #none,
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Extracts an upper-bound comparison `x <= hi` (or `x < hi + 1`) returning `#some((x, hi))`.
+local match_le_bound(zir: ZirModule, vid: ValueId) -> #none | #some((ValueId, int)) {
+  match zir_get_value(zir, vid) {
+    #none -> #none,
+    #some(vdef) -> match vdef.origin {
+      #nodeOutput(nid, _) -> match zir_get_node(zir, nid) {
+        #some(nd) -> match (nd.kind, zir_node_inputs(zir, nid)) {
+          (#prim(#le), #some(ins)) -> if ins.len == 2 {
+            match const_i64_pub(zir, ins[1] else #outOfBounds -> -1) {
+              #some(hi) -> #some((ins[0] else #outOfBounds -> -1, hi)),
+              #none -> #none,
+            }
+          } else { #none },
+          (#prim(#lt), #some(ins)) -> if ins.len == 2 {
+            match const_i64_pub(zir, ins[1] else #outOfBounds -> -1) {
+              #some(hi) -> #some((ins[0] else #outOfBounds -> -1, hi - 1)),
+              #none -> #none,
+            }
+          } else { #none },
+          _ -> #none,
+        },
+        #none -> #none,
+      },
+      #regionParam(_, _) -> #none,
+    },
+  }
+}
+
+/// Detects a pure range-check `Gamma` representing `if x >= lo then x <= hi else false`, returning
+/// `#some((lo, hi))`.
+plan_gamma_range_check(zir: ZirModule, gamma_nid: NodeId) -> #none | #some((int, int)) {
+  match zir_get_node(zir, gamma_nid) {
+    #none -> #none,
+    #some(nd) -> match (nd.kind, zir_node_inputs(zir, gamma_nid)) {
+      (#gamma(span), #some(gins)) -> match zir_region_pool_slice(zir, span) {
+        #some(arms) -> if arms.len != BINARY_GAMMA_ARMS || gins.len < 2 { #none } else {
+          cond_v = gins[0] else #outOfBounds -> -1;
+          r0 = arms[0] else #outOfBounds -> -1;
+          r1 = arms[1] else #outOfBounds -> -1;
+          if arm_result_const_bool(zir, r0) != #some(false) { #none } else {
+            match match_ge_bound(zir, cond_v) {
+              #none -> #none,
+              #some((x_outer, lo)) -> match zir_get_region(zir, r1) {
+                #none -> #none,
+                #some(arm1) -> if arm1.results.len != 1 { #none } else {
+                  res1 = arm1.results[0] else #outOfBounds -> -1;
+                  match match_le_bound(zir, res1) {
+                    #some((x_inner, hi)) -> {
+                      same_x = match zir_get_value(zir, x_inner) {
+                        #some(vd) -> match vd.origin {
+                          #regionParam(rid, idx) -> rid == r1
+                            && idx + 1 < gins.len
+                            && (gins[idx + 1] else #outOfBounds -> -1) == x_outer,
+                          #nodeOutput(_, _) -> false,
+                        },
+                        #none -> false,
+                      };
+                      if same_x && lo <= hi then #some((lo, hi)) else #none
+                    },
+                    #none -> #none,
+                  }
+                },
+              },
+            }
+          }
+        },
+        #none -> #none,
+      },
+      _ -> #none,
+    },
+  }
+}
