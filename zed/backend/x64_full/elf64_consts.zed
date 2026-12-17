@@ -1,166 +1,59 @@
 //! ELF64 object-file header, section, symbol, and low-level record serialization helpers for
 //! `zed/backend/x64_full/`.
 //!
-//! Pure module (`PortCaps = []`). Defines standard System V ELF64 `EM_X86_64` constants and binary emitters
-//! (`emit_ehdr`, `emit_shdr`, `emit_sym`, `emit_all_shdrs`) used by `elf64.zed`.
+//! Pure module (`PortCaps = []`). Groups standard System V ELF64 `EM_X86_64` constants into total
+//! singleton-key constant maps alongside binary emitters (`emit_ehdr`, `emit_shdr`, `emit_sym`,
+//! `emit_all_shdrs`) used by `elf64.zed`.
 
 import bytes_util.{gi, push_u16, push_u32, push_u64};
 
-// --- 1. ELF64 Identification & File Header (`Elf64_Ehdr`) Constants ---
+/// ELF64 identification bytes, header/record sizes, alignment, and fixed local symbol indices.
+ELF = {
+  #mag0 -> 127,
+  #mag1 -> 69,
+  #mag2 -> 76,
+  #mag3 -> 70,
+  #class64 -> 2,
+  #data2lsb -> 1,
+  #ev_current -> 1,
+  #et_rel -> 1,
+  #em_x86_64 -> 62,
+  #ehdr_size -> 64,
+  #shdr_size -> 64,
+  #sym_size -> 24,
+  #rela_size -> 24,
+  #num_sections -> 8,
+  #text_align -> 16,
+  #table_align -> 8,
+  #fixed_local_syms -> 2,
+  #sym_rodata_sec -> 1,
+};
 
-/// ELF magic byte 0 (`0x7F`).
-ELF_MAG0 = 127;
+/// ELF64 section header indices.
+SHN = { #undef -> 0, #text -> 1, #rodata -> 2, #symtab -> 4, #strtab -> 5, #shstrtab -> 6 };
 
-/// ELF magic byte 1 (`'E' = 0x45`).
-ELF_MAG1 = 69;
+/// ELF64 section header types (`SHT_*`).
+SHT = { #null -> 0, #progbits -> 1, #symtab -> 2, #strtab -> 3, #rela -> 4 };
 
-/// ELF magic byte 2 (`'L' = 0x4C`).
-ELF_MAG2 = 76;
+/// ELF64 section header flags (`SHF_*`).
+SHF = { #alloc -> 2, #alloc_exec -> 6, #info_link -> 64 };
 
-/// ELF magic byte 3 (`'F' = 0x46`).
-ELF_MAG3 = 70;
-
-/// ELF class: 64-bit (`ELFCLASS64 = 2`).
-ELFCLASS64 = 2;
-
-/// ELF data encoding: little-endian (`ELFDATA2LSB = 1`).
-ELFDATA2LSB = 1;
-
-/// ELF version: current (`EV_CURRENT = 1`).
-EV_CURRENT = 1;
-
-/// Object file type: relocatable (`ET_REL = 1`).
-ET_REL = 1;
-
-/// Target architecture: AMD x86-64 (`EM_X86_64 = 62`).
-EM_X86_64 = 62;
-
-/// Byte size of `Elf64_Ehdr` (`64`).
-ELF64_EHDR_SIZE = 64;
-
-/// Byte size of one `Elf64_Shdr` (`64`).
-ELF64_SHDR_SIZE = 64;
-
-/// Byte size of one `Elf64_Sym` (`24`).
-ELF64_SYM_SIZE = 24;
-
-/// Byte size of one `Elf64_Rela` (`24`).
-ELF64_RELA_SIZE = 24;
-
-/// Number of section headers emitted in relocatable `.o` (`8`).
-ELF64_NUM_SECTIONS = 8;
-
-/// Alignment in bytes for `.text` and `.rodata` sections (`16`).
-ELF_TEXT_ALIGN = 16;
-
-/// Alignment in bytes for `.rela.text`, `.symtab`, and section header table (`8`).
-ELF_TABLE_ALIGN = 8;
-
-// --- 2. Section Indices, Types, & Flags ---
-
-/// Section index 0: `SHN_UNDEF` / `SHT_NULL`.
-SHN_UNDEF = 0;
-
-/// Section index 1: `.text`.
-SHN_TEXT = 1;
-
-/// Section index 2: `.rodata`.
-SHN_RODATA = 2;
-
-/// Section index 4: `.symtab`.
-SHN_SYMTAB = 4;
-
-/// Section index 5: `.strtab`.
-SHN_STRTAB = 5;
-
-/// Section index 6: `.shstrtab`.
-SHN_SHSTRTAB = 6;
-
-/// Section type: inactive (`SHT_NULL = 0`).
-SHT_NULL = 0;
-
-/// Section type: program data/code (`SHT_PROGBITS = 1`).
-SHT_PROGBITS = 1;
-
-/// Section type: symbol table (`SHT_SYMTAB = 2`).
-SHT_SYMTAB = 2;
-
-/// Section type: string table (`SHT_STRTAB = 3`).
-SHT_STRTAB = 3;
-
-/// Section type: relocation entries with addends (`SHT_RELA = 4`).
-SHT_RELA = 4;
-
-/// Section flag: occupies memory during execution (`SHF_ALLOC = 0x2`).
-SHF_ALLOC = 2;
-
-/// Section flags: `SHF_ALLOC | SHF_EXECINSTR` (`0x6`).
-SHF_ALLOC_EXEC = 6;
-
-/// Section flag: `sh_info` holds section header table index (`SHF_INFO_LINK = 0x40`).
-SHF_INFO_LINK = 64;
-
-// --- 3. Symbol Table Info & Fixed Local Symbol Indices ---
-
-/// Fixed local symbol count preceding `.rodata` object symbols (`NULL` + `.rodata` section = `2`).
-ELF_FIXED_LOCAL_SYMS = 2;
-
-/// Symbol table index of the local `.rodata` section symbol (`1`).
-ELF_SYM_RODATA_SEC = 1;
-
-/// `ELF64_ST_INFO(STB_LOCAL, STT_SECTION)` (`0x03`).
-SYM_INFO_LOCAL_SECTION = 3;
-
-/// `ELF64_ST_INFO(STB_LOCAL, STT_OBJECT)` (`0x01`).
-SYM_INFO_LOCAL_OBJECT = 1;
-
-/// `ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE)` (`0x10 = 16`).
-SYM_INFO_GLOBAL_NOTYPE = 16;
-
-/// `ELF64_ST_INFO(STB_GLOBAL, STT_FUNC)` (`0x12 = 18`).
-SYM_INFO_GLOBAL_FUNC = 18;
+/// ELF64 symbol table `st_info` bindings/types (`ELF64_ST_INFO`).
+SYM_INFO = { #local_section -> 3, #local_object -> 1, #global_notype -> 16, #global_func -> 18 };
 
 /// Fallback `.shstrtab` name offsets for section headers 1..7.
-SHSTR_FALLBACK_TEXT = 1;
-
-/// Fallback `.shstrtab` offset for `".rodata"` (`7`).
-SHSTR_FALLBACK_RODATA = 7;
-
-/// Fallback `.shstrtab` offset for `".rela.text"` (`15`).
-SHSTR_FALLBACK_RELA = 15;
-
-/// Fallback `.shstrtab` offset for `".symtab"` (`26`).
-SHSTR_FALLBACK_SYMTAB = 26;
-
-/// Fallback `.shstrtab` offset for `".strtab"` (`34`).
-SHSTR_FALLBACK_STRTAB = 34;
-
-/// Fallback `.shstrtab` offset for `".shstrtab"` (`42`).
-SHSTR_FALLBACK_SHSTRTAB = 42;
-
-/// Fallback `.shstrtab` offset for `".note.GNU-stack"` (`52`).
-SHSTR_FALLBACK_GNUSTACK = 52;
+SHSTR_FB = {
+  #text -> 1,
+  #rodata -> 7,
+  #rela -> 15,
+  #symtab -> 26,
+  #strtab -> 34,
+  #shstrtab -> 42,
+  #gnustack -> 52,
+};
 
 /// `.shstrtab` name-vector indices for `.text`..`.note.GNU-stack`.
-SH_IDX_TEXT = 0;
-
-/// `.shstrtab` name-vector index for `.rodata`.
-SH_IDX_RODATA = 1;
-
-/// `.shstrtab` name-vector index for `.rela.text`.
-SH_IDX_RELA = 2;
-
-/// `.shstrtab` name-vector index for `.symtab`.
-SH_IDX_SYMTAB = 3;
-
-/// `.shstrtab` name-vector index for `.strtab`.
-SH_IDX_STRTAB = 4;
-
-/// `.shstrtab` name-vector index for `.shstrtab`.
-SH_IDX_SHSTRTAB = 5;
-
-/// `.shstrtab` name-vector index for `.note.GNU-stack`.
-SH_IDX_GNUSTACK = 6;
+SH_IDX = { #text -> 0, #rodata -> 1, #rela -> 2, #symtab -> 3, #strtab -> 4, #shstrtab -> 5, #gnustack -> 6 };
 
 // --- 4. ELF64 Binary Header & Record Serializers ---
 
@@ -214,7 +107,7 @@ emit_sym(buf: [int], name_off: int, info: int, shndx: int, val: int, size: int) 
   size,
 );
 
-/// Emits the 64-byte `Elf64_Ehdr` (`ET_REL = 1`, `EM_X86_64 = 62`, `shnum = 8`, `shstrndx = 6`).
+/// Emits the 64-byte `Elf64_Ehdr` (`ELF[#et_rel] = 1`, `ELF[#em_x86_64] = 62`, `shnum = 8`, `shstrndx = 6`).
 ///
 /// ## Params
 /// - [shdr_off]: File byte offset of the section header table.
@@ -223,13 +116,13 @@ emit_sym(buf: [int], name_off: int, info: int, shndx: int, val: int, size: int) 
 /// 64-byte ELF64 file header.
 emit_ehdr(shdr_off: int) -> [int] {
   h0: [int] = [
-    ELF_MAG0,
-    ELF_MAG1,
-    ELF_MAG2,
-    ELF_MAG3,
-    ELFCLASS64,
-    ELFDATA2LSB,
-    EV_CURRENT,
+    ELF[#mag0],
+    ELF[#mag1],
+    ELF[#mag2],
+    ELF[#mag3],
+    ELF[#class64],
+    ELF[#data2lsb],
+    ELF[#ev_current],
     0,
     0,
     0,
@@ -240,14 +133,14 @@ emit_ehdr(shdr_off: int) -> [int] {
     0,
     0,
   ];
-  h1 = push_u32(push_u16(push_u16(h0, ET_REL), EM_X86_64), EV_CURRENT);
+  h1 = push_u32(push_u16(push_u16(h0, ELF[#et_rel]), ELF[#em_x86_64]), ELF[#ev_current]);
   h2 = push_u32(push_u64(push_u64(push_u64(h1, 0), 0), shdr_off), 0);
   push_u16(
     push_u16(
-      push_u16(push_u16(push_u16(push_u16(h2, ELF64_EHDR_SIZE), 0), 0), ELF64_SHDR_SIZE),
-      ELF64_NUM_SECTIONS,
+      push_u16(push_u16(push_u16(push_u16(h2, ELF[#ehdr_size]), 0), 0), ELF[#shdr_size]),
+      ELF[#num_sections],
     ),
-    SHN_SHSTRTAB,
+    SHN[#shstrtab],
   )
 }
 
@@ -290,42 +183,42 @@ emit_all_shdrs(
   shstr_off: int,
   shstr_len: int,
 ) -> [int] {
-  s0 = emit_shdr(buf, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0);
+  s0 = emit_shdr(buf, 0, SHT[#null], 0, 0, 0, 0, 0, 0, 0);
   s1 = emit_shdr(
     s0,
-    gi(sh_noffs, SH_IDX_TEXT, SHSTR_FALLBACK_TEXT),
-    SHT_PROGBITS,
-    SHF_ALLOC_EXEC,
+    gi(sh_noffs, SH_IDX[#text], SHSTR_FB[#text]),
+    SHT[#progbits],
+    SHF[#alloc_exec],
     text_off,
     text_len,
     0,
     0,
-    ELF_TEXT_ALIGN,
+    ELF[#text_align],
     0,
   );
   s2 = emit_shdr(
     s1,
-    gi(sh_noffs, SH_IDX_RODATA, SHSTR_FALLBACK_RODATA),
-    SHT_PROGBITS,
-    SHF_ALLOC,
+    gi(sh_noffs, SH_IDX[#rodata], SHSTR_FB[#rodata]),
+    SHT[#progbits],
+    SHF[#alloc],
     ro_off,
     ro_len,
     0,
     0,
-    ELF_TEXT_ALIGN,
+    ELF[#text_align],
     0,
   );
   s3 = emit_shdr(
     s2,
-    gi(sh_noffs, SH_IDX_RELA, SHSTR_FALLBACK_RELA),
-    SHT_RELA,
-    SHF_INFO_LINK,
+    gi(sh_noffs, SH_IDX[#rela], SHSTR_FB[#rela]),
+    SHT[#rela],
+    SHF[#info_link],
     rela_off,
     rela_sz,
-    SHN_SYMTAB,
-    SHN_TEXT,
-    ELF_TABLE_ALIGN,
-    ELF64_RELA_SIZE,
+    SHN[#symtab],
+    SHN[#text],
+    ELF[#table_align],
+    ELF[#rela_size],
   );
   emit_table_shdrs(s3, sh_noffs, sym_off, sym_sz, first_global, str_off, str_len, shstr_off, shstr_len)
 }
@@ -344,20 +237,20 @@ local emit_table_shdrs(
 ) -> [int] {
   s4 = emit_shdr(
     s3,
-    gi(sh_noffs, SH_IDX_SYMTAB, SHSTR_FALLBACK_SYMTAB),
-    SHT_SYMTAB,
+    gi(sh_noffs, SH_IDX[#symtab], SHSTR_FB[#symtab]),
+    SHT[#symtab],
     0,
     sym_off,
     sym_sz,
-    SHN_STRTAB,
+    SHN[#strtab],
     first_global,
-    ELF_TABLE_ALIGN,
-    ELF64_SYM_SIZE,
+    ELF[#table_align],
+    ELF[#sym_size],
   );
   s5 = emit_shdr(
     s4,
-    gi(sh_noffs, SH_IDX_STRTAB, SHSTR_FALLBACK_STRTAB),
-    SHT_STRTAB,
+    gi(sh_noffs, SH_IDX[#strtab], SHSTR_FB[#strtab]),
+    SHT[#strtab],
     0,
     str_off,
     str_len,
@@ -368,8 +261,8 @@ local emit_table_shdrs(
   );
   s6 = emit_shdr(
     s5,
-    gi(sh_noffs, SH_IDX_SHSTRTAB, SHSTR_FALLBACK_SHSTRTAB),
-    SHT_STRTAB,
+    gi(sh_noffs, SH_IDX[#shstrtab], SHSTR_FB[#shstrtab]),
+    SHT[#strtab],
     0,
     shstr_off,
     shstr_len,
@@ -380,8 +273,8 @@ local emit_table_shdrs(
   );
   emit_shdr(
     s6,
-    gi(sh_noffs, SH_IDX_GNUSTACK, SHSTR_FALLBACK_GNUSTACK),
-    SHT_PROGBITS,
+    gi(sh_noffs, SH_IDX[#gnustack], SHSTR_FB[#gnustack]),
+    SHT[#progbits],
     0,
     shstr_off + shstr_len,
     0,

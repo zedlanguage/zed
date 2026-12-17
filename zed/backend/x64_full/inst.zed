@@ -4,317 +4,257 @@
 //! Pure module (`PortCaps = []`). Every instruction variant is designed for exact canonical shortest-encoding
 //! round-trip verification (`decode(encode(inst)) == inst`).
 
+/// Architectural 64-bit x86-64 GPR indices (`0..=15`).
+REG = {
+  #rax -> 0,
+  #rcx -> 1,
+  #rdx -> 2,
+  #rbx -> 3,
+  #rsp -> 4,
+  #rbp -> 5,
+  #rsi -> 6,
+  #rdi -> 7,
+  #r8 -> 8,
+  #r9 -> 9,
+  #r10 -> 10,
+  #r11 -> 11,
+  #r12 -> 12,
+  #r13 -> 13,
+  #r14 -> 14,
+  #r15 -> 15,
+};
+
+/// x86-64 condition code indices (`0..=15`).
+CC = {
+  #o -> 0,
+  #no -> 1,
+  #b -> 2,
+  #ae -> 3,
+  #e -> 4,
+  #ne -> 5,
+  #be -> 6,
+  #a -> 7,
+  #s -> 8,
+  #ns -> 9,
+  #p -> 10,
+  #np -> 11,
+  #l -> 12,
+  #ge -> 13,
+  #le -> 14,
+  #g -> 15,
+};
+
+/// Canonical x86-64 instruction opcodes (`0..=69`).
+OP = {
+  #add_rr -> 0,
+  #sub_rr -> 1,
+  #imul_rr -> 2,
+  #and_rr -> 3,
+  #or_rr -> 4,
+  #xor_rr -> 5,
+  #cmp_rr -> 6,
+  #test_rr -> 7,
+  #mov_rr -> 8,
+  #add_ri -> 9,
+  #sub_ri -> 10,
+  #cmp_ri -> 11,
+  #and_ri -> 12,
+  #xor_ri -> 13,
+  #neg_r -> 14,
+  #cqo -> 15,
+  #idiv_r -> 16,
+  #shl_cl -> 17,
+  #sar_cl -> 18,
+  #shr_cl -> 19,
+  #shl_ri -> 20,
+  #sar_ri -> 21,
+  #shr_ri -> 22,
+  #movabs -> 23,
+  #mov_ri32 -> 24,
+  #mov_eax_imm32 -> 25,
+  #setcc -> 26,
+  #movzx_r64_r8 -> 27,
+  #cmovcc -> 28,
+  #push_r -> 29,
+  #pop_r -> 30,
+  #load_mem -> 31,
+  #store_mem -> 32,
+  #store_zero_mem -> 33,
+  #lea_mem -> 34,
+  #lea_rip -> 35,
+  #load_sib -> 36,
+  #addsd -> 37,
+  #subsd -> 38,
+  #mulsd -> 39,
+  #divsd -> 40,
+  #sqrtsd -> 41,
+  #ucomisd -> 42,
+  #cvtsi2sd -> 43,
+  #cvttsd2si -> 44,
+  #movq_xmm_gpr -> 45,
+  #movq_gpr_xmm -> 46,
+  #movsd_rr -> 47,
+  #movsd_load -> 48,
+  #movsd_store -> 49,
+  #movsd_rip -> 50,
+  #xorpd -> 51,
+  #popcnt -> 52,
+  #lzcnt -> 53,
+  #tzcnt -> 54,
+  #pclmulqdq -> 55,
+  #pshufb -> 56,
+  #vxorpd -> 57,
+  #vfmadd213sd -> 58,
+  #vgf2p8affineqb -> 59,
+  #vpermb -> 60,
+  #vpdpbusd_zmm -> 61,
+  #jmp_rel32 -> 62,
+  #jcc_rel32 -> 63,
+  #call_rel32 -> 64,
+  #call_reg -> 65,
+  #jmp_reg -> 66,
+  #ret -> 67,
+  #ud2 -> 68,
+  #nop -> 69,
+};
+
+/// EVEX predication-encoding bit steps and bounds.
+EVEX_PRED = { #z_bit_step -> 8, #max -> 15, #ll_512 -> 2 };
+
+/// Cross-package compatibility exports backed by `REG`, `CC`, and `OP`.
+CC_AE = CC[#ae];
+
+CC_E = CC[#e];
+
+CC_G = CC[#g];
+
+CC_GE = CC[#ge];
+
+CC_L = CC[#l];
+
+CC_LE = CC[#le];
+
+CC_NE = CC[#ne];
+
+CC_NP = CC[#np];
+
+CC_P = CC[#p];
+
+OP_ADD_RI = OP[#add_ri];
+
+OP_ADD_RR = OP[#add_rr];
+
+OP_CALL_REG = OP[#call_reg];
+
+OP_CALL_REL32 = OP[#call_rel32];
+
+OP_CMOVCC = OP[#cmovcc];
+
+OP_CMP_RR = OP[#cmp_rr];
+
+OP_IMUL_RR = OP[#imul_rr];
+
+OP_JCC_REL32 = OP[#jcc_rel32];
+
+OP_JMP_REG = OP[#jmp_reg];
+
+OP_JMP_REL32 = OP[#jmp_rel32];
+
+OP_LEA_MEM = OP[#lea_mem];
+
+OP_LEA_RIP = OP[#lea_rip];
+
+OP_LOAD_MEM = OP[#load_mem];
+
+OP_LOAD_SIB = OP[#load_sib];
+
+OP_LZCNT = OP[#lzcnt];
+
+OP_MOVQ_GPR_XMM = OP[#movq_gpr_xmm];
+
+OP_MOVSD_LOAD = OP[#movsd_load];
+
+OP_MOVSD_RIP = OP[#movsd_rip];
+
+OP_MOVZX_R64_R8 = OP[#movzx_r64_r8];
+
+OP_MOV_RI32 = OP[#mov_ri32];
+
+OP_MOV_RR = OP[#mov_rr];
+
+OP_NEG_R = OP[#neg_r];
+
+OP_NOP = OP[#nop];
+
+OP_PCLMULQDQ = OP[#pclmulqdq];
+
+OP_POPCNT = OP[#popcnt];
+
+OP_POP_R = OP[#pop_r];
+
+OP_PSHUFB = OP[#pshufb];
+
+OP_PUSH_R = OP[#push_r];
+
+OP_RET = OP[#ret];
+
+OP_SETCC = OP[#setcc];
+
+OP_SHL_CL = OP[#shl_cl];
+
+OP_SHL_RI = OP[#shl_ri];
+
+OP_STORE_MEM = OP[#store_mem];
+
+OP_STORE_ZERO_MEM = OP[#store_zero_mem];
+
+OP_SUB_RI = OP[#sub_ri];
+
+OP_SUB_RR = OP[#sub_rr];
+
+OP_TEST_RR = OP[#test_rr];
+
+OP_TZCNT = OP[#tzcnt];
+
+OP_VGF2P8AFFINEQB = OP[#vgf2p8affineqb];
+
+OP_VPDPBUSD_ZMM = OP[#vpdpbusd_zmm];
+
+OP_VPERMB = OP[#vpermb];
+
+OP_XOR_RR = OP[#xor_rr];
+
+REG_R10 = REG[#r10];
+
+REG_R11 = REG[#r11];
+
+REG_R12 = REG[#r12];
+
+REG_R14 = REG[#r14];
+
+REG_R8 = REG[#r8];
+
+REG_RAX = REG[#rax];
+
+REG_RBP = REG[#rbp];
+
+REG_RBX = REG[#rbx];
+
+REG_RCX = REG[#rcx];
+
+REG_RDI = REG[#rdi];
+
+REG_RDX = REG[#rdx];
+
+REG_RSI = REG[#rsi];
+
+REG_RSP = REG[#rsp];
+
 // --- 1. Physical Register Indices (`0..=15`) ---
-
-/// GPR `rax` (`0`).
-REG_RAX = 0;
-
-/// GPR `rcx` (`1`).
-REG_RCX = 1;
-
-/// GPR `rdx` (`2`).
-REG_RDX = 2;
-
-/// GPR `rbx` (`3`, callee-saved).
-REG_RBX = 3;
-
-/// GPR `rsp` (`4`, stack pointer).
-REG_RSP = 4;
-
-/// GPR `rbp` (`5`, frame pointer).
-REG_RBP = 5;
-
-/// GPR `rsi` (`6`, SysV arg 1).
-REG_RSI = 6;
-
-/// GPR `rdi` (`7`, SysV arg 0).
-REG_RDI = 7;
-
-/// GPR `r8` (`8`, SysV arg 4).
-REG_R8 = 8;
-
-/// GPR `r9` (`9`, SysV arg 5).
-REG_R9 = 9;
-
-/// GPR `r10` (`10`, reserved scratch / cycle breaker).
-REG_R10 = 10;
-
-/// GPR `r11` (`11`, reserved scratch / indirect call target).
-REG_R11 = 11;
-
-/// GPR `r12` (`12`, callee-saved).
-REG_R12 = 12;
-
-/// GPR `r13` (`13`, callee-saved).
-REG_R13 = 13;
-
-/// GPR `r14` (`14`, callee-saved).
-REG_R14 = 14;
-
-/// GPR `r15` (`15`, callee-saved).
-REG_R15 = 15;
 
 // --- 2. Condition Code Constants (`0..=15`) ---
 
-/// Condition code `O` (overflow, `0`).
-CC_O = 0;
-
-/// Condition code `NO` (not overflow, `1`).
-CC_NO = 1;
-
-/// Condition code `B` (unsigned below / FP `<`, `2`).
-CC_B = 2;
-
-/// Condition code `AE` (unsigned above-or-equal / FP `>=`, `3`).
-CC_AE = 3;
-
-/// Condition code `E` (equal, `4`).
-CC_E = 4;
-
-/// Condition code `NE` (not equal, `5`).
-CC_NE = 5;
-
-/// Condition code `BE` (unsigned below-or-equal / FP `<=`, `6`).
-CC_BE = 6;
-
-/// Condition code `A` (unsigned above / FP `>`, `7`).
-CC_A = 7;
-
-/// Condition code `S` (sign negative, `8`).
-CC_S = 8;
-
-/// Condition code `NS` (non-negative, `9`).
-CC_NS = 9;
-
-/// Condition code `P` (parity / FP unordered NaN, `10`).
-CC_P = 10;
-
-/// Condition code `NP` (no parity / FP ordered, `11`).
-CC_NP = 11;
-
-/// Condition code `L` (signed less, `12`).
-CC_L = 12;
-
-/// Condition code `GE` (signed greater-or-equal, `13`).
-CC_GE = 13;
-
-/// Condition code `LE` (signed less-or-equal, `14`).
-CC_LE = 14;
-
-/// Condition code `G` (signed greater, `15`).
-CC_G = 15;
-
 // --- 3. Canonical Machine Opcode Tags (`0..=69`) ---
-
-/// `add r64, r64`.
-OP_ADD_RR = 0;
-
-/// `sub r64, r64`.
-OP_SUB_RR = 1;
-
-/// `imul r64, r64`.
-OP_IMUL_RR = 2;
-
-/// `and r64, r64`.
-OP_AND_RR = 3;
-
-/// `or r64, r64`.
-OP_OR_RR = 4;
-
-/// `xor r64, r64`.
-OP_XOR_RR = 5;
-
-/// `cmp r64, r64`.
-OP_CMP_RR = 6;
-
-/// `test r64, r64`.
-OP_TEST_RR = 7;
-
-/// `mov r64, r64`.
-OP_MOV_RR = 8;
-
-/// `add r64, imm8/imm32`.
-OP_ADD_RI = 9;
-
-/// `sub r64, imm8/imm32`.
-OP_SUB_RI = 10;
-
-/// `cmp r64, imm8/imm32`.
-OP_CMP_RI = 11;
-
-/// `and r64, imm8/imm32`.
-OP_AND_RI = 12;
-
-/// `xor r64, imm8/imm32`.
-OP_XOR_RI = 13;
-
-/// `neg r64`.
-OP_NEG_R = 14;
-
-/// `cqo` (sign-extend `rax` into `rdx:rax`).
-OP_CQO = 15;
-
-/// `idiv r64` (signed divide `rdx:rax` by `src`).
-OP_IDIV_R = 16;
-
-/// `shl r64, cl`.
-OP_SHL_CL = 17;
-
-/// `sar r64, cl`.
-OP_SAR_CL = 18;
-
-/// `shr r64, cl`.
-OP_SHR_CL = 19;
-
-/// `shl r64, imm8`.
-OP_SHL_RI = 20;
-
-/// `sar r64, imm8`.
-OP_SAR_RI = 21;
-
-/// `shr r64, imm8`.
-OP_SHR_RI = 22;
-
-/// `movabs r64, imm64`.
-OP_MOVABS = 23;
-
-/// `mov r64, sign_ext(imm32)`.
-OP_MOV_RI32 = 24;
-
-/// `mov eax, imm32` (compact trap code load).
-OP_MOV_EAX_IMM32 = 25;
-
-/// `setcc r8`.
-OP_SETCC = 26;
-
-/// `movzx r64, r8`.
-OP_MOVZX_R64_R8 = 27;
-
-/// `cmovcc r64, r64`.
-OP_CMOVCC = 28;
-
-/// `push r64`.
-OP_PUSH_R = 29;
-
-/// `pop r64`.
-OP_POP_R = 30;
-
-/// `mov r64, [base + disp]`.
-OP_LOAD_MEM = 31;
-
-/// `mov [base + disp], r64`.
-OP_STORE_MEM = 32;
-
-/// `mov qword ptr [base + disp], 0`.
-OP_STORE_ZERO_MEM = 33;
-
-/// `lea r64, [base + disp]`.
-OP_LEA_MEM = 34;
-
-/// `lea r64, [rip + disp32]`.
-OP_LEA_RIP = 35;
-
-/// `mov r64, [base + index*(1<<scale) + disp]`.
-OP_LOAD_SIB = 36;
-
-/// `addsd xmm, xmm`.
-OP_ADDSD = 37;
-
-/// `subsd xmm, xmm`.
-OP_SUBSD = 38;
-
-/// `mulsd xmm, xmm`.
-OP_MULSD = 39;
-
-/// `divsd xmm, xmm`.
-OP_DIVSD = 40;
-
-/// `sqrtsd xmm, xmm`.
-OP_SQRTSD = 41;
-
-/// `ucomisd xmm, xmm`.
-OP_UCOMISD = 42;
-
-/// `cvtsi2sd xmm, r64`.
-OP_CVTSI2SD = 43;
-
-/// `cvttsd2si r64, xmm`.
-OP_CVTTSD2SI = 44;
-
-/// `movq xmm, r64`.
-OP_MOVQ_XMM_GPR = 45;
-
-/// `movq r64, xmm`.
-OP_MOVQ_GPR_XMM = 46;
-
-/// `movsd xmm, xmm`.
-OP_MOVSD_RR = 47;
-
-/// `movsd xmm, [base + disp]`.
-OP_MOVSD_LOAD = 48;
-
-/// `movsd [base + disp], xmm`.
-OP_MOVSD_STORE = 49;
-
-/// `movsd xmm, [rip + disp32]`.
-OP_MOVSD_RIP = 50;
-
-/// `xorpd xmm, xmm`.
-OP_XORPD = 51;
-
-/// `popcnt r64, r64` (`v2+`).
-OP_POPCNT = 52;
-
-/// `lzcnt r64, r64` (`v3+`).
-OP_LZCNT = 53;
-
-/// `tzcnt r64, r64` (`v3+`).
-OP_TZCNT = 54;
-
-/// `pclmulqdq xmm, xmm, imm8` (`v2+`).
-OP_PCLMULQDQ = 55;
-
-/// `pshufb xmm, xmm` (`v2+`, `SSSE3`).
-OP_PSHUFB = 56;
-
-/// `vxorpd xmm, xmm, xmm` (2-byte or 3-byte VEX, `AVX`).
-OP_VXORPD = 57;
-
-/// `vfmadd213sd xmm, xmm, xmm` (3-byte VEX, `v3+` `FMA`).
-OP_VFMADD213SD = 58;
-
-/// `vgf2p8affineqb xmm/ymm/zmm, ..., imm8` (4-byte EVEX, `scale` = `LL`, `cc` = opmask predication; `GFNI`).
-OP_VGF2P8AFFINEQB = 59;
-
-/// `vpermb xmm/ymm/zmm, ...` (4-byte EVEX, `scale` = `LL`, `cc` = opmask predication; `AVX512VBMI`).
-OP_VPERMB = 60;
-
-/// `vpdpbusd zmm, zmm, zmm` (4-byte EVEX 512-bit only, `scale = 0`, `cc` = opmask predication; `v4+`).
-OP_VPDPBUSD_ZMM = 61;
-
-/// `jmp rel32`.
-OP_JMP_REL32 = 62;
-
-/// `jcc rel32`.
-OP_JCC_REL32 = 63;
-
-/// `call rel32`.
-OP_CALL_REL32 = 64;
-
-/// `call r64`.
-OP_CALL_REG = 65;
-
-/// `jmp r64`.
-OP_JMP_REG = 66;
-
-/// `ret`.
-OP_RET = 67;
-
-/// `ud2`.
-OP_UD2 = 68;
-
-/// `nop`.
-OP_NOP = 69;
 
 // --- 4. Canonical Instruction Struct & Constructors ---
 
@@ -445,27 +385,18 @@ x64_inst_eq(a: X64Inst, b: X64Inst) -> bool = a.op == b.op
 
 // --- 5. EVEX Lane Width (`LL`) & Opmask Predication (`aaa`, `z`) ---
 
-/// Bit multiplier for EVEX zeroing-masking flag `{z}` (`8`).
-EVEX_Z_BIT_STEP = 8;
-
-/// Maximum packed EVEX predicate (`aaa + 8 * z`, `15`).
-EVEX_PRED_MAX = 15;
-
-/// EVEX `LL` lane-width code for 512-bit ZMM vectors (`2`).
-local INST_EVEX_LL_512 = 2;
-
 /// Packs EVEX opmask register [aaa] (`k0..k7`, `0` = unmasked) and zeroing bit [z] into `aaa + 8 * z`.
-evex_pred_pack(aaa: int, z: int) -> int = aaa + z * EVEX_Z_BIT_STEP;
+evex_pred_pack(aaa: int, z: int) -> int = aaa + z * EVEX_PRED[#z_bit_step];
 
 /// Returns `true` iff packed predication [pred] is canonical (`aaa` in `0..=7`; `z = 1` needs `aaa != 0`).
-evex_pred_ok(pred: int) -> bool = pred >= 0 && pred <= EVEX_PRED_MAX && pred != EVEX_Z_BIT_STEP;
+evex_pred_ok(pred: int) -> bool = pred >= 0 && pred <= EVEX_PRED[#max] && pred != EVEX_PRED[#z_bit_step];
 
 /// Returns the EVEX `LL` lane width of [i] (`OP_VPDPBUSD_ZMM` is ZMM-only, so its `LL` is fixed at `2`).
-evex_inst_ll(i: X64Inst) -> int = if i.op == OP_VPDPBUSD_ZMM then INST_EVEX_LL_512 else i.scale;
+evex_inst_ll(i: X64Inst) -> int = if i.op == OP[#vpdpbusd_zmm] then EVEX_PRED[#ll_512] else i.scale;
 
 /// Returns `true` iff EVEX [i] carries canonical lane width and predication fields.
 evex_inst_ok(i: X64Inst) -> bool = evex_pred_ok(i.cc)
-  && (if i.op == OP_VPDPBUSD_ZMM then i.scale == 0 else i.scale >= 0 && i.scale <= INST_EVEX_LL_512);
+  && (if i.op == OP[#vpdpbusd_zmm] then i.scale == 0 else i.scale >= 0 && i.scale <= EVEX_PRED[#ll_512]);
 
 /// Constructs a register-register EVEX [X64Inst] with independent lane width [ll] and opmask predication.
 ///

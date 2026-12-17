@@ -4,41 +4,16 @@
 //! Pure module (`PortCaps = []`). Validates block layout, SSA value references, phi edge types, tail-call
 //! SysV register limits, Lemire ISA feature gates, and `#secret` flow.
 
-import x64_abi_consts.{SYSV_GPR_ARG_MAX, SYSV_XMM_ARG_MAX};
+import x64_abi_consts.{ABI};
 
-import x64_enc_consts.{CC_MAX};
+import x64_enc_consts.{REGBITS};
 
 import bytes_util.{fill_ints, fits_i32, gi};
 
 import ir.{
-  IR_BLOCK_PARAM,
-  IR_BR_IF,
-  IR_CALL_INDIRECT,
-  IR_CALL_WORD,
-  IR_CMP,
-  IR_DIV,
-  IR_FADD,
-  IR_FCMP,
-  IR_FMA,
-  IR_JMP,
-  IR_LOAD_I64,
-  IR_LZCNT,
-  IR_MOD,
-  IR_PARAM,
-  IR_POPCNT,
-  IR_RODATA_LUT_LOAD,
-  IR_SAR,
-  IR_SHL,
-  IR_SHR,
-  IR_STORE_I64,
-  IR_TAIL_CALL,
-  IR_TAIL_CALL_INDIRECT,
-  IR_TZCNT,
-  IR_WORD_HI,
+  IR,
   IrFunc,
-  TY_F64,
-  TY_I64,
-  TY_WORD_PTR,
+  TY,
   ir_is_call,
   ir_is_term,
   ir_op_valid,
@@ -51,7 +26,7 @@ import ir.{
 
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates, ir_op_types_ok};
 
-import isa_tiers.{FEAT_BMI1, FEAT_LZCNT, FEAT_POPCNT, isa_has_features};
+import isa_tiers.{FEAT, isa_has_features};
 
 /// Typed empty integer array fallback for proven-in-bounds `.set` updates.
 local EMPTY_I: [int] = [];
@@ -85,12 +60,12 @@ ir_build_block_map(fn: IrFunc) -> [int] | #invalidIr {
           idx = bs + k;
           op = gi(fn.ops, idx, -1);
           is_last = k + 1 == bl;
-          is_param = op == IR_PARAM || op == IR_BLOCK_PARAM;
+          is_param = op == IR[#param] || op == IR[#block_param];
           bad_t = is_last && !ir_is_term(op) || !is_last && ir_is_term(op);
           if !ir_op_valid(op)
             || bad_t
-            || op == IR_PARAM && b != 0
-            || op == IR_BLOCK_PARAM && b == 0
+            || op == IR[#param] && b != 0
+            || op == IR[#block_param] && b == 0
             || is_param && seen_non_param {
             iok' = false;
           } else {
@@ -138,14 +113,14 @@ local ir_check_call_slice(
       while k < len && ok;
       av = gi(fn.call_args, start + k, -1);
       bad = av < 0 || av >= n || !dom_use_ok(dom, vblk, av, cur_i) || !ir_produces_val(gi(fn.ops, av, -1));
-      is_f64 = !bad && gi(fn.types, av, TY_I64) == TY_F64;
+      is_f64 = !bad && gi(fn.types, av, TY[#i64]) == TY[#f64];
       if bad {
         ok' = false;
       };
       xmms' = xmms + (if is_f64 then 1 else 0);
       gprs' = gprs + (if !bad && !is_f64 then 1 else 0);
     };
-    cs.ok && (!is_tail || cs.gprs <= SYSV_GPR_ARG_MAX && cs.xmms <= SYSV_XMM_ARG_MAX)
+    cs.ok && (!is_tail || cs.gprs <= ABI[#sysv_gpr_arg_max] && cs.xmms <= ABI[#sysv_xmm_arg_max])
   }
 }
 
@@ -160,7 +135,7 @@ local ir_count_block_params(fn: IrFunc) -> [int] {
     cnt = loop k {
       initial .c = 0;
       while k < bl;
-      if gi(fn.ops, bs + k, -1) == IR_BLOCK_PARAM {
+      if gi(fn.ops, bs + k, -1) == IR[#block_param] {
         c' = c + 1;
       };
     }.c;
@@ -194,9 +169,9 @@ local ir_check_jmp_slice(
       while k < len && ok;
       dv = gi(fn.phi_dsts, start + k, -1);
       sv = gi(fn.phi_srcs, start + k, -1);
-      d_ok = dv >= 0 && dv < n && gi(fn.ops, dv, -1) == IR_BLOCK_PARAM && gi(vblk, dv, -1) == tgt;
+      d_ok = dv >= 0 && dv < n && gi(fn.ops, dv, -1) == IR[#block_param] && gi(vblk, dv, -1) == tgt;
       s_ok = dom_use_ok(dom, vblk, sv, jmp_idx) && ir_produces_val(gi(fn.ops, sv, -1));
-      ty_ok = (gi(fn.types, dv, 0) == TY_F64) == (gi(fn.types, sv, 0) == TY_F64);
+      ty_ok = (gi(fn.types, dv, 0) == TY[#f64]) == (gi(fn.types, sv, 0) == TY[#f64]);
       dup = (seen.get(dv) else #notFound -> 0) != 0;
       if !d_ok || !s_ok || !ty_ok || dup {
         ok' = false;
@@ -221,7 +196,7 @@ local ir_check_operands(fn: IrFunc, vblk: [int], dom: DomTree, bp_cnt: [int]) ->
     u2 = gi(fn.a2, i, -1);
     im = gi(fn.imm, i, 0);
     s = gi(fn.secret, i, -1);
-    bad_ty = ty < TY_I64 || ty > TY_WORD_PTR || s != 0 && s != 1;
+    bad_ty = ty < TY[#i64] || ty > TY[#word_ptr] || s != 0 && s != 1;
     bad_a0 = ir_uses_a0(op) && (u0 < 0 || u0 >= n || !ir_produces_val(gi(fn.ops, u0, -1)));
     bad_a1 = ir_uses_a1(op) && (u1 < 0 || u1 >= n || !ir_produces_val(gi(fn.ops, u1, -1)));
     bad_a2 = ir_uses_a2(op) && (u2 < 0 || u2 >= n || !ir_produces_val(gi(fn.ops, u2, -1)));
@@ -229,17 +204,17 @@ local ir_check_operands(fn: IrFunc, vblk: [int], dom: DomTree, bp_cnt: [int]) ->
       || ir_uses_a1(op) && !dom_use_ok(dom, vblk, u1, i)
       || ir_uses_a2(op) && !dom_use_ok(dom, vblk, u2, i);
     bad_cls = !bad_ty && !bad_a0 && !bad_a1 && !bad_a2 && !ir_op_types_ok(fn, i);
-    bad_wh = op == IR_WORD_HI && (u0 != i - 1 || gi(fn.ops, u0, -1) != IR_CALL_WORD);
-    bad_cc = (op == IR_CMP || op == IR_FCMP) && (u2 < 0 || u2 > CC_MAX);
-    bad_disp = (op == IR_LOAD_I64 || op == IR_STORE_I64) && !fits_i32(im);
-    bad_feat = op == IR_POPCNT && !isa_has_features(fn.host_features, FEAT_POPCNT)
-      || op == IR_LZCNT && !isa_has_features(fn.host_features, FEAT_LZCNT)
-      || op == IR_TZCNT && !isa_has_features(fn.host_features, FEAT_BMI1);
-    bad_br = op == IR_BR_IF
+    bad_wh = op == IR[#word_hi] && (u0 != i - 1 || gi(fn.ops, u0, -1) != IR[#call_word]);
+    bad_cc = (op == IR[#cmp] || op == IR[#fcmp]) && (u2 < 0 || u2 > REGBITS[#cc_max]);
+    bad_disp = (op == IR[#load_i64] || op == IR[#store_i64]) && !fits_i32(im);
+    bad_feat = op == IR[#popcnt] && !isa_has_features(fn.host_features, FEAT[#popcnt])
+      || op == IR[#lzcnt] && !isa_has_features(fn.host_features, FEAT[#lzcnt])
+      || op == IR[#tzcnt] && !isa_has_features(fn.host_features, FEAT[#bmi1]);
+    bad_br = op == IR[#br_if]
       && (u1 < 0 || u1 >= nb || u2 < 0 || u2 >= nb || gi(bp_cnt, u1, -1) != 0 || gi(bp_cnt, u2, -1) != 0);
-    is_tail = op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT;
+    is_tail = op == IR[#tail_call] || op == IR[#tail_call_indirect];
     bad_ca = ir_uses_call_args(op) && !ir_check_call_slice(fn, vblk, dom, i, u1, u2, is_tail);
-    bad_jmp = op == IR_JMP && !ir_check_jmp_slice(fn, vblk, dom, bp_cnt, i, u0, u1, u2);
+    bad_jmp = op == IR[#jmp] && !ir_check_jmp_slice(fn, vblk, dom, bp_cnt, i, u0, u1, u2);
     if bad_ty
       || bad_a0
       || bad_a1
@@ -282,24 +257,24 @@ local ir_secret_edges(fn: IrFunc) -> ([int], [int]) {
     ft = !ir_is_term(op);
     e3 = if ft then e2.push(m_in) else e2;
     d3 = if ft then d2.push(m_nx) else d2;
-    b0_a = if op == IR_BR_IF then gi(fn.a1, i, -1) else -1;
-    b0 = if op == IR_JMP then gi(fn.a0, i, -1) else b0_a;
+    b0_a = if op == IR[#br_if] then gi(fn.a1, i, -1) else -1;
+    b0 = if op == IR[#jmp] then gi(fn.a0, i, -1) else b0_a;
     s_b0 = if b0 >= 0 && b0 < nb then gi(fn.block_start, b0, -1) else -1;
     e4 = if s_b0 >= 0 && s_b0 < n then e3.push(m_in) else e3;
     d4 = if s_b0 >= 0 && s_b0 < n then d3.push(n + s_b0) else d3;
-    b1 = if op == IR_BR_IF then gi(fn.a2, i, -1) else -1;
+    b1 = if op == IR[#br_if] then gi(fn.a2, i, -1) else -1;
     s_b1 = if b1 >= 0 && b1 < nb then gi(fn.block_start, b1, -1) else -1;
     e5 = if s_b1 >= 0 && s_b1 < n then e4.push(m_in) else e4;
     d5 = if s_b1 >= 0 && s_b1 < n then d4.push(n + s_b1) else d4;
     is_cm = ir_is_call(op);
-    rd_m = op == IR_LOAD_I64 || is_cm;
+    rd_m = op == IR[#load_i64] || is_cm;
     e6 = if rd_m then e5.push(m_in) else e5;
     d6 = if rd_m then d5.push(i) else d5;
-    wr_m = op == IR_STORE_I64 || is_cm;
-    w_src = if op == IR_STORE_I64 then gi(fn.a1, i, 0) else i;
+    wr_m = op == IR[#store_i64] || is_cm;
+    w_src = if op == IR[#store_i64] then gi(fn.a1, i, 0) else i;
     em = if wr_m then e6.push(w_src) else e6;
     dm = if wr_m then d6.push(m_nx) else d6;
-    is_phi = op == IR_JMP;
+    is_phi = op == IR[#jmp];
     ln = if is_phi || pv && ir_uses_call_args(op) then gi(fn.a2, i, 0) else 0;
     base = gi(fn.a1, i, 0);
     inner = loop k {
@@ -395,13 +370,13 @@ local ir_check_cryptosafe(fn: IrFunc, taint: [int]) -> bool {
     t0 = ir_uses_a0(op) && gi(taint, gi(fn.a0, i, 0), 0) != 0;
     t1 = ir_uses_a1(op) && gi(taint, gi(fn.a1, i, 0), 0) != 0;
     t2 = ir_uses_a2(op) && gi(taint, gi(fn.a2, i, 0), 0) != 0;
-    bad_div = op == IR_DIV || op == IR_MOD;
-    bad_bit = op == IR_POPCNT || op == IR_LZCNT || op == IR_TZCNT;
-    bad_sh = (op == IR_SHL || op == IR_SAR || op == IR_SHR) && t1;
-    bad_br = op == IR_BR_IF && t0;
-    bad_mem = (op == IR_LOAD_I64 || op == IR_STORE_I64 || op == IR_RODATA_LUT_LOAD) && t0;
-    bad_fp = op >= IR_FADD && op <= IR_FMA && (t0 || t1 || t2);
-    bad_ind = (op == IR_CALL_INDIRECT || op == IR_TAIL_CALL_INDIRECT) && t0;
+    bad_div = op == IR[#div] || op == IR[#mod];
+    bad_bit = op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt];
+    bad_sh = (op == IR[#shl] || op == IR[#sar] || op == IR[#shr]) && t1;
+    bad_br = op == IR[#br_if] && t0;
+    bad_mem = (op == IR[#load_i64] || op == IR[#store_i64] || op == IR[#rodata_lut_load]) && t0;
+    bad_fp = op >= IR[#fadd] && op <= IR[#fma] && (t0 || t1 || t2);
+    bad_ind = (op == IR[#call_indirect] || op == IR[#tail_call_indirect]) && t0;
     if bad_div || bad_bit || bad_sh || bad_br || bad_mem || bad_fp || bad_ind {
       ok' = false;
     };

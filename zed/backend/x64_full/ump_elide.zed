@@ -12,97 +12,54 @@
 
 import bytes_util.{gi, patch_i32};
 
-import inst.{
-  CC_E,
-  CC_NE,
-  OP_CALL_REL32,
-  OP_CMP_RI,
-  OP_JCC_REL32,
-  OP_JMP_REL32,
-  OP_LOAD_MEM,
-  OP_MOV_RI32,
-  OP_MOV_RR,
-  OP_STORE_MEM,
-  OP_SUB_RI,
-  REG_R10,
-  REG_RAX,
-  REG_RDI,
-  inst_mem,
-  inst_ri,
-  inst_rr,
-  mk_inst,
-};
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
 
 import par_copy.{emit1};
 
-import x64_abi_consts.{RELOC_PC32_ADDEND};
+import x64_abi_consts.{ABI};
 
-import x64_enc_consts.{IMM32_BYTES};
+import x64_enc_consts.{WIDTH};
+
+/// UMP-1C relocation kinds, drop-plan codes, and inline RC decrement encoding constants.
+UMP_K = {
+  #reloc_plt32 -> 4,
+  #sym_drop_unique -> -20,
+  #sym_drop_dynamic -> -21,
+  #sym_cow_clone -> -22,
+  #sym_inc_rc -> -23,
+  #sym_alloc -> -24,
+  #sym_assert_unique -> -25,
+  #rc_header_off -> 0,
+  #rc_step_one -> 1,
+  #rc_unique_one -> 1,
+  #rc_zero -> 0,
+  #max_drop_mask_slots -> 62,
+  #rex_w -> 72,
+  #rex_b -> 1,
+  #op_alu_rm64_imm8 -> 131,
+  #modrm_ext_sub -> 40,
+  #modrm_mod_disp8 -> 64,
+  #sib_no_index_rsp -> 36,
+  #reg_lo3_mask -> 7,
+  #reg_ext_base -> 8,
+  #rm_needs_sib -> 4,
+  #rm_needs_disp8 -> 5,
+  #disp8_zero -> 0,
+  #drop_dynamic -> 0,
+  #drop_unique -> 1,
+  #drop_shared -> 2,
+};
+
+/// Cross-package compatibility exports backed by the canonical constant maps.
+RELOC_SYM_DROP_UNIQUE = UMP_K[#sym_drop_unique];
+
+UMP_DROP_DYNAMIC = UMP_K[#drop_dynamic];
+
+UMP_DROP_UNIQUE = UMP_K[#drop_unique];
+
+UMP_DROP_SHARED = UMP_K[#drop_shared];
 
 // --- 1. ABI, Encoding, and Relocation Constants ---
-
-/// ELF64 `R_X86_64_PLT32` relocation kind (`4`).
-UMP_RELOC_PLT32 = 4;
-
-/// Sentinel relocation symbol ID for `zed_rt_drop_unique` (`-20`).
-RELOC_SYM_DROP_UNIQUE = -20;
-
-/// Sentinel relocation symbol ID for `zed_rt_drop_dynamic` (`-21`).
-RELOC_SYM_DROP_DYNAMIC = -21;
-
-/// Sentinel relocation symbol ID for `zed_rt_cow_clone` (`-22`).
-RELOC_SYM_COW_CLONE = -22;
-
-/// Sentinel relocation symbol ID for `zed_rt_inc_rc` (`-23`).
-RELOC_SYM_INC_RC = -23;
-
-/// Sentinel relocation symbol ID for `zed_rt_alloc` (`-24`).
-RELOC_SYM_ALLOC = -24;
-
-/// Sentinel relocation symbol ID for `zed_rt_assert_unique` (`-25`).
-RELOC_SYM_ASSERT_UNIQUE = -25;
-
-/// Header byte offset of the Perceus reference count word (`0`).
-UMP_RC_HEADER_OFF = 0;
-
-local RC_STEP_ONE = 1;
-
-local RC_UNIQUE_ONE = 1;
-
-local RC_ZERO = 0;
-
-local MAX_DROP_MASK_SLOTS = 62;
-
-local X64_REX_W = 72;
-
-local X64_REX_B = 1;
-
-local X64_OP_ALU_RM64_IMM8 = 131;
-
-local X64_MODRM_EXT_SUB = 40;
-
-local X64_MODRM_MOD_DISP8 = 64;
-
-local X64_SIB_NO_INDEX_RSP = 36;
-
-local REG_LO3_MASK = 7;
-
-local REG_EXT_BASE = 8;
-
-local RM_NEEDS_SIB = 4;
-
-local RM_NEEDS_DISP8 = 5;
-
-local DISP8_ZERO = 0;
-
-/// Drop cardinality tag: dynamic (`rc >= 1`, `0`).
-UMP_DROP_DYNAMIC = 0;
-
-/// Drop cardinality tag: certified `Unique` (`rc == 1`, `1`).
-UMP_DROP_UNIQUE = 1;
-
-/// Drop cardinality tag: certified `KnownShared` (`rc >= 2`, `2`).
-UMP_DROP_SHARED = 2;
 
 // --- 2. Certified Plan & Lowering Output Structures ---
 
@@ -173,17 +130,17 @@ ump_node_dynamic() -> UmpNodeElision = UmpNodeElision(
 );
 
 /// Resolves a UMP runtime relocation sentinel ID (`-20..=-25`) to its C ABI symbol name.
-ump_reloc_sym_name(sym: int) -> Utf8String = if sym == RELOC_SYM_DROP_UNIQUE {
+ump_reloc_sym_name(sym: int) -> Utf8String = if sym == UMP_K[#sym_drop_unique] {
   "zed_rt_drop_unique"
-} else if sym == RELOC_SYM_DROP_DYNAMIC { "zed_rt_drop_dynamic" } else if sym == RELOC_SYM_COW_CLONE {
+} else if sym == UMP_K[#sym_drop_dynamic] { "zed_rt_drop_dynamic" } else if sym == UMP_K[#sym_cow_clone] {
   "zed_rt_cow_clone"
-} else if sym == RELOC_SYM_INC_RC { "zed_rt_inc_rc" } else if sym == RELOC_SYM_ALLOC {
+} else if sym == UMP_K[#sym_inc_rc] { "zed_rt_inc_rc" } else if sym == UMP_K[#sym_alloc] {
   "zed_rt_alloc"
-} else if sym == RELOC_SYM_ASSERT_UNIQUE { "zed_rt_assert_unique" } else { "" };
+} else if sym == UMP_K[#sym_assert_unique] { "zed_rt_assert_unique" } else { "" };
 
 /// Returns `true` iff bit [idx] is set in [mask] (`0 <= idx < 62`).
 local mask_has_bit(mask: int, idx: int) -> bool = idx >= 0
-  && idx < MAX_DROP_MASK_SLOTS
+  && idx < UMP_K[#max_drop_mask_slots]
   && bitAnd(mask, shl(1, idx)) != 0;
 
 /// Classifies drop slot [idx], failing closed to [UMP_DROP_DYNAMIC] whenever [in_crypto] is `true`.
@@ -192,45 +149,46 @@ local classify_drop_kind(
   shared_mask: int,
   idx: int,
   in_crypto: bool,
-) -> int = if in_crypto { UMP_DROP_DYNAMIC } else if mask_has_bit(unique_mask, idx) {
-  UMP_DROP_UNIQUE
-} else if mask_has_bit(shared_mask, idx) { UMP_DROP_SHARED } else { UMP_DROP_DYNAMIC };
+) -> int = if in_crypto { UMP_K[#drop_dynamic] } else if mask_has_bit(unique_mask, idx) {
+  UMP_K[#drop_unique]
+} else if mask_has_bit(shared_mask, idx) { UMP_K[#drop_shared] } else { UMP_K[#drop_dynamic] };
 
 /// Appends one `R_X86_64_PLT32` call instruction targeting sentinel [sym].
 local emit_plt_call(o: UmpEmitOut, sym: int) -> UmpEmitOut {
-  b1 = emit1(o.buf, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
+  b1 = emit1(o.buf, mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
   o with {
     buf = b1,
-    rel_offs = o.rel_offs.push(b1.len - IMM32_BYTES),
-    rel_kinds = o.rel_kinds.push(UMP_RELOC_PLT32),
+    rel_offs = o.rel_offs.push(b1.len - WIDTH[#imm32_bytes]),
+    rel_kinds = o.rel_kinds.push(UMP_K[#reloc_plt32]),
     rel_syms = o.rel_syms.push(sym),
-    rel_adds = o.rel_adds.push(RELOC_PC32_ADDEND),
+    rel_adds = o.rel_adds.push(ABI[#reloc_pc32_addend]),
   }
 }
 
 /// Moves [src_reg] into `rdi` (no-op when already in `rdi`).
-local emit_arg0(buf: [int], src_reg: int) -> [int] = if src_reg == REG_RDI { buf } else {
-  emit1(buf, inst_rr(OP_MOV_RR, REG_RDI, src_reg))
+local emit_arg0(buf: [int], src_reg: int) -> [int] = if src_reg == REG[#rdi] { buf } else {
+  emit1(buf, inst_rr(OP[#mov_rr], REG[#rdi], src_reg))
 };
 
 /// Emits optional `ZED_RT_ASSERT_UNIQUE` poison check (`mov rdi, ptr; call zed_rt_assert_unique`).
 emit_x64_assert_unique(o: UmpEmitOut, ptr_reg: int, poison_assert: bool) -> UmpEmitOut = if !poison_assert {
   o
 } else {
-  o1 = emit_plt_call(o with { buf = emit_arg0(o.buf, ptr_reg) }, RELOC_SYM_ASSERT_UNIQUE);
+  o1 = emit_plt_call(o with { buf = emit_arg0(o.buf, ptr_reg) }, UMP_K[#sym_assert_unique]);
   o1 with { assert_unique_calls = o1.assert_unique_calls + 1 }
 };
 
 /// Emits bare non-branching `sub qword [ptr_reg + 0], 1` (`REX.W 83 /5 01`, 4–5 bytes).
 local emit_sub_qword_mem_imm1(buf: [int], ptr_reg: int) -> [int] {
-  rex = if ptr_reg >= REG_EXT_BASE then bitOr(X64_REX_W, X64_REX_B) else X64_REX_W;
-  rm = bitAnd(ptr_reg, REG_LO3_MASK);
-  b1 = buf.push(rex).push(X64_OP_ALU_RM64_IMM8);
-  b2 = if rm == RM_NEEDS_SIB { b1.push(bitOr(X64_MODRM_EXT_SUB, rm)).push(X64_SIB_NO_INDEX_RSP) } else if rm
-    == RM_NEEDS_DISP8 {
-    b1.push(bitOr(bitOr(X64_MODRM_MOD_DISP8, X64_MODRM_EXT_SUB), rm)).push(DISP8_ZERO)
-  } else { b1.push(bitOr(X64_MODRM_EXT_SUB, rm)) };
-  b2.push(RC_STEP_ONE)
+  rex = if ptr_reg >= UMP_K[#reg_ext_base] then bitOr(UMP_K[#rex_w], UMP_K[#rex_b]) else UMP_K[#rex_w];
+  rm = bitAnd(ptr_reg, UMP_K[#reg_lo3_mask]);
+  b1 = buf.push(rex).push(UMP_K[#op_alu_rm64_imm8]);
+  b2 = if rm == UMP_K[#rm_needs_sib] {
+    b1.push(bitOr(UMP_K[#modrm_ext_sub], rm)).push(UMP_K[#sib_no_index_rsp])
+  } else if rm == UMP_K[#rm_needs_disp8] {
+    b1.push(bitOr(bitOr(UMP_K[#modrm_mod_disp8], UMP_K[#modrm_ext_sub]), rm)).push(UMP_K[#disp8_zero])
+  } else { b1.push(bitOr(UMP_K[#modrm_ext_sub], rm)) };
+  b2.push(UMP_K[#rc_step_one])
 }
 
 // --- 4. Per-Operation Static Perceus Lowering (x86-64) ---
@@ -244,22 +202,22 @@ emit_x64_drop(
   in_crypto: bool,
   poison_assert: bool,
 ) -> UmpEmitOut {
-  eff = if in_crypto then UMP_DROP_DYNAMIC else drop_kind;
-  if eff == UMP_DROP_UNIQUE {
+  eff = if in_crypto then UMP_K[#drop_dynamic] else drop_kind;
+  if eff == UMP_K[#drop_unique] {
     o0 = emit_x64_assert_unique(o, ptr_reg, poison_assert);
-    o1 = emit_plt_call(o0 with { buf = emit_arg0(o0.buf, ptr_reg) }, RELOC_SYM_DROP_UNIQUE);
+    o1 = emit_plt_call(o0 with { buf = emit_arg0(o0.buf, ptr_reg) }, UMP_K[#sym_drop_unique]);
     o1 with { unique_elisions = o1.unique_elisions + 1 }
-  } else if eff == UMP_DROP_SHARED {
+  } else if eff == UMP_K[#drop_shared] {
     o with { buf = emit_sub_qword_mem_imm1(o.buf, ptr_reg), shared_elisions = o.shared_elisions + 1 }
   } else {
-    b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, REG_R10, ptr_reg, UMP_RC_HEADER_OFF));
-    b2 = emit1(b1, inst_ri(OP_SUB_RI, REG_R10, RC_STEP_ONE));
-    b3 = emit1(b2, inst_mem(OP_STORE_MEM, ptr_reg, REG_R10, UMP_RC_HEADER_OFF));
-    b4 = emit1(b3, inst_ri(OP_CMP_RI, REG_R10, RC_ZERO));
-    b5 = emit1(b4, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-    jcc_off = b5.len - IMM32_BYTES;
-    o1 = emit_plt_call(o with { buf = emit_arg0(b5, ptr_reg) }, RELOC_SYM_DROP_DYNAMIC);
-    patched = patch_i32(o1.buf, jcc_off, o1.buf.len - (jcc_off + IMM32_BYTES));
+    b1 = emit1(o.buf, inst_mem(OP[#load_mem], REG[#r10], ptr_reg, UMP_K[#rc_header_off]));
+    b2 = emit1(b1, inst_ri(OP[#sub_ri], REG[#r10], UMP_K[#rc_step_one]));
+    b3 = emit1(b2, inst_mem(OP[#store_mem], ptr_reg, REG[#r10], UMP_K[#rc_header_off]));
+    b4 = emit1(b3, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_zero]));
+    b5 = emit1(b4, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    jcc_off = b5.len - WIDTH[#imm32_bytes];
+    o1 = emit_plt_call(o with { buf = emit_arg0(b5, ptr_reg) }, UMP_K[#sym_drop_dynamic]);
+    patched = patch_i32(o1.buf, jcc_off, o1.buf.len - (jcc_off + WIDTH[#imm32_bytes]));
     o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
   }
 }
@@ -275,13 +233,13 @@ emit_x64_cow_guard(
   o0 = emit_x64_assert_unique(o, ptr_reg, poison_assert);
   o0 with { cow_elisions = o0.cow_elisions + 1 }
 } else {
-  b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, REG_R10, ptr_reg, UMP_RC_HEADER_OFF));
-  b2 = emit1(b1, inst_ri(OP_CMP_RI, REG_R10, RC_UNIQUE_ONE));
-  b3 = emit1(b2, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
-  jcc_off = b3.len - IMM32_BYTES;
-  o1 = emit_plt_call(o with { buf = emit_arg0(b3, ptr_reg) }, RELOC_SYM_COW_CLONE);
-  b_mv = if ptr_reg == REG_RAX then o1.buf else emit1(o1.buf, inst_rr(OP_MOV_RR, ptr_reg, REG_RAX));
-  patched = patch_i32(b_mv, jcc_off, b_mv.len - (jcc_off + IMM32_BYTES));
+  b1 = emit1(o.buf, inst_mem(OP[#load_mem], REG[#r10], ptr_reg, UMP_K[#rc_header_off]));
+  b2 = emit1(b1, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
+  b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+  jcc_off = b3.len - WIDTH[#imm32_bytes];
+  o1 = emit_plt_call(o with { buf = emit_arg0(b3, ptr_reg) }, UMP_K[#sym_cow_clone]);
+  b_mv = if ptr_reg == REG[#rax] then o1.buf else emit1(o1.buf, inst_rr(OP[#mov_rr], ptr_reg, REG[#rax]));
+  patched = patch_i32(b_mv, jcc_off, b_mv.len - (jcc_off + WIDTH[#imm32_bytes]));
   o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
 };
 
@@ -296,23 +254,23 @@ emit_x64_try_reuse(
   poison_assert: bool,
 ) -> UmpEmitOut = if !in_crypto && plan.unconditional_reuse {
   o0 = emit_x64_assert_unique(o, src_reg, poison_assert);
-  b1 = if dst_reg == src_reg then o0.buf else emit1(o0.buf, inst_rr(OP_MOV_RR, dst_reg, src_reg));
+  b1 = if dst_reg == src_reg then o0.buf else emit1(o0.buf, inst_rr(OP[#mov_rr], dst_reg, src_reg));
   o0 with { buf = b1, reuse_elisions = o0.reuse_elisions + 1 }
 } else {
-  b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, REG_R10, src_reg, UMP_RC_HEADER_OFF));
-  b2 = emit1(b1, inst_ri(OP_CMP_RI, REG_R10, RC_UNIQUE_ONE));
-  b3 = emit1(b2, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
-  je_off = b3.len - IMM32_BYTES;
-  o1 = emit_plt_call(o with { buf = emit_arg0(b3, src_reg) }, RELOC_SYM_DROP_DYNAMIC);
-  b4 = emit1(o1.buf, inst_ri(OP_MOV_RI32, REG_RDI, alloc_bytes));
-  o2 = emit_plt_call(o1 with { buf = b4 }, RELOC_SYM_ALLOC);
-  b5 = if dst_reg == REG_RAX then o2.buf else emit1(o2.buf, inst_rr(OP_MOV_RR, dst_reg, REG_RAX));
-  b6 = emit1(b5, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
-  jmp_off = b6.len - IMM32_BYTES;
+  b1 = emit1(o.buf, inst_mem(OP[#load_mem], REG[#r10], src_reg, UMP_K[#rc_header_off]));
+  b2 = emit1(b1, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
+  b3 = emit1(b2, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+  je_off = b3.len - WIDTH[#imm32_bytes];
+  o1 = emit_plt_call(o with { buf = emit_arg0(b3, src_reg) }, UMP_K[#sym_drop_dynamic]);
+  b4 = emit1(o1.buf, inst_ri(OP[#mov_ri32], REG[#rdi], alloc_bytes));
+  o2 = emit_plt_call(o1 with { buf = b4 }, UMP_K[#sym_alloc]);
+  b5 = if dst_reg == REG[#rax] then o2.buf else emit1(o2.buf, inst_rr(OP[#mov_rr], dst_reg, REG[#rax]));
+  b6 = emit1(b5, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+  jmp_off = b6.len - WIDTH[#imm32_bytes];
   reuse_off = b6.len;
-  b7 = if dst_reg == src_reg then b6 else emit1(b6, inst_rr(OP_MOV_RR, dst_reg, src_reg));
-  p1 = patch_i32(b7, je_off, reuse_off - (je_off + IMM32_BYTES));
-  p2 = patch_i32(p1, jmp_off, p1.len - (jmp_off + IMM32_BYTES));
+  b7 = if dst_reg == src_reg then b6 else emit1(b6, inst_rr(OP[#mov_rr], dst_reg, src_reg));
+  p1 = patch_i32(b7, je_off, reuse_off - (je_off + WIDTH[#imm32_bytes]));
+  p2 = patch_i32(p1, jmp_off, p1.len - (jmp_off + WIDTH[#imm32_bytes]));
   o2 with { buf = p2, cmp_rc_count = o2.cmp_rc_count + 1, branch_count = o2.branch_count + 2 }
 };
 
@@ -327,16 +285,16 @@ emit_x64_dismantle_take(
   poison_assert: bool,
 ) -> UmpEmitOut = if !in_crypto && plan.unconditional_dismantle {
   o0 = emit_x64_assert_unique(o, agg_reg, poison_assert);
-  b1 = emit1(o0.buf, inst_mem(OP_LOAD_MEM, dst_reg, agg_reg, field_off));
+  b1 = emit1(o0.buf, inst_mem(OP[#load_mem], dst_reg, agg_reg, field_off));
   o0 with { buf = b1, dismantle_elisions = o0.dismantle_elisions + 1 }
 } else {
-  b1 = emit1(o.buf, inst_mem(OP_LOAD_MEM, dst_reg, agg_reg, field_off));
-  b2 = emit1(b1, inst_mem(OP_LOAD_MEM, REG_R10, agg_reg, UMP_RC_HEADER_OFF));
-  b3 = emit1(b2, inst_ri(OP_CMP_RI, REG_R10, RC_UNIQUE_ONE));
-  b4 = emit1(b3, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_E, 0, 0));
-  je_off = b4.len - IMM32_BYTES;
-  o1 = emit_plt_call(o with { buf = emit_arg0(b4, dst_reg) }, RELOC_SYM_INC_RC);
-  patched = patch_i32(o1.buf, je_off, o1.buf.len - (je_off + IMM32_BYTES));
+  b1 = emit1(o.buf, inst_mem(OP[#load_mem], dst_reg, agg_reg, field_off));
+  b2 = emit1(b1, inst_mem(OP[#load_mem], REG[#r10], agg_reg, UMP_K[#rc_header_off]));
+  b3 = emit1(b2, inst_ri(OP[#cmp_ri], REG[#r10], UMP_K[#rc_unique_one]));
+  b4 = emit1(b3, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+  je_off = b4.len - WIDTH[#imm32_bytes];
+  o1 = emit_plt_call(o with { buf = emit_arg0(b4, dst_reg) }, UMP_K[#sym_inc_rc]);
+  patched = patch_i32(o1.buf, je_off, o1.buf.len - (je_off + WIDTH[#imm32_bytes]));
   o1 with { buf = patched, cmp_rc_count = o1.cmp_rc_count + 1, branch_count = o1.branch_count + 1 }
 };
 
@@ -354,7 +312,7 @@ local lower_x64_drop_list(
   initial .cur = o;
   while k < regs.len;
   kind = classify_drop_kind(unique_mask, shared_mask, k, in_crypto);
-  cur' = emit_x64_drop(cur, gi(regs, k, REG_RDI), kind, in_crypto, poison_assert);
+  cur' = emit_x64_drop(cur, gi(regs, k, REG[#rdi]), kind, in_crypto, poison_assert);
 }.cur;
 
 /// Lowers all certified pre-op and post-op `RcOp::Drop` instructions for one ZIR node.

@@ -4,22 +4,27 @@
 //! Pure module (`PortCaps = []`). Bounds-checking before `.set` with `else #outOfBounds -> []` guarantees
 //! unique ownership (`RC=1`) and `O(1)` Perceus in-place buffer reuse.
 
-import x64_enc_consts.{
-  BYTE_MASK,
-  BYTE_RADIX,
-  BYTE_SIGN_BIT,
-  I32_MAX,
-  I32_MIN,
-  I8_MAX,
-  I8_MIN,
-  IMM32_BYTES,
-  SHIFT_BYTE1,
-  SHIFT_BYTE2,
-  SHIFT_BYTE3,
-  SHIFT_WORD32,
-  U32_MAX,
-  U32_RADIX,
+import x64_enc_consts.{WIDTH};
+
+/// Extended x86-64 LEA-SIB and BMI1/BMI2 opcodes.
+EXT_OP = {
+  #lea_sib -> 70,
+  #bmi_andn -> 71,
+  #bmi_blsi -> 72,
+  #bmi_blsr -> 73,
+  #bmi_blsmsk -> 74,
+  #bmi_bzhi -> 75,
+  #bmi_rorx -> 76,
 };
+
+/// Cross-package compatibility exports backed by the canonical constant maps.
+OP_LEA_SIB = EXT_OP[#lea_sib];
+
+OP_BMI_ANDN = EXT_OP[#bmi_andn];
+
+OP_BMI_BLSR = EXT_OP[#bmi_blsr];
+
+OP_BMI_BZHI = EXT_OP[#bmi_bzhi];
 
 /// Safe indexed read from `xs` with fallback [def] on `#outOfBounds`.
 ///
@@ -92,8 +97,8 @@ push_zeros(buf: [int], count: int) -> [int] = loop i {
 /// ## Returns
 /// Extended byte buffer.
 push_u16(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, BYTE_MASK))
-  .push(bitAnd(shr(v, SHIFT_BYTE1), BYTE_MASK));
+  .push(bitAnd(v, WIDTH[#byte_mask]))
+  .push(bitAnd(shr(v, WIDTH[#shift_byte1]), WIDTH[#byte_mask]));
 
 /// Pushes a 32-bit little-endian integer onto [buf].
 ///
@@ -104,10 +109,10 @@ push_u16(buf: [int], v: int) -> [int] = buf
 /// ## Returns
 /// Extended byte buffer.
 push_u32(buf: [int], v: int) -> [int] = buf
-  .push(bitAnd(v, BYTE_MASK))
-  .push(bitAnd(shr(v, SHIFT_BYTE1), BYTE_MASK))
-  .push(bitAnd(shr(v, SHIFT_BYTE2), BYTE_MASK))
-  .push(bitAnd(shr(v, SHIFT_BYTE3), BYTE_MASK));
+  .push(bitAnd(v, WIDTH[#byte_mask]))
+  .push(bitAnd(shr(v, WIDTH[#shift_byte1]), WIDTH[#byte_mask]))
+  .push(bitAnd(shr(v, WIDTH[#shift_byte2]), WIDTH[#byte_mask]))
+  .push(bitAnd(shr(v, WIDTH[#shift_byte3]), WIDTH[#byte_mask]));
 
 /// Pushes a 64-bit little-endian two's-complement integer onto [buf].
 ///
@@ -117,7 +122,7 @@ push_u32(buf: [int], v: int) -> [int] = buf
 ///
 /// ## Returns
 /// Extended byte buffer.
-push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, SHIFT_WORD32));
+push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, WIDTH[#shift_word32]));
 
 /// Overwrites 4 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
 ///
@@ -129,10 +134,10 @@ push_u64(buf: [int], v: int) -> [int] = push_u32(push_u32(buf, v), shr(v, SHIFT_
 /// ## Returns
 /// Patched byte buffer.
 patch_i32(buf: [int], off: int, v: int) -> [int] {
-  b0 = si(buf, off, bitAnd(v, BYTE_MASK));
-  b1 = si(b0, off + 1, bitAnd(shr(v, SHIFT_BYTE1), BYTE_MASK));
-  b2 = si(b1, off + 2, bitAnd(shr(v, SHIFT_BYTE2), BYTE_MASK));
-  si(b2, off + 3, bitAnd(shr(v, SHIFT_BYTE3), BYTE_MASK))
+  b0 = si(buf, off, bitAnd(v, WIDTH[#byte_mask]));
+  b1 = si(b0, off + 1, bitAnd(shr(v, WIDTH[#shift_byte1]), WIDTH[#byte_mask]));
+  b2 = si(b1, off + 2, bitAnd(shr(v, WIDTH[#shift_byte2]), WIDTH[#byte_mask]));
+  si(b2, off + 3, bitAnd(shr(v, WIDTH[#shift_byte3]), WIDTH[#byte_mask]))
 }
 
 /// Overwrites 8 little-endian bytes at [off] in [buf] with [v] in-place (`RC=1`).
@@ -146,8 +151,8 @@ patch_i32(buf: [int], off: int, v: int) -> [int] {
 /// Patched byte buffer.
 patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(
   patch_i32(buf, off, v),
-  off + IMM32_BYTES,
-  shr(v, SHIFT_WORD32),
+  off + WIDTH[#imm32_bytes],
+  shr(v, WIDTH[#shift_word32]),
 );
 
 /// Sign-extends an unsigned byte (`0..=255`) to signed `i8` (`-128..=127`).
@@ -157,7 +162,7 @@ patch_i64(buf: [int], off: int, v: int) -> [int] = patch_i32(
 ///
 /// ## Returns
 /// Signed integer in `-128..=127`.
-sign_extend_8(b: int) -> int = if b >= BYTE_SIGN_BIT then b - BYTE_RADIX else b;
+sign_extend_8(b: int) -> int = if b >= WIDTH[#byte_sign_bit] then b - WIDTH[#byte_radix] else b;
 
 /// Reads a signed 32-bit little-endian integer at [off] in [buf] (clamping bytes to `0..=255`).
 ///
@@ -168,12 +173,12 @@ sign_extend_8(b: int) -> int = if b >= BYTE_SIGN_BIT then b - BYTE_RADIX else b;
 /// ## Returns
 /// Signed 32-bit integer in `[-2^31, 2^31 - 1]`.
 read_i32_le(buf: [int], off: int) -> int {
-  b0 = bitAnd(gi(buf, off, 0), BYTE_MASK);
-  b1 = bitAnd(gi(buf, off + 1, 0), BYTE_MASK);
-  b2 = bitAnd(gi(buf, off + 2, 0), BYTE_MASK);
-  b3 = bitAnd(gi(buf, off + 3, 0), BYTE_MASK);
-  u = b0 + shl(b1, SHIFT_BYTE1) + shl(b2, SHIFT_BYTE2) + shl(b3, SHIFT_BYTE3);
-  if b3 >= BYTE_SIGN_BIT then u - U32_RADIX else u
+  b0 = bitAnd(gi(buf, off, 0), WIDTH[#byte_mask]);
+  b1 = bitAnd(gi(buf, off + 1, 0), WIDTH[#byte_mask]);
+  b2 = bitAnd(gi(buf, off + 2, 0), WIDTH[#byte_mask]);
+  b3 = bitAnd(gi(buf, off + 3, 0), WIDTH[#byte_mask]);
+  u = b0 + shl(b1, WIDTH[#shift_byte1]) + shl(b2, WIDTH[#shift_byte2]) + shl(b3, WIDTH[#shift_byte3]);
+  if b3 >= WIDTH[#byte_sign_bit] then u - WIDTH[#u32_radix] else u
 }
 
 /// Reads an unsigned 32-bit little-endian integer at [off] in [buf] (zero-extended to 64-bit).
@@ -185,11 +190,11 @@ read_i32_le(buf: [int], off: int) -> int {
 /// ## Returns
 /// Unsigned 32-bit integer in `[0, 2^32 - 1]`.
 read_u32_le(buf: [int], off: int) -> int {
-  b0 = bitAnd(gi(buf, off, 0), BYTE_MASK);
-  b1 = bitAnd(gi(buf, off + 1, 0), BYTE_MASK);
-  b2 = bitAnd(gi(buf, off + 2, 0), BYTE_MASK);
-  b3 = bitAnd(gi(buf, off + 3, 0), BYTE_MASK);
-  b0 + shl(b1, SHIFT_BYTE1) + shl(b2, SHIFT_BYTE2) + shl(b3, SHIFT_BYTE3)
+  b0 = bitAnd(gi(buf, off, 0), WIDTH[#byte_mask]);
+  b1 = bitAnd(gi(buf, off + 1, 0), WIDTH[#byte_mask]);
+  b2 = bitAnd(gi(buf, off + 2, 0), WIDTH[#byte_mask]);
+  b3 = bitAnd(gi(buf, off + 3, 0), WIDTH[#byte_mask]);
+  b0 + shl(b1, WIDTH[#shift_byte1]) + shl(b2, WIDTH[#shift_byte2]) + shl(b3, WIDTH[#shift_byte3])
 }
 
 /// Reads a signed 64-bit little-endian integer at [off] in [buf] without BigInt promotion.
@@ -202,8 +207,8 @@ read_u32_le(buf: [int], off: int) -> int {
 /// Exact signed 64-bit integer in `[-2^63, 2^63 - 1]`.
 read_i64_le(buf: [int], off: int) -> int {
   lo = read_u32_le(buf, off);
-  hi_s = read_i32_le(buf, off + IMM32_BYTES);
-  hi_s * U32_RADIX + lo
+  hi_s = read_i32_le(buf, off + WIDTH[#imm32_bytes]);
+  hi_s * WIDTH[#u32_radix] + lo
 }
 
 /// Returns `true` iff [v] fits in signed 8-bit integer range `[-128, 127]`.
@@ -213,7 +218,7 @@ read_i64_le(buf: [int], off: int) -> int {
 ///
 /// ## Returns
 /// `true` iff `-128 <= v <= 127`.
-fits_i8(v: int) -> bool = v >= I8_MIN && v <= I8_MAX;
+fits_i8(v: int) -> bool = v >= WIDTH[#i8_min] && v <= WIDTH[#i8_max];
 
 /// Returns `true` iff [v] fits in signed 32-bit integer range `[-2^31, 2^31 - 1]`.
 ///
@@ -222,7 +227,7 @@ fits_i8(v: int) -> bool = v >= I8_MIN && v <= I8_MAX;
 ///
 /// ## Returns
 /// `true` iff `-2147483648 <= v <= 2147483647`.
-fits_i32(v: int) -> bool = v >= I32_MIN && v <= I32_MAX;
+fits_i32(v: int) -> bool = v >= WIDTH[#i32_min] && v <= WIDTH[#i32_max];
 
 /// Returns `true` iff [v] fits in unsigned 32-bit integer range `[0, 2^32 - 1]`.
 ///
@@ -231,7 +236,7 @@ fits_i32(v: int) -> bool = v >= I32_MIN && v <= I32_MAX;
 ///
 /// ## Returns
 /// `true` iff `0 <= v <= 4294967295`.
-fits_u32(v: int) -> bool = v >= 0 && v <= U32_MAX;
+fits_u32(v: int) -> bool = v >= 0 && v <= WIDTH[#u32_max];
 
 /// Computes alignment padding needed to advance [len] to a multiple of [align] (power of 2).
 ///
@@ -247,24 +252,3 @@ align_pad(len: int, align: int) -> int {
 }
 
 // --- Superopt Extended Opcode Tags (`70..=76`) ---
-
-/// `lea r64, [base + index*(1<<scale) + disp]` (baseline).
-OP_LEA_SIB = 70;
-
-/// `andn r64, r64, r64` (BMI1).
-OP_BMI_ANDN = 71;
-
-/// `blsi r64, r64` (BMI1).
-OP_BMI_BLSI = 72;
-
-/// `blsr r64, r64` (BMI1).
-OP_BMI_BLSR = 73;
-
-/// `blsmsk r64, r64` (BMI1).
-OP_BMI_BLSMSK = 74;
-
-/// `bzhi r64, r64, r64` (BMI2).
-OP_BMI_BZHI = 75;
-
-/// `rorx r64, r64, imm8` (BMI2).
-OP_BMI_RORX = 76;

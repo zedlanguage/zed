@@ -7,17 +7,9 @@ import decode.{decode_inst};
 
 import encode.{encode_inst};
 
-import bytes_util.{
-  OP_BMI_ANDN,
-  OP_BMI_BLSI,
-  OP_BMI_BLSMSK,
-  OP_BMI_BLSR,
-  OP_BMI_BZHI,
-  OP_BMI_RORX,
-  OP_LEA_SIB,
-};
+import bytes_util.{EXT_OP};
 
-import inst.{OP_XOR_RR, REG_R10, REG_R11, REG_RAX, inst_rr, mk_inst, x64_inst_eq};
+import inst.{OP, REG, inst_rr, mk_inst, x64_inst_eq};
 
 import ir.{IrFunc, RegAllocPlan};
 
@@ -42,18 +34,18 @@ try_lower_x64_superopt(
 /// Verifies `decode(encode(inst)) == inst` across all 7 superopt opcodes (`70..=76`), returning `7` on pass.
 x64_superopt_roundtrip_check() -> int {
   samples = [
-    mk_inst(OP_LEA_SIB, REG_RAX, REG_R10, REG_R11, 2, 0, 16, 0),
-    mk_inst(OP_BMI_ANDN, REG_RAX, REG_R10, REG_R11, 0, 0, 0, 0),
-    inst_rr(OP_BMI_BLSI, REG_RAX, REG_R10),
-    inst_rr(OP_BMI_BLSR, REG_RAX, REG_R10),
-    inst_rr(OP_BMI_BLSMSK, REG_RAX, REG_R10),
-    mk_inst(OP_BMI_BZHI, REG_RAX, REG_R10, REG_R11, 0, 0, 0, 0),
-    mk_inst(OP_BMI_RORX, REG_RAX, REG_R10, 0, 0, 0, 0, 13),
+    mk_inst(EXT_OP[#lea_sib], REG[#rax], REG[#r10], REG[#r11], 2, 0, 16, 0),
+    mk_inst(EXT_OP[#bmi_andn], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
+    inst_rr(EXT_OP[#bmi_blsi], REG[#rax], REG[#r10]),
+    inst_rr(EXT_OP[#bmi_blsr], REG[#rax], REG[#r10]),
+    inst_rr(EXT_OP[#bmi_blsmsk], REG[#rax], REG[#r10]),
+    mk_inst(EXT_OP[#bmi_bzhi], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
+    mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#r10], 0, 0, 0, 0, 13),
   ];
   loop k {
     initial .ok = 0;
     while k < samples.len;
-    inst = samples[k] else #outOfBounds -> inst_rr(OP_XOR_RR, REG_RAX, REG_RAX);
+    inst = samples[k] else #outOfBounds -> inst_rr(OP[#xor_rr], REG[#rax], REG[#rax]);
     hit = match encode_inst(inst) {
       #invalidInst -> 0,
       bs -> match decode_inst(bs, 0) {

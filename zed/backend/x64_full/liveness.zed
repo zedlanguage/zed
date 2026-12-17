@@ -5,20 +5,16 @@
 
 import bytes_util.{fill_ints, gi, si};
 
-import x64_abi_consts.{SYSV_GPR_ARG_MAX, SYSV_XMM_ARG_MAX};
+import x64_abi_consts.{ABI};
 
-import isa_tiers.{FEAT_AVX, FEAT_FMA, isa_has_features};
+import isa_tiers.{FEAT, isa_has_features};
 
-import lower_bigint.{IR_INT_CHECKED, is_checked_int_op};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
 
 import ir.{
-  IR_BLOCK_PARAM,
-  IR_BR_IF,
-  IR_FMA,
-  IR_JMP,
-  IR_PARAM,
+  IR,
   IrFunc,
-  TY_F64,
+  TY,
   ir_is_call,
   ir_produces_val,
   ir_uses_a0,
@@ -140,12 +136,12 @@ local scan_call_uses(fn: IrFunc, end_pos: [int], i: int, start: int, len: int) -
     av = gi(fn.call_args, start + k, 0);
     cur = gi(ep, av, av);
     ep' = if i > cur then si(ep, av, i) else ep;
-    is_f64 = gi(fn.types, av, 0) == TY_F64;
+    is_f64 = gi(fn.types, av, 0) == TY[#f64];
     xmms' = xmms + (if is_f64 then 1 else 0);
     gprs' = gprs + (if is_f64 then 0 else 1);
   };
-  ov_g = if res.gprs > SYSV_GPR_ARG_MAX then res.gprs - SYSV_GPR_ARG_MAX else 0;
-  ov_x = if res.xmms > SYSV_XMM_ARG_MAX then res.xmms - SYSV_XMM_ARG_MAX else 0;
+  ov_g = if res.gprs > ABI[#sysv_gpr_arg_max] then res.gprs - ABI[#sysv_gpr_arg_max] else 0;
+  ov_x = if res.xmms > ABI[#sysv_xmm_arg_max] then res.xmms - ABI[#sysv_xmm_arg_max] else 0;
   (res.ep, ov_g + ov_x)
 }
 
@@ -165,7 +161,7 @@ local extend_block_params(fn: IrFunc, end_pos: [int], bs: int, bl: int) -> [int]
     initial .lp = bs - 1;
     while k < bl;
     op = gi(fn.ops, bs + k, -1);
-    if op == IR_PARAM || op == IR_BLOCK_PARAM {
+    if op == IR[#param] || op == IR[#block_param] {
       lp' = bs + k;
     };
   }.lp;
@@ -175,7 +171,7 @@ local extend_block_params(fn: IrFunc, end_pos: [int], bs: int, bl: int) -> [int]
       while bs + k <= last_p;
       idx = bs + k;
       op = gi(fn.ops, idx, -1);
-      if (op == IR_PARAM || op == IR_BLOCK_PARAM) && last_p > gi(e2, idx, idx) {
+      if (op == IR[#param] || op == IR[#block_param]) && last_p > gi(e2, idx, idx) {
         e2' = si(e2, idx, last_p);
       };
     }.e2
@@ -219,9 +215,9 @@ compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
     e2 = if ir_uses_a1(op) && i > gi(e1, u1, u1) then si(e1, u1, i) else e1;
     e3 = if ir_uses_a2(op) && i > gi(e2, u2, u2) then si(e2, u2, i) else e2;
     e4, stk = if ir_uses_call_args(op) { scan_call_uses(fn, e3, i, u1, u2) } else { (e3, 0) };
-    ep' = if op == IR_JMP { scan_phi_uses(fn, e4, i, u1, u2) } else { e4 };
-    fma_call = op == IR_FMA && !isa_has_features(fn.host_features, bitOr(FEAT_AVX, FEAT_FMA));
-    bi_call = !fn.cryptosafe && gi(fn.imm, i, 0) == IR_INT_CHECKED && is_checked_int_op(op);
+    ep' = if op == IR[#jmp] { scan_phi_uses(fn, e4, i, u1, u2) } else { e4 };
+    fma_call = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+    bi_call = !fn.cryptosafe && gi(fn.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
     if ir_is_call(op) || fma_call || bi_call {
       calls' = calls.push(i);
     };
@@ -229,9 +225,9 @@ compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
       max_stk' = stk;
     };
     cb = gi(vblk, i, 0);
-    if op == IR_JMP {
+    if op == IR[#jmp] {
       hdr_end' = record_backedge(hdr_end, cb, u0, i);
-    } else if op == IR_BR_IF {
+    } else if op == IR[#br_if] {
       hdr_end' = record_backedge(record_backedge(hdr_end, cb, u1, i), cb, u2, i);
     };
   };
@@ -245,7 +241,7 @@ compute_liveness(fn: IrFunc, vblk: [int]) -> LiveInfo {
     cur_end = gi(ep, i, i);
     db = gi(vblk, i, 0);
     eb = gi(vblk, cur_end, db);
-    q_lo = if op == IR_BLOCK_PARAM || op == IR_PARAM then db else db + 1;
+    q_lo = if op == IR[#block_param] || op == IR[#param] then db else db + 1;
     loop_ext = seg_query_max(tree, nb, q_lo, eb);
     best_end = if loop_ext > cur_end then loop_ext else cur_end;
     ep' = if best_end > cur_end then si(ep, i, best_end) else ep;

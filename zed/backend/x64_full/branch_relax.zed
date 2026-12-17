@@ -7,52 +7,27 @@
 
 import bytes_util.{fits_i32, fits_i8, gi, push_u32, read_i32_le, si, sign_extend_8};
 
-import inst.{CC_E, CC_NE};
+import inst.{CC};
 
-import x64_enc_consts.{
-  BYTE_MASK,
-  CC_MAX,
-  ESC_0F,
-  I8_MAX,
-  X64_0F_JCC_REL32_BASE,
-  X64_OPC_JCC_REL8_BASE,
-  X64_OPC_JMP_REL32,
-  X64_OPC_JMP_REL8,
-  X64_OPC_NOP,
+import x64_enc_consts.{OPC, OPC_0F, PFX, REGBITS, WIDTH};
+
+/// Short/long branch encoding lengths and relaxation item kinds.
+BR_K = {
+  #short_len -> 2,
+  #jmp_long_len -> 5,
+  #jcc_long_len -> 6,
+  #jmp_short_saved -> 3,
+  #jcc_short_saved -> 4,
+  #undef_label_off -> -1,
+  #item_bytes -> 0,
+  #item_label -> 1,
+  #item_jmp -> 2,
+  #item_jcc -> 3,
+  #item_nops -> 4,
+  #min_multi_passes -> 2,
+  #exp_long_count -> 2,
+  #exp_short_count -> 4,
 };
-
-/// Byte length of short `jmp rel8` or `jcc rel8` (`2`).
-BRANCH_SHORT_LEN = 2;
-
-/// Byte length of long `jmp rel32` (`5`).
-JMP_LONG_LEN = 5;
-
-/// Byte length of long `jcc rel32` (`6`).
-JCC_LONG_LEN = 6;
-
-/// Bytes saved by relaxing a long `jmp rel32` to `jmp rel8` (`3`).
-JMP_SHORT_SAVED = 3;
-
-/// Bytes saved by relaxing a long `jcc rel32` to `jcc rel8` (`4`).
-JCC_SHORT_SAVED = 4;
-
-/// Sentinel offset for an undefined label slot in `loffs` (`-1`).
-local UNDEF_LABEL_OFF = -1;
-
-/// Item kind: raw fixed-size instruction bytes (`arg0 = len`, `arg1 = start` in `raw_bytes`).
-X64_ITEM_BYTES = 0;
-
-/// Item kind: label definition (`arg0 = label_id`).
-X64_ITEM_LABEL = 1;
-
-/// Item kind: relaxable unconditional jump (`arg0 = target_label`).
-X64_ITEM_JMP = 2;
-
-/// Item kind: relaxable conditional jump (`arg0 = target_label`, `arg1 = cc` in `0..=15`).
-X64_ITEM_JCC = 3;
-
-/// Item kind: single-byte `NOP` (`0x90`) padding span (`arg0 = count`, zero `raw_bytes` storage).
-X64_ITEM_NOPS = 4;
 
 /// Sequence of fixed byte chunks, labels, and relaxable x86-64 branches.
 struct X64BranchBuf { kinds: [int], arg0: [int], arg1: [int], raw_bytes: [int], num_labels: int }
@@ -93,7 +68,7 @@ x64_bbuf_push_bytes(buf: X64BranchBuf, bs: [int]) -> X64BranchBuf {
     out' = out.push(gi(bs, i, 0));
   }.out;
   buf with {
-    kinds = buf.kinds.push(X64_ITEM_BYTES),
+    kinds = buf.kinds.push(BR_K[#item_bytes]),
     arg0 = buf.arg0.push(bs.len),
     arg1 = buf.arg1.push(st),
     raw_bytes = nr,
@@ -102,71 +77,71 @@ x64_bbuf_push_bytes(buf: X64BranchBuf, bs: [int]) -> X64BranchBuf {
 
 /// Appends [n] single-byte `NOP` (`0x90`) padding bytes to [buf] without growing `raw_bytes`.
 x64_bbuf_push_nops(buf: X64BranchBuf, n: int) -> X64BranchBuf = buf with {
-  kinds = buf.kinds.push(X64_ITEM_NOPS),
+  kinds = buf.kinds.push(BR_K[#item_nops]),
   arg0 = buf.arg0.push(n),
   arg1 = buf.arg1.push(0),
 };
 
 /// Binds label [lbl] at the current position of [buf].
 x64_bbuf_label(buf: X64BranchBuf, lbl: int) -> X64BranchBuf = buf with {
-  kinds = buf.kinds.push(X64_ITEM_LABEL),
+  kinds = buf.kinds.push(BR_K[#item_label]),
   arg0 = buf.arg0.push(lbl),
   arg1 = buf.arg1.push(0),
 };
 
 /// Appends a relaxable unconditional jump to [target_lbl].
 x64_bbuf_jmp(buf: X64BranchBuf, target_lbl: int) -> X64BranchBuf = buf with {
-  kinds = buf.kinds.push(X64_ITEM_JMP),
+  kinds = buf.kinds.push(BR_K[#item_jmp]),
   arg0 = buf.arg0.push(target_lbl),
   arg1 = buf.arg1.push(0),
 };
 
 /// Appends a relaxable conditional jump (`cc` in `0..=15`) to [target_lbl].
 x64_bbuf_jcc(buf: X64BranchBuf, cc: int, target_lbl: int) -> X64BranchBuf = buf with {
-  kinds = buf.kinds.push(X64_ITEM_JCC),
+  kinds = buf.kinds.push(BR_K[#item_jcc]),
   arg0 = buf.arg0.push(target_lbl),
   arg1 = buf.arg1.push(cc),
 };
 
-local item_size(k: int, a0: int, is_long: int) -> int = if k == X64_ITEM_BYTES || k == X64_ITEM_NOPS {
+local item_size(k: int, a0: int, is_long: int) -> int = if k == BR_K[#item_bytes] || k == BR_K[#item_nops] {
   a0
-} else if k == X64_ITEM_LABEL { 0 } else if k == X64_ITEM_JMP {
-  if is_long != 0 then JMP_LONG_LEN else BRANCH_SHORT_LEN
-} else if is_long != 0 { JCC_LONG_LEN } else { BRANCH_SHORT_LEN };
+} else if k == BR_K[#item_label] { 0 } else if k == BR_K[#item_jmp] {
+  if is_long != 0 then BR_K[#jmp_long_len] else BR_K[#short_len]
+} else if is_long != 0 { BR_K[#jcc_long_len] } else { BR_K[#short_len] };
 
 /// Validates all items and computes initial optimistic label offsets in a single pass (`RC=1` `loffs`).
 local layout_and_validate_init(buf: X64BranchBuf) -> ([int], bool) {
   n = buf.kinds.len;
   if buf.num_labels < 0 || buf.arg0.len != n || buf.arg1.len != n { ([], false) } else {
     st = loop i {
-      initial .loffs = alloc_ints(buf.num_labels, UNDEF_LABEL_OFF);
+      initial .loffs = alloc_ints(buf.num_labels, BR_K[#undef_label_off]);
       initial off = 0;
       initial .ok = true;
       while i < n && ok;
       k = gi(buf.kinds, i, 0);
       a0 = gi(buf.arg0, i, 0);
       a1 = gi(buf.arg1, i, 0);
-      if k == X64_ITEM_BYTES {
+      if k == BR_K[#item_bytes] {
         if a0 >= 0 && a1 >= 0 && a1 + a0 <= buf.raw_bytes.len {
           off' = off + a0;
         } else {
           ok' = false;
         };
-      } else if k == X64_ITEM_NOPS {
+      } else if k == BR_K[#item_nops] {
         if a0 >= 0 {
           off' = off + a0;
         } else {
           ok' = false;
         };
-      } else if k == X64_ITEM_LABEL {
+      } else if k == BR_K[#item_label] {
         if a0 >= 0 && a0 < buf.num_labels && gi(loffs, a0, 0) < 0 {
           loffs' = si(loffs, a0, off);
         } else {
           ok' = false;
         };
-      } else if k == X64_ITEM_JMP || k == X64_ITEM_JCC && a1 >= 0 && a1 <= CC_MAX {
+      } else if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] && a1 >= 0 && a1 <= REGBITS[#cc_max] {
         if a0 >= 0 && a0 < buf.num_labels {
-          off' = off + BRANCH_SHORT_LEN;
+          off' = off + BR_K[#short_len];
         } else {
           ok' = false;
         };
@@ -187,7 +162,7 @@ local update_label_offsets(buf: X64BranchBuf, is_long: [int], loffs_in: [int]) -
     while i < n;
     k = gi(buf.kinds, i, 0);
     a0 = gi(buf.arg0, i, 0);
-    if k == X64_ITEM_LABEL && a0 >= 0 && a0 < buf.num_labels {
+    if k == BR_K[#item_label] && a0 >= 0 && a0 < buf.num_labels {
       loffs' = si(loffs, a0, off);
     };
     cur_long = if is_long.len == 0 then 0 else gi(is_long, i, 0);
@@ -209,37 +184,37 @@ local emit_relaxed(buf: X64BranchBuf, loffs: [int], is_long: [int], passes: int)
     k = gi(buf.kinds, i, 0);
     a0 = gi(buf.arg0, i, 0);
     a1 = gi(buf.arg1, i, 0);
-    if k == X64_ITEM_BYTES {
+    if k == BR_K[#item_bytes] {
       out' = loop j {
         initial .b = out;
         while j < a0;
         b' = b.push(gi(buf.raw_bytes, a1 + j, 0));
       }.b;
       off' = off + a0;
-    } else if k == X64_ITEM_NOPS {
+    } else if k == BR_K[#item_nops] {
       out' = loop j {
         initial .b = out;
         while j < a0;
-        b' = b.push(X64_OPC_NOP);
+        b' = b.push(OPC[#nop]);
       }.b;
       off' = off + a0;
-    } else if k == X64_ITEM_JMP || k == X64_ITEM_JCC {
+    } else if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] {
       long_f = is_long.len > 0 && gi(is_long, i, 0) != 0;
       sz = item_size(k, a0, if long_f then 1 else 0);
-      tgt = gi(loffs, a0, UNDEF_LABEL_OFF);
+      tgt = gi(loffs, a0, BR_K[#undef_label_off]);
       disp = tgt - (off + sz);
       if tgt < 0 || !long_f && !fits_i8(disp) || long_f && !fits_i32(disp) {
         ok' = false;
       } else if !long_f {
         sh' = sh + 1;
-        saved' = saved + (if k == X64_ITEM_JMP then JMP_SHORT_SAVED else JCC_SHORT_SAVED);
-        opc = if k == X64_ITEM_JMP then X64_OPC_JMP_REL8 else X64_OPC_JCC_REL8_BASE + a1;
-        out' = out.push(opc).push(bitAnd(disp, BYTE_MASK));
-        off' = off + BRANCH_SHORT_LEN;
+        saved' = saved + (if k == BR_K[#item_jmp] then BR_K[#jmp_short_saved] else BR_K[#jcc_short_saved]);
+        opc = if k == BR_K[#item_jmp] then OPC[#jmp_rel8] else OPC[#jcc_rel8_base] + a1;
+        out' = out.push(opc).push(bitAnd(disp, WIDTH[#byte_mask]));
+        off' = off + BR_K[#short_len];
       } else {
         lg' = lg + 1;
-        out' = if k == X64_ITEM_JMP { push_u32(out.push(X64_OPC_JMP_REL32), disp) } else {
-          push_u32(out.push(ESC_0F).push(X64_0F_JCC_REL32_BASE + a1), disp)
+        out' = if k == BR_K[#item_jmp] { push_u32(out.push(OPC[#jmp_rel32]), disp) } else {
+          push_u32(out.push(PFX[#esc_0f]).push(OPC_0F[#jcc_rel32_base] + a1), disp)
         };
         off' = off + sz;
       };
@@ -280,12 +255,12 @@ x64_relax_and_emit(buf: X64BranchBuf) -> X64RelaxResult | #invalidBranch {
         k = gi(buf.kinds, i, 0);
         a0 = gi(buf.arg0, i, 0);
         cur_long = if nl.len == 0 then 0 else gi(nl, i, 0);
-        if k == X64_ITEM_JMP || k == X64_ITEM_JCC {
-          tgt = gi(lo, a0, UNDEF_LABEL_OFF);
+        if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] {
+          tgt = gi(lo, a0, BR_K[#undef_label_off]);
           if tgt < 0 {
             sok' = false;
           } else if cur_long == 0 {
-            disp = tgt - (off + BRANCH_SHORT_LEN);
+            disp = tgt - (off + BR_K[#short_len]);
             if !fits_i8(disp) {
               base_nl = if nl.len == 0 then alloc_ints(n, 0) else nl;
               nl' = si(base_nl, i, 1);
@@ -315,29 +290,29 @@ verify_x64_relaxed(buf: X64BranchBuf, res: X64RelaxResult) -> bool {
     k = gi(buf.kinds, i, 0);
     a0 = gi(buf.arg0, i, 0);
     a1 = gi(buf.arg1, i, 0);
-    if k == X64_ITEM_BYTES || k == X64_ITEM_NOPS {
+    if k == BR_K[#item_bytes] || k == BR_K[#item_nops] {
       off' = off + a0;
-    } else if k == X64_ITEM_LABEL {
-      ok' = gi(res.label_offs, a0, UNDEF_LABEL_OFF) == off;
-    } else if k == X64_ITEM_JMP || k == X64_ITEM_JCC {
+    } else if k == BR_K[#item_label] {
+      ok' = gi(res.label_offs, a0, BR_K[#undef_label_off]) == off;
+    } else if k == BR_K[#item_jmp] || k == BR_K[#item_jcc] {
       lg = res.branch_is_long.len > 0 && gi(res.branch_is_long, i, 0) != 0;
-      tgt = gi(res.label_offs, a0, UNDEF_LABEL_OFF);
+      tgt = gi(res.label_offs, a0, BR_K[#undef_label_off]);
       if !lg {
-        want_op = if k == X64_ITEM_JMP then X64_OPC_JMP_REL8 else X64_OPC_JCC_REL8_BASE + a1;
+        want_op = if k == BR_K[#item_jmp] then OPC[#jmp_rel8] else OPC[#jcc_rel8_base] + a1;
         disp = sign_extend_8(gi(res.bytes, off + 1, 0));
-        ok' = tgt >= 0 && gi(res.bytes, off, 0) == want_op && off + BRANCH_SHORT_LEN + disp == tgt;
-        off' = off + BRANCH_SHORT_LEN;
-      } else if k == X64_ITEM_JMP {
+        ok' = tgt >= 0 && gi(res.bytes, off, 0) == want_op && off + BR_K[#short_len] + disp == tgt;
+        off' = off + BR_K[#short_len];
+      } else if k == BR_K[#item_jmp] {
         disp = read_i32_le(res.bytes, off + 1);
-        ok' = tgt >= 0 && gi(res.bytes, off, 0) == X64_OPC_JMP_REL32 && off + JMP_LONG_LEN + disp == tgt;
-        off' = off + JMP_LONG_LEN;
+        ok' = tgt >= 0 && gi(res.bytes, off, 0) == OPC[#jmp_rel32] && off + BR_K[#jmp_long_len] + disp == tgt;
+        off' = off + BR_K[#jmp_long_len];
       } else {
         disp = read_i32_le(res.bytes, off + 2);
         ok' = tgt >= 0
-          && gi(res.bytes, off, 0) == ESC_0F
-          && gi(res.bytes, off + 1, 0) == X64_0F_JCC_REL32_BASE + a1
-          && off + JCC_LONG_LEN + disp == tgt;
-        off' = off + JCC_LONG_LEN;
+          && gi(res.bytes, off, 0) == PFX[#esc_0f]
+          && gi(res.bytes, off + 1, 0) == OPC_0F[#jcc_rel32_base] + a1
+          && off + BR_K[#jcc_long_len] + disp == tgt;
+        off' = off + BR_K[#jcc_long_len];
       };
     };
   };
@@ -346,12 +321,13 @@ verify_x64_relaxed(buf: X64BranchBuf, res: X64RelaxResult) -> bool {
 
 local check_fwd_disp(is_jcc: bool, nops: int, expect_long: bool) -> bool {
   b0 = x64_bbuf_new(1);
-  b1 = if is_jcc then x64_bbuf_jcc(b0, CC_E, 0) else x64_bbuf_jmp(b0, 0);
+  b1 = if is_jcc then x64_bbuf_jcc(b0, CC[#e], 0) else x64_bbuf_jmp(b0, 0);
   b2 = x64_bbuf_label(x64_bbuf_push_nops(b1, nops), 0);
   match x64_relax_and_emit(b2) {
     #invalidBranch -> false,
     r -> {
-      want_sz = if !expect_long then BRANCH_SHORT_LEN else if is_jcc then JCC_LONG_LEN else JMP_LONG_LEN;
+      long_sz = if is_jcc then BR_K[#jcc_long_len] else BR_K[#jmp_long_len];
+      want_sz = if !expect_long then BR_K[#short_len] else long_sz;
       verify_x64_relaxed(b2, r) && r.bytes.len == nops + want_sz && (r.long_count == 1) == expect_long
     },
   }
@@ -359,11 +335,12 @@ local check_fwd_disp(is_jcc: bool, nops: int, expect_long: bool) -> bool {
 
 local check_bwd_disp(is_jcc: bool, nops: int, expect_long: bool) -> bool {
   b0 = x64_bbuf_push_nops(x64_bbuf_label(x64_bbuf_new(1), 0), nops);
-  b1 = if is_jcc then x64_bbuf_jcc(b0, CC_NE, 0) else x64_bbuf_jmp(b0, 0);
+  b1 = if is_jcc then x64_bbuf_jcc(b0, CC[#ne], 0) else x64_bbuf_jmp(b0, 0);
   match x64_relax_and_emit(b1) {
     #invalidBranch -> false,
     r -> {
-      want_sz = if !expect_long then BRANCH_SHORT_LEN else if is_jcc then JCC_LONG_LEN else JMP_LONG_LEN;
+      long_sz = if is_jcc then BR_K[#jcc_long_len] else BR_K[#jmp_long_len];
+      want_sz = if !expect_long then BR_K[#short_len] else long_sz;
       verify_x64_relaxed(b1, r) && r.bytes.len == nops + want_sz && (r.long_count == 1) == expect_long
     },
   }
@@ -371,10 +348,10 @@ local check_bwd_disp(is_jcc: bool, nops: int, expect_long: bool) -> bool {
 
 /// Verifies exact `rel8`/`rel32` boundaries at `disp = 127`, `128`, `-128`, and `-129`.
 test_x64_branch_relax_exact_boundaries() -> bool {
-  max_short_fwd = I8_MAX;
-  min_long_fwd = I8_MAX + 1;
-  max_short_bwd = I8_MAX - 1;
-  min_long_bwd = I8_MAX;
+  max_short_fwd = WIDTH[#i8_max];
+  min_long_fwd = WIDTH[#i8_max] + 1;
+  max_short_bwd = WIDTH[#i8_max] - 1;
+  min_long_bwd = WIDTH[#i8_max];
   check_fwd_disp(false, max_short_fwd, false)
     && check_fwd_disp(false, min_long_fwd, true)
     && check_fwd_disp(true, max_short_fwd, false)
@@ -389,17 +366,17 @@ test_x64_branch_relax_exact_boundaries() -> bool {
 test_x64_branch_relax_cascading_chain() -> bool {
   inner_nops = 124;
   tail_nops = 4;
-  b0 = x64_bbuf_jcc(x64_bbuf_new(2), CC_E, 0);
+  b0 = x64_bbuf_jcc(x64_bbuf_new(2), CC[#e], 0);
   b1 = x64_bbuf_jmp(b0, 1);
   b2 = x64_bbuf_label(x64_bbuf_push_nops(b1, inner_nops), 0);
   b3 = x64_bbuf_label(x64_bbuf_push_nops(b2, tail_nops), 1);
   match x64_relax_and_emit(b3) {
     #invalidBranch -> false,
     r -> verify_x64_relaxed(b3, r)
-      && r.passes >= 2
-      && r.long_count == 2
+      && r.passes >= BR_K[#min_multi_passes]
+      && r.long_count == BR_K[#exp_long_count]
       && r.short_count == 0
-      && r.bytes.len == JCC_LONG_LEN + JMP_LONG_LEN + inner_nops + tail_nops,
+      && r.bytes.len == BR_K[#jcc_long_len] + BR_K[#jmp_long_len] + inner_nops + tail_nops,
   }
 }
 
@@ -407,16 +384,16 @@ test_x64_branch_relax_cascading_chain() -> bool {
 test_x64_branch_relax_hot_loop_savings() -> bool {
   loop_body_nops = 8;
   tail_nops = 4;
-  expected_saved = 2 * JMP_SHORT_SAVED + 2 * JCC_SHORT_SAVED;
+  expected_saved = 2 * BR_K[#jmp_short_saved] + 2 * BR_K[#jcc_short_saved];
   b0 = x64_bbuf_label(x64_bbuf_new(2), 0);
-  b1 = x64_bbuf_jcc(x64_bbuf_push_nops(b0, loop_body_nops), CC_E, 1);
-  b2 = x64_bbuf_jcc(x64_bbuf_push_nops(b1, loop_body_nops), CC_NE, 0);
+  b1 = x64_bbuf_jcc(x64_bbuf_push_nops(b0, loop_body_nops), CC[#e], 1);
+  b2 = x64_bbuf_jcc(x64_bbuf_push_nops(b1, loop_body_nops), CC[#ne], 0);
   b3 = x64_bbuf_jmp(x64_bbuf_push_nops(b2, tail_nops), 0);
   b4 = x64_bbuf_jmp(x64_bbuf_label(b3, 1), 0);
   match x64_relax_and_emit(b4) {
     #invalidBranch -> false,
     r -> verify_x64_relaxed(b4, r)
-      && r.short_count == 4
+      && r.short_count == BR_K[#exp_short_count]
       && r.long_count == 0
       && r.bytes_saved == expected_saved,
   }

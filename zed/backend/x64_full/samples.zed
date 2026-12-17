@@ -11,140 +11,25 @@ import decode.{decode_inst, decode_stream};
 
 import encode.{encode_inst, encode_inst_into};
 
-import inst.{
-  CC_E,
-  CC_G,
-  CC_L,
-  CC_NE,
-  OP_ADDSD,
-  OP_ADD_RI,
-  OP_ADD_RR,
-  OP_AND_RI,
-  OP_AND_RR,
-  OP_CALL_REG,
-  OP_CALL_REL32,
-  OP_CMOVCC,
-  OP_CMP_RI,
-  OP_CMP_RR,
-  OP_CQO,
-  OP_CVTSI2SD,
-  OP_CVTTSD2SI,
-  OP_DIVSD,
-  OP_IDIV_R,
-  OP_IMUL_RR,
-  OP_JCC_REL32,
-  OP_JMP_REG,
-  OP_JMP_REL32,
-  OP_LEA_MEM,
-  OP_LEA_RIP,
-  OP_LOAD_MEM,
-  OP_LOAD_SIB,
-  OP_LZCNT,
-  OP_MOVABS,
-  OP_MOVQ_GPR_XMM,
-  OP_MOVQ_XMM_GPR,
-  OP_MOVSD_LOAD,
-  OP_MOVSD_RIP,
-  OP_MOVSD_RR,
-  OP_MOVSD_STORE,
-  OP_MOVZX_R64_R8,
-  OP_MOV_EAX_IMM32,
-  OP_MOV_RI32,
-  OP_MOV_RR,
-  OP_MULSD,
-  OP_NEG_R,
-  OP_NOP,
-  OP_OR_RR,
-  OP_PCLMULQDQ,
-  OP_POPCNT,
-  OP_POP_R,
-  OP_PSHUFB,
-  OP_PUSH_R,
-  OP_RET,
-  OP_SAR_CL,
-  OP_SAR_RI,
-  OP_SETCC,
-  OP_SHL_CL,
-  OP_SHL_RI,
-  OP_SHR_CL,
-  OP_SHR_RI,
-  OP_SQRTSD,
-  OP_STORE_MEM,
-  OP_STORE_ZERO_MEM,
-  OP_SUBSD,
-  OP_SUB_RI,
-  OP_SUB_RR,
-  OP_TEST_RR,
-  OP_TZCNT,
-  OP_UCOMISD,
-  OP_UD2,
-  OP_VFMADD213SD,
-  OP_VGF2P8AFFINEQB,
-  OP_VPDPBUSD_ZMM,
-  OP_VPERMB,
-  OP_VXORPD,
-  OP_XORPD,
-  OP_XOR_RI,
-  OP_XOR_RR,
-  REG_R10,
-  REG_R11,
-  REG_R12,
-  REG_R13,
-  REG_R14,
-  REG_R15,
-  REG_R8,
-  REG_R9,
-  REG_RAX,
-  REG_RBP,
-  REG_RBX,
-  REG_RCX,
-  REG_RDI,
-  REG_RDX,
-  REG_RSI,
-  REG_RSP,
-  X64Inst,
-  inst_evex,
-  inst_mem,
-  inst_ri,
-  inst_rr,
-  inst_zero,
-  mk_inst,
-  x64_inst_eq,
+import inst.{CC, OP, REG, X64Inst, inst_evex, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst, x64_inst_eq};
+
+import x64_abi_consts.{ABI};
+
+import x64_enc_consts.{EVEX, VEX};
+
+/// Sample EVEX/SIB probe constants.
+local SAMP_K = {
+  #evex_ll_128 -> 0,
+  #evex_ll_256 -> 1,
+  #evex_merge -> 0,
+  #evex_zero -> 1,
+  #evex_p2_idx -> 3,
+  #evex_rr_len -> 6,
+  #evex_p2_b_bit -> 16,
+  #evex_p2_ll_mask -> 96,
+  #evex_p2_ll_clear -> 159,
+  #sib_scale_4 -> 2,
 };
-
-import x64_abi_consts.{SIB_SCALE_8, X64_INVALID_OPC_64};
-
-import x64_enc_consts.{EVEX_LL_512, EVEX_LL_RESERVED, VEX_BIT5, VEX_BIT7};
-
-/// EVEX `LL = 0` for 128-bit XMM vectors.
-local EVEX_LL_128 = 0;
-
-/// EVEX `LL = 1` for 256-bit YMM vectors.
-local EVEX_LL_256 = 1;
-
-/// EVEX `z = 0` (merging predication).
-local EVEX_MERGE = 0;
-
-/// EVEX `z = 1` (zeroing predication).
-local EVEX_ZERO = 1;
-
-/// Byte index of the EVEX `P2` payload byte (`62 P0 P1 P2 op modrm`).
-local EVEX_P2_IDX = 3;
-
-/// Encoded byte length of a 6-byte EVEX register-register instruction without imm8.
-local EVEX_RR_LEN = 6;
-
-/// EVEX `P2` broadcast bit `b` (`0x10 = 16`).
-local EVEX_P2_B_BIT = 16;
-
-/// EVEX `P2` `LL` 2-bit mask (`0x60 = 96`, reserved `LL = 3` when both bits set).
-local EVEX_P2_LL_MASK = 96;
-
-/// Bitwise inverse of `EVEX_P2_LL_MASK` within a byte (`0x9F = 159`).
-local EVEX_P2_LL_CLEAR = 159;
-
-/// SIB scale exponent for 4-byte (`*4`) indexed addressing (`2`).
-local SIB_SCALE_4 = 2;
 
 /// Checks canonical round-trip `decode_inst(encode_inst(inst), 0) == (inst, len)` for one instruction.
 ///
@@ -163,90 +48,90 @@ check_inst_roundtrip(inst: X64Inst) -> bool = match encode_inst(inst) {
 
 /// Returns canonical GPR ALU, shift, conditional, stack, and memory/SIB instruction samples.
 local gpr_mem_samples() -> [X64Inst] = [
-  inst_rr(OP_ADD_RR, REG_RAX, REG_R10),
-  inst_rr(OP_SUB_RR, REG_R12, REG_RBX),
-  inst_rr(OP_IMUL_RR, REG_R15, REG_RDI),
-  inst_rr(OP_AND_RR, REG_RSI, REG_R14),
-  inst_rr(OP_OR_RR, REG_R8, REG_R9),
-  inst_rr(OP_XOR_RR, REG_R11, REG_R11),
-  inst_rr(OP_CMP_RR, REG_RDI, REG_R13),
-  inst_rr(OP_TEST_RR, REG_R10, REG_R10),
-  inst_rr(OP_MOV_RR, REG_RBP, REG_RSP),
-  inst_ri(OP_ADD_RI, REG_RSP, 32),
-  inst_ri(OP_SUB_RI, REG_RSP, 256),
-  inst_ri(OP_CMP_RI, REG_R10, -1),
-  inst_ri(OP_AND_RI, REG_RAX, 1023),
-  inst_ri(OP_XOR_RI, REG_R9, -42),
-  mk_inst(OP_NEG_R, REG_R14, 0, 0, 0, 0, 0, 0),
-  inst_zero(OP_CQO),
-  mk_inst(OP_IDIV_R, 0, REG_R10, 0, 0, 0, 0, 0),
-  mk_inst(OP_SHL_CL, REG_RAX, 0, 0, 0, 0, 0, 0),
-  mk_inst(OP_SAR_CL, REG_R12, 0, 0, 0, 0, 0, 0),
-  mk_inst(OP_SHR_CL, REG_RDI, 0, 0, 0, 0, 0, 0),
-  inst_ri(OP_SHL_RI, REG_RBX, 5),
-  inst_ri(OP_SAR_RI, REG_R11, 13),
-  inst_ri(OP_SHR_RI, REG_R8, 63),
-  inst_ri(OP_MOVABS, REG_R11, 1234567890123456789),
-  inst_ri(OP_MOV_RI32, REG_R13, -777777),
-  inst_ri(OP_MOV_EAX_IMM32, REG_RAX, 101),
-  mk_inst(OP_SETCC, REG_RAX, 0, 0, 0, CC_E, 0, 0),
-  mk_inst(OP_SETCC, REG_RDI, 0, 0, 0, CC_L, 0, 0),
-  mk_inst(OP_SETCC, REG_R12, 0, 0, 0, CC_G, 0, 0),
-  inst_rr(OP_MOVZX_R64_R8, REG_RAX, REG_RDI),
-  mk_inst(OP_CMOVCC, REG_RAX, REG_R11, 0, 0, CC_NE, 0, 0),
-  mk_inst(OP_PUSH_R, 0, REG_RBP, 0, 0, 0, 0, 0),
-  mk_inst(OP_PUSH_R, 0, REG_R12, 0, 0, 0, 0, 0),
-  mk_inst(OP_POP_R, REG_RBX, 0, 0, 0, 0, 0, 0),
-  mk_inst(OP_POP_R, REG_R15, 0, 0, 0, 0, 0, 0),
-  inst_mem(OP_LOAD_MEM, REG_RAX, REG_RBP, -16),
-  inst_mem(OP_LOAD_MEM, REG_R10, REG_RSP, 0),
-  inst_mem(OP_LOAD_MEM, REG_R14, REG_R12, 300),
-  inst_mem(OP_LOAD_MEM, REG_RCX, REG_R13, 0),
-  inst_mem(OP_STORE_MEM, REG_RBP, REG_R11, -24),
-  inst_mem(OP_STORE_MEM, REG_RSP, REG_RDI, 16),
-  inst_mem(OP_STORE_ZERO_MEM, REG_RBP, 0, -32),
-  inst_mem(OP_LEA_MEM, REG_RDI, REG_RBP, -128),
-  inst_mem(OP_LEA_RIP, REG_R10, 0, 64),
-  mk_inst(OP_LOAD_SIB, REG_RAX, REG_R10, REG_R11, SIB_SCALE_8, 0, 0, 0),
-  mk_inst(OP_LOAD_SIB, REG_R14, REG_R13, REG_R12, SIB_SCALE_4, 0, 16, 0),
+  inst_rr(OP[#add_rr], REG[#rax], REG[#r10]),
+  inst_rr(OP[#sub_rr], REG[#r12], REG[#rbx]),
+  inst_rr(OP[#imul_rr], REG[#r15], REG[#rdi]),
+  inst_rr(OP[#and_rr], REG[#rsi], REG[#r14]),
+  inst_rr(OP[#or_rr], REG[#r8], REG[#r9]),
+  inst_rr(OP[#xor_rr], REG[#r11], REG[#r11]),
+  inst_rr(OP[#cmp_rr], REG[#rdi], REG[#r13]),
+  inst_rr(OP[#test_rr], REG[#r10], REG[#r10]),
+  inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+  inst_ri(OP[#add_ri], REG[#rsp], 32),
+  inst_ri(OP[#sub_ri], REG[#rsp], 256),
+  inst_ri(OP[#cmp_ri], REG[#r10], -1),
+  inst_ri(OP[#and_ri], REG[#rax], 1023),
+  inst_ri(OP[#xor_ri], REG[#r9], -42),
+  mk_inst(OP[#neg_r], REG[#r14], 0, 0, 0, 0, 0, 0),
+  inst_zero(OP[#cqo]),
+  mk_inst(OP[#idiv_r], 0, REG[#r10], 0, 0, 0, 0, 0),
+  mk_inst(OP[#shl_cl], REG[#rax], 0, 0, 0, 0, 0, 0),
+  mk_inst(OP[#sar_cl], REG[#r12], 0, 0, 0, 0, 0, 0),
+  mk_inst(OP[#shr_cl], REG[#rdi], 0, 0, 0, 0, 0, 0),
+  inst_ri(OP[#shl_ri], REG[#rbx], 5),
+  inst_ri(OP[#sar_ri], REG[#r11], 13),
+  inst_ri(OP[#shr_ri], REG[#r8], 63),
+  inst_ri(OP[#movabs], REG[#r11], 1234567890123456789),
+  inst_ri(OP[#mov_ri32], REG[#r13], -777777),
+  inst_ri(OP[#mov_eax_imm32], REG[#rax], 101),
+  mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, CC[#e], 0, 0),
+  mk_inst(OP[#setcc], REG[#rdi], 0, 0, 0, CC[#l], 0, 0),
+  mk_inst(OP[#setcc], REG[#r12], 0, 0, 0, CC[#g], 0, 0),
+  inst_rr(OP[#movzx_r64_r8], REG[#rax], REG[#rdi]),
+  mk_inst(OP[#cmovcc], REG[#rax], REG[#r11], 0, 0, CC[#ne], 0, 0),
+  mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+  mk_inst(OP[#push_r], 0, REG[#r12], 0, 0, 0, 0, 0),
+  mk_inst(OP[#pop_r], REG[#rbx], 0, 0, 0, 0, 0, 0),
+  mk_inst(OP[#pop_r], REG[#r15], 0, 0, 0, 0, 0, 0),
+  inst_mem(OP[#load_mem], REG[#rax], REG[#rbp], -16),
+  inst_mem(OP[#load_mem], REG[#r10], REG[#rsp], 0),
+  inst_mem(OP[#load_mem], REG[#r14], REG[#r12], 300),
+  inst_mem(OP[#load_mem], REG[#rcx], REG[#r13], 0),
+  inst_mem(OP[#store_mem], REG[#rbp], REG[#r11], -24),
+  inst_mem(OP[#store_mem], REG[#rsp], REG[#rdi], 16),
+  inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -32),
+  inst_mem(OP[#lea_mem], REG[#rdi], REG[#rbp], -128),
+  inst_mem(OP[#lea_rip], REG[#r10], 0, 64),
+  mk_inst(OP[#load_sib], REG[#rax], REG[#r10], REG[#r11], ABI[#sib_scale_8], 0, 0, 0),
+  mk_inst(OP[#load_sib], REG[#r14], REG[#r13], REG[#r12], SAMP_K[#sib_scale_4], 0, 16, 0),
 ];
 
 /// Returns canonical SSE2, `v2+`/`v3+`/`v4+` SIMD/VEX/EVEX, and control-flow instruction samples.
 local simd_ctrl_samples() -> [X64Inst] = [
-  inst_rr(OP_ADDSD, REG_RAX, REG_R14),
-  inst_rr(OP_SUBSD, REG_R15, REG_RCX),
-  inst_rr(OP_MULSD, REG_RDX, REG_RBX),
-  inst_rr(OP_DIVSD, REG_R13, REG_R14),
-  inst_rr(OP_SQRTSD, REG_RAX, REG_R15),
-  inst_rr(OP_UCOMISD, REG_R14, REG_R15),
-  inst_rr(OP_CVTSI2SD, REG_R14, REG_R10),
-  inst_rr(OP_CVTTSD2SI, REG_RAX, REG_R14),
-  inst_rr(OP_MOVQ_XMM_GPR, REG_R14, REG_R10),
-  inst_rr(OP_MOVQ_GPR_XMM, REG_RAX, REG_R14),
-  inst_rr(OP_MOVSD_RR, REG_R15, REG_RAX),
-  inst_mem(OP_MOVSD_LOAD, REG_R14, REG_RBP, -40),
-  inst_mem(OP_MOVSD_STORE, REG_RSP, REG_R14, 8),
-  inst_mem(OP_MOVSD_RIP, REG_R14, 0, 128),
-  inst_rr(OP_XORPD, REG_R15, REG_R15),
-  inst_rr(OP_POPCNT, REG_RAX, REG_R10),
-  inst_rr(OP_LZCNT, REG_R11, REG_RDI),
-  inst_rr(OP_TZCNT, REG_R12, REG_R13),
-  mk_inst(OP_PCLMULQDQ, REG_RCX, REG_R10, 0, 0, 0, 0, 17),
-  inst_rr(OP_PSHUFB, REG_RDX, REG_R9),
-  mk_inst(OP_VXORPD, REG_RCX, REG_RDX, REG_RBX, 0, 0, 0, 0),
-  mk_inst(OP_VXORPD, REG_R10, REG_R11, REG_R12, 0, 0, 0, 0),
-  mk_inst(OP_VFMADD213SD, REG_R13, REG_R14, REG_R15, 0, 0, 0, 0),
-  mk_inst(OP_VGF2P8AFFINEQB, REG_RCX, REG_RDX, REG_R9, 0, 0, 0, 27),
-  mk_inst(OP_VPERMB, REG_RBX, REG_RSP, REG_R11, 0, 0, 0, 0),
-  mk_inst(OP_VPDPBUSD_ZMM, REG_RBP, REG_RSI, REG_R12, 0, 0, 0, 0),
-  mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 24, 0),
-  mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, -12, 0),
-  mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, -4, 0),
-  mk_inst(OP_CALL_REG, 0, REG_R11, 0, 0, 0, 0, 0),
-  mk_inst(OP_JMP_REG, 0, REG_R11, 0, 0, 0, 0, 0),
-  inst_zero(OP_RET),
-  inst_zero(OP_UD2),
-  inst_zero(OP_NOP),
+  inst_rr(OP[#addsd], REG[#rax], REG[#r14]),
+  inst_rr(OP[#subsd], REG[#r15], REG[#rcx]),
+  inst_rr(OP[#mulsd], REG[#rdx], REG[#rbx]),
+  inst_rr(OP[#divsd], REG[#r13], REG[#r14]),
+  inst_rr(OP[#sqrtsd], REG[#rax], REG[#r15]),
+  inst_rr(OP[#ucomisd], REG[#r14], REG[#r15]),
+  inst_rr(OP[#cvtsi2sd], REG[#r14], REG[#r10]),
+  inst_rr(OP[#cvttsd2si], REG[#rax], REG[#r14]),
+  inst_rr(OP[#movq_xmm_gpr], REG[#r14], REG[#r10]),
+  inst_rr(OP[#movq_gpr_xmm], REG[#rax], REG[#r14]),
+  inst_rr(OP[#movsd_rr], REG[#r15], REG[#rax]),
+  inst_mem(OP[#movsd_load], REG[#r14], REG[#rbp], -40),
+  inst_mem(OP[#movsd_store], REG[#rsp], REG[#r14], 8),
+  inst_mem(OP[#movsd_rip], REG[#r14], 0, 128),
+  inst_rr(OP[#xorpd], REG[#r15], REG[#r15]),
+  inst_rr(OP[#popcnt], REG[#rax], REG[#r10]),
+  inst_rr(OP[#lzcnt], REG[#r11], REG[#rdi]),
+  inst_rr(OP[#tzcnt], REG[#r12], REG[#r13]),
+  mk_inst(OP[#pclmulqdq], REG[#rcx], REG[#r10], 0, 0, 0, 0, 17),
+  inst_rr(OP[#pshufb], REG[#rdx], REG[#r9]),
+  mk_inst(OP[#vxorpd], REG[#rcx], REG[#rdx], REG[#rbx], 0, 0, 0, 0),
+  mk_inst(OP[#vxorpd], REG[#r10], REG[#r11], REG[#r12], 0, 0, 0, 0),
+  mk_inst(OP[#vfmadd213sd], REG[#r13], REG[#r14], REG[#r15], 0, 0, 0, 0),
+  mk_inst(OP[#vgf2p8affineqb], REG[#rcx], REG[#rdx], REG[#r9], 0, 0, 0, 27),
+  mk_inst(OP[#vpermb], REG[#rbx], REG[#rsp], REG[#r11], 0, 0, 0, 0),
+  mk_inst(OP[#vpdpbusd_zmm], REG[#rbp], REG[#rsi], REG[#r12], 0, 0, 0, 0),
+  mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 24, 0),
+  mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], -12, 0),
+  mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, -4, 0),
+  mk_inst(OP[#call_reg], 0, REG[#r11], 0, 0, 0, 0, 0),
+  mk_inst(OP[#jmp_reg], 0, REG[#r11], 0, 0, 0, 0, 0),
+  inst_zero(OP[#ret]),
+  inst_zero(OP[#ud2]),
+  inst_zero(OP[#nop]),
 ];
 
 /// Returns 80 canonical instructions covering all 70 opcodes (`0..=69`) and edge-case registers.
@@ -255,7 +140,7 @@ local simd_ctrl_samples() -> [X64Inst] = [
 /// Array of canonical `X64Inst`s exercising every encoder and decoder path.
 all_opcode_samples() -> [X64Inst] {
   tail = simd_ctrl_samples();
-  empty = inst_zero(OP_NOP);
+  empty = inst_zero(OP[#nop]);
   loop i {
     initial .out = gpr_mem_samples();
     while i < tail.len;
@@ -269,7 +154,7 @@ all_opcode_samples() -> [X64Inst] {
 /// Number of passing instructions (`80` on 100% round-trip bijectivity).
 verify_all_opcodes_roundtrip() -> int {
   samples = all_opcode_samples();
-  empty = inst_zero(OP_NOP);
+  empty = inst_zero(OP[#nop]);
   loop i {
     initial .passed = 0;
     while i < samples.len;
@@ -286,12 +171,12 @@ verify_all_opcodes_roundtrip() -> int {
 /// Concatenated encoded bytes for external `llvm-mc` / `objdump` and single-bit-flip testing.
 encode_all_opcode_samples() -> [int] {
   samples = all_opcode_samples();
-  empty = inst_zero(OP_NOP);
+  empty = inst_zero(OP[#nop]);
   loop i {
     initial .b: [int] = [];
     while i < samples.len;
     inst = samples[i] else #outOfBounds -> empty;
-    b' = encode_inst_into(b, inst) else #invalidInst -> b.push(X64_INVALID_OPC_64);
+    b' = encode_inst_into(b, inst) else #invalidInst -> b.push(ABI[#invalid_opc_64]);
   }.b
 }
 
@@ -305,13 +190,13 @@ encode_all_opcode_samples() -> [int] {
 /// Total decoded instruction count (`== n` on full round-trip match, else `-1`).
 bench_encode_decode_samples(samples: [X64Inst], n: int) -> int {
   slen = samples.len;
-  empty = inst_zero(OP_NOP);
+  empty = inst_zero(OP[#nop]);
   if slen <= 0 { -1 } else {
     buf = loop i {
       initial .b: [int] = [];
       while i < n;
       inst = samples[i mod slen] else #outOfBounds -> empty;
-      b' = encode_inst_into(b, inst) else #invalidInst -> b.push(X64_INVALID_OPC_64);
+      b' = encode_inst_into(b, inst) else #invalidInst -> b.push(ABI[#invalid_opc_64]);
     }.b;
     match decode_stream(buf) { #decodeError -> -1, decoded -> if decoded.len == n then decoded.len else -1 }
   }
@@ -331,15 +216,51 @@ bench_encode_decode(n: int) -> int = bench_encode_decode_samples(all_opcode_samp
 /// ## Returns
 /// Masked/unmasked, merge/zeroing `xmm`/`ymm`/`zmm` `vpermb`, `vgf2p8affineqb`, and `vpdpbusd` samples.
 evex_pred_samples() -> [X64Inst] = [
-  inst_evex(OP_VPERMB, REG_RBX, REG_RSP, REG_R11, EVEX_LL_128, 1, EVEX_MERGE, 0),
-  inst_evex(OP_VPERMB, REG_R12, REG_RBP, REG_RSI, EVEX_LL_256, 7, EVEX_ZERO, 0),
-  inst_evex(OP_VPERMB, REG_RAX, REG_R15, REG_R8, EVEX_LL_512, 0, EVEX_MERGE, 0),
-  inst_evex(OP_VPERMB, REG_R9, REG_RCX, REG_RDX, EVEX_LL_512, 3, EVEX_ZERO, 0),
-  inst_evex(OP_VGF2P8AFFINEQB, REG_RCX, REG_RDX, REG_R9, EVEX_LL_128, 2, EVEX_ZERO, 27),
-  inst_evex(OP_VGF2P8AFFINEQB, REG_R14, REG_R13, REG_R10, EVEX_LL_256, 5, EVEX_MERGE, 255),
-  inst_evex(OP_VGF2P8AFFINEQB, REG_RDI, REG_R8, REG_R15, EVEX_LL_512, 6, EVEX_ZERO, 0),
-  inst_evex(OP_VPDPBUSD_ZMM, REG_RBP, REG_RSI, REG_R12, EVEX_LL_128, 4, EVEX_MERGE, 0),
-  inst_evex(OP_VPDPBUSD_ZMM, REG_R13, REG_RAX, REG_RBX, EVEX_LL_128, 1, EVEX_ZERO, 0),
+  inst_evex(OP[#vpermb], REG[#rbx], REG[#rsp], REG[#r11], SAMP_K[#evex_ll_128], 1, SAMP_K[#evex_merge], 0),
+  inst_evex(OP[#vpermb], REG[#r12], REG[#rbp], REG[#rsi], SAMP_K[#evex_ll_256], 7, SAMP_K[#evex_zero], 0),
+  inst_evex(OP[#vpermb], REG[#rax], REG[#r15], REG[#r8], EVEX[#ll_512], 0, SAMP_K[#evex_merge], 0),
+  inst_evex(OP[#vpermb], REG[#r9], REG[#rcx], REG[#rdx], EVEX[#ll_512], 3, SAMP_K[#evex_zero], 0),
+  inst_evex(
+    OP[#vgf2p8affineqb],
+    REG[#rcx],
+    REG[#rdx],
+    REG[#r9],
+    SAMP_K[#evex_ll_128],
+    2,
+    SAMP_K[#evex_zero],
+    27,
+  ),
+  inst_evex(
+    OP[#vgf2p8affineqb],
+    REG[#r14],
+    REG[#r13],
+    REG[#r10],
+    SAMP_K[#evex_ll_256],
+    5,
+    SAMP_K[#evex_merge],
+    255,
+  ),
+  inst_evex(OP[#vgf2p8affineqb], REG[#rdi], REG[#r8], REG[#r15], EVEX[#ll_512], 6, SAMP_K[#evex_zero], 0),
+  inst_evex(
+    OP[#vpdpbusd_zmm],
+    REG[#rbp],
+    REG[#rsi],
+    REG[#r12],
+    SAMP_K[#evex_ll_128],
+    4,
+    SAMP_K[#evex_merge],
+    0,
+  ),
+  inst_evex(
+    OP[#vpdpbusd_zmm],
+    REG[#r13],
+    REG[#rax],
+    REG[#rbx],
+    SAMP_K[#evex_ll_128],
+    1,
+    SAMP_K[#evex_zero],
+    0,
+  ),
 ];
 
 /// Verifies `decode(encode(inst)) == inst` across all [evex_pred_samples].
@@ -348,7 +269,7 @@ evex_pred_samples() -> [X64Inst] = [
 /// Number of passing samples (`9` on full bijectivity).
 verify_evex_pred_roundtrip() -> int {
   samples = evex_pred_samples();
-  empty = inst_zero(OP_NOP);
+  empty = inst_zero(OP[#nop]);
   loop i {
     initial .passed = 0;
     while i < samples.len;
@@ -364,12 +285,12 @@ verify_evex_pred_roundtrip() -> int {
 /// Concatenated encoded bytes.
 encode_evex_pred_samples() -> [int] {
   samples = evex_pred_samples();
-  empty = inst_zero(OP_NOP);
+  empty = inst_zero(OP[#nop]);
   loop i {
     initial .b: [int] = [];
     while i < samples.len;
     b' = encode_inst_into(b, samples[i] else #outOfBounds -> empty)
-      else #invalidInst -> b.push(X64_INVALID_OPC_64);
+      else #invalidInst -> b.push(ABI[#invalid_opc_64]);
   }.b
 }
 
@@ -389,19 +310,47 @@ local rejects_inst(inst: X64Inst) -> int = match encode_inst(inst) { #invalidIns
 evex_noncanonical_rejections() -> int {
   // `vpermb xmm3, xmm4, xmm11` bytes: `62 d2 5d 08 8d db` (`P2` at index 3).
   empty: [int] = [];
-  base = encode_inst(inst_evex(OP_VPERMB, REG_RBX, REG_RSP, REG_R11, EVEX_LL_128, 0, EVEX_MERGE, 0))
+  base = encode_inst(
+    inst_evex(OP[#vpermb], REG[#rbx], REG[#rsp], REG[#r11], SAMP_K[#evex_ll_128], 0, SAMP_K[#evex_merge], 0),
+  )
     else #invalidInst -> empty;
-  vnni = encode_inst(inst_evex(OP_VPDPBUSD_ZMM, REG_RBP, REG_RSI, REG_R12, EVEX_LL_128, 0, EVEX_MERGE, 0))
+  vnni = encode_inst(
+    inst_evex(
+      OP[#vpdpbusd_zmm],
+      REG[#rbp],
+      REG[#rsi],
+      REG[#r12],
+      SAMP_K[#evex_ll_128],
+      0,
+      SAMP_K[#evex_merge],
+      0,
+    ),
+  )
     else #invalidInst -> empty;
-  p2 = base[EVEX_P2_IDX] else #outOfBounds -> 0;
-  q2 = vnni[EVEX_P2_IDX] else #outOfBounds -> 0;
-  e = rejects_inst(inst_evex(OP_VPERMB, REG_RBX, REG_RSP, REG_R11, EVEX_LL_128, 0, EVEX_ZERO, 0))
-    + rejects_inst(inst_evex(OP_VPERMB, REG_RBX, REG_RSP, REG_R11, EVEX_LL_RESERVED, 1, EVEX_MERGE, 0))
-    + rejects_inst(inst_evex(OP_VPERMB, REG_RBX, REG_RSP, REG_R11, EVEX_LL_128, 1, 2, 0))
-    + rejects_inst(inst_evex(OP_VPDPBUSD_ZMM, REG_RBP, REG_RSI, REG_R12, EVEX_LL_256, 1, EVEX_MERGE, 0));
-  d = rejects_bytes(si(base, EVEX_P2_IDX, bitOr(p2, VEX_BIT7)))
-    + rejects_bytes(si(base, EVEX_P2_IDX, bitOr(p2, EVEX_P2_B_BIT)))
-    + rejects_bytes(si(base, EVEX_P2_IDX, bitOr(p2, EVEX_P2_LL_MASK)))
-    + rejects_bytes(si(vnni, EVEX_P2_IDX, bitAnd(q2, EVEX_P2_LL_CLEAR) + VEX_BIT5));
-  if base.len == EVEX_RR_LEN && vnni.len == EVEX_RR_LEN then e + d else -1
+  p2 = base[SAMP_K[#evex_p2_idx]] else #outOfBounds -> 0;
+  q2 = vnni[SAMP_K[#evex_p2_idx]] else #outOfBounds -> 0;
+  e = rejects_inst(
+    inst_evex(OP[#vpermb], REG[#rbx], REG[#rsp], REG[#r11], SAMP_K[#evex_ll_128], 0, SAMP_K[#evex_zero], 0),
+  )
+    + rejects_inst(
+      inst_evex(OP[#vpermb], REG[#rbx], REG[#rsp], REG[#r11], EVEX[#ll_reserved], 1, SAMP_K[#evex_merge], 0),
+    )
+    + rejects_inst(inst_evex(OP[#vpermb], REG[#rbx], REG[#rsp], REG[#r11], SAMP_K[#evex_ll_128], 1, 2, 0))
+    + rejects_inst(
+      inst_evex(
+        OP[#vpdpbusd_zmm],
+        REG[#rbp],
+        REG[#rsi],
+        REG[#r12],
+        SAMP_K[#evex_ll_256],
+        1,
+        SAMP_K[#evex_merge],
+        0,
+      ),
+    );
+  d = rejects_bytes(si(base, SAMP_K[#evex_p2_idx], bitOr(p2, VEX[#bit7])))
+    + rejects_bytes(si(base, SAMP_K[#evex_p2_idx], bitOr(p2, SAMP_K[#evex_p2_b_bit])))
+    + rejects_bytes(si(base, SAMP_K[#evex_p2_idx], bitOr(p2, SAMP_K[#evex_p2_ll_mask])))
+    + rejects_bytes(si(vnni, SAMP_K[#evex_p2_idx], bitAnd(q2, SAMP_K[#evex_p2_ll_clear]) + VEX[#bit5]));
+  if base.len == SAMP_K[#evex_rr_len] && vnni.len == SAMP_K[#evex_rr_len] then e + d else -1
 }

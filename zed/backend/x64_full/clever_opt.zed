@@ -7,98 +7,34 @@
 //! 4. Single-compare signed bounds guard (`ea <=s len - 8`), and
 //! 5. Exact-width straight-line store-to-load forwarding.
 
-import x64_abi_consts.{SYSV_GPR_ARG_MAX, TRAP_DIV_ZERO};
+import x64_abi_consts.{ABI};
 
-import x64_enc_consts.{IMM32_BYTES};
+import x64_enc_consts.{WIDTH};
 
 import bytes_util.{fill_ints, fits_i32, gi, patch_i32, si};
 
-import inst.{
-  CC_LE,
-  CC_NE,
-  OP_AND_RR,
-  OP_CMOVCC,
-  OP_CMP_RI,
-  OP_CMP_RR,
-  OP_CQO,
-  OP_IDIV_R,
-  OP_JCC_REL32,
-  OP_JMP_REL32,
-  OP_MOV_EAX_IMM32,
-  OP_MOV_RR,
-  OP_RET,
-  OP_SUB_RI,
-  OP_TEST_RR,
-  OP_UD2,
-  REG_R10,
-  REG_R11,
-  REG_RAX,
-  REG_RDX,
-  inst_ri,
-  inst_rr,
-  inst_zero,
-  mk_inst,
-};
+import inst.{CC, OP, REG, inst_ri, inst_rr, inst_zero, mk_inst};
 
-import ir.{
-  IR_ADD,
-  IR_AND,
-  IR_BR_IF,
-  IR_CALL,
-  IR_CALL_INDIRECT,
-  IR_CALL_WORD,
-  IR_CMP,
-  IR_CONST_I64,
-  IR_JMP,
-  IR_LOAD_I64,
-  IR_MUL,
-  IR_NEG,
-  IR_OR,
-  IR_PARAM,
-  IR_RET,
-  IR_SAR,
-  IR_SHL,
-  IR_SHR,
-  IR_STORE_I64,
-  IR_SUB,
-  IR_WIPE,
-  IR_XOR,
-  IrFunc,
-  RegAllocPlan,
-  TY_I64,
-  ra_sysv_gpr_arg,
-};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ra_sysv_gpr_arg};
 
 import lower_ops.{emit_const_gpr, lower_int_op};
 
 import par_copy.{emit1, load_gpr, store_gpr};
 
-/// Maximum pure ALU instructions allowed per arm for CFG if-conversion (`4`).
-X64_IF_CONV_MAX_ARM_INSNS = 4;
-
-/// Access width in bytes for 8-byte single-compare signed bounds guard (`8`).
-X64_BOUNDS_WIDTH_8 = 8;
-
-/// Trap code emitted on out-of-bounds memory access (`103`).
-X64_TRAP_OOB = 103;
-
-/// Sentinel indicating no forwarded store value (`-1`).
-local NO_FWD = -1;
-
-/// Minimum blocks required for an early-return shrink-wrap prefix (`3`).
-local SHRINK_MIN_BLOCKS = 3;
-
-/// Maximum valid x86-64 condition code (`15`).
-local CC_MAX = 15;
-
-/// Valid 64-bit integer register upper bound (`15`).
-local REG_MAX = 15;
-
-/// Bit flip mask to invert an x86-64 condition code (`1`).
-local CC_INV_BIT = 1;
-
-/// Decrement constant for `(d - 1)` power-of-2 mask test (`1`).
-local POW2_DEC_ONE = 1;
+/// If-conversion, bounds-check, and shrink-wrap optimizer thresholds.
+OPT_K = {
+  #if_conv_max_arm_insns -> 4,
+  #bounds_width_8 -> 8,
+  #trap_oob -> 103,
+  #no_fwd -> -1,
+  #shrink_min_blocks -> 3,
+  #cc_max -> 15,
+  #reg_max -> 15,
+  #cc_inv_bit -> 1,
+  #pow2_dec_one -> 1,
+  #const_ret_len -> 2,
+  #min_entry_len -> 2,
+};
 
 // --- 1. Early-Return Shrink-Wrapping Before Prologue ---
 
@@ -131,10 +67,10 @@ local count_block_preds(fn: IrFunc) -> [int] = loop b {
   if ln > 0 {
     ti = st + ln - 1;
     top = gi(fn.ops, ti, -1);
-    if top == IR_JMP {
+    if top == IR[#jmp] {
       t0 = gi(fn.a0, ti, -1);
       preds' = si(preds, t0, gi(preds, t0, 0) + 1);
-    } else if top == IR_BR_IF {
+    } else if top == IR[#br_if] {
       t1 = gi(fn.a1, ti, -1);
       t2 = gi(fn.a2, ti, -1);
       p1 = si(preds, t1, gi(preds, t1, 0) + 1);
@@ -147,12 +83,12 @@ local count_block_preds(fn: IrFunc) -> [int] = loop b {
 local match_base_ret_blk(fn: IrFunc, base_blk: int, param_v: int) -> (bool, bool, int) {
   st = gi(fn.block_start, base_blk, 0);
   ln = gi(fn.block_len, base_blk, 0);
-  if ln == 1 && gi(fn.ops, st, -1) == IR_RET && gi(fn.a0, st, -1) == param_v { (true, false, 0) } else if ln
-    == 2
-    && gi(fn.ops, st, -1) == IR_CONST_I64
-    && gi(fn.ops, st + 1, -1) == IR_RET
+  if ln == 1 && gi(fn.ops, st, -1) == IR[#ret] && gi(fn.a0, st, -1) == param_v { (true, false, 0) } else if ln
+    == OPT_K[#const_ret_len]
+    && gi(fn.ops, st, -1) == IR[#const_i64]
+    && gi(fn.ops, st + 1, -1) == IR[#ret]
     && gi(fn.a0, st + 1, -1) == st
-    && gi(fn.types, st, -1) == TY_I64 { (true, true, gi(fn.imm, st, 0)) } else { (false, false, 0) }
+    && gi(fn.types, st, -1) == TY[#i64] { (true, true, gi(fn.imm, st, 0)) } else { (false, false, 0) }
 }
 
 /// Detects a closed base-case early-return prefix (`if arg cmp C { return base }`) in entry block 0.
@@ -160,13 +96,13 @@ local match_base_ret_blk(fn: IrFunc, base_blk: int, param_v: int) -> (bool, bool
 /// Fails closed returning `#noShrinkWrap` when [fn] is `@cryptosafe`, block 0 has incoming edges, the
 /// parameter is stack-passed, `C` overflows `i32`, or the base block has side effects or multiple preds.
 x64_detect_early_return_prefix(fn: IrFunc) -> X64EarlyReturnPlan | #noShrinkWrap {
-  if fn.cryptosafe || fn.num_blocks < SHRINK_MIN_BLOCKS { #noShrinkWrap } else {
+  if fn.cryptosafe || fn.num_blocks < OPT_K[#shrink_min_blocks] { #noShrinkWrap } else {
     preds = count_block_preds(fn);
     b0_st = gi(fn.block_start, 0, 0);
     b0_ln = gi(fn.block_len, 0, 0);
-    if gi(preds, 0, 1) != 0 || b0_ln < 2 { #noShrinkWrap } else {
+    if gi(preds, 0, 1) != 0 || b0_ln < OPT_K[#min_entry_len] { #noShrinkWrap } else {
       ti = b0_st + b0_ln - 1;
-      if gi(fn.ops, ti, -1) != IR_BR_IF { #noShrinkWrap } else {
+      if gi(fn.ops, ti, -1) != IR[#br_if] { #noShrinkWrap } else {
         cmp_v = gi(fn.a0, ti, -1);
         base_blk = gi(fn.a1, ti, -1);
         slow_blk = gi(fn.a2, ti, -1);
@@ -174,20 +110,20 @@ x64_detect_early_return_prefix(fn: IrFunc) -> X64EarlyReturnPlan | #noShrinkWrap
           || slow_blk <= 0
           || base_blk == slow_blk
           || gi(preds, base_blk, 0) != 1
-          || gi(fn.ops, cmp_v, -1) != IR_CMP { #noShrinkWrap } else {
+          || gi(fn.ops, cmp_v, -1) != IR[#cmp] { #noShrinkWrap } else {
           pv = gi(fn.a0, cmp_v, -1);
           cv = gi(fn.a1, cmp_v, -1);
           cc = gi(fn.a2, cmp_v, -1);
           p_idx = gi(fn.imm, pv, -1);
           c_val = gi(fn.imm, cv, 0);
-          if gi(fn.ops, pv, -1) != IR_PARAM
-            || gi(fn.types, pv, -1) != TY_I64
+          if gi(fn.ops, pv, -1) != IR[#param]
+            || gi(fn.types, pv, -1) != TY[#i64]
             || p_idx < 0
-            || p_idx >= SYSV_GPR_ARG_MAX
-            || gi(fn.ops, cv, -1) != IR_CONST_I64
+            || p_idx >= ABI[#sysv_gpr_arg_max]
+            || gi(fn.ops, cv, -1) != IR[#const_i64]
             || !fits_i32(c_val)
             || cc < 0
-            || cc > CC_MAX { #noShrinkWrap } else {
+            || cc > OPT_K[#cc_max] { #noShrinkWrap } else {
             (ok, is_c, rval) = match_base_ret_blk(fn, base_blk, pv);
             if !ok { #noShrinkWrap } else {
               X64EarlyReturnPlan(
@@ -209,35 +145,35 @@ x64_detect_early_return_prefix(fn: IrFunc) -> X64EarlyReturnPlan | #noShrinkWrap
 
 /// Emits the pre-prologue early-return fast path (`cmp arg, C; j!cc slow; mov rax, base; ret; slow:`).
 x64_emit_early_return_prefix(plan: X64EarlyReturnPlan) -> [int] {
-  inv_cc = bitXor(plan.cc, CC_INV_BIT);
-  b0 = emit1([], inst_ri(OP_CMP_RI, plan.arg_reg, plan.cmp_imm));
-  b1 = emit1(b0, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, inv_cc, 0, 0));
-  j_off = b1.len - IMM32_BYTES;
-  b2 = if plan.ret_is_const { emit_const_gpr(b1, REG_RAX, plan.ret_val) } else {
-    emit1(b1, inst_rr(OP_MOV_RR, REG_RAX, plan.arg_reg))
+  inv_cc = bitXor(plan.cc, OPT_K[#cc_inv_bit]);
+  b0 = emit1([], inst_ri(OP[#cmp_ri], plan.arg_reg, plan.cmp_imm));
+  b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, inv_cc, 0, 0));
+  j_off = b1.len - WIDTH[#imm32_bytes];
+  b2 = if plan.ret_is_const { emit_const_gpr(b1, REG[#rax], plan.ret_val) } else {
+    emit1(b1, inst_rr(OP[#mov_rr], REG[#rax], plan.arg_reg))
   };
-  b3 = emit1(b2, inst_zero(OP_RET));
-  patch_i32(b3, j_off, b3.len - (j_off + IMM32_BYTES))
+  b3 = emit1(b2, inst_zero(OP[#ret]));
+  patch_i32(b3, j_off, b3.len - (j_off + WIDTH[#imm32_bytes]))
 }
 
 // --- 2. General 1- & 2-Target CFG If-Conversion to `CMOV` ---
 
 /// Returns `true` iff [op] is a pure, trap-free integer ALU/const opcode safe for speculative execution.
-x64_op_is_pure_trap_free(op: int) -> bool = op == IR_CONST_I64
-  || op == IR_ADD
-  || op == IR_SUB
-  || op == IR_MUL
-  || op == IR_AND
-  || op == IR_OR
-  || op == IR_XOR
-  || op == IR_NEG
-  || op == IR_SHL
-  || op == IR_SAR
-  || op == IR_SHR;
+x64_op_is_pure_trap_free(op: int) -> bool = op == IR[#const_i64]
+  || op == IR[#add]
+  || op == IR[#sub]
+  || op == IR[#mul]
+  || op == IR[#and]
+  || op == IR[#or]
+  || op == IR[#xor]
+  || op == IR[#neg]
+  || op == IR[#shl]
+  || op == IR[#sar]
+  || op == IR[#shr];
 
 /// Checks whether a candidate arm slice `[start .. start + len)` in [fn] is short, pure, and trap-free.
 x64_arm_is_pure_trap_free(fn: IrFunc, start: int, len: int) -> bool = if len < 0
-  || len > X64_IF_CONV_MAX_ARM_INSNS
+  || len > OPT_K[#if_conv_max_arm_insns]
   || start < 0
   || start + len > fn.ops.len { false } else {
   loop k {
@@ -271,8 +207,8 @@ local lower_pure_arm(buf: [int], fn: IrFunc, ra: RegAllocPlan, start: int, len: 
   while k < len;
   idx = start + k;
   op = gi(fn.ops, idx, -1);
-  b' = if op == IR_CONST_I64 {
-    store_gpr(emit_const_gpr(b, REG_RAX, gi(fn.imm, idx, 0)), ra, idx, REG_RAX)
+  b' = if op == IR[#const_i64] {
+    store_gpr(emit_const_gpr(b, REG[#rax], gi(fn.imm, idx, 0)), ra, idx, REG[#rax])
   } else { lower_int_op(b, ra, idx, op, gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0)) };
 }.b;
 
@@ -282,7 +218,7 @@ local lower_pure_arm(buf: [int], fn: IrFunc, ra: RegAllocPlan, start: int, len: 
 /// Fails closed returning `#notConvertible` on invalid condition codes or any impure/trapping instruction.
 x64_lower_if_conv(buf: [int], fn: IrFunc, ra: RegAllocPlan, spec: X64IfConvSpec) -> [int] | #notConvertible {
   if spec.cc < 0
-    || spec.cc > CC_MAX
+    || spec.cc > OPT_K[#cc_max]
     || !x64_arm_is_pure_trap_free(fn, spec.then_start, spec.then_len)
     || spec.has_else && !x64_arm_is_pure_trap_free(fn, spec.else_start, spec.else_len) {
     #notConvertible
@@ -290,31 +226,31 @@ x64_lower_if_conv(buf: [int], fn: IrFunc, ra: RegAllocPlan, spec: X64IfConvSpec)
     b0 = lower_pure_arm(buf, fn, ra, spec.then_start, spec.then_len);
     b1 = if spec.has_else then lower_pure_arm(b0, fn, ra, spec.else_start, spec.else_len) else b0;
     if !spec.has_else {
-      b2 = load_gpr(load_gpr(b1, ra, spec.dst_x, REG_RAX), ra, spec.then_val, REG_RDX);
-      b3 = load_gpr(load_gpr(b2, ra, spec.cmp_lhs, REG_R10), ra, spec.cmp_rhs, REG_R11);
-      b4 = emit1(b3, inst_rr(OP_CMP_RR, REG_R10, REG_R11));
-      b5 = emit1(b4, mk_inst(OP_CMOVCC, REG_RAX, REG_RDX, 0, 0, spec.cc, 0, 0));
-      store_gpr(b5, ra, spec.dst_x, REG_RAX)
+      b2 = load_gpr(load_gpr(b1, ra, spec.dst_x, REG[#rax]), ra, spec.then_val, REG[#rdx]);
+      b3 = load_gpr(load_gpr(b2, ra, spec.cmp_lhs, REG[#r10]), ra, spec.cmp_rhs, REG[#r11]);
+      b4 = emit1(b3, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
+      b5 = emit1(b4, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, spec.cc, 0, 0));
+      store_gpr(b5, ra, spec.dst_x, REG[#rax])
     } else if spec.dst_x == spec.dst_y {
-      b2 = load_gpr(load_gpr(b1, ra, spec.else_val, REG_RAX), ra, spec.then_val, REG_RDX);
-      b3 = load_gpr(load_gpr(b2, ra, spec.cmp_lhs, REG_R10), ra, spec.cmp_rhs, REG_R11);
-      b4 = emit1(b3, inst_rr(OP_CMP_RR, REG_R10, REG_R11));
-      b5 = emit1(b4, mk_inst(OP_CMOVCC, REG_RAX, REG_RDX, 0, 0, spec.cc, 0, 0));
-      store_gpr(b5, ra, spec.dst_x, REG_RAX)
+      b2 = load_gpr(load_gpr(b1, ra, spec.else_val, REG[#rax]), ra, spec.then_val, REG[#rdx]);
+      b3 = load_gpr(load_gpr(b2, ra, spec.cmp_lhs, REG[#r10]), ra, spec.cmp_rhs, REG[#r11]);
+      b4 = emit1(b3, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
+      b5 = emit1(b4, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, spec.cc, 0, 0));
+      store_gpr(b5, ra, spec.dst_x, REG[#rax])
     } else {
-      inv_cc = bitXor(spec.cc, CC_INV_BIT);
-      b2 = load_gpr(load_gpr(b1, ra, spec.dst_x, REG_RAX), ra, spec.then_val, REG_RDX);
-      b3 = load_gpr(load_gpr(b2, ra, spec.cmp_lhs, REG_R10), ra, spec.cmp_rhs, REG_R11);
-      b4 = emit1(b3, inst_rr(OP_CMP_RR, REG_R10, REG_R11));
+      inv_cc = bitXor(spec.cc, OPT_K[#cc_inv_bit]);
+      b2 = load_gpr(load_gpr(b1, ra, spec.dst_x, REG[#rax]), ra, spec.then_val, REG[#rdx]);
+      b3 = load_gpr(load_gpr(b2, ra, spec.cmp_lhs, REG[#r10]), ra, spec.cmp_rhs, REG[#r11]);
+      b4 = emit1(b3, inst_rr(OP[#cmp_rr], REG[#r10], REG[#r11]));
       b5 = store_gpr(
-        emit1(b4, mk_inst(OP_CMOVCC, REG_RAX, REG_RDX, 0, 0, spec.cc, 0, 0)),
+        emit1(b4, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, spec.cc, 0, 0)),
         ra,
         spec.dst_x,
-        REG_RAX,
+        REG[#rax],
       );
-      b6 = load_gpr(load_gpr(b5, ra, spec.dst_y, REG_RAX), ra, spec.else_val, REG_RDX);
-      b7 = emit1(b6, mk_inst(OP_CMOVCC, REG_RAX, REG_RDX, 0, 0, inv_cc, 0, 0));
-      store_gpr(b7, ra, spec.dst_y, REG_RAX)
+      b6 = load_gpr(load_gpr(b5, ra, spec.dst_y, REG[#rax]), ra, spec.else_val, REG[#rdx]);
+      b7 = emit1(b6, mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, inv_cc, 0, 0));
+      store_gpr(b7, ra, spec.dst_y, REG[#rax])
     }
   }
 }
@@ -328,31 +264,37 @@ x64_lower_if_conv(buf: [int], fn: IrFunc, ra: RegAllocPlan, spec: X64IfConvSpec)
 /// aliasing registers.
 x64_lower_dyn_urem_pow2_fast(buf: [int], r_a: int, r_d: int) -> [int] | #invalidReg {
   bad_reg = r_a < 0
-    || r_a > REG_MAX
+    || r_a > OPT_K[#reg_max]
     || r_d < 0
-    || r_d > REG_MAX
+    || r_d > OPT_K[#reg_max]
     || r_a == r_d
-    || r_a == REG_R10
-    || r_a == REG_R11
-    || r_d == REG_R10
-    || r_d == REG_R11;
+    || r_a == REG[#r10]
+    || r_a == REG[#r11]
+    || r_d == REG[#r10]
+    || r_d == REG[#r11];
   if bad_reg { #invalidReg } else {
-    b0 = emit1(buf, inst_rr(OP_TEST_RR, r_d, r_d));
-    b1 = emit1(b0, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-    jz_off = b1.len - IMM32_BYTES;
-    b2 = emit1(emit1(b1, inst_ri(OP_MOV_EAX_IMM32, 0, TRAP_DIV_ZERO)), inst_zero(OP_UD2));
-    b3 = patch_i32(b2, jz_off, b2.len - (jz_off + IMM32_BYTES));
-    b4 = emit1(emit1(b3, inst_rr(OP_MOV_RR, REG_R11, r_d)), inst_ri(OP_SUB_RI, REG_R11, POW2_DEC_ONE));
-    b5 = emit1(emit1(b4, inst_rr(OP_TEST_RR, r_d, REG_R11)), mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_NE, 0, 0));
-    j_slow_off = b5.len - IMM32_BYTES;
-    b6 = emit1(emit1(b5, inst_rr(OP_MOV_RR, REG_RAX, r_a)), inst_rr(OP_AND_RR, REG_RAX, REG_R11));
-    b7 = emit1(b6, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
-    j_done_off = b7.len - IMM32_BYTES;
-    b8 = patch_i32(b7, j_slow_off, b7.len - (j_slow_off + IMM32_BYTES));
-    b9 = emit1(emit1(b8, inst_rr(OP_MOV_RR, REG_R10, r_d)), inst_rr(OP_MOV_RR, REG_RAX, r_a));
-    b10 = emit1(emit1(b9, inst_zero(OP_CQO)), mk_inst(OP_IDIV_R, 0, REG_R10, 0, 0, 0, 0, 0));
-    b11 = emit1(b10, inst_rr(OP_MOV_RR, REG_RAX, REG_RDX));
-    patch_i32(b11, j_done_off, b11.len - (j_done_off + IMM32_BYTES))
+    b0 = emit1(buf, inst_rr(OP[#test_rr], r_d, r_d));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    jz_off = b1.len - WIDTH[#imm32_bytes];
+    b2 = emit1(emit1(b1, inst_ri(OP[#mov_eax_imm32], 0, ABI[#trap_div_zero])), inst_zero(OP[#ud2]));
+    b3 = patch_i32(b2, jz_off, b2.len - (jz_off + WIDTH[#imm32_bytes]));
+    b4 = emit1(
+      emit1(b3, inst_rr(OP[#mov_rr], REG[#r11], r_d)),
+      inst_ri(OP[#sub_ri], REG[#r11], OPT_K[#pow2_dec_one]),
+    );
+    b5 = emit1(
+      emit1(b4, inst_rr(OP[#test_rr], r_d, REG[#r11])),
+      mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+    );
+    j_slow_off = b5.len - WIDTH[#imm32_bytes];
+    b6 = emit1(emit1(b5, inst_rr(OP[#mov_rr], REG[#rax], r_a)), inst_rr(OP[#and_rr], REG[#rax], REG[#r11]));
+    b7 = emit1(b6, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    j_done_off = b7.len - WIDTH[#imm32_bytes];
+    b8 = patch_i32(b7, j_slow_off, b7.len - (j_slow_off + WIDTH[#imm32_bytes]));
+    b9 = emit1(emit1(b8, inst_rr(OP[#mov_rr], REG[#r10], r_d)), inst_rr(OP[#mov_rr], REG[#rax], r_a));
+    b10 = emit1(emit1(b9, inst_zero(OP[#cqo])), mk_inst(OP[#idiv_r], 0, REG[#r10], 0, 0, 0, 0, 0));
+    b11 = emit1(b10, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx]));
+    patch_i32(b11, j_done_off, b11.len - (j_done_off + WIDTH[#imm32_bytes]))
   }
 }
 
@@ -366,20 +308,20 @@ x64_lower_signed_bounds_guard_8(buf: [int], r_ea: int, r_len: int, ea_nonneg_pro
   | #unprovenNonNeg
   | #invalidReg {
   if !ea_nonneg_proven { #unprovenNonNeg } else if r_ea < 0
-    || r_ea > REG_MAX
+    || r_ea > OPT_K[#reg_max]
     || r_len < 0
-    || r_len > REG_MAX
-    || r_ea == REG_R10
-    || r_len == REG_R10 { #invalidReg } else {
+    || r_len > OPT_K[#reg_max]
+    || r_ea == REG[#r10]
+    || r_len == REG[#r10] { #invalidReg } else {
     b0 = emit1(
-      emit1(buf, inst_rr(OP_MOV_RR, REG_R10, r_len)),
-      inst_ri(OP_SUB_RI, REG_R10, X64_BOUNDS_WIDTH_8),
+      emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], r_len)),
+      inst_ri(OP[#sub_ri], REG[#r10], OPT_K[#bounds_width_8]),
     );
-    b1 = emit1(b0, inst_rr(OP_CMP_RR, r_ea, REG_R10));
-    b2 = emit1(b1, mk_inst(OP_JCC_REL32, 0, 0, 0, 0, CC_LE, 0, 0));
-    j_ok_off = b2.len - IMM32_BYTES;
-    b3 = emit1(emit1(b2, inst_ri(OP_MOV_EAX_IMM32, 0, X64_TRAP_OOB)), inst_zero(OP_UD2));
-    patch_i32(b3, j_ok_off, b3.len - (j_ok_off + IMM32_BYTES))
+    b1 = emit1(b0, inst_rr(OP[#cmp_rr], r_ea, REG[#r10]));
+    b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    j_ok_off = b2.len - WIDTH[#imm32_bytes];
+    b3 = emit1(emit1(b2, inst_ri(OP[#mov_eax_imm32], 0, OPT_K[#trap_oob])), inst_zero(OP[#ud2]));
+    patch_i32(b3, j_ok_off, b3.len - (j_ok_off + WIDTH[#imm32_bytes]))
   }
 }
 
@@ -393,34 +335,34 @@ x64_lower_signed_bounds_guard_8(buf: [int], r_ea: int, r_len: int, ea_nonneg_pro
 x64_analyze_store_to_load(fn: IrFunc, vblk: [int]) -> [int] {
   n = fn.ops.len;
   loop i {
-    initial .fwd = fill_ints(n, NO_FWD);
-    initial cur_blk = NO_FWD;
-    initial last_base = NO_FWD;
+    initial .fwd = fill_ints(n, OPT_K[#no_fwd]);
+    initial cur_blk = OPT_K[#no_fwd];
+    initial last_base = OPT_K[#no_fwd];
     initial last_off = 0;
-    initial last_val = NO_FWD;
+    initial last_val = OPT_K[#no_fwd];
     while i < n;
     b = gi(vblk, i, 0);
     op = gi(fn.ops, i, -1);
     reset = b != cur_blk;
-    lb0 = if reset then NO_FWD else last_base;
+    lb0 = if reset then OPT_K[#no_fwd] else last_base;
     lo0 = if reset then 0 else last_off;
-    lv0 = if reset then NO_FWD else last_val;
+    lv0 = if reset then OPT_K[#no_fwd] else last_val;
     cur_blk' = b;
-    if op == IR_STORE_I64 {
-      last_base' = gi(fn.a0, i, NO_FWD);
+    if op == IR[#store_i64] {
+      last_base' = gi(fn.a0, i, OPT_K[#no_fwd]);
       last_off' = gi(fn.imm, i, 0);
-      last_val' = gi(fn.a1, i, NO_FWD);
-    } else if op == IR_LOAD_I64 {
-      if lb0 >= 0 && gi(fn.a0, i, NO_FWD) == lb0 && gi(fn.imm, i, 0) == lo0 {
+      last_val' = gi(fn.a1, i, OPT_K[#no_fwd]);
+    } else if op == IR[#load_i64] {
+      if lb0 >= 0 && gi(fn.a0, i, OPT_K[#no_fwd]) == lb0 && gi(fn.imm, i, 0) == lo0 {
         fwd' = si(fwd, i, lv0);
       };
       last_base' = lb0;
       last_off' = lo0;
       last_val' = lv0;
-    } else if op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_CALL_WORD || op == IR_WIPE {
-      last_base' = NO_FWD;
+    } else if op == IR[#call] || op == IR[#call_indirect] || op == IR[#call_word] || op == IR[#wipe] {
+      last_base' = OPT_K[#no_fwd];
       last_off' = 0;
-      last_val' = NO_FWD;
+      last_val' = OPT_K[#no_fwd];
     } else {
       last_base' = lb0;
       last_off' = lo0;

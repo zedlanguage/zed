@@ -6,20 +6,13 @@
 
 import bytes_util.{align_pad, fill_ints, gi, si};
 
-import inst.{REG_R12, REG_R13, REG_R14, REG_R15, REG_R8, REG_R9, REG_RBX, REG_RDI, REG_RSI};
+import inst.{REG};
 
-import ir.{IrFunc, RegAllocPlan, TY_F64, ir_produces_val};
+import ir.{IrFunc, RegAllocPlan, TY, ir_produces_val};
 
 import liveness.{LiveInfo, compute_liveness};
 
-import x64_abi_consts.{
-  RA_GPR_POOL_SIZE,
-  RA_MAX_CALLEE_GPRS,
-  RA_MAX_CALLER_GPRS,
-  RA_MAX_XMMS,
-  STACK_ALIGN_BYTES,
-  STACK_SLOT_BYTES,
-};
+import x64_abi_consts.{ABI};
 
 // --- 1. Physical Register Pool Mappings (O(1) zero-alloc) ---
 
@@ -31,15 +24,15 @@ import x64_abi_consts.{
 /// ## Returns
 /// Physical GPR index (`0..=15`), or `-1` if out of range.
 ra_gpr_pool_reg(slot: int) -> int = match slot {
-  0 -> REG_RBX,
-  1 -> REG_R12,
-  2 -> REG_R13,
-  3 -> REG_R14,
-  4 -> REG_R15,
-  5 -> REG_RDI,
-  6 -> REG_RSI,
-  7 -> REG_R8,
-  8 -> REG_R9,
+  0 -> REG[#rbx],
+  1 -> REG[#r12],
+  2 -> REG[#r13],
+  3 -> REG[#r14],
+  4 -> REG[#r15],
+  5 -> REG[#rdi],
+  6 -> REG[#rsi],
+  7 -> REG[#r8],
+  8 -> REG[#r9],
   _ -> -1,
 };
 
@@ -163,8 +156,8 @@ local find_spill_victim(active: [int], ends: [int], lo: int, hi: int, min_end: i
 local pick_gpr_slot(st: PoolState, end_i: int, cc: int, k_cal: int, k_clr: int) -> int {
   f_clr = if cc == 0 then find_free_slot(
     st.slot_active_vreg,
-    RA_MAX_CALLEE_GPRS,
-    RA_MAX_CALLEE_GPRS + k_clr,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_callee_gprs] + k_clr,
   ) else -1;
   free_sl = if f_clr >= 0 then f_clr else find_free_slot(st.slot_active_vreg, 0, k_cal);
   if free_sl >= 0 { free_sl } else {
@@ -174,8 +167,8 @@ local pick_gpr_slot(st: PoolState, end_i: int, cc: int, k_cal: int, k_clr: int) 
       find_spill_victim(
         st.slot_active_vreg,
         st.slot_active_end,
-        RA_MAX_CALLEE_GPRS,
-        RA_MAX_CALLEE_GPRS + k_clr,
+        ABI[#ra_max_callee_gprs],
+        ABI[#ra_max_callee_gprs] + k_clr,
         e_cal,
       )
     } else { -1 };
@@ -195,9 +188,9 @@ local pool_assign(st: PoolState, i: int, end_i: int, slot: int) -> PoolState = P
 local run_gpr_scan(fn: IrFunc, live: LiveInfo, k_cal: int, k_clr: int) -> ScanOut {
   n = fn.ops.len;
   p0 = PoolState(
-    slot_active_vreg: fill_ints(RA_GPR_POOL_SIZE, -1),
-    slot_active_end: fill_ints(RA_GPR_POOL_SIZE, -1),
-    slot_used: fill_ints(RA_GPR_POOL_SIZE, 0),
+    slot_active_vreg: fill_ints(ABI[#ra_gpr_pool_size], -1),
+    slot_active_end: fill_ints(ABI[#ra_gpr_pool_size], -1),
+    slot_used: fill_ints(ABI[#ra_gpr_pool_size], 0),
     heap: MinHeap(vregs: [], ends: [], slots: [], len: 0),
   );
   res = loop i {
@@ -208,7 +201,7 @@ local run_gpr_scan(fn: IrFunc, live: LiveInfo, k_cal: int, k_clr: int) -> ScanOu
     while i < n;
     op = gi(fn.ops, i, 0);
     ty = gi(fn.types, i, 0);
-    if ir_produces_val(op) && ty != TY_F64 {
+    if ir_produces_val(op) && ty != TY[#f64] {
       st1 = expire_before(pool, i);
       end_i = gi(live.end_pos, i, i);
       slot = pick_gpr_slot(st1, end_i, gi(live.crosses_call, i, 0), k_cal, k_clr);
@@ -243,9 +236,9 @@ local run_gpr_scan(fn: IrFunc, live: LiveInfo, k_cal: int, k_clr: int) -> ScanOu
 local run_xmm_scan(fn: IrFunc, live: LiveInfo, g_done: ScanOut, k_xmm: int) -> ScanOut {
   n = fn.ops.len;
   p0 = PoolState(
-    slot_active_vreg: fill_ints(RA_MAX_XMMS, -1),
-    slot_active_end: fill_ints(RA_MAX_XMMS, -1),
-    slot_used: fill_ints(RA_MAX_XMMS, 0),
+    slot_active_vreg: fill_ints(ABI[#ra_max_xmms], -1),
+    slot_active_end: fill_ints(ABI[#ra_max_xmms], -1),
+    slot_used: fill_ints(ABI[#ra_max_xmms], 0),
     heap: MinHeap(vregs: [], ends: [], slots: [], len: 0),
   );
   res = loop i {
@@ -256,7 +249,7 @@ local run_xmm_scan(fn: IrFunc, live: LiveInfo, g_done: ScanOut, k_xmm: int) -> S
     while i < n;
     op = gi(fn.ops, i, 0);
     ty = gi(fn.types, i, 0);
-    if ir_produces_val(op) && ty == TY_F64 {
+    if ir_produces_val(op) && ty == TY[#f64] {
       st1 = expire_before(pool, i);
       end_i = gi(live.end_pos, i, i);
       cc = gi(live.crosses_call, i, 0);
@@ -305,10 +298,10 @@ local run_xmm_scan(fn: IrFunc, live: LiveInfo, g_done: ScanOut, k_xmm: int) -> S
 /// Populated `RegAllocPlan`.
 regalloc_fn(fn: IrFunc, vblk: [int], max_callee: int, max_caller: int, max_xmm: int) -> RegAllocPlan {
   k_cal = if max_callee < 0 then 0 else if max_callee
-    > RA_MAX_CALLEE_GPRS then RA_MAX_CALLEE_GPRS else max_callee;
+    > ABI[#ra_max_callee_gprs] then ABI[#ra_max_callee_gprs] else max_callee;
   k_clr = if max_caller < 0 then 0 else if max_caller
-    > RA_MAX_CALLER_GPRS then RA_MAX_CALLER_GPRS else max_caller;
-  k_xmm = if max_xmm < 0 then 0 else if max_xmm > RA_MAX_XMMS then RA_MAX_XMMS else max_xmm;
+    > ABI[#ra_max_caller_gprs] then ABI[#ra_max_caller_gprs] else max_caller;
+  k_xmm = if max_xmm < 0 then 0 else if max_xmm > ABI[#ra_max_xmms] then ABI[#ra_max_xmms] else max_xmm;
   live = compute_liveness(fn, vblk);
   g_done = run_gpr_scan(fn, live, k_cal, k_clr);
   x_done = run_xmm_scan(fn, live, g_done, k_xmm);
@@ -319,9 +312,9 @@ regalloc_fn(fn: IrFunc, vblk: [int], max_callee: int, max_caller: int, max_xmm: 
       out' = out.push(ra_gpr_pool_reg(s));
     };
   }.out;
-  raw_bytes = (cal_regs.len + x_done.spill_count + live.max_out_stack) * STACK_SLOT_BYTES;
-  aligned_total = raw_bytes + align_pad(raw_bytes, STACK_ALIGN_BYTES);
-  sub_rsp = aligned_total - cal_regs.len * STACK_SLOT_BYTES;
+  raw_bytes = (cal_regs.len + x_done.spill_count + live.max_out_stack) * ABI[#stack_slot_bytes];
+  aligned_total = raw_bytes + align_pad(raw_bytes, ABI[#stack_align_bytes]);
+  sub_rsp = aligned_total - cal_regs.len * ABI[#stack_slot_bytes];
   RegAllocPlan(
     vreg_reg: x_done.vreg_reg,
     vreg_spill: x_done.vreg_spill,

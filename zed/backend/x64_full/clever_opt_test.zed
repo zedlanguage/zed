@@ -15,48 +15,16 @@ import clever_opt.{
 
 import decode.{decode_stream};
 
-import inst.{
-  CC_G,
-  CC_LE,
-  OP_AND_RR,
-  OP_CMOVCC,
-  OP_CMP_RI,
-  OP_CMP_RR,
-  OP_CQO,
-  OP_IDIV_R,
-  OP_JCC_REL32,
-  OP_JMP_REL32,
-  OP_RET,
-  OP_SUB_RI,
-  OP_TEST_RR,
-  OP_UD2,
-  REG_R10,
-  REG_R11,
-  REG_RDI,
-  REG_RSI,
-};
+import inst.{CC, OP, REG};
 
-import ir.{
-  IR_ADD,
-  IR_BR_IF,
-  IR_CALL,
-  IR_CMP,
-  IR_CONST_I64,
-  IR_JMP,
-  IR_LOAD_I64,
-  IR_PARAM,
-  IR_RET,
-  IR_DIV,
-  IR_STORE_I64,
-  IR_SUB,
-  IR_WIPE,
-  IrFunc,
-  TY_I64,
-};
+import ir.{IR, IrFunc, TY};
 
 import regalloc.{regalloc_fn};
 
-import x64_abi_consts.{RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS};
+import x64_abi_consts.{ABI};
+
+/// Expected counts and return-value constants for clever-opt tests.
+local CLEVER_EXP = { #ret_val -> 42, #min_prefix_insns -> 4, #cmov_pair -> 2, #test_pair -> 2 };
 
 /// Counts occurrences of [want_op] in a decoded instruction stream from [code].
 local count_x64_op(code: [int], want_op: int) -> int = match decode_stream(code) {
@@ -80,11 +48,11 @@ local mk_shrink_fn(cryptosafe: bool, backedge_to_0: bool, ret_const: bool, param
       num_blocks: 3,
       block_start: [0, 4, 6],
       block_len: [4, 2, 2],
-      ops: [IR_PARAM, IR_CONST_I64, IR_CMP, IR_BR_IF, IR_CONST_I64, IR_RET, IR_ADD, IR_RET],
-      types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+      ops: [IR[#param], IR[#const_i64], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret], IR[#add], IR[#ret]],
+      types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
       a0: [0, 0, 0, 2, 0, 4, 0, 6],
       a1: [0, 0, 1, 1, 0, 0, 1, 0],
-      a2: [0, 0, CC_LE, slow_tgt, 0, 0, 0, 0],
+      a2: [0, 0, CC[#le], slow_tgt, 0, 0, 0, 0],
       imm: [param_idx, 1, 0, 0, 42, 0, 0, 0],
       secret: [0, 0, 0, 0, 0, 0, 0, 0],
       call_args: [],
@@ -98,11 +66,11 @@ local mk_shrink_fn(cryptosafe: bool, backedge_to_0: bool, ret_const: bool, param
       num_blocks: 3,
       block_start: [0, 4, 5],
       block_len: [4, 1, 2],
-      ops: [IR_PARAM, IR_CONST_I64, IR_CMP, IR_BR_IF, IR_RET, IR_ADD, IR_RET],
-      types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+      ops: [IR[#param], IR[#const_i64], IR[#cmp], IR[#br_if], IR[#ret], IR[#add], IR[#ret]],
+      types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
       a0: [0, 0, 0, 2, 0, 0, 5],
       a1: [0, 0, 1, 1, 0, 1, 0],
-      a2: [0, 0, CC_LE, slow_tgt, 0, 0, 0],
+      a2: [0, 0, CC[#le], slow_tgt, 0, 0, 0],
       imm: [param_idx, 1, 0, 0, 0, 0, 0],
       secret: [0, 0, 0, 0, 0, 0, 0],
       call_args: [],
@@ -120,13 +88,13 @@ test_x64_shrink_wrap_and_neg_controls() -> bool {
       code = x64_emit_early_return_prefix(p);
       match decode_stream(code) {
         #decodeError -> false,
-        insns -> p.arg_reg == REG_RDI
+        insns -> p.arg_reg == REG[#rdi]
           && p.ret_is_const
-          && p.ret_val == 42
-          && insns.len >= 4
-          && insns[0].op == OP_CMP_RI
-          && insns[1].op == OP_JCC_REL32
-          && insns[insns.len - 1].op == OP_RET,
+          && p.ret_val == CLEVER_EXP[#ret_val]
+          && insns.len >= CLEVER_EXP[#min_prefix_insns]
+          && insns[0].op == OP[#cmp_ri]
+          && insns[1].op == OP[#jcc_rel32]
+          && insns[insns.len - 1].op == OP[#ret],
       }
     },
   };
@@ -134,7 +102,7 @@ test_x64_shrink_wrap_and_neg_controls() -> bool {
     #noShrinkWrap -> false,
     p -> {
       code = x64_emit_early_return_prefix(p);
-      p.arg_reg == REG_RSI && !p.ret_is_const && count_x64_op(code, OP_RET) == 1
+      p.arg_reg == REG[#rsi] && !p.ret_is_const && count_x64_op(code, OP[#ret]) == 1
     },
   };
   neg_ct = match x64_detect_early_return_prefix(mk_shrink_fn(true, false, true, 0)) {
@@ -159,8 +127,8 @@ local mk_if_conv_fn() -> IrFunc = IrFunc(
   num_blocks: 1,
   block_start: [0],
   block_len: [8],
-  ops: [IR_PARAM, IR_PARAM, IR_CONST_I64, IR_ADD, IR_SUB, IR_DIV, IR_ADD, IR_RET],
-  types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+  ops: [IR[#param], IR[#param], IR[#const_i64], IR[#add], IR[#sub], IR[#div], IR[#add], IR[#ret]],
+  types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
   a0: [0, 0, 0, 0, 1, 0, 3, 6],
   a1: [0, 0, 0, 2, 2, 1, 4, 0],
   a2: [0, 0, 0, 0, 0, 0, 0, 0],
@@ -174,11 +142,17 @@ local mk_if_conv_fn() -> IrFunc = IrFunc(
 /// Verifies 1-arm, 2-arm same-target, and 2-arm dual-target branchless `CMOV` lowering + negative controls.
 test_x64_if_conv_1_and_2_target() -> bool {
   fn = mk_if_conv_fn();
-  ra = regalloc_fn(fn, [0, 0, 0, 0, 0, 0, 0, 0], RA_MAX_CALLEE_GPRS, RA_MAX_CALLER_GPRS, RA_MAX_XMMS);
+  ra = regalloc_fn(
+    fn,
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+  );
   s1 = X64IfConvSpec(
     cmp_lhs: 0,
     cmp_rhs: 1,
-    cc: CC_G,
+    cc: CC[#g],
     then_start: 3,
     then_len: 1,
     then_val: 3,
@@ -191,19 +165,19 @@ test_x64_if_conv_1_and_2_target() -> bool {
   );
   ok_1arm = match x64_lower_if_conv([], fn, ra, s1) {
     #notConvertible -> false,
-    c -> count_x64_op(c, OP_CMP_RR) == 1
-      && count_x64_op(c, OP_CMOVCC) == 1
-      && count_x64_op(c, OP_JCC_REL32) == 0,
+    c -> count_x64_op(c, OP[#cmp_rr]) == 1
+      && count_x64_op(c, OP[#cmovcc]) == 1
+      && count_x64_op(c, OP[#jcc_rel32]) == 0,
   };
   s2_same = s1 with { has_else = true, else_start = 4, else_len = 1, else_val = 4, dst_y = 0 };
   ok_same = match x64_lower_if_conv([], fn, ra, s2_same) {
     #notConvertible -> false,
-    c -> count_x64_op(c, OP_CMOVCC) == 1 && count_x64_op(c, OP_JMP_REL32) == 0,
+    c -> count_x64_op(c, OP[#cmovcc]) == 1 && count_x64_op(c, OP[#jmp_rel32]) == 0,
   };
   s2_dual = s2_same with { dst_y = 1 };
   ok_dual = match x64_lower_if_conv([], fn, ra, s2_dual) {
     #notConvertible -> false,
-    c -> count_x64_op(c, OP_CMOVCC) == 2 && count_x64_op(c, OP_JCC_REL32) == 0,
+    c -> count_x64_op(c, OP[#cmovcc]) == CLEVER_EXP[#cmov_pair] && count_x64_op(c, OP[#jcc_rel32]) == 0,
   };
   s_impure = s1 with { then_start = 5, then_len = 1 };
   neg_impure = match x64_lower_if_conv([], fn, ra, s_impure) { #notConvertible -> true, _ -> false };
@@ -215,34 +189,37 @@ test_x64_if_conv_1_and_2_target() -> bool {
 
 /// Verifies dynamic power-of-2 unsigned remainder fast path and single-compare signed bounds guard on `x64`.
 test_x64_pow2_urem_and_signed_bounds_guard() -> bool {
-  ok_urem = match x64_lower_dyn_urem_pow2_fast([], REG_RDI, REG_RSI) {
+  ok_urem = match x64_lower_dyn_urem_pow2_fast([], REG[#rdi], REG[#rsi]) {
     #invalidReg -> false,
-    c -> count_x64_op(c, OP_TEST_RR) == 2
-      && count_x64_op(c, OP_SUB_RI) == 1
-      && count_x64_op(c, OP_AND_RR) == 1
-      && count_x64_op(c, OP_CQO) == 1
-      && count_x64_op(c, OP_IDIV_R) == 1
-      && count_x64_op(c, OP_UD2) == 1,
+    c -> count_x64_op(c, OP[#test_rr]) == CLEVER_EXP[#test_pair]
+      && count_x64_op(c, OP[#sub_ri]) == 1
+      && count_x64_op(c, OP[#and_rr]) == 1
+      && count_x64_op(c, OP[#cqo]) == 1
+      && count_x64_op(c, OP[#idiv_r]) == 1
+      && count_x64_op(c, OP[#ud2]) == 1,
   };
-  neg_urem_alias = match x64_lower_dyn_urem_pow2_fast([], REG_RDI, REG_RDI) {
+  neg_urem_alias = match x64_lower_dyn_urem_pow2_fast([], REG[#rdi], REG[#rdi]) {
     #invalidReg -> true,
     _ -> false,
   };
-  neg_urem_scr = match x64_lower_dyn_urem_pow2_fast([], REG_R10, REG_RSI) { #invalidReg -> true, _ -> false };
-  ok_bounds = match x64_lower_signed_bounds_guard_8([], REG_RDI, REG_RSI, true) {
+  neg_urem_scr = match x64_lower_dyn_urem_pow2_fast([], REG[#r10], REG[#rsi]) {
+    #invalidReg -> true,
+    _ -> false,
+  };
+  ok_bounds = match x64_lower_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], true) {
     #unprovenNonNeg -> false,
     #invalidReg -> false,
-    c -> count_x64_op(c, OP_SUB_RI) == 1
-      && count_x64_op(c, OP_CMP_RR) == 1
-      && count_x64_op(c, OP_JCC_REL32) == 1
-      && count_x64_op(c, OP_JMP_REL32) == 0
-      && count_x64_op(c, OP_UD2) == 1,
+    c -> count_x64_op(c, OP[#sub_ri]) == 1
+      && count_x64_op(c, OP[#cmp_rr]) == 1
+      && count_x64_op(c, OP[#jcc_rel32]) == 1
+      && count_x64_op(c, OP[#jmp_rel32]) == 0
+      && count_x64_op(c, OP[#ud2]) == 1,
   };
-  neg_unproven = match x64_lower_signed_bounds_guard_8([], REG_RDI, REG_RSI, false) {
+  neg_unproven = match x64_lower_signed_bounds_guard_8([], REG[#rdi], REG[#rsi], false) {
     #unprovenNonNeg -> true,
     _ -> false,
   };
-  neg_bounds_scr = match x64_lower_signed_bounds_guard_8([], REG_R10, REG_RSI, true) {
+  neg_bounds_scr = match x64_lower_signed_bounds_guard_8([], REG[#r10], REG[#rsi], true) {
     #invalidReg -> true,
     _ -> false,
   };
@@ -258,18 +235,29 @@ test_x64_store_to_load_forwarding() -> bool {
     block_start: [0, 8],
     block_len: [8, 2],
     ops: [
-      IR_PARAM,
-      IR_PARAM,
-      IR_STORE_I64,
-      IR_LOAD_I64,
-      IR_LOAD_I64,
-      IR_CALL,
-      IR_LOAD_I64,
-      IR_JMP,
-      IR_LOAD_I64,
-      IR_RET,
+      IR[#param],
+      IR[#param],
+      IR[#store_i64],
+      IR[#load_i64],
+      IR[#load_i64],
+      IR[#call],
+      IR[#load_i64],
+      IR[#jmp],
+      IR[#load_i64],
+      IR[#ret],
     ],
-    types: [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+    types: [
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+      TY[#i64],
+    ],
     a0: [0, 0, 0, 0, 0, 0, 0, 1, 0, 8],
     a1: [0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
     a2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
@@ -285,7 +273,7 @@ test_x64_store_to_load_forwarding() -> bool {
   // cross-block -> -1.
   ok_main = gi(fwd, 3, -2) == 1 && gi(fwd, 4, -2) == -1 && gi(fwd, 6, -2) == -1 && gi(fwd, 8, -2) == -1;
   fn_wipe = fn with {
-    ops = [IR_PARAM, IR_PARAM, IR_STORE_I64, IR_WIPE, IR_LOAD_I64, IR_RET],
+    ops = [IR[#param], IR[#param], IR[#store_i64], IR[#wipe], IR[#load_i64], IR[#ret]],
     num_blocks = 1,
     block_start = [0],
     block_len = [6],
@@ -293,7 +281,7 @@ test_x64_store_to_load_forwarding() -> bool {
     a1 = [0, 0, 1, 0, 0, 0],
     a2 = [0, 0, 0, 0, 0, 0],
     imm = [0, 1, 16, 0, 16, 0],
-    types = [TY_I64, TY_I64, TY_I64, TY_I64, TY_I64, TY_I64],
+    types = [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
     secret = [0, 0, 0, 0, 0, 0],
   };
   fwd_wipe = x64_analyze_store_to_load(fn_wipe, [0, 0, 0, 0, 0, 0]);

@@ -7,31 +7,13 @@
 
 import bytes_util.{align_pad, append_ints, fits_i32, gi, patch_i32, patch_i64, push_u64, push_zeros};
 
-import elf64_consts.{
-  ELF64_EHDR_SIZE,
-  ELF64_RELA_SIZE,
-  ELF64_SYM_SIZE,
-  ELF_FIXED_LOCAL_SYMS,
-  ELF_SYM_RODATA_SEC,
-  ELF_TABLE_ALIGN,
-  ELF_TEXT_ALIGN,
-  SHN_RODATA,
-  SHN_TEXT,
-  SHN_UNDEF,
-  SYM_INFO_GLOBAL_FUNC,
-  SYM_INFO_GLOBAL_NOTYPE,
-  SYM_INFO_LOCAL_OBJECT,
-  SYM_INFO_LOCAL_SECTION,
-  emit_all_shdrs,
-  emit_ehdr,
-  emit_sym,
-};
+import elf64_consts.{ELF, SHN, SYM_INFO, emit_all_shdrs, emit_ehdr, emit_sym};
 
-import lower.{RELOC_ABS64, RELOC_PC32, RELOC_PLT32, RELOC_SYM_FMA_F64, RELOC_SYM_RODATA, UnitImage};
+import lower.{RELOC, UnitImage};
 
-import lower_bigint.{RELOC_SYM_BI_MIN, reloc_helper_sym_name};
+import lower_bigint.{BI_RELOC, reloc_helper_sym_name};
 
-import x64_enc_consts.{BYTE_MASK, IMM32_BYTES, IMM64_BYTES, U32_RADIX, X64_OPC_NOP};
+import x64_enc_consts.{OPC, WIDTH};
 
 // --- 1. String Table & Patchable `UnitImage` Helpers ---
 
@@ -95,11 +77,9 @@ strtab_add_all(strtab: [int], names: [Utf8String]) -> ([int], [int]) {
 /// Patched code buffer, or `#patchError` fail-closed on OOB or signed 32-bit overflow.
 unit_patch_rel32(code: [int], reloc_off: int, target_off: int, addend: int) -> [int] | #patchError {
   disp = target_off - reloc_off + addend;
-  if reloc_off < 0 || reloc_off + IMM32_BYTES > code.len || !fits_i32(disp) then #patchError else patch_i32(
-    code,
-    reloc_off,
-    disp,
-  )
+  if reloc_off < 0
+    || reloc_off + WIDTH[#imm32_bytes] > code.len
+    || !fits_i32(disp) then #patchError else patch_i32(code, reloc_off, disp)
 }
 
 /// Hot-patches a 64-bit absolute relocation (`R_X86_64_64`) at [reloc_off] in [code].
@@ -112,7 +92,7 @@ unit_patch_rel32(code: [int], reloc_off: int, target_off: int, addend: int) -> [
 /// ## Returns
 /// Patched code buffer, or `#patchError` fail-closed on OOB.
 unit_patch_abs64(code: [int], reloc_off: int, target_addr: int) -> [int] | #patchError = if reloc_off < 0
-  || reloc_off + IMM64_BYTES > code.len then #patchError else patch_i64(code, reloc_off, target_addr);
+  || reloc_off + WIDTH[#imm64_bytes] > code.len then #patchError else patch_i64(code, reloc_off, target_addr);
 
 // --- 2. Multi-Function Unit Composition ---
 
@@ -140,7 +120,7 @@ struct ComposedText {
 local push_nops(buf: [int], count: int) -> [int] = loop i {
   initial .out = buf;
   while i < count;
-  out' = out.push(X64_OPC_NOP);
+  out' = out.push(OPC[#nop]);
 }.out;
 
 /// Appends shifted relocations from one `UnitImage` onto the merged relocation vectors.
@@ -194,7 +174,7 @@ compose_units(units: [UnitImage]) -> ComposedText {
     initial .ra: [int] = [];
     while i < units.len;
     u = units[i] else #outOfBounds -> empty_u;
-    pad = align_pad(code.len, ELF_TEXT_ALIGN);
+    pad = align_pad(code.len, ELF[#text_align]);
     c0 = push_nops(code, pad);
     foff = c0.len;
     code' = append_ints(c0, u.code);
@@ -256,7 +236,7 @@ local bytes_valid(xs: [int]) -> bool = loop i {
   initial .ok = true;
   while i < xs.len && ok;
   b = gi(xs, i, -1);
-  if b < 0 || b > BYTE_MASK {
+  if b < 0 || b > WIDTH[#byte_mask] {
     ok' = false;
   };
 }.ok;
@@ -298,11 +278,11 @@ local validate_elf_input(inp: Elf64Input) -> bool {
       while i < rc_cnt && ok;
       ro = gi(inp.reloc_offs, i, -1);
       rk = gi(inp.reloc_kinds, i, -1);
-      rs = gi(inp.reloc_syms, i, RELOC_SYM_BI_MIN - 1);
-      w = if rk == RELOC_ABS64 then IMM64_BYTES else if rk == RELOC_PC32
-        || rk == RELOC_PLT32 then IMM32_BYTES else 0;
-      sym_ok = rs == RELOC_SYM_RODATA
-        || rs <= RELOC_SYM_FMA_F64 && rs >= RELOC_SYM_BI_MIN
+      rs = gi(inp.reloc_syms, i, BI_RELOC[#sym_min] - 1);
+      w = if rk == RELOC[#abs64] then WIDTH[#imm64_bytes] else if rk == RELOC[#pc32]
+        || rk == RELOC[#plt32] then WIDTH[#imm32_bytes] else 0;
+      sym_ok = rs == RELOC[#sym_rodata]
+        || rs <= RELOC[#sym_fma_f64] && rs >= BI_RELOC[#sym_min]
         || rs >= 0 && rs < tot_g;
       if w == 0 || ro < 0 || ro + w > inp.code.len || !sym_ok {
         ok' = false;
@@ -326,20 +306,20 @@ local emit_rela_and_syms(
     roff = gi(inp.reloc_offs, i, 0);
     rk = gi(inp.reloc_kinds, i, 0);
     rs = gi(inp.reloc_syms, i, 0);
-    esym = if rs == RELOC_SYM_RODATA then ELF_SYM_RODATA_SEC else first_global + rs;
-    rinfo = esym * U32_RADIX + rk;
+    esym = if rs == RELOC[#sym_rodata] then ELF[#sym_rodata_sec] else first_global + rs;
+    rinfo = esym * WIDTH[#u32_radix] + rk;
     out' = push_u64(push_u64(push_u64(out, roff), rinfo), gi(inp.reloc_addends, i, 0));
   }.out;
   // Sym 0: NULL; Sym 1: local `.rodata` section (`STB_LOCAL | STT_SECTION = 3`, `shndx = 2`).
-  b_s0 = emit_sym(emit_sym(b_rela, 0, 0, SHN_UNDEF, 0, 0), 0, SYM_INFO_LOCAL_SECTION, SHN_RODATA, 0, 0);
+  b_s0 = emit_sym(emit_sym(b_rela, 0, 0, SHN[#undef], 0, 0), 0, SYM_INFO[#local_section], SHN[#rodata], 0, 0);
   b_s1 = loop i {
     initial .out = b_s0;
     while i < inp.ro_sym_names.len;
     out' = emit_sym(
       out,
       gi(ro_noffs, i, 0),
-      SYM_INFO_LOCAL_OBJECT,
-      SHN_RODATA,
+      SYM_INFO[#local_object],
+      SHN[#rodata],
       gi(inp.ro_sym_offs, i, 0),
       gi(inp.ro_sym_lens, i, 0),
     );
@@ -350,8 +330,8 @@ local emit_rela_and_syms(
     out' = emit_sym(
       out,
       gi(fn_noffs, i, 0),
-      SYM_INFO_GLOBAL_FUNC,
-      SHN_TEXT,
+      SYM_INFO[#global_func],
+      SHN[#text],
       gi(inp.fn_offs, i, 0),
       gi(inp.fn_lens, i, 0),
     );
@@ -359,7 +339,7 @@ local emit_rela_and_syms(
   loop i {
     initial .out = b_s2;
     while i < inp.ext_names.len;
-    out' = emit_sym(out, gi(ext_noffs, i, 0), SYM_INFO_GLOBAL_NOTYPE, SHN_UNDEF, 0, 0);
+    out' = emit_sym(out, gi(ext_noffs, i, 0), SYM_INFO[#global_notype], SHN[#undef], 0, 0);
   }.out
 }
 
@@ -398,9 +378,9 @@ local materialize_one_helper(inp: Elf64Input, sid: int, name: Utf8String) -> Elf
 /// Rewrites negative sentinel relocations (`-2..=RELOC_SYM_BI_MIN`) to explicit external symbols.
 local materialize_helper_syms(inp: Elf64Input) -> Elf64Input = loop k {
   initial .cur = inp;
-  while RELOC_SYM_FMA_F64 - k >= RELOC_SYM_BI_MIN;
-  sid = RELOC_SYM_FMA_F64 - k;
-  nm = if sid == RELOC_SYM_FMA_F64 then "zed_rt_fma_f64" else reloc_helper_sym_name(sid);
+  while RELOC[#sym_fma_f64] - k >= BI_RELOC[#sym_min];
+  sid = RELOC[#sym_fma_f64] - k;
+  nm = if sid == RELOC[#sym_fma_f64] then "zed_rt_fma_f64" else reloc_helper_sym_name(sid);
   cur' = materialize_one_helper(cur, sid, nm);
 }.cur;
 
@@ -421,19 +401,19 @@ elf64_emit_object(inp_raw: Elf64Input) -> [int] | #elfError {
     st1, ro_noffs = strtab_add_all([0], inp.ro_sym_names);
     st2, fn_noffs = strtab_add_all(st1, inp.fn_names);
     strtab, ext_noffs = strtab_add_all(st2, inp.ext_names);
-    first_global = ELF_FIXED_LOCAL_SYMS + inp.ro_sym_names.len;
+    first_global = ELF[#fixed_local_syms] + inp.ro_sym_names.len;
     sym_cnt = first_global + inp.fn_offs.len + inp.ext_names.len;
-    text_off = ELF64_EHDR_SIZE;
-    text_pad = align_pad(text_off + inp.code.len, ELF_TEXT_ALIGN);
+    text_off = ELF[#ehdr_size];
+    text_pad = align_pad(text_off + inp.code.len, ELF[#text_align]);
     ro_off = text_off + inp.code.len + text_pad;
-    ro_pad = align_pad(ro_off + inp.rodata.len, ELF_TABLE_ALIGN);
+    ro_pad = align_pad(ro_off + inp.rodata.len, ELF[#table_align]);
     rela_off = ro_off + inp.rodata.len + ro_pad;
-    rela_sz = inp.reloc_offs.len * ELF64_RELA_SIZE;
+    rela_sz = inp.reloc_offs.len * ELF[#rela_size];
     sym_off = rela_off + rela_sz;
-    sym_sz = sym_cnt * ELF64_SYM_SIZE;
+    sym_sz = sym_cnt * ELF[#sym_size];
     str_off = sym_off + sym_sz;
     shstr_off = str_off + strtab.len;
-    shdr_pad = align_pad(shstr_off + shstr.len, ELF_TABLE_ALIGN);
+    shdr_pad = align_pad(shstr_off + shstr.len, ELF[#table_align]);
     shdr_off = shstr_off + shstr.len + shdr_pad;
     b_text = push_zeros(append_ints(emit_ehdr(shdr_off), inp.code), text_pad);
     b_ro = push_zeros(append_ints(b_text, inp.rodata), ro_pad);

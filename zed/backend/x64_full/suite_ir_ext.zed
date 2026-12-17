@@ -4,63 +4,30 @@
 //!
 //! Pure module (`PortCaps = []`). Consumed by `suite_emit.zed`.
 
-import inst.{CC_E, CC_LE};
+import inst.{CC};
 
-import ir.{
-  IR_ADD,
-  IR_BR_IF,
-  IR_CALL,
-  IR_CALL_INDIRECT,
-  IR_CALL_WORD,
-  IR_CMP,
-  IR_CONST_I64,
-  IR_LOAD_I64,
-  IR_PARAM,
-  IR_RET,
-  IR_RET_WORD,
-  IR_RODATA_LUT_LOAD,
-  IR_SELECT,
-  IR_STORE_I64,
-  IR_SUB,
-  IR_SYM_ADDR_ABS64,
-  IR_TAIL_CALL,
-  IR_WIPE,
-  IR_WORD_HI,
-  IrFunc,
-  TY_I64,
-  TY_WORD_PTR,
-};
+import ir.{IR, IrFunc, TY};
 
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
 
-import x64_abi_consts.{STACK_SLOT_BYTES};
+import x64_abi_consts.{ABI};
 
-/// Suite symbol index for `zed_tail_sum`.
-local SYM_TAIL_SUM = 7;
-
-/// Suite symbol index for `zed_even_tail`.
-local SYM_EVEN_TAIL = 8;
-
-/// Suite symbol index for `zed_odd_tail`.
-local SYM_ODD_TAIL = 9;
-
-/// External symbol index for `zed_rt_alloc_pair`.
-local SYM_RT_ALLOC_PAIR = 14;
-
-/// External symbol index for `zed_rt_rc_inc`.
-local SYM_RT_RC_INC = 15;
-
-/// External symbol index for `zed_rt_rc_dec`.
-local SYM_RT_RC_DEC = 16;
-
-/// `.rodata` byte offset of `zed_ro_lut8`.
-local RODATA_LUT_OFF = 8;
+/// Extended IR suite symbol indices and rodata offsets.
+local SYM_EXT = {
+  #tail_sum -> 7,
+  #even_tail -> 8,
+  #odd_tail -> 9,
+  #rt_alloc_pair -> 14,
+  #rt_rc_inc -> 15,
+  #rt_rc_dec -> 16,
+  #rodata_lut_off -> 8,
+};
 
 /// Builds a uniform `TY_I64` type array of length [n].
 local i64_types(n: int) -> [int] = loop i {
   initial .out: [int] = [];
   while i < n;
-  out' = out.push(TY_I64);
+  out' = out.push(TY[#i64]);
 }.out;
 
 /// `zed_tail_sum(n, acc)`: self tail-recursion via `IR_TAIL_CALL` (`jmp rel32`, `O(1)` stack).
@@ -74,21 +41,21 @@ ir_tail_sum() -> IrFunc = IrFunc(
   block_start: [0, 5, 6],
   block_len: [5, 1, 4],
   ops: [
-    IR_PARAM,
-    IR_PARAM,
-    IR_CONST_I64,
-    IR_CMP,
-    IR_BR_IF,
-    IR_RET,
-    IR_CONST_I64,
-    IR_SUB,
-    IR_ADD,
-    IR_TAIL_CALL,
+    IR[#param],
+    IR[#param],
+    IR[#const_i64],
+    IR[#cmp],
+    IR[#br_if],
+    IR[#ret],
+    IR[#const_i64],
+    IR[#sub],
+    IR[#add],
+    IR[#tail_call],
   ],
   types: i64_types(10),
-  a0: [0, 0, 0, 0, 3, 1, 0, 0, 1, SYM_TAIL_SUM],
+  a0: [0, 0, 0, 0, 3, 1, 0, 0, 1, SYM_EXT[#tail_sum]],
   a1: [0, 0, 0, 2, 1, 0, 0, 6, 0, 0],
-  a2: [0, 0, 0, CC_LE, 2, 0, 0, 0, 0, 2],
+  a2: [0, 0, 0, CC[#le], 2, 0, 0, 0, 0, 2],
   imm: [0, 1, 0, 0, 0, 0, 1, 0, 0, 0],
   secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   call_args: [7, 8],
@@ -109,11 +76,21 @@ ir_parity_tail(is_even: bool) -> IrFunc = IrFunc(
   num_blocks: 3,
   block_start: [0, 4, 6],
   block_len: [4, 2, 3],
-  ops: [IR_PARAM, IR_CONST_I64, IR_CMP, IR_BR_IF, IR_CONST_I64, IR_RET, IR_CONST_I64, IR_SUB, IR_TAIL_CALL],
+  ops: [
+    IR[#param],
+    IR[#const_i64],
+    IR[#cmp],
+    IR[#br_if],
+    IR[#const_i64],
+    IR[#ret],
+    IR[#const_i64],
+    IR[#sub],
+    IR[#tail_call],
+  ],
   types: i64_types(9),
-  a0: [0, 0, 0, 2, 0, 4, 0, 0, if is_even then SYM_ODD_TAIL else SYM_EVEN_TAIL],
+  a0: [0, 0, 0, 2, 0, 4, 0, 0, if is_even then SYM_EXT[#odd_tail] else SYM_EXT[#even_tail]],
   a1: [0, 0, 1, 1, 0, 0, 0, 6, 0],
-  a2: [0, 0, CC_E, 2, 0, 0, 0, 0, 1],
+  a2: [0, 0, CC[#e], 2, 0, 0, 0, 0, 1],
   imm: [0, 0, 0, 0, if is_even then 1 else 0, 0, 1, 0, 0],
   secret: [0, 0, 0, 0, 0, 0, 0, 0, 0],
   call_args: [7],
@@ -131,8 +108,8 @@ ir_apply_closure() -> IrFunc = IrFunc(
   num_blocks: 1,
   block_start: [0],
   block_len: [4],
-  ops: [IR_PARAM, IR_SYM_ADDR_ABS64, IR_CALL_INDIRECT, IR_RET],
-  types: [TY_I64, TY_WORD_PTR, TY_I64, TY_I64],
+  ops: [IR[#param], IR[#sym_addr_abs64], IR[#call_indirect], IR[#ret]],
+  types: [TY[#i64], TY[#word_ptr], TY[#i64], TY[#i64]],
   a0: [0, 0, 1, 2],
   a1: [0, 0, 0, 0],
   a2: [0, 0, 1, 0],
@@ -154,41 +131,56 @@ ir_rt_pipeline() -> IrFunc = IrFunc(
   block_start: [0],
   block_len: [14],
   ops: [
-    IR_PARAM,
-    IR_CONST_I64,
-    IR_ADD,
-    IR_CALL_WORD,
-    IR_WORD_HI,
-    IR_CALL,
-    IR_LOAD_I64,
-    IR_LOAD_I64,
-    IR_ADD,
-    IR_STORE_I64,
-    IR_CALL,
-    IR_CALL,
-    IR_ADD,
-    IR_RET_WORD,
+    IR[#param],
+    IR[#const_i64],
+    IR[#add],
+    IR[#call_word],
+    IR[#word_hi],
+    IR[#call],
+    IR[#load_i64],
+    IR[#load_i64],
+    IR[#add],
+    IR[#store_i64],
+    IR[#call],
+    IR[#call],
+    IR[#add],
+    IR[#ret_word],
   ],
   types: [
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_WORD_PTR,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
-    TY_I64,
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#word_ptr],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
+    TY[#i64],
   ],
-  a0: [0, 0, 0, SYM_RT_ALLOC_PAIR, 3, SYM_RT_RC_INC, 4, 4, 6, 4, SYM_RT_RC_DEC, SYM_RT_RC_DEC, 3, 12],
+  a0: [
+    0,
+    0,
+    0,
+    SYM_EXT[#rt_alloc_pair],
+    3,
+    SYM_EXT[#rt_rc_inc],
+    4,
+    4,
+    6,
+    4,
+    SYM_EXT[#rt_rc_dec],
+    SYM_EXT[#rt_rc_dec],
+    3,
+    12,
+  ],
   a1: [0, 0, 1, 0, 0, 2, 0, 0, 7, 8, 3, 4, 5, 8],
   a2: [0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0],
-  imm: [0, 10, 0, 0, 0, 0, 0, STACK_SLOT_BYTES, 0, 0, 0, 0, 0, 0],
+  imm: [0, 10, 0, 0, 0, 0, 0, ABI[#stack_slot_bytes], 0, 0, 0, 0, 0, 0],
   secret: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   call_args: [0, 2, 4, 4, 4],
   phi_dsts: [],
@@ -205,12 +197,12 @@ ir_lut_lookup() -> IrFunc = IrFunc(
   num_blocks: 1,
   block_start: [0],
   block_len: [3],
-  ops: [IR_PARAM, IR_RODATA_LUT_LOAD, IR_RET],
+  ops: [IR[#param], IR[#rodata_lut_load], IR[#ret]],
   types: i64_types(3),
   a0: [0, 0, 1],
   a1: [0, 0, 0],
   a2: [0, 0, 0],
-  imm: [0, RODATA_LUT_OFF, 0],
+  imm: [0, SYM_EXT[#rodata_lut_off], 0],
   secret: [0, 0, 0],
   call_args: [],
   phi_dsts: [],
@@ -227,7 +219,7 @@ ir_crypto_select() -> IrFunc = IrFunc(
   num_blocks: 1,
   block_start: [0],
   block_len: [7],
-  ops: [IR_PARAM, IR_PARAM, IR_PARAM, IR_SELECT, IR_WIPE, IR_WIPE, IR_RET],
+  ops: [IR[#param], IR[#param], IR[#param], IR[#select], IR[#wipe], IR[#wipe], IR[#ret]],
   types: i64_types(7),
   a0: [0, 0, 0, 0, 0, 1, 3],
   a1: [0, 0, 0, 1, 0, 0, 0],

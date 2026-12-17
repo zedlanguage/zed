@@ -6,42 +6,9 @@
 
 import bytes_util.{fits_i8, gi, read_i32_le, sign_extend_8};
 
-import inst.{
-  OP_CMOVCC,
-  OP_IMUL_RR,
-  OP_JCC_REL32,
-  OP_MOVZX_R64_R8,
-  OP_SETCC,
-  OP_UD2,
-  X64Inst,
-  inst_rr,
-  inst_zero,
-  mk_inst,
-};
+import inst.{OP, X64Inst, inst_rr, inst_zero, mk_inst};
 
-import x64_enc_consts.{
-  BYTE_MASK,
-  IMM32_BYTES,
-  MODRM_MOD_REG_VAL,
-  MODRM_MOD_SHIFT,
-  MODRM_REG_SHIFT,
-  MODRM_RM_RIP,
-  MODRM_RM_SIB,
-  REG_HI_STEP,
-  REG_LOW3_MASK,
-  REG_SPL_FIRST,
-  SIB_INDEX_NONE,
-  SIB_SCALE_SHIFT,
-  X64_0F_CMOVCC_BASE,
-  X64_0F_CMOVCC_MAX,
-  X64_0F_IMUL_RR,
-  X64_0F_JCC_REL32_BASE,
-  X64_0F_JCC_REL32_MAX,
-  X64_0F_MOVZX_R8,
-  X64_0F_SETCC_BASE,
-  X64_0F_SETCC_MAX,
-  X64_0F_UD2,
-};
+import x64_enc_consts.{MODRM, OPC_0F, REGBITS, SIB, WIDTH};
 
 /// Result of decoding one canonical x86-64 instruction at byte offset `off`.
 ///
@@ -82,7 +49,7 @@ struct MemDecode {
 /// Byte value in `0..=255`, or `#decodeError`.
 byte_at(buf: [int], off: int) -> int | #decodeError = if off < 0 || off >= buf.len { #decodeError } else {
   b = gi(buf, off, -1);
-  if b < 0 || b > BYTE_MASK then #decodeError else b
+  if b < 0 || b > WIDTH[#byte_mask] then #decodeError else b
 };
 
 /// Returns `true` iff `[off, off + need)` lies within [buf] and every element is a byte in `0..=255`.
@@ -99,7 +66,7 @@ check_len(buf: [int], off: int, need: int) -> bool = if off < 0 || off + need > 
     initial .ok = true;
     while k < need && ok;
     b = gi(buf, off + k, -1);
-    if b < 0 || b > BYTE_MASK {
+    if b < 0 || b > WIDTH[#byte_mask] {
       ok' = false;
     };
   }.ok
@@ -119,11 +86,13 @@ check_len(buf: [int], off: int, need: int) -> bool = if off < 0 || off + need > 
 decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDecode | #decodeError {
   m = byte_at(buf, off) else #decodeError -> -1;
   if m < 0 { #decodeError } else {
-    md = shr(m, MODRM_MOD_SHIFT);
-    reg = bitAnd(shr(m, MODRM_REG_SHIFT), REG_LOW3_MASK) + rex_r * REG_HI_STEP;
-    rm = bitAnd(m, REG_LOW3_MASK);
-    if md == MODRM_MOD_REG_VAL { #decodeError } else if md == 0 && rm == MODRM_RM_RIP {
-      if rex_x != 0 || rex_b != 0 || !check_len(buf, off + 1, IMM32_BYTES) then #decodeError else MemDecode(
+    md = shr(m, MODRM[#mod_shift]);
+    reg = bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) + rex_r * REGBITS[#hi_step];
+    rm = bitAnd(m, REGBITS[#low3_mask]);
+    if md == MODRM[#mod_reg_val] { #decodeError } else if md == 0 && rm == MODRM[#rm_rip] {
+      if rex_x != 0
+        || rex_b != 0
+        || !check_len(buf, off + 1, WIDTH[#imm32_bytes]) then #decodeError else MemDecode(
         reg:,
         base: 0,
         index: 0,
@@ -131,22 +100,25 @@ decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDe
         disp: read_i32_le(buf, off + 1),
         is_rip: true,
         has_sib: false,
-        next_off: off + 1 + IMM32_BYTES,
+        next_off: off + 1 + WIDTH[#imm32_bytes],
       )
     } else {
-      has_sib = rm == MODRM_RM_SIB;
+      has_sib = rm == MODRM[#rm_sib];
       sib_b = if has_sib { byte_at(buf, off + 1) else #decodeError -> -1 } else { 0 };
       if has_sib && sib_b < 0 { #decodeError } else {
-        base3 = if has_sib then bitAnd(sib_b, REG_LOW3_MASK) else rm;
-        idx3 = if has_sib then bitAnd(shr(sib_b, MODRM_REG_SHIFT), REG_LOW3_MASK) else SIB_INDEX_NONE;
-        scale = if has_sib then shr(sib_b, SIB_SCALE_SHIFT) else 0;
-        base = base3 + rex_b * REG_HI_STEP;
-        index = idx3 + rex_x * REG_HI_STEP;
-        no_idx = index == SIB_INDEX_NONE;
-        bad_sib = has_sib && no_idx && (scale != 0 || base3 != MODRM_RM_SIB) || !has_sib && rex_x != 0;
+        base3 = if has_sib then bitAnd(sib_b, REGBITS[#low3_mask]) else rm;
+        idx3 = if has_sib then bitAnd(
+          shr(sib_b, MODRM[#reg_shift]),
+          REGBITS[#low3_mask],
+        ) else SIB[#index_none];
+        scale = if has_sib then shr(sib_b, SIB[#scale_shift]) else 0;
+        base = base3 + rex_b * REGBITS[#hi_step];
+        index = idx3 + rex_x * REGBITS[#hi_step];
+        no_idx = index == SIB[#index_none];
+        bad_sib = has_sib && no_idx && (scale != 0 || base3 != MODRM[#rm_sib]) || !has_sib && rex_x != 0;
         disp_off = off + (if has_sib then 2 else 1);
         if bad_sib { #decodeError } else if md == 0 {
-          if base3 == MODRM_RM_RIP then #decodeError else MemDecode(
+          if base3 == MODRM[#rm_rip] then #decodeError else MemDecode(
             reg:,
             base:,
             index: if no_idx then 0 else index,
@@ -160,7 +132,7 @@ decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDe
           db = byte_at(buf, disp_off) else #decodeError -> -1;
           if db < 0 { #decodeError } else {
             d = sign_extend_8(db);
-            if d == 0 && base3 != MODRM_RM_RIP then #decodeError else MemDecode(
+            if d == 0 && base3 != MODRM[#rm_rip] then #decodeError else MemDecode(
               reg:,
               base:,
               index: if no_idx then 0 else index,
@@ -171,7 +143,7 @@ decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDe
               next_off: disp_off + 1,
             )
           }
-        } else if !check_len(buf, disp_off, IMM32_BYTES) { #decodeError } else {
+        } else if !check_len(buf, disp_off, WIDTH[#imm32_bytes]) { #decodeError } else {
           d = read_i32_le(buf, disp_off);
           if fits_i8(d) then #decodeError else MemDecode(
             reg:,
@@ -181,7 +153,7 @@ decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDe
             disp: d,
             is_rip: false,
             has_sib: !no_idx,
-            next_off: disp_off + IMM32_BYTES,
+            next_off: disp_off + WIDTH[#imm32_bytes],
           )
         }
       }
@@ -205,51 +177,55 @@ decode_mem_op(buf: [int], off: int, rex_r: int, rex_x: int, rex_b: int) -> MemDe
 dec_two_byte_0f(buf: [int], off: int, has_rex: bool, rw: int, rr: int, rx: int, rb: int) -> DecodeResult
   | #decodeError {
   b1 = byte_at(buf, off + 1) else #decodeError -> -1;
-  if b1 < 0 || rx != 0 { #decodeError } else if b1 == X64_0F_UD2 {
-    if has_rex then #decodeError else DecodeResult(inst: inst_zero(OP_UD2), next_off: off + 2)
-  } else if b1 >= X64_0F_JCC_REL32_BASE && b1 <= X64_0F_JCC_REL32_MAX {
-    if has_rex || !check_len(buf, off + 2, IMM32_BYTES) then #decodeError else DecodeResult(
-      inst: mk_inst(OP_JCC_REL32, 0, 0, 0, 0, b1 - X64_0F_JCC_REL32_BASE, read_i32_le(buf, off + 2), 0),
-      next_off: off + 2 + IMM32_BYTES,
+  if b1 < 0 || rx != 0 { #decodeError } else if b1 == OPC_0F[#ud2] {
+    if has_rex then #decodeError else DecodeResult(inst: inst_zero(OP[#ud2]), next_off: off + 2)
+  } else if b1 >= OPC_0F[#jcc_rel32_base] && b1 <= OPC_0F[#jcc_rel32_max] {
+    if has_rex || !check_len(buf, off + 2, WIDTH[#imm32_bytes]) then #decodeError else DecodeResult(
+      inst: mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, b1 - OPC_0F[#jcc_rel32_base], read_i32_le(buf, off + 2), 0),
+      next_off: off + 2 + WIDTH[#imm32_bytes],
     )
-  } else if b1 >= X64_0F_SETCC_BASE && b1 <= X64_0F_SETCC_MAX {
+  } else if b1 >= OPC_0F[#setcc_base] && b1 <= OPC_0F[#setcc_max] {
     m = byte_at(buf, off + 2) else #decodeError -> -1;
     if m < 0
       || rw != 0
       || rr != 0
-      || shr(m, MODRM_MOD_SHIFT) != MODRM_MOD_REG_VAL
-      || bitAnd(shr(m, MODRM_REG_SHIFT), REG_LOW3_MASK) != 0 { #decodeError } else {
-      dst = bitAnd(m, REG_LOW3_MASK) + rb * REG_HI_STEP;
-      if has_rex != dst >= REG_SPL_FIRST then #decodeError else DecodeResult(
-        inst: mk_inst(OP_SETCC, dst, 0, 0, 0, b1 - X64_0F_SETCC_BASE, 0, 0),
+      || shr(m, MODRM[#mod_shift]) != MODRM[#mod_reg_val]
+      || bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) != 0 { #decodeError } else {
+      dst = bitAnd(m, REGBITS[#low3_mask]) + rb * REGBITS[#hi_step];
+      if has_rex != dst >= REGBITS[#spl_first] then #decodeError else DecodeResult(
+        inst: mk_inst(OP[#setcc], dst, 0, 0, 0, b1 - OPC_0F[#setcc_base], 0, 0),
         next_off: off + 3,
       )
     }
-  } else if b1 >= X64_0F_CMOVCC_BASE && b1 <= X64_0F_CMOVCC_MAX {
+  } else if b1 >= OPC_0F[#cmovcc_base] && b1 <= OPC_0F[#cmovcc_max] {
     m = byte_at(buf, off + 2) else #decodeError -> -1;
-    if m < 0 || !has_rex || rw != 1 || shr(m, MODRM_MOD_SHIFT) != MODRM_MOD_REG_VAL { #decodeError } else {
+    if m < 0 || !has_rex || rw != 1 || shr(m, MODRM[#mod_shift]) != MODRM[#mod_reg_val] {
+      #decodeError
+    } else {
       DecodeResult(
         inst: mk_inst(
-          OP_CMOVCC,
-          bitAnd(shr(m, MODRM_REG_SHIFT), REG_LOW3_MASK) + rr * REG_HI_STEP,
-          bitAnd(m, REG_LOW3_MASK) + rb * REG_HI_STEP,
+          OP[#cmovcc],
+          bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) + rr * REGBITS[#hi_step],
+          bitAnd(m, REGBITS[#low3_mask]) + rb * REGBITS[#hi_step],
           0,
           0,
-          b1 - X64_0F_CMOVCC_BASE,
+          b1 - OPC_0F[#cmovcc_base],
           0,
           0,
         ),
         next_off: off + 3,
       )
     }
-  } else if b1 == X64_0F_IMUL_RR || b1 == X64_0F_MOVZX_R8 {
+  } else if b1 == OPC_0F[#imul_rr] || b1 == OPC_0F[#movzx_r8] {
     m = byte_at(buf, off + 2) else #decodeError -> -1;
-    if m < 0 || !has_rex || rw != 1 || shr(m, MODRM_MOD_SHIFT) != MODRM_MOD_REG_VAL { #decodeError } else {
+    if m < 0 || !has_rex || rw != 1 || shr(m, MODRM[#mod_shift]) != MODRM[#mod_reg_val] {
+      #decodeError
+    } else {
       DecodeResult(
         inst: inst_rr(
-          if b1 == X64_0F_IMUL_RR then OP_IMUL_RR else OP_MOVZX_R64_R8,
-          bitAnd(shr(m, MODRM_REG_SHIFT), REG_LOW3_MASK) + rr * REG_HI_STEP,
-          bitAnd(m, REG_LOW3_MASK) + rb * REG_HI_STEP,
+          if b1 == OPC_0F[#imul_rr] then OP[#imul_rr] else OP[#movzx_r64_r8],
+          bitAnd(shr(m, MODRM[#reg_shift]), REGBITS[#low3_mask]) + rr * REGBITS[#hi_step],
+          bitAnd(m, REGBITS[#low3_mask]) + rb * REGBITS[#hi_step],
         ),
         next_off: off + 3,
       )

@@ -8,43 +8,12 @@
 
 import bytes_util.{fill_ints, gi};
 
-import ir.{
-  IR_ADD,
-  IR_BR_IF,
-  IR_CALL_INDIRECT,
-  IR_CALL_WORD,
-  IR_CONST_F64,
-  IR_CONST_I64,
-  IR_F2I,
-  IR_FADD,
-  IR_FCMP,
-  IR_FDIV,
-  IR_FMA,
-  IR_FSQRT,
-  IR_I2F,
-  IR_JMP,
-  IR_LOAD_I64,
-  IR_POPCNT,
-  IR_RET_WORD,
-  IR_RODATA_ADDR,
-  IR_RODATA_F64,
-  IR_RODATA_LUT_LOAD,
-  IR_SELECT,
-  IR_SHL,
-  IR_STORE_I64,
-  IR_SYM_ADDR_ABS64,
-  IR_SYM_ADDR_PC32,
-  IR_TAIL_CALL_INDIRECT,
-  IR_WORD_HI,
-  IR_XOR,
-  IrFunc,
-  TY_F64,
-  ir_uses_a0,
-  ir_uses_a1,
-  ir_uses_a2,
-};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
 
-/// Typed empty integer array fallback for proven-in-bounds `.set` updates.
+/// Typed empty integer array fallback for proven-in-bounds `.set` updates. 1-based DFS vertex threshold
+/// separating root (`1`) from non-root vertices (`>= DOM_K[#first_nonroot]`).
+local DOM_K = { #first_nonroot -> 2 };
+
 local EMPTY_I: [int] = [];
 
 /// Precomputed Euler-tour intervals `(tin, tout)` over the `idom` tree for `O(1)` dominance queries.
@@ -77,45 +46,45 @@ ir_dom_dominates(dom: DomTree, def_b: int, use_b: int) -> bool = gi(dom.tin, def
 /// `true` iff result and operand type tags match the opcode's required register file.
 ir_op_types_ok(fn: IrFunc, i: int) -> bool {
   op = gi(fn.ops, i, -1);
-  is_f = gi(fn.types, i, -1) == TY_F64;
-  gpr_res = op == IR_CONST_I64
-    || op >= IR_ADD && op <= IR_SELECT
-    || op == IR_FCMP
-    || op == IR_F2I
-    || op >= IR_POPCNT && op <= IR_LOAD_I64
-    || op == IR_RODATA_ADDR
-    || op == IR_RODATA_LUT_LOAD
-    || op == IR_SYM_ADDR_ABS64
-    || op == IR_SYM_ADDR_PC32
-    || op == IR_CALL_WORD
-    || op == IR_WORD_HI;
-  xmm_res = op == IR_CONST_F64
-    || op >= IR_FADD && op <= IR_FSQRT
-    || op == IR_I2F
-    || op == IR_FMA
-    || op == IR_RODATA_F64;
+  is_f = gi(fn.types, i, -1) == TY[#f64];
+  gpr_res = op == IR[#const_i64]
+    || op >= IR[#add] && op <= IR[#select]
+    || op == IR[#fcmp]
+    || op == IR[#f2i]
+    || op >= IR[#popcnt] && op <= IR[#load_i64]
+    || op == IR[#rodata_addr]
+    || op == IR[#rodata_lut_load]
+    || op == IR[#sym_addr_abs64]
+    || op == IR[#sym_addr_pc32]
+    || op == IR[#call_word]
+    || op == IR[#word_hi];
+  xmm_res = op == IR[#const_f64]
+    || op >= IR[#fadd] && op <= IR[#fsqrt]
+    || op == IR[#i2f]
+    || op == IR[#fma]
+    || op == IR[#rodata_f64];
   res_ok = (!gpr_res || !is_f) && (!xmm_res || is_f);
-  f0 = ir_uses_a0(op) && gi(fn.types, gi(fn.a0, i, 0), -1) == TY_F64;
-  a0_gpr = op >= IR_ADD && op <= IR_SELECT
-    || op == IR_I2F
-    || op >= IR_POPCNT && op <= IR_STORE_I64
-    || op == IR_RODATA_LUT_LOAD
-    || op == IR_CALL_INDIRECT
-    || op == IR_WORD_HI
-    || op == IR_BR_IF
-    || op == IR_RET_WORD
-    || op == IR_TAIL_CALL_INDIRECT;
-  a0_xmm = op >= IR_FADD && op <= IR_FCMP || op == IR_F2I || op == IR_FMA;
+  f0 = ir_uses_a0(op) && gi(fn.types, gi(fn.a0, i, 0), -1) == TY[#f64];
+  a0_gpr = op >= IR[#add] && op <= IR[#select]
+    || op == IR[#i2f]
+    || op >= IR[#popcnt] && op <= IR[#store_i64]
+    || op == IR[#rodata_lut_load]
+    || op == IR[#call_indirect]
+    || op == IR[#word_hi]
+    || op == IR[#br_if]
+    || op == IR[#ret_word]
+    || op == IR[#tail_call_indirect];
+  a0_xmm = op >= IR[#fadd] && op <= IR[#fcmp] || op == IR[#f2i] || op == IR[#fma];
   a0_ok = (!a0_gpr || !f0) && (!a0_xmm || f0);
-  f1 = ir_uses_a1(op) && gi(fn.types, gi(fn.a1, i, 0), -1) == TY_F64;
-  a1_gpr = op >= IR_ADD && op <= IR_XOR
-    || op >= IR_SHL && op <= IR_SELECT
-    || op == IR_STORE_I64
-    || op == IR_RET_WORD;
-  a1_xmm = op >= IR_FADD && op <= IR_FDIV || op == IR_FCMP || op == IR_FMA;
+  f1 = ir_uses_a1(op) && gi(fn.types, gi(fn.a1, i, 0), -1) == TY[#f64];
+  a1_gpr = op >= IR[#add] && op <= IR[#xor]
+    || op >= IR[#shl] && op <= IR[#select]
+    || op == IR[#store_i64]
+    || op == IR[#ret_word];
+  a1_xmm = op >= IR[#fadd] && op <= IR[#fdiv] || op == IR[#fcmp] || op == IR[#fma];
   a1_ok = (!a1_gpr || !f1) && (!a1_xmm || f1);
-  f2 = ir_uses_a2(op) && gi(fn.types, gi(fn.a2, i, 0), -1) == TY_F64;
-  a2_ok = (op != IR_SELECT || !f2) && (op != IR_FMA || f2);
+  f2 = ir_uses_a2(op) && gi(fn.types, gi(fn.a2, i, 0), -1) == TY[#f64];
+  a2_ok = (op != IR[#select] || !f2) && (op != IR[#fma] || f2);
   res_ok && a0_ok && a1_ok && a2_ok
 }
 
@@ -137,10 +106,10 @@ local cfg_succs(fn: IrFunc) -> CfgSuccs | #invalidIr {
     tb1 = gi(fn.a2, tidx, -1);
     j_ok = tj >= 0 && tj < nb;
     b_ok = tb0 >= 0 && tb0 < nb && tb1 >= 0 && tb1 < nb;
-    ok' = if op == IR_JMP then j_ok else if op == IR_BR_IF then b_ok else ok;
-    t_s0 = if op == IR_JMP && j_ok then tj else if op == IR_BR_IF && b_ok then tb0 else -1;
+    ok' = if op == IR[#jmp] then j_ok else if op == IR[#br_if] then b_ok else ok;
+    t_s0 = if op == IR[#jmp] && j_ok then tj else if op == IR[#br_if] && b_ok then tb0 else -1;
     s0' = if t_s0 >= 0 then (s0.set(b, t_s0) else #outOfBounds -> EMPTY_I) else s0;
-    s1' = if op == IR_BR_IF && b_ok then (s1.set(b, if tb1 == tb0 then -1 else tb1)
+    s1' = if op == IR[#br_if] && b_ok then (s1.set(b, if tb1 == tb0 then -1 else tb1)
       else #outOfBounds -> EMPTY_I) else s1;
   };
   if st.ok then CfgSuccs(s0: st.s0, s1: st.s1) else #invalidIr
@@ -162,7 +131,7 @@ local cfg_dfs_num(nb: int, s0: [int], s1: [int]) -> DfsNum | #invalidIr {
     while sp > 0;
     u = gi(stk_b, sp - 1, 0);
     idx = gi(stk_i, sp - 1, 0);
-    if idx >= 2 {
+    if idx >= DOM_K[#first_nonroot] {
       sp' = sp - 1;
     } else {
       v = if idx == 0 then gi(s0, u, -1) else gi(s1, u, -1);
@@ -226,7 +195,7 @@ local lt_finalize_idom(nb: int, dn: DfsNum, dom_t: [int], semi: [int]) -> [int] 
   dt = loop w {
     initial .d = bwd_dt;
     while w <= nb;
-    if w >= 2 {
+    if w >= DOM_K[#first_nonroot] {
       dw = gi(d, w, 0);
       ddw = gi(d, dw, 0);
       d' = if dw != gi(semi, w, 0) then (d.set(w, ddw) else #outOfBounds -> EMPTY_I) else d;
@@ -235,7 +204,7 @@ local lt_finalize_idom(nb: int, dn: DfsNum, dom_t: [int], semi: [int]) -> [int] 
   loop w {
     initial .idom = fill_ints(nb, 0);
     while w <= nb;
-    if w >= 2 {
+    if w >= DOM_K[#first_nonroot] {
       idom' = idom.set(gi(dn.ver, w, 0), gi(dn.ver, gi(dt, w, 1), 0)) else #outOfBounds -> EMPTY_I;
     };
   }.idom
@@ -268,7 +237,7 @@ local lt_compress_flat(dsu0: [int], label0: [int], semi: [int], v: int) -> ([int
 
 /// Computes exact Lengauer-Tarjan immediate dominators `idom[0..nb]` in `O((B + E) log B)` worst-case time.
 local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [int] {
-  u0 = if nb >= 2 then gi(dn.ver, nb, 0) else 0;
+  u0 = if nb >= DOM_K[#first_nonroot] then gi(dn.ver, nb, 0) else 0;
   bwd = loop {
     initial dsu = fill_ints(nb + 1, 0);
     initial label = for i in 0..<nb + 1 { i };
@@ -281,7 +250,7 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
     initial pj = gi(p_off, u0, 0);
     initial p_hi = gi(p_off, u0 + 1, 0);
     initial fv = 0;
-    while w >= 2;
+    while w >= DOM_K[#first_nonroot];
     if phase == 1 {
       if pj >= p_hi {
         sw = gi(semi, w, w);
@@ -311,7 +280,7 @@ local cfg_compute_idom_lt(nb: int, dn: DfsNum, p_off: [int], p_csr: [int]) -> [i
       };
     } else if fv == 0 {
       nw = w - 1;
-      nu = if nw >= 2 then gi(dn.ver, nw, 0) else 0;
+      nu = if nw >= DOM_K[#first_nonroot] then gi(dn.ver, nw, 0) else 0;
       w' = nw;
       pj' = gi(p_off, nu, 0);
       p_hi' = gi(p_off, nu + 1, 0);

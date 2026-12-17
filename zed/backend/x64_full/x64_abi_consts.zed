@@ -1,93 +1,38 @@
-//! SysV AMD64 ABI, register-file, stack-frame, and runtime trap constants for `zed/backend/x64_full/`.
+//! SysV AMD64 ABI, register-file, stack-frame, and runtime trap constant map for `zed/backend/x64_full/`.
 //!
-//! Pure module (`PortCaps = []`). Centralizes architectural register-file bounds, calling-convention
-//! argument/callee-saved counts, stack alignment, and division-guard trap codes for lowering, register
-//! allocation, parallel-copy resolution, and peephole superoptimization.
+//! Pure module (`PortCaps = []`). Groups architectural register-file bounds, calling-convention
+//! argument/callee-saved counts, stack alignment, and division-guard trap codes into a total singleton-key
+//! constant map.
 
-/// Total architectural registers per bank (`0..=15`, 16 GPRs / 16 XMMs).
-X64_REG_COUNT = 16;
-
-/// Maximum architectural register index (`15`).
-X64_REG_MAX = 15;
-
-/// Full 16-bit architectural register bitmask (`0xFFFF`).
-X64_REG_MASK_ALL = 65535;
-
-/// Reserved XMM scratch register 0 (`xmm14`).
-XMM_SCRATCH0 = 14;
-
-/// Reserved XMM scratch register 1 (`xmm15`).
-XMM_SCRATCH1 = 15;
-
-/// Maximum SysV AMD64 integer argument registers (`rdi, rsi, rdx, rcx, r8, r9`).
-SYSV_GPR_ARG_MAX = 6;
-
-/// Maximum SysV AMD64 floating-point argument registers (`xmm0..xmm7`).
-SYSV_XMM_ARG_MAX = 8;
-
-/// Allocatable GPR pool count in linear-scan regalloc (`13` = 16 minus `rsp`, `r10`, `r11`).
-ALLOC_GPR_COUNT = 13;
-
-/// Allocatable XMM pool count in linear-scan regalloc (`14` = 16 minus `xmm14`, `xmm15`).
-ALLOC_XMM_COUNT = 14;
-
-/// Number of callee-saved GPRs tracked in SysV AMD64 (`rbx, rbp, r12..r15`).
-CALLEE_SAVED_COUNT = 6;
-
-/// Stack slot width in bytes (`8`).
-STACK_SLOT_BYTES = 8;
-
-/// SysV AMD64 ABI stack alignment in bytes (`16`).
-STACK_ALIGN_BYTES = 16;
-
-/// Runtime trap code for integer division by zero (`101`).
-TRAP_DIV_ZERO = 101;
-
-/// Runtime trap code for signed `INT64_MIN / -1` division overflow (`102`).
-TRAP_DIV_OVERFLOW = 102;
-
-/// Reserved XMM scratch register for 3-operand FMA lowering (`xmm13`).
-XMM_SCRATCH_FMA = 13;
-
-/// Invalid 64-bit mode opcode byte (`0x06`, `PUSH ES` in 32-bit) emitted fail-closed on `#invalidInst`.
-X64_INVALID_OPC_64 = 6;
-
-/// Byte offset from `rbp` to the first stack-passed incoming SysV AMD64 argument
-/// (`saved rbp + ret addr = 16`).
-FRAME_INCOMING_ARG_OFF = 16;
-
-/// Maximum callee-saved GPR pool slots allocated by linear-scan regalloc (`rbx, r12..r15` = `5`).
-RA_MAX_CALLEE_GPRS = 5;
-
-/// Maximum caller-saved GPR pool slots allocated by linear-scan regalloc (`rdi, rsi, r8, r9` = `4`).
-RA_MAX_CALLER_GPRS = 4;
-
-/// Total GPR pool size in linear-scan regalloc (`5 + 4 = 9`).
-RA_GPR_POOL_SIZE = 9;
-
-/// Maximum allocatable XMM pool slots (`xmm0..xmm12` = `13`).
-RA_MAX_XMMS = 13;
-
-/// SysV AMD64 caller-saved GPR bitmask (`rax|rcx|rdx|rsi|rdi|r8|r9|r10|r11 = 0x0FC7 = 4039`).
-SYSV_CALLER_SAVED_GPR_MASK = 4039;
-
-/// Standard x86-64 `R_X86_64_PC32` / `R_X86_64_PLT32` signed addend (`-4`).
-RELOC_PC32_ADDEND = -4;
-
-/// Width in bytes of a 32-bit PC-relative displacement / relocation patch site (`4`).
-REL32_BYTES = 4;
-
-/// SIB scale exponent for 8-byte (64-bit word) indexed addressing (`3` = `*8`).
-SIB_SCALE_8 = 3;
-
-/// Mask for 8-byte stack-slot alignment checks (`0x07 = 7`).
-STACK_SLOT_ALIGN_MASK = 7;
-
-/// Mask for 16-byte stack-frame alignment checks (`0x0F = 15`).
-STACK_ALIGN_MASK = 15;
-
-/// `@cryptosafe` GPR secret bitmask marking SysV arg0 (`rdi`, `1 << 7 = 128`).
-CT_SECRET_RDI_MASK = 128;
-
-/// `@cryptosafe` GPR secret bitmask marking SysV arg0..arg2 (`rdi|rsi|rdx`, `(1<<7)|(1<<6)|(1<<2) = 196`).
-CT_SECRET_3ARG_MASK = 196;
+/// SysV AMD64 ABI, register-file, stack-frame, and trap constants.
+ABI = {
+  #reg_count -> 16,
+  #reg_max -> 15,
+  #reg_mask_all -> 65535,
+  #xmm_scratch0 -> 14,
+  #xmm_scratch1 -> 15,
+  #xmm_scratch_fma -> 13,
+  #sysv_gpr_arg_max -> 6,
+  #sysv_xmm_arg_max -> 8,
+  #alloc_gpr_count -> 13,
+  #alloc_xmm_count -> 14,
+  #callee_saved_count -> 6,
+  #stack_slot_bytes -> 8,
+  #stack_align_bytes -> 16,
+  #stack_slot_align_mask -> 7,
+  #stack_align_mask -> 15,
+  #trap_div_zero -> 101,
+  #trap_div_overflow -> 102,
+  #invalid_opc_64 -> 6,
+  #frame_incoming_arg_off -> 16,
+  #ra_max_callee_gprs -> 5,
+  #ra_max_caller_gprs -> 4,
+  #ra_gpr_pool_size -> 9,
+  #ra_max_xmms -> 13,
+  #sysv_caller_saved_gpr_mask -> 4039,
+  #reloc_pc32_addend -> -4,
+  #rel32_bytes -> 4,
+  #sib_scale_8 -> 3,
+  #ct_secret_rdi_mask -> 128,
+  #ct_secret_3arg_mask -> 196,
+};

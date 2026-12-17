@@ -5,224 +5,121 @@
 //! Feature bit positions mirror `crates/zed-zir/src/intrinsics.rs::cpu_feat` 1-to-1 so host CPUID masks pass
 //! verbatim without translation. Pure module (`PortCaps = []`).
 
-import bytes_util.{
-  OP_BMI_ANDN,
-  OP_BMI_BLSI,
-  OP_BMI_BLSMSK,
-  OP_BMI_BLSR,
-  OP_BMI_BZHI,
-  OP_BMI_RORX,
-  OP_LEA_SIB,
+import bytes_util.{EXT_OP};
+
+import inst.{OP, X64Inst, evex_inst_ll};
+
+/// x86-64 CPUID feature bitmasks (baseline through AVX-512/GFNI/VAES/VPCLMULQDQ).
+FEAT = {
+  #sse2 -> 1,
+  #sse41 -> 2,
+  #sse42 -> 4,
+  #popcnt -> 8,
+  #lzcnt -> 16,
+  #bmi1 -> 32,
+  #bmi2 -> 64,
+  #avx -> 128,
+  #avx2 -> 256,
+  #fma -> 512,
+  #avx512f -> 1024,
+  #aes -> 2048,
+  #sha -> 4096,
+  #pclmulqdq -> 8192,
+  #dit_doit -> 16777216,
+  #ssse3 -> 33554432,
+  #avx512bw -> 67108864,
+  #avx512cd -> 134217728,
+  #avx512dq -> 268435456,
+  #avx512vl -> 536870912,
+  #avx512vbmi -> 1073741824,
+  #avx512vbmi2 -> 2147483648,
+  #avx512bitalg -> 4294967296,
+  #avx512vpopcntdq -> 8589934592,
+  #avx512vnni -> 17179869184,
+  #avx512ifma -> 34359738368,
+  #gfni -> 68719476736,
+  #vaes -> 137438953472,
+  #vpclmulqdq -> 274877906944,
 };
 
-import inst.{
-  OP_ADDSD,
-  OP_ADD_RI,
-  OP_ADD_RR,
-  OP_AND_RI,
-  OP_AND_RR,
-  OP_CALL_REG,
-  OP_CALL_REL32,
-  OP_CMOVCC,
-  OP_CMP_RI,
-  OP_CMP_RR,
-  OP_CQO,
-  OP_CVTSI2SD,
-  OP_CVTTSD2SI,
-  OP_DIVSD,
-  OP_IDIV_R,
-  OP_IMUL_RR,
-  OP_JCC_REL32,
-  OP_JMP_REG,
-  OP_JMP_REL32,
-  OP_LEA_MEM,
-  OP_LEA_RIP,
-  OP_LOAD_MEM,
-  OP_LOAD_SIB,
-  OP_LZCNT,
-  OP_MOVABS,
-  OP_MOVQ_GPR_XMM,
-  OP_MOVQ_XMM_GPR,
-  OP_MOVSD_LOAD,
-  OP_MOVSD_RIP,
-  OP_MOVSD_RR,
-  OP_MOVSD_STORE,
-  OP_MOVZX_R64_R8,
-  OP_MOV_EAX_IMM32,
-  OP_MOV_RI32,
-  OP_MOV_RR,
-  OP_MULSD,
-  OP_NEG_R,
-  OP_NOP,
-  OP_OR_RR,
-  OP_PCLMULQDQ,
-  OP_POPCNT,
-  OP_POP_R,
-  OP_PSHUFB,
-  OP_PUSH_R,
-  OP_RET,
-  OP_SAR_CL,
-  OP_SAR_RI,
-  OP_SETCC,
-  OP_SHL_CL,
-  OP_SHL_RI,
-  OP_SHR_CL,
-  OP_SHR_RI,
-  OP_SQRTSD,
-  OP_STORE_MEM,
-  OP_STORE_ZERO_MEM,
-  OP_SUBSD,
-  OP_SUB_RI,
-  OP_SUB_RR,
-  OP_TEST_RR,
-  OP_TZCNT,
-  OP_UCOMISD,
-  OP_UD2,
-  OP_VFMADD213SD,
-  OP_VGF2P8AFFINEQB,
-  OP_VPDPBUSD_ZMM,
-  OP_VPERMB,
-  OP_VXORPD,
-  OP_XORPD,
-  OP_XOR_RI,
-  OP_XOR_RR,
-  X64Inst,
-  evex_inst_ll,
+/// Canonical x86-64 ISA microarchitecture tier ordinals (`0..=3`).
+TIER = { #baseline -> 0, #v2_plus -> 1, #v3_plus -> 2, #v4_plus -> 3 };
+
+/// ISA self-probe weights and EVEX `LL` selector constants.
+local PROBE_K = {
+  #isa_probe_tier_count -> 5,
+  #isa_probe_op_count -> 70,
+  #probe_w_tier -> 64,
+  #probe_w_vl -> 32,
+  #probe_w_zmm -> 16,
+  #probe_w_doit -> 8,
+  #evex_ll_128 -> 0,
+  #evex_ll_256 -> 1,
+  #evex_ll_512 -> 2,
 };
+
+/// Cross-package compatibility exports backed by `FEAT` and `TIER`.
+FEAT_AVX512VBMI = FEAT[#avx512vbmi];
+
+FEAT_BMI1 = FEAT[#bmi1];
+
+FEAT_BMI2 = FEAT[#bmi2];
+
+FEAT_GFNI = FEAT[#gfni];
+
+FEAT_SHA = FEAT[#sha];
+
+TIER_BASELINE = TIER[#baseline];
+
+TIER_V2_PLUS = TIER[#v2_plus];
+
+TIER_V3_PLUS = TIER[#v3_plus];
+
+TIER_V4_PLUS = TIER[#v4_plus];
 
 // --- 1. ISA Capability Bitmasks (Mirrors `zed_zir::intrinsics::cpu_feat`) ---
 
-/// x86-64 baseline SSE2 (`1 << 0`).
-FEAT_SSE2 = 1;
-
-/// x86-64 SSE4.1 (`1 << 1`).
-FEAT_SSE41 = 2;
-
-/// x86-64 SSE4.2 (`1 << 2`).
-FEAT_SSE42 = 4;
-
-/// x86-64 hardware `popcnt` (`1 << 3`).
-FEAT_POPCNT = 8;
-
-/// x86-64 hardware `lzcnt` / ABM (`1 << 4`).
-FEAT_LZCNT = 16;
-
-/// x86-64 BMI1 (`tzcnt`, `1 << 5`).
-FEAT_BMI1 = 32;
-
-/// x86-64 BMI2 (`1 << 6`).
-FEAT_BMI2 = 64;
-
-/// x86-64 AVX (`1 << 7`).
-FEAT_AVX = 128;
-
-/// x86-64 AVX2 (`1 << 8`).
-FEAT_AVX2 = 256;
-
-/// x86-64 FMA3 (`vfmadd213sd`, `1 << 9`).
-FEAT_FMA = 512;
-
-/// x86-64 AVX-512 Foundation (`1 << 10`).
-FEAT_AVX512F = 1024;
-
-/// x86-64 AES-NI (`1 << 11`).
-FEAT_AES = 2048;
-
-/// x86-64 SHA-NI (`1 << 12`, decoupled from `v2+`/`v3+`/`v4+`).
-FEAT_SHA = 4096;
-
-/// x86-64 carry-less multiply `pclmulqdq` (`1 << 13`).
-FEAT_PCLMULQDQ = 8192;
-
-/// Hardware Data-Independent Timing active (`IA32_UARCH_MISC_CTL.DOITM`, `1 << 24`).
-FEAT_DIT_DOIT = 16777216;
-
-/// x86-64 SSSE3 (`pshufb`, `1 << 25`).
-FEAT_SSSE3 = 33554432;
-
-/// x86-64 AVX-512 Byte and Word (`1 << 26`).
-FEAT_AVX512BW = 67108864;
-
-/// x86-64 AVX-512 Conflict Detection (`1 << 27`).
-FEAT_AVX512CD = 134217728;
-
-/// x86-64 AVX-512 Doubleword and Quadword (`1 << 28`).
-FEAT_AVX512DQ = 268435456;
-
-/// x86-64 AVX-512 Vector Length Extensions for 128/256-bit EVEX (`1 << 29`).
-FEAT_AVX512VL = 536870912;
-
-/// x86-64 AVX-512 VBMI (`vpermb`, `1 << 30`).
-FEAT_AVX512VBMI = 1073741824;
-
-/// x86-64 AVX-512 VBMI2 (`vpcompressb`/`vpexpandb`, `1 << 31`).
-FEAT_AVX512VBMI2 = 2147483648;
-
-/// x86-64 AVX-512 BITALG (`1 << 32`).
-FEAT_AVX512BITALG = 4294967296;
-
-/// x86-64 AVX-512 VPOPCNTDQ (`1 << 33`).
-FEAT_AVX512VPOPCNTDQ = 8589934592;
-
-/// x86-64 AVX-512 VNNI (`vpdpbusd`, `1 << 34`).
-FEAT_AVX512VNNI = 17179869184;
-
-/// x86-64 AVX-512 IFMA (`1 << 35`).
-FEAT_AVX512IFMA = 34359738368;
-
-/// x86-64 GFNI (`vgf2p8affineqb`, `1 << 36`).
-FEAT_GFNI = 68719476736;
-
-/// x86-64 VAES (`1 << 37`).
-FEAT_VAES = 137438953472;
-
-/// x86-64 VPCLMULQDQ (`1 << 38`).
-FEAT_VPCLMULQDQ = 274877906944;
-
 // --- 2. Lemire Real-Hardware Composite Tier Masks ---
 
-/// Tier ID for baseline x86-64 (`SSE2`).
-TIER_BASELINE = 0;
-
-/// Tier ID for `x86-64-v2+` (Westmere+: `v2 + SSSE3 + PCLMULQDQ + AES`).
-TIER_V2_PLUS = 1;
-
-/// Tier ID for `x86-64-v3+` (Haswell/Zen+: `v3 + SSSE3 + PCLMULQDQ + AES`, no SHA-NI).
-TIER_V3_PLUS = 2;
-
-/// Tier ID for `x86-64-v4+` (Ice Lake / Zen 4 / Zen 5: sole 512-bit ZMM tier).
-TIER_V4_PLUS = 3;
-
 /// Baseline x86-64 mask (`SSE2`).
-TIER_BASELINE_MASK = FEAT_SSE2;
+TIER_BASELINE_MASK = FEAT[#sse2];
 
 /// `x86-64-v2+` composite mask (`SSE2 + SSSE3 + SSE4.1 + SSE4.2 + POPCNT + PCLMULQDQ + AES`).
 TIER_V2_PLUS_MASK = bitOr(
-  bitOr(bitOr(FEAT_SSE2, FEAT_SSSE3), bitOr(FEAT_SSE41, FEAT_SSE42)),
-  bitOr(FEAT_POPCNT, bitOr(FEAT_PCLMULQDQ, FEAT_AES)),
+  bitOr(bitOr(FEAT[#sse2], FEAT[#ssse3]), bitOr(FEAT[#sse41], FEAT[#sse42])),
+  bitOr(FEAT[#popcnt], bitOr(FEAT[#pclmulqdq], FEAT[#aes])),
 );
 
 /// Standard psABI `v3` core mask (`SSE2 + SSSE3 + SSE4.1 + SSE4.2 + POPCNT + LZCNT + BMI1/2 + AVX/2 + FMA`).
 TIER_V3_CORE_MASK = bitOr(
-  bitOr(bitOr(FEAT_SSE2, FEAT_SSSE3), bitOr(bitOr(FEAT_SSE41, FEAT_SSE42), FEAT_POPCNT)),
-  bitOr(bitOr(FEAT_LZCNT, FEAT_BMI1), bitOr(FEAT_BMI2, bitOr(FEAT_AVX, bitOr(FEAT_AVX2, FEAT_FMA)))),
+  bitOr(bitOr(FEAT[#sse2], FEAT[#ssse3]), bitOr(bitOr(FEAT[#sse41], FEAT[#sse42]), FEAT[#popcnt])),
+  bitOr(
+    bitOr(FEAT[#lzcnt], FEAT[#bmi1]),
+    bitOr(FEAT[#bmi2], bitOr(FEAT[#avx], bitOr(FEAT[#avx2], FEAT[#fma]))),
+  ),
 );
 
 /// `x86-64-v3+` composite mask (`v3 + SSSE3 + PCLMULQDQ + AES`, excluding `SHA`).
-TIER_V3_PLUS_MASK = bitOr(TIER_V3_CORE_MASK, bitOr(FEAT_SSSE3, bitOr(FEAT_PCLMULQDQ, FEAT_AES)));
+TIER_V3_PLUS_MASK = bitOr(TIER_V3_CORE_MASK, bitOr(FEAT[#ssse3], bitOr(FEAT[#pclmulqdq], FEAT[#aes])));
 
 /// Bare Skylake-X `v4` mask (`v3+ + AVX512 F/BW/CD/DQ/VL`; intentionally NOT promoted to 512-bit ZMM).
 TIER_V4_SKYLAKE_MASK = bitOr(
   TIER_V3_PLUS_MASK,
-  bitOr(bitOr(FEAT_AVX512F, FEAT_AVX512BW), bitOr(FEAT_AVX512CD, bitOr(FEAT_AVX512DQ, FEAT_AVX512VL))),
+  bitOr(
+    bitOr(FEAT[#avx512f], FEAT[#avx512bw]),
+    bitOr(FEAT[#avx512cd], bitOr(FEAT[#avx512dq], FEAT[#avx512vl])),
+  ),
 );
 
 /// Ice Lake / Zen 4 / Zen 5 `v4+` composite mask (full 512-bit SIMD without Skylake-X downclocking).
 TIER_V4_PLUS_MASK = bitOr(
   TIER_V4_SKYLAKE_MASK,
   bitOr(
-    bitOr(bitOr(FEAT_AVX512VBMI, FEAT_AVX512VBMI2), bitOr(FEAT_AVX512BITALG, FEAT_AVX512VPOPCNTDQ)),
-    bitOr(bitOr(FEAT_AVX512VNNI, FEAT_AVX512IFMA), bitOr(FEAT_GFNI, bitOr(FEAT_VAES, FEAT_VPCLMULQDQ))),
+    bitOr(bitOr(FEAT[#avx512vbmi], FEAT[#avx512vbmi2]), bitOr(FEAT[#avx512bitalg], FEAT[#avx512vpopcntdq])),
+    bitOr(
+      bitOr(FEAT[#avx512vnni], FEAT[#avx512ifma]),
+      bitOr(FEAT[#gfni], bitOr(FEAT[#vaes], FEAT[#vpclmulqdq])),
+    ),
   ),
 );
 
@@ -251,13 +148,13 @@ isa_has_features(host_mask: int, req: int) -> bool = bitAnd(host_mask, req) == r
 isa_select_tier(host_mask: int) -> int = if isa_has_features(
   host_mask,
   TIER_V4_PLUS_MASK,
-) then TIER_V4_PLUS else if isa_has_features(
+) then TIER[#v4_plus] else if isa_has_features(
   host_mask,
   TIER_V3_PLUS_MASK,
-) then TIER_V3_PLUS else if isa_has_features(
+) then TIER[#v3_plus] else if isa_has_features(
   host_mask,
   TIER_V2_PLUS_MASK,
-) then TIER_V2_PLUS else TIER_BASELINE;
+) then TIER[#v2_plus] else TIER[#baseline];
 
 /// Returns `true` iff 512-bit ZMM emission is enabled (`TIER_V4_PLUS_MASK` satisfied).
 ///
@@ -275,7 +172,10 @@ isa_allows_zmm512(host_mask: int) -> bool = isa_has_features(host_mask, TIER_V4_
 ///
 /// ## Returns
 /// `true` iff both `AVX512F` and `AVX512VL` are present.
-isa_allows_evex_vl(host_mask: int) -> bool = isa_has_features(host_mask, bitOr(FEAT_AVX512F, FEAT_AVX512VL));
+isa_allows_evex_vl(host_mask: int) -> bool = isa_has_features(
+  host_mask,
+  bitOr(FEAT[#avx512f], FEAT[#avx512vl]),
+);
 
 /// Returns `true` iff independent hardware `SHA` extensions are available.
 ///
@@ -284,7 +184,7 @@ isa_allows_evex_vl(host_mask: int) -> bool = isa_has_features(host_mask, bitOr(F
 ///
 /// ## Returns
 /// `true` iff `FEAT_SHA` is set.
-isa_has_sha(host_mask: int) -> bool = isa_has_features(host_mask, FEAT_SHA);
+isa_has_sha(host_mask: int) -> bool = isa_has_features(host_mask, FEAT[#sha]);
 
 /// Returns the exact required ISA feature bitmask for canonical machine opcode [op].
 ///
@@ -293,16 +193,17 @@ isa_has_sha(host_mask: int) -> bool = isa_has_features(host_mask, FEAT_SHA);
 ///
 /// ## Returns
 /// Required ISA capability bitmask (`0` for universal baseline GPR/control ops).
-isa_inst_req_features(op: int) -> int = if op >= OP_ADDSD && op <= OP_XORPD then FEAT_SSE2 else if op
-  == OP_POPCNT then FEAT_POPCNT else if op == OP_LZCNT then FEAT_LZCNT else if op
-  == OP_TZCNT then FEAT_BMI1 else if op == OP_PCLMULQDQ then FEAT_PCLMULQDQ else if op
-  == OP_PSHUFB then FEAT_SSSE3 else if op == OP_VXORPD then FEAT_AVX else if op == OP_VFMADD213SD then bitOr(
-  FEAT_AVX,
-  FEAT_FMA,
-) else if op == OP_VGF2P8AFFINEQB then bitOr(bitOr(FEAT_AVX512F, FEAT_AVX512VL), FEAT_GFNI) else if op
-  == OP_VPERMB then bitOr(bitOr(FEAT_AVX512F, FEAT_AVX512VL), FEAT_AVX512VBMI) else if op
-  == OP_VPDPBUSD_ZMM then TIER_V4_PLUS_MASK else if op >= OP_BMI_ANDN
-  && op <= OP_BMI_BLSMSK then FEAT_BMI1 else if op == OP_BMI_BZHI || op == OP_BMI_RORX then FEAT_BMI2 else 0;
+isa_inst_req_features(op: int) -> int = if op >= OP[#addsd] && op <= OP[#xorpd] then FEAT[#sse2] else if op
+  == OP[#popcnt] then FEAT[#popcnt] else if op == OP[#lzcnt] then FEAT[#lzcnt] else if op
+  == OP[#tzcnt] then FEAT[#bmi1] else if op == OP[#pclmulqdq] then FEAT[#pclmulqdq] else if op
+  == OP[#pshufb] then FEAT[#ssse3] else if op == OP[#vxorpd] then FEAT[#avx] else if op
+  == OP[#vfmadd213sd] then bitOr(FEAT[#avx], FEAT[#fma]) else if op == OP[#vgf2p8affineqb] then bitOr(
+  bitOr(FEAT[#avx512f], FEAT[#avx512vl]),
+  FEAT[#gfni],
+) else if op == OP[#vpermb] then bitOr(bitOr(FEAT[#avx512f], FEAT[#avx512vl]), FEAT[#avx512vbmi]) else if op
+  == OP[#vpdpbusd_zmm] then TIER_V4_PLUS_MASK else if op >= EXT_OP[#bmi_andn]
+  && op <= EXT_OP[#bmi_blsmsk] then FEAT[#bmi1] else if op == EXT_OP[#bmi_bzhi]
+  || op == EXT_OP[#bmi_rorx] then FEAT[#bmi2] else 0;
 
 /// Intel DOIT constant-time whitelist (`design/05-04 §6.3`) for `@cryptosafe` regions.
 ///
@@ -316,39 +217,21 @@ isa_inst_req_features(op: int) -> int = if op >= OP_ADDSD && op <= OP_XORPD then
 ///
 /// ## Returns
 /// `true` iff [op] is permitted inside strict `@cryptosafe` DOIT machine code.
-isa_inst_is_doit_safe(op: int) -> bool = op >= OP_ADD_RR && op <= OP_NEG_R
-  || op >= OP_SHL_CL && op <= OP_LOAD_SIB
-  || op == OP_XORPD
-  || op == OP_VXORPD
-  || op == OP_PCLMULQDQ
-  || op == OP_PSHUFB
-  || op == OP_VGF2P8AFFINEQB
-  || op == OP_VPERMB
-  || op == OP_RET
-  || op == OP_NOP
-  || op == OP_JMP_REL32
-  || op == OP_JMP_REG
-  || op == OP_CALL_REL32
-  || op == OP_CALL_REG
-  || op >= OP_LEA_SIB && op <= OP_BMI_RORX;
-
-/// Number of distinct ISA tier masks exercised by `isa_o1_tier_doit_probe` (`5`).
-local ISA_PROBE_TIER_COUNT = 5;
-
-/// Number of opcode slots sampled by `isa_o1_tier_doit_probe` (`70`).
-local ISA_PROBE_OP_COUNT = 70;
-
-/// Packed bit weights for `isa_o1_tier_doit_probe` summary (`tier*64 + vl*32 + zmm*16 + doit*8 + sha`).
-local PROBE_W_TIER = 64;
-
-/// Packed bit weight for EVEX-VL flag (`32`).
-local PROBE_W_VL = 32;
-
-/// Packed bit weight for ZMM-512 flag (`16`).
-local PROBE_W_ZMM = 16;
-
-/// Packed bit weight for DOIT-safe flag (`8`).
-local PROBE_W_DOIT = 8;
+isa_inst_is_doit_safe(op: int) -> bool = op >= OP[#add_rr] && op <= OP[#neg_r]
+  || op >= OP[#shl_cl] && op <= OP[#load_sib]
+  || op == OP[#xorpd]
+  || op == OP[#vxorpd]
+  || op == OP[#pclmulqdq]
+  || op == OP[#pshufb]
+  || op == OP[#vgf2p8affineqb]
+  || op == OP[#vpermb]
+  || op == OP[#ret]
+  || op == OP[#nop]
+  || op == OP[#jmp_rel32]
+  || op == OP[#jmp_reg]
+  || op == OP[#call_rel32]
+  || op == OP[#call_reg]
+  || op >= EXT_OP[#lea_sib] && op <= EXT_OP[#bmi_rorx];
 
 /// `O(1)` zero-allocation ISA tier + DOIT probe for hardware-PMU `ExpectZero` scaling benchmarks.
 ///
@@ -358,50 +241,34 @@ local PROBE_W_DOIT = 8;
 /// ## Returns
 /// Packed deterministic summary `(tier * 64 + vl_bit * 32 + zmm_bit * 16 + doit_bit * 8 + sha_bit)`.
 isa_o1_tier_doit_probe(n: int) -> int {
-  k = (if n < 0 then 0 - n else n) mod ISA_PROBE_TIER_COUNT;
+  k = (if n < 0 then 0 - n else n) mod PROBE_K[#isa_probe_tier_count];
   mask = match k {
     0 -> TIER_BASELINE_MASK,
     1 -> TIER_V2_PLUS_MASK,
     2 -> TIER_V3_PLUS_MASK,
     3 -> TIER_V4_SKYLAKE_MASK,
-    _ -> bitOr(TIER_V4_PLUS_MASK, FEAT_SHA),
+    _ -> bitOr(TIER_V4_PLUS_MASK, FEAT[#sha]),
   };
   tier = isa_select_tier(mask);
   vl = if isa_allows_evex_vl(mask) then 1 else 0;
   zmm = if isa_allows_zmm512(mask) then 1 else 0;
-  op = (if n < 0 then 0 - n else n) mod ISA_PROBE_OP_COUNT;
+  op = (if n < 0 then 0 - n else n) mod PROBE_K[#isa_probe_op_count];
   doit = if isa_inst_is_doit_safe(op) then 1 else 0;
   sha = if isa_has_sha(mask) then 1 else 0;
-  tier * PROBE_W_TIER + vl * PROBE_W_VL + zmm * PROBE_W_ZMM + doit * PROBE_W_DOIT + sha
+  tier * PROBE_K[#probe_w_tier]
+    + vl * PROBE_K[#probe_w_vl]
+    + zmm * PROBE_K[#probe_w_zmm]
+    + doit * PROBE_K[#probe_w_doit]
+    + sha
 }
 
 // --- 4. Decoupled EVEX Lane Width vs Opmask Predication Gating ---
 
-/// Returns the ISA features required by EVEX lane width [ll] (`0` = 128, `1` = 256, `2` = 512), independently
-/// of opmask predication [masked] (`{k1..k7}` / `{z}`).
-///
-/// 128/256-bit EVEX (masked or not) needs only `AVX512F | AVX512VL`, so Skylake-X (`TIER_V4_SKYLAKE_MASK`)
-/// keeps predicated VL lowering at full clock; only 512-bit ZMM (`LL = 2`) requires the full `v4+` mask.
-/// Opmask registers belong to `AVX512F`, which every lane width already requires.
-///
-/// ## Params
-/// - [ll]: EVEX `LL` lane-width field.
-/// - [masked]: `true` when the instruction is opmask-predicated (`aaa != 0`).
-///
-/// ## Returns
-/// Required capability bitmask, or `-1` (unsatisfiable) for reserved `LL = 3` / out-of-range values. EVEX
-/// `LL` lane-width codes (`0` = 128-bit, `1` = 256-bit, `2` = 512-bit).
-local EVEX_LL_128 = 0;
-
-local EVEX_LL_256 = 1;
-
-local EVEX_LL_512 = 2;
-
 isa_evex_req_features(ll: int, masked: bool) -> int {
-  vl = bitOr(FEAT_AVX512F, FEAT_AVX512VL);
-  base = if ll == EVEX_LL_128 || ll == EVEX_LL_256 then vl else if ll
-    == EVEX_LL_512 then TIER_V4_PLUS_MASK else -1;
-  if masked && base >= 0 then bitOr(base, FEAT_AVX512F) else base
+  vl = bitOr(FEAT[#avx512f], FEAT[#avx512vl]);
+  base = if ll == PROBE_K[#evex_ll_128] || ll == PROBE_K[#evex_ll_256] then vl else if ll
+    == PROBE_K[#evex_ll_512] then TIER_V4_PLUS_MASK else -1;
+  if masked && base >= 0 then bitOr(base, FEAT[#avx512f]) else base
 }
 
 /// Returns the exact ISA features required by EVEX instruction [i] (op extension + lane width + predication).
@@ -412,8 +279,8 @@ isa_evex_req_features(ll: int, masked: bool) -> int {
 /// ## Returns
 /// Required capability bitmask, or `-1` for non-EVEX opcodes / reserved lane widths.
 isa_evex_inst_req_features(i: X64Inst) -> int {
-  ext = if i.op == OP_VGF2P8AFFINEQB then FEAT_GFNI else if i.op
-    == OP_VPERMB then FEAT_AVX512VBMI else if i.op == OP_VPDPBUSD_ZMM then FEAT_AVX512VNNI else -1;
+  ext = if i.op == OP[#vgf2p8affineqb] then FEAT[#gfni] else if i.op
+    == OP[#vpermb] then FEAT[#avx512vbmi] else if i.op == OP[#vpdpbusd_zmm] then FEAT[#avx512vnni] else -1;
   base = isa_evex_req_features(evex_inst_ll(i), i.cc != 0);
   if ext < 0 || base < 0 then -1 else bitOr(ext, base)
 }

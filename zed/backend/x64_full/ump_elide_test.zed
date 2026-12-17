@@ -5,14 +5,10 @@
 
 import bytes_util.{gi};
 
-import inst.{REG_R12, REG_RBP, REG_RBX, REG_RDI, REG_RSI};
+import inst.{REG};
 
 import ump_elide.{
-  RELOC_SYM_ASSERT_UNIQUE,
-  RELOC_SYM_DROP_UNIQUE,
-  UMP_DROP_DYNAMIC,
-  UMP_DROP_SHARED,
-  UMP_DROP_UNIQUE,
+  UMP_K,
   UmpNodeElision,
   UmpRegionElision,
   emit_x64_cow_guard,
@@ -26,34 +22,26 @@ import ump_elide.{
   ump_reloc_sym_name,
 };
 
-/// Sample allocation size in bytes for `TryReuse` tests (`32`).
-local SAMPLE_ALLOC_BYTES = 32;
-
-/// Sample aggregate field byte offset for `DismantleTake` tests (`16`).
-local SAMPLE_FIELD_OFF = 16;
-
-/// Expected byte length of bare `sub qword [rdi], 1` (`REX.W 83 /5 01` = 4 bytes).
-local SUB_MEM_RDI_BYTES = 4;
-
-/// Expected byte length of bare `sub qword [r12], 1` and `sub qword [rbp + 0], 1` (`5` bytes).
-local SUB_MEM_EXT_BYTES = 5;
-
-/// Bitmask selecting slot 0 (`1`).
-local MASK_SLOT0 = 1;
-
-/// Bitmask selecting slot 1 (`2`).
-local MASK_SLOT1 = 2;
-
-/// Bitmask selecting slot 2 (`4`).
-local MASK_SLOT2 = 4;
+/// UMP elision test fixture sizes and bitmasks.
+local UMP_TEST_K = {
+  #sample_alloc_bytes -> 32,
+  #sample_field_off -> 16,
+  #sub_mem_rdi_bytes -> 4,
+  #sub_mem_ext_bytes -> 5,
+  #mask_slot0 -> 1,
+  #mask_slot1 -> 2,
+  #mask_slot2 -> 4,
+  #exp_pair -> 2,
+  #exp_quad -> 4,
+};
 
 /// Verifies `Unique` and `KnownShared` drop elision vs `Dynamic` baseline and `REX.W 83 /5 01` encoding.
 test_x64_ump_drop_elision_and_sizes() -> bool {
-  dyn = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_DYNAMIC, false, false);
-  uniq = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_UNIQUE, false, false);
-  sh_rdi = emit_x64_drop(ump_emit_empty(), REG_RDI, UMP_DROP_SHARED, false, false);
-  sh_r12 = emit_x64_drop(ump_emit_empty(), REG_R12, UMP_DROP_SHARED, false, false);
-  sh_rbp = emit_x64_drop(ump_emit_empty(), REG_RBP, UMP_DROP_SHARED, false, false);
+  dyn = emit_x64_drop(ump_emit_empty(), REG[#rbx], UMP_K[#drop_dynamic], false, false);
+  uniq = emit_x64_drop(ump_emit_empty(), REG[#rbx], UMP_K[#drop_unique], false, false);
+  sh_rdi = emit_x64_drop(ump_emit_empty(), REG[#rdi], UMP_K[#drop_shared], false, false);
+  sh_r12 = emit_x64_drop(ump_emit_empty(), REG[#r12], UMP_K[#drop_shared], false, false);
+  sh_rbp = emit_x64_drop(ump_emit_empty(), REG[#rbp], UMP_K[#drop_shared], false, false);
   dyn.cmp_rc_count == 1
     && dyn.branch_count == 1
     && uniq.cmp_rc_count == 0
@@ -61,16 +49,16 @@ test_x64_ump_drop_elision_and_sizes() -> bool {
     && uniq.unique_elisions == 1
     && uniq.buf.len < dyn.buf.len
     && uniq.rel_syms.len == 1
-    && gi(uniq.rel_syms, 0, 0) == RELOC_SYM_DROP_UNIQUE
-    && ump_reloc_sym_name(RELOC_SYM_DROP_UNIQUE) == "zed_rt_drop_unique"
+    && gi(uniq.rel_syms, 0, 0) == UMP_K[#sym_drop_unique]
+    && ump_reloc_sym_name(UMP_K[#sym_drop_unique]) == "zed_rt_drop_unique"
     && sh_rdi.cmp_rc_count == 0
     && sh_rdi.branch_count == 0
     && sh_rdi.shared_elisions == 1
     && sh_rdi.rel_syms.len == 0
-    && sh_rdi.buf.len == SUB_MEM_RDI_BYTES
+    && sh_rdi.buf.len == UMP_TEST_K[#sub_mem_rdi_bytes]
     && sh_rdi.buf.len < dyn.buf.len
-    && sh_r12.buf.len == SUB_MEM_EXT_BYTES
-    && sh_rbp.buf.len == SUB_MEM_EXT_BYTES
+    && sh_r12.buf.len == UMP_TEST_K[#sub_mem_ext_bytes]
+    && sh_rbp.buf.len == UMP_TEST_K[#sub_mem_ext_bytes]
 }
 
 /// Verifies CoW guard, `TryReuse`, and `DismantleTake` elision plus `ZED_RT_ASSERT_UNIQUE` hook.
@@ -80,26 +68,66 @@ test_x64_ump_cow_reuse_dismantle_and_poison() -> bool {
     elide_cow_check: true,
     unconditional_reuse: true,
     unconditional_dismantle: true,
-    unique_pre_drop_mask: MASK_SLOT0,
+    unique_pre_drop_mask: UMP_TEST_K[#mask_slot0],
     unique_post_drop_mask: 0,
-    shared_pre_drop_mask: MASK_SLOT1,
-    shared_post_drop_mask: MASK_SLOT0,
+    shared_pre_drop_mask: UMP_TEST_K[#mask_slot1],
+    shared_post_drop_mask: UMP_TEST_K[#mask_slot0],
   );
-  cow_dyn = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, dyn_p, false, false);
-  cow_el = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, el_p, false, false);
-  cow_psn = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, el_p, false, true);
-  re_dyn = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_ALLOC_BYTES, dyn_p, false, false);
-  re_el = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_ALLOC_BYTES, el_p, false, false);
-  re_same = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RBX, SAMPLE_ALLOC_BYTES, el_p, false, false);
-  dm_dyn = emit_x64_dismantle_take(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_FIELD_OFF, dyn_p, false, false);
-  dm_el = emit_x64_dismantle_take(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_FIELD_OFF, el_p, false, false);
+  cow_dyn = emit_x64_cow_guard(ump_emit_empty(), REG[#rbx], dyn_p, false, false);
+  cow_el = emit_x64_cow_guard(ump_emit_empty(), REG[#rbx], el_p, false, false);
+  cow_psn = emit_x64_cow_guard(ump_emit_empty(), REG[#rbx], el_p, false, true);
+  re_dyn = emit_x64_try_reuse(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rsi],
+    UMP_TEST_K[#sample_alloc_bytes],
+    dyn_p,
+    false,
+    false,
+  );
+  re_el = emit_x64_try_reuse(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rsi],
+    UMP_TEST_K[#sample_alloc_bytes],
+    el_p,
+    false,
+    false,
+  );
+  re_same = emit_x64_try_reuse(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rbx],
+    UMP_TEST_K[#sample_alloc_bytes],
+    el_p,
+    false,
+    false,
+  );
+  dm_dyn = emit_x64_dismantle_take(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rsi],
+    UMP_TEST_K[#sample_field_off],
+    dyn_p,
+    false,
+    false,
+  );
+  dm_el = emit_x64_dismantle_take(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rsi],
+    UMP_TEST_K[#sample_field_off],
+    el_p,
+    false,
+    false,
+  );
   cow_el.buf.len == 0
     && cow_el.cmp_rc_count == 0
     && cow_el.cow_elisions == 1
     && cow_el.buf.len < cow_dyn.buf.len
     && cow_psn.assert_unique_calls == 1
-    && gi(cow_psn.rel_syms, 0, 0) == RELOC_SYM_ASSERT_UNIQUE
-    && ump_reloc_sym_name(RELOC_SYM_ASSERT_UNIQUE) == "zed_rt_assert_unique"
+    && gi(cow_psn.rel_syms, 0, 0) == UMP_K[#sym_assert_unique]
+    && ump_reloc_sym_name(UMP_K[#sym_assert_unique]) == "zed_rt_assert_unique"
     && re_el.cmp_rc_count == 0
     && re_el.branch_count == 0
     && re_el.reuse_elisions == 1
@@ -117,43 +145,59 @@ test_x64_ump_cryptosafe_negative_control_and_batch() -> bool {
     elide_cow_check: true,
     unconditional_reuse: true,
     unconditional_dismantle: true,
-    unique_pre_drop_mask: MASK_SLOT0,
-    unique_post_drop_mask: MASK_SLOT1,
-    shared_pre_drop_mask: MASK_SLOT1,
-    shared_post_drop_mask: MASK_SLOT0,
+    unique_pre_drop_mask: UMP_TEST_K[#mask_slot0],
+    unique_post_drop_mask: UMP_TEST_K[#mask_slot1],
+    shared_pre_drop_mask: UMP_TEST_K[#mask_slot1],
+    shared_post_drop_mask: UMP_TEST_K[#mask_slot0],
   );
   reg_p = UmpRegionElision(
-    unique_entry_drop_mask: MASK_SLOT0,
-    shared_entry_drop_mask: MASK_SLOT1,
-    unique_exit_drop_mask: MASK_SLOT2,
-    shared_exit_drop_mask: MASK_SLOT0,
+    unique_entry_drop_mask: UMP_TEST_K[#mask_slot0],
+    shared_entry_drop_mask: UMP_TEST_K[#mask_slot1],
+    unique_exit_drop_mask: UMP_TEST_K[#mask_slot2],
+    shared_exit_drop_mask: UMP_TEST_K[#mask_slot0],
   );
-  c_drop = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_UNIQUE, true, true);
-  d_drop = emit_x64_drop(ump_emit_empty(), REG_RBX, UMP_DROP_DYNAMIC, false, false);
-  c_cow = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, el_p, true, true);
-  d_cow = emit_x64_cow_guard(ump_emit_empty(), REG_RBX, ump_node_dynamic(), false, false);
-  c_re = emit_x64_try_reuse(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_ALLOC_BYTES, el_p, true, true);
-  c_dm = emit_x64_dismantle_take(ump_emit_empty(), REG_RBX, REG_RSI, SAMPLE_FIELD_OFF, el_p, true, true);
+  c_drop = emit_x64_drop(ump_emit_empty(), REG[#rbx], UMP_K[#drop_unique], true, true);
+  d_drop = emit_x64_drop(ump_emit_empty(), REG[#rbx], UMP_K[#drop_dynamic], false, false);
+  c_cow = emit_x64_cow_guard(ump_emit_empty(), REG[#rbx], el_p, true, true);
+  d_cow = emit_x64_cow_guard(ump_emit_empty(), REG[#rbx], ump_node_dynamic(), false, false);
+  c_re = emit_x64_try_reuse(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rsi],
+    UMP_TEST_K[#sample_alloc_bytes],
+    el_p,
+    true,
+    true,
+  );
+  c_dm = emit_x64_dismantle_take(
+    ump_emit_empty(),
+    REG[#rbx],
+    REG[#rsi],
+    UMP_TEST_K[#sample_field_off],
+    el_p,
+    true,
+    true,
+  );
   batch_n = lower_x64_node_drops(
     ump_emit_empty(),
-    [REG_RBX, REG_RSI],
-    [REG_RDI, REG_RBX],
+    [REG[#rbx], REG[#rsi]],
+    [REG[#rdi], REG[#rbx]],
     el_p,
     false,
     false,
   );
   batch_nc = lower_x64_node_drops(
     ump_emit_empty(),
-    [REG_RBX, REG_RSI],
-    [REG_RDI, REG_RBX],
+    [REG[#rbx], REG[#rsi]],
+    [REG[#rdi], REG[#rbx]],
     el_p,
     true,
     false,
   );
   batch_r = lower_x64_region_drops(
     ump_emit_empty(),
-    [REG_RBX, REG_RSI],
-    [REG_RDI, REG_RBX, REG_RSI],
+    [REG[#rbx], REG[#rsi]],
+    [REG[#rdi], REG[#rbx], REG[#rsi]],
     reg_p,
     false,
     false,
@@ -166,14 +210,14 @@ test_x64_ump_cryptosafe_negative_control_and_batch() -> bool {
     && c_cow.cow_elisions == 0
     && c_re.reuse_elisions == 0
     && c_dm.dismantle_elisions == 0
-    && batch_n.unique_elisions == 2
-    && batch_n.shared_elisions == 2
+    && batch_n.unique_elisions == UMP_TEST_K[#exp_pair]
+    && batch_n.shared_elisions == UMP_TEST_K[#exp_pair]
     && batch_n.cmp_rc_count == 0
     && batch_n.buf.len < batch_nc.buf.len
     && batch_nc.unique_elisions == 0
     && batch_nc.shared_elisions == 0
-    && batch_nc.cmp_rc_count == 4
-    && batch_r.unique_elisions == 2
-    && batch_r.shared_elisions == 2
+    && batch_nc.cmp_rc_count == UMP_TEST_K[#exp_quad]
+    && batch_r.unique_elisions == UMP_TEST_K[#exp_pair]
+    && batch_r.shared_elisions == UMP_TEST_K[#exp_pair]
     && batch_r.cmp_rc_count == 1
 }

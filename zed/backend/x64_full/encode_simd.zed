@@ -4,119 +4,13 @@
 //! Pure module (`PortCaps = []`). Shared with `encode.zed` so every encoding file stays compact (`<= 400`
 //! LOC) and every helper computes REX/VEX/EVEX/ModRM algorithmically.
 
-import bytes_util.{
-  OP_BMI_ANDN,
-  OP_BMI_BLSI,
-  OP_BMI_BLSMSK,
-  OP_BMI_BLSR,
-  OP_BMI_BZHI,
-  OP_BMI_RORX,
-  fits_i32,
-  fits_i8,
-  push_u32,
-};
+import bytes_util.{EXT_OP, fits_i32, fits_i8, push_u32};
 
-import inst.{
-  OP_ADDSD,
-  OP_CVTSI2SD,
-  OP_CVTTSD2SI,
-  OP_DIVSD,
-  OP_LZCNT,
-  OP_MOVQ_GPR_XMM,
-  OP_MOVQ_XMM_GPR,
-  OP_MOVSD_LOAD,
-  OP_MOVSD_RIP,
-  OP_MOVSD_RR,
-  OP_MOVSD_STORE,
-  OP_MULSD,
-  OP_PCLMULQDQ,
-  OP_POPCNT,
-  OP_PSHUFB,
-  OP_SQRTSD,
-  OP_SUBSD,
-  OP_TZCNT,
-  OP_UCOMISD,
-  OP_VFMADD213SD,
-  OP_VGF2P8AFFINEQB,
-  OP_VPDPBUSD_ZMM,
-  OP_VPERMB,
-  OP_VXORPD,
-  OP_XORPD,
-  X64Inst,
-  evex_inst_ll,
-  evex_inst_ok,
-};
+import inst.{OP, X64Inst, evex_inst_ll, evex_inst_ok};
 
-import x64_abi_consts.{X64_REG_MAX};
+import x64_abi_consts.{ABI};
 
-import x64_enc_consts.{
-  BYTE_MASK,
-  ESC_0F,
-  ESC_0F38,
-  ESC_0F3A,
-  EVEX_BYTE,
-  EVEX_P1_FIXED_BIT,
-  EVEX_RPRIME_BIT,
-  EVEX_VPRIME_BIT,
-  MODRM_EXT_BLSR,
-  MODRM_EXT_CALL,
-  MODRM_EXT_NEG,
-  MODRM_MOD_DISP32,
-  MODRM_MOD_DISP8,
-  MODRM_MOD_REG,
-  MODRM_REG_STEP,
-  MODRM_RM_RIP,
-  MODRM_RM_SIB,
-  PFX_66,
-  PFX_F2,
-  PFX_F3,
-  REG4_MASK,
-  REG_HI_SHIFT,
-  REG_LOW3_MASK,
-  REX_BASE,
-  REX_R_BIT,
-  REX_W_BIT,
-  REX_X_BIT,
-  SHIFT_MASK_64,
-  SIB_NO_INDEX_RSP,
-  VEX2_BYTE,
-  VEX3_BYTE,
-  VEX_BIT5,
-  VEX_BIT6,
-  VEX_BIT7,
-  VEX_MAP_0F,
-  VEX_MAP_0F38,
-  VEX_MAP_0F3A,
-  VEX_PP_66,
-  VEX_PP_F2,
-  VEX_PP_NONE,
-  X64_0F_LZCNT,
-  X64_0F_POPCNT,
-  X64_0F_TZCNT,
-  X64_38_PSHUFB,
-  X64_3A_PCLMULQDQ,
-  X64_BMI_OPC_ANDN,
-  X64_BMI_OPC_BZHI,
-  X64_BMI_OPC_GRP,
-  X64_BMI_OPC_RORX,
-  X64_EVEX_VGF2P8AFFINEQB,
-  X64_EVEX_VPDPBUSD,
-  X64_EVEX_VPERMB,
-  X64_SSE_ADDSD,
-  X64_SSE_CVTSI2SD,
-  X64_SSE_CVTTSD2SI,
-  X64_SSE_DIVSD,
-  X64_SSE_MOVQ_FROM_XMM,
-  X64_SSE_MOVQ_TO_XMM,
-  X64_SSE_MOVSD_LOAD,
-  X64_SSE_MOVSD_STORE,
-  X64_SSE_MULSD,
-  X64_SSE_SQRTSD,
-  X64_SSE_SUBSD,
-  X64_SSE_UCOMISD,
-  X64_SSE_XORPD,
-  X64_VEX_VFMADD213SD,
-};
+import x64_enc_consts.{EVEX, MODRM, OPC_0F, OPC_BMI, OPC_EVEX, OPC_SSE, PFX, REGBITS, REX, SIB, VEX, WIDTH};
 
 /// Returns `true` iff [r] is a valid x86-64 register index in `0..=15`.
 ///
@@ -125,7 +19,7 @@ import x64_enc_consts.{
 ///
 /// ## Returns
 /// `true` iff `0 <= r <= 15`.
-reg_ok(r: int) -> bool = r >= 0 && r <= X64_REG_MAX;
+reg_ok(r: int) -> bool = r >= 0 && r <= ABI[#reg_max];
 
 /// Computes the x86-64 REX prefix byte `0x40 | (w<<3) | (r<<2) | (x<<1) | b`.
 ///
@@ -137,10 +31,10 @@ reg_ok(r: int) -> bool = r >= 0 && r <= X64_REG_MAX;
 ///
 /// ## Returns
 /// Computed REX prefix byte in `0x40..=0x4F`.
-calc_rex(w: int, r: int, x: int, b: int) -> int = REX_BASE
-  + w * REX_W_BIT
-  + r * REX_R_BIT
-  + x * REX_X_BIT
+calc_rex(w: int, r: int, x: int, b: int) -> int = REX[#base]
+  + w * REX[#w_bit]
+  + r * REX[#r_bit]
+  + x * REX[#x_bit]
   + b;
 
 /// Computes a register-register ModRM byte (`mod=11`, `reg`, `rm`).
@@ -151,9 +45,9 @@ calc_rex(w: int, r: int, x: int, b: int) -> int = REX_BASE
 ///
 /// ## Returns
 /// ModRM byte in `0xC0..=0xFF`.
-calc_modrm_rr(reg: int, rm: int) -> int = MODRM_MOD_REG
-  + bitAnd(reg, REG_LOW3_MASK) * MODRM_REG_STEP
-  + bitAnd(rm, REG_LOW3_MASK);
+calc_modrm_rr(reg: int, rm: int) -> int = MODRM[#mod_reg]
+  + bitAnd(reg, REGBITS[#low3_mask]) * MODRM[#reg_step]
+  + bitAnd(rm, REGBITS[#low3_mask]);
 
 /// Conditionally appends a computed REX byte iff required or [force] is `true`.
 ///
@@ -168,9 +62,9 @@ calc_modrm_rr(reg: int, rm: int) -> int = MODRM_MOD_REG
 /// ## Returns
 /// Extended byte buffer.
 push_opt_rex(buf: [int], w: int, reg: int, idx: int, rm: int, force: bool) -> [int] {
-  r = shr(reg, REG_HI_SHIFT);
-  x = shr(idx, REG_HI_SHIFT);
-  b = shr(rm, REG_HI_SHIFT);
+  r = shr(reg, REGBITS[#hi_shift]);
+  x = shr(idx, REGBITS[#hi_shift]);
+  b = shr(rm, REGBITS[#hi_shift]);
   if force || w != 0 || r != 0 || x != 0 || b != 0 then buf.push(calc_rex(w, r, x, b)) else buf
 }
 
@@ -185,34 +79,34 @@ push_opt_rex(buf: [int], w: int, reg: int, idx: int, rm: int, force: bool) -> [i
 /// ## Returns
 /// Extended byte buffer.
 emit_modrm_mem(buf: [int], reg: int, base: int, disp: int) -> [int] {
-  reg3 = bitAnd(reg, REG_LOW3_MASK);
-  base3 = bitAnd(base, REG_LOW3_MASK);
-  need_sib = base3 == MODRM_RM_SIB;
-  if disp == 0 && base3 != MODRM_RM_RIP {
-    b0 = buf.push(reg3 * MODRM_REG_STEP + base3);
-    if need_sib then b0.push(SIB_NO_INDEX_RSP) else b0
+  reg3 = bitAnd(reg, REGBITS[#low3_mask]);
+  base3 = bitAnd(base, REGBITS[#low3_mask]);
+  need_sib = base3 == MODRM[#rm_sib];
+  if disp == 0 && base3 != MODRM[#rm_rip] {
+    b0 = buf.push(reg3 * MODRM[#reg_step] + base3);
+    if need_sib then b0.push(SIB[#no_index_rsp]) else b0
   } else if fits_i8(disp) {
-    b0 = buf.push(MODRM_MOD_DISP8 + reg3 * MODRM_REG_STEP + base3);
-    b1 = if need_sib then b0.push(SIB_NO_INDEX_RSP) else b0;
-    b1.push(bitAnd(disp, BYTE_MASK))
+    b0 = buf.push(MODRM[#mod_disp8] + reg3 * MODRM[#reg_step] + base3);
+    b1 = if need_sib then b0.push(SIB[#no_index_rsp]) else b0;
+    b1.push(bitAnd(disp, WIDTH[#byte_mask]))
   } else {
-    b0 = buf.push(MODRM_MOD_DISP32 + reg3 * MODRM_REG_STEP + base3);
-    b1 = if need_sib then b0.push(SIB_NO_INDEX_RSP) else b0;
+    b0 = buf.push(MODRM[#mod_disp32] + reg3 * MODRM[#reg_step] + base3);
+    b1 = if need_sib then b0.push(SIB[#no_index_rsp]) else b0;
     push_u32(b1, disp)
   }
 }
 
 /// Emits shortest canonical 2-byte (`0xC5`) or 3-byte (`0xC4`) VEX prefix.
 local emit_vex(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: int, pp: int) -> [int] {
-  r_inv = 1 - shr(reg, REG_HI_SHIFT);
-  b_inv = 1 - shr(rm, REG_HI_SHIFT);
-  v_inv = REG4_MASK - bitAnd(vvvv, REG4_MASK);
-  if map == VEX_MAP_0F && w == 0 && b_inv == 1 {
-    buf.push(VEX2_BYTE).push(r_inv * VEX_BIT7 + v_inv * MODRM_REG_STEP + l * EVEX_P1_FIXED_BIT + pp)
+  r_inv = 1 - shr(reg, REGBITS[#hi_shift]);
+  b_inv = 1 - shr(rm, REGBITS[#hi_shift]);
+  v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+  if map == VEX[#map_0f] && w == 0 && b_inv == 1 {
+    buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l * EVEX[#p1_fixed_bit] + pp)
   } else {
-    p1 = r_inv * VEX_BIT7 + VEX_BIT6 + b_inv * VEX_BIT5 + map;
-    p2 = w * VEX_BIT7 + v_inv * MODRM_REG_STEP + l * EVEX_P1_FIXED_BIT + pp;
-    buf.push(VEX3_BYTE).push(p1).push(p2)
+    p1 = r_inv * VEX[#bit7] + VEX[#bit6] + b_inv * VEX[#bit5] + map;
+    p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l * EVEX[#p1_fixed_bit] + pp;
+    buf.push(VEX[#vex3]).push(p1).push(p2)
   }
 }
 
@@ -231,13 +125,16 @@ local emit_evex(
   ll: int,
   pred: int,
 ) -> [int] {
-  r_inv = 1 - shr(reg, REG_HI_SHIFT);
-  b_inv = 1 - shr(rm, REG_HI_SHIFT);
-  v_inv = REG4_MASK - bitAnd(vvvv, REG4_MASK);
-  p0 = r_inv * VEX_BIT7 + VEX_BIT6 + b_inv * VEX_BIT5 + EVEX_RPRIME_BIT + mmm;
-  p1 = w * VEX_BIT7 + v_inv * MODRM_REG_STEP + EVEX_P1_FIXED_BIT + pp;
-  p2 = shr(pred, REG_HI_SHIFT) * VEX_BIT7 + ll * VEX_BIT5 + EVEX_VPRIME_BIT + bitAnd(pred, REG_LOW3_MASK);
-  buf.push(EVEX_BYTE).push(p0).push(p1).push(p2)
+  r_inv = 1 - shr(reg, REGBITS[#hi_shift]);
+  b_inv = 1 - shr(rm, REGBITS[#hi_shift]);
+  v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+  p0 = r_inv * VEX[#bit7] + VEX[#bit6] + b_inv * VEX[#bit5] + EVEX[#rprime_bit] + mmm;
+  p1 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + EVEX[#p1_fixed_bit] + pp;
+  p2 = shr(pred, REGBITS[#hi_shift]) * VEX[#bit7]
+    + ll * VEX[#bit5]
+    + EVEX[#vprime_bit]
+    + bitAnd(pred, REGBITS[#low3_mask]);
+  buf.push(EVEX[#lead]).push(p0).push(p1).push(p2)
 }
 
 /// Encodes SSE2 scalar `f64` instructions (`OP_ADDSD..OP_XORPD`).
@@ -250,60 +147,64 @@ local emit_evex(
 /// Extended buffer, or `#invalidInst` on invalid operands.
 enc_sse2(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
-  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP_ADDSD && op <= OP_SQRTSD {
-    opc = if op == OP_ADDSD then X64_SSE_ADDSD else if op == OP_SUBSD then X64_SSE_SUBSD else if op
-      == OP_MULSD then X64_SSE_MULSD else if op == OP_DIVSD then X64_SSE_DIVSD else X64_SSE_SQRTSD;
-    push_opt_rex(buf.push(PFX_F2), 0, i.dst, 0, i.src, false)
-      .push(ESC_0F)
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP[#addsd] && op <= OP[#sqrtsd] {
+    opc = if op == OP[#addsd] then OPC_SSE[#addsd] else if op == OP[#subsd] then OPC_SSE[#subsd] else if op
+      == OP[#mulsd] then OPC_SSE[#mulsd] else if op == OP[#divsd] then OPC_SSE[#divsd] else OPC_SSE[#sqrtsd];
+    push_opt_rex(buf.push(PFX[#pf2]), 0, i.dst, 0, i.src, false)
+      .push(PFX[#esc_0f])
       .push(opc)
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_UCOMISD || op == OP_XORPD {
-    opc = if op == OP_UCOMISD then X64_SSE_UCOMISD else X64_SSE_XORPD;
-    push_opt_rex(buf.push(PFX_66), 0, i.dst, 0, i.src, false)
-      .push(ESC_0F)
+  } else if op == OP[#ucomisd] || op == OP[#xorpd] {
+    opc = if op == OP[#ucomisd] then OPC_SSE[#ucomisd] else OPC_SSE[#xorpd];
+    push_opt_rex(buf.push(PFX[#p66]), 0, i.dst, 0, i.src, false)
+      .push(PFX[#esc_0f])
       .push(opc)
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_CVTSI2SD || op == OP_CVTTSD2SI {
-    opc = if op == OP_CVTSI2SD then X64_SSE_CVTSI2SD else X64_SSE_CVTTSD2SI;
-    push_opt_rex(buf.push(PFX_F2), 1, i.dst, 0, i.src, true)
-      .push(ESC_0F)
+  } else if op == OP[#cvtsi2sd] || op == OP[#cvttsd2si] {
+    opc = if op == OP[#cvtsi2sd] then OPC_SSE[#cvtsi2sd] else OPC_SSE[#cvttsd2si];
+    push_opt_rex(buf.push(PFX[#pf2]), 1, i.dst, 0, i.src, true)
+      .push(PFX[#esc_0f])
       .push(opc)
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_MOVQ_XMM_GPR {
-    push_opt_rex(buf.push(PFX_66), 1, i.dst, 0, i.src, true)
-      .push(ESC_0F)
-      .push(X64_SSE_MOVQ_TO_XMM)
+  } else if op == OP[#movq_xmm_gpr] {
+    push_opt_rex(buf.push(PFX[#p66]), 1, i.dst, 0, i.src, true)
+      .push(PFX[#esc_0f])
+      .push(OPC_SSE[#movq_to_xmm])
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_MOVQ_GPR_XMM {
-    push_opt_rex(buf.push(PFX_66), 1, i.src, 0, i.dst, true)
-      .push(ESC_0F)
-      .push(X64_SSE_MOVQ_FROM_XMM)
+  } else if op == OP[#movq_gpr_xmm] {
+    push_opt_rex(buf.push(PFX[#p66]), 1, i.src, 0, i.dst, true)
+      .push(PFX[#esc_0f])
+      .push(OPC_SSE[#movq_from_xmm])
       .push(calc_modrm_rr(i.src, i.dst))
-  } else if op == OP_MOVSD_RR {
-    push_opt_rex(buf.push(PFX_F2), 0, i.dst, 0, i.src, false)
-      .push(ESC_0F)
-      .push(X64_SSE_MOVSD_LOAD)
+  } else if op == OP[#movsd_rr] {
+    push_opt_rex(buf.push(PFX[#pf2]), 0, i.dst, 0, i.src, false)
+      .push(PFX[#esc_0f])
+      .push(OPC_SSE[#movsd_load])
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_MOVSD_LOAD {
+  } else if op == OP[#movsd_load] {
     if !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
-      push_opt_rex(buf.push(PFX_F2), 0, i.dst, 0, i.src, false).push(ESC_0F).push(X64_SSE_MOVSD_LOAD),
+      push_opt_rex(buf.push(PFX[#pf2]), 0, i.dst, 0, i.src, false)
+        .push(PFX[#esc_0f])
+        .push(OPC_SSE[#movsd_load]),
       i.dst,
       i.src,
       i.disp,
     )
-  } else if op == OP_MOVSD_STORE {
+  } else if op == OP[#movsd_store] {
     if !fits_i32(i.disp) then #invalidInst else emit_modrm_mem(
-      push_opt_rex(buf.push(PFX_F2), 0, i.src, 0, i.dst, false).push(ESC_0F).push(X64_SSE_MOVSD_STORE),
+      push_opt_rex(buf.push(PFX[#pf2]), 0, i.src, 0, i.dst, false)
+        .push(PFX[#esc_0f])
+        .push(OPC_SSE[#movsd_store]),
       i.src,
       i.dst,
       i.disp,
     )
-  } else if op == OP_MOVSD_RIP {
+  } else if op == OP[#movsd_rip] {
     if !fits_i32(i.disp) then #invalidInst else push_u32(
-      push_opt_rex(buf.push(PFX_F2), 0, i.dst, 0, 0, false)
-        .push(ESC_0F)
-        .push(X64_SSE_MOVSD_LOAD)
-        .push(bitAnd(i.dst, REG_LOW3_MASK) * MODRM_REG_STEP + MODRM_RM_RIP),
+      push_opt_rex(buf.push(PFX[#pf2]), 0, i.dst, 0, 0, false)
+        .push(PFX[#esc_0f])
+        .push(OPC_SSE[#movsd_load])
+        .push(bitAnd(i.dst, REGBITS[#low3_mask]) * MODRM[#reg_step] + MODRM[#rm_rip]),
       i.disp,
     )
   } else { #invalidInst }
@@ -319,60 +220,61 @@ enc_sse2(buf: [int], i: X64Inst) -> [int] | #invalidInst {
 /// Extended buffer, or `#invalidInst` on invalid operands.
 enc_simd_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
-  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP_POPCNT && op <= OP_TZCNT {
-    opc = if op == OP_POPCNT then X64_0F_POPCNT else if op == OP_LZCNT then X64_0F_LZCNT else X64_0F_TZCNT;
-    push_opt_rex(buf.push(PFX_F3), 1, i.dst, 0, i.src, true)
-      .push(ESC_0F)
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op >= OP[#popcnt] && op <= OP[#tzcnt] {
+    opc = if op == OP[#popcnt] then OPC_0F[#popcnt] else if op
+      == OP[#lzcnt] then OPC_0F[#lzcnt] else OPC_0F[#tzcnt];
+    push_opt_rex(buf.push(PFX[#pf3]), 1, i.dst, 0, i.src, true)
+      .push(PFX[#esc_0f])
       .push(opc)
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_PCLMULQDQ {
-    if i.imm < 0 || i.imm > BYTE_MASK then #invalidInst else push_opt_rex(
-      buf.push(PFX_66),
+  } else if op == OP[#pclmulqdq] {
+    if i.imm < 0 || i.imm > WIDTH[#byte_mask] then #invalidInst else push_opt_rex(
+      buf.push(PFX[#p66]),
       0,
       i.dst,
       0,
       i.src,
       false,
     )
-      .push(ESC_0F)
-      .push(ESC_0F3A)
-      .push(X64_3A_PCLMULQDQ)
+      .push(PFX[#esc_0f])
+      .push(PFX[#esc_0f3a])
+      .push(OPC_SSE[#pclmulqdq])
       .push(calc_modrm_rr(i.dst, i.src))
       .push(i.imm)
-  } else if op == OP_PSHUFB {
-    push_opt_rex(buf.push(PFX_66), 0, i.dst, 0, i.src, false)
-      .push(ESC_0F)
-      .push(ESC_0F38)
-      .push(X64_38_PSHUFB)
+  } else if op == OP[#pshufb] {
+    push_opt_rex(buf.push(PFX[#p66]), 0, i.dst, 0, i.src, false)
+      .push(PFX[#esc_0f])
+      .push(PFX[#esc_0f38])
+      .push(OPC_SSE[#pshufb])
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if !reg_ok(i.src2) { #invalidInst } else if op == OP_VXORPD {
-    emit_vex(buf, i.dst, i.src, i.src2, VEX_MAP_0F, 0, 0, VEX_PP_66)
-      .push(X64_SSE_XORPD)
+  } else if !reg_ok(i.src2) { #invalidInst } else if op == OP[#vxorpd] {
+    emit_vex(buf, i.dst, i.src, i.src2, VEX[#map_0f], 0, 0, VEX[#pp_66])
+      .push(OPC_SSE[#xorpd])
       .push(calc_modrm_rr(i.dst, i.src2))
-  } else if op == OP_VFMADD213SD {
-    emit_vex(buf, i.dst, i.src, i.src2, VEX_MAP_0F38, 1, 0, VEX_PP_66)
-      .push(X64_VEX_VFMADD213SD)
+  } else if op == OP[#vfmadd213sd] {
+    emit_vex(buf, i.dst, i.src, i.src2, VEX[#map_0f38], 1, 0, VEX[#pp_66])
+      .push(OPC_SSE[#vfmadd213sd])
       .push(calc_modrm_rr(i.dst, i.src2))
-  } else if op < OP_VGF2P8AFFINEQB || op > OP_VPDPBUSD_ZMM || !evex_inst_ok(i) { #invalidInst } else {
+  } else if op < OP[#vgf2p8affineqb] || op > OP[#vpdpbusd_zmm] || !evex_inst_ok(i) { #invalidInst } else {
     ll = evex_inst_ll(i);
-    if op == OP_VGF2P8AFFINEQB {
-      if i.imm < 0 || i.imm > BYTE_MASK then #invalidInst else emit_evex(
+    if op == OP[#vgf2p8affineqb] {
+      if i.imm < 0 || i.imm > WIDTH[#byte_mask] then #invalidInst else emit_evex(
         buf,
         i.dst,
         i.src,
         i.src2,
-        VEX_MAP_0F3A,
+        VEX[#map_0f3a],
         1,
-        VEX_PP_66,
+        VEX[#pp_66],
         ll,
         i.cc,
       )
-        .push(X64_EVEX_VGF2P8AFFINEQB)
+        .push(OPC_EVEX[#vgf2p8affineqb])
         .push(calc_modrm_rr(i.dst, i.src2))
         .push(i.imm)
     } else {
-      opc = if op == OP_VPERMB then X64_EVEX_VPERMB else X64_EVEX_VPDPBUSD;
-      emit_evex(buf, i.dst, i.src, i.src2, VEX_MAP_0F38, 0, VEX_PP_66, ll, i.cc)
+      opc = if op == OP[#vpermb] then OPC_EVEX[#vpermb] else OPC_EVEX[#vpdpbusd];
+      emit_evex(buf, i.dst, i.src, i.src2, VEX[#map_0f38], 0, VEX[#pp_66], ll, i.cc)
         .push(opc)
         .push(calc_modrm_rr(i.dst, i.src2))
     }
@@ -389,50 +291,50 @@ enc_simd_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
 /// Extended buffer, or `#invalidInst` on invalid operands.
 enc_bmi_ext(buf: [int], i: X64Inst) -> [int] | #invalidInst {
   op = i.op;
-  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op == OP_BMI_ANDN {
+  if !reg_ok(i.dst) || !reg_ok(i.src) { #invalidInst } else if op == EXT_OP[#bmi_andn] {
     if !reg_ok(i.src2) then #invalidInst else emit_vex(
       buf,
       i.dst,
       i.src,
       i.src2,
-      VEX_MAP_0F38,
+      VEX[#map_0f38],
       1,
       0,
-      VEX_PP_NONE,
+      VEX[#pp_none],
     )
-      .push(X64_BMI_OPC_ANDN)
+      .push(OPC_BMI[#andn])
       .push(calc_modrm_rr(i.dst, i.src2))
-  } else if op == OP_BMI_BLSI || op == OP_BMI_BLSR || op == OP_BMI_BLSMSK {
-    ext = if op == OP_BMI_BLSI then MODRM_EXT_NEG else if op
-      == OP_BMI_BLSR then MODRM_EXT_BLSR else MODRM_EXT_CALL;
-    emit_vex(buf, 0, i.dst, i.src, VEX_MAP_0F38, 1, 0, VEX_PP_NONE)
-      .push(X64_BMI_OPC_GRP)
+  } else if op == EXT_OP[#bmi_blsi] || op == EXT_OP[#bmi_blsr] || op == EXT_OP[#bmi_blsmsk] {
+    ext = if op == EXT_OP[#bmi_blsi] then MODRM[#ext_neg] else if op
+      == EXT_OP[#bmi_blsr] then MODRM[#ext_blsr] else MODRM[#ext_call];
+    emit_vex(buf, 0, i.dst, i.src, VEX[#map_0f38], 1, 0, VEX[#pp_none])
+      .push(OPC_BMI[#grp])
       .push(calc_modrm_rr(ext, i.src))
-  } else if op == OP_BMI_BZHI {
+  } else if op == EXT_OP[#bmi_bzhi] {
     if !reg_ok(i.src2) then #invalidInst else emit_vex(
       buf,
       i.dst,
       i.src2,
       i.src,
-      VEX_MAP_0F38,
+      VEX[#map_0f38],
       1,
       0,
-      VEX_PP_NONE,
+      VEX[#pp_none],
     )
-      .push(X64_BMI_OPC_BZHI)
+      .push(OPC_BMI[#bzhi])
       .push(calc_modrm_rr(i.dst, i.src))
-  } else if op == OP_BMI_RORX {
-    if i.imm < 0 || i.imm > SHIFT_MASK_64 then #invalidInst else emit_vex(
+  } else if op == EXT_OP[#bmi_rorx] {
+    if i.imm < 0 || i.imm > WIDTH[#shift_mask_64] then #invalidInst else emit_vex(
       buf,
       i.dst,
       0,
       i.src,
-      VEX_MAP_0F3A,
+      VEX[#map_0f3a],
       1,
       0,
-      VEX_PP_F2,
+      VEX[#pp_f2],
     )
-      .push(X64_BMI_OPC_RORX)
+      .push(OPC_BMI[#rorx])
       .push(calc_modrm_rr(i.dst, i.src))
       .push(i.imm)
   } else { #invalidInst }

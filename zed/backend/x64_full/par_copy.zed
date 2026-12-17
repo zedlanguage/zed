@@ -9,31 +9,11 @@ import bytes_util.{fill_ints, gi, si};
 
 import encode.{encode_inst_into};
 
-import inst.{
-  OP_LOAD_MEM,
-  OP_MOVSD_LOAD,
-  OP_MOVSD_RR,
-  OP_MOVSD_STORE,
-  OP_MOV_RR,
-  OP_STORE_MEM,
-  REG_R10,
-  REG_R11,
-  REG_RBP,
-  X64Inst,
-  inst_mem,
-  inst_rr,
-};
+import inst.{OP, REG, X64Inst, inst_mem, inst_rr};
 
 import ir.{RegAllocPlan};
 
-import x64_abi_consts.{
-  FRAME_INCOMING_ARG_OFF,
-  STACK_SLOT_BYTES,
-  X64_INVALID_OPC_64,
-  X64_REG_COUNT,
-  XMM_SCRATCH0,
-  XMM_SCRATCH1,
-};
+import x64_abi_consts.{ABI};
 
 /// Encodes one canonical `X64Inst` into [buf], failing closed on `#invalidInst` by appending `0x06` (invalid
 /// in 64-bit mode: `#UD` at runtime and `#decodeError` in `mop_verify`).
@@ -45,7 +25,7 @@ import x64_abi_consts.{
 /// ## Returns
 /// Extended machine-code byte buffer.
 emit1(buf: [int], i: X64Inst) -> [int] = encode_inst_into(buf, i)
-  else #invalidInst -> buf.push(X64_INVALID_OPC_64);
+  else #invalidInst -> buf.push(ABI[#invalid_opc_64]);
 
 /// Computes the signed `rbp` byte displacement for spill slot [slot] (`>= 0`).
 ///
@@ -55,7 +35,7 @@ emit1(buf: [int], i: X64Inst) -> [int] = encode_inst_into(buf, i)
 ///
 /// ## Returns
 /// Negative `rbp`-relative displacement `-8 * (ra.callee_count + slot + 1)`.
-spill_disp(ra: RegAllocPlan, slot: int) -> int = -STACK_SLOT_BYTES * (ra.callee_count + slot + 1);
+spill_disp(ra: RegAllocPlan, slot: int) -> int = -ABI[#stack_slot_bytes] * (ra.callee_count + slot + 1);
 
 /// Encodes an SSA vreg [vid] into a dense parallel-copy location ID (`0..15` reg, `16+slot` spill).
 ///
@@ -67,14 +47,14 @@ spill_disp(ra: RegAllocPlan, slot: int) -> int = -STACK_SLOT_BYTES * (ra.callee_
 /// Dense location ID (`0..15` physical register, `16 + slot` spill slot).
 vreg_loc_id(ra: RegAllocPlan, vid: int) -> int {
   r = gi(ra.vreg_reg, vid, -1);
-  if r >= 0 then r else X64_REG_COUNT + gi(ra.vreg_spill, vid, 0)
+  if r >= 0 then r else ABI[#reg_count] + gi(ra.vreg_spill, vid, 0)
 }
 
 /// Converts a dense location ID (`>= 16`) to its signed `rbp` displacement (spill or incoming arg).
 local loc_rbp_disp(ra: RegAllocPlan, loc_id: int) -> int {
-  idx = loc_id - X64_REG_COUNT;
-  if idx < ra.spill_slots then spill_disp(ra, idx) else FRAME_INCOMING_ARG_OFF
-    + (idx - ra.spill_slots) * STACK_SLOT_BYTES
+  idx = loc_id - ABI[#reg_count];
+  if idx < ra.spill_slots then spill_disp(ra, idx) else ABI[#frame_incoming_arg_off]
+    + (idx - ra.spill_slots) * ABI[#stack_slot_bytes]
 }
 
 /// Loads GPR vreg [vid] into physical register [dst_reg] (`0..=15`).
@@ -89,8 +69,8 @@ local loc_rbp_disp(ra: RegAllocPlan, loc_id: int) -> int {
 /// Extended code buffer.
 load_gpr(buf: [int], ra: RegAllocPlan, vid: int, dst_reg: int) -> [int] {
   r = gi(ra.vreg_reg, vid, -1);
-  if r >= 0 { if r == dst_reg then buf else emit1(buf, inst_rr(OP_MOV_RR, dst_reg, r)) } else {
-    emit1(buf, inst_mem(OP_LOAD_MEM, dst_reg, REG_RBP, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  if r >= 0 { if r == dst_reg then buf else emit1(buf, inst_rr(OP[#mov_rr], dst_reg, r)) } else {
+    emit1(buf, inst_mem(OP[#load_mem], dst_reg, REG[#rbp], spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
   }
 }
 
@@ -106,8 +86,8 @@ load_gpr(buf: [int], ra: RegAllocPlan, vid: int, dst_reg: int) -> [int] {
 /// Extended code buffer.
 store_gpr(buf: [int], ra: RegAllocPlan, vid: int, src_reg: int) -> [int] {
   r = gi(ra.vreg_reg, vid, -1);
-  if r >= 0 { if r == src_reg then buf else emit1(buf, inst_rr(OP_MOV_RR, r, src_reg)) } else {
-    emit1(buf, inst_mem(OP_STORE_MEM, REG_RBP, src_reg, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  if r >= 0 { if r == src_reg then buf else emit1(buf, inst_rr(OP[#mov_rr], r, src_reg)) } else {
+    emit1(buf, inst_mem(OP[#store_mem], REG[#rbp], src_reg, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
   }
 }
 
@@ -123,8 +103,8 @@ store_gpr(buf: [int], ra: RegAllocPlan, vid: int, src_reg: int) -> [int] {
 /// Extended code buffer.
 load_xmm(buf: [int], ra: RegAllocPlan, vid: int, dst_xmm: int) -> [int] {
   r = gi(ra.vreg_reg, vid, -1);
-  if r >= 0 { if r == dst_xmm then buf else emit1(buf, inst_rr(OP_MOVSD_RR, dst_xmm, r)) } else {
-    emit1(buf, inst_mem(OP_MOVSD_LOAD, dst_xmm, REG_RBP, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  if r >= 0 { if r == dst_xmm then buf else emit1(buf, inst_rr(OP[#movsd_rr], dst_xmm, r)) } else {
+    emit1(buf, inst_mem(OP[#movsd_load], dst_xmm, REG[#rbp], spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
   }
 }
 
@@ -140,34 +120,34 @@ load_xmm(buf: [int], ra: RegAllocPlan, vid: int, dst_xmm: int) -> [int] {
 /// Extended code buffer.
 store_xmm(buf: [int], ra: RegAllocPlan, vid: int, src_xmm: int) -> [int] {
   r = gi(ra.vreg_reg, vid, -1);
-  if r >= 0 { if r == src_xmm then buf else emit1(buf, inst_rr(OP_MOVSD_RR, r, src_xmm)) } else {
-    emit1(buf, inst_mem(OP_MOVSD_STORE, REG_RBP, src_xmm, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
+  if r >= 0 { if r == src_xmm then buf else emit1(buf, inst_rr(OP[#movsd_rr], r, src_xmm)) } else {
+    emit1(buf, inst_mem(OP[#movsd_store], REG[#rbp], src_xmm, spill_disp(ra, gi(ra.vreg_spill, vid, 0))))
   }
 }
 
 /// Emits a single move `dst_id <- src_id` (using `r11` / `xmm14` for mem-to-mem moves).
 local emit_loc_move(buf: [int], ra: RegAllocPlan, dst_id: int, src_id: int, is_xmm: bool) -> [int] {
   if dst_id == src_id { buf } else if !is_xmm {
-    if dst_id < X64_REG_COUNT && src_id < X64_REG_COUNT {
-      emit1(buf, inst_rr(OP_MOV_RR, dst_id, src_id))
-    } else if dst_id < X64_REG_COUNT {
-      emit1(buf, inst_mem(OP_LOAD_MEM, dst_id, REG_RBP, loc_rbp_disp(ra, src_id)))
-    } else if src_id < X64_REG_COUNT {
-      emit1(buf, inst_mem(OP_STORE_MEM, REG_RBP, src_id, loc_rbp_disp(ra, dst_id)))
+    if dst_id < ABI[#reg_count] && src_id < ABI[#reg_count] {
+      emit1(buf, inst_rr(OP[#mov_rr], dst_id, src_id))
+    } else if dst_id < ABI[#reg_count] {
+      emit1(buf, inst_mem(OP[#load_mem], dst_id, REG[#rbp], loc_rbp_disp(ra, src_id)))
+    } else if src_id < ABI[#reg_count] {
+      emit1(buf, inst_mem(OP[#store_mem], REG[#rbp], src_id, loc_rbp_disp(ra, dst_id)))
     } else {
-      b1 = emit1(buf, inst_mem(OP_LOAD_MEM, REG_R11, REG_RBP, loc_rbp_disp(ra, src_id)));
-      emit1(b1, inst_mem(OP_STORE_MEM, REG_RBP, REG_R11, loc_rbp_disp(ra, dst_id)))
+      b1 = emit1(buf, inst_mem(OP[#load_mem], REG[#r11], REG[#rbp], loc_rbp_disp(ra, src_id)));
+      emit1(b1, inst_mem(OP[#store_mem], REG[#rbp], REG[#r11], loc_rbp_disp(ra, dst_id)))
     }
   } else {
-    if dst_id < X64_REG_COUNT && src_id < X64_REG_COUNT {
-      emit1(buf, inst_rr(OP_MOVSD_RR, dst_id, src_id))
-    } else if dst_id < X64_REG_COUNT {
-      emit1(buf, inst_mem(OP_MOVSD_LOAD, dst_id, REG_RBP, loc_rbp_disp(ra, src_id)))
-    } else if src_id < X64_REG_COUNT {
-      emit1(buf, inst_mem(OP_MOVSD_STORE, REG_RBP, src_id, loc_rbp_disp(ra, dst_id)))
+    if dst_id < ABI[#reg_count] && src_id < ABI[#reg_count] {
+      emit1(buf, inst_rr(OP[#movsd_rr], dst_id, src_id))
+    } else if dst_id < ABI[#reg_count] {
+      emit1(buf, inst_mem(OP[#movsd_load], dst_id, REG[#rbp], loc_rbp_disp(ra, src_id)))
+    } else if src_id < ABI[#reg_count] {
+      emit1(buf, inst_mem(OP[#movsd_store], REG[#rbp], src_id, loc_rbp_disp(ra, dst_id)))
     } else {
-      b1 = emit1(buf, inst_mem(OP_MOVSD_LOAD, XMM_SCRATCH0, REG_RBP, loc_rbp_disp(ra, src_id)));
-      emit1(b1, inst_mem(OP_MOVSD_STORE, REG_RBP, XMM_SCRATCH0, loc_rbp_disp(ra, dst_id)))
+      b1 = emit1(buf, inst_mem(OP[#movsd_load], ABI[#xmm_scratch0], REG[#rbp], loc_rbp_disp(ra, src_id)));
+      emit1(b1, inst_mem(OP[#movsd_store], REG[#rbp], ABI[#xmm_scratch0], loc_rbp_disp(ra, dst_id)))
     }
   }
 }
@@ -222,7 +202,7 @@ local break_cycle(
   m0: int,
   is_xmm: bool,
 ) -> ParCopySt {
-  scratch = if is_xmm then XMM_SCRATCH1 else REG_R10;
+  scratch = if is_xmm then ABI[#xmm_scratch1] else REG[#r10];
   saved_loc = gi(dsts, m0, 0);
   b0 = emit_loc_move(st.buf, ra, scratch, saved_loc, is_xmm);
   res = loop {

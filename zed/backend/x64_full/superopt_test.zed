@@ -7,14 +7,12 @@ import decode.{decode_inst};
 
 import encode.{encode_inst};
 
-import inst.{OP_MOV_EAX_IMM32, OP_NEG_R, REG_RSP, X64Inst, inst_ri, mk_inst};
+import inst.{OP, REG, X64Inst, inst_ri, mk_inst};
 
 import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, isa_inst_is_doit_safe};
 
 import superopt.{
-  BMI_ANDN,
-  BMI_BLSR,
-  BMI_RORX,
+  BMI,
   x64_lower_add3,
   x64_lower_bmi_idiom,
   x64_lower_doit_abs,
@@ -29,35 +27,45 @@ import superopt.{
   x64_lower_range_outside_u64,
 };
 
-import x64_enc_consts.{I32_MIN, MODRM_RM_SIB, REX_W_BYTE, SIB_SCALE_STEP, U32_MAX, X64_OPC_LEA};
+import x64_enc_consts.{MODRM, OPC, REX, SIB, WIDTH};
+
+/// Expected encoded byte and sequence lengths for superopt tests.
+local SUPEROPT_EXP = { #mov_imm32_len -> 5, #lea_sib_len -> 4, #doit_seq_len -> 5 };
 
 /// Returns `true` iff every instruction in [seq] encodes cleanly and satisfies Intel DOIT safety.
 local all_doit_and_encodable(seq: [X64Inst]) -> bool = loop i {
   initial .ok = true;
   while i < seq.len && ok;
-  inst = seq[i] else #outOfBounds -> mk_inst(OP_NEG_R, 0, 0, 0, 0, 0, 0, 0);
+  inst = seq[i] else #outOfBounds -> mk_inst(OP[#neg_r], 0, 0, 0, 0, 0, 0, 0);
   enc_ok = match encode_inst(inst) { #invalidInst -> false, bs -> bs.len > 0 };
   ok' = isa_inst_is_doit_safe(inst.op) && enc_ok;
 }.ok;
 
 /// Part C regression test: `OP_MOV_EAX_IMM32` rejects negative immediates and round-trips `[0, 2^32 - 1]`.
 test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
-  neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
-  min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, I32_MIN)) { #invalidInst -> true, _ -> false };
-  hi_val = -I32_MIN;
-  hi_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, hi_val)) {
+  neg_rej = match encode_inst(inst_ri(OP[#mov_eax_imm32], 0, -1)) { #invalidInst -> true, _ -> false };
+  min_rej = match encode_inst(inst_ri(OP[#mov_eax_imm32], 0, WIDTH[#i32_min])) {
+    #invalidInst -> true,
+    _ -> false,
+  };
+  hi_val = -WIDTH[#i32_min];
+  hi_ok = match encode_inst(inst_ri(OP[#mov_eax_imm32], 0, hi_val)) {
     #invalidInst -> false,
     bs -> match decode_inst(bs, 0) {
       #decodeError -> false,
-      dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == hi_val && dr.next_off == 5,
+      dr -> dr.inst.op == OP[#mov_eax_imm32]
+        && dr.inst.imm == hi_val
+        && dr.next_off == SUPEROPT_EXP[#mov_imm32_len],
     },
   };
-  max_u32 = U32_MAX;
-  max_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, max_u32)) {
+  max_u32 = WIDTH[#u32_max];
+  max_ok = match encode_inst(inst_ri(OP[#mov_eax_imm32], 0, max_u32)) {
     #invalidInst -> false,
     bs -> match decode_inst(bs, 0) {
       #decodeError -> false,
-      dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == max_u32 && dr.next_off == 5,
+      dr -> dr.inst.op == OP[#mov_eax_imm32]
+        && dr.inst.imm == max_u32
+        && dr.next_off == SUPEROPT_EXP[#mov_imm32_len],
     },
   };
   neg_rej && min_rej && hi_ok && max_ok && fits_u32(max_u32) && !fits_u32(-1)
@@ -77,34 +85,34 @@ test_x64_lea_superopt_and_negative_controls() -> bool {
   m3_ok = match x64_lower_mul_const(0, 0, 3) {
     #noMatch -> false,
     #invalidInst -> false,
-    bs -> bs.len == 4
-      && (bs[0] else #outOfBounds -> -1) == REX_W_BYTE
-      && (bs[1] else #outOfBounds -> -1) == X64_OPC_LEA
-      && (bs[2] else #outOfBounds -> -1) == MODRM_RM_SIB
-      && (bs[3] else #outOfBounds -> -1) == SIB_SCALE_STEP,
+    bs -> bs.len == SUPEROPT_EXP[#lea_sib_len]
+      && (bs[0] else #outOfBounds -> -1) == REX[#w_byte]
+      && (bs[1] else #outOfBounds -> -1) == OPC[#lea]
+      && (bs[2] else #outOfBounds -> -1) == MODRM[#rm_sib]
+      && (bs[3] else #outOfBounds -> -1) == SIB[#scale_step],
   };
   m45_ok = bytes_len_is(x64_lower_mul_const(0, 0, 45), 8);
   m7_rej = match x64_lower_mul_const(0, 0, 7) { #noMatch -> true, _ -> false };
-  rsp_rej = match x64_lower_mul_const(0, REG_RSP, 3) { #noMatch -> true, _ -> false };
-  add3_ok = bytes_len_is(x64_lower_add3(0, 1, REG_RSP, 16), 5);
-  add3_rej = match x64_lower_add3(0, REG_RSP, REG_RSP, 16) { #noMatch -> true, _ -> false };
+  rsp_rej = match x64_lower_mul_const(0, REG[#rsp], 3) { #noMatch -> true, _ -> false };
+  add3_ok = bytes_len_is(x64_lower_add3(0, 1, REG[#rsp], 16), 5);
+  add3_rej = match x64_lower_add3(0, REG[#rsp], REG[#rsp], 16) { #noMatch -> true, _ -> false };
   m3_ok && m45_ok && m7_rej && rsp_rej && add3_ok && add3_rej
 }
 
 /// Tests BMI1/BMI2 gating and Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs`/`clamp` sequences.
 test_x64_bmi_and_doit_superopt() -> bool {
-  no_bmi1 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_ANDN, 0, 1, 2, 0) {
+  no_bmi1 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI[#andn], 0, 1, 2, 0) {
     #unsupportedIsa -> true,
     _ -> false,
   };
-  no_bmi2 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_RORX, 0, 1, 0, 7) {
+  no_bmi2 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI[#rorx], 0, 1, 0, 7) {
     #unsupportedIsa -> true,
     _ -> false,
   };
-  has_andn = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_ANDN, 0, 1, 2, 0), 5);
-  has_blsr = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_BLSR, 0, 1, 0, 0), 5);
-  has_rorx = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 13), 6);
-  bad_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 64) {
+  has_andn = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI[#andn], 0, 1, 2, 0), 5);
+  has_blsr = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI[#blsr], 0, 1, 0, 0), 5);
+  has_rorx = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI[#rorx], 0, 1, 0, 13), 6);
+  bad_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI[#rorx], 0, 1, 0, 64) {
     #invalidInst -> true,
     _ -> false,
   };
@@ -115,12 +123,12 @@ test_x64_bmi_and_doit_superopt() -> bool {
     && all_doit_and_encodable(x64_lower_doit_clamp(0, 1, 2))
     && match x64_lower_range_check_u64(0, 1, 10, 50) {
       #noMatch -> false,
-      xs -> xs.len == 5 && all_doit_and_encodable(xs),
+      xs -> xs.len == SUPEROPT_EXP[#doit_seq_len] && all_doit_and_encodable(xs),
     }
     && match x64_lower_range_check_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false }
     && match x64_lower_range_outside_u64(0, 1, 10, 50) {
       #noMatch -> false,
-      xs -> xs.len == 5 && all_doit_and_encodable(xs),
+      xs -> xs.len == SUPEROPT_EXP[#doit_seq_len] && all_doit_and_encodable(xs),
     }
     && match x64_lower_range_outside_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false }
     && all_doit_and_encodable(x64_lower_doit_ct_eq_mask(0, 1, 2))
