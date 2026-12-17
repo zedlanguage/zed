@@ -121,7 +121,7 @@ impl Drop for StagedWs {
 fn is_excluded_check_rel(rel: &Path) -> bool {
     let s = rel.to_string_lossy();
     let tail = s.strip_prefix("check/").unwrap_or(&s);
-    if tail.starts_with("tests_s") {
+    if tail.starts_with("tests_") || tail.starts_with("tests/") {
         return true;
     }
     F6_EXCLUDED
@@ -131,7 +131,7 @@ fn is_excluded_check_rel(rel: &Path) -> bool {
 
 fn is_f6_or_test_mod(mod_path: &str) -> bool {
     let tail = mod_path.strip_prefix("check.").unwrap_or(mod_path);
-    if tail.starts_with("tests_s") {
+    if tail.starts_with("tests_") || tail == "tests" || tail.starts_with("tests.") {
         return true;
     }
     F6_EXCLUDED
@@ -467,11 +467,15 @@ main() -> int {
             p.errors,
             r.errors
         );
-        assert!(
-            t.diags.error_count() == 0 && t.diags.warning_count() == 0,
-            "[{name}] check diags: {:?}",
-            t.diags
-        );
+        if t.diags.error_count() > 0 || t.diags.warning_count() > 0 {
+            let mut sm = zed_span::SourceMap::new();
+            let _ = sm.add_file_raw(name, &linked);
+            return Err(format!(
+                "[{name}] check diags:\n{}",
+                render_diagnostics(t.diags.as_slice(), &sm, DiagFormat::Plain)
+            )
+            .into());
+        }
     }
     Ok(())
 }

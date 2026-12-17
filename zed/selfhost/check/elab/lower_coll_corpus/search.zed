@@ -332,7 +332,7 @@ local emit_zir_only_pred(
   )
 }
 
-/// Emits canonical RVSDG ZIR for every Wave Q2 [CollSearchOp].
+/// Emits canonical RVSDG ZIR for every Wave Q2 `CollSearchOp`.
 emit_zir_search_op(
   ctx: ZirLowerer,
   op: CollSearchOp,

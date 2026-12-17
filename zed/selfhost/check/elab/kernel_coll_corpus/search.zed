@@ -416,7 +416,7 @@ local emit_kernel_search_bin(
   _ -> emit_kwitness_search(ctx, op, t0, t1, span),
 };
 
-/// Emits `zed-kernel` oracle terms for every Wave Q2 [CollSearchOp].
+/// Emits `zed-kernel` oracle terms for every Wave Q2 `CollSearchOp`.
 emit_kernel_search_op(ctx: KernelLowerer, op: CollSearchOp, args: [TermId], span: Span) -> (
   KernelLowerer,
   TermId | #none,
