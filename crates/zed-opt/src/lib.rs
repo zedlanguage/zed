@@ -115,6 +115,8 @@ mod r3_cov_opt4_tests;
 mod r3_cov_opt5_tests;
 #[cfg(test)]
 mod r3_cov_opt_tests;
+/// Polyvariant Perceus ownership specialization (`UMP-2`, `K_spec_rc = 4`).
+pub mod rc_specialize;
 /// Naive recursion -> bottom-up `d`-dimensional affine-wavefront DP, matrix
 /// squaring, and rolling registers (`Wave O22A`).
 pub mod rec_dp;

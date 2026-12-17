@@ -37,6 +37,8 @@ pub mod memory_plan_check;
 pub mod par_fork_verify;
 pub mod proof_kernel;
 pub mod proof_replay;
+pub mod rc_spec_check;
+mod rc_spec_iso;
 pub mod rec_fuse_check;
 pub mod reuse_check;
 pub mod sroa_check;
@@ -169,6 +171,10 @@ pub use proof_replay::{
     decode_proof_artifact, decode_proof_artifact_text, encode_proof_artifact,
     encode_proof_artifact_text, format_proof_pin, parse_proof_pin, proof_artifact_digest,
     verify_proof_artifact_replay_only, verify_proof_pin, witness_block_digest,
+};
+pub use rc_spec_check::{
+    RC_SPEC_CERT_HASH_TAG, RcSpecAuditReport, RcSpecCert, RcSpecCertError, RcSpecCloneEntry,
+    build_rc_spec_cert, compute_rc_spec_cert_digest, verify_rc_spec_cert,
 };
 pub use rec_fuse_check::{
     ContainerFuseSubKind, KIND_REC_FUSE_CERT, REC_FUSE_CERT_HASH_TAG, RecFuseAuditReport,

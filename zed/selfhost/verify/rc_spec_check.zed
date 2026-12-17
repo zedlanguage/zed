@@ -1,0 +1,271 @@
+//! Independent tiny-TCB certificate verifier for Polyvariant Perceus Ownership Specialization (`UMP-2`,
+//! `design/05-compilation-and-runtime/10-unified-memory-plan.md` §4.2).
+//!
+//! Mirrors: crates/zed-verify/src/rc_spec_check.rs
+//!
+//! Strictly TCB-isolated: depends only on `hash.*`, `intern.*`, and `zir.*`. Provides exact bit-for-bit
+//! BLAKE3-256 `RcSpecCert` commitment parity and fail-closed metadata, isolation, and uniqueness verification
+//! in pure `SyntaxMode::DotAssign`.
+
+import hash.digest.{Digest, digest_eq};
+
+import hash.hasher.{Hasher, hasher_new};
+
+import intern.interner.{StringInterner};
+
+import zir.error.{ZirError};
+
+import zir.hash.{alpha_hash_module};
+
+import zir.ir.{ZirModule};
+
+import zir.ir_ids.{FuncId};
+
+import zir.memory_plan.{StaticCard, static_card_is_unique, static_card_tag};
+
+/// Domain-separated version tag for [RcSpecCert] BLAKE3 commitments.
+local RC_SPEC_CERT_HASH_TAG = "zed.verify.rc_spec_cert.v1";
+
+/// Single polyvariant specialization clone record committed inside [RcSpecCert].
+///
+/// ## Fields
+/// - [base_func]: Original base function identifier in `before`.
+/// - [spec_func]: Private specialized clone identifier in `after`.
+/// - [param_sig]: Claimed parameter cardinality signature for [spec_func].
+/// - [self_recursive_remapped]: Whether self-recursive calls were remapped to [spec_func].
+struct RcSpecCloneEntry {
+  base_func: FuncId,
+  spec_func: FuncId,
+  param_sig: [StaticCard],
+  self_recursive_remapped: bool,
+}
+
+/// Cryptographically framed certificate binding a polyvariant RC specialization step.
+///
+/// ## Fields
+/// - [before_digest]: Alpha-invariant digest of the pre-specialization module.
+/// - [after_digest]: Alpha-invariant digest of the post-specialization module.
+/// - [clones]: Ordered list of specialized clone records.
+/// - [cert_digest]: Framed BLAKE3-256 commitment over `(before_digest, after_digest, clones)`.
+struct RcSpecCert {
+  before_digest: Digest,
+  after_digest: Digest,
+  clones: [RcSpecCloneEntry],
+  cert_digest: Digest,
+}
+
+/// Fail-closed error taxonomy for independent [RcSpecCert] verification.
+///
+/// ## Variants
+/// - [#invalidZir]: Input or output ZIR failed hashing or validation.
+/// - [#certMismatch]: Digest commitment disagreed with module or clones.
+/// - [#invalidCloneMeta]: Clone handle invalid, exported, entry, or duplicated.
+/// - [#isolationViolation]: Function violated `@cryptosafe` / `@memoized` / tier isolation.
+/// - [#unprovedUniqueParam]: Claimed `#unique` parameter was not proved unique.
+type RcSpecCertError = #invalidZir(ZirError)
+  | #certMismatch(Utf8String)
+  | #invalidCloneMeta(FuncId, Utf8String)
+  | #isolationViolation(FuncId, Utf8String)
+  | #unprovedUniqueParam(FuncId, int, StaticCard);
+
+/// Writes a single [RcSpecCloneEntry] into [h] matching Rust `compute_rc_spec_cert_digest`.
+local hash_clone_entry(h: Hasher, entry: RcSpecCloneEntry) -> Hasher {
+  h0 = h
+    .write_u32(entry.base_func)
+    .write_u32(entry.spec_func)
+    .write_bool(entry.self_recursive_remapped)
+    .write_u64(entry.param_sig.len);
+  loop i {
+    initial .acc = h0;
+    while i < entry.param_sig.len;
+    c = entry.param_sig[i] else #outOfBounds -> #dynamic;
+    acc' = acc.write_u8(static_card_tag(c));
+  }.acc
+}
+
+/// Returns a typed empty [RcSpecCloneEntry] sentinel for out-of-bounds fallback.
+local def_clone_entry() -> RcSpecCloneEntry {
+  empty_sig: [StaticCard] = [];
+  RcSpecCloneEntry(base_func: 0, spec_func: 0, param_sig: empty_sig, self_recursive_remapped: false)
+}
+
+/// Computes the framed `Domain::Zir` BLAKE3-256 commitment over `(before_digest, after_digest, clones)`.
+///
+/// ## Params
+/// - [before_digest]: Pre-specialization module [Digest].
+/// - [after_digest]: Post-specialization module [Digest].
+/// - [clones]: Ordered specialization clone entries.
+///
+/// ## Returns
+/// Framed 256-bit commitment [Digest].
+compute_rc_spec_cert_digest(
+  before_digest: Digest,
+  after_digest: Digest,
+  clones: [RcSpecCloneEntry],
+) -> Digest {
+  def_entry = def_clone_entry();
+  h0 = hasher_new(#zir)
+    .write_str(RC_SPEC_CERT_HASH_TAG)
+    .write_bytes(before_digest.bytes)
+    .write_bytes(after_digest.bytes)
+    .write_u64(clones.len);
+  loop i {
+    initial .acc = h0;
+    while i < clones.len;
+    e = clones[i] else #outOfBounds -> def_entry;
+    acc' = hash_clone_entry(acc, e);
+  }.acc.finish
+}
+
+/// Builds a [RcSpecCert] committing to `(before, after, clones)`.
+///
+/// ## Params
+/// - [before]: Pre-specialization [ZirModule].
+/// - [after]: Post-specialization [ZirModule].
+/// - [interner]: Symbol [StringInterner].
+/// - [clones]: Specialized clone descriptors.
+///
+/// ## Returns
+/// `#ok(RcSpecCert)` or `#err(RcSpecCertError)`.
+build_rc_spec_cert(
+  before: ZirModule,
+  after: ZirModule,
+  interner: StringInterner,
+  clones: [RcSpecCloneEntry],
+) -> #ok(RcSpecCert) | #err(RcSpecCertError) = match alpha_hash_module(before, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  bd -> match alpha_hash_module(after, interner) {
+    #err(e) -> #err(#invalidZir(e)),
+    ad -> {
+      cd = compute_rc_spec_cert_digest(bd, ad, clones);
+      #ok(RcSpecCert(before_digest: bd, after_digest: ad, clones:, cert_digest: cd))
+    },
+  },
+};
+
+/// Returns `true` iff [fid] appears in integer list [ids].
+local contains_fid(ids: [FuncId], fid: FuncId) -> bool = loop i {
+  initial .found = false;
+  while i < ids.len && !found;
+  cur = ids[i] else #outOfBounds -> -1;
+  found' = cur == fid;
+}.found;
+
+/// Checks `@cryptosafe` and `@memoized` isolation for [fid] inside [m].
+local check_func_isolation(m: ZirModule, fid: FuncId) -> #ok | #err(RcSpecCertError) = if contains_fid(
+  m.cryptosafe_funcs,
+  fid,
+) { #err(#isolationViolation(fid, "@cryptosafe function cannot be ownership-specialized")) } else {
+  if contains_fid(m.memoized_funcs, fid) {
+    #err(#isolationViolation(fid, "@memoized function cannot be ownership-specialized"))
+  } else { #ok }
+};
+
+/// Checks metadata, privacy, isolation, and non-duplication for all entries in [clones].
+local check_clones_meta(before: ZirModule, after: ZirModule, clones: [RcSpecCloneEntry]) -> #ok
+  | #err(RcSpecCertError) {
+  def_entry = def_clone_entry();
+  entry_same = match (before.entry, after.entry) {
+    (#none, #none) -> true,
+    (#some(a), #some(b)) -> a == b,
+    _ -> false,
+  };
+  if !entry_same || after.funcs.len != before.funcs.len + clones.len {
+    #err(#invalidCloneMeta(0, "entry point or total function count mismatch"))
+  } else {
+    err_opt = loop i {
+      initial .err_out: #none | #some(RcSpecCertError) = #none;
+      initial .seen: [FuncId] = [];
+      while i < clones.len && match err_out { #none -> true, #some(_) -> false };
+      e = clones[i] else #outOfBounds -> def_entry;
+      is_entry = match after.entry { #none -> false, #some(ef) -> ef == e.spec_func };
+      spec_exported = match after.funcs[e.spec_func] { #outOfBounds -> true, fd -> fd.exported };
+      step_err: #none | #some(RcSpecCertError) = if e.base_func < 0
+        || e.base_func >= before.funcs.len
+        || e.spec_func < before.funcs.len
+        || e.spec_func >= after.funcs.len {
+        #some(#invalidCloneMeta(e.spec_func, "func handle out of bounds or not newly appended"))
+      } else {
+        if e.spec_func == e.base_func || contains_fid(seen, e.spec_func) {
+          #some(#invalidCloneMeta(e.spec_func, "spec_func aliases base_func or is duplicated"))
+        } else {
+          if spec_exported || is_entry {
+            #some(#invalidCloneMeta(e.spec_func, "specialized clone must be private and non-entry"))
+          } else {
+            match check_func_isolation(before, e.base_func) {
+              #err(err) -> #some(err),
+              #ok -> match check_func_isolation(after, e.spec_func) { #err(err) -> #some(err), #ok -> #none },
+            }
+          }
+        }
+      };
+      err_out' = step_err;
+      seen' = seen.push(e.spec_func);
+    }.err_out;
+    match err_opt { #none -> #ok, #some(e) -> #err(e) }
+  }
+}
+
+/// Verifies cryptographic commitments, clone privacy/isolation, and proved uniqueness seeds.
+///
+/// ## Params
+/// - [before]: Pre-specialization [ZirModule].
+/// - [after]: Post-specialization [ZirModule].
+/// - [interner]: Symbol [StringInterner].
+/// - [cert]: Candidate [RcSpecCert].
+/// - [proved_seeds]: Independently proved parameter seeds per `FuncId` in [after].
+///
+/// ## Returns
+/// `#ok` or the first fail-closed `#err(RcSpecCertError)`.
+verify_rc_spec_cert_commitments(
+  before: ZirModule,
+  after: ZirModule,
+  interner: StringInterner,
+  cert: RcSpecCert,
+  proved_seeds: [[StaticCard]],
+) -> #ok | #err(RcSpecCertError) = match alpha_hash_module(before, interner) {
+  #err(e) -> #err(#invalidZir(e)),
+  exp_b -> if !digest_eq(cert.before_digest, exp_b) {
+    #err(#certMismatch("before_digest disagrees with alpha_hash_module(before)"))
+  } else {
+    match alpha_hash_module(after, interner) {
+      #err(e) -> #err(#invalidZir(e)),
+      exp_a -> if !digest_eq(cert.after_digest, exp_a) {
+        #err(#certMismatch("after_digest disagrees with alpha_hash_module(after)"))
+      } else {
+        exp_c = compute_rc_spec_cert_digest(exp_b, exp_a, cert.clones);
+        if !digest_eq(cert.cert_digest, exp_c) {
+          #err(#certMismatch("cert_digest disagrees with framed commitment"))
+        } else {
+          match check_clones_meta(before, after, cert.clones) {
+            #err(e) -> #err(e),
+            #ok -> check_proved_unique_seeds(cert.clones, proved_seeds),
+          }
+        }
+      },
+    }
+  },
+};
+
+/// Verifies every claimed `#unique` parameter slot in [clones] is proved `#unique` in [proved_seeds].
+local check_proved_unique_seeds(clones: [RcSpecCloneEntry], proved_seeds: [[StaticCard]]) -> #ok
+  | #err(RcSpecCertError) {
+  def_entry = def_clone_entry();
+  empty_row: [StaticCard] = [];
+  err_opt = loop ci {
+    initial .err_out: #none | #some(RcSpecCertError) = #none;
+    while ci < clones.len && match err_out { #none -> true, #some(_) -> false };
+    e = clones[ci] else #outOfBounds -> def_entry;
+    row = proved_seeds[e.spec_func] else #outOfBounds -> empty_row;
+    err_out' = loop pi {
+      initial .inner: #none | #some(RcSpecCertError) = #none;
+      while pi < e.param_sig.len && match inner { #none -> true, #some(_) -> false };
+      claimed = e.param_sig[pi] else #outOfBounds -> #dynamic;
+      proved = row[pi] else #outOfBounds -> #dynamic;
+      inner' = if static_card_is_unique(claimed) && !static_card_is_unique(proved) {
+        #some(#unprovedUniqueParam(e.spec_func, pi, proved))
+      } else { #none };
+    }.inner;
+  }.err_out;
+  match err_opt { #none -> #ok, #some(e) -> #err(e) }
+}
