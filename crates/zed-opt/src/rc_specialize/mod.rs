@@ -159,17 +159,30 @@ fn run_batch_trial(
     let mut applied = Vec::with_capacity(candidates.len());
     let mut failed_clones = 0usize;
 
+    // Phase 1: clone every candidate from untouched base bodies before any caller
+    // rewrites mutate original functions, so cloning caller `f` after callee `g`
+    // never bakes `Direct(g_spec)` into `f_spec`.
+    let mut cloned = Vec::with_capacity(candidates.len());
     for (idx, cand) in candidates.iter().enumerate() {
         let Some((spec_fid, spec_body)) = clone_function_private(&mut trial, cand.base_func) else {
             failed_clones += 1;
             continue;
         };
-        let rewritten = rewrite_call_sites(&mut trial, &cand.call_sites, cand.base_func, spec_fid);
         let self_rec = if allow_self_rec.get(idx).copied().unwrap_or(false) {
             remap_self_recursive_calls(&mut trial, spec_body, cand.base_func, spec_fid)
         } else {
             0
         };
+        cloned.push((idx, spec_fid, self_rec));
+    }
+    if cloned.is_empty() {
+        return None;
+    }
+
+    // Phase 2: rewrite certified original call sites now that all clones exist.
+    for (idx, spec_fid, self_rec) in cloned {
+        let cand = &candidates[idx];
+        let rewritten = rewrite_call_sites(&mut trial, &cand.call_sites, cand.base_func, spec_fid);
         seeds.insert(spec_fid, cand.param_sig.clone());
         applied.push(AppliedClone {
             cand_idx: idx,
@@ -182,9 +195,6 @@ fn run_batch_trial(
             rewritten,
             self_rec,
         });
-    }
-    if applied.is_empty() {
-        return None;
     }
     validate_module(&trial).ok()?;
     let rc_plan = plan_module_rc(&trial).ok()?;

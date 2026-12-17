@@ -30,6 +30,7 @@ mod replay_vert;
 mod roles;
 mod roles_ext;
 mod unique_alias;
+mod unique_alias_tree;
 
 pub use self::error::FuseCheckError;
 pub(crate) use self::unique_alias::downgrade_shared_container_aliases;
@@ -94,11 +95,13 @@ pub struct FusionAuditReport {
     pub fused: u32,
     /// `true` iff both `before` and `after` passed full Perceus RC planning and static balance verification.
     pub rc_balanced: bool,
-    /// `true` iff loop-carried container slots legitimately preserve `AliasClass::Unique` reuse without forging.
+    /// `true` iff loop-carried container slots preserve `AliasClass::Unique` reuse
+    /// without forging.
     pub unique_alias_preserved: bool,
     /// Number of eliminated intermediate producer nodes in this step (`0` for horizontal fusion).
     pub deforested_count: usize,
-    /// `true` iff every fused layout bijection satisfies `is_affine_layout_bijection()` (`false` on Entry-10 XOR swizzles).
+    /// `true` iff every fused layout bijection satisfies `is_affine_layout_bijection()`
+    /// (`false` on Entry-10 XOR swizzles).
     pub is_affine_layout: bool,
     /// Evidence grade (`Grade::Proved` on successful verification).
     pub grade: Grade,
@@ -273,7 +276,7 @@ fn extract_fusion_cert(step: &RewriteStep, step_idx: usize) -> Result<&FusionCer
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "step audit body takes validated before/after modules, after hash, fusion cert, index, interner, ctx, and RC flag"
+    reason = "step audit body takes before/after modules, hash, cert, index, interner, ctx, and RC flag"
 )]
 fn verify_step_body(
     before: &ZirModule,

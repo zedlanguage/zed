@@ -295,6 +295,13 @@ fn ump_rc_spec_pass_certifies_and_rejects_tampered_clones_and_respects_isolation
         "malformed ZIR candidate with DDG re-emit must fail closed"
     );
 
+    // 4b-bis. Pre-existing conflicting AliasClass::Unique edge is downgraded to Shared
+    // before specialization while remaining sound and certified.
+    for ef in &mut m.edge_facts {
+        if ef.alias != zed_zir::AliasClass::Unique {
+            ef.alias = zed_zir::AliasClass::Unique;
+        }
+    }
     // 4c. Genuine certified specialization with DDG rank re-emission and counter bump.
     zed_driver::ddg_emit::emit_module_ddg_ranks(&mut m, &it)?;
     let applied = run_ump_rc_spec_pass_with(

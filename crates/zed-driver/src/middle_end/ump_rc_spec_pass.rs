@@ -6,8 +6,11 @@
 
 use zed_intern::Interner;
 use zed_opt::rc_specialize::{RcSpecConfig, RcSpecError, RcSpecResult, specialize_rc_ownership};
-use zed_verify::{build_memory_plan_cert, verify_memory_plan_cert, verify_rc_spec_cert};
-use zed_zir::{ModuleRcPlan, ZirModule, plan_static_memory};
+use zed_verify::{
+    build_memory_plan_cert, find_multi_use_unique_values, verify_memory_plan_cert,
+    verify_rc_spec_cert,
+};
+use zed_zir::{AliasClass, ModuleRcPlan, ZirModule, plan_static_memory};
 
 use super::{MiddleEndReport, validate_and_plan_rc};
 use crate::DriverError;
@@ -49,6 +52,7 @@ pub fn run_ump_rc_spec_pass_with(
     if !allow_rec_transform || !opt.cryptosafe_funcs.is_empty() {
         return Ok(false);
     }
+    downgrade_conflicting_unique_in_place(opt);
     let out = match spec_fn(opt, interner, &RcSpecConfig::release()) {
         Ok(v) => v,
         Err(e) => {
@@ -89,6 +93,7 @@ pub fn finalize_rc_spec_candidate(
         crate::ddg_emit::emit_module_ddg_ranks(&mut candidate, interner)?;
     }
     let new_rc = validate_and_plan_rc(&mut candidate)?;
+    downgrade_conflicting_unique_in_place(&mut candidate);
     certify_ump_memory_plan(&candidate, interner, &new_rc)?;
     Ok((candidate, new_rc))
 }
@@ -135,4 +140,15 @@ pub fn verify_ump_memory_plan_cert(
         }
     };
     ensure_proved_grade(mp_report.grade)
+}
+
+/// Conservatively widens any `AliasClass::Unique` edge flagged as multi-use
+/// (e.g. atom-passthrough reads after `apply_alias_facts`) to `AliasClass::Shared`.
+fn downgrade_conflicting_unique_in_place(module: &mut ZirModule) {
+    for vid in find_multi_use_unique_values(module) {
+        let _ = module
+            .edge_facts
+            .get_mut(vid.0 as usize)
+            .map(|ef| ef.alias = AliasClass::Shared);
+    }
 }

@@ -10,27 +10,22 @@ use zed_zir::{
 };
 
 use super::index::{collect_child_regions, node_ins};
+use super::unique_alias_tree::{borrowed_read_safe_before, summarize_consuming_sites};
 
 type GammaOwner = Option<(NodeId, usize, usize)>;
 type ParentCtrl = Option<(RegionId, NodeId, usize)>;
 
-struct RegionOwners {
-    gamma_owner: Vec<GammaOwner>,
-    parent_ctrl: Vec<ParentCtrl>,
-    non_branch_owner: Vec<Option<RegionId>>,
+pub(super) struct RegionOwners {
+    pub(super) gamma_owner: Vec<GammaOwner>,
+    pub(super) parent_ctrl: Vec<ParentCtrl>,
+    pub(super) non_branch_owner: Vec<Option<RegionId>>,
     lambda_owner: Vec<Option<RegionId>>,
 }
 
 #[derive(Clone, Copy)]
-enum UseSite {
+pub(super) enum UseSite {
     Consuming(Option<RegionId>, usize),
     Borrowed(RegionId, usize),
-}
-
-enum ConsumeSummary {
-    None,
-    Single(RegionId, usize),
-    GammaBranches(NodeId, usize, FxHashMap<usize, usize>),
 }
 
 /// Downgrades any `AliasClass::Unique` edge whose live uses conflict along a
@@ -292,152 +287,6 @@ fn is_borrowed_read_slot(
     }
 }
 
-fn gamma_owner_in_reg(
-    module: &ZirModule,
-    owners: &RegionOwners,
-    rid: RegionId,
-    def_reg: RegionId,
-) -> Option<(NodeId, usize, usize)> {
-    let (g_nid, bi, g_pos) = owners.gamma_owner.get(rid.index()).copied().flatten()?;
-    (module.nodes.get(g_nid).map(|n| n.region) == Some(def_reg)).then_some((g_nid, bi, g_pos))
-}
-
-fn ctrl_in_reg(
-    owners: &RegionOwners,
-    rid: RegionId,
-    def_reg: RegionId,
-) -> Option<(NodeId, Option<usize>, usize)> {
-    let (p_reg, nid, pos) = owners.parent_ctrl.get(rid.index()).copied().flatten()?;
-    if p_reg != def_reg {
-        return None;
-    }
-    let branch = owners
-        .gamma_owner
-        .get(rid.index())
-        .copied()
-        .flatten()
-        .filter(|&(g_nid, _, _)| g_nid == nid)
-        .map(|(_, bi, _)| bi);
-    Some((nid, branch, pos))
-}
-
-fn branch_consume_info(
-    module: &ZirModule,
-    def_reg: RegionId,
-    def_scope: Option<RegionId>,
-    opt_ur: Option<RegionId>,
-    owners: &RegionOwners,
-) -> Option<(NodeId, usize, usize)> {
-    let ur = opt_ur?;
-    if owners.non_branch_owner.get(ur.index()).copied().flatten() != def_scope {
-        return None;
-    }
-    gamma_owner_in_reg(module, owners, ur, def_reg)
-}
-
-fn summarize_consuming_sites(
-    module: &ZirModule,
-    def_reg: RegionId,
-    def_scope: Option<RegionId>,
-    use_sites: &[UseSite],
-    owners: &RegionOwners,
-) -> Option<ConsumeSummary> {
-    let mut first: Option<(Option<RegionId>, usize)> = None;
-    let mut multi: Option<(NodeId, usize, FxHashMap<usize, usize>)> = None;
-    for &site in use_sites {
-        let UseSite::Consuming(opt_ur, pos) = site else {
-            continue;
-        };
-        if let Some((g_nid, _, ref mut branches)) = multi {
-            let (ug, bi, _) = branch_consume_info(module, def_reg, def_scope, opt_ur, owners)?;
-            if ug != g_nid || branches.insert(bi, pos).is_some() {
-                return None;
-            }
-        } else if let Some((f_ur, f_pos)) = first {
-            let (g1, bi1, g1_pos) = branch_consume_info(module, def_reg, def_scope, f_ur, owners)?;
-            let (g2, bi2, _) = branch_consume_info(module, def_reg, def_scope, opt_ur, owners)?;
-            if g1 != g2 || bi1 == bi2 {
-                return None;
-            }
-            let mut branches = FxHashMap::default();
-            branches.insert(bi1, f_pos);
-            branches.insert(bi2, pos);
-            multi = Some((g1, g1_pos, branches));
-        } else {
-            first = Some((opt_ur, pos));
-        }
-    }
-    if let Some((g_nid, g_pos, branches)) = multi {
-        return Some(ConsumeSummary::GammaBranches(g_nid, g_pos, branches));
-    }
-    match first {
-        None | Some((None, _)) => Some(ConsumeSummary::None),
-        Some((Some(ur), pos)) => {
-            if owners.non_branch_owner.get(ur.index()).copied().flatten() != def_scope {
-                return None;
-            }
-            Some(ConsumeSummary::Single(ur, pos))
-        }
-    }
-}
-
-fn borrowed_read_safe_before(
-    def_reg: RegionId,
-    r_read: RegionId,
-    pos_read: usize,
-    summary: &ConsumeSummary,
-    owners: &RegionOwners,
-) -> bool {
-    match summary {
-        ConsumeSummary::None => true,
-        ConsumeSummary::Single(r_c, p_c) => {
-            if r_read == *r_c {
-                return pos_read < *p_c;
-            }
-            if let Some((p_reg, _, r_pos)) =
-                owners.parent_ctrl.get(r_read.index()).copied().flatten()
-                && p_reg == *r_c
-            {
-                return r_pos < *p_c;
-            }
-            if let Some((p_reg, _, c_pos)) = owners.parent_ctrl.get(r_c.index()).copied().flatten()
-                && p_reg == r_read
-            {
-                return pos_read < c_pos;
-            }
-            match (
-                ctrl_in_reg(owners, r_read, def_reg),
-                ctrl_in_reg(owners, *r_c, def_reg),
-            ) {
-                (Some((r_nid, r_br, r_pos)), Some((c_nid, c_br, c_pos))) => {
-                    (r_nid == c_nid && r_br.is_some() && r_br != c_br) || r_pos < c_pos
-                }
-                _ => false,
-            }
-        }
-        ConsumeSummary::GammaBranches(g_c, g_c_pos, branches) => {
-            if r_read == def_reg {
-                return pos_read < *g_c_pos;
-            }
-            if let Some((r_nid, r_br, r_pos)) = ctrl_in_reg(owners, r_read, def_reg) {
-                return if r_nid == *g_c {
-                    r_br.is_some_and(|bi_r| branches.get(&bi_r).is_none_or(|&p_c| pos_read < p_c))
-                } else {
-                    r_pos < *g_c_pos
-                };
-            }
-            if let Some((p_reg, _, p_pos)) =
-                owners.parent_ctrl.get(r_read.index()).copied().flatten()
-                && let Some((r_nid, Some(bi_r), _)) = ctrl_in_reg(owners, p_reg, def_reg)
-                && r_nid == *g_c
-            {
-                return branches.get(&bi_r).is_none_or(|&p_c| p_pos < p_c);
-            }
-            false
-        }
-    }
-}
-
 fn unique_use_sites_conflict(
     module: &ZirModule,
     vid: ValueId,
@@ -456,8 +305,7 @@ fn unique_use_sites_conflict(
         return true;
     };
     let def_lam = owners.lambda_owner.get(def_reg.index()).copied().flatten();
-    let Some(summary) =
-        summarize_consuming_sites(module, def_reg, Some(def_scope), use_sites, owners)
+    let Some(summary) = summarize_consuming_sites(def_reg, Some(def_scope), use_sites, owners)
     else {
         return true;
     };

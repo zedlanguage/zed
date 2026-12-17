@@ -1,12 +1,9 @@
 //! Execution-order `AliasClass::Unique` conflict rules over region ownership trees.
 //!
-//! Mirrors: crates/zed-verify/src/fuse_check/unique_alias.rs
+//! Mirrors: crates/zed-verify/src/fuse_check/unique_alias_tree.rs
 //!
-//! Submodule of `verify.fuse_check.unique_alias` mirroring `gamma_owner_in_reg`, `ctrl_in_reg`,
-//! `branch_consume_info`, `summarize_consuming_sites`, `borrowed_read_safe_before`, and
-//! `unique_use_sites_conflict` from `crates/zed-verify/src/fuse_check/unique_alias.rs`.
-
-import verify.fuse_check.zir_eq.{node_empty};
+//! Submodule of `verify.fuse_check.unique_alias` mirroring nested `#gamma` consume trees, arbitrary-depth
+//! borrowed-read ordering, and `unique_use_sites_conflict`.
 
 import zir.arr.{get_int};
 
@@ -15,16 +12,6 @@ import zir.ir.{ValueDef, ZirModule};
 /// Region ownership metadata built in one BFS pass over a `ZirModule`.
 ///
 /// Uses `-1` as the absent sentinel in all dense `RegionId`-indexed arrays.
-///
-/// ## Fields
-/// - [gamma_owner_nid]: Enclosing `#gamma` `NodeId` owning this branch (`-1` if none).
-/// - [gamma_owner_bi]: Zero-based branch index within that `#gamma`.
-/// - [gamma_owner_pos]: Topological node position of that `#gamma` inside its region.
-/// - [parent_ctrl_reg]: Immediate parent `RegionId` containing the owning control node.
-/// - [parent_ctrl_nid]: Owning control `NodeId` inside [parent_ctrl_reg].
-/// - [parent_ctrl_pos]: Topological position of [parent_ctrl_nid] in [parent_ctrl_reg].
-/// - [non_branch_owner]: Nearest enclosing `#function`/`#thetaBody`/`#lambda` `RegionId`.
-/// - [lambda_owner]: Nearest enclosing `#function`/`#lambda` `RegionId`.
 struct RegionOwners {
   gamma_owner_nid: [int],
   gamma_owner_bi: [int],
@@ -37,254 +24,231 @@ struct RegionOwners {
 }
 
 /// Recorded use site of an `AliasClass::Unique` value mirroring `unique_alias::UseSite`.
-///
-/// ## Variants
-/// - [#consuming]: `(opt_region, pos)` consuming use (`pos == i64_max()` at region exit).
-/// - [#borrowed]: `(region, pos)` non-retaining borrowed read at topological position `pos`.
 type UseSite = #consuming(#some(int) | #none, int) | #borrowed(int, int);
 
+/// One step along a `#gamma` ancestor path from `def_reg` down to a consuming region.
+struct GammaStep { gamma_nid: int, branch_idx: int, gamma_pos: int }
+
+/// One step along a general control-node ancestor path from `def_reg` down to a region.
+struct CtrlStep { nid: int, branch: int, pos: int }
+
+/// Arena-allocated node in a nested `#gamma` consume tree.
+type ConsumeNode = #leaf(int) | #gammaSplit(int, int, Map(int, int));
+
+/// Flat arena holding a nested `#gamma` consume tree rooted at index `root`.
+struct ConsumeTree { nodes: [ConsumeNode], root: int }
+
 /// Summary of all consuming uses of one `AliasClass::Unique` value along execution paths.
-///
-/// ## Variants
-/// - [#none]: Zero consuming sites.
-/// - [#single]: `(region, pos)` single consuming site in the same non-branch scope.
-/// - [#gammaBranches]: `(gamma_nid, gamma_pos, branch_pos_map)` disjoint `#gamma` consumes.
-type ConsumeSummary = #none | #single(int, int) | #gammaBranches(int, int, Map(int, int));
-
-/// Direct `#gamma` branch descriptor returned by `gamma_owner_in_reg` and `branch_consume_info`.
-///
-/// ## Fields
-/// - [gamma_nid]: Owning `#gamma` `NodeId`.
-/// - [branch_idx]: Zero-based branch index.
-/// - [gamma_pos]: Position of [gamma_nid] inside `def_reg`.
-struct GammaBranchInfo { gamma_nid: int, branch_idx: int, gamma_pos: int }
-
-/// Control-node parent descriptor inside `def_reg` returned by `ctrl_in_reg`.
-///
-/// ## Fields
-/// - [nid]: Control `NodeId` inside `def_reg`.
-/// - [branch]: Optional `#gamma` branch index (`#some(bi)` or `#none`).
-/// - [pos]: Position of [nid] inside `def_reg`.
-struct CtrlInReg { nid: int, branch: #some(int) | #none, pos: int }
+type ConsumeSummary = #none | #single(int, int) | #gammaTree(ConsumeTree);
 
 /// Accumulator summarizing consuming sites across one value's use list.
-///
-/// ## Fields
-/// - [ok]: `true` while no consuming conflict has occurred.
-/// - [has_first]: `true` after seeing the first consuming site.
-/// - [first_ur]: Optional region of the first consuming site.
-/// - [first_pos]: Position of the first consuming site.
-/// - [has_multi]: `true` once promoted to disjoint `#gamma` branch consumes.
-/// - [gamma_nid]: Shared `#gamma` `NodeId` when `has_multi == true`.
-/// - [gamma_pos]: Shared `#gamma` position when `has_multi == true`.
-/// - [branches]: Map from branch index to consuming position within that branch.
 struct ConsumeAcc {
   ok: bool,
   has_first: bool,
   first_ur: #some(int) | #none,
   first_pos: int,
-  has_multi: bool,
-  gamma_nid: int,
-  gamma_pos: int,
-  branches: Map(int, int),
+  has_tree: bool,
+  tree: ConsumeTree,
 }
 
-/// Returns a failed [ConsumeAcc] preserving untouched fields to terminate scanning.
-///
-/// ## Params
-/// - [acc]: Prior [ConsumeAcc].
-///
-/// ## Returns
-/// [ConsumeAcc] with `ok: false`.
-local fail_consume_acc(acc: ConsumeAcc) -> ConsumeAcc = ConsumeAcc(
-  ok: false,
-  has_first: acc.has_first,
-  first_ur: acc.first_ur,
-  first_pos: acc.first_pos,
-  has_multi: acc.has_multi,
-  gamma_nid: acc.gamma_nid,
-  gamma_pos: acc.gamma_pos,
-  branches: acc.branches,
-);
-
-/// Returns `#gamma` branch ownership info if [rid] is a direct branch of a `#gamma` in [def_reg].
-///
-/// ## Params
-/// - [m]: Owning `ZirModule`.
-/// - [owners]: Precomputed [RegionOwners].
-/// - [rid]: Candidate branch `RegionId`.
-/// - [def_reg]: Defining `RegionId` of the unique value.
-///
-/// ## Returns
-/// `#some(GammaBranchInfo)` or `#none`.
-local gamma_owner_in_reg(m: ZirModule, owners: RegionOwners, rid: int, def_reg: int) -> #some(GammaBranchInfo)
-  | #none {
-  g_nid = get_int(owners.gamma_owner_nid, rid, -1);
-  if g_nid < 0 || g_nid >= m.nodes.len { #none } else {
-    nd = m.nodes[g_nid] else #outOfBounds -> node_empty();
-    if nd.region == def_reg {
-      #some(
-        GammaBranchInfo(
-          gamma_nid: g_nid,
-          branch_idx: get_int(owners.gamma_owner_bi, rid, -1),
-          gamma_pos: get_int(owners.gamma_owner_pos, rid, 0),
-        ),
-      )
-    } else { #none }
+/// Reverses a `[GammaStep]` array into top-down order.
+local rev_gamma_steps(xs: [GammaStep]) -> [GammaStep] {
+  def = GammaStep(gamma_nid: -1, branch_idx: -1, gamma_pos: 0);
+  loop i {
+    initial out: [GammaStep] = [];
+    while i < xs.len;
+    idx = xs.len - 1 - i;
+    out' = out.push(xs[idx] else #outOfBounds -> def);
+    out'
   }
 }
 
-/// Returns the parent control node inside [def_reg] owning [rid], if any.
-///
-/// ## Params
-/// - [owners]: Precomputed [RegionOwners].
-/// - [rid]: Target child `RegionId`.
-/// - [def_reg]: Defining `RegionId`.
-///
-/// ## Returns
-/// `#some(CtrlInReg)` or `#none`.
-local ctrl_in_reg(owners: RegionOwners, rid: int, def_reg: int) -> #some(CtrlInReg) | #none {
-  p_reg = get_int(owners.parent_ctrl_reg, rid, -1);
-  if p_reg != def_reg { #none } else {
-    nid = get_int(owners.parent_ctrl_nid, rid, -1);
-    pos = get_int(owners.parent_ctrl_pos, rid, 0);
-    g_nid = get_int(owners.gamma_owner_nid, rid, -1);
-    br: #some(int) | #none = if g_nid == nid { #some(get_int(owners.gamma_owner_bi, rid, -1)) } else {
-      #none
-    };
-    #some(CtrlInReg(nid:, branch: br, pos:))
+/// Reverses a `[CtrlStep]` array into top-down order.
+local rev_ctrl_steps(xs: [CtrlStep]) -> [CtrlStep] {
+  def = CtrlStep(nid: -1, branch: -1, pos: 0);
+  loop i {
+    initial out: [CtrlStep] = [];
+    while i < xs.len;
+    idx = xs.len - 1 - i;
+    out' = out.push(xs[idx] else #outOfBounds -> def);
+    out'
   }
 }
 
-/// Validates a branch consuming site in [opt_ur] belongs to [def_scope] and a `#gamma` in [def_reg].
-///
-/// ## Params
-/// - [m]: Owning `ZirModule`.
-/// - [def_reg]: Defining `RegionId`.
-/// - [def_scope]: Non-branch owner of [def_reg] (`-1` if absent).
-/// - [opt_ur]: Optional use `RegionId`.
-/// - [owners]: Precomputed [RegionOwners].
-///
-/// ## Returns
-/// `#some(GammaBranchInfo)` or `#none`.
-local branch_consume_info(
-  m: ZirModule,
+/// Bounds-guarded Perceus `RC=1` setter for `[ConsumeNode]`.
+local set_consume_node(xs: [ConsumeNode], idx: int, val: ConsumeNode) -> [ConsumeNode] = if idx >= 0
+  && idx < xs.len { xs.set(idx, val) else #outOfBounds -> [] } else { xs };
+
+/// Walks `#gamma` ancestors from [opt_ur] up to [def_reg], returning a top-down `[GammaStep]` path.
+local gamma_path_to_def(
+  owners: RegionOwners,
   def_reg: int,
   def_scope: int,
   opt_ur: #some(int) | #none,
-  owners: RegionOwners,
-) -> #some(GammaBranchInfo) | #none = match opt_ur {
+) -> #some([GammaStep]) | #none = match opt_ur {
   #none -> #none,
   #some(ur) -> if get_int(owners.non_branch_owner, ur, -1) != def_scope { #none } else {
-    gamma_owner_in_reg(m, owners, ur, def_reg)
+    limit = owners.parent_ctrl_reg.len;
+    r = loop {
+      initial .cur = ur;
+      initial .ok = true;
+      initial .rev: [GammaStep] = [];
+      while ok && cur != def_reg;
+      if rev.len >= limit {
+        ok' = false;
+      } else {
+        g_nid = get_int(owners.gamma_owner_nid, cur, -1);
+        bi = get_int(owners.gamma_owner_bi, cur, -1);
+        g_pos = get_int(owners.gamma_owner_pos, cur, 0);
+        p_reg = get_int(owners.parent_ctrl_reg, cur, -1);
+        p_nid = get_int(owners.parent_ctrl_nid, cur, -1);
+        p_pos = get_int(owners.parent_ctrl_pos, cur, 0);
+        if g_nid < 0 || p_reg < 0 || p_nid != g_nid || p_pos != g_pos {
+          ok' = false;
+        } else {
+          rev' = rev.push(GammaStep(gamma_nid: g_nid, branch_idx: bi, gamma_pos: g_pos));
+          cur' = p_reg;
+        };
+      };
+    };
+    if r.ok { #some(rev_gamma_steps(r.rev)) } else { #none }
   },
 };
 
-/// Updates [acc] with one consuming site `(opt_ur, pos)` inside [summarize_consuming_sites].
-///
-/// ## Params
-/// - [m]: Owning `ZirModule`.
-/// - [def_reg]: Defining `RegionId`.
-/// - [def_scope]: Non-branch owner of [def_reg].
-/// - [opt_ur]: Optional consuming `RegionId`.
-/// - [pos]: Consuming position.
-/// - [owners]: Precomputed [RegionOwners].
-/// - [acc]: Current [ConsumeAcc].
-///
-/// ## Returns
-/// Updated [ConsumeAcc] (`ok == false` on conflict).
+/// Walks general control-node ancestors from [rid] up to [def_reg], returning a top-down `[CtrlStep]` path.
+local ctrl_path_to_def(owners: RegionOwners, rid: int, def_reg: int) -> #some([CtrlStep]) | #none {
+  limit = owners.parent_ctrl_reg.len;
+  r = loop {
+    initial .cur = rid;
+    initial .ok = true;
+    initial .rev: [CtrlStep] = [];
+    while ok && cur != def_reg;
+    if rev.len >= limit {
+      ok' = false;
+    } else {
+      p_reg = get_int(owners.parent_ctrl_reg, cur, -1);
+      p_nid = get_int(owners.parent_ctrl_nid, cur, -1);
+      p_pos = get_int(owners.parent_ctrl_pos, cur, 0);
+      if p_reg < 0 || p_nid < 0 {
+        ok' = false;
+      } else {
+        g_nid = get_int(owners.gamma_owner_nid, cur, -1);
+        br = if g_nid == p_nid { get_int(owners.gamma_owner_bi, cur, -1) } else { -1 };
+        rev' = rev.push(CtrlStep(nid: p_nid, branch: br, pos: p_pos));
+        cur' = p_reg;
+      };
+    };
+  };
+  if r.ok { #some(rev_ctrl_steps(r.rev)) } else { #none }
+}
+
+/// Appends a chain of `#gammaSplit` nodes ending in `#leaf(leaf_pos)` into [nodes0] for `path[from..]`.
+local append_consume_chain(nodes0: [ConsumeNode], path: [GammaStep], from: int, leaf_pos: int) -> (
+  [ConsumeNode],
+  int,
+) {
+  def = GammaStep(gamma_nid: -1, branch_idx: -1, gamma_pos: 0);
+  leaf_idx = nodes0.len;
+  nodes1 = nodes0.push(#leaf(leaf_pos));
+  count = path.len - from;
+  r = loop k {
+    initial .nodes = nodes1;
+    initial .child_idx = leaf_idx;
+    while k < count;
+    step = path[path.len - 1 - k] else #outOfBounds -> def;
+    br0: Map(int, int) = Map();
+    br1 = br0.set(step.branch_idx, child_idx);
+    new_idx = nodes.len;
+    nodes' = nodes.push(#gammaSplit(step.gamma_nid, step.gamma_pos, br1));
+    child_idx' = new_idx;
+  };
+  (r.nodes, r.child_idx)
+}
+
+/// Inserts a consuming `path` + `leaf_pos` into [tree0], returning `(tree, ok)`.
+local insert_consume_path(tree0: ConsumeTree, path: [GammaStep], leaf_pos: int) -> (ConsumeTree, bool) {
+  def = GammaStep(gamma_nid: -1, branch_idx: -1, gamma_pos: 0);
+  r = loop {
+    initial .nodes = tree0.nodes;
+    initial .cur = tree0.root;
+    initial .depth = 0;
+    initial .done = false;
+    initial .ok = true;
+    while !done && ok;
+    if depth >= path.len || cur < 0 || cur >= nodes.len {
+      ok' = false;
+    } else {
+      step = path[depth] else #outOfBounds -> def;
+      nd = nodes[cur] else #outOfBounds -> #leaf(0);
+      match nd {
+        #leaf(_) -> {
+          ok' = false;
+        },
+        #gammaSplit(g_nid, g_pos, branches) -> if g_nid != step.gamma_nid {
+          ok' = false;
+        } else {
+          existing = branches.get(step.branch_idx) else #notFound -> -1;
+          if existing >= 0 {
+            cur' = existing;
+            depth' = depth + 1;
+          } else {
+            (nodes1, sub_idx) = append_consume_chain(nodes, path, depth + 1, leaf_pos);
+            br1 = branches.set(step.branch_idx, sub_idx);
+            nodes' = set_consume_node(nodes1, cur, #gammaSplit(g_nid, g_pos, br1));
+            done' = true;
+          };
+        },
+      };
+    };
+  };
+  (ConsumeTree(nodes: r.nodes, root: tree0.root), r.ok)
+}
+
+/// Updates [acc] with one consuming site `(opt_ur, pos)`.
 local step_consume_acc(
-  m: ZirModule,
   def_reg: int,
   def_scope: int,
   opt_ur: #some(int) | #none,
   pos: int,
   owners: RegionOwners,
   acc: ConsumeAcc,
-) -> ConsumeAcc = if acc.has_multi {
-  match branch_consume_info(m, def_reg, def_scope, opt_ur, owners) {
-    #none -> fail_consume_acc(acc),
-    #some(bi) -> {
-      already = acc.branches.get(bi.branch_idx) else #notFound -> -1;
-      if bi.gamma_nid != acc.gamma_nid || already >= 0 { fail_consume_acc(acc) } else {
-        ConsumeAcc(
-          ok: true,
-          has_first: acc.has_first,
-          first_ur: acc.first_ur,
-          first_pos: acc.first_pos,
-          has_multi: true,
-          gamma_nid: acc.gamma_nid,
-          gamma_pos: acc.gamma_pos,
-          branches: acc.branches.set(bi.branch_idx, pos),
-        )
-      }
+) -> ConsumeAcc = if acc.has_tree {
+  match gamma_path_to_def(owners, def_reg, def_scope, opt_ur) {
+    #none -> acc with { ok = false },
+    #some(path) -> {
+      (t1, ok1) = insert_consume_path(acc.tree, path, pos);
+      acc with { ok = ok1, tree = t1 }
     },
   }
 } else if acc.has_first {
-  match branch_consume_info(m, def_reg, def_scope, acc.first_ur, owners) {
-    #none -> fail_consume_acc(acc),
-    #some(b1) -> match branch_consume_info(m, def_reg, def_scope, opt_ur, owners) {
-      #none -> fail_consume_acc(acc),
-      #some(b2) -> if b1.gamma_nid != b2.gamma_nid || b1.branch_idx == b2.branch_idx {
-        fail_consume_acc(acc)
-      } else {
-        br0: Map(int, int) = Map();
-        br1 = br0.set(b1.branch_idx, acc.first_pos).set(b2.branch_idx, pos);
-        ConsumeAcc(
-          ok: true,
-          has_first: true,
-          first_ur: acc.first_ur,
-          first_pos: acc.first_pos,
-          has_multi: true,
-          gamma_nid: b1.gamma_nid,
-          gamma_pos: b1.gamma_pos,
-          branches: br1,
-        )
+  match gamma_path_to_def(owners, def_reg, def_scope, acc.first_ur) {
+    #none -> acc with { ok = false },
+    #some(p1) -> match gamma_path_to_def(owners, def_reg, def_scope, opt_ur) {
+      #none -> acc with { ok = false },
+      #some(p2) -> {
+        (nodes0, root0) = append_consume_chain([], p1, 0, acc.first_pos);
+        (t1, ok1) = insert_consume_path(ConsumeTree(nodes: nodes0, root: root0), p2, pos);
+        acc with { ok = ok1, has_tree = true, tree = t1 }
       },
     },
   }
-} else {
-  ConsumeAcc(
-    ok: true,
-    has_first: true,
-    first_ur: opt_ur,
-    first_pos: pos,
-    has_multi: false,
-    gamma_nid: -1,
-    gamma_pos: 0,
-    branches: acc.branches,
-  )
-};
+} else { acc with { has_first = true, first_ur = opt_ur, first_pos = pos } };
 
 /// Summarizes all consuming sites in [use_sites], rejecting multi-path conflicts.
-///
-/// Mirrors `unique_alias::summarize_consuming_sites`.
-///
-/// ## Params
-/// - [m]: Owning `ZirModule`.
-/// - [def_reg]: Defining `RegionId`.
-/// - [def_scope]: Non-branch owner of [def_reg].
-/// - [use_sites]: Recorded [UseSite] list for the unique value.
-/// - [owners]: Precomputed [RegionOwners].
-///
-/// ## Returns
-/// `#some(ConsumeSummary)` when consuming sites do not conflict, else `#none`.
 local summarize_consuming_sites(
-  m: ZirModule,
   def_reg: int,
   def_scope: int,
   use_sites: [UseSite],
   owners: RegionOwners,
 ) -> #some(ConsumeSummary) | #none {
+  empty_tree = ConsumeTree(nodes: [], root: -1);
   init_acc = ConsumeAcc(
     ok: true,
     has_first: false,
     first_ur: #none,
     first_pos: 0,
-    has_multi: false,
-    gamma_nid: -1,
-    gamma_pos: 0,
-    branches: Map(),
+    has_tree: false,
+    tree: empty_tree,
   );
   fin = loop i {
     initial acc = init_acc;
@@ -292,35 +256,78 @@ local summarize_consuming_sites(
     site = use_sites[i] else #outOfBounds -> #borrowed(-1, 0);
     if site is #consuming {
       acc' = match site {
-        #consuming(opt_ur, pos) -> step_consume_acc(m, def_reg, def_scope, opt_ur, pos, owners, acc),
+        #consuming(opt_ur, pos) -> step_consume_acc(def_reg, def_scope, opt_ur, pos, owners, acc),
       };
     };
     acc'
   };
-  if !fin.ok { #none } else if fin.has_multi {
-    #some(#gammaBranches(fin.gamma_nid, fin.gamma_pos, fin.branches))
-  } else if !fin.has_first { #some(#none) } else {
+  if !fin.ok { #none } else if fin.has_tree { #some(#gammaTree(fin.tree)) } else if !fin.has_first {
+    #some(#none)
+  } else {
     match fin.first_ur {
       #none -> #some(#none),
       #some(ur) -> if get_int(owners.non_branch_owner, ur, -1) != def_scope { #none } else {
-        #some(#single(ur, fin.first_pos))
+        match gamma_path_to_def(owners, def_reg, def_scope, #some(ur)) {
+          #some(path) -> {
+            (nodes0, root0) = append_consume_chain([], path, 0, fin.first_pos);
+            #some(#gammaTree(ConsumeTree(nodes: nodes0, root: root0)))
+          },
+          #none -> #some(#single(ur, fin.first_pos)),
+        }
       },
     }
   }
 }
 
+/// Returns `true` iff borrowed read `(r_path, pos_read)` strictly precedes [tree].
+local read_safe_before_tree(tree: ConsumeTree, r_path: [CtrlStep], pos_read: int) -> bool {
+  def = CtrlStep(nid: -1, branch: -1, pos: 0);
+  r = loop {
+    initial .cur = tree.root;
+    initial .depth = 0;
+    initial .done = false;
+    initial .safe = false;
+    while !done;
+    if cur < 0 || cur >= tree.nodes.len {
+      done' = true;
+    } else {
+      nd = tree.nodes[cur] else #outOfBounds -> #leaf(0);
+      match nd {
+        #leaf(p_c) -> {
+          safe' = if depth >= r_path.len { pos_read < p_c } else {
+            step = r_path[depth] else #outOfBounds -> def;
+            step.pos < p_c
+          };
+          done' = true;
+        },
+        #gammaSplit(g_nid, g_pos, branches) -> if depth >= r_path.len {
+          safe' = pos_read < g_pos;
+          done' = true;
+        } else {
+          step = r_path[depth] else #outOfBounds -> def;
+          if step.nid != g_nid {
+            safe' = step.pos < g_pos;
+            done' = true;
+          } else if step.branch < 0 {
+            done' = true;
+          } else {
+            sub = branches.get(step.branch) else #notFound -> -1;
+            if sub < 0 {
+              safe' = true;
+              done' = true;
+            } else {
+              cur' = sub;
+              depth' = depth + 1;
+            };
+          };
+        },
+      };
+    };
+  };
+  r.safe
+}
+
 /// Returns `true` iff borrowed read `(r_read, pos_read)` strictly precedes a single consume.
-///
-/// ## Params
-/// - [def_reg]: Defining `RegionId`.
-/// - [r_read]: Borrowed read `RegionId`.
-/// - [pos_read]: Topological position of the borrowed read.
-/// - [r_c]: Consuming `RegionId`.
-/// - [p_c]: Consuming position.
-/// - [owners]: Precomputed [RegionOwners].
-///
-/// ## Returns
-/// `true` iff ordering is provably safe.
 local borrowed_before_single(
   def_reg: int,
   r_read: int,
@@ -328,93 +335,37 @@ local borrowed_before_single(
   r_c: int,
   p_c: int,
   owners: RegionOwners,
-) -> bool = if r_read == r_c { pos_read < p_c } else if get_int(owners.parent_ctrl_reg, r_read, -1) == r_c {
-  get_int(owners.parent_ctrl_pos, r_read, 0) < p_c
-} else if get_int(owners.parent_ctrl_reg, r_c, -1) == r_read {
-  pos_read < get_int(owners.parent_ctrl_pos, r_c, 0)
-} else {
-  match ctrl_in_reg(owners, r_read, def_reg) {
+) -> bool = match ctrl_path_to_def(owners, r_read, def_reg) {
+  #none -> false,
+  #some(rp) -> match ctrl_path_to_def(owners, r_c, def_reg) {
     #none -> false,
-    #some(rc_read) -> match ctrl_in_reg(owners, r_c, def_reg) {
-      #none -> false,
-      #some(rc_c) -> {
-        disjoint_gamma = rc_read.nid == rc_c.nid
-          && match rc_read.branch {
-            #none -> false,
-            #some(rb) -> match rc_c.branch { #none -> true, #some(cb) -> rb != cb },
-          };
-        disjoint_gamma || rc_read.pos < rc_c.pos
-      },
-    },
-  }
-};
-
-/// Returns `true` iff borrowed read `(r_read, pos_read)` strictly precedes `#gamma` consumes.
-///
-/// ## Params
-/// - [def_reg]: Defining `RegionId`.
-/// - [r_read]: Borrowed read `RegionId`.
-/// - [pos_read]: Topological position of the borrowed read.
-/// - [g_c]: Owning `#gamma` `NodeId`.
-/// - [g_c_pos]: Position of [g_c] inside [def_reg].
-/// - [branches]: Map from branch index to consuming position.
-/// - [owners]: Precomputed [RegionOwners].
-///
-/// ## Returns
-/// `true` iff ordering is provably safe across all branches.
-local borrowed_before_gamma(
-  def_reg: int,
-  r_read: int,
-  pos_read: int,
-  g_c: int,
-  g_c_pos: int,
-  branches: Map(int, int),
-  owners: RegionOwners,
-) -> bool = if r_read == def_reg { pos_read < g_c_pos } else {
-  match ctrl_in_reg(owners, r_read, def_reg) {
-    #some(rc_read) -> if rc_read.nid == g_c {
-      match rc_read.branch {
-        #none -> false,
-        #some(bi_r) -> {
-          pc = branches.get(bi_r) else #notFound -> -1;
-          pc < 0 || pos_read < pc
-        },
-      }
-    } else { rc_read.pos < g_c_pos },
-    #none -> {
-      p_reg = get_int(owners.parent_ctrl_reg, r_read, -1);
-      p_pos = get_int(owners.parent_ctrl_pos, r_read, 0);
-      if p_reg < 0 { false } else {
-        match ctrl_in_reg(owners, p_reg, def_reg) {
-          #some(rc_p) -> if rc_p.nid == g_c {
-            match rc_p.branch {
-              #none -> false,
-              #some(bi_r) -> {
-                pc = branches.get(bi_r) else #notFound -> -1;
-                pc < 0 || p_pos < pc
-              },
-            }
-          } else { false },
-          #none -> false,
-        }
+    #some(cp) -> {
+      def = CtrlStep(nid: -1, branch: -1, pos: 0);
+      idx = loop i {
+        initial .k = 0;
+        while i < rp.len && i < cp.len && k == i;
+        rs = rp[i] else #outOfBounds -> def;
+        cs = cp[i] else #outOfBounds -> def;
+        if rs.nid == cs.nid && rs.branch == cs.branch && rs.pos == cs.pos {
+          k' = i + 1;
+        };
+      }.k;
+      if idx >= rp.len && idx >= cp.len { pos_read < p_c } else if idx >= rp.len {
+        cs = cp[idx] else #outOfBounds -> def;
+        pos_read < cs.pos
+      } else if idx >= cp.len {
+        rs = rp[idx] else #outOfBounds -> def;
+        rs.pos < p_c
+      } else {
+        rs = rp[idx] else #outOfBounds -> def;
+        cs = cp[idx] else #outOfBounds -> def;
+        rs.nid == cs.nid && rs.branch >= 0 && rs.branch != cs.branch || rs.pos < cs.pos
       }
     },
-  }
+  },
 };
 
 /// Returns `true` iff a borrowed read at `(r_read, pos_read)` strictly precedes [summary].
-///
-/// Mirrors `unique_alias::borrowed_read_safe_before`.
-///
-/// ## Params
-/// - [def_reg]: Defining `RegionId`.
-/// - [r_read]: Borrowed read `RegionId`.
-/// - [pos_read]: Topological position of the borrowed read.
-/// - [summary]: Summarized consuming site(s).
-/// - [owners]: Precomputed [RegionOwners].
-///
-/// ## Returns
-/// `true` iff execution order guarantees the borrow finishes before any consume.
 local borrowed_read_safe_before(
   def_reg: int,
   r_read: int,
@@ -424,29 +375,15 @@ local borrowed_read_safe_before(
 ) -> bool = match summary {
   #none -> true,
   #single(r_c, p_c) -> borrowed_before_single(def_reg, r_read, pos_read, r_c, p_c, owners),
-  #gammaBranches(g_c, g_c_pos, branches) -> borrowed_before_gamma(
-    def_reg,
-    r_read,
-    pos_read,
-    g_c,
-    g_c_pos,
-    branches,
-    owners,
-  ),
+  #gammaTree(tree) -> match ctrl_path_to_def(owners, r_read, def_reg) {
+    #none -> false,
+    #some(rp) -> read_safe_before_tree(tree, rp, pos_read),
+  },
 };
 
 /// Returns `true` iff [use_sites] of unique value [vid] conflict along any execution path.
 ///
 /// Mirrors `unique_alias::unique_use_sites_conflict`.
-///
-/// ## Params
-/// - [m]: Owning `ZirModule`.
-/// - [vid]: Target `ValueId`.
-/// - [use_sites]: Collected [UseSite] entries for [vid].
-/// - [owners]: Precomputed [RegionOwners].
-///
-/// ## Returns
-/// `true` iff [vid] cannot safely retain `AliasClass::Unique`.
 unique_use_sites_conflict(m: ZirModule, vid: int, use_sites: [UseSite], owners: RegionOwners) -> bool = if vid
   < 0
   || vid >= m.values.len { false } else {
@@ -455,7 +392,7 @@ unique_use_sites_conflict(m: ZirModule, vid: int, use_sites: [UseSite], owners: 
   def_scope = get_int(owners.non_branch_owner, def_reg, -1);
   if def_scope < 0 { true } else {
     def_lam = get_int(owners.lambda_owner, def_reg, -1);
-    match summarize_consuming_sites(m, def_reg, def_scope, use_sites, owners) {
+    match summarize_consuming_sites(def_reg, def_scope, use_sites, owners) {
       #none -> true,
       #some(summary) -> loop i {
         initial conflict = false;

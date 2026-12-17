@@ -153,14 +153,19 @@ local set_seed_row(seeds0: [[StaticCard]], fid: int, sig: [StaticCard]) -> [[Sta
   if fid >= 0 && fid < padded.len { padded.set(fid, sig) else #outOfBounds -> [] } else { padded }
 }
 
-/// Runs one speculative `O(V + E)` batch clone + rewrite + RC + memory-plan trial.
-local run_batch_trial(base_module: ZirModule, candidates: [SpecCandidate], allow_self_rec: [bool]) -> #none
-  | #some(BatchTrial) {
+/// Intermediate clone record between Phase 1 (cloning) and Phase 2 (call-site rewriting).
+struct PendingClone { cand_idx: int, spec_fid: int, self_rec: int }
+
+/// Phase 1: clones every candidate from untouched base bodies before any call-site rewrites.
+local clone_all_candidates(base_module: ZirModule, candidates: [SpecCandidate], allow_self_rec: [bool]) -> (
+  ZirModule,
+  [PendingClone],
+  int,
+) {
   def_c = SpecCandidate(base_func: 0, param_sig: [], call_sites: []);
   r = loop idx {
     initial .trial = base_module;
-    initial .seeds: [[StaticCard]] = [];
-    initial .applied: [AppliedClone] = [];
+    initial .cloned: [PendingClone] = [];
     initial .failed = 0;
     while idx < candidates.len;
     cand = candidates[idx] else #outOfBounds -> def_c;
@@ -169,25 +174,46 @@ local run_batch_trial(base_module: ZirModule, candidates: [SpecCandidate], allow
         failed' = failed + 1;
       },
       #some((m1, spec_fid, spec_body)) -> {
-        rw = rewrite_call_sites(m1, cand.call_sites, cand.base_func, spec_fid);
         allow_sr = allow_self_rec[idx] else #outOfBounds -> false;
-        (m3, srec) = if allow_sr {
-          sr = remap_self_recursive_calls(rw.module, spec_body, cand.base_func, spec_fid);
+        (m2, srec) = if allow_sr {
+          sr = remap_self_recursive_calls(m1, spec_body, cand.base_func, spec_fid);
           (sr.module, sr.count)
-        } else { (rw.module, 0) };
-        entry = RcSpecCloneEntry(
-          base_func: cand.base_func,
-          spec_func: spec_fid,
-          param_sig: cand.param_sig,
-          self_recursive_remapped: srec > 0,
-        );
-        trial' = m3;
-        seeds' = set_seed_row(seeds, spec_fid, cand.param_sig);
-        applied' = applied.push(AppliedClone(cand_idx: idx, entry:, rewritten: rw.count, self_rec: srec));
+        } else { (m1, 0) };
+        trial' = m2;
+        cloned' = cloned.push(PendingClone(cand_idx: idx, spec_fid:, self_rec: srec));
       },
     };
   };
-  if r.applied.len == 0 { #none } else {
+  (r.trial, r.cloned, r.failed)
+}
+
+/// Runs one speculative `O(V + E)` batch clone + rewrite + RC + memory-plan trial.
+local run_batch_trial(base_module: ZirModule, candidates: [SpecCandidate], allow_self_rec: [bool]) -> #none
+  | #some(BatchTrial) {
+  (m_cloned, cloned, failed) = clone_all_candidates(base_module, candidates, allow_self_rec);
+  if cloned.len == 0 { #none } else {
+    def_c = SpecCandidate(base_func: 0, param_sig: [], call_sites: []);
+    def_p = PendingClone(cand_idx: 0, spec_fid: 0, self_rec: 0);
+    r = loop j {
+      initial .trial = m_cloned;
+      initial .seeds: [[StaticCard]] = [];
+      initial .applied: [AppliedClone] = [];
+      while j < cloned.len;
+      pc = cloned[j] else #outOfBounds -> def_p;
+      cand = candidates[pc.cand_idx] else #outOfBounds -> def_c;
+      rw = rewrite_call_sites(trial, cand.call_sites, cand.base_func, pc.spec_fid);
+      entry = RcSpecCloneEntry(
+        base_func: cand.base_func,
+        spec_func: pc.spec_fid,
+        param_sig: cand.param_sig,
+        self_recursive_remapped: pc.self_rec > 0,
+      );
+      trial' = rw.module;
+      seeds' = set_seed_row(seeds, pc.spec_fid, cand.param_sig);
+      applied' = applied.push(
+        AppliedClone(cand_idx: pc.cand_idx, entry:, rewritten: rw.count, self_rec: pc.self_rec),
+      );
+    };
     match validate_module(r.trial) {
       #err(_) -> #none,
       #ok -> match plan_module_rc(r.trial) {
@@ -201,7 +227,7 @@ local run_batch_trial(base_module: ZirModule, candidates: [SpecCandidate], allow
               memory_plan: mem_plan,
               seeds: r.seeds,
               applied: r.applied,
-              failed_clones: r.failed,
+              failed_clones: failed,
             ),
           )
         },
