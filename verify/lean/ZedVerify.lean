@@ -19271,3 +19271,1447 @@ info: 'ZedVerify.SymBceBounds.neg_ctrl_rev_cursor_underflow' does not depend on 
 #print axioms ZedVerify.SymBceBounds.neg_ctrl_rev_cursor_underflow
 
 end ZedVerify.SymBceBounds
+
+/-
+  ZedVerify.OutcomeDisjointRestitution — Machine-checked Lean 4 soundness proofs
+  for Outcome-Disjoint Ownership Restitution in fallible collection primitives:
+  * Ownership/RC transition system (`rc = 1` -> `Ok(v')` in-place reuse vs
+    `Err(tag)` for `tag ∈ untouched` retaining `rc = 1` and exact value),
+  * `ElseHandle` with explicit error arms + optional wildcard `default_arm`
+    gated by static outcome summary `(possibleAtoms, mayReturnUnknown)`,
+  * Soundness of `canRestituteDefault` for Ok, explicit Err, and default arms
+    (live `rc = 1`, exact value preserved, net RC delta = 0, no UAF/double-free),
+  * Fail-closed negative controls dropping `!mayReturnUnknown` or dropping
+    `(possibleAtoms \ covered) ⊆ untouched`,
+  * Monotone outcome summary join and multi-stage pipeline chain composition.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.OutcomeDisjointRestitution
+
+/-- Abstract heap slot state for a uniquely-owned collection value. -/
+inductive SlotState where
+  | live (val : Nat) (rc : Nat)
+  | freed
+  | corrupted
+  deriving DecidableEq, Repr
+
+/-- Outcome of a fallible collection primitive (`Ok(newVal)` or `Err(tag)`). -/
+inductive PrimOutcome where
+  | ok (newVal : Nat)
+  | err (tag : Nat)
+  deriving DecidableEq, Repr
+
+/-- Static outcome summary of a fallible primitive or stage. -/
+structure OutcomeSummary where
+  possibleAtoms : List Nat
+  mayReturnUnknown : Bool
+  deriving DecidableEq, Repr
+
+/-- `else` handler structure with explicit covered error tags and optional default arm. -/
+structure ElseHandle where
+  coveredTags : List Nat
+  hasDefaultArm : Bool
+  deriving DecidableEq, Repr
+
+/-- Soundness predicate: every runtime error tag is accounted for by the summary. -/
+def summarySound (s : OutcomeSummary) (tag : Nat) : Prop :=
+  s.mayReturnUnknown = true ∨ tag ∈ s.possibleAtoms
+
+/-- Executable static gate authorizing ownership restitution on the wildcard `default_arm`. -/
+def canRestituteDefault (s : OutcomeSummary) (covered untouched : List Nat) : Bool :=
+  !s.mayReturnUnknown &&
+  s.possibleAtoms.all (fun t => covered.contains t || untouched.contains t)
+
+/-- Primitive execution transition from a uniquely-owned `rc = 1` input slot. -/
+def execFalliblePrim (untouched : List Nat) (slot : SlotState) (out : PrimOutcome) : SlotState :=
+  match slot, out with
+  | SlotState.live _ 1, PrimOutcome.ok v' => SlotState.live v' 1
+  | SlotState.live v 1, PrimOutcome.err tag =>
+      if untouched.contains tag then SlotState.live v 1 else SlotState.freed
+  | _, _ => SlotState.corrupted
+
+/-- Attempting ownership restitution of a slot after primitive execution.
+    Restituting a `freed` slot causes use-after-free (`corrupted`). -/
+def restituteSlot (slot : SlotState) : SlotState :=
+  match slot with
+  | SlotState.live v rc => if rc ≥ 1 then SlotState.live v rc else SlotState.corrupted
+  | SlotState.freed => SlotState.corrupted
+  | SlotState.corrupted => SlotState.corrupted
+
+/-- Net RC delta relative to an initial `rc = 1` slot (`some 0` when live with `rc = 1`). -/
+def netRcDeltaFromOne (slot : SlotState) : Option Int :=
+  match slot with
+  | SlotState.live _ rc => some ((rc : Int) - 1)
+  | SlotState.freed => none
+  | SlotState.corrupted => none
+
+/-- Full `ElseHandle` transition with gated `default_arm` restitution. -/
+def execElseHandle
+    (s : OutcomeSummary) (h : ElseHandle) (untouched : List Nat)
+    (v : Nat) (out : PrimOutcome) : SlotState :=
+  let post := execFalliblePrim untouched (SlotState.live v 1) out
+  match out with
+  | PrimOutcome.ok _ => post
+  | PrimOutcome.err tag =>
+      if h.coveredTags.contains tag then
+        if untouched.contains tag then restituteSlot post else post
+      else if h.hasDefaultArm && canRestituteDefault s h.coveredTags untouched then
+        restituteSlot post
+      else
+        post
+
+/-- Monotone join of two outcome summaries. -/
+def joinSummary (a b : OutcomeSummary) : OutcomeSummary :=
+  { possibleAtoms := a.possibleAtoms ++ b.possibleAtoms
+    mayReturnUnknown := a.mayReturnUnknown || b.mayReturnUnknown }
+
+/-- Empty identity summary (no error atoms, no unknown atoms). -/
+def emptySummary : OutcomeSummary :=
+  { possibleAtoms := [], mayReturnUnknown := false }
+
+/-- Fold a list of stage summaries into a combined pipeline summary. -/
+def foldSummary (stages : List OutcomeSummary) : OutcomeSummary :=
+  stages.foldl joinSummary emptySummary
+
+/-- Theorem 1: On `Ok(v')`, a uniquely-owned `rc = 1` slot is reused in-place with
+    `rc = 1`, net RC delta = 0, and no UAF or double-free. -/
+theorem ok_path_inplace_reuse
+    (s : OutcomeSummary) (h : ElseHandle) (untouched : List Nat) (v v' : Nat) :
+    let st := execElseHandle s h untouched v (PrimOutcome.ok v')
+    st = SlotState.live v' 1 ∧
+    st ≠ SlotState.freed ∧
+    st ≠ SlotState.corrupted ∧
+    netRcDeltaFromOne st = some 0 := by
+  simp [execElseHandle, execFalliblePrim, netRcDeltaFromOne]
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.ok_path_inplace_reuse' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.ok_path_inplace_reuse
+
+/-- Theorem 2: On an explicit `Err(tag)` arm where `tag ∈ covered` and `tag ∈ untouched`,
+    the original `rc = 1` slot and exact value `v` are preserved with net RC delta = 0. -/
+theorem explicit_err_arm_preserves_live
+    (s : OutcomeSummary) (h : ElseHandle) (untouched : List Nat) (v tag : Nat)
+    (hcov : h.coveredTags.contains tag = true)
+    (hunt : untouched.contains tag = true) :
+    let st := execElseHandle s h untouched v (PrimOutcome.err tag)
+    st = SlotState.live v 1 ∧ netRcDeltaFromOne st = some 0 := by
+  simp only [execElseHandle, execFalliblePrim, hcov, hunt, ↓reduceIte, restituteSlot,
+             netRcDeltaFromOne, Nat.le_refl, Int.natCast_one, Int.sub_self, and_self]
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.explicit_err_arm_preserves_live' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.explicit_err_arm_preserves_live
+
+/-- Theorem 3: Core static-to-dynamic bridge: if `canRestituteDefault` holds,
+    `summarySound s tag`, and `tag` is not in `covered`, then `tag` is in `untouched`. -/
+theorem canRestituteDefault_implies_untouched
+    (s : OutcomeSummary) (covered untouched : List Nat) (tag : Nat)
+    (hgate : canRestituteDefault s covered untouched = true)
+    (hsound : summarySound s tag)
+    (huncov : covered.contains tag = false) :
+    untouched.contains tag = true := by
+  unfold canRestituteDefault at hgate
+  simp only [Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, Bool.or_eq_true] at hgate
+  obtain ⟨hnoUnk, hall⟩ := hgate
+  rcases hsound with hunk | hmem
+  · rw [hunk] at hnoUnk
+    contradiction
+  · have htag := hall tag hmem
+    rcases htag with hcov | hunt
+    · rw [hcov] at huncov
+      contradiction
+    · exact hunt
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.canRestituteDefault_implies_untouched' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.canRestituteDefault_implies_untouched
+
+/-- Theorem 4: Default-arm restitution soundness: whenever `canRestituteDefault` holds,
+    the summary is sound, and an unhandled error `tag ∉ covered` reaches `default_arm`,
+    the slot remains `live v 1` with exact value `v` and net RC delta = 0. -/
+theorem default_arm_restitution_sound
+    (s : OutcomeSummary) (h : ElseHandle) (untouched : List Nat) (v tag : Nat)
+    (hdef : h.hasDefaultArm = true)
+    (hgate : canRestituteDefault s h.coveredTags untouched = true)
+    (hsound : summarySound s tag)
+    (huncov : h.coveredTags.contains tag = false) :
+    let st := execElseHandle s h untouched v (PrimOutcome.err tag)
+    st = SlotState.live v 1 ∧
+    st ≠ SlotState.freed ∧
+    st ≠ SlotState.corrupted ∧
+    netRcDeltaFromOne st = some 0 := by
+  have hunt : untouched.contains tag = true :=
+    canRestituteDefault_implies_untouched s h.coveredTags untouched tag hgate hsound huncov
+  simp only [execElseHandle, execFalliblePrim, huncov, hunt, hdef, hgate, Bool.and_self,
+             Bool.false_eq_true, ↓reduceIte, restituteSlot, netRcDeltaFromOne, Nat.le_refl,
+             Int.natCast_one, Int.sub_self, ne_eq, reduceCtorEq, not_false_eq_true, and_self]
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.default_arm_restitution_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.default_arm_restitution_sound
+
+/-- Theorem 5 (Negative control): Dropping `!mayReturnUnknown` allows an unmodeled
+    runtime error tag `99 ∉ untouched` to free the slot; forcing restitution causes UAF
+    (`SlotState.corrupted`). `canRestituteDefault` rejects this fail-closed. -/
+theorem neg_ctrl_unknown_atom_uaf :
+    let s : OutcomeSummary := { possibleAtoms := [1], mayReturnUnknown := true }
+    let covered : List Nat := []
+    let untouched : List Nat := [1]
+    let tag : Nat := 99
+    summarySound s tag ∧
+    canRestituteDefault s covered untouched = false ∧
+    restituteSlot (execFalliblePrim untouched (SlotState.live 42 1) (PrimOutcome.err tag)) =
+      SlotState.corrupted := by
+  refine ⟨Or.inl rfl, ?_, ?_⟩
+  · decide
+  · decide
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.neg_ctrl_unknown_atom_uaf' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.neg_ctrl_unknown_atom_uaf
+
+/-- Theorem 6 (Negative control): Dropping `(possibleAtoms \ covered) ⊆ untouched`
+    allows uncovered consuming error tag `2` to free the slot; forcing restitution causes
+    UAF (`SlotState.corrupted`). `canRestituteDefault` rejects this fail-closed. -/
+theorem neg_ctrl_uncovered_non_untouched_uaf :
+    let s : OutcomeSummary := { possibleAtoms := [1, 2], mayReturnUnknown := false }
+    let covered : List Nat := [1]
+    let untouched : List Nat := [1]
+    let tag : Nat := 2
+    summarySound s tag ∧
+    covered.contains tag = false ∧
+    canRestituteDefault s covered untouched = false ∧
+    restituteSlot (execFalliblePrim untouched (SlotState.live 42 1) (PrimOutcome.err tag)) =
+      SlotState.corrupted := by
+  refine ⟨Or.inr (by decide), ?_, ?_, ?_⟩
+  · decide
+  · decide
+  · decide
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.neg_ctrl_uncovered_non_untouched_uaf' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.neg_ctrl_uncovered_non_untouched_uaf
+
+/-- Theorem 7: `joinSummary` is monotone with respect to `summarySound` on the left. -/
+theorem joinSummary_preserves_sound_left (a b : OutcomeSummary) (tag : Nat)
+    (ha : summarySound a tag) :
+    summarySound (joinSummary a b) tag := by
+  unfold summarySound joinSummary at *
+  rcases ha with hunk | hmem
+  · left
+    simp [hunk]
+  · right
+    exact List.mem_append_left b.possibleAtoms hmem
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.joinSummary_preserves_sound_left' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.joinSummary_preserves_sound_left
+
+/-- Theorem 8: `joinSummary` is monotone with respect to `summarySound` on the right. -/
+theorem joinSummary_preserves_sound_right (a b : OutcomeSummary) (tag : Nat)
+    (hb : summarySound b tag) :
+    summarySound (joinSummary a b) tag := by
+  unfold summarySound joinSummary at *
+  rcases hb with hunk | hmem
+  · left
+    simp [hunk]
+  · right
+    exact List.mem_append_right a.possibleAtoms hmem
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.joinSummary_preserves_sound_right' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.joinSummary_preserves_sound_right
+
+/-- Theorem 9: `canRestituteDefault` is closed under monotone `joinSummary`. -/
+theorem joinSummary_canRestitute_mono
+    (a b : OutcomeSummary) (covered untouched : List Nat)
+    (ha : canRestituteDefault a covered untouched = true)
+    (hb : canRestituteDefault b covered untouched = true) :
+    canRestituteDefault (joinSummary a b) covered untouched = true := by
+  unfold canRestituteDefault joinSummary at *
+  simp only [Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, Bool.or_eq_true,
+             Bool.or_eq_false_iff, List.mem_append] at *
+  refine ⟨⟨ha.1, hb.1⟩, ?_⟩
+  intro t ht
+  rcases ht with hta | htb
+  · exact ha.2 t hta
+  · exact hb.2 t htb
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.joinSummary_canRestitute_mono' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.joinSummary_canRestitute_mono
+
+/-- Theorem 10: Unknown-atom taint is absorbing under `joinSummary` (fail-closed). -/
+theorem joinSummary_unknown_absorbs
+    (a b : OutcomeSummary) (covered untouched : List Nat)
+    (hunk : a.mayReturnUnknown = true ∨ b.mayReturnUnknown = true) :
+    canRestituteDefault (joinSummary a b) covered untouched = false := by
+  unfold canRestituteDefault joinSummary
+  rcases hunk with ha | hb
+  · simp [ha]
+  · simp [hb]
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.joinSummary_unknown_absorbs' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.joinSummary_unknown_absorbs
+
+/-- Theorem 11: Two-stage fallible pipeline composition: if both stages satisfy
+    `canRestituteDefault` and their summaries are sound, then either stage failing
+    with an uncovered tag preserves a live `rc = 1` value on `default_arm`. -/
+theorem two_stage_chain_restitution_sound
+    (s1 s2 : OutcomeSummary) (h : ElseHandle) (untouched : List Nat)
+    (v0 v1 : Nat) (o1 o2 : PrimOutcome)
+    (hdef : h.hasDefaultArm = true)
+    (hg1 : canRestituteDefault s1 h.coveredTags untouched = true)
+    (hg2 : canRestituteDefault s2 h.coveredTags untouched = true)
+    (hs1 : ∀ t, o1 = PrimOutcome.err t → summarySound s1 t ∧ h.coveredTags.contains t = false)
+    (hs2 : ∀ t, o2 = PrimOutcome.err t → summarySound s2 t ∧ h.coveredTags.contains t = false) :
+    let st1 := execElseHandle s1 h untouched v0 o1
+    match o1 with
+    | PrimOutcome.err _ => st1 = SlotState.live v0 1 ∧ netRcDeltaFromOne st1 = some 0
+    | PrimOutcome.ok _ =>
+        let st2 := execElseHandle s2 h untouched v1 o2
+        match o2 with
+        | PrimOutcome.err _ => st2 = SlotState.live v1 1 ∧ netRcDeltaFromOne st2 = some 0
+        | PrimOutcome.ok v2 => st2 = SlotState.live v2 1 ∧ netRcDeltaFromOne st2 = some 0 := by
+  cases o1 with
+  | err t1 =>
+      obtain ⟨hsound1, huncov1⟩ := hs1 t1 rfl
+      have hres := default_arm_restitution_sound s1 h untouched v0 t1 hdef hg1 hsound1 huncov1
+      exact ⟨hres.1, hres.2.2.2⟩
+  | ok _ =>
+      cases o2 with
+      | err t2 =>
+          obtain ⟨hsound2, huncov2⟩ := hs2 t2 rfl
+          have hres := default_arm_restitution_sound s2 h untouched v1 t2 hdef hg2 hsound2 huncov2
+          exact ⟨hres.1, hres.2.2.2⟩
+      | ok v2 =>
+          have hres := ok_path_inplace_reuse s2 h untouched v1 v2
+          exact ⟨hres.1, hres.2.2.2⟩
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.two_stage_chain_restitution_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.two_stage_chain_restitution_sound
+
+/-- Helper lemma: `foldl joinSummary` preserves `canRestituteDefault` from any valid accumulator. -/
+theorem foldl_joinSummary_canRestitute
+    (stages : List OutcomeSummary) (acc : OutcomeSummary) (covered untouched : List Nat)
+    (hacc : canRestituteDefault acc covered untouched = true)
+    (hall : ∀ s ∈ stages, canRestituteDefault s covered untouched = true) :
+    canRestituteDefault (stages.foldl joinSummary acc) covered untouched = true := by
+  induction stages generalizing acc with
+  | nil => exact hacc
+  | cons hd tl ih =>
+      simp only [List.foldl_cons]
+      apply ih
+      · exact joinSummary_canRestitute_mono acc hd covered untouched hacc
+          (hall hd (List.mem_cons_self ..))
+      · intro s hs
+        exact hall s (List.mem_cons_of_mem hd hs)
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.foldl_joinSummary_canRestitute' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.foldl_joinSummary_canRestitute
+
+/-- Theorem 12: Multi-stage chain composition: if every stage in an arbitrary-length
+    pipeline satisfies `canRestituteDefault`, then `foldSummary stages` satisfies it too. -/
+theorem chain_fold_canRestitute_sound
+    (stages : List OutcomeSummary) (covered untouched : List Nat)
+    (hall : ∀ s ∈ stages, canRestituteDefault s covered untouched = true) :
+    canRestituteDefault (foldSummary stages) covered untouched = true := by
+  unfold foldSummary
+  apply foldl_joinSummary_canRestitute stages emptySummary covered untouched
+  · rfl
+  · exact hall
+/--
+info: 'ZedVerify.OutcomeDisjointRestitution.chain_fold_canRestitute_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.OutcomeDisjointRestitution.chain_fold_canRestitute_sound
+
+end ZedVerify.OutcomeDisjointRestitution
+
+/-
+  ZedVerify.SmallBytesRegPack — Machine-checked Lean 4 soundness proofs for
+  2-word `(ct : UInt64, cp : UInt64)` inline `SmallBytes` register bit-packing
+  of fixed-width binary structs (`len ≤ 14`):
+  * Byte-exact encode/decode round-trip for header `(tag, len)` and all 14
+    payload byte lanes across `(ct, cp)` for any `len ≤ 14`,
+  * Multi-byte field round-trips: `u8`, `u16` LE/BE, `u32` LE/BE, `u64` LE/BE,
+    `bool`, and fixed tag bytes,
+  * Exact-length framing rejection (`actualLen ≠ expectedLen` -> `#syntaxError`,
+    guaranteed in-bounds payload access when `expectedLen ≤ 14`),
+  * `U64` signed/unsigned boundary soundness (`vp ≥ 0` non-negative serialize
+    guard + `val < 2^63` inline `Int64` vs `BigInt` fallback preserving exact
+    integer value across `[0, 2^64 - 1]`).
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.SmallBytesRegPack
+
+/-- Two-word inline `SmallBytes` register pair `(ct, cp)`.
+    `ct` holds `[tag, len, b0, b1, b2, b3, b4, b5]` (bytes 0..7).
+    `cp` holds `[b6, b7, b8, b9, b10, b11, b12, b13]` (bytes 0..7). -/
+structure SmallBytesReg where
+  ct : UInt64
+  cp : UInt64
+  deriving DecidableEq, Repr
+
+/-- Extract byte `k` (0..7) from a 64-bit word. -/
+def getByte (w : Nat) (k : Nat) : Nat :=
+  (w / 2 ^ (8 * k)) % 256
+
+/-- Pack 8 bytes `b0..b7` (each `< 256`) into a single 64-bit natural word. -/
+def pack8Bytes (b0 b1 b2 b3 b4 b5 b6 b7 : Nat) : Nat :=
+  b0 +
+  b1 * 2 ^ 8 +
+  b2 * 2 ^ 16 +
+  b3 * 2 ^ 24 +
+  b4 * 2 ^ 32 +
+  b5 * 2 ^ 40 +
+  b6 * 2 ^ 48 +
+  b7 * 2 ^ 56
+
+/-- Pack header `(tag, len)` and 14 payload bytes `bs : Fin 14 → Nat` into `(ct, cp)`. -/
+def packSmallBytes (tag len : Nat) (bs : Fin 14 → Nat) : SmallBytesReg :=
+  let w0 := pack8Bytes tag len (bs ⟨0, by omega⟩) (bs ⟨1, by omega⟩)
+              (bs ⟨2, by omega⟩) (bs ⟨3, by omega⟩)
+              (bs ⟨4, by omega⟩) (bs ⟨5, by omega⟩)
+  let w1 := pack8Bytes (bs ⟨6, by omega⟩) (bs ⟨7, by omega⟩)
+              (bs ⟨8, by omega⟩) (bs ⟨9, by omega⟩)
+              (bs ⟨10, by omega⟩) (bs ⟨11, by omega⟩)
+              (bs ⟨12, by omega⟩) (bs ⟨13, by omega⟩)
+  { ct := UInt64.ofNat w0, cp := UInt64.ofNat w1 }
+
+/-- Decode the tag byte (byte 0 of `ct`). -/
+def decodeTag (r : SmallBytesReg) : Nat := getByte r.ct.toNat 0
+
+/-- Decode the length byte (byte 1 of `ct`). -/
+def decodeLen (r : SmallBytesReg) : Nat := getByte r.ct.toNat 1
+
+/-- Decode payload byte `i` (`0 ≤ i < 14`) from `(ct, cp)`. -/
+def decodePayloadByte (r : SmallBytesReg) (i : Fin 14) : Nat :=
+  if i.val < 6 then getByte r.ct.toNat (i.val + 2)
+  else getByte r.cp.toNat (i.val - 6)
+
+/-- Parse result for exact-length framing check. -/
+inductive FrameResult where
+  | ok (reg : SmallBytesReg)
+  | syntaxError
+  deriving DecidableEq, Repr
+
+/-- Exact-length framing validator for fixed-width inline structs (`expectedLen ≤ 14`). -/
+def validateFrame (r : SmallBytesReg) (expectedTag expectedLen : Nat) : FrameResult :=
+  if decodeTag r == expectedTag && decodeLen r == expectedLen && expectedLen ≤ 14 then
+    FrameResult.ok r
+  else
+    FrameResult.syntaxError
+
+/-- Multi-byte LE and BE field encoders/decoders (operating on bytes `< 256`). -/
+def decodeU16LE (b0 b1 : Nat) : Nat := b0 + b1 * 2 ^ 8
+def decodeU16BE (b0 b1 : Nat) : Nat := b0 * 2 ^ 8 + b1
+
+def decodeU32LE (b0 b1 b2 b3 : Nat) : Nat :=
+  b0 + b1 * 2 ^ 8 + b2 * 2 ^ 16 + b3 * 2 ^ 24
+
+def decodeU32BE (b0 b1 b2 b3 : Nat) : Nat :=
+  b0 * 2 ^ 24 + b1 * 2 ^ 16 + b2 * 2 ^ 8 + b3
+
+def decodeU64LE (b0 b1 b2 b3 b4 b5 b6 b7 : Nat) : Nat :=
+  pack8Bytes b0 b1 b2 b3 b4 b5 b6 b7
+
+def decodeU64BE (b0 b1 b2 b3 b4 b5 b6 b7 : Nat) : Nat :=
+  b0 * 2 ^ 56 + b1 * 2 ^ 48 + b2 * 2 ^ 40 + b3 * 2 ^ 32 +
+  b4 * 2 ^ 24 + b5 * 2 ^ 16 + b6 * 2 ^ 8 + b7
+
+/-- Zed runtime integer representation split at signed 64-bit boundary `2^63`. -/
+inductive ZedIntVal where
+  | inlineI64 (v : Int)
+  | heapBigInt (v : Nat)
+  deriving DecidableEq, Repr
+
+/-- Non-negative `U64` serialize guard (`0 ≤ vp < 2^64`). -/
+def serializeU64Guard (vp : Int) : Option Nat :=
+  if 0 ≤ vp ∧ vp < (2 ^ 64 : Int) then some vp.toNat else none
+
+/-- Deserialize unsigned 64-bit value into inline `Int64` (`< 2^63`) or `BigInt` (`≥ 2^63`). -/
+def decodeU64ToZedInt (val : Nat) : ZedIntVal :=
+  if val < 2 ^ 63 then ZedIntVal.inlineI64 ((val : Int))
+  else ZedIntVal.heapBigInt val
+
+/-- Exact mathematical integer value of a `ZedIntVal`. -/
+def zedIntValue (z : ZedIntVal) : Int :=
+  match z with
+  | ZedIntVal.inlineI64 v => v
+  | ZedIntVal.heapBigInt v => (v : Int)
+
+/-- Signed two's-complement interpretation of a 64-bit unsigned word. -/
+def asSignedI64 (val : Nat) : Int :=
+  if val < 2 ^ 63 then (val : Int) else (val : Int) - (2 ^ 64 : Int)
+
+/-- Theorem 1: `pack8Bytes` always fits strictly below `2^64` when all 8 bytes are `< 256`. -/
+theorem pack8Bytes_lt_pow64 (b0 b1 b2 b3 b4 b5 b6 b7 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256)
+    (h4 : b4 < 256) (h5 : b5 < 256) (h6 : b6 < 256) (h7 : b7 < 256) :
+    pack8Bytes b0 b1 b2 b3 b4 b5 b6 b7 < 2 ^ 64 := by
+  unfold pack8Bytes
+  omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.pack8Bytes_lt_pow64' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.pack8Bytes_lt_pow64
+
+/-- Theorem 2: Exact byte extraction for every lane `k < 8` of `pack8Bytes`. -/
+theorem pack8Bytes_getByte_roundtrip (b0 b1 b2 b3 b4 b5 b6 b7 : Nat)
+    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256)
+    (h4 : b4 < 256) (h5 : b5 < 256) (h6 : b6 < 256) (h7 : b7 < 256) :
+    let w := pack8Bytes b0 b1 b2 b3 b4 b5 b6 b7
+    getByte w 0 = b0 ∧ getByte w 1 = b1 ∧ getByte w 2 = b2 ∧ getByte w 3 = b3 ∧
+    getByte w 4 = b4 ∧ getByte w 5 = b5 ∧ getByte w 6 = b6 ∧ getByte w 7 = b7 := by
+  unfold pack8Bytes getByte
+  omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.pack8Bytes_getByte_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.pack8Bytes_getByte_roundtrip
+
+/-- Theorem 3: `SmallBytesReg` header `(tag, len)` round-trips losslessly for all
+    `tag < 256`, `len ≤ 14`, and byte-bounded payloads. -/
+theorem smallBytes_header_roundtrip (tag len : Nat) (bs : Fin 14 → Nat)
+    (htag : tag < 256) (hlen : len ≤ 14) (hbs : ∀ i : Fin 14, bs i < 256) :
+    let r := packSmallBytes tag len bs
+    decodeTag r = tag ∧ decodeLen r = len := by
+  have h0 := hbs ⟨0, by omega⟩; have h1 := hbs ⟨1, by omega⟩
+  have h2 := hbs ⟨2, by omega⟩; have h3 := hbs ⟨3, by omega⟩
+  have h4 := hbs ⟨4, by omega⟩; have h5 := hbs ⟨5, by omega⟩
+  have hw0 : pack8Bytes tag len (bs ⟨0, by omega⟩) (bs ⟨1, by omega⟩)
+      (bs ⟨2, by omega⟩) (bs ⟨3, by omega⟩) (bs ⟨4, by omega⟩) (bs ⟨5, by omega⟩) < 2 ^ 64 :=
+    pack8Bytes_lt_pow64 _ _ _ _ _ _ _ _ htag (by omega) h0 h1 h2 h3 h4 h5
+  dsimp only [packSmallBytes, decodeTag, decodeLen]
+  rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hw0]
+  unfold pack8Bytes getByte
+  omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.smallBytes_header_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.smallBytes_header_roundtrip
+
+/-- Theorem 4: Every payload byte lane `i : Fin 14` round-trips losslessly through
+    `(ct, cp)` for any `tag < 256`, `len ≤ 14`, and byte-bounded payload. -/
+theorem smallBytes_payload_roundtrip (tag len : Nat) (bs : Fin 14 → Nat) (i : Fin 14)
+    (htag : tag < 256) (hlen : len ≤ 14) (hbs : ∀ j : Fin 14, bs j < 256) :
+    decodePayloadByte (packSmallBytes tag len bs) i = bs i := by
+  have h0 := hbs ⟨0, by omega⟩; have h1 := hbs ⟨1, by omega⟩
+  have h2 := hbs ⟨2, by omega⟩; have h3 := hbs ⟨3, by omega⟩
+  have h4 := hbs ⟨4, by omega⟩; have h5 := hbs ⟨5, by omega⟩
+  have h6 := hbs ⟨6, by omega⟩; have h7 := hbs ⟨7, by omega⟩
+  have h8 := hbs ⟨8, by omega⟩; have h9 := hbs ⟨9, by omega⟩
+  have h10 := hbs ⟨10, by omega⟩; have h11 := hbs ⟨11, by omega⟩
+  have h12 := hbs ⟨12, by omega⟩; have h13 := hbs ⟨13, by omega⟩
+  have hw0 : pack8Bytes tag len (bs ⟨0, by omega⟩) (bs ⟨1, by omega⟩)
+      (bs ⟨2, by omega⟩) (bs ⟨3, by omega⟩) (bs ⟨4, by omega⟩) (bs ⟨5, by omega⟩) < 2 ^ 64 :=
+    pack8Bytes_lt_pow64 _ _ _ _ _ _ _ _ htag (by omega) h0 h1 h2 h3 h4 h5
+  have hw1 : pack8Bytes (bs ⟨6, by omega⟩) (bs ⟨7, by omega⟩) (bs ⟨8, by omega⟩)
+      (bs ⟨9, by omega⟩) (bs ⟨10, by omega⟩) (bs ⟨11, by omega⟩)
+      (bs ⟨12, by omega⟩) (bs ⟨13, by omega⟩) < 2 ^ 64 :=
+    pack8Bytes_lt_pow64 _ _ _ _ _ _ _ _ h6 h7 h8 h9 h10 h11 h12 h13
+  unfold decodePayloadByte packSmallBytes
+  rcases i with ⟨idx, hidx⟩
+  have hcases : idx = 0 ∨ idx = 1 ∨ idx = 2 ∨ idx = 3 ∨ idx = 4 ∨ idx = 5 ∨ idx = 6 ∨
+                idx = 7 ∨ idx = 8 ∨ idx = 9 ∨ idx = 10 ∨ idx = 11 ∨ idx = 12 ∨ idx = 13 := by
+    omega
+  rcases hcases with rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                     rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  · split <;> rename_i hlt
+    · dsimp only at hlt
+      first
+      | (exfalso; omega)
+      | (simp only [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hw0]; unfold pack8Bytes getByte; omega)
+    · dsimp only at hlt
+      first
+      | (exfalso; omega)
+      | (simp only [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hw1]; unfold pack8Bytes getByte; omega)
+/--
+info: 'ZedVerify.SmallBytesRegPack.smallBytes_payload_roundtrip' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.smallBytes_payload_roundtrip
+
+/-- Theorem 5: `u16` LE and BE encode/decode round-trip for all `v < 2^16`. -/
+theorem u16_le_be_roundtrip (v : Nat) (hv : v < 2 ^ 16) :
+    decodeU16LE (getByte v 0) (getByte v 1) = v ∧
+    decodeU16BE (getByte v 1) (getByte v 0) = v := by
+  unfold decodeU16LE decodeU16BE getByte
+  omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.u16_le_be_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.u16_le_be_roundtrip
+
+/-- Theorem 6: `u32` LE and BE encode/decode round-trip for all `v < 2^32`. -/
+theorem u32_le_be_roundtrip (v : Nat) (hv : v < 2 ^ 32) :
+    decodeU32LE (getByte v 0) (getByte v 1) (getByte v 2) (getByte v 3) = v ∧
+    decodeU32BE (getByte v 3) (getByte v 2) (getByte v 1) (getByte v 0) = v := by
+  unfold decodeU32LE decodeU32BE getByte
+  omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.u32_le_be_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.u32_le_be_roundtrip
+
+/-- Theorem 7: `u64` LE and BE encode/decode round-trip for all `v < 2^64`. -/
+theorem u64_le_be_roundtrip (v : Nat) (hv : v < 2 ^ 64) :
+    decodeU64LE (getByte v 0) (getByte v 1) (getByte v 2) (getByte v 3)
+                (getByte v 4) (getByte v 5) (getByte v 6) (getByte v 7) = v ∧
+    decodeU64BE (getByte v 7) (getByte v 6) (getByte v 5) (getByte v 4)
+                (getByte v 3) (getByte v 2) (getByte v 1) (getByte v 0) = v := by
+  unfold decodeU64LE decodeU64BE pack8Bytes getByte
+  omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.u64_le_be_roundtrip' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.u64_le_be_roundtrip
+
+/-- Theorem 8: Boolean field (`false ↦ 0`, `true ↦ 1`) round-trips through a byte lane. -/
+theorem bool_byte_roundtrip (b : Bool) :
+    ((if b then 1 else 0) % 256 != 0) = b := by
+  cases b <;> decide
+/--
+info: 'ZedVerify.SmallBytesRegPack.bool_byte_roundtrip' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.bool_byte_roundtrip
+
+/-- Theorem 9: Exact-length framing rejects any mismatched length (`actualLen ≠ expectedLen`)
+    with `FrameResult.syntaxError`, preventing OOB or truncated extraction. -/
+theorem framing_rejects_length_mismatch (r : SmallBytesReg) (expectedTag expectedLen : Nat)
+    (hmis : decodeLen r ≠ expectedLen) :
+    validateFrame r expectedTag expectedLen = FrameResult.syntaxError := by
+  unfold validateFrame
+  have hbeq : (decodeLen r == expectedLen) = false := beq_false_of_ne hmis
+  simp [hbeq]
+/--
+info: 'ZedVerify.SmallBytesRegPack.framing_rejects_length_mismatch' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.framing_rejects_length_mismatch
+
+/-- Theorem 10: Passing `validateFrame` guarantees `decodeLen r = expectedLen ≤ 14`, so every
+    field byte offset `off < expectedLen` is strictly in-bounds (`off < 14`). -/
+theorem framing_ok_guarantees_in_bounds (r : SmallBytesReg) (expectedTag expectedLen off : Nat)
+    (hok : validateFrame r expectedTag expectedLen = FrameResult.ok r)
+    (hoff : off < expectedLen) :
+    decodeTag r = expectedTag ∧ decodeLen r = expectedLen ∧ off < 14 := by
+  unfold validateFrame at hok
+  split at hok
+  · rename_i hcond
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hcond
+    omega
+  · contradiction
+/--
+info: 'ZedVerify.SmallBytesRegPack.framing_ok_guarantees_in_bounds' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.framing_ok_guarantees_in_bounds
+
+/-- Theorem 11: `U64` serialize guard rejects every negative integer (`vp < 0`) and
+    every overflow (`vp ≥ 2^64`), while preserving exact value for `0 ≤ vp < 2^64`. -/
+theorem u64_serialize_guard_sound (vp : Int) :
+    (vp < 0 → serializeU64Guard vp = none) ∧
+    ((2 ^ 64 : Int) ≤ vp → serializeU64Guard vp = none) ∧
+    (0 ≤ vp → vp < (2 ^ 64 : Int) →
+      ∃ n : Nat, serializeU64Guard vp = some n ∧ (n : Int) = vp ∧ n < 2 ^ 64) := by
+  unfold serializeU64Guard
+  refine ⟨?_, ?_, ?_⟩
+  · intro hneg
+    rw [ite_eq_right (by omega)]
+  · intro hovf
+    rw [ite_eq_right (by omega)]
+  · intro hlo hhi
+    rw [ite_eq_left ⟨hlo, hhi⟩]
+    exact ⟨vp.toNat, rfl, Int.toNat_of_nonneg hlo, by omega⟩
+/--
+info: 'ZedVerify.SmallBytesRegPack.u64_serialize_guard_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.u64_serialize_guard_sound
+
+/-- Theorem 12: `U64` deserialize inline-vs-`BigInt` split preserves exact integer value
+    across the entire `[0, 2^64 - 1]` range, placing `val < 2^63` in non-negative `inlineI64`
+    and `2^63 ≤ val < 2^64` in `heapBigInt`. -/
+theorem u64_decode_inline_vs_bigint_exact (val : Nat) (hval : val < 2 ^ 64) :
+    zedIntValue (decodeU64ToZedInt val) = (val : Int) ∧
+    (val < 2 ^ 63 →
+      decodeU64ToZedInt val = ZedIntVal.inlineI64 ((val : Int)) ∧
+      0 ≤ asSignedI64 val) ∧
+    (2 ^ 63 ≤ val →
+      decodeU64ToZedInt val = ZedIntVal.heapBigInt val ∧
+      asSignedI64 val < 0) := by
+  unfold decodeU64ToZedInt zedIntValue asSignedI64
+  refine ⟨?_, ?_, ?_⟩
+  · by_cases h : val < 2 ^ 63 <;> simp [h]
+  · intro hlt
+    simp [hlt]
+  · intro hge
+    have hnot : ¬ (val < 2 ^ 63) := by omega
+    simp only [hnot, ↓reduceIte, true_and]
+    omega
+/--
+info: 'ZedVerify.SmallBytesRegPack.u64_decode_inline_vs_bigint_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.SmallBytesRegPack.u64_decode_inline_vs_bigint_exact
+
+end ZedVerify.SmallBytesRegPack
+
+/-
+  ZedVerify.StrictIeeeUnroll4 — Machine-checked Lean 4 soundness proofs for
+  strict IEEE-754 bit-exact 4x counted-loop unrolling:
+  * Counted scalar loop `foldScalar step init i0 limit` for ARBITRARY
+    non-associative, non-commutative `step : α → Nat → α`,
+  * 4x-unrolled transformation (`limit > 3 ∧ i0 + 3 < limit` guard, main loop
+    executing 4 sequential left-to-right steps per iteration with `i' = i + 4`,
+    followed by scalar tail loop of `0..3` iterations),
+  * Exact bit-for-bit equivalence `foldUnroll4 step init i0 limit = foldScalar step init i0 limit`
+    for all `i0, limit : Nat` (including `limit ≤ i0` and `limit - i0 ∈ {0,1,2,3,4,5,7,8}`),
+  * Exact main-loop trip count `(limit - i0) / 4`, tail count `(limit - i0) % 4 < 4`,
+    and total step conservation `4 * main + tail = limit - i0`,
+  * Non-associative witness & negative control showing 4-way tree reassociation
+    diverges under rounding while strict sequential 4x unrolling is bit-exact.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.StrictIeeeUnroll4
+
+/-- Structural helper for counted scalar loop executing `n` iterations starting at `i`. -/
+def foldScalarAux {α : Type} (step : α → Nat → α) (acc : α) (i : Nat) : Nat → α
+  | 0 => acc
+  | n + 1 => foldScalarAux step (step acc i) (i + 1) n
+
+/-- Counted scalar loop over `[i0, limit)` in strict left-to-right order. -/
+def foldScalar {α : Type} (step : α → Nat → α) (init : α) (i0 limit : Nat) : α :=
+  foldScalarAux step init i0 (limit - i0)
+
+/-- 4x-unrolled main loop: while `i + 3 < limit`, executes 4 sequential left-to-right
+    steps and advances `i` by 4, returning `(finalAcc, finalIndex, mainTrips)`. -/
+def foldUnroll4Main {α : Type} (step : α → Nat → α) (acc : α) (i limit : Nat) :
+    α × Nat × Nat :=
+  if h : i + 3 < limit then
+    let acc1 := step acc i
+    let acc2 := step acc1 (i + 1)
+    let acc3 := step acc2 (i + 2)
+    let acc4 := step acc3 (i + 3)
+    let res := foldUnroll4Main step acc4 (i + 4) limit
+    (res.1, res.2.1, res.2.2 + 1)
+  else
+    (acc, i, 0)
+termination_by limit - i
+decreasing_by omega
+
+/-- Full 4x-unrolled loop: guarded main loop + scalar tail loop. -/
+def foldUnroll4 {α : Type} (step : α → Nat → α) (init : α) (i0 limit : Nat) : α :=
+  if limit > 3 ∧ i0 + 3 < limit then
+    let res := foldUnroll4Main step init i0 limit
+    foldScalar step res.1 res.2.1 limit
+  else
+    foldScalar step init i0 limit
+
+/-- Number of 4x-unrolled main-loop iterations executed for `[i0, limit)`. -/
+def unroll4MainTrips (i0 limit : Nat) : Nat :=
+  if limit > 3 ∧ i0 + 3 < limit then
+    (foldUnroll4Main (fun (_ : Unit) _ => ()) () i0 limit).2.2
+  else
+    0
+
+/-- Number of scalar tail-loop iterations executed after the main loop for `[i0, limit)`. -/
+def unroll4TailTrips (i0 limit : Nat) : Nat :=
+  if limit > 3 ∧ i0 + 3 < limit then
+    limit - (foldUnroll4Main (fun (_ : Unit) _ => ()) () i0 limit).2.1
+  else
+    limit - i0
+
+/-- Theorem 1: Splitting `foldScalarAux` across `a + b` consecutive iterations. -/
+theorem foldScalarAux_add {α : Type} (step : α → Nat → α) (acc : α) (i a b : Nat) :
+    foldScalarAux step acc i (a + b) =
+      foldScalarAux step (foldScalarAux step acc i a) (i + a) b := by
+  induction a generalizing acc i with
+  | zero =>
+      simp [foldScalarAux]
+  | succ k ih =>
+      have hsucc : k + 1 + b = (k + b) + 1 := by omega
+      rw [hsucc]
+      simp only [foldScalarAux]
+      rw [ih (step acc i) (i + 1)]
+      have hidx : i + 1 + k = i + (k + 1) := by omega
+      rw [hidx]
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldScalarAux_add' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldScalarAux_add
+
+/-- Theorem 2: Unrolling 4 strict sequential steps off the front of `foldScalarAux`. -/
+theorem foldScalarAux_four {α : Type} (step : α → Nat → α) (acc : α) (i n : Nat) :
+    foldScalarAux step acc i (n + 4) =
+      foldScalarAux step
+        (step (step (step (step acc i) (i + 1)) (i + 2)) (i + 3))
+        (i + 4) n := by
+  rfl
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldScalarAux_four' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldScalarAux_four
+
+/-- Theorem 3: Main-loop invariant: running `foldUnroll4Main` followed by the scalar tail
+    from its exit index equals `foldScalar` from the entry index, for ANY `step`. -/
+theorem foldUnroll4Main_spec {α : Type} (step : α → Nat → α) (acc : α) (i limit : Nat) :
+    let res := foldUnroll4Main step acc i limit
+    foldScalar step res.1 res.2.1 limit = foldScalar step acc i limit := by
+  generalize hd : limit - i = d
+  induction d using Nat.strongRecOn generalizing acc i with
+  | ind d ih =>
+      unfold foldUnroll4Main
+      split
+      · rename_i hlt
+        dsimp only
+        have hstep : limit - (i + 4) < d := by omega
+        have hrec := ih (limit - (i + 4)) hstep
+          (step (step (step (step acc i) (i + 1)) (i + 2)) (i + 3)) (i + 4) rfl
+        rw [hrec]
+        unfold foldScalar
+        have hsub : limit - i = (limit - (i + 4)) + 4 := by omega
+        rw [hsub]
+        rfl
+      · rfl
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldUnroll4Main_spec' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldUnroll4Main_spec
+
+/-- Theorem 4 (Master Equivalence): For ALL types `α`, ALL arbitrary (non-associative,
+    non-commutative) `step : α → Nat → α`, ALL `init`, and ALL `i0, limit : Nat`,
+    `foldUnroll4` is bit-for-bit identical to `foldScalar`. -/
+theorem foldUnroll4_eq_foldScalar {α : Type} (step : α → Nat → α) (init : α) (i0 limit : Nat) :
+    foldUnroll4 step init i0 limit = foldScalar step init i0 limit := by
+  unfold foldUnroll4
+  split
+  · exact foldUnroll4Main_spec step init i0 limit
+  · rfl
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldUnroll4_eq_foldScalar' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldUnroll4_eq_foldScalar
+
+/-- Theorem 5: Degenerate empty range (`limit ≤ i0`) returns `init` unchanged. -/
+theorem foldUnroll4_empty_when_le {α : Type} (step : α → Nat → α) (init : α) (i0 limit : Nat)
+    (hle : limit ≤ i0) :
+    foldUnroll4 step init i0 limit = init := by
+  rw [foldUnroll4_eq_foldScalar]
+  unfold foldScalar
+  have hzero : limit - i0 = 0 := Nat.sub_eq_zero_of_le hle
+  rw [hzero]
+  rfl
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldUnroll4_empty_when_le' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldUnroll4_empty_when_le
+
+/-- Theorem 6: Explicit boundary lengths `limit - i0 ∈ {0, 1, 2, 3, 4, 5, 7, 8}` all match
+    `foldScalar` identically for arbitrary `step`. -/
+theorem foldUnroll4_boundary_lengths {α : Type} (step : α → Nat → α) (init : α) (i0 : Nat) :
+    foldUnroll4 step init i0 (i0 + 0) = foldScalar step init i0 (i0 + 0) ∧
+    foldUnroll4 step init i0 (i0 + 1) = foldScalar step init i0 (i0 + 1) ∧
+    foldUnroll4 step init i0 (i0 + 2) = foldScalar step init i0 (i0 + 2) ∧
+    foldUnroll4 step init i0 (i0 + 3) = foldScalar step init i0 (i0 + 3) ∧
+    foldUnroll4 step init i0 (i0 + 4) = foldScalar step init i0 (i0 + 4) ∧
+    foldUnroll4 step init i0 (i0 + 5) = foldScalar step init i0 (i0 + 5) ∧
+    foldUnroll4 step init i0 (i0 + 7) = foldScalar step init i0 (i0 + 7) ∧
+    foldUnroll4 step init i0 (i0 + 8) = foldScalar step init i0 (i0 + 8) := by
+  refine ⟨foldUnroll4_eq_foldScalar .., foldUnroll4_eq_foldScalar ..,
+          foldUnroll4_eq_foldScalar .., foldUnroll4_eq_foldScalar ..,
+          foldUnroll4_eq_foldScalar .., foldUnroll4_eq_foldScalar ..,
+          foldUnroll4_eq_foldScalar .., foldUnroll4_eq_foldScalar ..⟩
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldUnroll4_boundary_lengths' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldUnroll4_boundary_lengths
+
+/-- Theorem 7: Main-loop exit state characterizes exact trip count `(limit - i) / 4`
+    and exact exit index `i + 4 * ((limit - i) / 4)`. -/
+theorem foldUnroll4Main_counts {α : Type} (step : α → Nat → α) (acc : α) (i limit : Nat) :
+    let res := foldUnroll4Main step acc i limit
+    res.2.2 = (limit - i) / 4 ∧
+    res.2.1 = i + 4 * ((limit - i) / 4) ∧
+    limit - res.2.1 = (limit - i) % 4 := by
+  generalize hd : limit - i = d
+  induction d using Nat.strongRecOn generalizing acc i with
+  | ind d ih =>
+      unfold foldUnroll4Main
+      split
+      · rename_i hlt
+        dsimp only
+        have hstep : limit - (i + 4) < d := by omega
+        have hrec := ih (limit - (i + 4)) hstep
+          (step (step (step (step acc i) (i + 1)) (i + 2)) (i + 3)) (i + 4) rfl
+        omega
+      · rename_i hge
+        dsimp only
+        omega
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.foldUnroll4Main_counts' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.foldUnroll4Main_counts
+
+/-- Theorem 8: Main-loop trip count is always exactly `(limit - i0) / 4`. -/
+theorem unroll4Main_trip_count (i0 limit : Nat) :
+    unroll4MainTrips i0 limit = (limit - i0) / 4 := by
+  unfold unroll4MainTrips
+  split
+  · exact (foldUnroll4Main_counts (fun (_ : Unit) _ => ()) () i0 limit).1
+  · rename_i hneg
+    omega
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.unroll4Main_trip_count' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.unroll4Main_trip_count
+
+/-- Theorem 9: Tail-loop iteration count is `(limit - i0) % 4` and strictly `< 4`. -/
+theorem unroll4Tail_trip_count_lt_four (i0 limit : Nat) :
+    unroll4TailTrips i0 limit = (limit - i0) % 4 ∧ unroll4TailTrips i0 limit < 4 := by
+  unfold unroll4TailTrips
+  split
+  · have hc := (foldUnroll4Main_counts (fun (_ : Unit) _ => ()) () i0 limit).2.2
+    omega
+  · rename_i hneg
+    omega
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.unroll4Tail_trip_count_lt_four' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.unroll4Tail_trip_count_lt_four
+
+/-- Theorem 10: Total iteration conservation: `4 * mainTrips + tailTrips = limit - i0`. -/
+theorem unroll4_total_steps_conserved (i0 limit : Nat) :
+    4 * unroll4MainTrips i0 limit + unroll4TailTrips i0 limit = limit - i0 := by
+  have hm := unroll4Main_trip_count i0 limit
+  have ht := (unroll4Tail_trip_count_lt_four i0 limit).1
+  omega
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.unroll4_total_steps_conserved' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.unroll4_total_steps_conserved
+
+/-- Non-associative rounding-style operator (models IEEE-754 rounding truncation). -/
+def roundAdd (a b : Nat) : Nat := (a + b) / 2
+
+/-- Theorem 11 (Negative control): Pairwise tree reassociation `roundAdd (roundAdd x0 x1)
+    (roundAdd x2 x3)` diverges from strict left-to-right `foldScalar`, whereas `foldUnroll4`
+    remains bit-for-bit identical to `foldScalar`. -/
+theorem neg_ctrl_reassoc_diverges_unroll4_exact :
+    let step : Nat → Nat → Nat := fun acc k => roundAdd acc (k * 3 + 1)
+    let scalar := foldScalar step 10 0 4
+    let unrolled := foldUnroll4 step 10 0 4
+    let treeReassoc := roundAdd (roundAdd (roundAdd 10 1) 4) (roundAdd 7 10)
+    unrolled = scalar ∧ treeReassoc ≠ scalar := by
+  refine ⟨foldUnroll4_eq_foldScalar .., ?_⟩
+  decide
+/--
+info: 'ZedVerify.StrictIeeeUnroll4.neg_ctrl_reassoc_diverges_unroll4_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.StrictIeeeUnroll4.neg_ctrl_reassoc_diverges_unroll4_exact
+
+end ZedVerify.StrictIeeeUnroll4
+
+/-
+  ZedVerify.FlatSlabBorrowedRetain — Machine-checked Lean 4 soundness proofs
+  for the `FlatSlab` allocator's intrusive freelist and Retain-on-Borrowed-Escape:
+  * Per-slot raw header words (`rc` when live, 8-byte-aligned intrusive `next`
+    pointer when freed), `live` set, `freelist` queue, and active `liveRefs`,
+  * Negative control: escaping a borrowed value without `RcInc` allows caller
+    `release` to drop `rc` to 0 and enqueue the slot onto `freelist` while a
+    live reference persists, corrupting 8-byte-aligned `next` via `±1` RC ops,
+  * Converse Retain-on-Borrowed-Escape soundness across arbitrary sequences of
+    `allocFresh`, `retainBorrowedEscape`, `releaseSlot`, `recycleSlot`, and
+    `drainFreelists`: `rc ≥ liveRefs > 0`, `live ∩ freelist = ∅`, and every
+    freelist `next` pointer stays 8-byte aligned.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.FlatSlabBorrowedRetain
+
+/-- Functional map update at a single slot address `k`. -/
+def upd (f : Nat → Nat) (k v : Nat) : Nat → Nat :=
+  fun x => if x == k then v else f x
+
+/-- Abstract state of a `FlatSlab` allocator with intrusive freelist headers. -/
+structure SlabState where
+  header : Nat → Nat
+  liveRefs : Nat → Nat
+  live : List Nat
+  freelist : List Nat
+  nextFresh : Nat
+
+/-- Empty initial `FlatSlab` state (first bump address is 8, 8-byte aligned). -/
+def initSlab : SlabState :=
+  { header := fun _ => 0, liveRefs := fun _ => 0, live := [], freelist := [], nextFresh := 8 }
+
+/-- Head of the freelist as an intrusive `next` pointer (0 = null sentinel). -/
+def freelistHeadPtr (fl : List Nat) : Nat :=
+  match fl with | [] => 0 | p :: _ => p
+
+/-- Core `FlatSlab` memory-safety invariant. -/
+structure SlabInv (st : SlabState) : Prop where
+  liveRcEqRefs : ∀ p ∈ st.live, st.header p = st.liveRefs p ∧ st.liveRefs p > 0
+  disjoint : ∀ p ∈ st.live, p ∉ st.freelist
+  freeNextAligned : ∀ p ∈ st.freelist, st.header p % 8 = 0
+  freeNoRefs : ∀ p ∈ st.freelist, st.liveRefs p = 0
+  liveAligned : ∀ p ∈ st.live, p % 8 = 0
+  freeAligned : ∀ p ∈ st.freelist, p % 8 = 0
+  liveNodup : st.live.Nodup
+  freeNodup : st.freelist.Nodup
+  nextFreshAligned : st.nextFresh % 8 = 0 ∧ st.nextFresh > 0
+  freshDisjoint : ∀ p, p ≥ st.nextFresh → p ∉ st.live ∧ p ∉ st.freelist
+
+/-- Allocate a fresh 8-byte-aligned slot from the bump frontier (`rc = 1, liveRefs = 1`). -/
+def allocFresh (st : SlabState) : SlabState :=
+  let p := st.nextFresh
+  { header := upd st.header p 1, liveRefs := upd st.liveRefs p 1
+    live := p :: st.live, freelist := st.freelist, nextFresh := p + 8 }
+
+/-- Retain a borrowed live slot before it escapes (increments both `rc` and `liveRefs`). -/
+def retainBorrowedEscape (st : SlabState) (p : Nat) : SlabState :=
+  if p ∈ st.live then
+    { st with
+      header := upd st.header p (st.header p + 1)
+      liveRefs := upd st.liveRefs p (st.liveRefs p + 1) }
+  else st
+
+/-- Release one reference to a live slot `p`. When `rc` drops to 0, moves `p` onto
+    `freelist` and stores the previous freelist head as its intrusive `next` pointer. -/
+def releaseSlot (st : SlabState) (p : Nat) : SlabState :=
+  if p ∈ st.live then
+    let newRc := st.header p - 1
+    let newRefs := st.liveRefs p - 1
+    if newRc == 0 then
+      { st with
+        header := upd st.header p (freelistHeadPtr st.freelist)
+        liveRefs := upd st.liveRefs p newRefs
+        live := st.live.erase p, freelist := p :: st.freelist }
+    else
+      { st with header := upd st.header p newRc, liveRefs := upd st.liveRefs p newRefs }
+  else st
+
+/-- Recycle the head slot from `freelist` back into `live` (`rc = 1, liveRefs = 1`). -/
+def recycleSlot (st : SlabState) : SlabState :=
+  match st.freelist with
+  | [] => st
+  | p :: rest =>
+      { st with
+        header := upd st.header p 1, liveRefs := upd st.liveRefs p 1
+        live := p :: st.live, freelist := rest }
+
+/-- Drain all freed slots from the freelist. -/
+def drainFreelists (st : SlabState) : SlabState := { st with freelist := [] }
+
+/-- Allocator operations for arbitrary execution traces. -/
+inductive SlabOp where
+  | allocFresh | retainBorrowedEscape (p : Nat) | releaseSlot (p : Nat)
+  | recycleSlot | drainFreelists
+  deriving DecidableEq, Repr
+
+/-- Execute one `SlabOp`. -/
+def stepOp (st : SlabState) (op : SlabOp) : SlabState :=
+  match op with
+  | SlabOp.allocFresh => allocFresh st
+  | SlabOp.retainBorrowedEscape p => retainBorrowedEscape st p
+  | SlabOp.releaseSlot p => releaseSlot st p
+  | SlabOp.recycleSlot => recycleSlot st
+  | SlabOp.drainFreelists => drainFreelists st
+
+/-- Execute a finite trace of `SlabOp`s. -/
+def execTrace (st : SlabState) (ops : List SlabOp) : SlabState := ops.foldl stepOp st
+
+/-- UNSAFE (buggy) borrowed escape without `RcInc`: used strictly for negative control. -/
+def unsafeEscapeNoRetain (st : SlabState) (p : Nat) : SlabState :=
+  { st with liveRefs := upd st.liveRefs p (st.liveRefs p + 1) }
+
+/-- Raw unguarded `±1` header word mutations (model dangling `RcInc`/`RcDec`). -/
+def rawHeaderInc (st : SlabState) (p : Nat) : SlabState :=
+  { st with header := upd st.header p (st.header p + 1) }
+
+def rawHeaderDec (st : SlabState) (p : Nat) : SlabState :=
+  { st with header := upd st.header p (st.header p - 1) }
+
+/-- Helper: `upd` at same key returns new value. -/
+theorem upd_self (f : Nat → Nat) (k v : Nat) : upd f k v k = v := by simp [upd]
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.upd_self' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.upd_self
+
+/-- Helper: `upd` at a distinct key preserves the prior value. -/
+theorem upd_ne (f : Nat → Nat) (k v x : Nat) (hne : x ≠ k) : upd f k v x = f x := by
+  unfold upd
+  have hb : (x == k) = false := beq_false_of_ne hne
+  simp [hb]
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.upd_ne' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.upd_ne
+
+/-- Theorem 1: Initial empty `FlatSlab` satisfies `SlabInv`. -/
+theorem initSlab_inv : SlabInv initSlab := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, List.nodup_nil, List.nodup_nil, by decide, ?_⟩
+  · intro _ h; cases h
+  · intro _ h; cases h
+  · intro _ h; cases h
+  · intro _ h; cases h
+  · intro _ h; cases h
+  · intro _ h; cases h
+  · intro _ _; exact ⟨by simp [initSlab], by simp [initSlab]⟩
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.initSlab_inv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.initSlab_inv
+
+/-- Theorem 2: `allocFresh` preserves `SlabInv`. -/
+theorem allocFresh_preserves_inv (st : SlabState) (h : SlabInv st) :
+    SlabInv (allocFresh st) := by
+  have hfresh := h.freshDisjoint st.nextFresh (Nat.le_refl _)
+  refine ⟨?_, ?_, ?_, ?_, ?_, h.freeAligned,
+          List.nodup_cons.mpr ⟨hfresh.1, h.liveNodup⟩, h.freeNodup, ?_, ?_⟩
+  · intro p hp
+    simp only [allocFresh, List.mem_cons] at hp ⊢
+    rcases hp with rfl | hmem
+    · simp [upd_self]
+    · have hne : p ≠ st.nextFresh := fun heq => hfresh.1 (heq ▸ hmem)
+      rw [upd_ne _ _ _ _ hne, upd_ne _ _ _ _ hne]; exact h.liveRcEqRefs p hmem
+  · intro p hp hfl
+    simp only [allocFresh, List.mem_cons] at hp hfl
+    rcases hp with rfl | hmem
+    · exact hfresh.2 hfl
+    · exact h.disjoint p hmem hfl
+  · intro p hp
+    have hne : p ≠ st.nextFresh := fun heq => hfresh.2 (heq ▸ hp)
+    simp only [allocFresh, upd_ne _ _ _ _ hne]; exact h.freeNextAligned p hp
+  · intro p hp
+    have hne : p ≠ st.nextFresh := fun heq => hfresh.2 (heq ▸ hp)
+    simp only [allocFresh, upd_ne _ _ _ _ hne]; exact h.freeNoRefs p hp
+  · intro p hp
+    simp only [allocFresh, List.mem_cons] at hp
+    rcases hp with rfl | hmem
+    · exact h.nextFreshAligned.1
+    · exact h.liveAligned p hmem
+  · have ha := h.nextFreshAligned; simp only [allocFresh]; omega
+  · intro p hp
+    simp only [allocFresh, List.mem_cons] at hp ⊢
+    have hd := h.freshDisjoint p (by omega)
+    refine ⟨fun hmem => ?_, hd.2⟩
+    rcases hmem with rfl | hrest
+    · omega
+    · exact hd.1 hrest
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.allocFresh_preserves_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.allocFresh_preserves_inv
+
+/-- Theorem 3: `retainBorrowedEscape` preserves `SlabInv`. -/
+theorem retainBorrowedEscape_preserves_inv (st : SlabState) (p : Nat) (h : SlabInv st) :
+    SlabInv (retainBorrowedEscape st p) := by
+  unfold retainBorrowedEscape
+  split
+  · rename_i hlive
+    refine ⟨?_, h.disjoint, ?_, ?_, h.liveAligned, h.freeAligned,
+            h.liveNodup, h.freeNodup, h.nextFreshAligned, h.freshDisjoint⟩
+    · intro q hq
+      by_cases hqp : q = p
+      · subst hqp; simp only [upd_self]; have hrc := h.liveRcEqRefs q hq; omega
+      · simp only [upd_ne _ _ _ _ hqp]; exact h.liveRcEqRefs q hq
+    · intro q hq
+      have hne : q ≠ p := fun heq => h.disjoint p hlive (heq ▸ hq)
+      simp only [upd_ne _ _ _ _ hne]; exact h.freeNextAligned q hq
+    · intro q hq
+      have hne : q ≠ p := fun heq => h.disjoint p hlive (heq ▸ hq)
+      simp only [upd_ne _ _ _ _ hne]; exact h.freeNoRefs q hq
+  · exact h
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.retainBorrowedEscape_preserves_inv' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.retainBorrowedEscape_preserves_inv
+
+/-- Theorem 4: `releaseSlot` preserves `SlabInv` (never frees while `liveRefs > 1`,
+    writes 8-byte-aligned intrusive `next` when `rc` hits 0). -/
+theorem releaseSlot_preserves_inv (st : SlabState) (p : Nat) (h : SlabInv st) :
+    SlabInv (releaseSlot st p) := by
+  unfold releaseSlot
+  split
+  · rename_i hlive
+    dsimp only
+    have hrc := h.liveRcEqRefs p hlive
+    split
+    · rename_i hzero
+      simp only [beq_iff_eq] at hzero
+      have hheadAligned : freelistHeadPtr st.freelist % 8 = 0 := by
+        cases hfl : st.freelist with
+        | nil => simp [freelistHeadPtr]
+        | cons hd _ => simp only [freelistHeadPtr]; exact h.freeAligned hd (hfl ▸ List.mem_cons_self ..)
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_, h.liveNodup.erase p,
+              List.nodup_cons.mpr ⟨h.disjoint p hlive, h.freeNodup⟩, h.nextFreshAligned, ?_⟩
+      · intro q hq
+        have hne : q ≠ p := (h.liveNodup.mem_erase_iff.mp hq).1
+        simp only [upd_ne _ _ _ _ hne]; exact h.liveRcEqRefs q (List.mem_of_mem_erase hq)
+      · intro q hq hfl
+        have hne : q ≠ p := (h.liveNodup.mem_erase_iff.mp hq).1
+        simp only [List.mem_cons] at hfl
+        rcases hfl with rfl | hrest
+        · exact hne rfl
+        · exact h.disjoint q (List.mem_of_mem_erase hq) hrest
+      · intro q hq
+        simp only [List.mem_cons] at hq
+        rcases hq with rfl | hrest
+        · simp only [upd_self]; exact hheadAligned
+        · have hne : q ≠ p := fun heq => h.disjoint p hlive (heq ▸ hrest)
+          simp only [upd_ne _ _ _ _ hne]; exact h.freeNextAligned q hrest
+      · intro q hq
+        simp only [List.mem_cons] at hq
+        rcases hq with rfl | hrest
+        · simp only [upd_self]; omega
+        · have hne : q ≠ p := fun heq => h.disjoint p hlive (heq ▸ hrest)
+          simp only [upd_ne _ _ _ _ hne]; exact h.freeNoRefs q hrest
+      · intro q hq; exact h.liveAligned q (List.mem_of_mem_erase hq)
+      · intro q hq
+        simp only [List.mem_cons] at hq
+        rcases hq with rfl | hrest
+        · exact h.liveAligned q hlive
+        · exact h.freeAligned q hrest
+      · intro q hge
+        have hd := h.freshDisjoint q hge
+        refine ⟨fun hm => hd.1 (List.mem_of_mem_erase hm), fun hm => ?_⟩
+        simp only [List.mem_cons] at hm
+        rcases hm with rfl | hrest
+        · exact hd.1 hlive
+        · exact hd.2 hrest
+    · rename_i hnz
+      simp only [beq_iff_eq] at hnz
+      refine ⟨?_, h.disjoint, ?_, ?_, h.liveAligned, h.freeAligned,
+              h.liveNodup, h.freeNodup, h.nextFreshAligned, h.freshDisjoint⟩
+      · intro q hq
+        by_cases hqp : q = p
+        · subst hqp; simp only [upd_self]; omega
+        · simp only [upd_ne _ _ _ _ hqp]; exact h.liveRcEqRefs q hq
+      · intro q hq
+        have hne : q ≠ p := fun heq => h.disjoint p hlive (heq ▸ hq)
+        simp only [upd_ne _ _ _ _ hne]; exact h.freeNextAligned q hq
+      · intro q hq
+        have hne : q ≠ p := fun heq => h.disjoint p hlive (heq ▸ hq)
+        simp only [upd_ne _ _ _ _ hne]; exact h.freeNoRefs q hq
+  · exact h
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.releaseSlot_preserves_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.releaseSlot_preserves_inv
+
+/-- Theorem 5: `recycleSlot` preserves `SlabInv`. -/
+theorem recycleSlot_preserves_inv (st : SlabState) (h : SlabInv st) :
+    SlabInv (recycleSlot st) := by
+  unfold recycleSlot
+  cases hfl : st.freelist with
+  | nil => exact h
+  | cons p rest =>
+      have hpInFl : p ∈ st.freelist := hfl ▸ List.mem_cons_self ..
+      have hpNotLive : p ∉ st.live := fun hl => h.disjoint p hl hpInFl
+      have hnd := h.freeNodup
+      rw [hfl, List.nodup_cons] at hnd
+      refine ⟨?_, ?_, ?_, ?_, ?_, ?_,
+              List.nodup_cons.mpr ⟨hpNotLive, h.liveNodup⟩, hnd.2, h.nextFreshAligned, ?_⟩
+      · intro q hq
+        simp only [List.mem_cons] at hq
+        rcases hq with rfl | hrest
+        · simp [upd_self]
+        · have hne : q ≠ p := fun heq => hpNotLive (heq ▸ hrest)
+          simp only [upd_ne _ _ _ _ hne]; exact h.liveRcEqRefs q hrest
+      · intro q hq hmem
+        simp only [List.mem_cons] at hq
+        rcases hq with rfl | hrest
+        · exact hnd.1 hmem
+        · exact h.disjoint q hrest (hfl ▸ List.mem_cons_of_mem p hmem)
+      · intro q hq
+        have hne : q ≠ p := fun heq => hnd.1 (heq ▸ hq)
+        simp only [upd_ne _ _ _ _ hne]
+        exact h.freeNextAligned q (hfl ▸ List.mem_cons_of_mem p hq)
+      · intro q hq
+        have hne : q ≠ p := fun heq => hnd.1 (heq ▸ hq)
+        simp only [upd_ne _ _ _ _ hne]
+        exact h.freeNoRefs q (hfl ▸ List.mem_cons_of_mem p hq)
+      · intro q hq
+        simp only [List.mem_cons] at hq
+        rcases hq with rfl | hrest
+        · exact h.freeAligned q hpInFl
+        · exact h.liveAligned q hrest
+      · intro q hq; exact h.freeAligned q (hfl ▸ List.mem_cons_of_mem p hq)
+      · intro q hge
+        have hd := h.freshDisjoint q hge
+        refine ⟨fun hm => ?_, fun hm => hd.2 (hfl ▸ List.mem_cons_of_mem p hm)⟩
+        simp only [List.mem_cons] at hm
+        rcases hm with rfl | hrest
+        · exact hd.2 hpInFl
+        · exact hd.1 hrest
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.recycleSlot_preserves_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.recycleSlot_preserves_inv
+
+/-- Theorem 6: `drainFreelists` preserves `SlabInv`. -/
+theorem drainFreelists_preserves_inv (st : SlabState) (h : SlabInv st) :
+    SlabInv (drainFreelists st) := by
+  refine ⟨h.liveRcEqRefs, ?_, ?_, ?_, h.liveAligned, ?_,
+          h.liveNodup, List.nodup_nil, h.nextFreshAligned, ?_⟩
+  · intro _ _ hm; cases hm
+  · intro _ hm; cases hm
+  · intro _ hm; cases hm
+  · intro _ hm; cases hm
+  · intro p hge; exact ⟨(h.freshDisjoint p hge).1, by simp [drainFreelists]⟩
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.drainFreelists_preserves_inv' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.drainFreelists_preserves_inv
+
+/-- Theorem 7 (Master Trace Theorem): Arbitrary sequences of `allocFresh`,
+    `retainBorrowedEscape`, `releaseSlot`, `recycleSlot`, and `drainFreelists`
+    preserve `SlabInv` inductively. -/
+theorem execTrace_preserves_inv (st : SlabState) (ops : List SlabOp) (h : SlabInv st) :
+    SlabInv (execTrace st ops) := by
+  induction ops generalizing st with
+  | nil => exact h
+  | cons op rest ih =>
+      simp only [execTrace, List.foldl_cons]
+      apply ih
+      cases op with
+      | allocFresh => exact allocFresh_preserves_inv st h
+      | retainBorrowedEscape p => exact retainBorrowedEscape_preserves_inv st p h
+      | releaseSlot p => exact releaseSlot_preserves_inv st p h
+      | recycleSlot => exact recycleSlot_preserves_inv st h
+      | drainFreelists => exact drainFreelists_preserves_inv st h
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.execTrace_preserves_inv' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.execTrace_preserves_inv
+
+/-- Theorem 8: End-to-end safety corollary from `initSlab` across any trace:
+    every live pointer has `rc ≥ liveRefs > 0`, `live ∩ freelist = ∅`, and every
+    freelist `next` pointer is 8-byte aligned. -/
+theorem trace_from_init_safe (ops : List SlabOp) :
+    let st := execTrace initSlab ops
+    (∀ p ∈ st.live, st.header p ≥ st.liveRefs p ∧ st.liveRefs p > 0) ∧
+    (∀ p ∈ st.live, p ∉ st.freelist) ∧
+    (∀ p ∈ st.freelist, st.header p % 8 = 0) := by
+  have h := execTrace_preserves_inv initSlab ops initSlab_inv
+  refine ⟨fun p hp => ?_, h.disjoint, h.freeNextAligned⟩
+  have heq := h.liveRcEqRefs p hp
+  omega
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.trace_from_init_safe' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.trace_from_init_safe
+
+/-- Theorem 9: Borrowed-escape retention keeps the escaped object live (`rc = 1,
+    liveRefs = 1, p ∉ freelist`) after the caller releases its own handle. -/
+theorem caller_release_after_retain_stays_live :
+    let st := execTrace initSlab [SlabOp.allocFresh, SlabOp.retainBorrowedEscape 8,
+                                  SlabOp.releaseSlot 8]
+    8 ∈ st.live ∧ 8 ∉ st.freelist ∧ st.header 8 = 1 ∧ st.liveRefs 8 = 1 := by
+  decide
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.caller_release_after_retain_stays_live' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.caller_release_after_retain_stays_live
+
+/-- Theorem 10: Arithmetic misalignment lemma: `±1` on any nonzero 8-byte-aligned
+    intrusive `next` pointer produces a misaligned address (`% 8 ∈ {1, 7}`). -/
+theorem aligned_ptr_pm1_misaligned (ptr : Nat) (hpos : ptr ≥ 8) (halign : ptr % 8 = 0) :
+    (ptr + 1) % 8 = 1 ∧ (ptr + 1) % 8 ≠ 0 ∧
+    (ptr - 1) % 8 = 7 ∧ (ptr - 1) % 8 ≠ 0 := by
+  omega
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.aligned_ptr_pm1_misaligned' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.aligned_ptr_pm1_misaligned
+
+/-- Theorem 11 (Negative Control): Escaping a borrowed value WITHOUT `RcInc` allows
+    caller `releaseSlot` to drop `rc` to 0 and enqueue slot `8` onto `freelist`
+    (with intrusive `next = 16`) while `liveRefs 8 = 1 > 0` persists; subsequent
+    dangling `±1` RC updates corrupt `next` into misaligned `17` or `15`. -/
+theorem neg_ctrl_unretained_borrow_corrupts_freelist :
+    let s0 := execTrace initSlab [SlabOp.allocFresh, SlabOp.allocFresh, SlabOp.releaseSlot 16]
+    let sEsc := unsafeEscapeNoRetain s0 8
+    let sFreed := releaseSlot sEsc 8
+    let sInc := rawHeaderInc sFreed 8
+    let sDec := rawHeaderDec sFreed 8
+    8 ∈ sFreed.freelist ∧
+    sFreed.liveRefs 8 = 1 ∧
+    sFreed.header 8 = 16 ∧
+    sInc.header 8 = 17 ∧ sInc.header 8 % 8 ≠ 0 ∧
+    sDec.header 8 = 15 ∧ sDec.header 8 % 8 ≠ 0 := by
+  decide
+/--
+info: 'ZedVerify.FlatSlabBorrowedRetain.neg_ctrl_unretained_borrow_corrupts_freelist' depends on axioms: [propext,
+ Classical.choice,
+ Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FlatSlabBorrowedRetain.neg_ctrl_unretained_borrow_corrupts_freelist
+
+end ZedVerify.FlatSlabBorrowedRetain
