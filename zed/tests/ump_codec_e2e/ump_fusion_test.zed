@@ -1,0 +1,274 @@
+//! End-to-end UMP Map/Set algebraic fusion, Law M4 state-machine product fusion (`lexer -> parser`), and
+//! multi-stage zero-alloc codec pipeline E2E differential test suite.
+
+type LexTok = #num(int) | #opAdd | #opMul | #eof;
+
+local KEY_STRIDE = 7;
+
+local KEY_MOD = 31;
+
+local CHECKSUM_MOD = 1000003;
+
+local ASCII_ZERO = 48;
+
+local ASCII_NINE = 57;
+
+local ASCII_UPPER_A = 65;
+
+local ASCII_UPPER_F = 70;
+
+local ASCII_LOWER_A = 97;
+
+local ASCII_LOWER_F = 102;
+
+local HEX_BASE = 16;
+
+local VARINT_CONT = 128;
+
+/// 1. UMP Map/Set Algebraic Fusion (Laws M1 distinct-insert fold, M2a/M2b overwrite/erase, M3 set
+///    idempotence).
+local m1_map_fold(n: int) -> int {
+  m = loop i {
+    initial acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i, i * 3 + 1);
+    acc'
+  };
+  loop i {
+    initial total = 0;
+    while i < n;
+    total' = total + (m[i] else #notFound -> 0);
+    total'
+  }
+}
+
+local m1_ref(n: int) -> int = loop i {
+  initial total = 0;
+  while i < n;
+  total' = total + (i * 3 + 1);
+  total'
+};
+
+local m2_overwrite_erase(n: int) -> int {
+  m = loop i {
+    initial acc: Map(int, int) = Map();
+    while i < n;
+    k = i mod 8;
+    acc' = acc.set(k, i * 2);
+    acc'
+  };
+  m2 = m.remove(0);
+  (m2[0] else #notFound -> -1) + (m2[7] else #notFound -> 0) + m2.len
+}
+
+local m3_set_idempotent(n: int) -> int {
+  s = loop i {
+    initial acc: Set(int) = Set();
+    while i < n;
+    k = i * KEY_STRIDE mod KEY_MOD;
+    acc' = acc.insert(k).insert(k);
+    acc'
+  };
+  hits = loop i {
+    initial cnt = 0;
+    while i < KEY_MOD;
+    cnt' = if s.contains(i) then cnt + 1 else cnt;
+    cnt'
+  };
+  s.len * 100 + hits
+}
+
+test_ump_map_set_algebraic_fusion() -> bool {
+  m1_ok = m1_map_fold(32) == m1_ref(32) && m1_map_fold(0) == 0;
+  m2_ok = m2_overwrite_erase(24) == -1 + 46 + 7;
+  m3_ok = m3_set_idempotent(64) == 3131 && m3_set_idempotent(0) == 0;
+  m1_ok && m2_ok && m3_ok
+}
+
+/// 2. Law M4 State-Machine Product Fusion (`lexer -> parser` with multi-emit and early `#eof` exit).
+local lex_stream(raw: [int]) -> [LexTok] = loop i {
+  initial out: [LexTok] = [];
+  initial stopped = false;
+  while i < raw.len && !stopped;
+  b = raw[i] else #outOfBounds -> 0;
+  if b == 0 {
+    out' = out.push(#eof);
+    stopped' = true;
+  } else if b == 43 {
+    out' = out.push(#opAdd);
+  } else if b == 42 {
+    out' = out.push(#opMul);
+  } else {
+    v = b mod 10;
+    out' = out.push(#num(v));
+  };
+  out'
+};
+
+local parse_tokens(toks: [LexTok]) -> int = loop i {
+  initial acc = 0;
+  initial pending_mul = false;
+  initial done = false;
+  while i < toks.len && !done;
+  t = toks[i] else #outOfBounds -> #eof;
+  match t {
+    #num(v) -> {
+      if pending_mul {
+        acc' = acc * (v + 1);
+        pending_mul' = false;
+      } else {
+        acc' = acc + v;
+      };
+    },
+    #opAdd -> {
+      pending_mul' = false;
+    },
+    #opMul -> {
+      pending_mul' = true;
+    },
+    #eof -> {
+      done' = true;
+    },
+  };
+  acc'
+};
+
+local lex_parse_ref(raw: [int]) -> int = loop i {
+  initial acc = 0;
+  initial pending_mul = false;
+  initial done = false;
+  while i < raw.len && !done;
+  b = raw[i] else #outOfBounds -> 0;
+  if b == 0 {
+    done' = true;
+  } else if b == 43 {
+    pending_mul' = false;
+  } else if b == 42 {
+    pending_mul' = true;
+  } else {
+    v = b mod 10;
+    if pending_mul {
+      acc' = acc * (v + 1);
+      pending_mul' = false;
+    } else {
+      acc' = acc + v;
+    };
+  };
+  acc'
+};
+
+test_m4_lexer_parser_product_fusion() -> bool {
+  s1 = [5, 43, 3, 42, 2, 43, 7, 0, 9, 9];
+  s2 = [1, 42, 4, 43, 6, 42, 1, 0];
+  s3: [int] = [];
+  r1 = parse_tokens(lex_stream(s1));
+  r2 = parse_tokens(lex_stream(s2));
+  r3 = parse_tokens(lex_stream(s3));
+  r1 == lex_parse_ref(s1)
+    && r2 == lex_parse_ref(s2)
+    && r3 == lex_parse_ref(s3)
+    && r1 == 31
+    && r2 == 22
+    && r3 == 0
+}
+
+/// 3. Multi-Stage Zero-Alloc Codec Pipeline: Hex (`2->1`) -> TLV Frame -> Checksum.
+local hex_nibble(b: int) -> int | #badEncoding = if b >= ASCII_ZERO && b <= ASCII_NINE {
+  b - ASCII_ZERO
+} else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F { b - ASCII_UPPER_A + 10 } else if b >= ASCII_LOWER_A
+  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + 10 } else { #badEncoding };
+
+local hex_decode(raw: [int]) -> [int] | #badEncoding = if raw.len mod 2 != 0 { #badEncoding } else {
+  pairs = raw.len div 2;
+  loop i {
+    initial out: [int] = [];
+    initial bad = false;
+    while i < pairs && !bad;
+    hi = hex_nibble(raw[i * 2] else #outOfBounds -> -1) else #badEncoding -> -1;
+    lo = hex_nibble(raw[i * 2 + 1] else #outOfBounds -> -1) else #badEncoding -> -1;
+    if hi < 0 || lo < 0 {
+      bad' = true;
+    } else {
+      out' = out.push(hi * HEX_BASE + lo);
+    };
+    if bad' { #badEncoding } else { out' }
+  }
+};
+
+local tlv_checksum(bytes: [int]) -> int = loop step {
+  initial pos = 0;
+  initial acc = 0;
+  while pos + 2 <= bytes.len;
+  tag = bytes[pos] else #outOfBounds -> 0;
+  len = bytes[pos + 1] else #outOfBounds -> 0;
+  end_pos = pos + 2 + len;
+  if end_pos > bytes.len {
+    pos' = bytes.len;
+  } else {
+    body_sum = loop j {
+      initial s = 0;
+      while j < len;
+      s' = s + (bytes[pos + 2 + j] else #outOfBounds -> 0);
+      s'
+    };
+    acc' = (acc + tag * 31 + body_sum) mod CHECKSUM_MOD;
+    pos' = end_pos;
+  };
+  acc'
+};
+
+local hex_tlv_pipeline(raw: [int]) -> int | #badEncoding = match hex_decode(raw) {
+  #badEncoding -> #badEncoding,
+  decoded -> tlv_checksum(decoded),
+};
+
+/// 4. Multi-Stage RLE (`1->N`) -> Varint Fold + `@cryptosafe` Barrier Passthrough.
+local rle_expand(pairs: [int]) -> [int] {
+  count = pairs.len div 2;
+  loop i {
+    initial out: [int] = [];
+    while i < count;
+    rep = pairs[i * 2] else #outOfBounds -> 0;
+    val = pairs[i * 2 + 1] else #outOfBounds -> 0;
+    out' = loop j {
+      initial cur = out;
+      while j < rep;
+      cur' = cur.push(val);
+      cur'
+    };
+    out'
+  }
+}
+
+local varint_fold(vals: [int]) -> int = loop i {
+  initial acc = 0;
+  while i < vals.len;
+  v = vals[i] else #outOfBounds -> 0;
+  lo = v mod VARINT_CONT;
+  hi = v div VARINT_CONT;
+  acc' = (acc + lo + hi * VARINT_CONT) mod CHECKSUM_MOD;
+  acc'
+};
+
+@cryptosafe
+local ct_mix(flag: int, a: int, b: int) -> int = b + flag * (a - b);
+
+test_multistage_codec_and_cryptosafe() -> bool {
+  // Hex for [0x01, 0x02, 0x0A, 0x14, 0x02, 0x01, 0x05] => tag=1 len=2 [10,20], tag=2 len=1 [5]
+  hex_in = [48, 49, 48, 50, 48, 65, 49, 52, 48, 50, 48, 49, 48, 53];
+  tlv_res = hex_tlv_pipeline(hex_in) else #badEncoding -> -1;
+  bad_res = hex_tlv_pipeline([48, 122]) else #badEncoding -> -1;
+  // Expected: (1*31 + 30) + (2*31 + 5) = 61 + 67 = 128
+  rle_in = [3, 130, 2, 260];
+  expanded = rle_expand(rle_in);
+  vf = varint_fold(expanded);
+  ct = ct_mix(1, tlv_res, bad_res);
+  tlv_res == 128 && bad_res == -1 && expanded.len == 5 && vf == 3 * 130 + 2 * 260 && ct == 128
+}
+
+main() -> int {
+  ok = test_ump_map_set_algebraic_fusion()
+    && test_m4_lexer_parser_product_fusion()
+    && test_multistage_codec_and_cryptosafe();
+  if ok then 1 else 0
+}

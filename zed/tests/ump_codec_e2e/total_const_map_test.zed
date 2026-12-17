@@ -1,0 +1,123 @@
+//! Total singleton-key constant maps E2E suite.
+//!
+//! Verifies zero `else #notFound` boilerplate across bare atom unions, integer singletons, string singletons,
+//! tuple keys, record keys (including reordered fields), payload-atom keys, exact narrowing, partial-key
+//! recovery, `.contains`/`.len` folding, and `@cryptosafe` compatibility.
+
+type LogicOp = #bic | #orn | #eon;
+
+type WideLogicOp = #bic | #orn | #eon | #other;
+
+type SmallIdx = -1 | 0 | 1 | 2;
+
+local MISSING_VAL = -999;
+
+local A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };
+
+local INT_CODES = { -1 -> 10, 0 -> 20, 1 -> 30, 2 -> 40 };
+
+local HTTP_METHODS = { "GET" -> 1, "POST" -> 2, "PUT" -> 3, "DELETE" -> 4 };
+
+local PAIR_WEIGHTS = { (1, #a) -> 100, (2, #b) -> 200, (3, #c) -> 300 };
+
+local REC_TABLE = { { x: 1, y: #a } -> 11, { x: 2, y: #b } -> 22 };
+
+local PAYLOAD_TABLE = { #ok(1) -> 7, #ok(2) -> 14, #ok(3) -> 21 };
+
+local lookup_logic(op: LogicOp) -> 0 | 1 | 2 = A64_LOGIC[op];
+
+local lookup_logic_subset(op: #bic | #orn) -> 0 | 1 = A64_LOGIC[op];
+
+local lookup_int_code(k: SmallIdx) -> int = INT_CODES[k];
+
+local lookup_wide_logic(op: WideLogicOp) -> int = A64_LOGIC[op] else #notFound -> MISSING_VAL;
+
+local lookup_dyn_http(m: Utf8String) -> int = HTTP_METHODS[m] else #notFound -> MISSING_VAL;
+
+local lookup_dyn_int(k: int) -> int = INT_CODES[k] else #outOfBounds -> MISSING_VAL;
+
+/// 1. Total bare-atom singleton-key map requires zero `else #notFound` and narrows exactly.
+test_total_atom_const_map() -> bool {
+  exact_bic: 0 = A64_LOGIC[#bic];
+  exact_orn: 1 = A64_LOGIC[#orn];
+  exact_eon: 2 = A64_LOGIC[#eon];
+  u = lookup_logic(#bic) + lookup_logic(#orn) + lookup_logic(#eon);
+  sub = lookup_logic_subset(#bic) + lookup_logic_subset(#orn);
+  exact_bic == 0 && exact_orn == 1 && exact_eon == 2 && u == 3 && sub == 1
+}
+
+/// 2. Total integer and string singleton-key constant maps require zero `else #notFound`.
+test_total_int_and_string_const_maps() -> bool {
+  i_sum = lookup_int_code(-1) + lookup_int_code(0) + lookup_int_code(1) + lookup_int_code(2);
+  exact_get: 1 = HTTP_METHODS["GET"];
+  exact_post: 2 = HTTP_METHODS["POST"];
+  exact_put: 3 = HTTP_METHODS["PUT"];
+  exact_del: 4 = HTTP_METHODS["DELETE"];
+  exact_neg: 10 = INT_CODES[-1];
+  i_sum == 100 && exact_get + exact_post + exact_put + exact_del == 10 && exact_neg == 10
+}
+
+/// 3. Exact per-key narrowing for tuple, record (reordered fields), and payload-atom keys.
+test_total_tuple_record_and_payload_keys() -> bool {
+  t1: 100 = PAIR_WEIGHTS[(1, #a)];
+  t2: 200 = PAIR_WEIGHTS[(2, #b)];
+  t3: 300 = PAIR_WEIGHTS[(3, #c)];
+  r1: 11 = REC_TABLE[{ y: #a, x: 1 }];
+  r2: 22 = REC_TABLE[{ x: 2, y: #b }];
+  p1: 7 = PAYLOAD_TABLE[#ok(1)];
+  p3: 21 = PAYLOAD_TABLE[#ok(3)];
+  t1 + t2 + t3 == 600 && r1 + r2 == 33 && p1 + p3 == 28
+}
+
+/// 4. Partial/wider keys safely recover via `else #notFound` / `else #outOfBounds`.
+test_partial_key_recovery() -> bool {
+  hit_atom = lookup_wide_logic(#eon);
+  miss_atom = lookup_wide_logic(#other);
+  hit_http = lookup_dyn_http("POST");
+  miss_http = lookup_dyn_http("PATCH");
+  hit_int = lookup_dyn_int(2);
+  miss_int = lookup_dyn_int(99);
+  hit_atom == 2
+    && miss_atom == MISSING_VAL
+    && hit_http == 2
+    && miss_http == MISSING_VAL
+    && hit_int == 40
+    && miss_int == MISSING_VAL
+}
+
+/// 5. Constant `.contains` and `.len` folding over total constant maps.
+test_const_map_contains_and_len() -> bool {
+  A64_LOGIC.len == 3
+    && INT_CODES.len == 4
+    && HTTP_METHODS.len == 4
+    && PAIR_WEIGHTS.len == 3
+    && REC_TABLE.len == 2
+    && A64_LOGIC.contains(#bic)
+    && !A64_LOGIC.contains(#other)
+    && HTTP_METHODS.contains("PUT")
+    && !HTTP_METHODS.contains("OPTIONS")
+    && INT_CODES.contains(-1)
+    && !INT_CODES.contains(42)
+}
+
+@cryptosafe
+local ct_select(cond: int, a: int, b: int) -> int = b + cond * (a - b);
+
+/// 6. `@cryptosafe` compatibility with total constant-map dispatch.
+test_const_map_cryptosafe_dispatch() -> bool {
+  v0 = A64_LOGIC[#bic];
+  v2 = A64_LOGIC[#eon];
+  picked_hi = ct_select(1, v2, v0);
+  picked_lo = ct_select(0, v2, v0);
+  picked_hi == 2 && picked_lo == 0
+}
+
+main() -> int {
+  ok = test_total_atom_const_map()
+    && test_total_int_and_string_const_maps()
+    && test_total_tuple_record_and_payload_keys()
+    && test_partial_key_recovery()
+    && test_const_map_contains_and_len()
+    && test_const_map_cryptosafe_dispatch();
+  if ok then 1 else 0
+}

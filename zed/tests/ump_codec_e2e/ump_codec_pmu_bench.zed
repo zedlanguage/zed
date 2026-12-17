@@ -1,0 +1,149 @@
+//! Core-0 Hardware-PMU `1x -> 8x` scaling benchmark suite for Wave Q2, total constant maps, UMP Map/Set
+//! algebraic fusion, Law M4 `lexer -> parser` fusion, and multi-stage zero-alloc codec pipelines, plus
+//! fail-closed negative controls (quadratic work + unexpected alloc).
+
+type LogicOp = #bic | #orn | #eon;
+
+local CHECKSUM_MOD = 1000003;
+
+local KEY_STRIDE = 7;
+
+local KEY_MOD = 251;
+
+local ASCII_ZERO = 48;
+
+local ASCII_NINE = 57;
+
+local ASCII_LOWER_A = 97;
+
+local ASCII_LOWER_F = 102;
+
+local HEX_BASE = 16;
+
+local A64_LOGIC = { #bic -> 3, #orn -> 7, #eon -> 11 };
+
+local op_for(i: int) -> LogicOp {
+  r = i mod 3;
+  if r == 0 then #bic else if r == 1 then #orn else #eon
+}
+
+local hex_nib(b: int) -> int = if b >= ASCII_ZERO && b <= ASCII_NINE { b - ASCII_ZERO } else if b
+  >= ASCII_LOWER_A
+  && b <= ASCII_LOWER_F { b - ASCII_LOWER_A + 10 } else { 0 };
+
+/// 1. Linear Wave Q2 `.where` + `.whereMap` + `.partition` pipeline (`MustAllocate`, `O(n)`).
+bench_alloc_q2_where_partition(n: int) -> int {
+  xs = loop i {
+    initial a: [int] = [];
+    while i < n;
+    a' = a.push(i + 1);
+    a'
+  };
+  evens = xs.where(x -> x mod 2 == 0).toArray;
+  scaled = evens.whereMap(x -> if x mod 4 == 0 then x * 3 else #none);
+  (hi, lo) = scaled.partition(x -> x >= n);
+  hi.len * 10 + lo.len
+}
+
+/// 2. Linear zero-alloc total singleton-key constant-map dispatch (`ExpectZero`, `O(n)`).
+bench_zero_total_const_map_dispatch(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  acc' = (acc + A64_LOGIC[op_for(i)]) mod CHECKSUM_MOD;
+  acc'
+};
+
+/// 3. Linear UMP Map/Set algebraic pipeline (`MustAllocate`, `O(n)`).
+bench_alloc_ump_map_set_fusion(n: int) -> int {
+  m = loop i {
+    initial acc: Map(int, int) = Map();
+    while i < n;
+    acc' = acc.set(i, i * 2 + 1);
+    acc'
+  };
+  s = loop i {
+    initial acc: Set(int) = Set();
+    while i < n;
+    k = i * KEY_STRIDE mod KEY_MOD;
+    acc' = acc.insert(k).insert(k);
+    acc'
+  };
+  m.len + s.len
+}
+
+/// 4. Linear zero-alloc Law M4 `lexer -> parser` product fusion loop (`ExpectZero`, `O(n)`).
+bench_zero_m4_lexer_parser_fused(n: int) -> int = loop i {
+  initial acc = 0;
+  initial pending_mul = false;
+  while i < n;
+  r = i mod 4;
+  if r == 1 {
+    pending_mul' = false;
+  } else if r == 3 {
+    pending_mul' = true;
+  } else {
+    v = i mod 7 + 1;
+    if pending_mul {
+      acc' = (acc + v * 3) mod CHECKSUM_MOD;
+      pending_mul' = false;
+    } else {
+      acc' = (acc + v) mod CHECKSUM_MOD;
+    };
+  };
+  acc'
+};
+
+/// 5. Linear zero-alloc multi-stage hex -> TLV -> checksum codec pipeline (`ExpectZero`, `O(n)`).
+bench_zero_multistage_hex_tlv_codec(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  tag = hex_nib(ASCII_ZERO + i mod 10) * HEX_BASE + hex_nib(ASCII_LOWER_A + i mod 6);
+  payload = hex_nib(ASCII_ZERO + (i + 3) mod 10) * HEX_BASE + hex_nib(ASCII_ZERO + (i + 5) mod 10);
+  acc' = (acc + tag * 31 + payload) mod CHECKSUM_MOD;
+  acc'
+};
+
+@cryptosafe
+local ct_pick(mask: int, a: int, b: int) -> int = b + mask * (a - b);
+
+/// 6. Constant-time `@cryptosafe` total constant-map select control (`ExpectZero`, `O(1)`, `<= 1.5x`).
+bench_o1_cryptosafe_const_map(n: int) -> int {
+  m = n mod 2;
+  ct_pick(m, A64_LOGIC[#eon], A64_LOGIC[#bic])
+}
+
+/// Fail-closed negative control 1: quadratic `O(n^2)` codec loop (must fail work-ratio cap).
+bench_neg_quadratic_codec(n: int) -> int = loop i {
+  initial acc = 0;
+  while i < n;
+  inner = loop j {
+    initial s = 0;
+    while j < n;
+    s' = s + (i + j) mod 13;
+    s'
+  };
+  acc' = acc + inner;
+  acc'
+};
+
+/// Fail-closed negative control 2: unexpected heap allocation under `ExpectZero`.
+bench_zero_neg_unexpected_alloc(n: int) -> int {
+  buf = loop i {
+    initial out: [int] = [];
+    while i < n;
+    out' = out.push(i);
+    out'
+  };
+  buf.len
+}
+
+/// Smoke test verifying every positive benchmark kernel produces deterministic outputs.
+test_ump_codec_pmu_smoke() -> bool {
+  a = bench_alloc_q2_where_partition(16);
+  b = bench_zero_total_const_map_dispatch(16);
+  c = bench_alloc_ump_map_set_fusion(16);
+  d = bench_zero_m4_lexer_parser_fused(16);
+  e = bench_zero_multistage_hex_tlv_codec(16);
+  f = bench_o1_cryptosafe_const_map(16);
+  a > 0 && b == 108 && c == 32 && d > 0 && e > 0 && f == 3
+}
