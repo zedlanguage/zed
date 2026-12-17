@@ -13,6 +13,8 @@ pub mod reactive_remarks;
 pub mod reuse_fuse_pass;
 pub mod strategy_driver;
 pub mod stream_fuse_pass;
+/// Certified UMP-3A inter-procedural SROA middle-end pass.
+pub mod ump_interproc_sroa_pass;
 /// Certified UMP-2 polyvariant Perceus ownership specialization middle-end pass.
 pub mod ump_rc_spec_pass;
 /// Vectorization, `intrinsic_vec`, `BilinearCert`, `ParFork`, and placement pass (`R7-02b` + `R9-04b`).
@@ -186,6 +188,10 @@ pub struct MiddleEndReport {
     pub cross_fn_intermediate_arrays_eliminated: usize,
     /// Polyvariant `Unique`-specialized function clones certified by `zed-verify::rc_spec_check` (`UMP-2`).
     pub ump_rc_clones_emitted: usize,
+    /// Functions scalarized across direct call boundaries by `UMP-3A` (`interproc_sroa`).
+    pub ump_sroa_funcs_rewritten: usize,
+    /// Aggregate allocations eliminated by `UMP-3A` (`interproc_sroa`).
+    pub ump_sroa_aggregates_eliminated: usize,
 }
 
 impl MiddleEndReport {
@@ -477,6 +483,7 @@ fn run_egraph_and_fusion_passes(
     if needs_rc {
         reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
     }
+    ump_interproc_sroa_pass::run_pass(opt, rc, interner, allow_rec_transform, report)?;
     ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow_rec_transform, report)?;
     Ok(eg.certs)
 }
