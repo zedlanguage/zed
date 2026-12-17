@@ -7,7 +7,7 @@ Zed `v0.0.1` is the first multi-platform release of the bootstrapped Zed compile
 - **Standard Library:** <https://github.com/ZedPL/libzed>
 - **Benchmarks:** <https://github.com/ZedPL/zed-benchmarks>
 - **Bootstrapping Guide:** [`docs/BOOTSTRAPPING.md`](BOOTSTRAPPING.md) (Wiki: <https://github.com/ZedPL/zedc/wiki/Bootstrapping>)
-- **Partial Evaluation Guide:** [`docs/wiki/Partial-Evaluation.md`](wiki/Partial-Evaluation.md) (Wiki: <https://github.com/ZedPL/zedc/wiki/Partial-Evaluation>)
+- **Partial Evaluation Guide:** [Partial Evaluation on the GitHub Wiki](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)
 
 ---
 

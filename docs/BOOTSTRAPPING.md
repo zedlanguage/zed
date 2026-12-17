@@ -131,7 +131,7 @@ To guard against self-reproducing Trusting-Trust compiler backdoors, build two g
 1. `sha256(stage1_A) != sha256(stage1_B)` (genuinely diverse compilation paths), AND
 2. `sha256(stage2_A) == sha256(stage2_B)` and `blake3(stage2_A) == blake3(stage2_B)` (bit-identical self-compiled outputs).
 
-For the permanent **Trusting-Trust genesis migration plan**, stepping-stone invariant (`bootstrap-step-N`), and full breaking-change migration ledger ahead of Rust retirement, see [`docs/wiki/Bootstrapping.md` §5](wiki/Bootstrapping.md#5-trusting-trust-bootstrap-chain--breaking-change-migration-ledger).
+For the permanent **Trusting-Trust genesis migration plan**, stepping-stone invariant (`bootstrap-step-N`), and full breaking-change migration ledger ahead of Rust retirement, see [Bootstrapping §5 on the GitHub Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping#5-trusting-trust-bootstrap-chain--breaking-change-migration-ledger).
 
 ---
 

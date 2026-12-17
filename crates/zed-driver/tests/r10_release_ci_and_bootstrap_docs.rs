@@ -143,42 +143,29 @@ fn t02_bootstrapping_and_release_notes_docs_content_and_hygiene() -> CheckRes {
 }
 
 #[test]
-fn t04_wiki_bootstrapping_and_partial_evaluation_docs_hygiene() -> CheckRes {
-    let wiki_boot = read_repo_file("docs/wiki/Bootstrapping.md")?;
-    validate_doc_hygiene("docs/wiki/Bootstrapping.md", &wiki_boot)?;
+fn t04_docs_readme_links_canonical_github_wiki_and_no_duplicate_docs_wiki() -> CheckRes {
+    assert!(
+        !repo_root()?.join("docs/wiki").exists(),
+        "docs/wiki/ must not be duplicated inside zedc; wiki docs live exclusively in ZedPL/zedc.wiki.git"
+    );
+    let docs_readme = read_repo_file("docs/README.md")?;
+    validate_doc_hygiene("docs/README.md", &docs_readme)?;
     for req in [
-        "rust-bootstrap-v0.1",
-        "96d04e55267b5d28ba0c5eeb716d9fdf40fb6660",
-        "stage2 == stage3",
-        "--target wasm32-wasip1 --wasi",
-        "SHA256SUMS.txt",
-        "wasm-validate",
-        "wasmtime",
+        "https://github.com/ZedPL/zedc/wiki",
+        "https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma",
+        "https://github.com/ZedPL/zedc/wiki/Zed-Features",
+        "https://github.com/ZedPL/zedc/wiki/Partial-Evaluation",
+        "https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan",
+        "https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed",
+        "https://github.com/ZedPL/zedc/wiki/Bootstrapping",
+        "https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing",
+        "BOOTSTRAPPING.md",
+        "RELEASE_NOTES_v0.0.1.md",
+        "TODO.md",
     ] {
         assert!(
-            wiki_boot.contains(req),
-            "docs/wiki/Bootstrapping.md missing `{req}`"
-        );
-    }
-    for &(tid, art, _) in EXPECTED_SEVEN_TARGETS {
-        assert!(
-            wiki_boot.contains(tid) && wiki_boot.contains(art),
-            "docs/wiki/Bootstrapping.md missing target `{tid}` / artifact `{art}`"
-        );
-    }
-    for &suite in EXPECTED_SELFHOST_SUITES {
-        assert!(
-            wiki_boot.contains(suite),
-            "docs/wiki/Bootstrapping.md missing selfhost suite `{suite}`"
-        );
-    }
-
-    let wiki_pe = read_repo_file("docs/wiki/Partial-Evaluation.md")?;
-    validate_doc_hygiene("docs/wiki/Partial-Evaluation.md", &wiki_pe)?;
-    for req in ["TargetSpec", "S0", "GuardSelect", "wasm32-wasip1"] {
-        assert!(
-            wiki_pe.contains(req),
-            "docs/wiki/Partial-Evaluation.md missing `{req}`"
+            docs_readme.contains(req),
+            "docs/README.md missing canonical wiki or docs link `{req}`"
         );
     }
     Ok(())

@@ -20,7 +20,7 @@
 
 From that single premise follow automatic multicore and GPU parallelization, zero data races, exact pause-free Perceus reference counting with `RC == 1` in-place reuse and zero-RAM register streaming, bit-identical deterministic parallel reductions (`1-core == N-core`), set-theoretic failure-as-data typing (`T | #atom` with single-`else` multi-arm recovery), universal partial-evaluation staging (`mix` & Futamura projections), and DBSP reactive incrementality over a 7-generator core (`fam`, `reindex`, `discard`, `fold`, `fix`, `gen`, `port`).
 
-Zed ships a self-hosted compiler (`zedc`), pure-Zed standard library ([`ZedPL/libzed`](https://github.com/ZedPL/libzed)), and specialization-pruned runtime for systems, numerical, machine-learning, and structured/semi-structured data workloads across local files, network protocols, and cloud object stores. See [Solving the Multicore Dilemma](docs/wiki/Solving-the-Multicore-Dilemma.md) and [Motivations and Design Philosophy Behind Zed](docs/wiki/Motivations-and-Design-Philosophy-Behind-Zed.md) ([GitHub Wiki](https://github.com/ZedPL/zedc/wiki)).
+Zed ships a self-hosted compiler (`zedc`), pure-Zed standard library ([`ZedPL/libzed`](https://github.com/ZedPL/libzed)), and specialization-pruned runtime for systems, numerical, machine-learning, and structured/semi-structured data workloads across local files, network protocols, and cloud object stores. See [Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma) and [Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed) on the [`ZedPL/zedc` GitHub Wiki](https://github.com/ZedPL/zedc/wiki).
 
 ---
 
@@ -168,15 +168,16 @@ cargo run -p zedc -- info
 
 ## Wiki Guides & Companion `ZedPL` Repositories
 
-### Core Wiki Guides ([`docs/wiki/`](docs/wiki/Home.md) & [`ZedPL/zedc` Wiki](https://github.com/ZedPL/zedc/wiki), Simplest to Deepest)
+### Core Wiki Guides ([`ZedPL/zedc` Wiki](https://github.com/ZedPL/zedc/wiki), Simplest to Deepest)
 
-1. **[Home](docs/wiki/Home.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki)) — Overview of Zed's core capabilities, guides, and specifications.
-2. **[Solving the Multicore Dilemma](docs/wiki/Solving-the-Multicore-Dilemma.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)) — Approachable first-principles introduction to static value-dependency DAGs, automatic parallelization, and GC-free memory management.
-3. **[Zed Features](docs/wiki/Zed-Features.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Zed-Features)) — Inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, verification (`374` Lean 4 theorems), numeric, and 5-layer performance capabilities.
-4. **[Partial Evaluation](docs/wiki/Partial-Evaluation.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)) — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
-5. **[Motivations and Design Philosophy Behind Zed](docs/wiki/Motivations-and-Design-Philosophy-Behind-Zed.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)) — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
-6. **[Bootstrapping](docs/wiki/Bootstrapping.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Bootstrapping)) — Reproducible `v0.0.1` self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, 146-module pure-Zed verification, and from-scratch `rust-bootstrap-v0.1` Wheeler-DDC fixpoint proof.
-7. **[Fuzzing & Concolic Testing](docs/wiki/Fuzzing-and-Concolic-Testing.md)** ([Wiki](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)) — Structure-aware compiler and binary-format fuzzing, deterministic path-solving (`libzed.fuzz_smt` + `libzed.smt`), and 1-minimal reproducer shrinking.
+1. **[Home](https://github.com/ZedPL/zedc/wiki)** — Overview of Zed's core capabilities, guides, and specifications.
+2. **[Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)** — Approachable first-principles introduction to static value-dependency DAGs, automatic parallelization, and GC-free memory management.
+3. **[Zed Features](https://github.com/ZedPL/zedc/wiki/Zed-Features)** — Inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, verification (`422` Lean 4 theorems), numeric, and 5-layer performance capabilities.
+4. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
+5. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and allocation-eliding fusion.
+6. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
+7. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible `v0.0.1` self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, 146-module pure-Zed verification, and from-scratch `rust-bootstrap-v0.1` Wheeler-DDC fixpoint proof.
+8. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic path-solving (`libzed.fuzz_smt` + `libzed.smt`), and 1-minimal reproducer shrinking.
 
 ### Companion Websites & `ZedPL/*` Repositories
 
@@ -193,7 +194,7 @@ cargo run -p zedc -- info
 
 - [`crates/`](crates/) — 22 modular Rust bootstrap crates in a strictly acyclic DAG (Layers 0–4 compiler/runtime + Layer 5 tooling; see [`design/06-tooling-and-architecture/03-compiler-architecture.md`](design/06-tooling-and-architecture/03-compiler-architecture.md))
 - [`design/`](design/README.md) — complete 7-part, 35-chapter language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
-- [`docs/`](docs/) — roadmap and backlog ([`docs/TODO.md`](docs/TODO.md)), bootstrapping guide ([`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md)), `v0.0.1` release notes ([`docs/RELEASE_NOTES_v0.0.1.md`](docs/RELEASE_NOTES_v0.0.1.md)), synchronized wiki guides ([`docs/wiki/`](docs/wiki/Home.md)), interactive playground & 8-lesson showcase site ([`docs/site/`](docs/site/)), and artwork ([`docs/assets/banner.svg`](docs/assets/banner.svg))
+- [`docs/`](docs/README.md) — documentation index & Wiki links ([`docs/README.md`](docs/README.md)), roadmap and backlog ([`docs/TODO.md`](docs/TODO.md)), bootstrapping guide ([`docs/BOOTSTRAPPING.md`](docs/BOOTSTRAPPING.md)), `v0.0.1` release notes ([`docs/RELEASE_NOTES_v0.0.1.md`](docs/RELEASE_NOTES_v0.0.1.md)), interactive playground & 8-lesson showcase site ([`docs/site/`](docs/site/)), and artwork ([`docs/assets/banner.svg`](docs/assets/banner.svg))
 - [`verify/lean/`](verify/lean/) — `374` machine-checked Lean 4 (`--trust=0`) kernel soundness theorems (`374` `#print axioms` guards, `0` `sorry`/`admit`) for `zed-verify` certificate verification ([`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean))
 - [`zed/grammar/`](zed/grammar/) — PEG lexical, surface syntax, and notation grammars
 - [`zed/prelude/`](zed/prelude/) — standard Zed prelude (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time

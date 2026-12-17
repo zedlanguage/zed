@@ -464,6 +464,6 @@ fn run_cli_dispatches_parsed_subcommand() {
     assert!(run_cli(&workspace_root(), parsed).is_ok());
     let mj = Cli::try_parse_from(["xtask", "check-mathjax"]).unwrap();
     assert!(run_cli(&workspace_root(), mj).is_ok());
-    let hl = Cli::try_parse_from(["xtask", "highlight-gfm", "--check", "docs/wiki/Home.md"]);
+    let hl = Cli::try_parse_from(["xtask", "highlight-gfm", "--check", "docs/README.md"]);
     assert!(hl.is_ok());
 }
