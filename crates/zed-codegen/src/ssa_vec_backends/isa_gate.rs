@@ -251,3 +251,53 @@ pub(crate) fn resolve_module_isa_tier(
     };
     Ok((tier, available))
 }
+
+#[cfg(test)]
+mod isa_gate_cov_tests {
+    use super::*;
+    use crate::simd::{SimdElem, SimdKernelOp, SimdKernelPlan, SimdTailMode};
+    use crate::strategy::TargetKind;
+    use zed_zir::cpu_feat;
+
+    #[test]
+    fn isa_gate_vector_widths_and_simd_tier_rejections() {
+        assert_eq!(X86IsaTier::BaselineSse2.vector_width_bits(), 128);
+        assert_eq!(X86IsaTier::V2Plus.vector_width_bits(), 128);
+        assert_eq!(X86IsaTier::V3Avx2.vector_width_bits(), 256);
+        assert_eq!(X86IsaTier::V3Plus.vector_width_bits(), 256);
+        assert_eq!(X86IsaTier::V4Plus.vector_width_bits(), 512);
+
+        let evl_plan = SimdKernelPlan::new(
+            "zed_evl_cov",
+            TargetKind::X86_64Avx512,
+            SimdKernelOp::Axpy {
+                elem: SimdElem::F32,
+                tail: SimdTailMode::EvlPredicated,
+            },
+            false,
+            true,
+        )
+        .expect("valid avx512 evl plan");
+        let err_evl = validate_simd_isa_gate(&evl_plan, X86IsaTier::V3Avx2, cpu_feat::X86_V3)
+            .expect_err("EvlPredicated under V3Avx2 must fail closed");
+        assert!(format!("{err_evl}").contains("EvlPredicated"));
+
+        let avx512_plan = SimdKernelPlan::new(
+            "zed_avx512_cov",
+            TargetKind::X86_64Avx512,
+            SimdKernelOp::Axpy {
+                elem: SimdElem::F32,
+                tail: SimdTailMode::ScalarEpilogue,
+            },
+            false,
+            true,
+        )
+        .expect("valid avx512 scalar tail plan");
+        let err_512 = validate_simd_isa_gate(&avx512_plan, X86IsaTier::V3Avx2, cpu_feat::X86_V3)
+            .expect_err("AVX-512 kernel under V3Avx2 must fail closed");
+        assert!(format!("{err_512}").contains("AVX-512"));
+        assert!(
+            validate_simd_isa_gate(&avx512_plan, X86IsaTier::V4Plus, cpu_feat::X86_V4_PLUS).is_ok()
+        );
+    }
+}

@@ -9,6 +9,10 @@ use cranelift_codegen::ir::{Block, BlockArg, Function, InstBuilder, MachMemFlags
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
+use super::family_ir::opt::{
+    body_can_fast_emit, emit_wavefront_body_ssa, reassociate_left_critical_path,
+};
+use super::unswitch::unswitch_wavefront_2d_interior_body;
 use crate::loop_gen_body::LoopBodyProgram;
 use crate::loop_gen_body_ssa::{FailSink, emit_body_ssa};
 use crate::wavefront_tiled::WavefrontElemKind;
@@ -196,13 +200,18 @@ fn emit_tile_col_loop_body(
     let c = b.ins().iadd(tv.c0, x);
     let cb = load_sym_at(b, bptr, 0, tv.elem_kind);
     let up = b.ins().load(types::I64, TRUSTED, rptr, 0);
-    let cell_idx = b.ins().iadd(tv.r_stride, c);
-    let sink = FailSink::LoopExit {
-        exit_blk: tv.exit,
-        fail_idx_out: tv.fail_cell_out,
-        idx_val: cell_idx,
+    let cell_args = [tv.ca, cb, up, left, diag, tv.r, c];
+    let val = if body_can_fast_emit(prog) {
+        emit_wavefront_body_ssa(b, prog, &cell_args)
+    } else {
+        let cell_idx = b.ins().iadd(tv.r_stride, c);
+        let sink = FailSink::LoopExit {
+            exit_blk: tv.exit,
+            fail_idx_out: tv.fail_cell_out,
+            idx_val: cell_idx,
+        };
+        emit_body_ssa(b, prog, &cell_args, sink)
     };
-    let val = emit_body_ssa(b, prog, &[tv.ca, cb, up, left, diag, tv.r, c], sink);
     b.ins().store(TRUSTED, val, rptr, 0);
     let next_x = b.ins().iadd_imm_s(x, 1);
     let next_r = b.ins().iadd_imm_s(rptr, 8);
@@ -215,7 +224,90 @@ fn emit_tile_col_loop_body(
     b.block_params(row_tail)[0]
 }
 
-/// Emits native Cranelift SSA for a `WavefrontTile2DCb` tile kernel parameterized by `elem_kind`:
+struct O20RowLoopCtx {
+    r0: Value,
+    c0: Value,
+    h: Value,
+    w: Value,
+    a_start: Value,
+    b_base: Value,
+    row_buf: Value,
+    row_start: Value,
+    left_in: Value,
+    right_out: Value,
+    cols_stride: Value,
+    fail_cell_out: Value,
+    exit: Block,
+    ok_val: Value,
+    zero: Value,
+    elem_kind: WavefrontElemKind,
+}
+
+fn emit_o20_tile_row_loop(
+    b: &mut FunctionBuilder<'_>,
+    ctx: &O20RowLoopCtx,
+    body: Option<&LoopBodyProgram>,
+) {
+    let reassociated = body.map(reassociate_left_critical_path);
+    let eff_body = reassociated.as_ref();
+    let (row_hdr, row_body) = (b.create_block(), b.create_block());
+    b.append_block_param(row_hdr, types::I64);
+    b.append_block_param(row_hdr, types::I64);
+    b.ins().jump(
+        row_hdr,
+        &[BlockArg::Value(ctx.zero), BlockArg::Value(ctx.a_start)],
+    );
+
+    b.switch_to_block(row_hdr);
+    let (k, a_cur) = (b.block_params(row_hdr)[0], b.block_params(row_hdr)[1]);
+    let row_cond = b.ins().icmp(IntCC::SignedLessThan, k, ctx.h);
+    b.ins().brif(
+        row_cond,
+        row_body,
+        &[],
+        ctx.exit,
+        &[BlockArg::Value(ctx.ok_val)],
+    );
+
+    b.switch_to_block(row_body);
+    b.seal_block(row_body);
+    let r0k = b.ins().iadd(ctx.r0, k);
+    let r = b.ins().iadd_imm_s(r0k, 1);
+    let diag0 = b.ins().load(types::I64, TRUSTED, ctx.row_buf, 0);
+    let left0 = load_i64(b, ctx.left_in, k);
+    b.ins().store(TRUSTED, left0, ctx.row_buf, 0);
+    let ca = load_sym_at(b, a_cur, 0, ctx.elem_kind);
+    let r_stride = if eff_body.is_some_and(|p| !body_can_fast_emit(p)) {
+        b.ins().imul(r, ctx.cols_stride)
+    } else {
+        ctx.zero
+    };
+    let tv = TileLoopVals {
+        c0: ctx.c0,
+        w: ctx.w,
+        b_base: ctx.b_base,
+        row_start: ctx.row_start,
+        fail_cell_out: ctx.fail_cell_out,
+        r,
+        ca,
+        r_stride,
+        exit: ctx.exit,
+        elem_kind: ctx.elem_kind,
+    };
+    let row_end_val = match eff_body {
+        Some(prog) => emit_tile_col_loop_body(b, prog, &tv, diag0, left0),
+        None => emit_tile_col_loop_fast(b, &tv, diag0, left0),
+    };
+    emit_guarded_store_idx(b, ctx.right_out, k, row_end_val);
+    let next_k = b.ins().iadd_imm_s(k, 1);
+    let next_a = b.ins().iadd_imm_s(a_cur, ctx.elem_kind.byte_size());
+    b.ins()
+        .jump(row_hdr, &[BlockArg::Value(next_k), BlockArg::Value(next_a)]);
+    b.seal_block(row_hdr);
+}
+
+/// Emits native Cranelift SSA for a `WavefrontTile2DCb` tile kernel parameterized by `elem_kind`
+/// with interior-tile boundary unswitching (`r0 > 0 && c0 > 0`) and critical-path reassociation:
 /// `(r0, r1, c0, c1, row_buf, left_in, right_out, env_ptr, fail_cell_out) -> i64`.
 pub(crate) fn build_wavefront_tile_2d_cb_ir_typed(
     func: &mut Function,
@@ -223,6 +315,7 @@ pub(crate) fn build_wavefront_tile_2d_cb_ir_typed(
     body: Option<&LoopBodyProgram>,
     elem_kind: WavefrontElemKind,
 ) {
+    let unswitch = body.map(unswitch_wavefront_2d_interior_body);
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(func, &mut fb_ctx);
     let entry = b.create_block();
@@ -245,50 +338,44 @@ pub(crate) fn build_wavefront_tile_2d_cb_ir_typed(
         b.ins().iconst(types::I64, -1),
         b.ins().iconst(types::I64, 0),
     );
-    let (row_hdr, row_body, exit) = (b.create_block(), b.create_block(), b.create_block());
-    b.append_block_param(row_hdr, types::I64);
-    b.append_block_param(row_hdr, types::I64);
+    let exit = b.create_block();
     b.append_block_param(exit, types::I64);
-    b.ins()
-        .jump(row_hdr, &[BlockArg::Value(zero), BlockArg::Value(a_start)]);
-
-    b.switch_to_block(row_hdr);
-    let (k, a_cur) = (b.block_params(row_hdr)[0], b.block_params(row_hdr)[1]);
-    let row_cond = b.ins().icmp(IntCC::SignedLessThan, k, h);
-    b.ins()
-        .brif(row_cond, row_body, &[], exit, &[BlockArg::Value(ok_val)]);
-
-    b.switch_to_block(row_body);
-    b.seal_block(row_body);
-    let r0k = b.ins().iadd(r0, k);
-    let r = b.ins().iadd_imm_s(r0k, 1);
-    let diag0 = b.ins().load(types::I64, TRUSTED, row_buf, 0);
-    let left0 = load_i64(&mut b, left_in, k);
-    b.ins().store(TRUSTED, left0, row_buf, 0);
-    let ca = load_sym_at(&mut b, a_cur, 0, elem_kind);
-    let r_stride = body.map_or(zero, |_| b.ins().imul(r, cols_stride));
-    let tv = TileLoopVals {
+    let ctx = O20RowLoopCtx {
+        r0,
         c0,
+        h,
         w,
+        a_start,
         b_base,
+        row_buf,
         row_start,
+        left_in,
+        right_out,
+        cols_stride,
         fail_cell_out,
-        r,
-        ca,
-        r_stride,
         exit,
+        ok_val,
+        zero,
         elem_kind,
     };
-    let row_end_val = match body {
-        Some(prog) => emit_tile_col_loop_body(&mut b, prog, &tv, diag0, left0),
-        None => emit_tile_col_loop_fast(&mut b, &tv, diag0, left0),
-    };
-    emit_guarded_store_idx(&mut b, right_out, k, row_end_val);
-    let next_k = b.ins().iadd_imm_s(k, 1);
-    let next_a = b.ins().iadd_imm_s(a_cur, elem_kind.byte_size());
-    b.ins()
-        .jump(row_hdr, &[BlockArg::Value(next_k), BlockArg::Value(next_a)]);
-    b.seal_block(row_hdr);
+
+    if let Some(int_body) = unswitch.as_ref().and_then(|u| u.interior_body.as_ref()) {
+        let r0_pos = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, r0, 0);
+        let c0_pos = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, c0, 0);
+        let is_int = b.ins().band(r0_pos, c0_pos);
+        let (int_blk, brd_blk) = (b.create_block(), b.create_block());
+        b.ins().brif(is_int, int_blk, &[], brd_blk, &[]);
+
+        b.switch_to_block(int_blk);
+        b.seal_block(int_blk);
+        emit_o20_tile_row_loop(&mut b, &ctx, Some(int_body));
+
+        b.switch_to_block(brd_blk);
+        b.seal_block(brd_blk);
+        emit_o20_tile_row_loop(&mut b, &ctx, body);
+    } else {
+        emit_o20_tile_row_loop(&mut b, &ctx, body);
+    }
 
     b.switch_to_block(exit);
     b.seal_block(exit);

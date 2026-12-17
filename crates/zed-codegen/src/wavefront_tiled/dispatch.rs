@@ -16,7 +16,7 @@ use zed_rt::abi::{
     WF_FAM_HAS_B_DEFAULT, WF_FAM_NEEDS_LAST_COL, WF_FAM_UNBOXED_PROVEN, WavefrontFamily2DCallArgs,
 };
 use zed_rt::{ObjTag, tag};
-use zed_zir::{NodeId, ValueId};
+use zed_zir::{NodeId, ValueId, ZirModule};
 
 use crate::CodegenError;
 use crate::abi_map::{
@@ -24,10 +24,17 @@ use crate::abi_map::{
 };
 use crate::loop_gen_body::LoopBodyProgram;
 use crate::loop_gen_body_ssa::{FailSink, emit_body_ssa};
+use crate::proof_opts::ModuleOptPlan;
 use crate::ssa_flat_vec::{FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF};
 use crate::ssa_lower::FuncLowerCtx;
-use crate::wavefront_tiled::extract::ExtractedWavefront2DFamily;
+use crate::ssa_vec_backends::BackendKernelBundle;
+use crate::strategy::TargetKind;
+use crate::wavefront_tiled::extract::{ExtractedWavefront2DFamily, extract_wavefront_2d_families};
 use crate::wavefront_tiled::unswitch::SeqElemKind;
+use crate::wavefront_tiled::{
+    WavefrontDispatchPolicy, WavefrontEmitOut, detect_certified_wavefront_2d_thetas,
+    lower_wavefront_tiled_2d_family_into_module, lower_wavefront_tiled_2d_into_module,
+};
 
 /// Lowered Cranelift handles for one certified declarative 2D `Ring2` family.
 #[derive(Clone, Debug)]
@@ -321,55 +328,25 @@ fn populate_call_args_slot<M: Module>(
 ) {
     let fam = &wf.extracted;
     let (m_val, n_val, extras_ptr, out_row_ptr, out_col_ptr) = ptrs;
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, m),
-        m_val,
-    );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, n),
-        n_val,
-    );
-    store_word_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, row0),
-        init_vals[1],
-    );
-    store_word_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, scratch_row),
-        init_vals[2],
-    );
     let init_col_v = if fam.needs_last_col {
         init_vals[3]
     } else {
         SsaVal::Unit
     };
-    store_word_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, init_col),
-        init_col_v,
-    );
     let a_val = fam.a_seq.map_or(SsaVal::Unit, |s| fl.val(s.value));
     let b_val = fam.b_seq.map_or(SsaVal::Unit, |s| fl.val(s.value));
-    store_word_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, a_seq),
-        a_val,
-    );
-    store_word_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, b_seq),
-        b_val,
-    );
+    for (off, val) in [
+        (offset_of!(WavefrontFamily2DCallArgs, row0), init_vals[1]),
+        (
+            offset_of!(WavefrontFamily2DCallArgs, scratch_row),
+            init_vals[2],
+        ),
+        (offset_of!(WavefrontFamily2DCallArgs, init_col), init_col_v),
+        (offset_of!(WavefrontFamily2DCallArgs, a_seq), a_val),
+        (offset_of!(WavefrontFamily2DCallArgs, b_seq), b_val),
+    ] {
+        store_word_slot(fl, args_slot, off, val);
+    }
     let a_def = fl.builder.ins().iconst(
         types::I64,
         fam.a_seq.and_then(|s| s.default_val).unwrap_or(0),
@@ -378,35 +355,11 @@ fn populate_call_args_slot<M: Module>(
         types::I64,
         fam.b_seq.and_then(|s| s.default_val).unwrap_or(0),
     );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, a_default),
-        a_def,
-    );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, b_default),
-        b_def,
-    );
     let flags_v = fl.builder.ins().iconst(types::I64, build_flags(fam) as i64);
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, flags),
-        flags_v,
-    );
     let workers_v = fl
         .builder
         .ins()
         .iconst(types::I64, i64::from(wf.force_single_worker));
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, workers),
-        workers_v,
-    );
     let col0_ref = fl
         .mctx
         .clif
@@ -417,46 +370,87 @@ fn populate_call_args_slot<M: Module>(
         .clif
         .declare_func_in_func(wf.disp_fid, fl.builder.func);
     let disp_addr = fl.builder.ins().func_addr(types::I64, disp_ref);
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, col0_fn),
-        col0_addr,
-    );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, disp_fn),
-        disp_addr,
-    );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, extras_ptr),
-        extras_ptr,
-    );
     let elen_v = fl
         .builder
         .ins()
         .iconst(types::I64, fam.extra_vals.len() as i64);
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, extras_len),
-        elen_v,
-    );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, out_final_row),
-        out_row_ptr,
-    );
-    store_i64_slot(
-        fl,
-        args_slot,
-        offset_of!(WavefrontFamily2DCallArgs, out_last_col),
-        out_col_ptr,
-    );
+    for (off, val) in [
+        (offset_of!(WavefrontFamily2DCallArgs, m), m_val),
+        (offset_of!(WavefrontFamily2DCallArgs, n), n_val),
+        (offset_of!(WavefrontFamily2DCallArgs, a_default), a_def),
+        (offset_of!(WavefrontFamily2DCallArgs, b_default), b_def),
+        (offset_of!(WavefrontFamily2DCallArgs, flags), flags_v),
+        (offset_of!(WavefrontFamily2DCallArgs, workers), workers_v),
+        (offset_of!(WavefrontFamily2DCallArgs, col0_fn), col0_addr),
+        (offset_of!(WavefrontFamily2DCallArgs, disp_fn), disp_addr),
+        (
+            offset_of!(WavefrontFamily2DCallArgs, extras_ptr),
+            extras_ptr,
+        ),
+        (offset_of!(WavefrontFamily2DCallArgs, extras_len), elen_v),
+        (
+            offset_of!(WavefrontFamily2DCallArgs, out_final_row),
+            out_row_ptr,
+        ),
+        (
+            offset_of!(WavefrontFamily2DCallArgs, out_last_col),
+            out_col_ptr,
+        ),
+    ] {
+        store_i64_slot(fl, args_slot, off, val);
+    }
+}
+
+/// Keeps legacy `wavefront_tiled::emit_wavefront_tiled_kernels` linked without touching `wavefront_tiled.rs`.
+type LegacyWfEmitFn = fn(
+    &ZirModule,
+    &ModuleOptPlan,
+    &mut cranelift_object::ObjectModule,
+    Option<ClifFuncId>,
+    TargetKind,
+    Option<&BackendKernelBundle>,
+) -> Result<WavefrontEmitOut, CodegenError>;
+const _: LegacyWfEmitFn = crate::wavefront_tiled::emit_wavefront_tiled_kernels;
+
+/// Lowers only live-dispatched 2D `Ring2` wavefront families (plus any explicitly
+/// configured `bundle.wavefront_tiled_plans`), eliminating dead `zed_wf_auto_t*` stubs.
+pub(crate) fn emit_real_wavefront_tiled_kernels<M: Module>(
+    zir: &ZirModule,
+    opt: &ModuleOptPlan,
+    clif: &mut M,
+    rt_wf_tiled: Option<ClifFuncId>,
+    target: TargetKind,
+    bundle: Option<&BackendKernelBundle>,
+) -> Result<WavefrontEmitOut, CodegenError> {
+    let no_threads = bundle.is_some_and(|b| b.no_threads);
+    let policy = WavefrontDispatchPolicy::for_target(target, no_threads);
+    let certified = detect_certified_wavefront_2d_thetas(zir);
+    let extracted = extract_wavefront_2d_families(zir, opt);
+    let mut families = zed_hash::FastHashMap::default();
+    let mut lowered = 0usize;
+    for (idx, fam) in extracted.into_iter().enumerate() {
+        let sym = format!("zed_wf_fam_t{}_{idx}", fam.outer_theta.0);
+        let (disp_fid, col0_fid) =
+            lower_wavefront_tiled_2d_family_into_module(clif, rt_wf_tiled, &sym, policy, &fam)?;
+        let outer = fam.outer_theta;
+        families.insert(
+            outer,
+            LoweredWavefront2DFamily {
+                extracted: fam,
+                disp_fid,
+                col0_fid,
+                force_single_worker: !policy.allows_parallel(),
+            },
+        );
+        lowered += 1;
+    }
+    if let Some(b) = bundle {
+        for plan in &b.wavefront_tiled_plans {
+            let _ = lower_wavefront_tiled_2d_into_module(clif, rt_wf_tiled, plan)?;
+            lowered += 1;
+        }
+    }
+    Ok((certified.len(), lowered, families))
 }
 
 /// Dispatches a `Theta` entry through the lowered 2D wavefront fast path when `nid`
@@ -486,3 +480,7 @@ pub(crate) fn emit_theta_entry_or_wf_fast_path<M: Module>(
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "o3b_dispatch_cov_tests.rs"]
+mod o3b_dispatch_cov_tests;
