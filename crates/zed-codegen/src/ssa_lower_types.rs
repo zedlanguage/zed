@@ -9,6 +9,10 @@ use crate::ssa_entry::{FuncDebugInfo, FuncMeta};
 
 /// Output handles returned by [`crate::ssa_lower::lower_module`] and
 /// [`crate::ssa_lower::lower_module_aot`].
+pub use crate::ssa_lower_ext::ssa_ump_elide::UmpElisionStats;
+
+/// Output handles returned by [`crate::ssa_lower::lower_module`] and
+/// [`crate::ssa_lower::lower_module_aot`].
 #[derive(Debug)]
 pub struct LoweredModule {
     /// Per-ZIR-function Cranelift specialized and wrapper IDs.
@@ -39,4 +43,6 @@ pub struct LoweredModule {
     pub vec_backends: crate::ssa_vec_backends::VecBackendSummary,
     /// Count of strict-IEEE 128-bit SIMD SLP packs lowered (`Wave O4-A`).
     pub slp_packs_lowered: usize,
+    /// Counters for UMP-1B statically elided Perceus CoW/drop checks.
+    pub ump_stats: UmpElisionStats,
 }

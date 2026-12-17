@@ -16,9 +16,10 @@ use crate::ssa_flat_header_licm::{flat_len_val, flat_tag_val};
 use crate::ssa_flat_mut_licm::{FusedElse, try_unswitched_get, try_unswitched_set};
 use crate::ssa_flat_vec::{
     FLAT_LEN_OFF, FlatElemSsa, call_array_set_slow_word, emit_flat_elem_store, emit_flat_get_load,
-    emit_flat_get_tag_ok, guard_heap_pre, guard_step, guard_uniq_and_tag, jump_ssa,
+    emit_flat_get_tag_ok, guard_heap_pre, guard_step, jump_ssa,
 };
 use crate::ssa_lower::FuncLowerCtx;
+use crate::ssa_lower_ext::ssa_ump_elide::guard_uniq_and_tag_ump;
 use crate::ssa_prim::{emit_const, emit_const_scalar, emit_prim};
 use crate::ssa_restitute::compute_call_restitute_mask;
 use crate::ssa_share::ShareLowerIndex;
@@ -364,7 +365,8 @@ fn emit_fused_set<M: Module>(
         );
     } else {
         guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
-        guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
+        let c0 = inputs.first().copied();
+        guard_uniq_and_tag_ump(fl, Some(nid), c0, at, ap, elem, slow_blk);
         if !elide {
             let len = fl
                 .builder
@@ -458,26 +460,24 @@ pub(crate) fn try_emit_select_gamma<M: Module>(
     if out_repr == ValRepr::UnboxedUnit {
         return Ok(None);
     }
-    let m = &fl.mctx;
+    let (m, bf, bt) = (&fl.mctx, *br_false, *br_true);
     let actx = AnalysisCtx {
         zir: m.zir,
         rc: m.rc,
         opt: m.opt,
         share: &m.share,
     };
-    let (rf_opt, rt_opt) = (
-        trivial_select_branch_result(actx, *br_false),
-        trivial_select_branch_result(actx, *br_true),
-    );
-    let (Some(res_f), Some(res_t)) = (rf_opt, rt_opt) else {
+    let (Some(res_f), Some(res_t)) = (
+        trivial_select_branch_result(actx, bf),
+        trivial_select_branch_result(actx, bt),
+    ) else {
         return crate::ssa_range_opt::try_emit_nested_select_gamma(
-            fl, cond, *br_false, *br_true, fwd_vals, out_repr,
+            fl, cond, bf, bt, fwd_vals, out_repr,
         );
     };
-    let rf = eval_trivial_branch(fl, *br_false, res_f, fwd_vals, out_repr)?;
-    let rt = eval_trivial_branch(fl, *br_true, res_t, fwd_vals, out_repr)?;
-    let chosen =
-        crate::ssa_range_opt::emit_bool_or_select(fl, cond, *br_false, *br_true, rt, rf, out_repr);
+    let rf = eval_trivial_branch(fl, bf, res_f, fwd_vals, out_repr)?;
+    let rt = eval_trivial_branch(fl, bt, res_t, fwd_vals, out_repr)?;
+    let chosen = crate::ssa_range_opt::emit_bool_or_select(fl, cond, bf, bt, rt, rf, out_repr);
     Ok(Some(match out_repr {
         ValRepr::UnboxedBool => SsaVal::Bool(chosen),
         ValRepr::UnboxedI64 => SsaVal::I64(chosen),

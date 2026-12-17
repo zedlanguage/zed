@@ -418,30 +418,6 @@ fn call_rc_if_heap<M: Module>(
     fl.builder.seal_block(cont_blk);
 }
 
-/// Emits `ops` while skipping `Drop(v)` for ping-pong recycled buffers.
-pub(crate) fn emit_rc_ops_filtered<M: Module>(
-    fl: &mut FuncLowerCtx<'_, '_, M>,
-    rid: RegionId,
-    ops: &[zed_zir::RcOp],
-    active_reuse: Option<ValueId>,
-) {
-    let supp = &fl.mctx.ext.pingpong.suppressed_drops;
-    if supp.is_empty()
-        || !ops
-            .iter()
-            .any(|o| matches!(o, zed_zir::RcOp::Drop(v) if supp.contains(v)))
-    {
-        crate::ssa_entry::emit_rc_ops(fl, rid, ops, active_reuse);
-        return;
-    }
-    let filtered: Vec<_> = ops
-        .iter()
-        .copied()
-        .filter(|o| !matches!(o, zed_zir::RcOp::Drop(v) if supp.contains(v)))
-        .collect();
-    crate::ssa_entry::emit_rc_ops(fl, rid, &filtered, active_reuse);
-}
-
 #[cfg(test)]
 #[path = "theta_pingpong_tests.rs"]
 mod tests;

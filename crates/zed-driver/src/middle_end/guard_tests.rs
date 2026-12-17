@@ -142,9 +142,9 @@ fn guard_all_funcs_cryptosafe_and_ad_opt_cryptosafe_skip() {
         if let Some(f) = bad.funcs.get_mut(zed_zir::FuncId(0)) {
             f.body = zed_zir::RegionId(u32::MAX);
         }
-        return Err(zed_opt::OptError::from(
+        Err(zed_opt::OptError::from(
             zed_zir::validate_module(&bad).expect_err("bad"),
-        ));
+        ))
     }
     assert!(optimize_and_check(&ok_m, &unit.interner, &cfg, fail_opt, &mut rep).is_err());
     let mut bad_rc = ModuleRcPlan::default();

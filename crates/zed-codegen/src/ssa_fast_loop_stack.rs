@@ -75,6 +75,7 @@ pub(crate) fn try_emit_stack_empty_array<M: Module>(
     fl.builder.ins().store(mf, tag8, ptr, FLAT_TAG_OFF);
     fl.builder.ins().store(mf, zero32, ptr, FLAT_LEN_OFF);
     fl.builder.ins().store(mf, zero32, ptr, FLAT_CAP_OFF);
+    fl.mctx.ext.ump.mark_func_stack_resident(out_vid);
     let htag = fl.builder.ins().iconst(types::I64, tag::HEAP_PTR as i64);
     Some(SsaVal::Word(htag, ptr))
 }

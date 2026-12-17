@@ -51,6 +51,7 @@ pub struct JitModule {
     stats: OptStats,
     share_plan: SharePlan,
     share_stats: ShareStats,
+    ump_stats: crate::ssa_lower::UmpElisionStats,
     pub(crate) vec_backends: crate::ssa_vec_backends::VecBackendSummary,
     _atoms: Box<AtomTable>,
     _blobs: ConstBlobPool,
@@ -180,6 +181,11 @@ impl JitModule {
     #[must_use]
     pub const fn share_stats(&self) -> ShareStats {
         self.share_stats
+    }
+    /// Returns UMP-1B static Perceus CoW/drop elision counters from lowering.
+    #[must_use]
+    pub const fn ump_stats(&self) -> crate::ssa_lower::UmpElisionStats {
+        self.ump_stats
     }
     /// Resolves a unique top-level function's [`FuncId`] by its interned [`SymId`].
     /// Returns `None` if the name is absent or ambiguous across multiple overloads.
@@ -466,6 +472,7 @@ fn finalize_jit_module(
         stats: prep.opt_plan.stats,
         share_plan: lowered.share_plan,
         share_stats: lowered.share_stats,
+        ump_stats: lowered.ump_stats,
         vec_backends: lowered.vec_backends,
         _atoms: prep.boxed_atoms,
         _blobs: lowered.blobs,

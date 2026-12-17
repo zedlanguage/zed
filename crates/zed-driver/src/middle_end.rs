@@ -13,6 +13,8 @@ pub mod reactive_remarks;
 pub mod reuse_fuse_pass;
 pub mod strategy_driver;
 pub mod stream_fuse_pass;
+/// Certified UMP-2 polyvariant Perceus ownership specialization middle-end pass.
+pub mod ump_rc_spec_pass;
 /// Vectorization, `intrinsic_vec`, `BilinearCert`, `ParFork`, and placement pass (`R7-02b` + `R9-04b`).
 pub mod vector_par_pass;
 
@@ -182,6 +184,8 @@ pub struct MiddleEndReport {
     pub cross_fn_collections_fused: usize,
     /// Intermediate collection allocations eliminated by `cross_fn_fuse` (`Wave O24`).
     pub cross_fn_intermediate_arrays_eliminated: usize,
+    /// Polyvariant `Unique`-specialized function clones certified by `zed-verify::rc_spec_check` (`UMP-2`).
+    pub ump_rc_clones_emitted: usize,
 }
 
 impl MiddleEndReport {
@@ -471,11 +475,10 @@ fn run_egraph_and_fusion_passes(
     needs_rc |= run_wave_o8_and_loop_nest_passes(opt, report)?;
     report.ml = crate::ml_pass::run_ml_pushdown_planners(opt);
     if needs_rc {
-        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())
-            .map(|()| eg.certs)
-    } else {
-        Ok(eg.certs)
+        reemit_ddg_and_replan_rc(opt, rc, interner, had_ddg || !opt.ddg_ranks.is_empty())?;
     }
+    ump_rc_spec_pass::run_ump_rc_spec_pass(opt, rc, interner, allow_rec_transform, report)?;
+    Ok(eg.certs)
 }
 
 #[cfg(test)]

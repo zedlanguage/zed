@@ -27,9 +27,7 @@ use crate::ssa_flat_map::{
     SLOT_HASH_OFF, SLOT_KEY_PAY_OFF, SLOT_KEY_TAG_OFF, SLOT_SIZE_I64, SLOT_VAL_PAY_OFF,
     SLOT_VAL_TAG_OFF, call_map_rt_word, emit_key_hash,
 };
-use crate::ssa_flat_vec::{
-    FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_RC_OFF, FLAT_TAG_OFF, guard_step,
-};
+use crate::ssa_flat_vec::{FLAT_CAP_OFF, FLAT_DATA_OFF, FLAT_LEN_OFF, FLAT_TAG_OFF, guard_step};
 use crate::ssa_lower::FuncLowerCtx;
 
 const LOAD_NUM_I64: i64 = 10;
@@ -293,9 +291,16 @@ pub(crate) fn emit_flat_map_set_fast<M: Module>(
         .icmp_imm_s(IntCC::NotEqual, vt, tag::HEAP_PTR as i64);
     guard_step(b, val_scalar, slow_blk);
     let cap = guard_flat_map_header(b, mf, mt, mp, slow_blk);
-    let rc_val = b.ins().load(types::I64, mf, mp, FLAT_RC_OFF);
-    let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc_val, 1);
-    guard_step(b, is_uniq, slow_blk);
+    crate::ssa_lower_ext::ssa_ump_elide::emit_ump_cow_guard_or_elide(
+        fl,
+        None,
+        inputs.first().copied(),
+        mt,
+        mp,
+        false,
+        slow_blk,
+    );
+    let b = &mut fl.builder;
 
     let hash = emit_key_hash(b, key_val, kt, kp, slow_blk);
     let probe = emit_probe_flat_map_loop(b, mf, mp, cap, hash, (kt, kp), slow_blk);

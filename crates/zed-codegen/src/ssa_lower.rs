@@ -43,7 +43,7 @@ use crate::ssa_vec_backends::{finalize_vec_backends, prepare_vec_backends};
 use crate::tail_lower::{RegionOutcome, TailLoopState, define_top_function, lower_tail_node};
 use crate::wavefront_tiled::LoweredWavefront2DFamily;
 
-pub use crate::ssa_lower_types::LoweredModule;
+pub use crate::ssa_lower_types::{LoweredModule, UmpElisionStats};
 
 /// Module-wide lowering state shared across top-level functions and lambdas.
 pub struct LowerModuleCtx<'a, M: Module> {
@@ -294,6 +294,7 @@ pub(crate) fn lower_module_inner<M: Module>(
         share_stats,
         vec_backends,
         slp_packs_lowered: mctx.slp.packs_lowered,
+        ump_stats: mctx.ext.ump.stats,
     };
     Ok((lowered, dump, inspect))
 }
@@ -332,7 +333,8 @@ pub(crate) fn lower_region_outcome<M: Module>(
         .flatten();
     let is_lambda_root = enter_lambda_frame_scope(fl, rid);
     fl.rc_ledger.enter_region(fl.mctx.zir, fl.mctx.rc, rid);
-    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &entry_ops, None);
+    let entry_masks = fl.mctx.ext.ump.region_masks(rid, false);
+    crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &entry_ops, None, entry_masks);
     emit_region_refills(fl, rid);
     let skip_sw = crate::match_plan::collect_region_switch_skip_nodes(fl.mctx, rid, &node_order);
     let filtered_order: Vec<NodeId>;
@@ -365,7 +367,8 @@ pub(crate) fn lower_region_outcome<M: Module>(
         }
     }
     emit_region_exit_promotions(fl, rid);
-    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &exit_ops, None);
+    let exit_masks = fl.mctx.ext.ump.region_masks(rid, true);
+    crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &exit_ops, None, exit_masks);
     fl.rc_ledger.pop_scope();
     if is_lambda_root {
         drop_frame_scope_slots(fl, rid);
@@ -405,7 +408,9 @@ pub(crate) fn lower_node<M: Module>(
     let pre_reuse = opt
         .reuse_from
         .filter(|_| !fl.mctx.ext.scalar.plan.is_skipped_alloc(nid));
-    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &nops.pre, pre_reuse);
+    let pre_masks = fl.mctx.ext.ump.node_masks(nid, false);
+    crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &nops.pre, pre_reuse, pre_masks);
+    let prev_ump_node = fl.mctx.ext.ump.active_node.replace(nid);
     let out_vals = if let Some(v) =
         crate::ssa_lower_ext::ssa_theta_pingpong::try_lower_pingpong_seed(fl, nid)
     {
@@ -417,8 +422,10 @@ pub(crate) fn lower_node<M: Module>(
     } else {
         lower_node_kind(fl, rid, nid, kind, &inputs, &outputs, opt)?
     };
+    fl.mctx.ext.ump.active_node = prev_ump_node;
     sr::commit_node_outputs(fl, &outputs, out_vals);
-    crate::ssa_lower_ext::ssa_theta_pingpong::emit_rc_ops_filtered(fl, rid, &nops.post, None);
+    let post_masks = fl.mctx.ext.ump.node_masks(nid, true);
+    crate::ssa_lower_ext::ssa_ump_elide::emit_rc_ops_ump(fl, rid, &nops.post, None, post_masks);
     fl.rc_ledger
         .after_node(fl.mctx.zir, fl.mctx.rc, rid, nid, is_compound);
     Ok(())

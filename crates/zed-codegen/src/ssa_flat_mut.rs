@@ -52,10 +52,10 @@ pub(crate) fn in_hot_loop_or_small_module<M: Module>(fl: &FuncLowerCtx<'_, '_, M
 
 fn guard_heap_tag_nonempty<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
-    wt: Value,
-    wp: Value,
+    container_vid: Option<ValueId>,
+    (wt, wp): (Value, Value),
     want_tag: ObjTag,
-    require_uniq: bool,
+    (require_uniq, is_dismantle): (bool, bool),
     slow_blk: Block,
 ) -> Value {
     let is_heap = fl
@@ -67,9 +67,8 @@ fn guard_heap_tag_nonempty<M: Module>(
     guard_step(&mut fl.builder, non_null, slow_blk);
     let mf = MachMemFlags::trusted();
     if require_uniq {
-        let rc = fl.builder.ins().load(types::I64, mf, wp, FLAT_RC_OFF);
-        let is_uniq = fl.builder.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-        guard_step(&mut fl.builder, is_uniq, slow_blk);
+        use crate::ssa_lower_ext::ssa_ump_elide::emit_ump_cow_guard_or_elide;
+        emit_ump_cow_guard_or_elide(fl, None, container_vid, wt, wp, is_dismantle, slow_blk);
     }
     let obj_tag = fl.builder.ins().uload8(types::I64, mf, wp, FLAT_TAG_OFF);
     let tag_ok = fl
@@ -170,7 +169,15 @@ pub(crate) fn emit_record_get_fast<M: Module>(
         return unbox_owned_word(fl, out_repr, st, sp);
     }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    let len = guard_heap_tag_nonempty(fl, rt, rp, ObjTag::Record, dismantle_take, slow_blk);
+    let c0 = inputs.first().copied();
+    let len = guard_heap_tag_nonempty(
+        fl,
+        c0,
+        (rt, rp),
+        ObjTag::Record,
+        (dismantle_take, true),
+        slow_blk,
+    );
     let entry_ptr = emit_record_bsearch(fl, rp, len, field_id, slow_blk);
     let mf = MachMemFlags::trusted();
     let vt = fl
@@ -210,9 +217,7 @@ pub(crate) fn emit_record_get_fast<M: Module>(
     };
     unbox_owned_word(fl, out_repr, mt, mp)
 }
-
-/// Inline Perceus `rc == 1` in-place `PrimOp::RecordWith` fast path for scalar
-/// overwritten fields, with cold COW / heap-drop fallback to `zed_jit_record_with_owned`.
+/// Inline Perceus `rc == 1` `RecordWith` fast path with cold CoW fallback.
 pub(crate) fn emit_record_with_fast<M: Module>(
     fl: &mut FuncLowerCtx<'_, '_, M>,
     inputs: &[ValueId],
@@ -232,7 +237,8 @@ pub(crate) fn emit_record_with_fast<M: Module>(
         return unbox_owned_word(fl, out_repr, st, sp);
     }
     let (slow_blk, merge_blk) = create_slow_merge(fl, ValRepr::BoxedWord);
-    let len = guard_heap_tag_nonempty(fl, bt, bp, ObjTag::Record, true, slow_blk);
+    let c0 = inputs.first().copied();
+    let len = guard_heap_tag_nonempty(fl, c0, (bt, bp), ObjTag::Record, (true, false), slow_blk);
     let entry_ptr = emit_record_bsearch(fl, bp, len, field_id, slow_blk);
     let mf = MachMemFlags::trusted();
     let old_tag = fl
@@ -421,12 +427,8 @@ mod tests {
     use crate::{AtomTable, OptLevel, dump_module_clif};
 
     fn build_two_fn_rec_module(extra_consts: usize) -> zed_zir::ZirModule {
-        let sp = Span::synthetic();
-        let mut it = Interner::new();
-        let leaf = it.intern("leaf_inc");
-        let main = it.intern("main");
-        let field = it.intern("x");
-        let unk = EdgeFact::unknown();
+        let (sp, mut it, unk) = (Span::synthetic(), Interner::new(), EdgeFact::unknown());
+        let (leaf, main, field) = (it.intern("leaf_inc"), it.intern("main"), it.intern("x"));
         let p_any = [ParamSpec {
             name: None,
             fact: EdgeFact::unknown(),
@@ -440,7 +442,6 @@ mod tests {
             .emit_prim(lr, PrimOp::Add, &[lps[0], one], unk.clone(), sp)
             .unwrap();
         mb.set_region_results(lr, &[sum]).unwrap();
-
         let (mf, mr, mps) = mb.begin_function(main, &p_any, true, sp).unwrap();
         mb.set_entry(mf);
         let (_, got) = mb

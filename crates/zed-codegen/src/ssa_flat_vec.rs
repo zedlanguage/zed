@@ -394,42 +394,6 @@ pub(crate) fn call_array_set_slow_word<M: Module>(
     (r[0], r[1])
 }
 
-pub(crate) fn guard_uniq_and_tag(
-    b: &mut FunctionBuilder<'_>,
-    ap: Value,
-    elem: FlatElemSsa,
-    slow_blk: Block,
-) {
-    let mf = MachMemFlags::trusted();
-    let rc = b.ins().load(types::I64, mf, ap, FLAT_RC_OFF);
-    let obj_tag = b.ins().uload8(types::I64, mf, ap, FLAT_TAG_OFF);
-    let hdr_ok = match elem {
-        FlatElemSsa::I64(_) | FlatElemSsa::F64(_) => {
-            let want = if matches!(elem, FlatElemSsa::I64(_)) {
-                ObjTag::FlatI64 as i64
-            } else {
-                ObjTag::FlatF64 as i64
-            };
-            let rc_bad = b.ins().bxor_imm_s(rc, 1);
-            let tag_bad = b.ins().bxor_imm_s(obj_tag, want);
-            let both_bad = b.ins().bor(rc_bad, tag_bad);
-            b.ins().icmp_imm_s(IntCC::Equal, both_bad, 0)
-        }
-        FlatElemSsa::Word(vt, _) => {
-            let is_uniq = b.ins().icmp_imm_s(IntCC::Equal, rc, 1);
-            guard_step(b, is_uniq, slow_blk);
-            let delta = b.ins().iadd_imm_s(obj_tag, -(ObjTag::FlatI64 as i64));
-            let is_flat = b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, delta, 1);
-            let exp_vt = b
-                .ins()
-                .iadd_imm_s(obj_tag, (tag::INT as i64) - (ObjTag::FlatI64 as i64));
-            let vt_ok = b.ins().icmp(IntCC::Equal, vt, exp_vt);
-            b.ins().band(is_flat, vt_ok)
-        }
-    };
-    guard_step(b, hdr_ok, slow_blk);
-}
-
 /// Emits `PrimOp::ArraySet` with an inline Perceus `rc == 1` `FlatI64`/`FlatF64`
 /// fast path (for both restituting and non-restituting calls) and cold C-ABI fallback.
 pub(crate) fn emit_array_set_fast<M: Module>(
@@ -472,7 +436,15 @@ pub(crate) fn emit_array_set_fast<M: Module>(
         );
     } else {
         guard_heap_pre(&mut fl.builder, at, idx_ok, slow_blk);
-        guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
+        crate::ssa_lower_ext::ssa_ump_elide::guard_uniq_and_tag_ump(
+            fl,
+            Some(nid),
+            inputs.first().copied(),
+            at,
+            ap,
+            elem,
+            slow_blk,
+        );
         let mf = MachMemFlags::trusted();
         if !elide {
             let len = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);

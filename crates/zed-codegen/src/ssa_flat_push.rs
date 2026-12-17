@@ -13,7 +13,7 @@ use zed_zir::{NodeKind, PrimOp, ValueId, ValueOrigin, ZirModule, ZirType};
 use crate::abi_map::{SsaVal, ValRepr, box_to_word, unbox_from_word};
 use crate::ssa_flat_vec::{
     FLAT_CAP_OFF, FLAT_LEN_OFF, FlatElemSsa, create_slow_merge, emit_flat_elem_store,
-    finish_word_merge, guard_heap_pre, guard_step, guard_uniq_and_tag,
+    finish_word_merge, guard_heap_pre, guard_step,
 };
 use crate::ssa_lower::FuncLowerCtx;
 
@@ -166,7 +166,15 @@ pub(crate) fn emit_array_push_fast<M: Module>(
             l
         } else {
             guard_heap_pre(&mut fl.builder, at, None, slow_blk);
-            guard_uniq_and_tag(&mut fl.builder, ap, elem, slow_blk);
+            crate::ssa_lower_ext::ssa_ump_elide::guard_uniq_and_tag_ump(
+                fl,
+                None,
+                inputs.first().copied(),
+                at,
+                ap,
+                elem,
+                slow_blk,
+            );
             let l = fl.builder.ins().uload32(mf, ap, FLAT_LEN_OFF);
             let cap = fl.builder.ins().uload32(mf, ap, FLAT_CAP_OFF);
             let has_cap = fl.builder.ins().icmp(IntCC::UnsignedLessThan, l, cap);

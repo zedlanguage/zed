@@ -10,6 +10,8 @@ use zed_zir::{FuncId, ModuleRcPlan, NodeId, RegionId, RegionKind, ValueId, ZirMo
 
 #[path = "ssa_theta_pingpong.rs"]
 pub(crate) mod ssa_theta_pingpong;
+#[path = "ssa_ump_elide.rs"]
+pub(crate) mod ssa_ump_elide;
 
 use crate::scalar_ret_lower as sr;
 use crate::ssa_entry::{FuncDebugInfo, FuncMeta, PrologueGuardMask, emit_stack_guard_prologue};
@@ -61,6 +63,7 @@ pub(crate) struct LowerExtState {
     pub(crate) hoisted_mut_flat_vecs: crate::ssa_flat_mut_licm::HoistedMutFlatTable,
     pub(crate) hoisted_strs: crate::ssa_str_fast::ssa_str_licm::HoistedStrTable,
     pub(crate) pingpong: ssa_theta_pingpong::PingPongState,
+    pub(crate) ump: ssa_ump_elide::UmpLowerState,
 }
 
 impl LowerExtState {
@@ -80,8 +83,10 @@ impl LowerExtState {
         let fueled_rest_workers = declare_fueled_rest_workers(zir, opt, rest_funcs, fl, clif)?;
         let tier_index = TierVariantIndex::build(zir, clif.isa())?;
         let scalar = sr::build_scalar_ret_plan(zir, opt, &tail_borrow, &fueled_workers, rest_funcs);
+        let frame_index = FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow);
+        let ump = ssa_ump_elide::UmpLowerState::build(zir, rc, &frame_index);
         Ok(Self {
-            frame_index: FrameLowerIndex::build(zir, rc, opt, &fuel_scc, &tail_borrow),
+            frame_index,
             fueled_workers,
             fueled_rest_workers,
             fuel_limits,
@@ -89,6 +94,7 @@ impl LowerExtState {
             tail_borrow,
             tier_index,
             scalar,
+            ump,
             ..Self::default()
         })
     }
@@ -99,6 +105,7 @@ impl LowerExtState {
         self.scalar.clear();
         self.o15b.clear();
         self.pingpong.clear();
+        self.ump.clear_func();
     }
 
     pub(crate) fn prepare_root(
