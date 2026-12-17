@@ -16022,3 +16022,945 @@ info: 'ZedVerify.GammaTupleSplitTree.nested_chain_and_balanced_witness' depends 
 #print axioms ZedVerify.GammaTupleSplitTree.nested_chain_and_balanced_witness
 
 end ZedVerify.GammaTupleSplitTree
+
+/-
+  ZedVerify.InterprocSroa — Machine-checked Lean 4 soundness proofs for UMP-3A
+  Inter-Procedural SROA (`crates/zed-opt/src/interproc_sroa/` and
+  `crates/zed-verify/src/interproc_sroa_check.rs`):
+  * Aggregate shape validity (`1..=16` fields/elements, `1..=8` sorted map keys,
+    parameter-only map SROA),
+  * Callee eligibility & isolation (`@cryptosafe`, `@fuel`, `@export("c")`,
+    `@memoized`, entry-point, and closed-world entry-presence guards),
+  * Parameter SROA call-boundary denotational preservation
+    (`scalarizedCall_equiv_boxedCall`),
+  * Multi-branch `Gamma` / `ElseHandle` return SROA denotational preservation
+    (`multiret_gamma_sroa_preserves_denotation`),
+  * Signature arity delta exactness, concrete witnesses, and fail-closed
+    negative controls.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.InterprocSroa
+
+/-- Maximum record fields or tuple elements eligible for inter-procedural SROA. -/
+def MAX_INTERPROC_SROA_FIELDS : Nat := 16
+
+/-- Maximum constant scalar keys in a small `MapMake` eligible for param SROA. -/
+def MAX_INTERPROC_SROA_MAP_KEYS : Nat := 8
+
+/-- Strictly ascending check for sorted distinct `Nat` field IDs. -/
+def strictlySortedNat : List Nat → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => decide (a < b) && strictlySortedNat (b :: rest)
+
+/-- Strictly ascending check for sorted distinct `Int` map keys. -/
+def strictlySortedInt : List Int → Bool
+  | [] => true
+  | [_] => true
+  | a :: b :: rest => decide (a < b) && strictlySortedInt (b :: rest)
+
+/-- Static aggregate shape mirroring `zed_verify::SroaAggShape`. -/
+inductive SroaAggShape where
+  | record (fields : List Nat)
+  | tuple (arity : Nat)
+  | map (keys : List Int)
+  deriving Repr, DecidableEq
+
+/-- Number of scalarized slots for an aggregate shape. -/
+def SroaAggShape.fieldCount : SroaAggShape → Nat
+  | .record fs => fs.length
+  | .tuple n => n
+  | .map ks => ks.length
+
+/-- Validity predicate mirroring `SroaAggShape::is_valid`. -/
+def SroaAggShape.isValid (s : SroaAggShape) (isReturn : Bool) : Bool :=
+  match s with
+  | .record fs =>
+      !fs.isEmpty && decide (fs.length ≤ MAX_INTERPROC_SROA_FIELDS) && strictlySortedNat fs
+  | .tuple n =>
+      decide (1 ≤ n) && decide (n ≤ MAX_INTERPROC_SROA_FIELDS)
+  | .map ks =>
+      !isReturn && !ks.isEmpty && decide (ks.length ≤ MAX_INTERPROC_SROA_MAP_KEYS)
+        && strictlySortedInt ks
+
+/-- Callee isolation & visibility attributes checked by `interproc_sroa_check.rs`. -/
+structure CalleeAttrs where
+  isExported : Bool
+  isEntry : Bool
+  isCryptosafe : Bool
+  isMemoized : Bool
+  hasFuel : Bool
+  isPrivate : Bool
+  allCallsDirect : Bool
+  deriving Repr, DecidableEq
+
+/-- Closed-world callee eligibility mirroring `interproc_sroa_check.rs`. -/
+def calleeEligible (closedWorld hasEntry : Bool) (a : CalleeAttrs) : Bool :=
+  !a.isExported && !a.isEntry && !a.isCryptosafe && !a.isMemoized && !a.hasFuel
+    && a.allCallsDirect && (a.isPrivate || (closedWorld && hasEntry))
+
+/-- Boxed `k`-slot aggregate value passed across a direct call boundary. -/
+structure AggVal (k : Nat) where
+  get : Fin k → Int
+
+/-- Direct call passing a freshly boxed `AggVal k`. -/
+def boxedCall {k : Nat} (callee : AggVal k → Int) (fields : Fin k → Int) : Int :=
+  callee ⟨fields⟩
+
+/-- Scalarized direct call passing the `k` scalar fields directly in SSA slots. -/
+def scalarizedCall {k : Nat} (body : (Fin k → Int) → Int) (fields : Fin k → Int) : Int :=
+  body fields
+
+/-- Parameter SROA denotational soundness: whenever `callee` only projects fields
+    from its boxed parameter, `scalarizedCall` produces the exact same value as
+    `boxedCall` for every field tuple `fields`. -/
+theorem scalarizedCall_equiv_boxedCall {k : Nat}
+    (callee : AggVal k → Int) (body : (Fin k → Int) → Int)
+    (hproj : ∀ a : AggVal k, callee a = body a.get) (fields : Fin k → Int) :
+    scalarizedCall body fields = boxedCall callee fields := by
+  unfold scalarizedCall boxedCall
+  exact (hproj ⟨fields⟩).symm
+/--
+info: 'ZedVerify.InterprocSroa.scalarizedCall_equiv_boxedCall' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.scalarizedCall_equiv_boxedCall
+
+/-- Multi-branch return expression tree supporting `Make`, `Gamma`, and `ElseHandle`. -/
+inductive RetBranch (k : Nat) where
+  | make (fields : Fin k → Int)
+  | gamma (cond : Bool) (tBranch fBranch : RetBranch k)
+  | elseHandle (tryBranch : RetBranch k) (errCode : Option Nat) (handler : Nat → RetBranch k)
+
+/-- Original boxed evaluation of a multi-branch aggregate return tree. -/
+def evalBoxedRet {k : Nat} : RetBranch k → (Fin k → Int)
+  | .make fields => fields
+  | .gamma cond t f => if cond then evalBoxedRet t else evalBoxedRet f
+  | .elseHandle t err h =>
+      match err with
+      | none => evalBoxedRet t
+      | some e => evalBoxedRet (h e)
+
+/-- Scalarized per-slot evaluation after multi-return `Gamma`/`ElseHandle` SROA. -/
+def evalScalarSlot {k : Nat} (s : Fin k) : RetBranch k → Int
+  | .make fields => fields s
+  | .gamma cond t f => if cond then evalScalarSlot s t else evalScalarSlot s f
+  | .elseHandle t err h =>
+      match err with
+      | none => evalScalarSlot s t
+      | some e => evalScalarSlot s (h e)
+
+/-- Multi-branch `Gamma` / `ElseHandle` return SROA preserves exact per-slot
+    denotation across arbitrary nesting depth. -/
+theorem multiret_gamma_sroa_preserves_denotation {k : Nat}
+    (b : RetBranch k) (s : Fin k) :
+    evalScalarSlot s b = evalBoxedRet b s := by
+  induction b with
+  | make fields => rfl
+  | gamma cond t f iht ihf =>
+      cases cond
+      · exact ihf
+      · exact iht
+  | elseHandle t err h iht ihh =>
+      cases err with
+      | none => exact iht
+      | some e => exact ihh e
+/--
+info: 'ZedVerify.InterprocSroa.multiret_gamma_sroa_preserves_denotation' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.multiret_gamma_sroa_preserves_denotation
+
+/-- `ElseHandle` error-branch preservation: when an error atom `some e` triggers,
+    scalarized return slot `s` evaluates exclusively through `handler e`. -/
+theorem multiret_elsehandle_error_branch_exact {k : Nat}
+    (t : RetBranch k) (e : Nat) (h : Nat → RetBranch k) (s : Fin k) :
+    evalScalarSlot s (.elseHandle t (some e) h) = evalBoxedRet (h e) s := by
+  exact multiret_gamma_sroa_preserves_denotation (h e) s
+/--
+info: 'ZedVerify.InterprocSroa.multiret_elsehandle_error_branch_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.multiret_elsehandle_error_branch_exact
+
+/-- `ElseHandle` success-branch preservation: when `errCode = none`, scalarized
+    return slot `s` evaluates directly through `tryBranch`. -/
+theorem multiret_elsehandle_ok_branch_exact {k : Nat}
+    (t : RetBranch k) (h : Nat → RetBranch k) (s : Fin k) :
+    evalScalarSlot s (.elseHandle t none h) = evalBoxedRet t s := by
+  exact multiret_gamma_sroa_preserves_denotation t s
+/--
+info: 'ZedVerify.InterprocSroa.multiret_elsehandle_ok_branch_exact' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.multiret_elsehandle_ok_branch_exact
+
+/-- `@cryptosafe`, `@fuel`, `@export("c")`, `@memoized`, and entry-point isolation:
+    any function carrying any forbidden attribute is rejected by `calleeEligible`. -/
+theorem sroa_arity_and_cryptosafe_isolation (cw hasEntry : Bool) (a : CalleeAttrs)
+    (hforbid : a.isCryptosafe = true ∨ a.hasFuel = true ∨ a.isExported = true
+      ∨ a.isEntry = true ∨ a.isMemoized = true) :
+    calleeEligible cw hasEntry a = false := by
+  unfold calleeEligible
+  rcases hforbid with h | h | h | h | h <;> simp [h]
+/--
+info: 'ZedVerify.InterprocSroa.sroa_arity_and_cryptosafe_isolation' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_arity_and_cryptosafe_isolation
+
+/-- Small `MapMake` shapes are strictly forbidden for return SROA (`isReturn = true`). -/
+theorem sroa_map_shape_never_return (ks : List Int) :
+    (SroaAggShape.map ks).isValid true = false := by
+  simp [SroaAggShape.isValid]
+/--
+info: 'ZedVerify.InterprocSroa.sroa_map_shape_never_return' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_map_shape_never_return
+
+/-- Closed-world sibling-module SROA requires `module.entry.is_some()` (`hasEntry = true`);
+    non-private callees are rejected whenever `hasEntry = false`. -/
+theorem sroa_closed_world_requires_entry (cw : Bool) (a : CalleeAttrs)
+    (hpub : a.isPrivate = false) :
+    calleeEligible cw false a = false := by
+  unfold calleeEligible
+  simp [hpub]
+/--
+info: 'ZedVerify.InterprocSroa.sroa_closed_world_requires_entry' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_closed_world_requires_entry
+
+/-- Every valid `SroaAggShape.record` satisfies `1 <= fieldCount <= 16`. -/
+theorem sroa_record_arity_bounds (fs : List Nat) (isRet : Bool)
+    (hv : (SroaAggShape.record fs).isValid isRet = true) :
+    1 ≤ (SroaAggShape.record fs).fieldCount ∧
+      (SroaAggShape.record fs).fieldCount ≤ MAX_INTERPROC_SROA_FIELDS := by
+  simp only [SroaAggShape.isValid, SroaAggShape.fieldCount, Bool.and_eq_true,
+    Bool.not_eq_true', List.isEmpty_eq_false_iff, decide_eq_true_eq] at hv ⊢
+  rcases hv with ⟨⟨hne, hle⟩, _⟩
+  exact ⟨List.length_pos_iff.mpr hne, hle⟩
+/--
+info: 'ZedVerify.InterprocSroa.sroa_record_arity_bounds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_record_arity_bounds
+
+/-- Every valid `SroaAggShape.tuple` satisfies `1 <= fieldCount <= 16`. -/
+theorem sroa_tuple_arity_bounds (n : Nat) (isRet : Bool)
+    (hv : (SroaAggShape.tuple n).isValid isRet = true) :
+    1 ≤ (SroaAggShape.tuple n).fieldCount ∧
+      (SroaAggShape.tuple n).fieldCount ≤ MAX_INTERPROC_SROA_FIELDS := by
+  simp only [SroaAggShape.isValid, SroaAggShape.fieldCount, Bool.and_eq_true,
+    decide_eq_true_eq] at hv ⊢
+  exact hv
+/--
+info: 'ZedVerify.InterprocSroa.sroa_tuple_arity_bounds' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_tuple_arity_bounds
+
+/-- Rewritten function arity when exploding one boxed slot into `k` scalar slots. -/
+def rewrittenArity (origArity k : Nat) : Nat :=
+  origArity - 1 + k
+
+/-- Exact signature arity delta: exploding one slot of size `k >= 1` on a signature
+    with `origArity >= 1` yields `origArity + (k - 1)`. -/
+theorem sroa_arity_delta_exact (origArity k : Nat) (ho : 1 ≤ origArity) (hk : 1 ≤ k) :
+    rewrittenArity origArity k = origArity + (k - 1) := by
+  unfold rewrittenArity
+  omega
+/--
+info: 'ZedVerify.InterprocSroa.sroa_arity_delta_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_arity_delta_exact
+
+/-- Concrete positive witness: 3-field record, closed-world private helper, and
+    nested `Gamma`/`ElseHandle` multi-return scalarization. -/
+def sampleMultiRet (cond : Bool) (err : Option Nat) : RetBranch 2 :=
+  .elseHandle
+    (.gamma cond
+      (.make (fun i => if i.val == 0 then 10 else 20))
+      (.make (fun i => if i.val == 0 then 30 else 40)))
+    err
+    (fun code => .make (fun i => if i.val == 0 then Int.ofNat code else -1))
+
+theorem sroa_concrete_positive_witness :
+    ((SroaAggShape.record [1, 4, 9]).isValid false = true) ∧
+    ((SroaAggShape.map [-2, 0, 5]).isValid false = true) ∧
+    (evalScalarSlot ⟨0, by decide⟩ (sampleMultiRet true none) = 10) ∧
+    (evalScalarSlot ⟨1, by decide⟩ (sampleMultiRet false none) = 40) ∧
+    (evalScalarSlot ⟨0, by decide⟩ (sampleMultiRet true (some 7)) = 7) ∧
+    (calleeEligible true true ⟨false, false, false, false, false, false, true⟩ = true) := by
+  refine ⟨by decide, by decide, by rfl, by rfl, by rfl, by decide⟩
+/--
+info: 'ZedVerify.InterprocSroa.sroa_concrete_positive_witness' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_concrete_positive_witness
+
+/-- Concrete fail-closed negative controls: arity 0, arity 17, 9-key map, unsorted
+    fields, `@cryptosafe`, `@fuel`, and `closedWorld` without entry all reject. -/
+theorem sroa_negative_controls_fail_closed :
+    ((SroaAggShape.tuple 0).isValid false = false) ∧
+    ((SroaAggShape.tuple 17).isValid false = false) ∧
+    ((SroaAggShape.record [5, 2]).isValid false = false) ∧
+    ((SroaAggShape.map [1, 2, 3, 4, 5, 6, 7, 8, 9]).isValid false = false) ∧
+    ((SroaAggShape.map [1, 2]).isValid true = false) ∧
+    (calleeEligible false true ⟨false, false, true, false, false, true, true⟩ = false) ∧
+    (calleeEligible false true ⟨false, false, false, false, true, true, true⟩ = false) ∧
+    (calleeEligible true false ⟨false, false, false, false, false, false, true⟩ = false) := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+/--
+info: 'ZedVerify.InterprocSroa.sroa_negative_controls_fail_closed' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.InterprocSroa.sroa_negative_controls_fail_closed
+
+end ZedVerify.InterprocSroa
+
+/-
+  ZedVerify.CarrierCodecFusion — Machine-checked Lean 4 soundness proofs for
+  UMP-8 Universal Multi-Carrier Fusion (Law M5) and Multi-Stage Push-Automaton
+  Codec Composition (Law M6), mirroring `crates/zed-verify/src/carrier_codec_cert.rs`:
+  * Law M5 (`carrier_fuse`): single-pass fused consumer fold over
+    `Array`/`Seq`/`Bytes`/`Utf8String`/`Stream`/`Map`/`Set` with `0` intermediate
+    materialization (`law_m5_carrier_fusion_sound`, `law_m5_map_fusion_corollary`),
+  * Law M6 (`codec_fuse`): multi-stage fallible push-automaton composition
+    `Stage_1 ▷ Stage_2 ▷ Sink` (`law_m6_codec_push_automaton_compose_sound`,
+    `law_m6_fused_sink_sound`, `codec_stage_associativity`),
+  * Strict left-to-right failure-atom (`#badEncoding`/`#truncated`/`#outOfBounds`)
+    short-circuiting (`codec_early_exit_error_order_preserved`),
+  * Canonical BLAKE3 discriminant tag injectivity & fail-closed certificate
+    rejection on escaping/aliasing/`@cryptosafe`/`@fuel`/cycle violations.
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.CarrierCodecFusion
+
+/-- Carrier family mirroring `zed_verify::CarrierKind`. -/
+inductive CarrierKind where
+  | array
+  | seq
+  | bytes
+  | utf8Str
+  | stream
+  | map
+  | set
+  deriving Repr, DecidableEq
+
+/-- Canonical single-byte BLAKE3 tag matching `CarrierKind::tag`. -/
+def CarrierKind.tag : CarrierKind → Nat
+  | .array => 1
+  | .seq => 2
+  | .bytes => 3
+  | .utf8Str => 4
+  | .stream => 5
+  | .map => 6
+  | .set => 7
+
+/-- Push-automaton element-rate classification mirroring `zed_verify::StageRateKind`. -/
+inductive StageRateKind where
+  | oneToOne
+  | oneToMany
+  | manyToOne
+  | filterMap
+  | terminalSink
+  deriving Repr, DecidableEq
+
+/-- Canonical single-byte BLAKE3 tag matching `StageRateKind::tag`. -/
+def StageRateKind.tag : StageRateKind → Nat
+  | .oneToOne => 1
+  | .oneToMany => 2
+  | .manyToOne => 3
+  | .filterMap => 4
+  | .terminalSink => 5
+
+/-- Law M5 fused single-pass consumer fold (zero intermediate container materialization). -/
+def fusedCarrierFold {α β γ : Type} (step : γ → β → γ) (init : γ)
+    (f : α → Option β) : List α → γ
+  | [] => init
+  | x :: xs =>
+      match f x with
+      | none => fusedCarrierFold step init f xs
+      | some y => fusedCarrierFold step (step init y) f xs
+
+/-- **Law M5 Soundness (`carrier_fuse`).** Single-pass fused folding over any
+    carrier stream produces the exact same result as materializing the
+    intermediate `filterMap` buffer and folding it afterwards. -/
+theorem law_m5_carrier_fusion_sound {α β γ : Type}
+    (step : γ → β → γ) (f : α → Option β) (xs : List α) (init : γ) :
+    fusedCarrierFold step init f xs = List.foldl step init (xs.filterMap f) := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      simp only [fusedCarrierFold, List.filterMap_cons]
+      cases hfx : f x with
+      | none => exact ih init
+      | some y =>
+          simp only [List.foldl_cons]
+          exact ih (step init y)
+/--
+info: 'ZedVerify.CarrierCodecFusion.law_m5_carrier_fusion_sound' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.law_m5_carrier_fusion_sound
+
+/-- Law M5 total `map` fusion corollary: `map |> fold` equals zero-allocation
+    single-pass `fusedCarrierFold`. -/
+theorem law_m5_map_fusion_corollary {α β γ : Type}
+    (step : γ → β → γ) (g : α → β) (xs : List α) (init : γ) :
+    fusedCarrierFold step init (fun a => some (g a)) xs =
+      List.foldl step init (xs.map g) := by
+  rw [law_m5_carrier_fusion_sound]
+  have hfm : xs.filterMap (fun a => some (g a)) = xs.map g := by
+    induction xs with
+    | nil => rfl
+    | cons x rest ih => simp [ih]
+  rw [hfm]
+/--
+info: 'ZedVerify.CarrierCodecFusion.law_m5_map_fusion_corollary' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.law_m5_map_fusion_corollary
+
+/-- Fallible push-automaton stage emitting `0..k` outputs per input or short-circuiting
+    with a canonical error atom ID (e.g. `#badEncoding`, `#truncated`, `#outOfBounds`). -/
+structure CodecStage (α β : Type) where
+  emit : α → Except Nat (List β)
+
+/-- A push stage is infallible when every input element produces `.ok`. -/
+def CodecStage.Infallible {α β : Type} (s : CodecStage α β) : Prop :=
+  ∀ a : α, ∃ bs : List β, s.emit a = .ok bs
+
+/-- Executes a push-automaton stage left-to-right over an input sequence, stopping at
+    the first failure atom. -/
+def runStage {α β : Type} (s : CodecStage α β) : List α → Except Nat (List β)
+  | [] => .ok []
+  | x :: xs =>
+      match s.emit x with
+      | .error e => .error e
+      | .ok ys =>
+          match runStage s xs with
+          | .error e => .error e
+          | .ok rest => .ok (ys ++ rest)
+
+/-- Fused push-automaton stage composition `Stage_1 ▷ Stage_2` (Law M6). -/
+def composeStage {α β γ : Type} (s1 : CodecStage α β) (s2 : CodecStage β γ) :
+    CodecStage α γ where
+  emit a :=
+    match s1.emit a with
+    | .error e => .error e
+    | .ok bs => runStage s2 bs
+
+/-- Fused terminal pipeline `Stage ▷ Sink` folding emitted elements directly without
+    materializing an intermediate output buffer. -/
+def runFusedSink {α β γ : Type} (s : CodecStage α β) (step : γ → β → γ)
+    (init : γ) : List α → Except Nat γ
+  | [] => .ok init
+  | x :: xs =>
+      match s.emit x with
+      | .error e => .error e
+      | .ok ys => runFusedSink s step (List.foldl step init ys) xs
+
+/-- Homomorphism of `runStage` over list concatenation `xs ++ ys`. -/
+theorem runStage_append {α β : Type} (s : CodecStage α β) (xs ys : List α) :
+    runStage s (xs ++ ys) =
+      match runStage s xs with
+      | .error e => .error e
+      | .ok out1 =>
+          match runStage s ys with
+          | .error e => .error e
+          | .ok out2 => .ok (out1 ++ out2) := by
+  induction xs with
+  | nil =>
+      simp only [List.nil_append, runStage]
+      cases runStage s ys <;> rfl
+  | cons x rest ih =>
+      simp only [List.cons_append, runStage]
+      cases h : s.emit x with
+      | error e => rfl
+      | ok bs =>
+          rw [ih]
+          cases h1 : runStage s rest with
+          | error e => rfl
+          | ok out1 =>
+              cases h2 : runStage s ys with
+              | error e => rfl
+              | ok out2 => simp [List.append_assoc]
+/--
+info: 'ZedVerify.CarrierCodecFusion.runStage_append' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.runStage_append
+
+/-- An infallible stage always succeeds on every input list. -/
+theorem runStage_infallible_ok {α β : Type} (s : CodecStage α β)
+    (hinf : s.Infallible) (xs : List α) :
+    ∃ out : List β, runStage s xs = .ok out := by
+  induction xs with
+  | nil => exact ⟨[], rfl⟩
+  | cons x rest ih =>
+      obtain ⟨ys, hys⟩ := hinf x
+      obtain ⟨out, hout⟩ := ih
+      exact ⟨ys ++ out, by simp [runStage, hys, hout]⟩
+/--
+info: 'ZedVerify.CarrierCodecFusion.runStage_infallible_ok' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.runStage_infallible_ok
+
+/-- **Law M6 Soundness (`codec_fuse`).** Whenever error-order isolation holds
+    (`s1.Infallible ∨ s2.Infallible`, ensuring no cross-stage error reordering),
+    running the fused push-automaton `composeStage s1 s2` (`Stage_1 ▷ Stage_2`)
+    produces the exact same output sequence or first failure atom as running
+    `s1`, materializing its output buffer, and running `s2`. -/
+theorem law_m6_codec_push_automaton_compose_sound {α β γ : Type}
+    (s1 : CodecStage α β) (s2 : CodecStage β γ) (xs : List α)
+    (hord : s1.Infallible ∨ s2.Infallible) :
+    runStage (composeStage s1 s2) xs =
+      match runStage s1 xs with
+      | .error e => .error e
+      | .ok mid => runStage s2 mid := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+      rw [runStage, runStage]
+      have hcomp : (composeStage s1 s2).emit x =
+          match s1.emit x with
+          | .error e => .error e
+          | .ok bs => runStage s2 bs := rfl
+      rw [hcomp]
+      cases h1 : s1.emit x with
+      | error e => rfl
+      | ok bs =>
+          simp only
+          rw [ih]
+          cases h2 : runStage s2 bs with
+          | error e =>
+              rcases hord with h1inf | h2inf
+              · obtain ⟨mid, hmid⟩ := runStage_infallible_ok s1 h1inf rest
+                rw [hmid]
+                simp only
+                rw [runStage_append, h2]
+              · obtain ⟨cs, hcs⟩ := runStage_infallible_ok s2 h2inf bs
+                rw [hcs] at h2
+                cases h2
+          | ok cs =>
+              cases hr : runStage s1 rest with
+              | error e => rfl
+              | ok mid =>
+                  simp only
+                  rw [runStage_append, h2]
+/--
+info: 'ZedVerify.CarrierCodecFusion.law_m6_codec_push_automaton_compose_sound' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.law_m6_codec_push_automaton_compose_sound
+
+/-- **Law M6 Terminal Sink Soundness (`Stage ▷ Sink`).** Folding emitted outputs
+    directly in `runFusedSink` yields the exact same result or failure atom as
+    materializing `runStage s xs` and folding afterwards. -/
+theorem law_m6_fused_sink_sound {α β γ : Type} (s : CodecStage α β)
+    (step : γ → β → γ) (xs : List α) (init : γ) :
+    runFusedSink s step init xs =
+      match runStage s xs with
+      | .error e => .error e
+      | .ok out => .ok (List.foldl step init out) := by
+  induction xs generalizing init with
+  | nil => rfl
+  | cons x rest ih =>
+      rw [runFusedSink, runStage]
+      cases h : s.emit x with
+      | error e => rfl
+      | ok ys =>
+          simp only
+          rw [ih (List.foldl step init ys)]
+          cases runStage s rest with
+          | error e => rfl
+          | ok out => simp [List.foldl_append]
+/--
+info: 'ZedVerify.CarrierCodecFusion.law_m6_fused_sink_sound' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.law_m6_fused_sink_sound
+
+/-- Associativity of Law M6 push-automaton composition `(s1 ▷ s2) ▷ s3 = s1 ▷ (s2 ▷ s3)`
+    under error-order isolation. -/
+theorem codec_stage_associativity {α β γ δ : Type}
+    (s1 : CodecStage α β) (s2 : CodecStage β γ) (s3 : CodecStage γ δ)
+    (h23 : s2.Infallible ∨ s3.Infallible) (a : α) :
+    (composeStage (composeStage s1 s2) s3).emit a =
+      (composeStage s1 (composeStage s2 s3)).emit a := by
+  have hl : (composeStage (composeStage s1 s2) s3).emit a =
+      match (composeStage s1 s2).emit a with
+      | .error e => .error e
+      | .ok cs => runStage s3 cs := rfl
+  have hr : (composeStage s1 (composeStage s2 s3)).emit a =
+      match s1.emit a with
+      | .error e => .error e
+      | .ok bs => runStage (composeStage s2 s3) bs := rfl
+  have hm : (composeStage s1 s2).emit a =
+      match s1.emit a with
+      | .error e => .error e
+      | .ok bs => runStage s2 bs := rfl
+  rw [hl, hr, hm]
+  cases h1 : s1.emit a with
+  | error e => rfl
+  | ok bs =>
+      simp only
+      exact (law_m6_codec_push_automaton_compose_sound s2 s3 bs h23).symm
+/--
+info: 'ZedVerify.CarrierCodecFusion.codec_stage_associativity' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.codec_stage_associativity
+
+/-- Left-to-right early-exit error-atom preservation: if `s1` fails on the head
+    element `x` with error atom `e`, `composeStage s1 s2` immediately returns
+    `.error e` without evaluating `s2` or trailing elements `xs`. -/
+theorem codec_early_exit_error_order_preserved {α β γ : Type}
+    (s1 : CodecStage α β) (s2 : CodecStage β γ) (x : α) (xs : List α) (e : Nat)
+    (herr : s1.emit x = .error e) :
+    runStage (composeStage s1 s2) (x :: xs) = .error e := by
+  simp [runStage, composeStage, herr]
+/--
+info: 'ZedVerify.CarrierCodecFusion.codec_early_exit_error_order_preserved' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.codec_early_exit_error_order_preserved
+
+/-- Canonical BLAKE3 `CarrierKind::tag` discriminant injectivity across all 7 carriers. -/
+theorem carrier_kind_tag_injective (a b : CarrierKind) (h : a.tag = b.tag) : a = b := by
+  cases a <;> cases b <;> simp [CarrierKind.tag] at h ⊢
+/--
+info: 'ZedVerify.CarrierCodecFusion.carrier_kind_tag_injective' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.carrier_kind_tag_injective
+
+/-- Canonical BLAKE3 `StageRateKind::tag` discriminant injectivity across all 5 rates. -/
+theorem stage_rate_tag_injective (a b : StageRateKind) (h : a.tag = b.tag) : a = b := by
+  cases a <;> cases b <;> simp [StageRateKind.tag] at h ⊢
+/--
+info: 'ZedVerify.CarrierCodecFusion.stage_rate_tag_injective' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.stage_rate_tag_injective
+
+/-- Layer-1 certificate invariant bundle mirroring `CarrierCodecFuseCert` checks. -/
+structure CarrierCert where
+  nonEmptyChain : Bool
+  nonEscaping : Bool
+  cryptosafeExcluded : Bool
+  fuelInvariant : Bool
+  acyclic : Bool
+  errorOrderPreserved : Bool
+  statelessNoAlias : Bool
+  deriving Repr, DecidableEq
+
+/-- Executable fail-closed Layer-1 verifier for `CarrierCert`. -/
+def verifyCarrierCert (c : CarrierCert) : Bool :=
+  c.nonEmptyChain && c.nonEscaping && c.cryptosafeExcluded && c.fuelInvariant
+    && c.acyclic && c.errorOrderPreserved && c.statelessNoAlias
+
+/-- Fail-closed certificate rejection: any escaping intermediate, stateful/aliasing
+    violation, `@cryptosafe` violation, `@fuel` violation, or cycle rejects. -/
+theorem verifyCarrierCert_rejects_violations (c : CarrierCert)
+    (hbad : c.nonEscaping = false ∨ c.statelessNoAlias = false ∨ c.cryptosafeExcluded = false
+      ∨ c.fuelInvariant = false ∨ c.acyclic = false) :
+    verifyCarrierCert c = false := by
+  unfold verifyCarrierCert
+  rcases hbad with h | h | h | h | h <;> simp [h]
+/--
+info: 'ZedVerify.CarrierCodecFusion.verifyCarrierCert_rejects_violations' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.verifyCarrierCert_rejects_violations
+
+/-- Concrete 2-stage byte-codec pipeline witness (`Stage_1` validates ASCII <= 127
+    with `#badEncoding = 1`; `Stage_2` doubles each byte) + terminal sum sink. -/
+def stageAsciiCheck : CodecStage Nat Nat where
+  emit b := if b ≤ 127 then .ok [b] else .error 1
+
+def stageDoubleByte : CodecStage Nat Nat where
+  emit b := .ok [b, b]
+
+theorem carrier_codec_witness_neg_controls :
+    (runFusedSink (composeStage stageAsciiCheck stageDoubleByte) (· + ·) 0 [10, 20] = .ok 60) ∧
+    (runFusedSink (composeStage stageAsciiCheck stageDoubleByte) (· + ·) 0 [10, 200, 5] = .error 1) ∧
+    (verifyCarrierCert ⟨true, true, true, true, true, true, true⟩ = true) ∧
+    (verifyCarrierCert ⟨true, false, true, true, true, true, true⟩ = false) ∧
+    (verifyCarrierCert ⟨true, true, false, true, true, true, true⟩ = false) ∧
+    (verifyCarrierCert ⟨true, true, true, true, true, true, false⟩ = false) := by
+  refine ⟨by rfl, by rfl, by decide, by decide, by decide, by decide⟩
+/--
+info: 'ZedVerify.CarrierCodecFusion.carrier_codec_witness_neg_controls' does not depend on any axioms
+-/
+#guard_msgs in
+#print axioms ZedVerify.CarrierCodecFusion.carrier_codec_witness_neg_controls
+
+end ZedVerify.CarrierCodecFusion
+
+/-
+  ZedVerify.FusedElse — Machine-checked Lean 4 soundness proofs for
+  Wave P2 guarded `FusedElse` lowering (`crates/zed-codegen/src/ssa_flat_else.rs`,
+  `ssa_flat_else_prefix.rs`) and unique `BytesBuf` push/append capacity-growth
+  invariants:
+  * Exact equivalence between `ElseHandle(ArrayGet/BytesGet/StrByteAt, #outOfBounds -> fallback)`
+    and branchless/direct guarded scalar loads (`guarded_fused_else_equiv_orig`,
+    `guarded_fused_else_inbounds_exact`, `guarded_fused_else_oob_returns_fallback`),
+  * Fail-closed negative-index and empty-buffer handling (`negative_index_fail_closed`,
+    `guarded_fused_else_empty_buf_fallback`),
+  * Guarded prefix eligibility isolation against pre-RC ops, share promotions,
+    and heap post-RC drops (`prefix_rejects_pre_rc_or_promotion`),
+  * Unique `BytesBuf` capacity growth (`nextCap`) and prefix/length preservation
+    across `push` and `append` (`bytes_buf_push_preserves_prefix`,
+    `bytes_buf_append_preserves_prefix`, `bytes_buf_append_inbounds_cap`).
+
+  All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
+-/
+
+namespace ZedVerify.FusedElse
+
+/-- Fused `ElseHandle` tail primitive mirroring `ssa_flat_else::FusedKind`. -/
+inductive FusedKind where
+  | arrayGet
+  | arraySet
+  | bytesGet
+  | strByteAt
+  deriving Repr, DecidableEq
+
+/-- Result of an indexed buffer/array load before `ElseHandle` dispatch. -/
+inductive AccessRes (α : Type) where
+  | ok (val : α)
+  | outOfBounds
+  deriving Repr, DecidableEq
+
+/-- Original ZIR semantics of `ArrayGet` / `BytesGet` / `StrByteAt` on signed `Int` index. -/
+def evalOrigGet (buf : List Int) (idx : Int) : AccessRes Int :=
+  if h : 0 ≤ idx ∧ idx.toNat < buf.length then
+    .ok buf[idx.toNat]
+  else
+    .outOfBounds
+
+/-- Original ZIR semantics of `else #outOfBounds -> fallback`. -/
+def evalElseHandle (res : AccessRes Int) (fallback : Int) : Int :=
+  match res with
+  | .ok v => v
+  | .outOfBounds => fallback
+
+/-- Wave P2 guarded `FusedElse` direct load / branchless select lowering. -/
+def guardedFusedElseLoad (buf : List Int) (idx : Int) (fallback : Int) : Int :=
+  if h : 0 ≤ idx ∧ idx.toNat < buf.length then
+    buf[idx.toNat]
+  else
+    fallback
+
+/-- **Main Guarded `FusedElse` Equivalence.** The direct guarded load produces the
+    exact same integer result as `evalElseHandle (evalOrigGet buf idx) fallback`
+    for all buffers `buf`, signed indices `idx`, and fallbacks `fallback`. -/
+theorem guarded_fused_else_equiv_orig (buf : List Int) (idx fallback : Int) :
+    guardedFusedElseLoad buf idx fallback = evalElseHandle (evalOrigGet buf idx) fallback := by
+  unfold guardedFusedElseLoad evalOrigGet evalElseHandle
+  split <;> rfl
+/--
+info: 'ZedVerify.FusedElse.guarded_fused_else_equiv_orig' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.guarded_fused_else_equiv_orig
+
+/-- In-bounds exactness: when `0 <= idx` and `idx.toNat < buf.length`, the guarded
+    fused load returns `buf[idx.toNat]`. -/
+theorem guarded_fused_else_inbounds_exact (buf : List Int) (idx fallback : Int)
+    (h0 : 0 ≤ idx) (hlt : idx.toNat < buf.length) :
+    guardedFusedElseLoad buf idx fallback = buf[idx.toNat] := by
+  unfold guardedFusedElseLoad
+  simp [h0, hlt]
+/--
+info: 'ZedVerify.FusedElse.guarded_fused_else_inbounds_exact' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.guarded_fused_else_inbounds_exact
+
+/-- Out-of-bounds exactness: when `buf.length <= idx.toNat`, the guarded fused
+    load returns `fallback`. -/
+theorem guarded_fused_else_oob_returns_fallback (buf : List Int) (idx fallback : Int)
+    (hoob : buf.length ≤ idx.toNat) :
+    guardedFusedElseLoad buf idx fallback = fallback := by
+  unfold guardedFusedElseLoad
+  have hnot : ¬ (0 ≤ idx ∧ idx.toNat < buf.length) := fun h => Nat.not_lt.mpr hoob h.2
+  simp [hnot]
+/--
+info: 'ZedVerify.FusedElse.guarded_fused_else_oob_returns_fallback' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.guarded_fused_else_oob_returns_fallback
+
+/-- Negative-index fail-closed soundness: any signed `idx < 0` produces
+    `.outOfBounds` in the original semantics and `fallback` in the fused lowering. -/
+theorem negative_index_fail_closed (buf : List Int) (idx fallback : Int)
+    (hneg : idx < 0) :
+    evalOrigGet buf idx = .outOfBounds ∧ guardedFusedElseLoad buf idx fallback = fallback := by
+  have hnot : ¬ (0 ≤ idx ∧ idx.toNat < buf.length) := by omega
+  unfold evalOrigGet guardedFusedElseLoad
+  simp [hnot]
+/--
+info: 'ZedVerify.FusedElse.negative_index_fail_closed' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.negative_index_fail_closed
+
+/-- Empty-buffer soundness: indexing an empty buffer always yields `fallback`. -/
+theorem guarded_fused_else_empty_buf_fallback (idx fallback : Int) :
+    guardedFusedElseLoad [] idx fallback = fallback := by
+  unfold guardedFusedElseLoad
+  simp
+/--
+info: 'ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback
+
+/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `ssa_flat_else.rs`. -/
+structure PrefixNodeFlags where
+  hasPreRc : Bool
+  hasSharePromotion : Bool
+  hasHeapPostDrop : Bool
+  allReprsSupported : Bool
+  deriving Repr, DecidableEq
+
+/-- Eligibility predicate for a guarded `FusedElse` prefix node. -/
+def prefixEligible (f : PrefixNodeFlags) : Bool :=
+  !f.hasPreRc && !f.hasSharePromotion && !f.hasHeapPostDrop && f.allReprsSupported
+
+/-- Guarded prefix isolation: any node with pre-RC ops, share promotions, or
+    heap-owning post-RC drops is rejected fail-closed. -/
+theorem prefix_rejects_pre_rc_or_promotion (f : PrefixNodeFlags)
+    (hbad : f.hasPreRc = true ∨ f.hasSharePromotion = true ∨ f.hasHeapPostDrop = true) :
+    prefixEligible f = false := by
+  unfold prefixEligible
+  rcases hbad with h | h | h <;> simp [h]
+/--
+info: 'ZedVerify.FusedElse.prefix_rejects_pre_rc_or_promotion' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.prefix_rejects_pre_rc_or_promotion
+
+/-- Geometric capacity-growth policy for unique `BytesBuf` push/append. -/
+def nextCap (cap needed : Nat) : Nat :=
+  if needed ≤ cap then cap else Nat.max (2 * cap) needed
+
+/-- Capacity growth always satisfies `needed <= nextCap cap needed`. -/
+theorem nextCap_ge_needed (cap needed : Nat) : needed ≤ nextCap cap needed := by
+  unfold nextCap
+  split
+  · assumption
+  · exact Nat.le_max_right (2 * cap) needed
+/--
+info: 'ZedVerify.FusedElse.nextCap_ge_needed' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.nextCap_ge_needed
+
+/-- Capacity growth is monotonic: `cap <= nextCap cap needed`. -/
+theorem nextCap_ge_cap (cap needed : Nat) : cap ≤ nextCap cap needed := by
+  unfold nextCap
+  split
+  · exact Nat.le_refl cap
+  · exact Nat.le_trans (by omega : cap ≤ 2 * cap) (Nat.le_max_left (2 * cap) needed)
+/--
+info: 'ZedVerify.FusedElse.nextCap_ge_cap' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.nextCap_ge_cap
+
+/-- Unique (`RC = 1`) byte buffer maintaining `data.length <= cap`. -/
+structure BytesBuf where
+  data : List UInt8
+  cap : Nat
+  len_le_cap : data.length ≤ cap
+  deriving Repr
+
+/-- Unique `BytesBuf` single-byte push preserving `len_le_cap`. -/
+def BytesBuf.push (b : BytesBuf) (byte : UInt8) : BytesBuf :=
+  { data := b.data ++ [byte]
+    cap := nextCap b.cap (b.data.length + 1)
+    len_le_cap := by
+      rw [List.length_append, List.length_singleton]
+      exact nextCap_ge_needed b.cap (b.data.length + 1) }
+
+/-- Unique `BytesBuf` slice append preserving `len_le_cap`. -/
+def BytesBuf.append (b : BytesBuf) (extra : List UInt8) : BytesBuf :=
+  { data := b.data ++ extra
+    cap := nextCap b.cap (b.data.length + extra.length)
+    len_le_cap := by
+      rw [List.length_append]
+      exact nextCap_ge_needed b.cap (b.data.length + extra.length) }
+
+/-- `BytesBuf.push` preserves every existing prefix byte and increments length by 1. -/
+theorem bytes_buf_push_preserves_prefix (b : BytesBuf) (byte : UInt8) (i : Nat)
+    (hi : i < b.data.length) :
+    (b.push byte).data[i]? = b.data[i]? ∧ (b.push byte).data.length = b.data.length + 1 := by
+  constructor
+  · simp only [BytesBuf.push]
+    exact List.getElem?_append_left hi
+  · simp [BytesBuf.push]
+/--
+info: 'ZedVerify.FusedElse.bytes_buf_push_preserves_prefix' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.bytes_buf_push_preserves_prefix
+
+/-- `BytesBuf.append` preserves every existing prefix byte at `i < b.data.length`
+    and sets length to `b.data.length + extra.length`. -/
+theorem bytes_buf_append_preserves_prefix (b : BytesBuf) (extra : List UInt8) (i : Nat)
+    (hi : i < b.data.length) :
+    (b.append extra).data[i]? = b.data[i]? ∧
+      (b.append extra).data.length = b.data.length + extra.length := by
+  constructor
+  · simp only [BytesBuf.append]
+    exact List.getElem?_append_left hi
+  · simp [BytesBuf.append]
+/--
+info: 'ZedVerify.FusedElse.bytes_buf_append_preserves_prefix' depends on axioms: [propext]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.bytes_buf_append_preserves_prefix
+
+/-- `BytesBuf.append` maintains the capacity invariant and never shrinks capacity. -/
+theorem bytes_buf_append_inbounds_cap (b : BytesBuf) (extra : List UInt8) :
+    (b.append extra).data.length ≤ (b.append extra).cap ∧ b.cap ≤ (b.append extra).cap := by
+  exact ⟨(b.append extra).len_le_cap, nextCap_ge_cap b.cap (b.data.length + extra.length)⟩
+/--
+info: 'ZedVerify.FusedElse.bytes_buf_append_inbounds_cap' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.bytes_buf_append_inbounds_cap
+
+/-- Concrete witness covering in-bounds load, OOB load, negative index `-1`,
+    empty buffer, prefix rejection, and `BytesBuf` push/append growth. -/
+def sampleBuf : BytesBuf := ⟨[10, 20], 2, by decide⟩
+
+theorem guarded_fused_else_and_buf_witness :
+    (guardedFusedElseLoad [11, 22, 33] 1 (-1) = 22) ∧
+    (guardedFusedElseLoad [11, 22, 33] 3 (-1) = -1) ∧
+    (guardedFusedElseLoad [11, 22, 33] (-1) 99 = 99) ∧
+    (guardedFusedElseLoad [] 0 42 = 42) ∧
+    (prefixEligible ⟨true, false, false, true⟩ = false) ∧
+    ((sampleBuf.push 30).cap = 4) ∧
+    ((sampleBuf.append [30, 40, 50]).cap = 5) ∧
+    ((sampleBuf.append [30, 40, 50]).data.length = 5) := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
+/--
+info: 'ZedVerify.FusedElse.guarded_fused_else_and_buf_witness' depends on axioms: [propext, Quot.sound]
+-/
+#guard_msgs in
+#print axioms ZedVerify.FusedElse.guarded_fused_else_and_buf_witness
+
+end ZedVerify.FusedElse
