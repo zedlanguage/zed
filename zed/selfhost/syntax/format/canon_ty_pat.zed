@@ -10,6 +10,8 @@ import syntax.ast.expr_ops.{RangeKind, range_kind_as_str};
 
 import syntax.ast.ids.{ExprId, TypeId};
 
+import syntax.ast.side_bimap.{arena_is_bimap_type};
+
 import syntax.ast.side.{
   arena_array_type_dims,
   arena_arrow_domain_upper,
@@ -370,15 +372,22 @@ local canon_expand_ty_arrow(
   ret: TypeId,
 ) -> CanonFmt {
   single_p: ArrowParam | #none = if params.len == 1 then (params[0] else #outOfBounds -> #none) else #none;
-  match arena_arrow_domain_upper(c.arena, id) {
-    #none -> canon_expand_ty_arrow_regular(c, params, single_p, partial, ret),
-    up -> match single_p {
+  if arena_is_bimap_type(c.arena, id) {
+    match single_p {
       #none -> canon_expand_ty_arrow_regular(c, params, single_p, partial, ret),
-      sp -> {
-        c1 = canon_push_ty(canon_push_text(canon_push_ty(c, sp.ty, tprec_not()), " .. "), up, tprec_not());
-        canon_push_ty(canon_push_text(c1, " -> "), ret, tprec_arrow())
+      sp -> canon_push_ty(canon_push_text(canon_push_ty(c, sp.ty, tprec_not()), " <-> "), ret, tprec_arrow()),
+    }
+  } else {
+    match arena_arrow_domain_upper(c.arena, id) {
+      #none -> canon_expand_ty_arrow_regular(c, params, single_p, partial, ret),
+      up -> match single_p {
+        #none -> canon_expand_ty_arrow_regular(c, params, single_p, partial, ret),
+        sp -> {
+          c1 = canon_push_ty(canon_push_text(canon_push_ty(c, sp.ty, tprec_not()), " .. "), up, tprec_not());
+          canon_push_ty(canon_push_text(c1, " -> "), ret, tprec_arrow())
+        },
       },
-    },
+    }
   }
 }
 

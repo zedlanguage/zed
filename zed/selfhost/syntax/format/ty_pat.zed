@@ -10,6 +10,8 @@ import syntax.ast.expr_ops.{RangeKind, range_kind_as_str};
 
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 
+import syntax.ast.side_bimap.{arena_is_bimap_type};
+
 import syntax.ast.side.{
   arena_array_type_dims,
   arena_arrow_domain_upper,
@@ -235,16 +237,23 @@ local fmt_expand_ty_join(f: Fmt, items: [TypeId], sep: Utf8String, prec: int) ->
 /// Formats an arrow type `A -> B`, `A ->? B`, or ranged arrow `L .. U -> R`.
 local fmt_expand_ty_arrow(f: Fmt, id: TypeId, params: [ArrowParam], partial: bool, ret: TypeId) -> Fmt {
   single_p: ArrowParam | #none = if params.len == 1 then (params[0] else #outOfBounds -> #none) else #none;
-  match arena_arrow_domain_upper(f.arena, id) {
-    #none -> fmt_expand_ty_arrow_regular(f, params, single_p, partial, ret),
-    up -> match single_p {
+  if arena_is_bimap_type(f.arena, id) {
+    match single_p {
       #none -> fmt_expand_ty_arrow_regular(f, params, single_p, partial, ret),
-      sp -> {
-        f1 = fmt_push_ty(f, sp.ty, tprec_not());
-        f2 = fmt_push_ty(fmt_push_str(f1, " .. "), up, tprec_not());
-        fmt_push_ty(fmt_push_str(f2, " -> "), ret, tprec_arrow())
+      sp -> fmt_push_ty(fmt_push_str(fmt_push_ty(f, sp.ty, tprec_not()), " <-> "), ret, tprec_arrow()),
+    }
+  } else {
+    match arena_arrow_domain_upper(f.arena, id) {
+      #none -> fmt_expand_ty_arrow_regular(f, params, single_p, partial, ret),
+      up -> match single_p {
+        #none -> fmt_expand_ty_arrow_regular(f, params, single_p, partial, ret),
+        sp -> {
+          f1 = fmt_push_ty(f, sp.ty, tprec_not());
+          f2 = fmt_push_ty(fmt_push_str(f1, " .. "), up, tprec_not());
+          fmt_push_ty(fmt_push_str(f2, " -> "), ret, tprec_arrow())
+        },
       },
-    },
+    }
   }
 }
 

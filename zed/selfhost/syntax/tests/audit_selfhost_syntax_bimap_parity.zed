@@ -1,0 +1,231 @@
+//! Lockstep parity test suite for BiMap (`K <-> V`, `{ k <-> v }`), parallel boolean operator functions
+//! (`(&&&)`, `(|||)`), `where match`, PEG, and `struct ... grammar` in `zed/selfhost/syntax/`.
+//!
+//! Mirrors: crates/zed-syntax/src/ (BiMap, Wave Q1/Q3, PEG, User Grammar)
+
+import ds.id.{int_to_str};
+
+import intern.interner.{interner_new};
+
+import span.types.{file_id_new};
+
+import syntax.ast.{arena_expr_count, arena_type_count};
+
+import syntax.ast.side_bimap.{arena_is_bimap_expr, arena_is_bimap_type, arena_is_par_op_func_expr};
+
+import syntax.ast_eq.{ast_structurally_equal, check_modules_structurally_equal_with_mode};
+
+import syntax.format.{format_module_with_mode};
+
+import syntax.format.canon.{format_source_canonical_with_mode};
+
+import syntax.lexer.{lex_recovering};
+
+import syntax.parser.{parse_module_with_mode};
+
+import syntax.peg.{syntax_external_rules};
+
+import syntax.peg.parse.{parse_peg};
+
+import syntax.peg.verify.{verify_peg};
+
+import syntax.token.{tok_describe};
+
+import syntax.token_eq.{tok_kind_eq, tok_kind_tag};
+
+/// Counts `#bimap` expression markers in [src] after parsing in `#dotAssign` mode.
+local count_bimap_exprs(src: Utf8String) -> (int, int) {
+  (_it, out) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  bm = loop i {
+    initial .c = 0;
+    while i < arena_expr_count(out.arena);
+    c' = if arena_is_bimap_expr(out.arena, i) then c + 1 else c;
+  }.c;
+  (out.errors.len, bm)
+}
+
+/// Counts `#bimap` type markers in [src] after parsing in `#dotAssign` mode.
+local count_bimap_types(src: Utf8String) -> (int, int) {
+  (_it, out) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  bt = loop i {
+    initial .c = 0;
+    while i < arena_type_count(out.arena);
+    c' = if arena_is_bimap_type(out.arena, i) then c + 1 else c;
+  }.c;
+  (out.errors.len, bt)
+}
+
+/// Verifies canonical formatting round-trip, idempotence, and structural AST preservation on [src].
+local check_canon_roundtrip(src: Utf8String) -> bool {
+  f1 = match format_source_canonical_with_mode(file_id_new(0), src, #dotAssign) {
+    #astMismatch(_) -> "",
+    #commentRelocated(_) -> "",
+    #parseFailed(_) -> "",
+    #reparseFailed(_) -> "",
+    out -> out.formatted,
+  };
+  if f1 == "" { false } else {
+    f2 = match format_source_canonical_with_mode(file_id_new(0), f1, #dotAssign) {
+      #astMismatch(_) -> "",
+      #commentRelocated(_) -> "",
+      #parseFailed(_) -> "",
+      #reparseFailed(_) -> "",
+      out -> out.formatted,
+    };
+    if f1 != f2 { false } else {
+      (ia, oa) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+      (ib, ob) = parse_module_with_mode(file_id_new(1), f1, interner_new(), #dotAssign);
+      eq1 = ast_structurally_equal(oa.arena, ia, oa.top_decls, ob.arena, ib, ob.top_decls);
+      eq2 = match check_modules_structurally_equal_with_mode(
+        oa.arena,
+        ia,
+        oa.top_decls,
+        ob.arena,
+        ib,
+        ob.top_decls,
+        #dotAssign,
+      ) {
+        #ok -> true,
+        #err(_) -> false,
+      };
+      oa.errors.len == 0 && ob.errors.len == 0 && eq1 && eq2
+    }
+  }
+}
+
+/// Checks BiMap lexing (`<->` vs `<-` vs `->`), token tags, and descriptions.
+test_bimap_lexing() -> bool {
+  (_it, lx) = lex_recovering(file_id_new(0), "<-> <- ->", interner_new());
+  k0 = match lx.tokens[0] else #outOfBounds -> #none { #none -> #eof, t -> t.kind };
+  k1 = match lx.tokens[1] else #outOfBounds -> #none { #none -> #eof, t -> t.kind };
+  k2 = match lx.tokens[2] else #outOfBounds -> #none { #none -> #eof, t -> t.kind };
+  lx.errors.len == 0
+    && tok_kind_eq(k0, #biArrow)
+    && tok_kind_eq(k1, #leftArrow)
+    && tok_kind_eq(k2, #arrow)
+    && tok_describe(#biArrow) == "<->"
+    && tok_kind_tag(#biArrow) == 55
+}
+
+/// Checks BiMap types, displays, mixed-entry errors, AST inequality vs maps, and canonical round-trip.
+test_bimap_parse_eq_and_fmt() -> bool {
+  src = "type OpCode = (#add | #sub) <-> (0 | 1);\n"
+    ++ "op_tbl() -> int <-> Utf8String = { 0 <-> \"a\", 1 <-> \"b\" };\n";
+  (e_expr, bm_exprs) = count_bimap_exprs(src);
+  (e_ty, bm_tys) = count_bimap_types(src);
+  (it, out) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  f_std = format_module_with_mode(out.arena, it, out.top_decls, #dotAssign);
+  rt_ok = check_canon_roundtrip(src);
+  // BiMap must NOT equal directed Map in AST equality.
+  (ia, oa) = parse_module_with_mode(
+    file_id_new(0),
+    "f() -> int <-> int = { 1 <-> 2 };\n",
+    interner_new(),
+    #dotAssign,
+  );
+  (ib, ob) = parse_module_with_mode(
+    file_id_new(1),
+    "f() -> int -> int = { 1 -> 2 };\n",
+    interner_new(),
+    #dotAssign,
+  );
+  neq_ok = !ast_structurally_equal(oa.arena, ia, oa.top_decls, ob.arena, ib, ob.top_decls);
+  // Mixed BiMap + Map or BiMap + Set must emit #mixedDisplayEntries.
+  (em1, _) = count_bimap_exprs("bad1() = { 1 <-> 2, 3 -> 4 };\n");
+  (em2, _) = count_bimap_exprs("bad2() = { 1 <-> 2, 3 };\n");
+  // Unparenthesized union before `<->` must emit an error.
+  (ecmp, _) = count_bimap_types("type Bad = int | bool <-> str;\n");
+  // BiMap display in body position must report #displayInBody.
+  (ebody, _) = count_bimap_exprs("bad_body() { 1 <-> 2 }\n");
+  e_expr == 0
+    && bm_exprs == 1
+    && e_ty == 0
+    && bm_tys == 2
+    && rt_ok
+    && f_std != ""
+    && neq_ok
+    && em1 == 1
+    && em2 == 1
+    && ecmp == 1
+    && ebody == 1
+}
+
+/// Checks `(&&&)` and `(|||)` operator functions: parse, AST distinctness from `(&&)`/`(||)`, and round-trip.
+test_par_bool_op_funcs() -> bool {
+  src = "f(xs: [bool]) -> bool = (xs >< (&&&)) || (xs >< (|||));\n";
+  (it, out) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  par_cnt = loop i {
+    initial .c = 0;
+    while i < arena_expr_count(out.arena);
+    c' = if arena_is_par_op_func_expr(out.arena, i) then c + 1 else c;
+  }.c;
+  (ib, ob) = parse_module_with_mode(
+    file_id_new(1),
+    "f(xs: [bool]) -> bool = (xs >< (&&)) || (xs >< (||));\n",
+    interner_new(),
+    #dotAssign,
+  );
+  neq_ok = !ast_structurally_equal(out.arena, it, out.top_decls, ob.arena, ib, ob.top_decls);
+  out.errors.len == 0 && par_cnt == 2 && neq_ok && check_canon_roundtrip(src)
+}
+
+/// Checks `where match`, PEG, and `struct ... grammar` round-trip parity.
+test_where_match_peg_and_grammar() -> bool {
+  wm_src = "f(xs: [#ok(int) | #none]) -> [int] = for x in xs where match { #ok(v) -> v };\n";
+  ug_src = "struct Hdr grammar { magic: bytes(0x5A, 0x45) ver: u8 }\n";
+  peg_ok = match parse_peg("Main = [a-z]+ L1") {
+    #syntax(_) -> false,
+    g -> match verify_peg(g, syntax_external_rules()) {
+      #errors(_) -> false,
+      rep -> rep.rules.len == 1 && rep.left_recursive_sccs.len == 0,
+    },
+  };
+  check_canon_roundtrip(wm_src) && check_canon_roundtrip(ug_src) && peg_ok
+}
+
+/// Builds a synthetic `n`-declaration module mixing BiMap, `where match`, `(&&&)`, and `struct ... grammar`.
+build_scale_module(n: int) -> Utf8String {
+  parts = loop i {
+    initial .acc: [Utf8String] = [];
+    while i < n;
+    k = int_to_str(i);
+    decl = "f"
+      ++ k
+      ++ "(xs: [bool]) -> int <-> int {\n  _ = xs >< (&&&);\n  { "
+      ++ k
+      ++ " <-> "
+      ++ k
+      ++ " }\n}\n";
+    acc' = acc.push(decl);
+  }.acc;
+  parts >< (++) else #empty -> ""
+}
+
+/// Runs parse + canonical format over [src] and returns a checksum for scaling verification.
+run_scale_workload(src: Utf8String) -> int {
+  (_it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+  fl = match format_source_canonical_with_mode(file_id_new(0), src, #dotAssign) {
+    #astMismatch(_) -> 0,
+    #commentRelocated(_) -> 0,
+    #parseFailed(_) -> 0,
+    #reparseFailed(_) -> 0,
+    out -> out.formatted.byte_len,
+  };
+  arena_expr_count(parsed.arena) + fl + parsed.errors.len
+}
+
+/// Entrypoint returning 0 iff all BiMap, `(&&&)`/`(|||)`, `where match`, PEG, and grammar checks pass.
+main() -> int {
+  ok1 = test_bimap_lexing();
+  ok2 = test_bimap_parse_eq_and_fmt();
+  ok3 = test_par_bool_op_funcs();
+  ok4 = test_where_match_peg_and_grammar();
+  s2 = build_scale_module(2);
+  ok5 = run_scale_workload(s2) > 0;
+  b1 = if ok1 then 0 else 1;
+  b2 = if ok2 then 0 else 2;
+  b3 = if ok3 then 0 else 4;
+  b4 = if ok4 then 0 else 8;
+  b5 = if ok5 then 0 else 16;
+  b1 + b2 + b3 + b4 + b5
+}

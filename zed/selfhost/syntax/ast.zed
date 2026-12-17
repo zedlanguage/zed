@@ -67,6 +67,9 @@ import syntax.ast.ty_pat_refine.{TypeRefineTables, type_refine_tables_new};
 /// - [dot_assign]: Dot-assign metadata and `if` styles.
 /// - [type_refines]: Bracket and `where` type refinements.
 /// - [spec_meta]: Callable proof trailers and struct laws.
+/// - [bimap_exprs]: Display expressions marked as bijective maps (`{ k <-> v }`).
+/// - [bimap_types]: Arrow types marked as bijective map types (`K <-> V`).
+/// - [par_op_func_exprs]: Operator-function expressions marked as parallel boolean (`(&&&)`/`(|||)`).
 struct AstArena {
   exprs: [Expr],
   expr_spans: [Span],
@@ -95,6 +98,9 @@ struct AstArena {
   dot_assign: DotAssignTables,
   type_refines: TypeRefineTables,
   spec_meta: SpecMetaTables,
+  bimap_exprs: Set(ExprId),
+  bimap_types: Set(TypeId),
+  par_op_func_exprs: Set(ExprId),
 }
 
 /// Creates an empty AST arena.
@@ -131,6 +137,9 @@ arena_new() -> AstArena = AstArena(
   dot_assign: dot_assign_tables_new(),
   type_refines: type_refine_tables_new(),
   spec_meta: spec_meta_tables_new(),
+  bimap_exprs: Set(),
+  bimap_types: Set(),
+  par_op_func_exprs: Set(),
 );
 
 /// Returns the handle for a new node appended to a table of length `len`.

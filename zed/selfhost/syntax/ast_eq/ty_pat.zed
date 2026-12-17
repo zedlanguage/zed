@@ -12,6 +12,8 @@
 
 import syntax.ast.{arena_pat, arena_ty};
 
+import syntax.ast.side_bimap.{arena_is_bimap_type};
+
 import syntax.ast.ids.{PatId, TypeId};
 
 import syntax.ast.ty_pat.{ArrowParam, PatField, Type, TypeField};
@@ -121,7 +123,7 @@ local ctx_step_ty_node(c: EqCtx, w: [EqTask], t1: TypeId, t2: TypeId) -> ([EqTas
   (#litRat(x), #litRat(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
   (#litFloat(x), #litFloat(y)) -> (w, x.neg == y.neg && ctx_sym_eq(c, x.text, y.text)),
   (#litBool(x), #litBool(y)) -> (w, x == y),
-  (x, y) -> ctx_step_ty_compound(c, w, x, y),
+  (x, y) -> ctx_step_ty_compound(c, w, t1, t2, x, y),
 };
 
 /// Compares the fields of two record types.
@@ -191,15 +193,21 @@ local ctx_push_arrow_params(c: EqCtx, w: [EqTask], p1: [ArrowParam], p2: [ArrowP
 /// ## Params
 /// - [c]: Comparison context.
 /// - [w]: Work stack.
+/// - [t1]: Type handle in the first arena.
+/// - [t2]: Type handle in the second arena.
 /// - [x]: Type of the first arena, if it exists.
 /// - [y]: Type of the second arena, if it exists.
 ///
 /// ## Returns
 /// The updated stack and `true` iff the pair matches.
-local ctx_step_ty_compound(c: EqCtx, w: [EqTask], x: Type | #none, y: Type | #none) -> (
-  [EqTask],
-  bool,
-) = match (x, y) {
+local ctx_step_ty_compound(
+  c: EqCtx,
+  w: [EqTask],
+  t1: TypeId,
+  t2: TypeId,
+  x: Type | #none,
+  y: Type | #none,
+) -> ([EqTask], bool) = match (x, y) {
   (#range(u), #range(v)) -> {
     // The base pair is pushed first; each bound runs only when everything before it matched.
     pushed = w.push(#type((u.base, v.base)));
@@ -216,12 +224,12 @@ local ctx_step_ty_compound(c: EqCtx, w: [EqTask], x: Type | #none, y: Type | #no
   (#arrow(u), #arrow(v)) -> {
     // The return type pair is pushed before the partial flag and the parameters are compared.
     pushed = w.push(#type((u.ret, v.ret)));
-    if u.partial == v.partial && u.params.len == v.params.len then ctx_push_arrow_params(
-      c,
+    if arena_is_bimap_type(c.a, t1) == arena_is_bimap_type(c.b, t2)
+      && u.partial == v.partial
+      && u.params.len == v.params.len then ctx_push_arrow_params(c, pushed, u.params, v.params) else (
       pushed,
-      u.params,
-      v.params,
-    ) else (pushed, false)
+      false,
+    )
   },
   _ -> (w, false),
 };

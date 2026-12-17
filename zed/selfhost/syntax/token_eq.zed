@@ -17,7 +17,7 @@ import syntax.token.{TokenKind};
 /// - [k]: Token kind.
 ///
 /// ## Returns
-/// A distinct index in `0..=54` per variant.
+/// A distinct index in `0..=55` per variant.
 tok_kind_tag(k: TokenKind) -> int = match k {
   #ident(_) -> 0,
   #kw(_) -> 1,
@@ -74,6 +74,7 @@ tok_kind_tag(k: TokenKind) -> int = match k {
   #dotDotLt -> 52,
   #dotDotDot -> 53,
   #eof -> 54,
+  #biArrow -> 55,
 };
 
 /// Compares two token kinds as the derived `PartialEq` of `TokenKind` does.

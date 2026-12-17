@@ -15,6 +15,8 @@ import syntax.error_payload.{SyntaxErrorMixedDisplayEntries};
 
 import syntax.ast.{arena_alloc_expr};
 
+import syntax.ast.side_bimap.{arena_mark_bimap_expr};
+
 import syntax.ast.ids.{ExprId, StmtId};
 
 import syntax.ast.expr.{ExprBlock};
@@ -244,15 +246,17 @@ parse_display_entries(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId)
     initial .q: Parser = p with { in_match_arm = false };
     initial .set_items: [ExprId] = [];
     initial .map_entries: [(ExprId, ExprId)] = [];
+    initial .bimap_entries: [(ExprId, ExprId)] = [];
     initial .mixed: bool = false;
     initial .go: bool = true;
     while go && !at(q, #rBrace) && !at_eof(q);
     // Bind the tuple first: a destructuring call in a loop body runs once per binder.
-    q2_s2_m2_x2_more = display_entry_step(q, h, set_items, map_entries, mixed);
-    (q2, s2, m2, x2, more) = q2_s2_m2_x2_more;
+    step = display_entry_step(q, h, set_items, map_entries, bimap_entries, mixed);
+    (q2, s2, m2, b2, x2, more) = step;
     q' = q2;
     set_items' = s2;
     map_entries' = m2;
+    bimap_entries' = b2;
     mixed' = x2;
     go' = more;
   };
@@ -260,8 +264,12 @@ parse_display_entries(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId)
   p2 = leave_depth(p1);
   span = start.merge(prev_span(p2));
   p3 = if r.mixed then push_error(p2, #mixedDisplayEntries(SyntaxErrorMixedDisplayEntries(span:))) else p2;
-  display = if r.map_entries.len > 0 then #map(r.map_entries) else #set(r.set_items);
-  (a, id) = arena_alloc_expr(p3.arena, #display(display), span);
+  is_bimap = r.bimap_entries.len > 0;
+  display = if is_bimap then #map(r.bimap_entries) else if r.map_entries.len > 0 then #map(
+    r.map_entries,
+  ) else #set(r.set_items);
+  (a0, id) = arena_alloc_expr(p3.arena, #display(display), span);
+  a = if is_bimap then arena_mark_bimap_expr(a0, id) else a0;
   (p3 with { arena = a }, id)
 }
 
@@ -274,31 +282,65 @@ parse_display_entries(p: Parser, h: ParseHooks, start: Span) -> (Parser, ExprId)
 /// - [h]: Hook record.
 /// - [set_items]: Set elements so far.
 /// - [map_entries]: Map entries so far.
-/// - [mixed]: Whether both kinds were seen so far.
+/// - [bimap_entries]: Bijective map entries so far.
+/// - [mixed]: Whether incompatible entry kinds were seen so far.
 ///
 /// ## Returns
-/// The parser, the updated elements, entries, and flag, and `true` when the loop continues.
+/// The parser, the updated elements, map/bimap entries, mixed flag, and `true` when the loop continues.
 display_entry_step(
   p: Parser,
   h: ParseHooks,
   set_items: [ExprId],
   map_entries: [(ExprId, ExprId)],
+  bimap_entries: [(ExprId, ExprId)],
   mixed: bool,
-) -> (Parser, [ExprId], [(ExprId, ExprId)], bool, bool) {
+) -> (Parser, [ExprId], [(ExprId, ExprId)], [(ExprId, ExprId)], bool, bool) {
   err_before = p.errors.len;
   f_expr12 = h.expr.parse_expr12;
   (p1, key) = f_expr12(p, h, false);
   (p2, arrow) = eat(p1, #arrow);
   match arrow {
     #none -> {
-      (p3, more) = finish_delim_item(p2, #rBrace, err_before, "`,` or `}`");
-      (p3, set_items.push(key), map_entries, mixed || map_entries.len > 0, more)
+      (p2b, bi) = eat(p2, #biArrow);
+      match bi {
+        #none -> {
+          (p3, more) = finish_delim_item(p2b, #rBrace, err_before, "`,` or `}`");
+          (
+            p3,
+            set_items.push(key),
+            map_entries,
+            bimap_entries,
+            mixed || map_entries.len > 0 || bimap_entries.len > 0,
+            more,
+          )
+        },
+        _tok -> {
+          // `key <-> value` is a bijective map entry.
+          (p3, val) = f_expr12(p2b, h, false);
+          (p4, more) = finish_delim_item(p3, #rBrace, err_before, "`,` or `}`");
+          (
+            p4,
+            set_items,
+            map_entries,
+            bimap_entries.push((key, val)),
+            mixed || set_items.len > 0 || map_entries.len > 0,
+            more,
+          )
+        },
+      }
     },
     _tok -> {
       // `key -> value` is a map entry.
       (p3, val) = f_expr12(p2, h, false);
       (p4, more) = finish_delim_item(p3, #rBrace, err_before, "`,` or `}`");
-      (p4, set_items, map_entries.push((key, val)), mixed || set_items.len > 0, more)
+      (
+        p4,
+        set_items,
+        map_entries.push((key, val)),
+        bimap_entries,
+        mixed || set_items.len > 0 || bimap_entries.len > 0,
+        more,
+      )
     },
   }
 }

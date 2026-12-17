@@ -50,6 +50,7 @@ arrow_token_text(tok: ArrowToken) -> Utf8String = match tok {
   #other -> "",
 } test { #biArrow -> "<->", #leftArrow -> "<-", #arrow -> "->", #other -> "" }
 
+/// Recursively checks that every display entry from index [i] onward matches [first].
 local check_homogeneous_from(entries: [DisplayEntryKind], first: DisplayEntryKind, i: int) -> bool = if i
   >= entries.len { true } else {
   cur = entries[i] else #outOfBounds -> first;

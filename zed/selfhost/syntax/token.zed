@@ -282,8 +282,8 @@ float_suffix_split(lexeme: Utf8String) -> (Utf8String, FloatSuffix) = if token_e
 /// - `#intLit`, `#ratLit`, `#floatLit`, `#stringLit`: Integer, rational, float, and string literals.
 /// - `#eq` `=`, `#eqEq` `==`, `#notEq` `!=`, `#plus` `+`, `#plusPlus` `++`, `#minus` `-`, `#star` `*`,
 ///   `#starDot` `*.`, `#slash` `/`, `#caret` `^`.
-/// - `#lt` `<`, `#le` `<=`, `#leftArrow` `<-`, `#gt` `>`, `#ge` `>=`, `#reduce` `><`, `#arrow` `->`,
-///   `#partialArrow` `->?`.
+/// - `#lt` `<`, `#le` `<=`, `#leftArrow` `<-`, `#biArrow` `<->`, `#gt` `>`, `#ge` `>=`, `#reduce` `><`,
+///   `#arrow` `->`, `#partialArrow` `->?`.
 /// - `#amp` `&`, `#ampAmp` `&&`, `#ampAmpAmp` `&&&`, `#pipe` `|`, `#pipePipe` `||`, `#pipePipePipe` `|||`,
 ///   `#bang` `!`.
 /// - `#backslash` `\`, `#question` `?`, `#questionDot` `?.`, `#lParen` `(`, `#rParen` `)`, `#lBrace` `{`,
@@ -314,6 +314,7 @@ type TokenKind = #ident(SymId)
   | #lt
   | #le
   | #leftArrow
+  | #biArrow
   | #gt
   | #ge
   | #reduce
@@ -380,6 +381,7 @@ tok_describe(k: TokenKind) -> Utf8String = match k {
   #lt -> "<",
   #le -> "<=",
   #leftArrow -> "<-",
+  #biArrow -> "<->",
   #gt -> ">",
   #ge -> ">=",
   #reduce -> "><",

@@ -22,6 +22,8 @@ import syntax.ast.expr.{Expr};
 
 import syntax.ast.expr_ops.{BinOp};
 
+import syntax.ast.side_bimap.{arena_mark_par_op_func_expr};
+
 import syntax.parser.core.{Parser, is_dot_assign};
 
 import syntax.parser.core_cursor.{
@@ -174,13 +176,18 @@ parse_paren_or_tuple_expr(p: Parser, h: ParseHooks) -> (Parser, ExprId) {
   start = open.span;
   (p2, close) = eat(p1, #rParen);
   match close {
-    #none -> match op_func_binop(peek(p2)) {
-      #none -> parse_paren_items(p2, h, start),
-      op -> if tok_kind_eq(peek_at(p2, 1), #rParen) {
-        (p3, _op_tok) = bump(p2);
-        (p4, _close_tok) = bump(p3);
-        primary_alloc_expr(p4, #opFunc(op), start.merge(prev_span(p4)))
-      } else { parse_paren_items(p2, h, start) },
+    #none -> {
+      op_tok = peek(p2);
+      match op_func_binop(op_tok) {
+        #none -> parse_paren_items(p2, h, start),
+        op -> if tok_kind_eq(peek_at(p2, 1), #rParen) {
+          (p3, _op_tok) = bump(p2);
+          (p4, _close_tok) = bump(p3);
+          (p5, eid) = primary_alloc_expr(p4, #opFunc(op), start.merge(prev_span(p4)));
+          is_par = tok_kind_eq(op_tok, #ampAmpAmp) || tok_kind_eq(op_tok, #pipePipePipe);
+          if is_par then (p5 with { arena = arena_mark_par_op_func_expr(p5.arena, eid) }, eid) else (p5, eid)
+        } else { parse_paren_items(p2, h, start) },
+      }
     },
     _close -> primary_alloc_expr(p2, #tuple([]), start.merge(prev_span(p2))),
   }
@@ -288,6 +295,8 @@ op_func_binop(kind: TokenKind) -> BinOp | #none = match kind {
   #kw(#mod) -> #mod,
   #ampAmp -> #and,
   #pipePipe -> #or,
+  #ampAmpAmp -> #and,
+  #pipePipePipe -> #or,
   #eqEq -> #eq,
   #notEq -> #ne,
   #le -> #le,

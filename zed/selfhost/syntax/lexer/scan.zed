@@ -338,7 +338,9 @@ is_valid_infix_name(body: Utf8String) -> bool {
 ///
 /// ## Returns
 /// The token kind, or `#none`.
-punct_three(b0: int, b1: int, b2: int) -> TokenKind | #none = if b0 == ASCII_MINUS
+punct_three(b0: int, b1: int, b2: int) -> TokenKind | #none = if b0 == ASCII_LT
+  && b1 == ASCII_MINUS
+  && b2 == ASCII_GT then #biArrow else if b0 == ASCII_MINUS
   && b1 == ASCII_GT
   && b2 == ASCII_QUEST then #partialArrow else if b0 == ASCII_DOT
   && b1 == ASCII_DOT

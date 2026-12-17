@@ -23,6 +23,8 @@ import syntax.ast.ids.{ExprId, StmtId};
 
 import syntax.ast.side.{arena_expr_param_pat};
 
+import syntax.ast.side_bimap.{arena_display_sep, arena_op_func_text};
+
 import syntax.ast.spec_meta_arena.{arena_is_erased_param};
 
 import syntax.format.decl_spec.{fmt_expand_without};
@@ -224,7 +226,7 @@ local fmt_expand_record(f: Fmt, fields: [RecordField], ind: int) -> Fmt {
 }
 
 /// Formats an empty, set, or map display `{ ... }`.
-local fmt_expand_display(f: Fmt, display: DisplayExpr, ind: int) -> Fmt = match display {
+local fmt_expand_display(f: Fmt, id: ExprId, display: DisplayExpr, ind: int) -> Fmt = match display {
   #empty -> fmt_push_str(f, "{}"),
   #set(items) -> {
     f1 = loop i {
@@ -242,7 +244,7 @@ local fmt_expand_display(f: Fmt, display: DisplayExpr, ind: int) -> Fmt = match 
       c1 = if i > 0 then fmt_push_str(cur, ", ") else cur;
       pair = entries[i] else #outOfBounds -> (-1, -1);
       (k, v) = pair;
-      c2 = fmt_push_str(fmt_push_expr(c1, k, prec_else(), ind, false), " -> ");
+      c2 = fmt_push_str(fmt_push_expr(c1, k, prec_else(), ind, false), arena_display_sep(c1.arena, id));
       vp = if i + 1 < entries.len then prec_or() else prec_else();
       cur' = fmt_push_expr(c2, v, vp, ind, false);
     }.cur;
@@ -454,7 +456,7 @@ local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int, in_match_ar
   #tuple(items) -> fmt_expand_tuple(f, items, ind),
   #array(items) -> fmt_expand_array(f, items, ind),
   #record(fields) -> fmt_expand_record(f, fields, ind),
-  #display(d) -> fmt_expand_display(f, d, ind),
+  #display(d) -> fmt_expand_display(f, id, d, ind),
   #block(blk) -> fmt_expand_block(f, blk.stmts, blk.tail, ind),
   #lambda(lam) -> fmt_expand_lambda(f, id, lam.params, lam.body, ind, in_match_arm),
   #if(ife) -> fmt_expand_if_with_style(f, id, ife.cond, ife.then_branch, ife.else_branch, ind),
@@ -468,7 +470,7 @@ local fmt_expand_expr_body(f: Fmt, id: ExprId, expr: Expr, ind: int, in_match_ar
   #parBool(pb) -> fmt_expand_par_bool(f, pb.op, pb.operands, ind),
   #annotated(an) -> fmt_expand_annotated_expr(f, id, an.annots, an.expr, ind),
   #remap(r) -> fmt_expand_remap(f, r, ind),
-  #opFunc(op) -> fmt_push_str(f, "(" ++ bin_op_as_str(op) ++ ")"),
+  #opFunc(op) -> fmt_push_str(f, "(" ++ arena_op_func_text(f.arena, id, op) ++ ")"),
   #hole -> fmt_push_str(f, "?"),
   #error -> fmt_push_str(f, "/* error */"),
 };

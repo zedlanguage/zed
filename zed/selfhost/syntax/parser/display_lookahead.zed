@@ -196,6 +196,7 @@ ret_type_op_step(p: Parser, k: int, kind: TokenKind) -> (int, bool, ScanStatus) 
   #backslash -> (k + 1, true, #cont),
   #arrow -> (k + 1, true, #cont),
   #partialArrow -> (k + 1, true, #cont),
+  #biArrow -> (k + 1, true, #cont),
   #lParen -> ret_type_group_step(p, k, false),
   #lBracket -> ret_type_group_step(p, k, false),
   _ -> (k, false, #no),

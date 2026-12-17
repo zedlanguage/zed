@@ -7,7 +7,9 @@ import syntax.ast.{arena_expr, arena_stmt_span};
 
 import syntax.ast.expr.{Expr};
 
-import syntax.ast.expr_ops.{DisplayExpr, FieldUpdate, MatchArm, Param, RecordField, bin_op_as_str};
+import syntax.ast.expr_ops.{DisplayExpr, FieldUpdate, MatchArm, Param, RecordField};
+
+import syntax.ast.side_bimap.{arena_is_bimap_expr, arena_op_func_text};
 
 import syntax.ast.ids.{ExprId, StmtId};
 
@@ -139,7 +141,12 @@ local canon_expand_record(c: CanonFmt, fields: [RecordField], end_pos: int) -> C
 }
 
 /// Formats an empty, set, or map display `{ ... }`.
-local canon_expand_display(c: CanonFmt, display: DisplayExpr, end_pos: int) -> CanonFmt = match display {
+local canon_expand_display(
+  c: CanonFmt,
+  id: ExprId,
+  display: DisplayExpr,
+  end_pos: int,
+) -> CanonFmt = match display {
   #empty -> canon_push_text(c, "{}"),
   #set(items) -> canon_expand_expr_list(c, items, end_pos, "{", "}", prec_else(), false, false),
   #map(entries) -> {
@@ -164,7 +171,8 @@ local canon_expand_display(c: CanonFmt, display: DisplayExpr, end_pos: int) -> C
         false,
       );
       vp = if i + 1 < entries.len then prec_or() else prec_else();
-      cc = canon_push_expr(canon_push_text(cb, " -> "), v, vp, false);
+      sep = if arena_is_bimap_expr(cb.arena, id) then " <-> " else " -> ";
+      cc = canon_push_expr(canon_push_text(cb, sep), v, vp, false);
       cd = if i + 1 < entries.len then canon_push_text(cc, ",") else canon_push_trailing_comma(cc);
       cur' = canon_push_drain_trailing(cd, vend, next_bound, false);
       prev_end' = vend;
@@ -348,7 +356,7 @@ canon_expand_expr_compound(
     #tuple(items) -> canon_expand_expr_list(c, items, span_end, "(", ")", prec_lambda(), true, true),
     #array(items) -> canon_expand_expr_list(c, items, span_end, "[", "]", prec_else(), true, false),
     #record(fields) -> canon_expand_record(c, fields, span_end),
-    #display(d) -> canon_expand_display(c, d, span_end),
+    #display(d) -> canon_expand_display(c, id, d, span_end),
     #block(blk) -> canon_expand_block(c, id, blk.stmts, blk.tail, force_multiline_block),
     #lambda(lam) -> canon_expand_lambda(c, id, lam.params, lam.body, in_match_arm),
     #if(ife) -> canon_expand_if_with_style(c, id, ife.cond, ife.then_branch, ife.else_branch),
@@ -371,7 +379,7 @@ canon_expand_expr_compound(
     },
     #annotated(an) -> canon_expand_annotated_expr(c, id, an.annots, an.expr),
     #remap(r) -> canon_expand_remap(c, r),
-    #opFunc(op) -> canon_push_text(c, "(" ++ bin_op_as_str(op) ++ ")"),
+    #opFunc(op) -> canon_push_text(c, "(" ++ arena_op_func_text(c.arena, id, op) ++ ")"),
     #error -> canon_push_text(c, "/* error */"),
     _ -> c,
   }

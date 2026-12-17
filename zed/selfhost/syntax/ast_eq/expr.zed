@@ -13,6 +13,8 @@
 
 import syntax.ast.{arena_expr};
 
+import syntax.ast.side_bimap.{arena_is_bimap_expr, arena_is_par_op_func_expr};
+
 import syntax.ast.expr.{Expr};
 
 import syntax.ast.expr_ops.{DisplayExpr, RecordField, StringPart};
@@ -78,7 +80,10 @@ ctx_step_expr(c: EqCtx, w: [EqTask], e1: ExprId, e2: ExprId) -> EqStep {
     (#name(x), #name(y)) -> (w, ctx_sym_eq(c, x, y)),
     (#atom(x), #atom(y)) -> (w, ctx_sym_eq(c, x, y)),
     (#bool(x), #bool(y)) -> (w, x == y),
-    (#opFunc(x), #opFunc(y)) -> (w, x == y),
+    (#opFunc(x), #opFunc(y)) -> (
+      w,
+      x == y && arena_is_par_op_func_expr(c.a, e1) == arena_is_par_op_func_expr(c.b, e2),
+    ),
     (#this, #this) -> (w, true),
     (#hole, #hole) -> (w, true),
     (#stringInterp(x), #stringInterp(y)) -> ctx_push_string_parts(c, w, x.parts, y.parts),
@@ -293,7 +298,8 @@ local ctx_step_expr_access_and_collections(
   (#tuple(xs), #tuple(ys)) -> ctx_push_expr_slice(w, xs, ys),
   (#array(xs), #array(ys)) -> ctx_push_expr_slice(w, xs, ys),
   (#record(fs1), #record(fs2)) -> ctx_push_record_fields(c, w, fs1, fs2),
-  (#display(d1), #display(d2)) -> push_display(w, d1, d2),
+  (#display(d1), #display(d2)) -> if arena_is_bimap_expr(c.a, e1)
+    == arena_is_bimap_expr(c.b, e2) then push_display(w, d1, d2) else (w, false),
   _ -> ctx_step_expr_ctrl(c, w, e1, e2, x, y),
 };
 

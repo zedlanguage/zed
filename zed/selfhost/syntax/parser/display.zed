@@ -315,6 +315,10 @@ classify_step(p: Parser, h: ParseHooks, st: BraceScan) -> (BraceScan, BodyBraceK
     match f_arrow(p, h, st.j + 1) { #none -> (st, #display), end -> (st with { j = end }, #none) }
   } else { (st, #display) },
   #arrow -> classify_arrow(p, st),
+  #biArrow -> if !st.in_for_head && !st.in_remap && !st.saw_lambda_arrow then (st, #display) else (
+    st with { j = st.j + 1 },
+    #none,
+  ),
   #rBrace -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
   #eof -> (st, if st.saw_lambda_arrow then #bareLambda else #block),
   _ -> (st with { j = st.j + 1 }, #none),

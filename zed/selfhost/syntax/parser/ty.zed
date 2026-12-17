@@ -15,6 +15,8 @@ import syntax.error_payload.{SyntaxErrorUnexpectedToken};
 
 import syntax.ast.ids.{TypeId};
 
+import syntax.ast.side_bimap.{arena_mark_bimap_type};
+
 import syntax.ast.ty_pat.{ArrowParam, TypeArrow, TypeDiff};
 
 import syntax.parser.core.{Parser};
@@ -145,7 +147,16 @@ parse_arrow_type_tail(p: Parser, h: ParseHooks, start: Span) -> (Parser, TypeId)
   } else {
     (p2, partial) = eat_arrow_op(p1);
     match partial {
-      #none -> (p2, lhs),
+      #none -> {
+        (p2b, bi) = eat(p2, #biArrow);
+        if ty_has_tok(bi) {
+          p3 = if is_compound then compound_bimap_error(p2b) else p2b;
+          (p4, val) = parse_arrow_type(p3, h);
+          node = #arrow(TypeArrow(params: [ArrowParam(name: #none, ty: lhs)], partial: false, ret: val));
+          (p5, tid) = ty_alloc(p4, node, start.merge(prev_span(p4)));
+          (p5 with { arena = arena_mark_bimap_type(p5.arena, tid) }, tid)
+        } else { (p2b, lhs) }
+      },
       part -> {
         p3 = if is_compound then compound_arrow_error(p2) else p2;
         (p4, ret) = parse_arrow_type(p3, h);
@@ -169,6 +180,25 @@ compound_arrow_error(p: Parser) -> Parser {
   op_span = prev_span(p);
   expected = "parenthesized union, intersection, or difference before `->` "
     ++ "(write `(A | B) -> C` or `A | (B -> C)`)";
+  push_error(
+    p,
+    #unexpectedToken(SyntaxErrorUnexpectedToken(expected:, found: slice_span(p, op_span), span: op_span)),
+  )
+}
+
+/// Records the error for an unparenthesized union, intersection, or difference before `<->`.
+///
+/// Mirrors the `TokenKind::BiArrow` `is_compound` branch of `Parser::parse_arrow_type_inner`.
+///
+/// ## Params
+/// - [p]: Parser state just after `<->`.
+///
+/// ## Returns
+/// The parser with the error recorded at `<->`.
+compound_bimap_error(p: Parser) -> Parser {
+  op_span = prev_span(p);
+  expected = "parenthesized union, intersection, or difference before `<->` "
+    ++ "(write `(A | B) <-> C` or `A | (B <-> C)`)";
   push_error(
     p,
     #unexpectedToken(SyntaxErrorUnexpectedToken(expected:, found: slice_span(p, op_span), span: op_span)),

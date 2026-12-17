@@ -1,0 +1,103 @@
+//! Side-table accessors for bijective map (`K <-> V`, `{ k <-> v }`) and parallel boolean operator-function
+//! (`(&&&)`, `(|||)`) markers (`zed/selfhost/syntax/ast/side_bimap.zed`).
+//!
+//! Mirrors: crates/zed-syntax/src/ast/expr.rs (`DisplayExpr::BiMap`, `BinOp::ParAnd`, `BinOp::ParOr`),
+//! crates/zed-syntax/src/ast/ty_pat.rs (`Type::BiMap`)
+
+import syntax.ast.{AstArena};
+
+import syntax.ast.expr_ops.{BinOp, bin_op_as_str};
+
+import syntax.ast.ids.{ExprId, TypeId};
+
+/// Marks a `#display(#map(_))` expression node as a bijective map literal (`{ k <-> v }`).
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Display expression handle.
+///
+/// ## Returns
+/// The arena with [id] recorded in `bimap_exprs`.
+arena_mark_bimap_expr(a: AstArena, id: ExprId) -> AstArena = a with {
+  bimap_exprs = a.bimap_exprs.insert(id),
+};
+
+/// Reports whether [id] is a bijective map display literal (`{ k <-> v }`).
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+/// - [id]: Display expression handle.
+///
+/// ## Returns
+/// `true` iff [id] is marked in `bimap_exprs`.
+arena_is_bimap_expr(a: AstArena, id: ExprId) -> bool = a.bimap_exprs.contains(id);
+
+/// Marks an `#arrow` type node as a bijective map type (`K <-> V`).
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// The arena with [id] recorded in `bimap_types`.
+arena_mark_bimap_type(a: AstArena, id: TypeId) -> AstArena = a with {
+  bimap_types = a.bimap_types.insert(id),
+};
+
+/// Reports whether [id] is a bijective map type (`K <-> V`).
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+/// - [id]: Type handle.
+///
+/// ## Returns
+/// `true` iff [id] is marked in `bimap_types`.
+arena_is_bimap_type(a: AstArena, id: TypeId) -> bool = a.bimap_types.contains(id);
+
+/// Marks an `#opFunc` expression node as a parallel boolean operator function (`(&&&)` or `(|||)`).
+///
+/// ## Params
+/// - [a]: Arena to update.
+/// - [id]: Operator-function expression handle.
+///
+/// ## Returns
+/// The arena with [id] recorded in `par_op_func_exprs`.
+arena_mark_par_op_func_expr(a: AstArena, id: ExprId) -> AstArena = a with {
+  par_op_func_exprs = a.par_op_func_exprs.insert(id),
+};
+
+/// Reports whether [id] is a parallel boolean operator function (`(&&&)` or `(|||)`).
+///
+/// ## Params
+/// - [a]: Arena to inspect.
+/// - [id]: Operator-function expression handle.
+///
+/// ## Returns
+/// `true` iff [id] is marked in `par_op_func_exprs`.
+arena_is_par_op_func_expr(a: AstArena, id: ExprId) -> bool = a.par_op_func_exprs.contains(id);
+
+/// Returns the surface operator text for an `#opFunc` node, preserving `&&&` and `|||`.
+///
+/// ## Params
+/// - [a]: Arena owning [id].
+/// - [id]: Expression handle of the `#opFunc` node.
+/// - [op]: Binary operator stored on the node.
+///
+/// ## Returns
+/// Surface operator spelling (e.g. `"&&&"`, `"|||"`, or `bin_op_as_str(op)`).
+arena_op_func_text(a: AstArena, id: ExprId, op: BinOp) -> Utf8String = if arena_is_par_op_func_expr(a, id) {
+  match op { #and -> "&&&", #or -> "|||", _ -> bin_op_as_str(op) }
+} else { bin_op_as_str(op) };
+
+/// Returns the canonical entry separator for a `#display(#map(_))` node (`" <-> "` or `" -> "`).
+///
+/// ## Params
+/// - [a]: Arena owning [id].
+/// - [id]: Display expression handle.
+///
+/// ## Returns
+/// `" <-> "` when [id] is marked in `bimap_exprs`, otherwise `" -> "`.
+arena_display_sep(a: AstArena, id: ExprId) -> Utf8String = if arena_is_bimap_expr(
+  a,
+  id,
+) then " <-> " else " -> ";
