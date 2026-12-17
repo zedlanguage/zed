@@ -112,7 +112,16 @@ import ir.{
   TY_F64,
 };
 
-import par_copy.{emit_par_copy, vreg_loc_id, emit1, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm};
+import par_copy.{
+  emit_par_copy_pair,
+  vreg_loc_id,
+  emit1,
+  load_gpr,
+  load_xmm,
+  spill_disp,
+  store_gpr,
+  store_xmm,
+};
 
 /// Emits signed `idiv` trap guard (`r10 == 0` -> `eax=101; ud2`, `i64::MIN / -1` -> `eax=102; ud2`).
 local emit_div_guard(buf: [int]) -> [int] {
@@ -410,5 +419,5 @@ emit_phi_edge(buf: [int], fn: IrFunc, ra: RegAllocPlan, ps: int, pl: int) -> [in
       gs' = gs.push(vreg_loc_id(ra, sv));
     };
   };
-  emit_par_copy(emit_par_copy(buf, ra, split.gd, split.gs, false), ra, split.xd, split.xs, true)
+  emit_par_copy_pair(buf, ra, split.gd, split.gs, split.xd, split.xs)
 }

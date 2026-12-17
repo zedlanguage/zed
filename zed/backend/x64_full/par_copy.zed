@@ -315,3 +315,27 @@ emit_par_copy(buf: [int], ra: RegAllocPlan, dsts: [int], srcs: [int], is_xmm: bo
     }.st.buf
   }
 }
+
+/// Emits GPR parallel copies `(gd <- gs)` followed by XMM parallel copies `(xd <- xs)` through a single
+/// polymorphic `emit_par_copy` call site to avoid duplicating the parallel-copy codegen tree.
+///
+/// ## Params
+/// - [buf]: Output code buffer.
+/// - [ra]: Register allocation plan.
+/// - [gd]: GPR destination location IDs.
+/// - [gs]: GPR source location IDs.
+/// - [xd]: XMM destination location IDs.
+/// - [xs]: XMM source location IDs.
+///
+/// ## Returns
+/// Extended code buffer.
+emit_par_copy_pair(buf: [int], ra: RegAllocPlan, gd: [int], gs: [int], xd: [int], xs: [int]) -> [int] {
+  passes = if buf.len >= 0 then 2 else 0;
+  loop pass {
+    initial .b = buf;
+    while pass < passes;
+    dsts = if pass == 0 then gd else xd;
+    srcs = if pass == 0 then gs else xs;
+    b' = emit_par_copy(b, ra, dsts, srcs, pass == 1);
+  }.b
+}

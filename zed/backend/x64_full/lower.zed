@@ -102,9 +102,18 @@ import lower_ops.{
   patch_branch_fixups,
 };
 
-import par_copy.{emit1, emit_par_copy, load_gpr, load_xmm, spill_disp, store_gpr, store_xmm, vreg_loc_id};
+import par_copy.{
+  emit1,
+  emit_par_copy_pair,
+  load_gpr,
+  load_xmm,
+  spill_disp,
+  store_gpr,
+  store_xmm,
+  vreg_loc_id,
+};
 
-import superopt_peephole.{X64SuperoptAna, analyze_x64_superopt, try_lower_x64_superopt};
+import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core, try_lower_x64_superopt_core};
 
 // --- 1. Relocation Kind Constants & Patchable `UnitImage` Struct ---
 
@@ -215,8 +224,7 @@ local emit_prologue(fn: IrFunc, ra: RegAllocPlan) -> [int] {
       };
     };
   };
-  p3 = emit_par_copy(p2, ra, pm.gd, pm.gs, false);
-  emit_par_copy(p3, ra, pm.xd, pm.xs, true)
+  emit_par_copy_pair(p2, ra, pm.gd, pm.gs, pm.xd, pm.xs)
 }
 
 /// Marshals SysV AMD64 arguments (`call_args[start .. start + len]`) into stack + ABI registers. If
@@ -263,8 +271,7 @@ local marshal_call_args(
     };
   };
   b_ptr = if fn_ptr_vreg >= 0 then load_gpr(res.b, ra, fn_ptr_vreg, REG_R11) else res.b;
-  b_gpr = emit_par_copy(b_ptr, ra, res.gd, res.gs, false);
-  emit_par_copy(b_gpr, ra, res.xd, res.xs, true)
+  emit_par_copy_pair(b_ptr, ra, res.gd, res.gs, res.xd, res.xs)
 }
 
 // --- 3. Memory, `.rodata`, Call, Wipe, & Terminator Lowering ---
@@ -304,17 +311,15 @@ local lower_mem_call_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i
     b1 = emit1(buf, inst_mem(OP_LEA_RIP, REG_RAX, 0, 0));
     st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PC32, im, RELOC_PC32_ADDEND);
     (store_gpr(b1, ra, i, REG_RAX), st1)
-  } else if op == IR_CALL || op == IR_CALL_WORD {
-    b0 = marshal_call_args(buf, fn, ra, u1, u2, -1);
-    b1 = emit1(b0, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
-    st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PLT32, u0, RELOC_PC32_ADDEND);
+  } else if op == IR_CALL || op == IR_CALL_WORD || op == IR_CALL_INDIRECT {
+    is_ind = op == IR_CALL_INDIRECT;
+    b0 = marshal_call_args(buf, fn, ra, u1, u2, if is_ind then u0 else -1);
+    b1 = if is_ind { emit1(b0, mk_inst(OP_CALL_REG, 0, REG_R11, 0, 0, 0, 0, 0)) } else {
+      emit1(b0, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0))
+    };
+    st1 = if is_ind { st } else { add_reloc(st, b1.len - IMM32_BYTES, RELOC_PLT32, u0, RELOC_PC32_ADDEND) };
     is_f = gi(fn.types, i, 0) == TY_F64;
     (if is_f then store_xmm(b1, ra, i, 0) else store_gpr(b1, ra, i, REG_RAX), st1)
-  } else if op == IR_CALL_INDIRECT {
-    b0 = marshal_call_args(buf, fn, ra, u1, u2, u0);
-    b1 = emit1(b0, mk_inst(OP_CALL_REG, 0, REG_R11, 0, 0, 0, 0, 0));
-    is_f = gi(fn.types, i, 0) == TY_F64;
-    (if is_f then store_xmm(b1, ra, i, 0) else store_gpr(b1, ra, i, REG_RAX), st)
   } else if op == IR_WORD_HI { (store_gpr(buf, ra, i, REG_RDX), st) } else if op == IR_WIPE {
     r = gi(ra.vreg_reg, u0, -1);
     b1 = if r >= 0 {
@@ -350,23 +355,21 @@ local lower_term_op(buf: [int], st: LowerSt, fn: IrFunc, ra: RegAllocPlan, i: in
       b3 = emit1(b2, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
       (b3, add_fixup(st1, b3.len - IMM32_BYTES, u2))
     }
-  } else if op == IR_RET {
-    is_f = gi(fn.types, u0, 0) == TY_F64;
-    b1 = if is_f then load_xmm(buf, ra, u0, 0) else load_gpr(buf, ra, u0, REG_RAX);
-    (emit1(emit_epilogue_teardown(b1, ra, fn.cryptosafe, false, false), inst_zero(OP_RET)), st)
-  } else if op == IR_RET_WORD {
-    b1 = load_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, u1, REG_RDX);
-    (emit1(emit_epilogue_teardown(b1, ra, fn.cryptosafe, true, false), inst_zero(OP_RET)), st)
-  } else if op == IR_TAIL_CALL {
-    b1 = marshal_call_args(buf, fn, ra, u1, u2, -1);
-    b2 = emit_epilogue_teardown(b1, ra, fn.cryptosafe, false, true);
-    b2w = if fn.cryptosafe then emit1(b2, inst_rr(OP_XOR_RR, REG_R11, REG_R11)) else b2;
-    b3 = emit1(b2w, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
-    (b3, add_reloc(st, b3.len - IMM32_BYTES, RELOC_PLT32, u0, RELOC_PC32_ADDEND))
   } else {
-    b1 = marshal_call_args(buf, fn, ra, u1, u2, u0);
-    b2 = emit_epilogue_teardown(b1, ra, fn.cryptosafe, false, true);
-    (emit1(b2, mk_inst(OP_JMP_REG, 0, REG_R11, 0, 0, 0, 0, 0)), st)
+    is_ret = op == IR_RET || op == IR_RET_WORD;
+    is_word = op == IR_RET_WORD;
+    is_ind = op != IR_TAIL_CALL;
+    b1 = if op == IR_RET {
+      if gi(fn.types, u0, 0) == TY_F64 then load_xmm(buf, ra, u0, 0) else load_gpr(buf, ra, u0, REG_RAX)
+    } else if is_word { load_gpr(load_gpr(buf, ra, u0, REG_RAX), ra, u1, REG_RDX) } else {
+      marshal_call_args(buf, fn, ra, u1, u2, if is_ind then u0 else -1)
+    };
+    b2 = emit_epilogue_teardown(b1, ra, fn.cryptosafe, is_word, !is_ret);
+    if is_ret { (emit1(b2, inst_zero(OP_RET)), st) } else if !is_ind {
+      b2w = if fn.cryptosafe then emit1(b2, inst_rr(OP_XOR_RR, REG_R11, REG_R11)) else b2;
+      b3 = emit1(b2w, mk_inst(OP_JMP_REL32, 0, 0, 0, 0, 0, 0, 0));
+      (b3, add_reloc(st, b3.len - IMM32_BYTES, RELOC_PLT32, u0, RELOC_PC32_ADDEND))
+    } else { (emit1(b2, mk_inst(OP_JMP_REG, 0, REG_R11, 0, 0, 0, 0, 0)), st) }
   }
 }
 
@@ -408,7 +411,7 @@ local lower_one_inst(
         },
       )
     } else {
-      nb = match try_lower_x64_superopt([], fn, ra, ana, i, op, u0, u1, u2) {
+      nb = match try_lower_x64_superopt_core([], fn, ra, ana, i, op, u0, u1, u2) {
         #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
         opt_buf -> append_ints(buf, opt_buf),
       };
@@ -418,12 +421,13 @@ local lower_one_inst(
     u0 = gi(fn.a0, i, 0);
     u1 = gi(fn.a1, i, 0);
     u2 = gi(fn.a2, i, 0);
-    b0 = emit_par_copy(
+    b0 = emit_par_copy_pair(
       buf,
       ra,
+      [],
+      [],
       [0, 1, 2],
       [vreg_loc_id(ra, u0), vreg_loc_id(ra, u1), vreg_loc_id(ra, u2)],
-      true,
     );
     b1 = emit1(b0, mk_inst(OP_CALL_REL32, 0, 0, 0, 0, 0, 0, 0));
     st1 = add_reloc(st, b1.len - IMM32_BYTES, RELOC_PLT32, RELOC_SYM_FMA_F64, RELOC_PC32_ADDEND);
@@ -449,7 +453,7 @@ local lower_one_inst(
 /// Populated [UnitImage], or `#invalidIr` if frame size or branch displacement overflows `i32`.
 lower_plan(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> UnitImage | #invalidIr {
   if !fits_i32(ra.sub_rsp) { #invalidIr } else {
-    ana = analyze_x64_superopt(fn, vblk);
+    ana = analyze_x64_superopt_core(fn, vblk);
     st0 = LowerSt(rel_offs: [], rel_kinds: [], rel_syms: [], rel_adds: [], fix_offs: [], fix_blks: []);
     pass1 = loop i {
       initial .buf = emit_prologue(fn, ra);

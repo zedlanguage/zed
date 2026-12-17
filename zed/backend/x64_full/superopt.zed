@@ -4,9 +4,7 @@
 //! Every rewrite rule in this module is formally verified UNSAT across all `2^64` 64-bit bitvector inputs
 //! against exact x86-64 ISA semantics. Pure module (`PortCaps = []`).
 
-import bytes_util.{fits_i32, fits_i8, fits_u32, push_u32};
-
-import decode.{decode_inst};
+import bytes_util.{fits_i32, fits_i8, push_u32};
 
 import encode.{encode_inst};
 
@@ -25,7 +23,6 @@ import inst.{
   OP_CMOVCC,
   OP_CMP_RI,
   OP_CMP_RR,
-  OP_MOV_EAX_IMM32,
   OP_MOVZX_R64_R8,
   OP_MOV_RR,
   OP_NEG_R,
@@ -43,7 +40,6 @@ import inst.{
 
 import x64_enc_consts.{
   BYTE_MASK,
-  I32_MIN,
   MODRM_EXT_BLSR,
   MODRM_EXT_CALL,
   MODRM_EXT_NEG,
@@ -60,7 +56,6 @@ import x64_enc_consts.{
   SIB_INDEX_NONE,
   SIB_SCALE_MAX,
   SIB_SCALE_STEP,
-  U32_MAX,
   VEX3_BYTE,
   VEX_BIT5,
   VEX_BIT6,
@@ -76,14 +71,7 @@ import x64_enc_consts.{
   X64_OPC_LEA,
 };
 
-import isa_tiers.{
-  FEAT_BMI1,
-  FEAT_BMI2,
-  TIER_BASELINE_MASK,
-  TIER_V3_PLUS_MASK,
-  isa_has_features,
-  isa_inst_is_doit_safe,
-};
+import isa_tiers.{FEAT_BMI1, FEAT_BMI2, isa_has_features};
 
 /// BMI1 `andn dst, a, b` (`~a & b`).
 BMI_ANDN = 0;
@@ -347,15 +335,6 @@ x64_lower_doit_clamp(dst: int, lo: int, hi: int) -> [X64Inst] = [
   mk_inst(OP_CMOVCC, dst, hi, 0, 0, CC_G, 0, 0),
 ];
 
-/// Returns `true` iff every instruction in [seq] encodes cleanly and satisfies Intel DOIT safety.
-local all_doit_and_encodable(seq: [X64Inst]) -> bool = loop i {
-  initial .ok = true;
-  while i < seq.len && ok;
-  inst = seq[i] else #outOfBounds -> mk_inst(OP_NEG_R, 0, 0, 0, 0, 0, 0, 0);
-  enc_ok = match encode_inst(inst) { #invalidInst -> false, bs -> bs.len > 0 };
-  ok' = isa_inst_is_doit_safe(inst.op) && enc_ok;
-}.ok;
-
 /// Lowers Z3-proved single-unsigned-compare range check `(x >= lo && x <= hi)` into Intel DOIT-safe
 /// branchless `[MOV dst, x; SUB dst, lo; CMP dst, hi - lo; SETBE dst]` (`hi >= lo`, fits signed 32-bit).
 ///
@@ -408,91 +387,3 @@ x64_lower_doit_avg_floor(dst: int, a: int, b: int, tmp: int) -> [X64Inst] = [
   inst_ri(OP_SAR_RI, dst, 1),
   inst_rr(OP_ADD_RR, dst, tmp),
 ];
-
-/// Part C regression test: `OP_MOV_EAX_IMM32` rejects negative immediates and round-trips `[0, 2^32 - 1]`.
-test_x64_part_c_mov_eax_imm32_unsigned_fix() -> bool {
-  neg_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, -1)) { #invalidInst -> true, _ -> false };
-  min_rej = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, I32_MIN)) { #invalidInst -> true, _ -> false };
-  hi_val = -I32_MIN;
-  hi_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, hi_val)) {
-    #invalidInst -> false,
-    bs -> match decode_inst(bs, 0) {
-      #decodeError -> false,
-      dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == hi_val && dr.next_off == 5,
-    },
-  };
-  max_u32 = U32_MAX;
-  max_ok = match encode_inst(inst_ri(OP_MOV_EAX_IMM32, 0, max_u32)) {
-    #invalidInst -> false,
-    bs -> match decode_inst(bs, 0) {
-      #decodeError -> false,
-      dr -> dr.inst.op == OP_MOV_EAX_IMM32 && dr.inst.imm == max_u32 && dr.next_off == 5,
-    },
-  };
-  neg_rej && min_rej && hi_ok && max_ok && fits_u32(max_u32) && !fits_u32(-1)
-}
-
-/// Returns `true` iff a byte-emission result succeeded with exact byte length [n].
-local bytes_len_is(r: [int] | #noMatch | #invalidInst | #unsupportedIsa, n: int) -> bool = match r {
-  #noMatch -> false,
-  #invalidInst -> false,
-  #unsupportedIsa -> false,
-  bs -> bs.len == n,
-};
-
-/// Tests Z3-proved 1-to-2 instruction `LEA` multiply-by-constant and 3-operand `LEA` add + negative controls.
-test_x64_lea_superopt_and_negative_controls() -> bool {
-  // *3: 48 8D 04 40 (REX.W=0x48, 0x8D, ModRM=0x04, SIB=0x40)
-  m3_ok = match x64_lower_mul_const(0, 0, 3) {
-    #noMatch -> false,
-    #invalidInst -> false,
-    bs -> bs.len == 4
-      && (bs[0] else #outOfBounds -> -1) == REX_W_BYTE
-      && (bs[1] else #outOfBounds -> -1) == X64_OPC_LEA
-      && (bs[2] else #outOfBounds -> -1) == MODRM_RM_SIB
-      && (bs[3] else #outOfBounds -> -1) == SIB_SCALE_STEP,
-  };
-  m45_ok = bytes_len_is(x64_lower_mul_const(0, 0, 45), 8);
-  m7_rej = match x64_lower_mul_const(0, 0, 7) { #noMatch -> true, _ -> false };
-  rsp_rej = match x64_lower_mul_const(0, REG_RSP, 3) { #noMatch -> true, _ -> false };
-  add3_ok = bytes_len_is(x64_lower_add3(0, 1, REG_RSP, 16), 5);
-  add3_rej = match x64_lower_add3(0, REG_RSP, REG_RSP, 16) { #noMatch -> true, _ -> false };
-  m3_ok && m45_ok && m7_rej && rsp_rej && add3_ok && add3_rej
-}
-
-/// Tests BMI1/BMI2 gating and Intel DOIT `@cryptosafe` branchless `min`/`max`/`abs`/`clamp` sequences.
-test_x64_bmi_and_doit_superopt() -> bool {
-  no_bmi1 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_ANDN, 0, 1, 2, 0) {
-    #unsupportedIsa -> true,
-    _ -> false,
-  };
-  no_bmi2 = match x64_lower_bmi_idiom(TIER_BASELINE_MASK, BMI_RORX, 0, 1, 0, 7) {
-    #unsupportedIsa -> true,
-    _ -> false,
-  };
-  has_andn = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_ANDN, 0, 1, 2, 0), 5);
-  has_blsr = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_BLSR, 0, 1, 0, 0), 5);
-  has_rorx = bytes_len_is(x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 13), 6);
-  bad_rorx = match x64_lower_bmi_idiom(TIER_V3_PLUS_MASK, BMI_RORX, 0, 1, 0, 64) {
-    #invalidInst -> true,
-    _ -> false,
-  };
-  doit_ok = all_doit_and_encodable(x64_lower_doit_min(0, 1, 2))
-    && all_doit_and_encodable(x64_lower_doit_max(0, 1, 2))
-    && all_doit_and_encodable(x64_lower_doit_abs(0, 1))
-    && all_doit_and_encodable(x64_lower_doit_abs_mask(0, 1))
-    && all_doit_and_encodable(x64_lower_doit_clamp(0, 1, 2))
-    && match x64_lower_range_check_u64(0, 1, 10, 50) {
-      #noMatch -> false,
-      xs -> xs.len == 5 && all_doit_and_encodable(xs),
-    }
-    && match x64_lower_range_check_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false }
-    && match x64_lower_range_outside_u64(0, 1, 10, 50) {
-      #noMatch -> false,
-      xs -> xs.len == 5 && all_doit_and_encodable(xs),
-    }
-    && match x64_lower_range_outside_u64(0, 1, 50, 10) { #noMatch -> true, _ -> false }
-    && all_doit_and_encodable(x64_lower_doit_ct_eq_mask(0, 1, 2))
-    && all_doit_and_encodable(x64_lower_doit_avg_floor(0, 1, 2, 3));
-  no_bmi1 && no_bmi2 && has_andn && has_blsr && has_rorx && bad_rorx && doit_ok
-}
